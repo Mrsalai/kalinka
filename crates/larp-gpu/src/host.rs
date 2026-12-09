@@ -18495,6 +18495,7 @@ impl Meter {
         crate::overlay::perf::second(gpu_percent, copy_mb);
         crate::hostmem::second();
         crate::heaps::second();
+        crate::placedrt::second();
         crate::heapfeed::line(frames);
         crate::shadow::object_direct_line(frames);
         copy_line(frames);
