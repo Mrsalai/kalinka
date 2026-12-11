@@ -240,9 +240,14 @@ struct Init {
     value: u64,
     rtv: ID3D12DescriptorHeap,
     step: usize,
-    /// A list was sent and not seen finished (a failed signal or wait):
-    /// nothing is recorded again (its allocator may still be read).
+    /// Something failed (recording, closing, sending or waiting): nothing is
+    /// recorded again, and every later texture is made committed (fail
+    /// closed).
     broken: bool,
+    /// A list was sent and not seen finished (a failed signal or wait, or a
+    /// fence short of its value): its allocator, and what it names, may
+    /// still be read by the card, so they are never reset or freed.
+    in_flight: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the list and its allocator are
@@ -277,12 +282,13 @@ impl Init {
                 rtv: device.CreateDescriptorHeap(&rtv_desc)?,
                 step: device.GetDescriptorHandleIncrementSize(rtv) as usize,
                 broken: false,
+                in_flight: false,
             }
         };
         // An empty submission first: the first texture's does not also pay
         // for the list's first memory.
         if let Err(e) = init.submit(|_| ()) {
-            if init.broken {
+            if init.in_flight {
                 // Possibly still running: kept, never freed.
                 std::mem::forget(init);
             }
@@ -299,15 +305,35 @@ impl Init {
         if self.broken {
             return Err(E_FAIL.into());
         }
-        // SAFETY: the allocator's last list finished (every submission is
-        // waited for below); our list, queue and fence.
+        // The allocator is reset only once the fence shows the last list
+        // sent on it finished.
+        if let Err(e) = self.finished() {
+            self.broken = true;
+            self.in_flight = true;
+            return Err(e);
+        }
+        // SAFETY: the allocator's last list finished (checked just above);
+        // our list, queue and fence.
         unsafe {
-            self.allocator.Reset()?;
-            self.list
-                .Reset(&self.allocator, None::<&ID3D12PipelineState>)?;
-            record(&self.list);
-            self.list.Close()?;
-            self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
+            // Recorded and closed, not sent: on a failure nothing is in
+            // flight, but the list's state is unknown, so it is not used
+            // again.
+            let recorded = (|| -> windows::core::Result<ID3D12CommandList> {
+                self.allocator.Reset()?;
+                self.list
+                    .Reset(&self.allocator, None::<&ID3D12PipelineState>)?;
+                record(&self.list);
+                self.list.Close()?;
+                self.list.cast()
+            })();
+            let list = match recorded {
+                Ok(list) => list,
+                Err(e) => {
+                    self.broken = true;
+                    return Err(e);
+                }
+            };
+            self.queue.ExecuteCommandLists(&[Some(list)]);
             self.value += 1;
             // A null event: returns once the fence has the value. (A removed
             // device reports u64::MAX.)
@@ -318,14 +344,26 @@ impl Init {
                     self.fence
                         .SetEventOnCompletion(self.value, HANDLE::default())
                 })
-                .and_then(|()| match self.fence.GetCompletedValue() {
-                    u64::MAX => Err(DXGI_ERROR_DEVICE_REMOVED.into()),
-                    _ => Ok(()),
-                });
+                .and_then(|()| self.finished());
             // Sent and not seen finished: never reset or freed, and what the
             // list names is kept by the caller ([`Init::run`]).
-            self.broken = waited.is_err();
+            if waited.is_err() {
+                self.broken = true;
+                self.in_flight = true;
+            }
             waited
+        }
+    }
+
+    /// `Ok` when the fence has reached the value of the last list sent (so
+    /// that list finished): an error for a removed device (`u64::MAX`) or a
+    /// value short of it.
+    fn finished(&self) -> windows::core::Result<()> {
+        // SAFETY: a plain query of our fence.
+        match unsafe { self.fence.GetCompletedValue() } {
+            u64::MAX => Err(DXGI_ERROR_DEVICE_REMOVED.into()),
+            v if v < self.value => Err(E_FAIL.into()),
+            _ => Ok(()),
         }
     }
 
@@ -427,7 +465,7 @@ impl Init {
                 }
             }
         });
-        if done.is_err() && self.broken {
+        if done.is_err() && self.in_flight {
             // The list may still write the texture: it (and the heap it
             // holds) is kept for good, never freed under the card.
             std::mem::forget(texture.clone());
