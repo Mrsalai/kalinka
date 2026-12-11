@@ -28,6 +28,11 @@
 //! The decoding, the bit-field arithmetic, the loop's arithmetic and the
 //! patch's bytes touch no Windows interface; the rest is compiled for Windows
 //! only.
+//!
+//! `insertq` with immediates is not emulated past its first execution at a
+//! site: it becomes a call to native code ([`insertq_thunk`]).
+
+mod insertq_thunk;
 
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
 #[cfg(windows)]
@@ -660,8 +665,8 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 #[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
-/// A thread is replacing a `clwb` (see [`jump_over`]) or patching a wait
-/// ([`patch_wait`]).
+/// A thread is replacing a `clwb` (see [`jump_over`]), patching a wait
+/// ([`patch_wait`]) or an `insertq` ([`insertq_thunk`]).
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
@@ -670,6 +675,7 @@ static REPLACING: AtomicBool = AtomicBool::new(false);
 /// that has them they never fault) and [`PATCH_WAITS`] is not off.
 #[cfg(windows)]
 pub(crate) fn configure() {
+    insertq_thunk::configure();
     use std::arch::x86_64::__cpuid;
     // CPUID 8000_0001h ECX bit 29: MONITORX and MWAITX; the extended leaf is
     // read only when the processor says it has it.
@@ -715,6 +721,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         decoded = classify(&bytes, rip);
     }
     let Some(op) = decoded.op else {
+        // An `insertq` this thread faulted on became a call meanwhile: run it.
+        if insertq_thunk::resumes(rip) {
+            return -1;
+        }
         // Bytes read while another thread patched them may be a mix of old
         // and new: resume at the same address, to fault again on the old
         // instruction or run the new one.
@@ -857,6 +867,10 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             };
         }
         Op::Insertq { dst, src, field } => {
+            if let Field::Immediate { len, index } = field {
+                // SAFETY: the instruction the processor ran, ending at `next`.
+                unsafe { insertq_thunk::patch(ctx.Rip, next, dst, src, len, index) };
+            }
             // SAFETY: as above.
             let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let Some(&s) = xmm.get(src) else { return false };
