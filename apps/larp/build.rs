@@ -106,8 +106,16 @@ fn dxc() -> PathBuf {
 /// never sees half a file, and on failure the old output stays.
 fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"])
+    let mut command = Command::new(dxc);
+    // `no-rt`: the build for hosts without inline ray queries (`no-rt/`): the shared trace returns a
+    // miss, and the structure type is a buffer that nothing reads, so no ray query and no
+    // structure view is left in the program.
+    let no_rt = opt == "no-rt";
+    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", if no_rt { "-O3" } else { opt }, "-Qstrip_reflect"]);
+    if no_rt {
+        command.args(["-DLARP_NO_INLINE_RT=1", "-DRaytracingAccelerationStructure=ByteAddressBuffer"]);
+    }
+    let run = command
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -242,6 +250,17 @@ fn replacements() {
             let od = dir.join(format!("{name}.dxil"));
             if !fresh(&od) {
                 jobs.push((path.as_path(), od, profile, "-Od"));
+            }
+        }
+        // The light shadow passes, which do not translate: a build without ray queries for hosts
+        // without them (`larp_gpu::shader_replace`, `File::no_rt`).
+        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        if source.lines().any(|line| line.trim() == "#include \"trace_shadow_rays.hlsli\"") {
+            let dir = out.join("no-rt");
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            let no_rt = dir.join(format!("{name}.dxil"));
+            if !fresh(&no_rt) {
+                jobs.push((path.as_path(), no_rt, profile, "no-rt"));
             }
         }
     }
