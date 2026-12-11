@@ -146,6 +146,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MMCSS_RELAY",
     "LARP_ALIAS_TILED",
     "LARP_LATEWARP_PATH",
+    // Loader: rewrites monitorx/mwaitx in the title's code, not a shader.
+    "LARP_PATCH_WAITS",
+    // Loader: rewrites monitorx/mwaitx in the title's code, not a shader.
+    "LARP_PATCH_WAITS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
