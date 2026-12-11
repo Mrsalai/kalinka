@@ -132,6 +132,8 @@ Use the top row of number keys. Release the number to keep that pressure, then r
 
 **Aircraft** — With keyboard driving enabled, pilots use **W/S** for throttle, **Shift/Ctrl** for pitch, **Q/E** for yaw and **G** for landing gear. Throttle follows the forward and back bindings. Choose two non-conflicting pitch keys under **Vehicles & Aircraft** to keep those keys on throttle. If either direction has no usable key, forward and back control pitch instead.
 
+**Native keyboard & mouse (opt-in, `LARP_NATIVE_INPUT=1`).** Instead of turning keys into a pretend controller, this feeds keys and mouse buttons into the game's own control system, with one key per action, a live `F10` **Keys** page for rebinding, minigame controls (pool, mini golf, home gym, fishing, barber's mirror, arcade shooter) and prompts that show the bound key. Off by default: with it off nothing above changes. Bindings are `native-bindings.ini` beside `settings.ini`; see [`docs/native-input-defaults.md`](docs/native-input-defaults.md). Port of Night6767's [NativeKeyboardandMouse](https://github.com/Night6767/NativeKeyboardandMouse) build 22p (GPL-3.0-or-later).
+
 - **Live hotkeys:** `F5` Force On-Foot toggle · `F6` cursor lock/unlock · `F7` First-Person View · `F8` cycle vehicle camera auto-center (`auto` 1.5 s / `off` / `on`) · `[` / `]` live AimSensitivity · `F9` performance HUD · `F10` settings & live Controls · `Alt+Enter` borderless fullscreen toggle.
 
 ### Post-Processing & Screen Effects

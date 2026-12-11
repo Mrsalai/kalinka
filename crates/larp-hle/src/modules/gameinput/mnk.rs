@@ -247,6 +247,8 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
         wheel().scroll(delta);
         crate::native_actions::note_wheel(delta);
     }
+    // Native input counts the wheel itself, in the menus too.
+    crate::native::add_wheel(delta);
 }
 
 /// True while mouse button `vk` (`1..=6`) is held in-world (combining `WM_*BUTTONDOWN`
@@ -2284,6 +2286,16 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     let in_world = ui == UiMode::None && crate::mouselook::menu_or_paused().is_none();
     let native_eligible = crate::mouselook::installed() && in_world && !unlocked;
     crate::mouselook::set_captured(hwnd, native_eligible);
+    if crate::native::enabled() {
+        // Native input: keys and mouse reach the title as themselves (`apps/larp`
+        // `native_input`), so no pretend pad. The menus' and map's clicks (`menumouse`)
+        // are the one thing still sent as pad presses, and the few presses a minigame or
+        // a shop needs as real pad buttons.
+        crate::mouselook::set_right_stick_override(false);
+        crate::mouselook::set_stick_routed(false);
+        crate::native::set_menu_pointer(ui != UiMode::None);
+        return Some(Sample { pad: native_pad(ui_pad), retain_taps: false });
+    }
     let radial_wheel = crate::mouselook::radial_wheel_active();
     let rs_mouse = native_eligible && rs_mouse_held;
     crate::mouselook::set_right_stick_override(rs_mouse);
@@ -2412,6 +2424,33 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     Some(m.triggers.finish(pad, on_foot && !unlocked))
 }
 
+
+/// The pad native input makes: the menus' and map's clicks (`ui_pad`), and what the title
+/// takes only from a pad's own buttons.
+fn native_pad(ui_pad: PadState) -> PadState {
+    let mut pad = ui_pad;
+    let (tab_left, tab_right) = crate::native::shop_tabs();
+    for (pressed, bit) in [(tab_left, LEFT_SHOULDER), (tab_right, RIGHT_SHOULDER), (crate::native::close_aim(), RIGHT_STICK)] {
+        if pressed {
+            pad.buttons |= bit;
+        }
+    }
+    // A pad's y is + up. A bike's lean keys move the stand-in's left stick.
+    let lean = crate::native::lean();
+    if lean != 0.0 {
+        pad.left_y = 0.0 - lean;
+        // The title takes no stick from a pad that never pressed a button
+        // (the stand-in, with no controller): a bit it has no button for.
+        pad.buttons |= 0x4000;
+    }
+    // The home gym's set: the depth on both triggers, analog (the same bit, or the title takes none).
+    if let Some(depth) = crate::native::gym_triggers() {
+        pad.left_trigger = depth;
+        pad.right_trigger = depth;
+        pad.buttons |= 0x4000;
+    }
+    pad
+}
 
 /// The poll reports Shift, Ctrl and Alt by side only (`0xA0`..=`0xA5`).
 /// Each generic modifier (`0x10`..=`0x12`) matches either physical key.

@@ -165,9 +165,20 @@ fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u6
     }
 }
 
+/// `auto` with native input goes by the device in use: a controller keeps the
+/// title's auto-center; with the mouse the camera stays put, except for a
+/// pilot, whose hand is on the flight keys.
+fn bypass_by_device(on_pad: bool, pilot: bool, timed: bool) -> bool {
+    !on_pad && (!pilot || timed)
+}
+
 fn should_bypass_auto_center() -> bool {
     let mode = AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Relaxed));
-    should_bypass_auto_center_at(mode, LAST_MOUSE_MOVE_US.load(Ordering::Relaxed), now_us())
+    let timed = should_bypass_auto_center_at(mode, LAST_MOUSE_MOVE_US.load(Ordering::Relaxed), now_us());
+    if mode == AutoCenterMode::Auto && crate::native::enabled() {
+        return bypass_by_device(crate::native::on_pad(), seat() == Seat::AircraftPilot, timed);
+    }
+    timed
 }
 
 /// Updates the live vehicle camera auto-center mode (`F10 -> Controls`).
@@ -835,6 +846,18 @@ mod tests {
         assert_eq!(read_f32(0x17c), 7.0, "+0x17c must stay untouched");
         assert_eq!(read_u64(0x150), sentinel_150, "+0x150 internal pointer must stay untouched");
         assert_eq!(read_u64(0x158), sentinel_158, "+0x158 internal pointer must stay untouched");
+    }
+
+    #[test]
+    fn auto_with_native_input_goes_by_the_device() {
+        // Controller: the title's auto-center, driving or flying.
+        assert!(!bypass_by_device(true, false, true));
+        assert!(!bypass_by_device(true, true, true));
+        // Mouse at the wheel: the camera stays where it is.
+        assert!(bypass_by_device(false, false, false));
+        // Mouse in the pilot's seat: free only just after it moved.
+        assert!(bypass_by_device(false, true, true));
+        assert!(!bypass_by_device(false, true, false));
     }
 
     #[test]

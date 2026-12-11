@@ -29,6 +29,8 @@ pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
 /// F7 switches the `first_person` option even when the menu is closed.
 pub const FIRST_PERSON: u32 = 0x200;
+/// Space: puts a key binding back to its default (the key bindings page).
+pub const RESET: u32 = 0x400;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
@@ -48,7 +50,23 @@ const EFFECT_ROWS: usize = 2;
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
 const CONTROLS_PAGE: usize = 2;
-const PAGE_COUNT: usize = 3;
+/// Native input's key bindings page (`LARP_NATIVE_INPUT=1`), after the controls.
+const KEYS_PAGE: usize = 3;
+/// The most pages; [`page_count`] are shown.
+const PAGE_COUNT: usize = 4;
+
+/// The pages shown: the key bindings page only with native input on.
+fn page_count() -> usize {
+    PAGE_COUNT - usize::from(!crate::native::enabled())
+}
+
+fn prev_page(page: usize) -> usize {
+    (page + page_count() - 1) % page_count()
+}
+
+fn next_page(page: usize) -> usize {
+    (page + 1) % page_count()
+}
 
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
@@ -73,6 +91,11 @@ enum ControlRow {
 }
 
 fn control_rows() -> Vec<ControlRow> {
+    // With native input on, the keys are the Keys page's (`native-bindings.ini`): the stand-in pad's
+    // bindings, its sprint and driving modes and the native actions bridge are not what reads them.
+    if crate::native::enabled() {
+        return vec![ControlRow::AimSensitivity, ControlRow::InvertY, ControlRow::VehicleAutoCenter, ControlRow::PromptStyle];
+    }
     let mut rows = vec![
         ControlRow::AimSensitivity,
         ControlRow::StickSensitivity,
@@ -106,6 +129,19 @@ struct Rebind {
     wait_release: bool,
 }
 
+/// The key bindings page waiting for the key to give a row.
+#[derive(Clone, Copy, Debug)]
+struct KeyWait {
+    /// The row, an index into `binds::rows`.
+    row: usize,
+    /// Wait for the Enter / A press that started it to be released first.
+    wait_release: bool,
+    since: Instant,
+}
+
+/// Waiting for a key gives up after this.
+const WAIT_FOR_KEY: Duration = Duration::from_secs(10);
+
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
@@ -120,6 +156,8 @@ pub(super) struct Menu {
     slider: Option<fov::Slider>,
     /// While listening for a key or Mouse1..Mouse5 click to rebind.
     rebind: Option<Rebind>,
+    /// While the key bindings page listens for the key of a row.
+    key_wait: Option<KeyWait>,
     /// Swallow keys until all keys are released after a rebind finishes.
     rebind_swallow: bool,
     /// What was held at the last poll.
@@ -182,6 +220,52 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
+
+    // The key bindings page: the next key or mouse button is the row's.
+    if s.menu.open
+        && let Some(mut w) = s.menu.key_wait.take()
+    {
+        s.menu.held = held;
+        if w.wait_release {
+            mnk::set_capturing_rebind(false);
+            let _ = mnk::take_rebind_mouse_vk();
+            if (held & CONFIRM) == 0 && raw_vks.is_empty() {
+                w.wait_release = false;
+                w.since = Instant::now();
+                mnk::set_capturing_rebind(true);
+            }
+            s.menu.key_wait = Some(w);
+            return true;
+        }
+        let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
+        let key_vk = mnk::take_rebind_mouse_vk()
+            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0 && !is_modifier(vk)))
+            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0));
+        let timed_out = w.since.elapsed() > WAIT_FOR_KEY;
+        if key_vk.is_none() && !timed_out {
+            s.menu.key_wait = Some(w);
+            return true;
+        }
+        mnk::set_capturing_rebind(false);
+        match key_vk {
+            // F10 closes the menu from here too.
+            Some(0x79) => {
+                close(s);
+                return true;
+            }
+            Some(vk) if vk != 0x1B => {
+                if let Some(row) = super::binds::rows().get(w.row) {
+                    // Delete unbinds.
+                    s.menu.note = Some(super::binds::bind(row, Some(vk).filter(|&vk| vk != 0x2E)));
+                }
+            }
+            _ => s.menu.note = Some("Rebind cancelled.".to_owned()),
+        }
+        // What is still held (the key just taken) is not the menu's.
+        s.menu.rebind_swallow = true;
+        show(s);
+        return true;
+    }
 
     // While listening for a rebind, capture the next keyboard key or Mouse1..Mouse5 click.
     if s.menu.open
@@ -308,6 +392,7 @@ fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.edit = None;
     s.menu.rebind = None;
+    s.menu.key_wait = None;
     s.menu.rebind_swallow = false;
     s.menu.repeat = None;
     s.menu.note = None;
@@ -489,9 +574,9 @@ fn act_on_controls(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[CONTROLS_PAGE] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (s.menu.page + PAGE_COUNT - 1) % PAGE_COUNT;
+        s.menu.page = prev_page(s.menu.page);
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (s.menu.page + 1) % PAGE_COUNT;
+        s.menu.page = next_page(s.menu.page);
     } else if act & CONFIRM != 0 {
         if !mnk::enabled() {
             s.menu.note = Some("Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).".to_owned());
@@ -528,8 +613,51 @@ fn act_on_controls(s: &mut State, act: u32) {
     }
 }
 
+/// The key bindings page: a row per binding, then "Reset all".
+fn act_on_keys(s: &mut State, act: u32) {
+    let rows = super::binds::rows();
+    let len = rows.len() + 1;
+    let at = s.menu.cursor[KEYS_PAGE].min(len - 1);
+    s.menu.note = None;
+    if act & UP != 0 {
+        s.menu.cursor[KEYS_PAGE] = (at + len - 1) % len;
+    } else if act & DOWN != 0 {
+        s.menu.cursor[KEYS_PAGE] = (at + 1) % len;
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = prev_page(KEYS_PAGE);
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = next_page(KEYS_PAGE);
+    } else if act & CONFIRM != 0 {
+        if let Some(row) = rows.get(at) {
+            super::binds::expect_key_for(row);
+            s.menu.key_wait = Some(KeyWait { row: at, wait_release: true, since: Instant::now() });
+            return;
+        }
+        s.menu.note = super::binds::reset_all();
+    } else if act & RESET != 0 {
+        if let Some(row) = rows.get(at) {
+            s.menu.note = super::binds::reset(row);
+        }
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    let page = s.menu.page;
+    let at = s.menu.cursor[page];
+    let top = &mut s.menu.top[page];
+    if at < *top {
+        *top = at;
+    } else if at >= *top + VISIBLE {
+        *top = at + 1 - VISIBLE;
+    }
+}
+
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
+    if page == KEYS_PAGE {
+        act_on_keys(s, act);
+        return;
+    }
     if page == CONTROLS_PAGE {
         act_on_controls(s, act);
         return;
@@ -564,9 +692,9 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
+        s.menu.page = prev_page(page);
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGE_COUNT;
+        s.menu.page = next_page(page);
     } else if act & CONFIRM != 0 {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
@@ -598,6 +726,11 @@ fn act_on(s: &mut State, act: u32) {
     } else if at >= *top + VISIBLE {
         *top = at + 1 - VISIBLE;
     }
+}
+
+/// [`change`], for the rest of the settings module.
+pub(super) fn change_to(s: &mut State, o: usize, to: Pick) {
+    change(s, o, to);
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at
@@ -681,8 +814,9 @@ fn when_text(when: When) -> (&'static str, Tone) {
 
 fn title_bar(page: usize) -> Row {
     let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 42;
-    for (i, name) in ["Picture", "Untested", "Controls"].iter().enumerate() {
+    // The key bindings page (native input) needs the room.
+    let mut column = if crate::native::enabled() { 12 } else { 42 };
+    for (i, name) in ["Picture", "Untested", "Controls", "Keys"].iter().take(page_count()).enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
@@ -770,6 +904,98 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
     }
 }
 
+/// A group's name as far as the panel's last column has room.
+fn short_group(group: &str) -> &str {
+    match group {
+        "Vehicle general" => "Vehicle",
+        "Cars / bikes / boats" => "Car / bike / boat",
+        other => other,
+    }
+}
+
+/// The key bindings page (native input): the bindings file's rows, then "Reset all".
+fn show_keys(s: &State) {
+    let binds = super::binds::rows();
+    let len = binds.len() + 1;
+    let at = s.menu.cursor[KEYS_PAGE].min(len - 1);
+    let top = s.menu.top[KEYS_PAGE];
+    let waiting = s.menu.key_wait.filter(|w| !w.wait_release).map(|w| w.row);
+    let mut rows = Vec::new();
+    rows.push(title_bar(KEYS_PAGE));
+    let group = binds.get(at).map_or("", |b| b.section);
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(1, format!("Native keyboard & mouse: {group}"), Tone::Dim),
+            span(WHEN_AT + 6, format!("{}/{}", at + 1, len), Tone::Dim),
+        ],
+    ));
+    rows.push(rule());
+    for slot in 0..VISIBLE {
+        if top + slot >= len {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        }
+        let selected = top + slot == at;
+        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        let mut spans;
+        match binds.get(top + slot) {
+            None => {
+                spans = vec![span(LABEL_AT, "Reset all key bindings", label_tone)];
+                spans.push(span(VALUE_AT, "Enter", Tone::Dim));
+            }
+            Some(b) => {
+                let label: String = b.label.chars().take((VALUE_AT - LABEL_AT - 1) as usize).collect();
+                spans = vec![span(LABEL_AT, label, label_tone)];
+                if waiting == Some(top + slot) {
+                    spans.push(span(VALUE_AT, "[ Press key... ]", Tone::Later));
+                } else if b.keys.is_empty() {
+                    spans.push(span(VALUE_AT, "not bound", Tone::Dim));
+                } else {
+                    let keys: Vec<String> = b.keys.iter().map(|k| super::binds::cap_text(k)).collect();
+                    let text: String = keys.join(", ").chars().take((WHEN_AT - VALUE_AT - 1) as usize).collect();
+                    spans.push(span(VALUE_AT, text, Tone::Value));
+                }
+                spans.push(span(WHEN_AT, short_group(b.section), Tone::Dim));
+            }
+        }
+        rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
+    }
+    rows.push(rule());
+    let about = "Enter, then press a key or mouse button. A new key replaces the first one shown. Esc cancels, Delete unbinds, Space puts the default back.";
+    let mut about = wrap(about, (COLUMNS - 2) as usize);
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    let effect_text = match binds.get(at) {
+        Some(b) => format!("Saved to native-bindings.ini at once. Lines: {}", b.lines.join(", ")),
+        None => "Puts every line back to the file as it was before the menu first changed it.".to_owned(),
+    };
+    let mut effect = wrap(&effect_text, (COLUMNS - 2) as usize);
+    effect.resize(EFFECT_ROWS, String::new());
+    for line in effect.into_iter().take(EFFECT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Now)]));
+    }
+    let status = s.menu.note.clone().unwrap_or_else(|| format!("File: {}", crate::native::bindings_file().display()));
+    let max_status = (COLUMNS - 2) as usize;
+    let status = if status.chars().count() > max_status {
+        let tail: String = status.chars().rev().take(max_status - 3).collect::<Vec<_>>().into_iter().rev().collect();
+        format!("...{tail}")
+    } else {
+        status
+    };
+    rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
+    rows.push(rule());
+    let hints = if waiting.is_some() {
+        "Press key or mouse button   Esc cancel   Delete unbind"
+    } else {
+        "Up/Down move  Left/Right tab  Enter rebind  Space default  Esc close  F10 hide"
+    };
+    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    overlay::show(Panel { columns: COLUMNS, rows });
+}
+
 fn show_controls(s: &State) {
     let list = control_rows();
     let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
@@ -779,7 +1005,15 @@ fn show_controls(s: &State) {
     rows.push(row(
         Band::Plain,
         vec![
-            span(1, "Live Mouse & Keyboard (set in-game Controls preset to Classic).", Tone::Dim),
+            span(
+                1,
+                if crate::native::enabled() {
+                    "Native keyboard & mouse: the keys are on the Keys page."
+                } else {
+                    "Live Mouse & Keyboard (set in-game Controls preset to Classic)."
+                },
+                Tone::Dim,
+            ),
             span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
         ],
     ));
@@ -870,6 +1104,10 @@ fn show_controls(s: &State) {
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &mut State) {
     let page = s.menu.page;
+    if page == KEYS_PAGE {
+        show_keys(s);
+        return;
+    }
     let mut previous = s.menu.slider.take();
     if page == CONTROLS_PAGE {
         show_controls(s);

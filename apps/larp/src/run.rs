@@ -147,6 +147,12 @@ pub fn run(
         }
         SleepInhibitGuard
     };
+    // Native keyboard and mouse (`LARP_NATIVE_INPUT=1`), before the prompts and every other check
+    // of `larp_hle::native::enabled()`: it decides, once, whether native input is on (asked for and
+    // placed); on any failure the regular path runs. It needs the look hook (menu detection, the
+    // direct camera), so that goes in first.
+    larp_hle::mouselook::install_for(&hash, image.base());
+    crate::native_input::install(&hash, image.base());
     // On-screen button prompts (PC keyboard key caps, PlayStation, or stock Xbox):
     //   LARP_PROMPTS env var overrides; otherwise `Prompts` in `bindings.ini`
     //   (`auto` selects PC keyboard key caps whenever `bindings.ini` is active).
@@ -174,7 +180,12 @@ pub fn run(
             },
         };
         if mnk::enabled() {
-            larp_game::prompts::use_bound_keys(mnk::bound_keys());
+            // Native input: the keys its bindings file gives each action, and an icon for every key.
+            let native = crate::native_input::prompt_keys();
+            if native.is_some() {
+                larp_game::prompts::add_icons_for_every_key();
+            }
+            larp_game::prompts::use_bound_keys(native.unwrap_or_else(mnk::bound_keys));
         }
         if let Some(b) = larp_game::identify(&hash) {
             match selected {
@@ -274,9 +285,11 @@ pub fn run(
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
-    larp_hle::mouselook::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
-    larp_hle::native_actions::install_for(&hash, image.base());
+    // With native input on, it holds the input update hook and does what these actions do.
+    if !larp_hle::native::enabled() {
+        larp_hle::native_actions::install_for(&hash, image.base());
+    }
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());

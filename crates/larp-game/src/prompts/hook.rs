@@ -142,6 +142,11 @@ fn log_choice(style: Option<Style>) {
     }
 }
 
+/// Whether the icon movie the title last loaded shows key caps.
+pub fn showing_key_caps() -> bool {
+    LOGGED.load(Ordering::Relaxed) == choice_code(Some(Style::KeyCaps))
+}
+
 /// Warnings logged once each, however often their cause comes back.
 #[derive(Clone, Copy, Debug)]
 enum Warning {

@@ -422,7 +422,7 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 11] = [
+    const KEYS: [(u8, u32); 12] = [
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
@@ -434,6 +434,7 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
         (0x09, menu::NEXT_PAGE),
         (0x21, menu::PREV_PAGE),
         (0x22, menu::NEXT_PAGE),
+        (0x20, menu::RESET),
     ];
     const BUTTONS: [(u32, u32); 8] = [
         (UP, menu::UP),
@@ -1615,7 +1616,17 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let host_pad = joined_input(mode, &pads, hid_ps_pad);
+        let real_pad = host_pad;
         let (pad, keys) = menu_input(host_pad, perf_key(keys));
+        if crate::native::enabled() {
+            // Native input reads the keys itself: the settings menu and the pipeline wait
+            // hold the title's input, and a controller's buttons and sticks go in with them.
+            let blocked = mnk::MENU_OPEN.load(Ordering::Relaxed) || larp_gpu::pipeline::holding_input();
+            crate::native::set_blocked(blocked);
+            let live = (!blocked).then_some(real_pad);
+            crate::native::set_pad_buttons(live.iter().map(|p| (p.buttons, p.left_trigger, p.right_trigger)));
+            crate::native::set_pad_sticks(live.iter().map(|p| [p.left_x, p.left_y, p.right_x, p.right_y]));
+        }
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);

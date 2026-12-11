@@ -15,6 +15,7 @@ pub mod firstperson;
 mod host;
 pub mod modules;
 pub mod mouselook;
+pub mod native;
 pub mod native_actions;
 pub mod population;
 mod registry;

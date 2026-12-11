@@ -22,6 +22,7 @@
 //! at the launch by its environment variable and is in neither the file nor
 //! the menu (`larp_game::settings::Setting::at_launch`).
 
+mod binds;
 mod file;
 mod menu;
 
@@ -33,7 +34,7 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RIGHT, TOGGLE, UP, input,
     input_with_keys,
 };
 
@@ -127,6 +128,15 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// Switches the `first_person` option off, as F7 does.
+pub(crate) fn first_person_off() {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    if let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson) {
+        menu::change_to(s, o, Some(0));
+    }
+}
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
