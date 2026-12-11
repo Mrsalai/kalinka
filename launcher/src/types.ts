@@ -118,6 +118,8 @@ export interface Config {
   rememberWindowState: boolean
   paths: Paths
   launch: LaunchOptions
+  active_profile: string
+  profiles: Record<string, { launch: LaunchOptions; settings: Values }>
   theme: Theme
   language: Language
 }

@@ -23,6 +23,7 @@ import {
 } from '../render'
 import { playWhenDone, shadersReady } from '../preparation'
 import { ShaderStats } from '../shaderStats'
+import { renderProfileSelect } from '../profiles'
 import { state } from '../state'
 import { type LogLine, type ProcessKind } from '../types'
 import { esc } from '../ui'
@@ -278,6 +279,22 @@ function renderPlay(): string {
           <div class="shader-counter"><dt>${tx('Elapsed')}</dt><dd id="shader-c-elapsed">00:00</dd></div>
         </dl>
       </div>
+
+      <section class="quick-card" aria-label="${esc(t('Profiles'))}">
+        <div class="section-head">
+          <h2 class="section-title">${esc(t('Profiles'))}</h2>
+          <button type="button" class="link-btn" data-action="manage-profiles">${esc(t('Manage profiles'))}${icons.arrowRight}</button>
+        </div>
+        <div class="quick-grid">
+          <div class="quick-item">
+            <div class="quick-copy">
+              <label class="quick-label" for="play-profile">${esc(t('Settings profile'))}</label>
+              <small class="quick-hint">${esc(t('Select a profile to use its saved launcher settings the next time the game starts.'))}</small>
+            </div>
+            <div class="quick-pair">${renderProfileSelect('play-profile')}</div>
+          </div>
+        </div>
+      </section>
 
       ${!setup ? `<section class="quick-card" aria-label="${tx('Quick graphics settings')}">
         <div class="section-head">

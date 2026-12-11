@@ -13,6 +13,7 @@ mod pcsetup;
 mod platform;
 mod process;
 mod quick_play;
+mod profiles;
 mod runtimes;
 mod save_import;
 mod settings;
@@ -291,6 +292,25 @@ fn save_config(
     reply(platform::ready(&state.base).and_then(|_| config.save(&state.base)))?;
     memory.set_enabled(config.remember_window_state);
     Ok(())
+}
+
+#[tauri::command]
+fn edit_profile(
+    state: State<'_, Launcher>,
+    config: Config,
+    action: profiles::Action,
+) -> Reply<(Config, Values)> {
+    let _lock = state.settings_io.lock().unwrap();
+    if state.runner.busy() {
+        return Err("Stop the current game or shader preparation before changing profiles.".into());
+    }
+    reply(profiles::edit(&state.base, config, action))
+}
+
+#[tauri::command]
+fn export_profile(state: State<'_, Launcher>, config: Config, path: PathBuf) -> Reply<()> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(profiles::export(config, &path))
 }
 
 #[tauri::command]
@@ -705,6 +725,8 @@ fn main() {
             save_config,
             shortcut::create_desktop_shortcut,
             shortcut::remove_desktop_shortcut,
+            edit_profile,
+            export_profile,
             load_settings,
             save_settings,
             load_bindings,

@@ -2,6 +2,9 @@ import { segmentedTitleControls, titleSwitchOff } from './controls'
 import { flashSaved, setNotice, updateSyncPill } from './feedback'
 import { t } from './i18n'
 import { el, formatChoiceLabel, frameGenerationOptions, settingValue } from './render'
+import { forkDefaultProfile } from './profiles'
+import { isLaunchModified } from './render'
+import type { LaunchOptions } from './types'
 import { vendor } from './runtimePlan'
 import { state } from './state'
 import { type LinuxOptions, type Values } from './types'
@@ -26,6 +29,7 @@ type ConfigEdit = { key: 'cacheDir' | 'larpExe' | 'gameDir', value: string, game
 
 function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Promise<void>): Promise<void> {
   if (state.boot?.platform?.importPath) return Promise.reject(t('Review the previous settings before saving or playing.'))
+  if (Object.keys(state.boot.defaultLaunch).some(key => isLaunchModified(key as keyof LaunchOptions))) forkDefaultProfile()
   const snapshot = structuredClone(state.config)
   state.saveError = undefined
   state.savingCount++
@@ -72,7 +76,7 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
   return write
 }
 
-function flushSettingWrites(flashLabel?: string): Promise<void> {
+function flushSettingWrites(flashLabel?: string, requireSuccess = false): Promise<void> {
   window.clearTimeout(state.settingFlushTimer)
   state.settingFlushTimer = undefined
   const batch = { ...state.pendingSettingWrites }
@@ -81,7 +85,9 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
   state.pendingSettingWrites = {}
 
   if (!state.config.paths.dataDir) {
-    reportSaveFailure(t('Set the data folder in Settings → Folders to save settings.ini.'))
+    const message = t('Set the data folder in Settings → Folders to save settings.ini.')
+    reportSaveFailure(message)
+    if (requireSuccess) return Promise.reject(new Error(message))
     return Promise.resolve()
   }
 
@@ -90,7 +96,13 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
   const request = ++state.settingsRequest
   updateSyncPill()
   const dataDir = state.config.paths.dataDir
-  const write = state.settingsQueue.then(() => invoke<Values>('save_settings', { dataDir, changes: batch }))
+  const profileSave = Object.values(batch).some(value => value !== 'default') && forkDefaultProfile()
+    ? saveConfig()
+    : Promise.resolve()
+  const write = state.settingsQueue.then(async () => {
+    await profileSave
+    return invoke<Values>('save_settings', { dataDir, changes: batch })
+  })
   let failed = false
   state.settingsQueue = write
     .then(result => {
@@ -114,7 +126,7 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
       updateSyncPill()
       if (failed) void refreshSettings()
     })
-  return state.settingsQueue
+  return requireSuccess ? write.then(() => undefined) : state.settingsQueue
 }
 
 function saveTitleSetting(key: string, nextValue: string, label?: string, debounceMs = 0): void {

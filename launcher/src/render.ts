@@ -714,6 +714,7 @@ export {
   isFieldModified,
   isIntelGpu,
   isNvidiaGpu,
+  isLaunchModified,
   isTitleModified,
   larpRootDir,
   launchChoiceLabel,

@@ -41,6 +41,7 @@ class LauncherState {
   process: DiagnosticStatus | undefined
   starting = false
   stopping = false
+  editingProfile = false
   runtimeBusy = false
   runtimeLoading = false
   runtimeProgress: RuntimeProgress | undefined
