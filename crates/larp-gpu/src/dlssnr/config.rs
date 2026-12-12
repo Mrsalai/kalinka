@@ -7,10 +7,10 @@
 //! 2. `dlss5.ini` beside `settings.ini` (polled at most once per second via
 //!    file mtime, zero per-frame disk I/O).
 //! 3. `settings.ini` (`dlss_nr*` keys via `larp_hle::settings`).
-//! 4. Environment variables: only `LARP_DLSS_NR` (on/off),
-//!    `LARP_DLSS_NR_PATH` (DLL location) and the HDR bridge's
-//!    `LARP_DLSS_NR_HDR` / `LARP_DLSS_NR_HDR_CURVE`; all other tuning lives in
-//!    `dlss5.ini` / `F10`.
+//! 4. Environment variables: only `LARP_DLSS_NR` (on/off) and the HDR
+//!    bridge's `LARP_DLSS_NR_HDR` / `LARP_DLSS_NR_HDR_CURVE`; all other tuning
+//!    lives in `dlss5.ini` / `F10`. (`LARP_DLSS_NR_PATH`, the runtime's
+//!    folder, is handed to NGX by `crate::dlss`.)
 //! 5. Safe defaults (`enabled = false`, Preset B, Remix-recommended strengths).
 
 use std::path::{Path, PathBuf};
@@ -25,32 +25,6 @@ pub(crate) const REBUILD_DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// How often `dlss5.ini` mtime is checked for live edits.
 const INI_POLL_INTERVAL: Duration = Duration::from_secs(1);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Backend {
-    Auto,
-    Direct,
-    Ngx,
-}
-
-impl Backend {
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Self::Auto),
-            "direct" | "compat" | "opennr" => Some(Self::Direct),
-            "ngx" | "official" | "driver" => Some(Self::Ngx),
-            _ => None,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Direct => "direct",
-            Self::Ngx => "ngx",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preset {
@@ -259,9 +233,6 @@ impl MvecMode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub enabled: bool,
-    pub backend: Backend,
-    pub dll_path: Option<PathBuf>,
-    pub allow_unverified: bool,
     pub preset: Preset,
     pub style: Style,
     pub intensity: f32,
@@ -301,9 +272,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             enabled: false,
-            backend: Backend::Auto,
-            dll_path: None,
-            allow_unverified: false,
             preset: Preset::B,
             // Safe colour defaults: `natural`, no local tone mapping and a 60% mix
             // keep the title's grade (the model's `default` style with local tone
@@ -410,12 +378,6 @@ impl Config {
         if let Some(v) = get("LARP_DLSS_NR").and_then(|s| parse_bool(&s)) {
             self.enabled = v;
         }
-        if let Some(v) = get("LARP_DLSS_NR_PATH")
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-        {
-            self.dll_path = Some(PathBuf::from(v));
-        }
         if let Some(v) = get("LARP_DLSS_NR_HDR").and_then(|s| parse_bool(&s)) {
             self.hdr_bridge = v;
         }
@@ -446,32 +408,13 @@ impl Config {
             };
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
-            if val.is_empty()
-                || val.eq_ignore_ascii_case("default")
-                    && matches!(key.as_str(), "dll_path" | "control_mask_rgb")
-            {
+            if val.is_empty() || val.eq_ignore_ascii_case("default") && key == "control_mask_rgb" {
                 continue;
             }
             match key.as_str() {
                 "enabled" => {
                     if let Some(b) = parse_bool(val) {
                         self.enabled = b;
-                    }
-                }
-                "backend" => {
-                    if let Some(b) = Backend::parse(val) {
-                        self.backend = b;
-                    }
-                }
-                "dll_path" => {
-                    let trimmed = val.trim_matches('"');
-                    if !trimmed.is_empty() {
-                        self.dll_path = Some(PathBuf::from(trimmed));
-                    }
-                }
-                "allow_unverified" => {
-                    if let Some(b) = parse_bool(val) {
-                        self.allow_unverified = b;
                     }
                 }
                 "preset" => {
@@ -715,9 +658,6 @@ pub(crate) const INI_TEMPLATE: &str = "\
 
 [dlss5]
 # enabled = off
-# backend = auto             # auto | direct (RTX 40/30/20 openNR) | ngx (RTX 50 official)
-# dll_path =                 # optional explicit path to nvngx_dlssnr.dll
-# allow_unverified = off     # allow non-golden SHA-256 nvngx_dlssnr.dll builds
 
 # Model & Quality (create-time; debounced 250ms rebuild)
 # preset = B                 # B (fast 310.9.16 lightweight) | A (main) | default
@@ -1111,7 +1051,7 @@ mod tests {
     }
 
     #[test]
-    fn env_sets_only_switch_and_path_and_ini_covers_all_tuning_knobs() {
+    fn env_sets_only_the_switch_and_ini_covers_all_tuning_knobs() {
         let mut cfg = Config::default();
         assert!(!cfg.enabled);
         assert_eq!(cfg.preset, Preset::B);
@@ -1121,21 +1061,17 @@ mod tests {
         assert!((cfg.mix_amount - 0.6).abs() < 1e-6);
         assert!((cfg.local_structure - 0.8).abs() < 1e-6);
 
-        // Only the switch and the DLL path come from the environment; tuning
-        // names are ignored so dlss5.ini / F10 stay the one place to tune.
+        // Only the switch comes from the environment; tuning names are
+        // ignored so dlss5.ini / F10 stay the one place to tune.
         cfg.apply_env_with(|k| match k {
             "LARP_DLSS_NR" => Some("1".into()),
-            "LARP_DLSS_NR_PATH" => Some(r"C:\nr\nvngx_dlssnr.dll".into()),
             "LARP_DLSS_NR_PRESET" => Some("A".into()),
             "LARP_DLSS_NR_STYLE" => Some("cinematic".into()),
-            "LARP_DLSS_NR_ALLOW_UNVERIFIED" => Some("1".into()),
             _ => None,
         });
         assert!(cfg.enabled);
-        assert_eq!(cfg.dll_path, Some(PathBuf::from(r"C:\nr\nvngx_dlssnr.dll")));
         assert_eq!(cfg.preset, Preset::B);
         assert_eq!(cfg.style, Style::Natural);
-        assert!(!cfg.allow_unverified);
 
         let (rebuild, reset) = cfg.apply_ini_text(
             "

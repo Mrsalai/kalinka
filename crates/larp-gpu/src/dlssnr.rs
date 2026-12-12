@@ -47,19 +47,13 @@ use crate::host::{Host, transition};
 use self::config::{
     BlendMode, BuildKey, ColorFormat, Config, DepthMode, MaskBlend, MvecMode, Preset, Style,
 };
-use self::runtime::{DiscoveredDll, Runtime};
+use self::runtime::Runtime;
 
 const FAILURES_TO_DISABLE: u32 = 3;
 
-/// Startup readiness discovered by [`prepare`].
-struct Prepared {
-    dll: Option<DiscoveredDll>,
-    summary: String,
-}
-
-static PREPARED: OnceLock<Prepared> = OnceLock::new();
-/// True once [`prepare`] confirms either official NGX Feature 18 or a usable
-/// `nvngx_dlssnr.dll` exists on disk.
+/// What [`prepare`] found, for the settings menu.
+static PREPARED: OnceLock<String> = OnceLock::new();
+/// True once [`prepare`] confirms NGX offers Feature 18.
 static READY: AtomicBool = AtomicBool::new(false);
 /// Circuit-breaker flag (set after `FAILURES_TO_DISABLE` consecutive evaluate
 /// failures; cleared when the user toggles DLSS 5 off->on or sets `force_rebuild`).
@@ -68,67 +62,26 @@ static TRIPPED: AtomicBool = AtomicBool::new(false);
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 
-/// Called once at startup after `crate::dlss::prepare()`. Never downloads any
-/// binary, never calls `LoadLibraryExW`, and allocates no GPU resources until
-/// the user explicitly enables DLSS 5.
-pub fn prepare(data_dir: Option<&Path>) -> String {
-    let cfg = config::store().snapshot();
-    let official_available = runtime::probe_official_ngx().unwrap_or(false);
-    let dll = runtime::discover_dll(cfg.dll_path.as_deref(), data_dir).and_then(|path| {
-        match runtime::inspect_dll(&path) {
-            Ok(info) => Some(info),
-            Err(why) => {
-                tracing::warn!("dlssnr: {why}");
-                None
-            }
-        }
-    });
-
-    let usable = official_available || dll.is_some();
-    READY.store(usable, Ordering::Relaxed);
-
-    let summary = match (official_available, &dll) {
-        (true, _) => "ready (official driver NGX Feature 18)".to_owned(),
-        (false, Some(info))
-            if info.build == runtime::KnownBuild::Unknown && !cfg.allow_unverified =>
-        {
+/// Called once at startup after `crate::dlss::prepare()`: asks the driver's
+/// NGX whether it offers Feature 18. Never downloads or loads
+/// `nvngx_dlssnr.dll` itself, and allocates no GPU resources until the user
+/// enables DLSS 5; the runtime's signature is checked then
+/// ([`Runtime::open`]), so startup does not read the file.
+pub fn prepare() -> String {
+    let (ready, summary) = match runtime::probe_official_ngx() {
+        Ok(true) => (true, "ready (driver NGX Feature 18)".to_owned()),
+        Ok(false) => (
+            false,
             format!(
-                "refused by default (unverified SHA-256 {}… at {}; set allow_unverified=on in dlss5.ini to allow)",
-                &info.sha256[..12],
-                info.path.display()
-            )
-        }
-        (false, Some(info)) => format!(
-            "ready (direct compat: {}, SHA-256 {}…, {})",
-            info.build.label(),
-            &info.sha256[..12],
-            info.path.display()
+                "unavailable (NGX does not offer Feature 18: it needs NVIDIA's signed {} 310.9.16 beside vodka.exe, in LARP_DLSS_PATH or in LARP_DLSS_NR_PATH, and a GPU the driver offers it on)",
+                runtime::RUNTIME_DLL
+            ),
         ),
-        (false, None) => {
-            let hint = data_dir
-                .map(|d| {
-                    d.join("runtime")
-                        .join("nvngx_dlssnr.dll")
-                        .display()
-                        .to_string()
-                })
-                .unwrap_or_else(|| "LarpData\\runtime\\nvngx_dlssnr.dll".to_owned());
-            format!(
-                "unavailable (place openNR 310.9.16 nvngx_dlssnr.dll at {hint} or set LARP_DLSS_NR_PATH)"
-            )
-        }
+        Err(why) => (false, format!("unavailable ({why})")),
     };
-
-    tracing::info!(
-        official_available,
-        dll = dll.as_ref().map(|d| d.path.display().to_string()),
-        sha256 = dll.as_ref().map(|d| d.sha256.as_str()),
-        "dlssnr: {summary}"
-    );
-    let _ = PREPARED.set(Prepared {
-        dll,
-        summary: summary.clone(),
-    });
+    READY.store(ready, Ordering::Relaxed);
+    tracing::info!("dlssnr: {summary}");
+    let _ = PREPARED.set(summary.clone());
     summary
 }
 
@@ -287,10 +240,10 @@ pub fn status() -> String {
         return "DLSS 5: not initialized".to_owned();
     };
     if !READY.load(Ordering::Relaxed) {
-        return format!("DLSS 5: {}", prep.summary);
+        return format!("DLSS 5: {prep}");
     }
     if !cfg.enabled {
-        return format!("DLSS 5 off — {} (F11 toggles live)", prep.summary);
+        return format!("DLSS 5 off — {prep} (F11 toggles live)");
     }
     let gpu = timing::eval_ms()
         .map(|ms| format!(", {ms:.2} ms GPU"))
@@ -699,10 +652,9 @@ pub(crate) fn apply(
     });
 
     if session.runtime.is_none() {
-        let discovered = PREPARED.get().and_then(|p| p.dll.as_ref());
-        match Runtime::open(&cfg, discovered) {
+        match Runtime::open() {
             Ok(rt) => {
-                tracing::info!(backend = %rt.summary(), "dlssnr: runtime initialized");
+                tracing::info!(runtime = %rt.summary(), "dlssnr: runtime initialized");
                 session.runtime = Some(Arc::new(rt));
             }
             Err(why) => {
