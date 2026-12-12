@@ -505,6 +505,8 @@ SoftTriggers = T
 SoftTriggersAuto = 1
 # LeanCars = 0 leans on two-wheelers only: in a car or boat the lean keys press their pad buttons
 LeanCars = 1
+# FollowPadLayout = 0 presses the bound pad buttons as written, whatever controller layout the game uses
+FollowPadLayout = 1
 BikeBoost = Mouse2
 MoveUp = W
 MoveDown = S
@@ -618,6 +620,9 @@ struct Bindings {
     /// `LeanCars = 0`: lean on two-wheelers only; in a car or boat the lean
     /// keys keep their pad buttons and the left stick stays level.
     lean_cars: bool,
+    /// `FollowPadLayout = 0`: keys press the bound pad buttons literally, not
+    /// the action those buttons do on the stock layout.
+    follow_pad_layout: bool,
     /// LT/RT holds and their top-row decrease/increase keys. Zero means unavailable.
     light_triggers: [u8; 2],
     trigger_trim: [[u8; 2]; 2],
@@ -951,6 +956,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         soft_triggers: b'T',
         soft_auto: true,
         lean_cars: true,
+        follow_pad_layout: true,
         bike_boost: 2,
         light_triggers: [0; 2],
         trigger_trim: [[0; 2]; 2],
@@ -1133,6 +1139,10 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         }
         if out.eq_ignore_ascii_case("SoftTriggers") || out.eq_ignore_ascii_case("soft_triggers") {
             b.soft_triggers = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            continue;
+        }
+        if out.eq_ignore_ascii_case("FollowPadLayout") || out.eq_ignore_ascii_case("follow_pad_layout") {
+            b.follow_pad_layout = flag(input).ok_or_else(err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("LeanCars") || out.eq_ignore_ascii_case("lean_cars") {
@@ -2952,12 +2962,15 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     m.triggers.step(now, mode, [aiming, b.axes[1].iter().copied().any(&held)], mode.trim(b, held));
     let on_foot = foot_gameplay && !any_cinematic && !minigame_override && !analog;
     let mut gameplay_controls = GameplayControls::default();
+    // `FollowPadLayout = 0`: bindings.ini names the pad buttons literally,
+    // whatever controller layout the game is set to (as before 0.7.0).
+    let follow = |layout: PadLayout| if b.follow_pad_layout { layout } else { PadLayout::default() };
     if on_foot {
-        gameplay_controls.layout = crate::native_actions::pad_layout(Seat::None);
+        gameplay_controls.layout = follow(crate::native_actions::pad_layout(Seat::None));
         gameplay_controls.shoulder_bound = crate::native_actions::shoulder_bound();
         gameplay_controls.sprint_tap_release = sprint_tap_release && !unlocked && !positional_stick;
     } else if in_world && driving && !radial_wheel && !quick_nav && !any_cinematic {
-        gameplay_controls.layout = crate::native_actions::pad_layout(seat);
+        gameplay_controls.layout = follow(crate::native_actions::pad_layout(seat));
     }
     // Select pre-rendered keyboard labels for these routes. Menus, the
     // quick-nav overlay, aircraft, F5 and physical pads retain their own icons.
@@ -3659,6 +3672,11 @@ mod tests {
         assert_ne!(car.buttons & LEFT_STICK, 0);
         assert_ne!(car.buttons & DOWN, 0);
         assert_eq!(car.left_y, 0.0);
+    }
+    #[test]
+    fn follow_pad_layout_defaults_on_and_reads_off() {
+        assert!(parse(&with_default_keys("")).unwrap().follow_pad_layout);
+        assert!(!parse(&with_default_keys("FollowPadLayout = 0\n")).unwrap().follow_pad_layout);
     }
     #[test]
     fn bracket_steps_round_trip_at_low_sensitivity() {
