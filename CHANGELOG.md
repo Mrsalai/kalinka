@@ -28,7 +28,7 @@
 - Restored the [car glass shader](https://github.com/VGLALALA/vodka-rdna/pull/27) on selected RX 6000 and 7000 cards. It stays off by default on RX 9000 and unrecognized Radeon cards. Radeon texture remapping now waits for outstanding GPU copies.
 - Added a [Radeon shader compiler safeguard](https://github.com/VGLALALA/vodka-rdna/commit/bbd26617eb06106b210224801d970312bcc14ff9) from iceboerg00 and vodka-rdna. On native Windows, certain read faults in `amdxc64.dll` during shader preparation or play now return a pipeline creation error. Affected effects may still be missing.
 - Added experimental [Linux command-line support](linux/README.md) through Proton with umu or Wine with vkd3d-proton. A compute test passed on integrated Radeon graphics under Windows. Gameplay on Linux and Radeon still needs testing.
-- CPU shader translations will rebuild once. Keep your existing cache so unaffected driver pipelines can be reused.
+- CPU shader translations will rebuild once. Keep your existing cache so unaffected driver pipelines can be reused. On older CPUs the first run can take over an hour. One Xeon E5-2630 v3 system took about 100 minutes for roughly 79,000 pipelines and started quickly on later runs ([#1196](https://github.com/skuza-oss/vodka/issues/1196)).
 
 ### Stability and controls
 - Correct the allocation of local ray-traced shadow samples and the handling of shadow masks on GPUs that process 32 lanes at a time. These changes target grainy columns and square blocks in shadows.
