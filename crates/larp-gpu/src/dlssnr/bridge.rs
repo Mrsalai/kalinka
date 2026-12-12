@@ -20,6 +20,11 @@
 //! put the HDR picture's highlights about where the game's own SDR picture
 //! has them, so NR gets sunlit areas with their contrast rather than squeezed
 //! next to SDR white (where it can add little and its change came back faded).
+//! The shoulder scales all three channels by the brightest one's factor
+//! ([`DEFAULT_MAX_RGB`]), so NR gets bright colours with the HDR picture's
+//! channel ratios. Per channel, sunlit skin reached NR paler than in HDR, NR
+//! added colour back as it does in SDR, and that came back on top of the
+//! HDR picture's own colour: the skin turned red.
 //!
 //! This file is the Rust copy of the HLSL for the tests. Keep both in step:
 //! the constants below appear verbatim in `shaders.rs` `SOURCE`
@@ -46,6 +51,12 @@ pub(crate) const SDR_GAMMA: f32 = 2.2;
 pub(crate) const DEFAULT_PAPER_WHITE: f32 = 180.0;
 /// `hdr_bridge_knee`: linear (x the bridge's paper white) below this, the tone map is the identity.
 pub(crate) const DEFAULT_KNEE: f32 = 0.3;
+/// `hdr_bridge_curve = maxrgb` by default. Measured in game (daylight dock, 1,650-nit display):
+/// per channel, sunlit skin of (254, 110, 57) nits reached NR with its red-to-green ratio at
+/// 0.62x the HDR picture's, NR made it redder as it does with the game's SDR picture, and the
+/// skin came back at about twice its red-to-green ratio. With the max-RGB shoulder it kept its
+/// ratio (within the frame-to-frame noise) and highlights took as much of NR's detail.
+pub(crate) const DEFAULT_MAX_RGB: bool = true;
 /// The knee is kept inside this range (the shoulder needs room above it, and below it the
 /// tangent's bound `3 - 2 x knee` grows).
 pub(crate) const KNEE_RANGE: (f32, f32) = (0.1, 0.9);
@@ -83,8 +94,9 @@ pub(crate) struct Params {
     /// all from `fade_hi` up; with the fade off, both are out of reach.
     pub fade_lo: f32,
     pub fade_hi: f32,
-    /// `hdr_bridge_curve = maxrgb`: the shoulder scales the three channels by the
-    /// largest one's curve, so the channel ratios (saturation) are the same in SDR and HDR.
+    /// `hdr_bridge_curve = maxrgb` ([`DEFAULT_MAX_RGB`]): the shoulder scales the three
+    /// channels by the largest one's curve, so the channel ratios (saturation) are the same in
+    /// SDR and HDR. [`Params::new`] leaves it off (per channel), as the first version was.
     pub max_rgb: bool,
 }
 
@@ -294,7 +306,17 @@ mod tests {
     }
 
     fn defaults(max_nits: f32) -> Params {
-        Params::new(DEFAULT_PAPER_WHITE, DEFAULT_KNEE, None, max_nits)
+        Params {
+            max_rgb: DEFAULT_MAX_RGB,
+            ..Params::new(DEFAULT_PAPER_WHITE, DEFAULT_KNEE, None, max_nits)
+        }
+    }
+
+    fn per_channel(p: Params) -> Params {
+        Params {
+            max_rgb: false,
+            ..p
+        }
     }
 
     /// The first version's shape and the defaults, for what holds for any.
@@ -654,15 +676,39 @@ mod tests {
         // The per-channel shoulder is what amplifies it (the cause of the oversaturated picture)...
         let g = saturation_gain(&first(203.0, 450.0), 0.9);
         assert!(g > 1.3, "first version per channel at 0.9: x{g}");
-        // ...much less with the defaults' lower, longer shoulder.
+        // ...less with the defaults' lower, longer shoulder (but see the next test).
         for max_nits in [450.0, 1650.0] {
             for scale in [0.5, 0.8, 0.9, 1.0, 1.5, 2.0] {
-                let g = saturation_gain(&defaults(max_nits), scale);
+                let g = saturation_gain(&per_channel(defaults(max_nits)), scale);
                 assert!(
                     g < 1.2,
                     "defaults ({max_nits}) per channel at {scale}: x{g}"
                 );
             }
+        }
+    }
+
+    /// The default copy gives NR bright colours with the HDR picture's channel ratios. Sunlit
+    /// skin as measured in the game's HDR picture: per channel it reaches NR with about 0.6x
+    /// its red-to-green ratio (pale), and in game NR then made it redder.
+    #[test]
+    fn hdr_bridge_default_copy_keeps_bright_colours() {
+        let skin = [254.0, 110.0, 57.0];
+        let hdr_rg = skin[0] / skin[1];
+        let orig = mul(&BT709_TO_2020, skin).map(nits_to_pq);
+        let rg = |p: &Params| {
+            let lin = sdr_from_pq(orig, p).map(|c| c.powf(SDR_GAMMA));
+            lin[0] / lin[1] / hdr_rg
+        };
+        for max_nits in [1000.0, 1650.0, 4000.0] {
+            let p = defaults(max_nits);
+            assert!(
+                (rg(&p) - 1.0).abs() < 0.01,
+                "max {max_nits}: red/green x{}",
+                rg(&p)
+            );
+            let ch = rg(&per_channel(p));
+            assert!(ch < 0.7, "max {max_nits} per channel: red/green x{ch}");
         }
     }
 

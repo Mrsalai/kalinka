@@ -282,7 +282,7 @@ pub struct Config {
     pub control_mask_rgb: Option<[f32; 3]>,
     /// HDR bridge (`LARP_DLSS_NR_HDR`, `hdr_bridge`): with an HDR10 picture, NR works on a tone mapped SDR copy.
     pub hdr_bridge: bool,
-    /// `LARP_DLSS_NR_HDR_CURVE`, `hdr_bridge_curve`: `channel` (default) or `maxrgb`.
+    /// `LARP_DLSS_NR_HDR_CURVE`, `hdr_bridge_curve`: `maxrgb` (default) or `channel`.
     pub hdr_bridge_max_rgb: bool,
     /// `hdr_bridge_white`: the bridge's paper white in nits; `None` (`paper`) follows
     /// `LARP_HDR_PAPER_WHITE`, as the first version did.
@@ -326,7 +326,7 @@ impl Default for Config {
             hud_delta_gain: 64.0,
             control_mask_rgb: None,
             hdr_bridge: false,
-            hdr_bridge_max_rgb: false,
+            hdr_bridge_max_rgb: super::bridge::DEFAULT_MAX_RGB,
             hdr_bridge_white: Some(super::bridge::DEFAULT_PAPER_WHITE),
             hdr_bridge_knee: super::bridge::DEFAULT_KNEE,
             hdr_bridge_fade: None,
@@ -749,14 +749,15 @@ pub(crate) const INI_TEMPLATE: &str = "\
 # HDR10 (LARP_HDR=1)
 # hdr_bridge = off           # on: NR gets a tone mapped SDR copy of the PQ picture and only its change
 #                            # comes back (in linear light); off: as before
-# hdr_bridge_curve = channel # maxrgb: the shoulder keeps the colour ratios (NR's saturation change
-#                            # is not amplified in bright areas); channel: per channel, as before
+# hdr_bridge_curve = maxrgb  # maxrgb: the shoulder scales the three channels together, so NR gets
+#                            # bright colours as the HDR picture has them; channel: per channel
+#                            # (bright colours reach NR paler, and sunlit skin can come back red)
 # hdr_bridge_white = 180     # nits the SDR copy is built around (80..1000), or paper (LARP_HDR_PAPER_WHITE);
 #                            # 180 with knee 0.3 puts highlights about where the game's SDR picture has them
 # hdr_bridge_knee = 0.30     # 0.10..0.90 x that white: the tone map's shoulder starts here
 # hdr_bridge_fade = off      # off, or from-to x that white (e.g. 1-2): NR's change fades out over it,
 #                            # so brighter areas keep the game's own look
-#                            # (the first version: white = paper, knee = 0.75, fade = 1-2)
+#                            # (the first version: curve = channel, white = paper, knee = 0.75, fade = 1-2)
 
 # One-shot debug triggers (set to 1 and save to trigger once)
 # force_rebuild = 0
@@ -1100,12 +1101,12 @@ mod tests {
         assert_eq!(changes(&a, &a), "");
         let hdr = Config {
             hdr_bridge: true,
-            hdr_bridge_max_rgb: true,
+            hdr_bridge_max_rgb: false,
             ..a.clone()
         };
         assert_eq!(
             changes(&a, &hdr),
-            "hdr_bridge false -> true, hdr_bridge_curve channel -> maxrgb"
+            "hdr_bridge false -> true, hdr_bridge_curve maxrgb -> channel"
         );
     }
 
@@ -1181,29 +1182,29 @@ mod tests {
     }
 
     #[test]
-    fn hdr_bridge_curve_parses_and_is_per_channel_by_default() {
-        assert!(!Config::default().hdr_bridge_max_rgb);
+    fn hdr_bridge_curve_parses_and_is_max_rgb_by_default() {
+        assert!(Config::default().hdr_bridge_max_rgb);
         let mut cfg = Config::default();
-        cfg.apply_env_with(|k| (k == "LARP_DLSS_NR_HDR_CURVE").then(|| "MaxRGB".into()));
-        assert!(cfg.hdr_bridge_max_rgb);
+        cfg.apply_env_with(|k| (k == "LARP_DLSS_NR_HDR_CURVE").then(|| "Channel".into()));
+        assert!(!cfg.hdr_bridge_max_rgb);
         cfg.apply_env_with(|k| (k == "LARP_DLSS_NR_HDR_CURVE").then(|| "bogus".into()));
         assert!(
-            cfg.hdr_bridge_max_rgb,
+            !cfg.hdr_bridge_max_rgb,
             "an unreadable value leaves it as it was"
         );
-        cfg.apply_ini_text("[dlss5]\nhdr_bridge_curve = channel\n");
-        assert!(!cfg.hdr_bridge_max_rgb);
-        let on = Config {
-            hdr_bridge_max_rgb: true,
+        cfg.apply_ini_text("[dlss5]\nhdr_bridge_curve = maxrgb\n");
+        assert!(cfg.hdr_bridge_max_rgb);
+        let per_channel = Config {
+            hdr_bridge_max_rgb: false,
             ..Config::default()
         };
-        assert!(on.eval_changed(&Config::default()));
-        assert_eq!(on.build_key(), Config::default().build_key());
-        assert!(INI_TEMPLATE.contains("# hdr_bridge_curve = channel"));
+        assert!(per_channel.eval_changed(&Config::default()));
+        assert_eq!(per_channel.build_key(), Config::default().build_key());
+        assert!(INI_TEMPLATE.contains("# hdr_bridge_curve = maxrgb"));
     }
 
     #[test]
-    fn hdr_bridge_shape_keys_parse_live_and_the_first_version_is_one_setting_away() {
+    fn hdr_bridge_shape_keys_parse_live_and_the_first_version_is_four_settings_away() {
         let d = Config::default();
         assert_eq!(
             d.hdr_bridge_white,
@@ -1212,9 +1213,10 @@ mod tests {
         assert_eq!(d.hdr_bridge_fade, None);
         let mut cfg = d.clone();
         let (rebuild, _) = cfg.apply_ini_text(
-            "[dlss5]\nhdr_bridge_white = paper\nhdr_bridge_knee = 0.75\nhdr_bridge_fade = 1-2\n",
+            "[dlss5]\nhdr_bridge_curve = channel\nhdr_bridge_white = paper\nhdr_bridge_knee = 0.75\nhdr_bridge_fade = 1-2\n",
         );
         assert!(!rebuild, "no NGX rebuild: the bridge reads them each frame");
+        assert!(!cfg.hdr_bridge_max_rgb);
         assert_eq!(cfg.hdr_bridge_white, None);
         assert!((cfg.hdr_bridge_knee - 0.75).abs() < 1e-6);
         assert_eq!(cfg.hdr_bridge_fade, Some((1.0, 2.0)));
@@ -1225,7 +1227,7 @@ mod tests {
         );
         assert_eq!(
             changes(&d, &cfg),
-            "hdr_bridge_white 180 -> paper, hdr_bridge_knee 0.30 -> 0.75, hdr_bridge_fade off -> 1.00-2.00"
+            "hdr_bridge_curve maxrgb -> channel, hdr_bridge_white 180 -> paper, hdr_bridge_knee 0.30 -> 0.75, hdr_bridge_fade off -> 1.00-2.00"
         );
         // The fade only changes what comes back, not NR's input.
         let faded = Config {
