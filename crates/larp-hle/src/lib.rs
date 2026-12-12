@@ -13,6 +13,7 @@
 
 pub mod discord;
 pub mod firstperson;
+pub mod fov;
 mod host;
 pub mod modules;
 pub mod mouselook;
