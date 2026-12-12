@@ -416,10 +416,59 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// View + Menu (Create + Options), or View + both shoulders (#500).
+/// Check each controller before merging. Keep the buttons of a shortcut out
+/// of the title until each is released, even when the menu has just closed.
+#[derive(Default)]
+struct MenuShortcuts {
+    host: [u32; PADS],
+    native: u32,
+    native_id: Option<u64>,
+}
+
+impl MenuShortcuts {
+    fn consume(mask: &mut u32, pad: &mut Option<PadState>) -> bool {
+        let Some(pad) = pad else {
+            *mask = 0;
+            return false;
+        };
+        *mask &= pad.buttons;
+        let mut toggle = false;
+        for chord in [VIEW | MENU, VIEW | LEFT_SHOULDER | RIGHT_SHOULDER] {
+            if pad.buttons & chord == chord {
+                *mask |= chord;
+                toggle = true;
+            }
+        }
+        pad.buttons &= !*mask;
+        toggle
+    }
+
+    fn sample(
+        &mut self,
+        mode: playstation::Mode,
+        pads: &mut [Option<PadState>; PADS],
+        report: Option<(u64, PadState)>,
+    ) -> (PadState, bool) {
+        let mut toggle = false;
+        for (mask, pad) in self.host.iter_mut().zip(pads.iter_mut()) {
+            toggle |= Self::consume(mask, pad);
+        }
+        let id = report.map(|(id, _)| id);
+        if self.native_id != id {
+            self.native_id = id;
+            self.native = 0;
+        }
+        let mut hid = report.map(|(_, pad)| pad);
+        toggle |= Self::consume(&mut self.native, &mut hid);
+        (joined_input(mode, pads, hid), toggle)
+    }
+}
+
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads (joined) and keyboard. While the menu takes the
 /// input the title gets a pad at rest and no keys.
-fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
+fn menu_input(pad: PadState, mut keys: Vec<KeyState>, toggle: bool) -> (PadState, Vec<KeyState>) {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 11] = [
@@ -456,7 +505,10 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
             held |= action;
         }
     }
-    let anything = !keys.is_empty() || pad.pressed();
+    if toggle {
+        held |= menu::TOGGLE;
+    }
+    let anything = toggle || !keys.is_empty() || pad.pressed();
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let taken = menu::input_with_keys(held, anything, &raw_vks);
     // Keep the layer's F7 and F10 out of the title even after the release timeout.
@@ -806,6 +858,66 @@ mod auto_hid_tests {
 
     fn pad(buttons: u32) -> PadState {
         PadState { buttons, ..Default::default() }
+    }
+
+    #[test]
+    fn a_menu_shortcut_cannot_be_split_across_controllers() {
+        let mut shortcuts = MenuShortcuts::default();
+        for other in [MENU, LEFT_SHOULDER | RIGHT_SHOULDER] {
+            let mut pads = [None; PADS];
+            pads[0] = Some(pad(VIEW));
+            pads[1] = Some(pad(other));
+            let ordinary = (pad(VIEW | other), false);
+            assert_eq!(shortcuts.sample(Mode::Off, &mut pads, None), ordinary);
+            pads[1] = None;
+            assert_eq!(shortcuts.sample(Mode::Auto, &mut pads, Some((1, pad(other)))), ordinary);
+        }
+    }
+
+    #[test]
+    fn menu_shortcuts_hide_held_buttons_and_partial_releases_on_each_input_path() {
+        for mode in [Mode::Off, Mode::Native, Mode::Auto] {
+            for other in [MENU, LEFT_SHOULDER | RIGHT_SHOULDER] {
+                let mut shortcuts = MenuShortcuts::default();
+                let mut sample = |buttons| {
+                    let mut pads = [None; PADS];
+                    let hid = if mode == Mode::Off {
+                        pads[PADS - 1] = Some(pad(buttons));
+                        None
+                    } else {
+                        Some((1, pad(buttons)))
+                    };
+                    shortcuts.sample(mode, &mut pads, hid)
+                };
+                assert_eq!(sample(VIEW | other), (pad(0), true));
+                assert_eq!(sample(VIEW | other), (pad(0), true));
+                assert_eq!(sample(VIEW | A), (pad(A), false));
+                assert_eq!(sample(0), (pad(0), false));
+                assert_eq!(sample(VIEW), (pad(VIEW), false));
+                assert_eq!(sample(VIEW | other), (pad(0), true));
+                assert_eq!(sample(other), (pad(0), false));
+                assert_eq!(sample(0), (pad(0), false));
+                assert_eq!(sample(other), (pad(other), false));
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_controller_does_not_inherit_the_previous_shortcut() {
+        let mut shortcuts = MenuShortcuts::default();
+        let mut pads = [None; PADS];
+        pads[0] = Some(pad(MENU | VIEW));
+        assert!(shortcuts.sample(Mode::Off, &mut pads, None).1);
+        pads[0] = None;
+        shortcuts.sample(Mode::Off, &mut pads, None);
+        pads[0] = Some(pad(MENU));
+        assert_eq!(shortcuts.sample(Mode::Off, &mut pads, None), (pad(MENU), false));
+        pads[0] = None;
+        let mut native = |id, buttons| {
+            shortcuts.sample(Mode::Native, &mut pads, Some((id, pad(buttons))))
+        };
+        assert_eq!(native(10, VIEW | MENU), (pad(0), true));
+        assert_eq!(native(11, VIEW), (pad(VIEW), false));
     }
 
     fn poll(auto: &mut AutoHid, host: Option<PadState>, hid: Option<(u64, PadState)>) -> Option<PadState> {
@@ -1523,13 +1635,14 @@ impl Hub {
         larp_gpu::queue::on_present(stats::presented);
         let mut auto = AutoHid::default();
         let mut reports = Vec::new();
-        hub.poll(&mut auto, &mut reports);
+        let mut shortcuts = MenuShortcuts::default();
+        hub.poll(&mut auto, &mut reports, &mut shortcuts);
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
             loop {
                 std::thread::sleep(POLL);
-                hub.poll(&mut auto, &mut reports);
+                hub.poll(&mut auto, &mut reports, &mut shortcuts);
             }
         });
         std::thread::spawn(move || {
@@ -1572,7 +1685,12 @@ impl Hub {
     }
 
     /// Reads the host once; device callbacks run on the calling thread.
-    fn poll(&self, auto: &mut AutoHid, reports: &mut Vec<(u64, PadState)>) {
+    fn poll(
+        &self,
+        auto: &mut AutoHid,
+        reports: &mut Vec<(u64, PadState)>,
+        shortcuts: &mut MenuShortcuts,
+    ) {
         stats::poll_begins();
         let mode = playstation::mode();
         let (mut pads, ps_slots, keys, scripted) = {
@@ -1615,8 +1733,8 @@ impl Hub {
         stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let host_pad = joined_input(mode, &pads, hid_ps_pad);
-        let (pad, keys) = menu_input(host_pad, perf_key(keys));
+        let (host_pad, toggle) = shortcuts.sample(mode, &mut pads, reports.first().copied());
+        let (pad, keys) = menu_input(host_pad, perf_key(keys), toggle);
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);
