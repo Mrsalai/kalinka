@@ -1608,9 +1608,106 @@ static SL_EACH: AtomicU32 = AtomicU32::new(0);
 static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 
+/// Presents DLSS-G stays off for after it went off for a frame (a menu, a
+/// frame without inputs): each switch costs presents (Streamline's present
+/// thread and the title's meet: "Couldn't lock the mutex on sync present",
+/// "Out of order frame", each "will skip the present"), so it is not switched
+/// back at the very next frame.
+const SL_OFF_HOLD: u32 = 8;
+/// Presents DLSS-G stays off for after the frame's sizes changed (the render
+/// size at a title's frame reset, the motion vectors', the window's): its
+/// frames in flight are of the sizes before.
+const SL_RESIZE_HOLD: u32 = 30;
+/// Without a present Streamline made for this long, the picture stands still.
+const SL_STALL_AFTER: Duration = Duration::from_secs(2);
+
+/// Presents DLSS-G is still held off for.
+static SL_HOLD: AtomicU32 = AtomicU32::new(0);
+/// Render, motion-vector and window size of the last frame given to DLSS-G.
+static SL_SIZES: Mutex<Option<[[u32; 2]; 3]>> = Mutex::new(None);
+/// DLSS-G was switched off for a picture that stood still, until frame
+/// generation is asked for anew (off and on in the menu).
+static SL_STALLED: AtomicBool = AtomicBool::new(false);
+/// When it was, and how often in this run: it is tried again
+/// [`SL_STALL_RETRY`] later, [`SL_STALL_TRIES`] times at most.
+static SL_STALLED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+static SL_STALLS: AtomicU32 = AtomicU32::new(0);
+const SL_STALL_RETRY: Duration = Duration::from_secs(30);
+const SL_STALL_TRIES: u32 = 3;
+/// When the render or motion vector size last changed (a title with a
+/// dynamic render size changes it all the time).
+static SL_SIZED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// Since when every present of the title's had one Streamline skipped, and
+/// since when DLSS-G said it presented nothing.
+static SL_SKIPPING: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+static SL_SHOWS_NONE: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+/// And for at least this many presents in a row: one hitch between two bad
+/// presents is not a picture that stands still.
+const SL_STALL_PRESENTS: u32 = 8;
+/// Streamline's count of skipped presents at the title's last present.
+static SL_SKIPPED_SEEN: AtomicU64 = AtomicU64::new(0);
+/// The Reflex frame of the last present given to Streamline, and presents
+/// whose frame was not above it.
+static SL_LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+static SL_OUT_OF_ORDER: AtomicU64 = AtomicU64::new(0);
+
+/// How long `bad` has held at every present without a break, once that is
+/// [`SL_STALL_AFTER`] and [`SL_STALL_PRESENTS`] presents (the count starts
+/// anew then).
+fn sl_overdue(since: &Mutex<Option<(Instant, u32)>>, bad: bool) -> Option<Duration> {
+    let mut since = held(since);
+    if !bad {
+        *since = None;
+        return None;
+    }
+    let (from, presents) = since.get_or_insert_with(|| (Instant::now(), 0));
+    *presents += 1;
+    let lasted = from.elapsed();
+    if lasted < SL_STALL_AFTER || *presents < SL_STALL_PRESENTS {
+        return None;
+    }
+    *since = None;
+    Some(lasted)
+}
+
+/// The picture stood still for `lasted`: said (release builds too), and
+/// DLSS-G is off from here until frame generation is asked for anew.
+fn sl_stalled(lasted: Duration, why: &'static str, count: u32) {
+    if SL_STALLED.swap(true, Relaxed) {
+        // Already off, and still no picture: not DLSS-G's generation alone.
+        static AGAIN: AtomicU32 = AtomicU32::new(0);
+        if AGAIN.fetch_add(1, Relaxed) < 5 {
+            tracing::error!(
+                seconds = format_args!("{:.1}", lasted.as_secs_f64()),
+                why,
+                skipped_since_start = crate::streamline::presents_skipped(),
+                "DLSS frame generation: picture still stalled with DLSS-G off (said five times)"
+            );
+        }
+        return;
+    }
+    let _ = crate::streamline::dlssg(false, count);
+    *held(&SL_STALLED_AT) = Some(Instant::now());
+    let stalls = SL_STALLS.fetch_add(1, Relaxed) + 1;
+    tracing::error!(
+        seconds = format_args!("{:.1}", lasted.as_secs_f64()),
+        why,
+        stalls,
+        skipped_since_start = crate::streamline::presents_skipped(),
+        frames_out_of_order = SL_OUT_OF_ORDER.load(Relaxed),
+        "DLSS frame generation: picture stalled: Streamline showed no frame of the title's for that long; DLSS-G is \
+         switched off and the title's frames are presented as they are; tried again in 30 s, three times in a run \
+         (frame generation off and on again in the menu, F10, tries it at once)"
+    );
+}
+
 /// Streamline's frame generation off, its resources kept.
 fn streamline_off() {
     crate::streamline::dlssg(false, 1);
+    SL_STALLED.store(false, Relaxed);
+    SL_STALLS.store(0, Relaxed);
+    SL_HOLD.store(0, Relaxed);
+    *held(&SL_SIZES) = None;
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
@@ -1678,6 +1775,7 @@ fn streamline_frame(
             return false;
         }
         SL_EACH.store(count, Relaxed);
+        SL_STALLED.store(false, Relaxed);
         GENERATED_EACH.store(count, Relaxed);
         RUNNING.store(Generator::Dlss.index() as u32 + 1, Relaxed);
         tracing::info!(
@@ -1702,14 +1800,57 @@ fn streamline_frame(
     let off = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
         counter.fetch_add(1, Relaxed);
         *earlier = None;
+        *held(&SL_SHOWS_NONE) = None;
         if SL_WAS_ON.swap(false, Relaxed) {
-            tracing::info!(reason, "DLSS frame generation: paused for frame");
+            SL_HOLD.fetch_max(SL_OFF_HOLD, Relaxed);
+            tracing::info!(reason, frame, hold_presents = SL_HOLD.load(Relaxed), "DLSS frame generation: paused for frame");
         }
         crate::streamline::dlssg(false, count);
         false
     };
+    // The frames' numbers have to rise from present to present: Streamline
+    // skips the present of one that does not ("Out of order frame").
+    let in_order = frame == 0 || {
+        let last = SL_LAST_FRAME.fetch_max(frame, Relaxed);
+        (frame as u32) > (last as u32) || last == 0
+    };
+    if !in_order {
+        let n = SL_OUT_OF_ORDER.fetch_add(1, Relaxed);
+        if n < 8 || n % 256 == 0 {
+            tracing::warn!(
+                frame,
+                last = SL_LAST_FRAME.load(Relaxed),
+                count = n + 1,
+                "DLSS frame generation: a present whose Reflex frame is not above the last one's; presented without \
+                 generation (the first 8, then every 256th)"
+            );
+        }
+    }
+    // The picture stands still: every present of the title's for two seconds
+    // had one Streamline said it skipped (or that failed on its thread).
+    let skipped = crate::streamline::presents_skipped();
+    let skipped_now = skipped.wrapping_sub(SL_SKIPPED_SEEN.swap(skipped, Relaxed));
+    if let Some(lasted) = sl_overdue(&SL_SKIPPING, skipped_now != 0) {
+        sl_stalled(lasted, "Streamline skipped a present at every frame of the title's", count);
+    }
+    if SL_STALLED.load(Relaxed) {
+        let again = SL_STALLS.load(Relaxed) <= SL_STALL_TRIES
+            && held(&SL_STALLED_AT).is_some_and(|at| at.elapsed() >= SL_STALL_RETRY);
+        if !again {
+            return off(&mut earlier, &STEPPED_ASIDE, "stalled");
+        }
+        SL_STALLED.store(false, Relaxed);
+        SL_HOLD.fetch_max(SL_OFF_HOLD, Relaxed);
+        tracing::warn!(
+            stalls = SL_STALLS.load(Relaxed),
+            "DLSS frame generation: tried again after a stalled picture"
+        );
+    }
     if plain {
         return off(&mut earlier, &STEPPED_ASIDE, "plain");
+    }
+    if !in_order {
+        return off(&mut earlier, &FAILED[Generator::Dlss.index()], "frame_out_of_order");
     }
     let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS, "no_inputs") };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
@@ -1734,11 +1875,48 @@ fn streamline_frame(
     };
     static WAS_FOCUSED: AtomicBool = AtomicBool::new(true);
     let focus_regained = focused && !WAS_FOCUSED.swap(true, Relaxed);
-    if !focused {
-        WAS_FOCUSED.store(false, Relaxed);
+    if !focused && WAS_FOCUSED.swap(false, Relaxed) {
+        tracing::info!(
+            frame,
+            "DLSS frame generation: the window is not the foreground one; while that lasts a DLSS-G that shows one \
+             frame a present is not switched off and on again"
+        );
     }
     if focus_regained {
         *earlier = None;
+    }
+    // Another render size, motion vector size or window (a title's frame
+    // reset after a change of the upscaler's mode, a resize): DLSS-G goes off
+    // for some presents, so that none of its frames in flight meets inputs of
+    // another size, and starts anew.
+    let sizes = [inputs.render, inputs.vectors_size, window];
+    let before = held(&SL_SIZES).replace(sizes);
+    // A render size that changes from frame to frame (the title's dynamic
+    // resolution) only starts the generation anew, as upstream's `slfg` does;
+    // one that changes after ten seconds of rest, or another window, also
+    // pauses DLSS-G.
+    let resized = before.is_some_and(|before| before != sizes);
+    let rested = resized
+        && held(&SL_SIZED_AT).replace(Instant::now()).is_none_or(|at| at.elapsed() >= Duration::from_secs(10));
+    if resized {
+        *earlier = None;
+    }
+    if resized && (rested || before.is_some_and(|before| before[2] != sizes[2])) {
+        SL_HOLD.fetch_max(SL_RESIZE_HOLD, Relaxed);
+        tracing::info!(
+            render = ?sizes[0],
+            motion_vectors = ?sizes[1],
+            window = ?sizes[2],
+            hold_presents = SL_RESIZE_HOLD,
+            "DLSS frame generation: the frame's sizes changed; DLSS-G off for that many presents, then on anew"
+        );
+    }
+    if SL_HOLD.load(Relaxed) != 0 {
+        let presented = off(&mut earlier, &STEPPED_ASIDE, "settling");
+        if SL_HOLD.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1))) == Ok(1) {
+            tracing::info!(frame, "DLSS frame generation: on again after its pause");
+        }
+        return presented;
     }
     let reset = inputs.reset || earlier.is_none();
     let before = earlier.unwrap_or(view);
@@ -1945,8 +2123,18 @@ fn streamline_frame(
                 presented_each = presented,
                 most_generated = most,
                 hudless = hudless.is_some(),
+                focused,
+                render = ?inputs.render,
+                skipped_since_start = crate::streamline::presents_skipped(),
+                frames_out_of_order = SL_OUT_OF_ORDER.load(Relaxed),
+                dynamic_mfg_refused = crate::streamline::dynamic_mfg_refused(),
                 "DLSS frame generation: running"
             );
+        }
+        drop(last);
+        // DLSS-G says it presented nothing at all, for two seconds of presents.
+        if let Some(lasted) = sl_overdue(&SL_SHOWS_NONE, presented == 0) {
+            sl_stalled(lasted, "DLSS-G reports no frame presented", count);
         }
         (status, presented)
     } else {
@@ -1960,7 +2148,9 @@ fn streamline_frame(
     const SL_STUCK_AFTER: u32 = 90;
     const SL_STUCK_TRIES: u32 = 3;
     const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
+    static UNFOCUSED_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
     if focus_regained || presented >= 2 {
+        *held(&UNFOCUSED_RETRY) = None;
         STUCK.store(0, Relaxed);
         TRIES.store(0, Relaxed);
         *held(&LAST_RETRY) = None;
@@ -1968,6 +2158,33 @@ fn streamline_frame(
         // While Alt-Tabbed / unfocused, DWM pauses DLSS-G frame pacing;
         // never burn retry attempts while unfocused.
         STUCK.store(0, Relaxed);
+        // Yet not left like that for good (a foreground window the system
+        // names wrongly, as it may under Wine): re-armed once a cooldown.
+        let due = {
+            let mut at = held(&UNFOCUSED_RETRY);
+            let since = *at.get_or_insert_with(Instant::now);
+            let due = since.elapsed() >= SL_RETRY_COOLDOWN;
+            if due {
+                *at = Some(Instant::now());
+            }
+            due
+        };
+        if due {
+            REARM_GRACE.store(POST_REARM_GRACE, Relaxed);
+            *earlier = None;
+            let rearmed = crate::streamline::dlssg_rearm(active_count);
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            let n = SAID.fetch_add(1, Relaxed);
+            if n < 8 || n % 40 == 0 {
+                tracing::warn!(
+                    rearmed = rearmed.is_some(),
+                    status = format_args!("{status:#x}"),
+                    presented_each = presented,
+                    "DLSS frame generation: one frame shown a present while the window is not the foreground one; \
+                     re-armed DLSS-G (every 15 s while that lasts; the first 8 said, then every 40th)"
+                );
+            }
+        }
     } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
         let stuck = STUCK.fetch_add(1, Relaxed) + 1;
         if stuck >= SL_STUCK_AFTER {
@@ -2024,6 +2241,7 @@ pub(crate) fn before_resize() {
         // Off for the resize (DLSS-G presents on a thread of its own while
         // on); the next frame with inputs turns it on again.
         crate::streamline::resizing();
+        SL_HOLD.fetch_max(SL_RESIZE_HOLD, Relaxed);
         *held(&SL_EARLIER) = None;
         if let Some(p) = held(&SL_SIDE).as_ref() {
             p.wait();
