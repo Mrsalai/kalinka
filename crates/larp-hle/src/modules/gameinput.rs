@@ -416,13 +416,30 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// The pad's chords for what F10 and F12 do (from larp-amd): View + Menu
+/// (Back + Start, Create + Options) or LB + RB + View open and close the
+/// settings menu; View + the right stick's click takes a screenshot.
+fn pad_chords(buttons: u32) -> u32 {
+    use crate::settings as menu;
+    let has = |chord: u32| buttons & chord == chord;
+    let mut held = 0;
+    if has(VIEW | MENU) || has(LEFT_SHOULDER | RIGHT_SHOULDER | VIEW) {
+        held |= menu::TOGGLE;
+    }
+    if has(VIEW | RIGHT_STICK) {
+        held |= menu::SCREENSHOT;
+    }
+    held
+}
+
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads (joined) and keyboard. While the menu takes the
 /// input the title gets a pad at rest and no keys.
 fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 11] = [
+    const KEYS: [(u8, u32); 12] = [
+        (0x7B, menu::SCREENSHOT),
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
@@ -450,6 +467,7 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
     held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
+    held |= pad_chords(pad.buttons);
     // The left stick as a d-pad.
     for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
         if on {
@@ -2617,5 +2635,21 @@ mod extended_scan_tests {
         ] {
             assert_eq!(extended_scan_code(vk, raw), raw, "vk {vk:#x}");
         }
+    }
+}
+
+#[cfg(test)]
+mod pad_chord_tests {
+    use super::*;
+    use crate::settings as menu;
+
+    #[test]
+    fn view_and_menu_or_bumpers_and_view_toggle_the_menu_and_view_r3_takes_a_screenshot() {
+        assert_eq!(pad_chords(VIEW | MENU), menu::TOGGLE);
+        assert_eq!(pad_chords(LEFT_SHOULDER | RIGHT_SHOULDER | VIEW), menu::TOGGLE);
+        assert_eq!(pad_chords(VIEW | RIGHT_STICK), menu::SCREENSHOT);
+        assert_eq!(pad_chords(VIEW), 0);
+        assert_eq!(pad_chords(MENU | RIGHT_STICK), 0);
+        assert_eq!(pad_chords(LEFT_SHOULDER | RIGHT_SHOULDER), 0);
     }
 }
