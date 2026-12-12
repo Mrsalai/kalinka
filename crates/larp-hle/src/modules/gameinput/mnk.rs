@@ -1166,10 +1166,21 @@ fn controller_prompts(b: &Bindings) -> PromptMode {
     }
 }
 
+/// Keep keyboard events and the legacy fallback mapping out of the title
+/// as well as disabling bindings. Overlay keys stay available.
+pub(crate) fn controller_only() -> bool {
+    static PAD_ONLY: OnceLock<bool> = OnceLock::new();
+    *PAD_ONLY.get_or_init(|| larp_core::switch::word("LARP_CONTROLS", &["pad"]).is_some())
+}
+
 fn store() -> Option<&'static LiveStore> {
     static STORE: OnceLock<Option<LiveStore>> = OnceLock::new();
     STORE
         .get_or_init(|| {
+            if controller_only() {
+                tracing::info!("mouse and keyboard: controller-only gameplay (LARP_CONTROLS=pad)");
+                return None;
+            }
             if std::env::var("LARP_MNK")
                 .ok()
                 .and_then(|v| flag(&v))
@@ -2826,6 +2837,7 @@ mod tests {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "modules::gameinput::mnk::tests::watch_external_saves"])
                 .env("VODKA_TEST_BINDINGS_CHILD", &path)
+                .env_remove("LARP_CONTROLS")
                 .env("LARP_MNK", "1")
                 .env("LARP_MNK_BINDINGS", &path)
                 .status()
@@ -2932,6 +2944,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env_remove("LARP_CONTROLS")
             .env("LARP_MNK", "1")
             .env("LARP_MNK_BINDINGS", dir.join("bindings.ini"))
             .env(BRACKET_TEST_CHILD, "1")

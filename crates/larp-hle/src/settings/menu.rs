@@ -477,6 +477,8 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
 }
 
 fn act_on_controls(s: &mut State, act: u32) {
+    // In controller-only mode this page just explains the startup setting.
+    let act = if mnk::controller_only() { act & (LEFT | RIGHT | PREV_PAGE | NEXT_PAGE | BACK) } else { act };
     let list = control_rows();
     let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
     let Some(&row) = list.get(at) else { return };
@@ -787,6 +789,19 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
 }
 
 fn show_controls(s: &State) {
+    if mnk::controller_only() {
+        let rows = vec![
+            title_bar(CONTROLS_PAGE),
+            rule(),
+            row(Band::Plain, vec![span(1, "Controller only (LARP_CONTROLS=pad)", Tone::Heading)]),
+            row(Band::Plain, vec![span(1, "F9, F10 and keyboard navigation in this menu still work.", Tone::Text)]),
+            row(Band::Plain, vec![span(1, "Remove LARP_CONTROLS and restart to enable mouse and keyboard.", Tone::Text)]),
+            rule(),
+            row(Band::Plain, vec![span(1, "Left/Right tab   B/Esc close   F10 hide", Tone::Dim)]),
+        ];
+        overlay::show(Panel { columns: COLUMNS, rows });
+        return;
+    }
     let list = control_rows();
     let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
     let top = s.menu.top[CONTROLS_PAGE];

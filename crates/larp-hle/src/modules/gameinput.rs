@@ -508,13 +508,19 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>, toggle: bool) -> (PadState
     if toggle {
         held |= menu::TOGGLE;
     }
+    let controller_only = mnk::controller_only();
+    if controller_only {
+        // F7 changes gameplay even when the settings overlay is closed.
+        held &= !menu::FIRST_PERSON;
+    }
     let anything = toggle || !keys.is_empty() || pad.pressed();
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let taken = menu::input_with_keys(held, anything, &raw_vks);
-    // Keep the layer's F7 and F10 out of the title even after the release timeout.
-    keys.retain(|key| !matches!(key.virtual_key, 0x76 | 0x79));
+    // Filter after the overlay, before both the keyboard and fallback pad
+    // readings. F7 and F10 never reach the title, even after a release timeout.
+    keys.retain(|key| !controller_only && !matches!(key.virtual_key, 0x76 | 0x79));
     mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
-    mnk::update_pad_cursor(pad.pressed(), !raw_vks.is_empty());
+    mnk::update_pad_cursor(pad.pressed(), !controller_only && !raw_vks.is_empty());
     let holding = larp_gpu::pipeline::holding_input();
     larp_gpu::framewarp::set_menu_locked(taken || holding);
     if taken {
@@ -528,6 +534,70 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>, toggle: bool) -> (PadState
         }
         (pad, keys)
     }
+}
+
+#[test]
+fn controller_only_keeps_overlay_keys_but_blocks_keyboard_and_fallback_input() {
+    // Both the settings menu and the bindings store are process-wide.
+    const CHILD: &str = "LARP_TEST_PAD_ONLY";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = std::env::temp_dir().join(format!("vodka-pad-only-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, &dir)
+            .env("LARP_CONTROLS", " PaD ")
+            .env_remove("LARP_FIRST_PERSON")
+            .env("LARP_MNK", "1")
+            .env("LARP_MNK_BINDINGS", dir.join("bindings.ini"))
+            .output()
+            .unwrap();
+        for file in ["bindings.ini", "settings.ini"] {
+            if dir.join(file).is_file() {
+                std::fs::remove_file(dir.join(file)).unwrap();
+            }
+        }
+        std::fs::remove_dir(dir).unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let dir = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+    crate::settings::load(dir.join("settings.ini"));
+    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+    let rest = PadState::default();
+    let host = PadState { buttons: X, left_x: 0.3, ..rest };
+    let poll = |pad, keys: &[u8]| {
+        menu_input(pad, perf_key(keys.iter().copied().map(key).collect()), false)
+    };
+
+    // Even before the first physical pad event, W must not move the fallback stick.
+    assert!(!HOST_PAD_USED.load(Ordering::Relaxed));
+    assert_eq!(fallback(&[key(b'W')]).left_y, 1.0);
+    let before = crate::firstperson::on();
+    let (_, keys) = poll(rest, &[b'W', 0x76, 0x78]); // F7 and F9
+    assert_eq!(crate::firstperson::on(), before);
+    assert!(keys.is_empty());
+    assert_eq!(fallback(&keys), rest);
+    assert!(mnk::sample(&[key(b'W')]).is_none());
+    assert!(mnk::aim_settings().is_none());
+    assert!(mnk::native_action_settings().is_none());
+    assert_eq!(poll(host, &[b'W']), (host, vec![]));
+    assert_eq!(poll(rest, &[0x79]), (rest, vec![])); // F10
+    assert!(mnk::menu_open());
+    assert_eq!(poll(host, &[]), (rest, vec![]));
+    // Left wraps to Controls. Confirm must not begin editing a binding.
+    assert_eq!(poll(rest, &[0x25]), (rest, vec![]));
+    assert_eq!(poll(rest, &[0x0d]), (rest, vec![]));
+    assert_eq!(poll(rest, &[0x1b]), (rest, vec![])); // Escape
+    assert_eq!(poll(host, &[]), (host, vec![]));
+    assert!(!mnk::menu_open());
+    assert!(!dir.join("bindings.ini").exists());
 }
 
 /// A virtual Xbox pad may translate A to B or to a trigger (#309). Keep
