@@ -8,7 +8,9 @@
 //!   at the display's peak) -> gamma 2.2: the SDR picture NR already accepts;
 //! - resolve: `delta = k * (inv(NR) - inv(in_q))` in linear BT.709, where
 //!   `in_q` is the prep value recomputed and rounded as the NR surface stores
-//!   it; faded to 0 between [`FADE_LO`] and [`FADE_HI`] times paper white
+//!   it and `inv` is [`tone_inv_soft`] (exact to [`SOFT_CAP`], its tangent
+//!   above, so NR brightening a pixel to SDR white does not bring it back at
+//!   the display's peak); faded to 0 between [`FADE_LO`] and [`FADE_HI`] times paper white
 //!   (highlights stay the title's: near white the inverse's slope would turn a
 //!   tiny NR change into tens of nits), converted to BT.2020 and added to the
 //!   *unclamped* original, so colours outside BT.709 are kept.
@@ -31,6 +33,8 @@ pub(crate) const KNEE: f32 = 0.75;
 pub(crate) const FADE_LO: f32 = 1.0;
 /// ... and not at all from this up.
 pub(crate) const FADE_HI: f32 = 2.0;
+/// The resolve's inverse is exact up to this (x paper white) and follows its tangent above.
+pub(crate) const SOFT_CAP: f32 = 1.0;
 
 /// BT.709 -> BT.2020 (linear), as `planes.rs`.
 pub(crate) const BT709_TO_2020: [[f32; 3]; 3] = [
@@ -116,6 +120,29 @@ pub(crate) fn tone_inv(y: f32, p: &Params) -> f32 {
     p.knee + (1.0 - p.knee) * u
 }
 
+/// Slope of [`tone`] at `x` (1 up to the knee, falling along the shoulder).
+fn tone_slope(x: f32, p: &Params) -> f32 {
+    if x <= p.knee {
+        return 1.0;
+    }
+    let uw = (p.white_rel - p.knee) / (1.0 - p.knee);
+    let u = ((x - p.knee) / (1.0 - p.knee)).min(uw);
+    let iw = 1.0 / (uw * uw);
+    iw + (1.0 - iw) / ((1.0 + u) * (1.0 + u))
+}
+
+/// [`tone_inv`] up to `tone(SOFT_CAP)`, its tangent line there above. Near SDR white the exact
+/// inverse climbs to `white_rel`, so NR brightening a pixel toward white would come back at up
+/// to the display's peak. The line is under the exact inverse (which is convex), increasing,
+/// and reaches at most 1.5 x paper white at SDR white with the knee at 0.75.
+pub(crate) fn tone_inv_soft(y: f32, p: &Params) -> f32 {
+    let yc = tone(SOFT_CAP, p);
+    if y <= yc {
+        return tone_inv(y, p);
+    }
+    SOFT_CAP + (y - yc) / tone_slope(SOFT_CAP, p)
+}
+
 /// PQ picture -> the SDR value prep writes (before the surface's rounding).
 pub(crate) fn sdr_from_pq(pq: [f32; 3], p: &Params) -> [f32; 3] {
     let rel = rel709_from_pq(pq, p).map(|c| c.max(0.0));
@@ -138,7 +165,7 @@ pub(crate) fn rel709_from_pq(pq: [f32; 3], p: &Params) -> [f32; 3] {
 }
 
 pub(crate) fn rel_from_sdr(s: f32, p: &Params) -> f32 {
-    tone_inv(s.clamp(0.0, 1.0).powf(SDR_GAMMA), p)
+    tone_inv_soft(s.clamp(0.0, 1.0).powf(SDR_GAMMA), p)
 }
 
 /// [`rel_from_sdr`] for a pixel: per channel, or by the largest channel with `max_rgb`.
@@ -147,7 +174,7 @@ pub(crate) fn rel_from_sdr3(s: [f32; 3], p: &Params) -> [f32; 3] {
         return s.map(|c| rel_from_sdr(c, p));
     }
     let t = s.map(|c| c.clamp(0.0, 1.0).powf(SDR_GAMMA));
-    let k = max_rgb_scale(t, p, tone_inv);
+    let k = max_rgb_scale(t, p, tone_inv_soft);
     t.map(|c| c * k)
 }
 
@@ -265,12 +292,69 @@ mod tests {
         assert!(worst < 2e-4, "tone map round trip relative error {worst}");
         // Continuous at the knee.
         assert!((tone(KNEE + 1e-4, &p) - (KNEE + 1e-4)).abs() < 1e-5);
-        // Whole chain: PQ -> SDR -> back, inside the display range.
+        // Whole chain: PQ -> SDR -> back through the exact inverse, inside the display range.
         for i in 0..=100 {
             let n = p.paper_white * p.white_rel * i as f32 / 100.0;
             let s = sdr_from_pq([nits_to_pq(n); 3], &p)[0];
-            let back = rel_from_sdr(s, &p) * p.paper_white;
+            let back = tone_inv(s.powf(SDR_GAMMA), &p) * p.paper_white;
             assert!((back - n).abs() <= 0.002 * n.max(1.0), "{n} nits came back as {back}");
+        }
+    }
+
+    /// The resolve's inverse: exact up to `tone(SOFT_CAP)`, then increasing, never above the
+    /// exact inverse, and bounded at SDR white, for every white point.
+    #[test]
+    fn hdr_bridge_soft_inverse_is_bounded_and_increasing() {
+        for max_nits in [200.0, 450.0, 1000.0, 4000.0, 10000.0] {
+            let p = Params::new(203.0, max_nits);
+            let yc = tone(SOFT_CAP, &p);
+            let mut last = -1.0;
+            for i in 0..=10000 {
+                let y = i as f32 / 10000.0;
+                let x = tone_inv_soft(y, &p);
+                assert!(x >= last, "max {max_nits}: not increasing at {y}");
+                last = x;
+                assert!(
+                    x <= tone_inv(y, &p) + 1e-5,
+                    "max {max_nits}: above the exact inverse at {y}"
+                );
+                if y <= yc {
+                    assert_eq!(x, tone_inv(y, &p));
+                }
+            }
+            assert!(
+                last <= 1.5,
+                "max {max_nits}: SDR white comes back as {last} x paper white"
+            );
+            // No step at the cap.
+            assert!((tone_inv_soft(yc + 1e-4, &p) - tone_inv(yc + 1e-4, &p)).abs() < 1e-3);
+        }
+    }
+
+    /// NR brightening a pixel below the fade all the way to SDR white brings it to at most
+    /// 1.5 x paper white from paper white down, and not past the fade's end above (the exact
+    /// inverse gave `white_rel`, the display's peak).
+    #[test]
+    fn hdr_bridge_nr_push_to_white_stays_bounded() {
+        for (max_nits, max_rgb) in [450.0, 1000.0, 3200.0]
+            .into_iter()
+            .flat_map(|m| [(m, false), (m, true)])
+        {
+            let p = Params {
+                max_rgb,
+                ..Params::new(203.0, max_nits)
+            };
+            for i in 0..=200 {
+                let n = p.paper_white * p.fade_hi * i as f32 / 200.0;
+                let orig = [nits_to_pq(n); 3];
+                let out = pq_to_nits(resolve(orig, [1.0; 3], 1.0, false, &p)[1]) / p.paper_white;
+                let was = n / p.paper_white;
+                let limit = if was <= SOFT_CAP { 1.5 } else { p.fade_hi };
+                assert!(
+                    out <= limit + 2e-3,
+                    "max {max_nits} max_rgb {max_rgb}: {was} x paper white came back as {out}"
+                );
+            }
         }
     }
 

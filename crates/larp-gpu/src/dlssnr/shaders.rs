@@ -96,6 +96,7 @@ static const float PQ_C1 = 0.8359375;
 static const float PQ_C2 = 18.8515625;
 static const float PQ_C3 = 18.6875;
 static const float SDR_GAMMA = 2.2;
+static const float SOFT_CAP = 1.0;
 
 float3 pq_to_nits(float3 e) {
     float3 p = pow(saturate(e), 1.0 / PQ_M2);
@@ -140,6 +141,22 @@ float tone_inv1(float y) {
     return knee + (1.0 - knee) * u;
 }
 
+// Slope of tone1 at x (1 up to the knee).
+float tone_slope1(float x) {
+    if (x <= knee) return 1.0;
+    float uw = (white_rel - knee) / (1.0 - knee);
+    float u = min((x - knee) / (1.0 - knee), uw);
+    float iw = 1.0 / (uw * uw);
+    return iw + (1.0 - iw) / ((1.0 + u) * (1.0 + u));
+}
+
+// tone_inv1 up to tone1(SOFT_CAP), its tangent line there above (bridge.rs `tone_inv_soft`).
+float tone_inv_soft1(float y) {
+    float yc = tone1(SOFT_CAP);
+    if (y <= yc) return tone_inv1(y);
+    return SOFT_CAP + (y - yc) / tone_slope1(SOFT_CAP);
+}
+
 // Unclamped linear BT.709 relative to paper white. `precise` here and in
 // sdr_from_rel: prep and resolve compile them apart and must get the same value.
 float3 rel709_from_pq(float3 pq) {
@@ -162,9 +179,9 @@ float3 rel_from_sdr(float3 s) {
     float3 t = pow(saturate(s), SDR_GAMMA);
     if ((flags & 16u) != 0u) {
         float m = max(t.r, max(t.g, t.b));
-        return t * (m > knee ? tone_inv1(m) / max(m, 1e-6) : 1.0);
+        return t * (m > knee ? tone_inv_soft1(m) / max(m, 1e-6) : 1.0);
     }
-    return float3(tone_inv1(t.r), tone_inv1(t.g), tone_inv1(t.b));
+    return float3(tone_inv_soft1(t.r), tone_inv_soft1(t.g), tone_inv_soft1(t.b));
 }
 
 // What the NR surface stores (fp16, or rgba8 with `color_format = rgba8`).
@@ -878,6 +895,7 @@ mod tests {
         assert_eq!(scalar("PQ_C2"), bridge::PQ_C2);
         assert_eq!(scalar("PQ_C3"), bridge::PQ_C3);
         assert_eq!(scalar("SDR_GAMMA"), bridge::SDR_GAMMA);
+        assert_eq!(scalar("SOFT_CAP"), bridge::SOFT_CAP);
         // Every `float3(a, b, c)` of three numbers in the source.
         let rows: Vec<[f32; 3]> = SOURCE
             .split("float3(")
