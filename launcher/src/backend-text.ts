@@ -52,6 +52,10 @@ export function backendText(source: string): string {
   if (source.endsWith(' · AMD Radeon (Experimental)')) {
     return source.replace(/AMD Radeon \(Experimental\)$/, () => t('AMD Radeon (Experimental)'))
   }
+  const meshWarning = 'This GPU reports no mesh shaders. Parts of the world may be invisible.'
+  if (source.endsWith(' · ' + meshWarning)) {
+    return source.slice(0, -meshWarning.length) + t(meshWarning)
+  }
   const download = /^Could not download (.+)\. (HTTP error (\d{3})\.|Certificate verification failed\.|Connection timed out\.|DNS lookup failed\.|Connection failed\.|Network request failed\.)$/.exec(source)
   if (download) {
     const reason = download[3] ? t('HTTP error {0}.', download[3]) : t(download[2])

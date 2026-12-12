@@ -137,11 +137,35 @@ struct Facts {
     gpu: String,
     vendor: u32,
     vram_gb: f64,
+    /// Only a successful OPTIONS7 query can establish that the tier is missing.
+    mesh_shaders: Option<bool>,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
     nvidia_driver: Option<(u32, u32)>,
     /// Hardware (non-software) adapters.
     adapters: usize,
     ram_gb: f64,
+}
+
+#[cfg(windows)]
+fn mesh_shaders(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -> Option<bool> {
+    use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_12_0, Direct3D12::*};
+
+    // Test the same adapter we name in PC Setup. Vendor and VRAM cannot tell
+    // whether it can draw the world's mesh pipelines. The runner may use a
+    // different Agility SDK, so don't infer shader model support here.
+    let mut device: Option<ID3D12Device> = None;
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    // SAFETY: the adapter stays live and both output buffers have the types
+    // and sizes required by their respective Direct3D calls.
+    unsafe {
+        D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+        device?.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS7,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        ).ok()?;
+    }
+    Some(options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED)
 }
 
 #[cfg(windows)]
@@ -181,6 +205,7 @@ fn facts() -> Facts {
             if let Some((adapter, desc)) = hardware.first() {
                 facts.gpu = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
                 facts.vendor = desc.VendorId;
+                facts.mesh_shaders = mesh_shaders(adapter);
                 facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
                 if desc.VendorId == 0x10de {
                     if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
@@ -366,6 +391,10 @@ fn check_gpu(facts: &Facts) -> Check {
         return Check::new("gpu", title, Status::Info, "Could not be read.");
     }
     let vram = format!("{} · {:.0} GB VRAM", facts.gpu, facts.vram_gb);
+    if facts.mesh_shaders == Some(false) {
+        let warning = "This GPU reports no mesh shaders. Parts of the world may be invisible.";
+        return Check::new("gpu", title, Status::Warn, format!("{vram} · {warning}"));
+    }
     match facts.vendor {
         0x10de => Check::new("gpu", title, Status::Ok, vram),
         0x1002 => Check::new("gpu", title, Status::Info, format!("{vram} · AMD Radeon (Experimental)")),
@@ -1141,6 +1170,34 @@ mod tests {
         let missing = check_game_files(temp.path());
         assert_eq!(missing.status, Status::Bad);
         assert!(missing.detail.contains(GAME_FILES[0].1));
+    }
+
+    #[test]
+    fn missing_mesh_shaders_warn_regardless_of_gpu_name_or_memory() {
+        for vendor in [0x1002, 0x10de, 0x8086] {
+            let mut facts = Facts {
+                gpu: "Test adapter".into(), vendor, vram_gb: 16.,
+                mesh_shaders: Some(false), ..Facts::default()
+            };
+            let check = check_gpu(&facts);
+            assert_eq!(check.status, Status::Warn);
+            assert!(check.detail.contains("mesh shaders"));
+            assert!(check.detail.contains("Test adapter"));
+            assert!(check.fix.is_none());
+            for support in [None, Some(true)] {
+                facts.mesh_shaders = support;
+                assert!(!check_gpu(&facts).detail.contains("mesh shaders"));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter with an OPTIONS7 query"]
+    fn reads_mesh_shader_tier_from_the_pc_setup_adapter() {
+        let facts = facts();
+        eprintln!("{} mesh shader support {:?}", facts.gpu, facts.mesh_shaders);
+        assert!(facts.mesh_shaders.is_some());
     }
 
     #[test]

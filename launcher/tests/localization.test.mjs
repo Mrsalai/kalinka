@@ -151,6 +151,18 @@ test('Graphics groups the F9 size with its switch and translates both the label 
   }
 })
 
+test('PC Setup localizes the missing mesh shader warning while keeping the device name', async () => {
+  const warning = 'This GPU reports no mesh shaders. Parts of the world may be invisible.'
+  assert.ok(read('../src-tauri/src/pcsetup.rs').includes(JSON.stringify(warning)))
+  const adapter = 'AMD Radeon RX 5700 XT · 8 GB VRAM · '
+  for (const code of languages) {
+    await setLanguage(code, null)
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    assert.ok(catalog[warning]?.trim(), code)
+    assert.equal(backendText(adapter + warning), adapter + catalog[warning])
+  }
+})
+
 test('shader preparation modes are available in Advanced and use translated labels', async () => {
   const field = launchFields.find(field => field.key === 'prepareMode')
   assert.equal(field.control, 'select')

@@ -45,6 +45,7 @@ export default {
   "2 levels down": "خفض بمستويين",
   "360° RS": "العصا اليمنى 360°",
   "AMD FSR inserts 1 generated frame (2×) on any GPU.": "تضيف AMD FSR إطارًا مولّدًا واحدًا (2×) على أي بطاقة رسومات.",
+  "This GPU reports no mesh shaders. Parts of the world may be invisible.": "تفيد بطاقة الرسومات هذه بأنها لا تدعم تقنية Mesh Shaders. قد لا تظهر أجزاء من عالم اللعبة.",
   "AMD Radeon (Experimental)": "AMD Radeon (تجريبي)",
   "AMD support is experimental.": "دعم بطاقات AMD تجريبي.",
   "Accent": "لون التمييز",
