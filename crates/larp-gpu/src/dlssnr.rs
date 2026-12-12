@@ -673,8 +673,9 @@ pub(crate) fn apply(
     let out_format = crate::host::swap_format(src_format).unwrap_or(DXGI_FORMAT_R8G8B8A8_UNORM);
     let build = applied_build;
     // Reduced size only where its shader variants compiled (else as before, logged once by `shaders`).
+    // The applied (debounced) scale, so moving the slider makes one new feature, not one per step.
     let nr_size = if shaders.scaled_ready() {
-        nr_size(size, cfg.scale)
+        nr_size(size, build.scale())
     } else {
         size
     };
@@ -695,7 +696,7 @@ pub(crate) fn apply(
             tracing::info!(
                 output = format_args!("{}x{}", size[0], size[1]),
                 nr = format_args!("{}x{}", nr_size[0], nr_size[1]),
-                scale = cfg.scale,
+                scale = build.scale(),
                 "dlssnr: reduced size: NR runs smaller, its change is filtered up"
             );
         }

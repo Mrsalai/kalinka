@@ -18,9 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Debounce window before create-time changes (`preset`, `passes`, `format`)
-/// rebuild the NGX feature, preventing driver latch exhaustion while scrolling
-/// values in `F10`.
+/// Debounce window before create-time changes (`preset`, `passes`, `format`,
+/// `scale`) rebuild the NGX feature, preventing driver latch exhaustion while
+/// scrolling values in `F10`.
 pub(crate) const REBUILD_DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// How often `dlss5.ini` mtime is checked for live edits.
@@ -320,10 +320,24 @@ pub(crate) struct BuildKey {
     pub skin_structure_q: i16,
     pub passes: u32,
     pub color_format: ColorFormat,
+    /// `scale` x 1000 (250..1000): a new size makes the feature and its
+    /// surfaces again, so it waits out the same debounce.
+    pub scale_q: u16,
 }
 
 fn quantize_u16(v: f32) -> u16 {
     (v.clamp(0.0, 2.0) * 1000.0).round() as u16
+}
+
+fn quantize_scale(v: f32) -> u16 {
+    (v.clamp(0.25, 1.0) * 1000.0).round() as u16
+}
+
+impl BuildKey {
+    /// The part of the output's size NR runs at, as last applied.
+    pub(crate) fn scale(self) -> f32 {
+        f32::from(self.scale_q) / 1000.0
+    }
 }
 
 fn quantize_skin(v: f32) -> i16 {
@@ -346,6 +360,7 @@ impl Config {
             skin_structure_q: quantize_skin(self.skin_structure),
             passes: self.passes.clamp(1, 2),
             color_format: self.color_format,
+            scale_q: quantize_scale(self.scale),
         }
     }
 
@@ -684,7 +699,7 @@ pub(crate) const INI_TEMPLATE: &str = "\
 # hud_delta_gain = 64.0      # single-plane HUD re-composite sensitivity (1..256)
 # compare_split = 0.0        # 0.0..1.0 (left = original, right = DLSS 5; Ctrl+F11 toggles 0.5)
 # scale = 1.0                # 0.25..1.0: NR runs at this part of the output's size and only its change
-#                            # is filtered up onto the full picture (1.0: as before)
+#                            # is filtered up onto the full picture (1.0: as before; debounced 250ms rebuild)
 
 # HDR10 (LARP_HDR=1)
 # hdr_bridge = off           # on: NR gets a tone mapped SDR copy of the PQ picture and only its change
@@ -1231,9 +1246,28 @@ mod tests {
             (cfg.scale - 0.25).abs() < 1e-6,
             "an unreadable value leaves it as it was"
         );
-        // A new size is a new feature (`nr_size` keys it), not an NR reset of the old one.
-        assert_eq!(cfg.build_key(), Config::default().build_key());
+        // A new size is a new feature, made again after the rebuild debounce.
+        assert_ne!(cfg.build_key(), Config::default().build_key());
+        assert!((cfg.build_key().scale() - 0.25).abs() < 1e-6);
+        assert!((Config::default().build_key().scale() - 1.0).abs() < 1e-6);
         assert!(INI_TEMPLATE.contains("# scale = 1.0"));
+    }
+
+    #[test]
+    fn scale_changes_wait_for_the_rebuild_debounce() {
+        let mut s = Store::new();
+        let t0 = Instant::now();
+        // Dragging the slider through several sizes makes nothing until it rests.
+        s.update(t0, |c| c.scale = 0.75);
+        s.update(t0 + Duration::from_millis(100), |c| c.scale = 0.6);
+        s.update(t0 + Duration::from_millis(200), |c| c.scale = 0.5);
+        s.poll(t0 + Duration::from_millis(300));
+        assert_eq!(s.rebuild_epoch, 0);
+        assert!((s.applied_build.scale() - 1.0).abs() < 1e-6);
+        assert_eq!(s.eval_epoch, 0, "a size change is not an NR reset");
+        s.poll(t0 + Duration::from_millis(460));
+        assert_eq!(s.rebuild_epoch, 1);
+        assert!((s.applied_build.scale() - 0.5).abs() < 1e-6);
     }
 
     #[test]
