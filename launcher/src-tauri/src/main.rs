@@ -212,10 +212,11 @@ fn save_bindings(
     game_dir: PathBuf,
     data_dir: PathBuf,
     bindings: bindings::Bindings,
+    expected: bindings::Bindings,
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = settings_write(&state.settings_io)?;
     reply(bindings::write_resolved(&bindings_path, &game_dir, &data_dir, &state.base, |path| {
-        bindings::save(path, bindings.clone())
+        bindings::save_checked(path, bindings.clone(), Some(&expected))
     }))
 }
 
