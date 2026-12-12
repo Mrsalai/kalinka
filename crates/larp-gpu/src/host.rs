@@ -15838,27 +15838,190 @@ impl Host {
     }
 }
 
+static TITLE_WINDOWS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Records `hwnd` as a window created and subclassed by `larp-hle`'s
+/// lifecycle hook.
+pub fn note_title_window(hwnd: *mut std::ffi::c_void) {
+    let raw = hwnd as usize;
+    if raw == 0 {
+        return;
+    }
+    let mut list = TITLE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    if !list.contains(&raw) {
+        list.push(raw);
+    }
+}
+
+/// Removes `hwnd` from the title-window registry on `WM_NCDESTROY`.
+pub fn forget_title_window(hwnd: *mut std::ffi::c_void) {
+    let raw = hwnd as usize;
+    if raw == 0 {
+        return;
+    }
+    let mut list = TITLE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|&h| h != raw);
+}
+
+/// Whether `hwnd` is currently registered as a title window.
+pub fn is_title_window(hwnd: *mut std::ffi::c_void) -> bool {
+    let raw = hwnd as usize;
+    if raw == 0 {
+        return false;
+    }
+    TITLE_WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&raw)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Candidate {
+    hwnd: usize,
+    hooked: bool,
+    sized: bool,
+}
+
+/// Hooked with a non-empty client area first, then any hooked window, then
+/// the first unhooked window with a non-empty client area.
+fn pick_title_window(candidates: &[Candidate]) -> Option<usize> {
+    candidates
+        .iter()
+        .find(|c| c.hooked && c.sized)
+        .or_else(|| candidates.iter().find(|c| c.hooked))
+        .or_else(|| candidates.iter().find(|c| c.sized))
+        .map(|c| c.hwnd)
+}
+
+fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    // SAFETY: valid stack buffer passed to `GetClassNameW`.
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
 fn title_window() -> Option<HWND> {
-    extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
+    struct VisitState {
+        found: Vec<Candidate>,
+    }
+    extern "system" fn visit(hwnd: HWND, state: LPARAM) -> windows::core::BOOL {
+        let state = unsafe { &mut *(state.0 as *mut VisitState) };
         let mut process = 0;
-        // SAFETY: a window handle from the enumeration; `found` is ours.
+        // SAFETY: a window handle from the enumeration; `state` is ours.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
             {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+                let mut area = RECT::default();
+                let sized = GetClientRect(hwnd, &mut area).is_ok()
+                    && area.right > area.left
+                    && area.bottom > area.top;
+                let hooked = is_title_window(hwnd.0);
+                state.found.push(Candidate {
+                    hwnd: hwnd.0 as usize,
+                    hooked,
+                    sized,
+                });
             }
         }
         true.into()
     }
-    let mut found: Option<HWND> = None;
-    // SAFETY: the callback only writes `found`, which outlives the call.
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    found
+    let mut state = VisitState { found: Vec::new() };
+    // SAFETY: the callback only adds to `state.found`, which outlives the call.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut state as isize)) };
+    let picked = pick_title_window(&state.found);
+    if let Some(chosen_hwnd) = picked {
+        let hwnd = HWND(chosen_hwnd as *mut _);
+        let mut area = RECT::default();
+        // SAFETY: `hwnd` was just returned by `EnumWindows`.
+        let (w, h) = if unsafe { GetClientRect(hwnd, &mut area) }.is_ok() {
+            (area.right - area.left, area.bottom - area.top)
+        } else {
+            (0, 0)
+        };
+        let class = window_class_name(hwnd);
+        let chosen = state.found.iter().find(|c| c.hwnd == chosen_hwnd);
+        tracing::info!(
+            hwnd = format_args!("{:p}", hwnd.0),
+            width = w,
+            height = h,
+            class = %class,
+            hooked = chosen.is_some_and(|c| c.hooked),
+            sized = chosen.is_some_and(|c| c.sized),
+            candidates = state.found.len(),
+            "title window: selected"
+        );
+    }
+    if !state.found.iter().any(|c| c.hooked) {
+        tracing::info!(
+            windows = state.found.len(),
+            "no window of the title's among ours: presenting to the first with a client area, if any"
+        );
+    }
+    picked.map(|hwnd| HWND(hwnd as *mut _))
+}
+
+#[cfg(test)]
+mod title_window_tests {
+    use super::{
+        Candidate, forget_title_window, is_title_window, note_title_window, pick_title_window,
+    };
+
+    fn window(hwnd: usize, hooked: bool, sized: bool) -> Candidate {
+        Candidate { hwnd, hooked, sized }
+    }
+
+    #[test]
+    fn the_titles_window_wins_over_a_pseudo_console_above_it() {
+        let found = [window(1, false, false), window(2, true, true)];
+        assert_eq!(pick_title_window(&found), Some(2));
+    }
+
+    #[test]
+    fn hooked_sized_window_wins_over_hooked_zero_sized_window() {
+        let found = [
+            window(1, false, false),
+            window(2, true, false),
+            window(3, true, true),
+        ];
+        assert_eq!(pick_title_window(&found), Some(3));
+    }
+
+    #[test]
+    fn the_titles_window_counts_when_no_hooked_window_is_sized() {
+        let found = [window(1, false, true), window(2, true, false)];
+        assert_eq!(pick_title_window(&found), Some(2));
+    }
+
+    #[test]
+    fn without_one_of_the_titles_the_first_with_a_client_area() {
+        let found = [window(1, false, false), window(2, false, true), window(3, false, true)];
+        assert_eq!(pick_title_window(&found), Some(2));
+    }
+
+    #[test]
+    fn a_pseudo_console_alone_is_no_window_to_present_to() {
+        assert_eq!(pick_title_window(&[window(1, false, false)]), None);
+        assert_eq!(pick_title_window(&[]), None);
+    }
+
+    #[test]
+    fn title_window_registry() {
+        let fake = 0x1_0001usize as *mut std::ffi::c_void;
+        forget_title_window(fake);
+        assert!(!is_title_window(fake));
+        note_title_window(fake);
+        note_title_window(fake);
+        assert!(is_title_window(fake));
+        forget_title_window(fake);
+        assert!(!is_title_window(fake));
+    }
 }
 
 /// The window the swap chain shows the picture in; 0 before there is one.
