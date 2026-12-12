@@ -1304,5 +1304,19 @@ export default {
   "{0}/{1} runtimes verified": "{0}/{1} composants vérifiés",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0} : {1} correctif(s) de Configuration PC {2} pas encore appliqué(s) ({3}). Appliquez-les ci-dessous puis réessayez.",
   "−1 Level": "−1 niveau",
-  "−2 Levels": "−2 niveaux"
+  "−2 Levels": "−2 niveaux",
+  "Lean Forward": "Pencher en avant",
+  "While driving: lean forward (Shift by default).": "En conduisant : pencher en avant (Shift par défaut).",
+  "Lean Back": "Pencher en arrière",
+  "While driving: lean back (Ctrl by default).": "En conduisant : pencher en arrière (Ctrl par défaut).",
+  "Motorbike Boost": "Boost de moto",
+  "Motorbike or moped: boost (LS) instead of drive-by aim (Mouse2 by default).": "Moto ou scooter : boost (LS) au lieu de viser depuis le véhicule (Mouse2 par défaut).",
+  "Vehicle Cinematic Camera": "Caméra cinématique du véhicule",
+  "In a vehicle: toggles the cinematic camera (Y by default).": "Dans un véhicule : active la caméra cinématique (Y par défaut).",
+  "Soft Triggers (toggle)": "Gâchettes progressives (basculer)",
+  "On foot: LMB / RMB press LT / RT gradually. On by themselves at the safe drill (T by default).": "À pied : LMB / RMB enfoncent LT / RT progressivement. Activées d'elles-mêmes à la perceuse du coffre (T par défaut).",
+  "Vehicle / Radio Menu (Driving)": "Menu véhicule / radio (conduite)",
+  "Hold while driving: vehicle and radio menu, W/S choose (left Alt by default).": "Maintenir en conduisant : menu véhicule et radio, W/S pour choisir (Alt gauche par défaut).",
+  "D-Down+Menu": "D-Down+Menu",
+  "LT/RT analog": "LT/RT analog"
 } satisfies Record<string, string>

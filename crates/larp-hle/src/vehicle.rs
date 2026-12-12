@@ -56,6 +56,29 @@ const MODEL_TYPE_VEHICLE: u8 = 5;
 const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
 const VEH_TYPE_AIRCRAFT_MASK: u32 = 0x62;
 const VEH_TYPE_BOAT_MASK: u32 = 0x0e00;
+/// `eVehicleType` 7 (motorbike, moped) and 8 (bicycle).
+const VEH_TYPE_TWO_WHEELER_MASK: u32 = 0x0180;
+
+/// The player drives a two-wheeler, as of the last [`seat`].
+static TWO_WHEELER: AtomicBool = AtomicBool::new(false);
+/// `eVehicleType` 7: motorbike or moped (no bicycle).
+const VEH_TYPE_MOTORBIKE: u32 = 7;
+/// The player drives a motorbike or moped, as of the last [`seat`].
+static MOTORBIKE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the player drives a motorbike or moped (not a bicycle; updated by [`seat`]).
+pub fn motorbike() -> bool {
+    MOTORBIKE.load(Ordering::Relaxed)
+}
+
+fn is_two_wheeler_type(veh_type: Option<u32>) -> bool {
+    matches!(veh_type, Some(t) if t <= 31 && (VEH_TYPE_TWO_WHEELER_MASK >> t) & 1 != 0)
+}
+
+/// Whether the player drives a motorbike, moped or bicycle (updated by [`seat`]).
+pub fn two_wheeler() -> bool {
+    TWO_WHEELER.load(Ordering::Relaxed)
+}
 
 const PED_COMP_STRIDE: usize = 0x0abb_eecc;
 const PED_COMP_MAP: usize = 0x0abb_eed8;
@@ -245,7 +268,7 @@ pub fn install_for(blake3_hex: &str, base: usize) {
     if cfg.keyboard_driving {
         KEYBOARD_DRIVING.store(true, Ordering::Relaxed);
         tracing::info!(
-            "vehicle controls: keyboard driving on (W/S gas/brake, Space handbrake / boat jump, Q/E aircraft yaw, F5 on-foot toggle)"
+            "vehicle controls: keyboard driving on (W/S gas/brake, Space handbrake / boat jump, Q/E aircraft yaw, Ctrl+F5 on-foot toggle)"
         );
     }
     // SAFETY: image of build 1.0.2.1 before title threads start.
@@ -427,6 +450,11 @@ pub fn seat() -> Seat {
         }
     };
     let code = seat as u8;
+    let two = seat == Seat::Driver && is_two_wheeler_type(veh_type);
+    MOTORBIKE.store(two && veh_type == Some(VEH_TYPE_MOTORBIKE), Ordering::Relaxed);
+    if TWO_WHEELER.swap(two, Ordering::Relaxed) != two {
+        tracing::info!(two_wheeler = two, ?veh_type, "vehicle controls: two-wheeler (Shift / Ctrl lean only)");
+    }
     if LAST.swap(code, Ordering::Relaxed) != code {
         tracing::debug!(?seat, ?veh_type, wheelchair, "vehicle controls: seat changed");
     }
@@ -781,6 +809,10 @@ mod tests {
         }
         assert_eq!(classify_driver_seat(None), Seat::Driver);
         assert_eq!(classify_driver_seat(Some(99)), Seat::Driver);
+        assert!(is_two_wheeler_type(Some(7)) && is_two_wheeler_type(Some(8)));
+        for other in [None, Some(0), Some(2), Some(5), Some(9), Some(99)] {
+            assert!(!is_two_wheeler_type(other));
+        }
     }
 
     #[test]

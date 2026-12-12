@@ -67,6 +67,9 @@ enum ControlRow {
     VehicleAutoCenter,
     NativeActions,
     WheelWeaponSwitch,
+    WheelZoom,
+    PhoneWheel,
+    RadioWs,
     PromptStyle,
     Bind(usize),
     ResetDefaults,
@@ -82,6 +85,9 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::VehicleAutoCenter,
         ControlRow::NativeActions,
         ControlRow::WheelWeaponSwitch,
+        ControlRow::WheelZoom,
+        ControlRow::PhoneWheel,
+        ControlRow::RadioWs,
         ControlRow::PromptStyle,
     ];
     for i in 0..mnk::CONTROLS.len() {
@@ -322,7 +328,10 @@ fn control_choice_count(row: ControlRow) -> usize {
         ControlRow::InvertY
         | ControlRow::KeyboardDriving
         | ControlRow::NativeActions
-        | ControlRow::WheelWeaponSwitch => 2,
+        | ControlRow::WheelWeaponSwitch
+        | ControlRow::WheelZoom
+        | ControlRow::PhoneWheel
+        | ControlRow::RadioWs => 2,
         ControlRow::SprintMode => mnk::SprintMode::ALL.len(),
         ControlRow::VehicleAutoCenter => 3,
         ControlRow::PromptStyle => mnk::PromptMode::ALL.len(),
@@ -347,6 +356,9 @@ fn control_current_idx(row: ControlRow) -> usize {
         },
         ControlRow::NativeActions => usize::from(mnk::native_actions_enabled()),
         ControlRow::WheelWeaponSwitch => usize::from(mnk::wheel_weapon_switch_enabled()),
+        ControlRow::WheelZoom => usize::from(mnk::wheel_zoom_enabled()),
+        ControlRow::PhoneWheel => usize::from(mnk::phone_wheel_enabled()),
+        ControlRow::RadioWs => usize::from(mnk::radio_ws_enabled()),
         ControlRow::PromptStyle => mnk::PromptMode::ALL
             .iter()
             .position(|&m| m == mnk::prompt_mode())
@@ -366,7 +378,10 @@ fn control_choice_text(row: ControlRow, idx: usize) -> String {
         ControlRow::InvertY
         | ControlRow::KeyboardDriving
         | ControlRow::NativeActions
-        | ControlRow::WheelWeaponSwitch => {
+        | ControlRow::WheelWeaponSwitch
+        | ControlRow::WheelZoom
+        | ControlRow::PhoneWheel
+        | ControlRow::RadioWs => {
             if idx != 0 { "on" } else { "off" }.to_owned()
         }
         ControlRow::SprintMode => mnk::SprintMode::ALL
@@ -447,6 +462,24 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
                     if on { "on" } else { "off" },
                     file_label(&p)
                 )
+            })
+        }
+        ControlRow::WheelZoom => {
+            let on = idx != 0;
+            mnk::set_wheel_zoom_enabled(on).map(|p| {
+                format!("WheelZoom -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
+            })
+        }
+        ControlRow::PhoneWheel => {
+            let on = idx != 0;
+            mnk::set_phone_wheel_enabled(on).map(|p| {
+                format!("PhoneWheel -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
+            })
+        }
+        ControlRow::RadioWs => {
+            let on = idx != 0;
+            mnk::set_radio_ws_enabled(on).map(|p| {
+                format!("RadioWS -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
             })
         }
         ControlRow::PromptStyle => {
@@ -726,7 +759,7 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             "Keyboard driving",
             if mnk::keyboard_driving_setting() { "on" } else { "off" }.to_owned(),
             "now",
-            "W/S gas/brake or throttle, Shift/Ctrl lean or pitch, Space handbrake/boat jump, Q/E yaw, G gear. F5 toggles.",
+            "W/S gas/brake or throttle, Shift/Ctrl lean or pitch, Space handbrake/boat jump, Q/E yaw, G gear. Ctrl+F5 toggles.",
         ),
         ControlRow::VehicleAutoCenter => (
             "Vehicle auto-center",
@@ -750,6 +783,24 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             if mnk::wheel_weapon_switch_enabled() { "on" } else { "off" }.to_owned(),
             "now",
             "Scroll wheel cycles weapons on foot and items inside Weapon Wheel (Map zoom and Menus unaffected).",
+        ),
+        ControlRow::WheelZoom => (
+            "Wheel weapon zoom",
+            if mnk::wheel_zoom_enabled() { "on" } else { "off" }.to_owned(),
+            "now",
+            "While aiming on foot the scroll wheel zooms (D-Pad Up/Down). The mouse prompt icon changes on next start.",
+        ),
+        ControlRow::PhoneWheel => (
+            "Phone wheel scroll",
+            if mnk::phone_wheel_enabled() { "on" } else { "off" }.to_owned(),
+            "now",
+            "Wheel in the phone: home menu scrolls Left/Right, apps scroll Up/Down (D-Pad). No weapon switch.",
+        ),
+        ControlRow::RadioWs => (
+            "Vehicle menu W/S keys",
+            if mnk::radio_ws_enabled() { "on" } else { "off" }.to_owned(),
+            "now",
+            "Driving with the vehicle menu held (DpadLeft, Z): W/S choose its sections up/down, not gas/brake.",
         ),
         ControlRow::PromptStyle => (
             "Button prompts",
@@ -825,7 +876,7 @@ fn show_controls(s: &State) {
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
         format!("Default: {}. Applies immediately and saves to bindings.ini.", mnk::CONTROLS[i].default_text)
     } else {
-        "Applies immediately and saves to bindings.ini. Hotkeys: F5 on-foot, F6 cursor, F8 auto-center, [/] sens.".to_owned()
+        "Applies immediately and saves to bindings.ini. Hotkeys: Ctrl+F5 on-foot, F6 cursor, F8 auto-center, [/] sens.".to_owned()
     };
     let mut effect = wrap(&effect_text, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());

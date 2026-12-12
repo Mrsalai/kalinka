@@ -1301,5 +1301,19 @@ export default {
   "{0}: {1} PC Setup fixes are not applied yet ({2}). Apply them below and try again.": "{0}：還有 {1} 項電腦檢查修復尚未應用（{2}）。請在下方應用後重試。",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0}：「電腦設定」中還有 {1} 項修復{2}尚未套用（{3}）。請在下方套用後再試一次。",
   "−1 Level": "降低 1 級",
-  "−2 Levels": "降低 2 級"
+  "−2 Levels": "降低 2 級",
+  "Lean Forward": "向前傾",
+  "While driving: lean forward (Shift by default).": "駕駛時：向前傾（預設 Shift）。",
+  "Lean Back": "向後傾",
+  "While driving: lean back (Ctrl by default).": "駕駛時：向後傾（預設 Ctrl）。",
+  "Motorbike Boost": "機車加速",
+  "Motorbike or moped: boost (LS) instead of drive-by aim (Mouse2 by default).": "機車或速克達：加速 (LS) 取代車內瞄準（預設 Mouse2）。",
+  "Vehicle Cinematic Camera": "載具電影鏡頭",
+  "In a vehicle: toggles the cinematic camera (Y by default).": "在載具中：切換電影鏡頭（預設 Y）。",
+  "Soft Triggers (toggle)": "柔和扳機（切換）",
+  "On foot: LMB / RMB press LT / RT gradually. On by themselves at the safe drill (T by default).": "步行時：LMB / RMB 逐漸按下 LT / RT。在保險箱鑽孔時自動開啟（預設 T）。",
+  "Vehicle / Radio Menu (Driving)": "載具 / 電台選單（駕駛）",
+  "Hold while driving: vehicle and radio menu, W/S choose (left Alt by default).": "駕駛時按住：載具和電台選單，W/S 選擇（預設左 Alt）。",
+  "D-Down+Menu": "D-Down+Menu",
+  "LT/RT analog": "LT/RT analog"
 } satisfies Record<string, string>
