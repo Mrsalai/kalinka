@@ -1,7 +1,6 @@
-//! The settings menu over the game: toggled with F10, driven by a pad's
-//! d-pad or left stick, A and B and the shoulders, or by the keyboard's
-//! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
-//! gives the buttons held at each of its polls). The menu takes input while
+//! The settings menu toggles with F10, View + Menu or both shoulders + View.
+//! Navigate with the d-pad or left stick, A, B and the shoulder buttons,
+//! or with the arrows, Enter, Escape, Tab and the page keys. The menu takes input while
 //! open and briefly waits for its own controls to be released on closing.
 //! Drawn by `larp_gpu::overlay`.
 
@@ -694,7 +693,10 @@ fn when_text(when: When) -> (&'static str, Tone) {
 }
 
 fn title_bar(page: usize) -> Row {
-    let mut title = vec![span(1, "Settings", Tone::Heading)];
+    let mut title = vec![
+        span(1, "Settings", Tone::Heading),
+        span(11, "F10 / View+Menu / LB+RB+View", Tone::Dim),
+    ];
     let mut column = 42;
     for (i, name) in ["Picture", "Untested", "Controls"].iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
@@ -1033,6 +1035,19 @@ mod tests {
             manager: None,
             live: false,
             applied: false,
+        }
+    }
+
+    #[test]
+    fn a_held_pad_shortcut_toggles_the_overlay_once_per_press() {
+        let mut s = open_menu();
+        s.menu.open = false;
+        for open in [true, false] {
+            assert!(poll(&mut s, TOGGLE, true, &[]));
+            assert_eq!(s.menu.open, open);
+            assert!(poll(&mut s, TOGGLE, true, &[]));
+            assert_eq!(s.menu.open, open);
+            assert_eq!(poll(&mut s, 0, false, &[]), open);
         }
     }
 
