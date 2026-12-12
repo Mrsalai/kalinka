@@ -3163,7 +3163,8 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       syncInput(key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key])
       return false
     }
-    if (key === 'bindings' || key === 'gameDir') {
+    // Without a chosen file, the bindings file follows the game and data folders.
+    if (key === 'bindings' || key === 'gameDir' || key === 'dataDir') {
       bindingsRevision++
       bindingsState = undefined
       bindingsLoading = false
@@ -3203,7 +3204,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
         setNotice(t('Data folder changed. Existing saves in "{0}" were not moved — use PC Setup → Import Saves if you want to copy them here.', previous))
       }
     }
-    if (key === 'bindings' || key === 'gameDir') await refreshBindings()
+    if (key === 'bindings' || key === 'gameDir' || key === 'dataDir') await refreshBindings()
     if (key === 'larpExe') {
       packages = []
       runtimesChecked = false
