@@ -18,7 +18,7 @@
 mod font;
 pub mod perf;
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// The colour of a span of text.
@@ -190,7 +190,48 @@ pub(crate) fn hide_top() {
 /// Shows `panel` below the middle of the output from the next present on, in place of the one
 /// shown there: a minigame's meter of native input's.
 pub fn show_low(panel: Panel) {
+    *LOW_PAINTER.lock().unwrap_or_else(|e| e.into_inner()) = None;
     put(Place::Low, panel);
+}
+
+/// A picture painted for the low place: opaque pixels, row by row, and where its top left
+/// corner goes on the output. Only its own pixels are drawn: no panel around it.
+pub struct Painted {
+    pub left: u32,
+    pub top: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<[u8; 3]>,
+}
+
+/// Paints the low place's picture for an output of the given width and height, or nothing.
+pub type Painter = Arc<dyn Fn(u32, u32) -> Option<Painted> + Send + Sync>;
+
+/// The low place's painter while it shows one in place of a panel, and its number.
+static LOW_PAINTER: Mutex<Option<(u64, Painter)>> = Mutex::new(None);
+
+/// Shows what `painter` paints in the low place from the next present on, in place of the
+/// panel or picture shown there: a meter of native input's that a text panel cannot draw.
+pub fn show_painted_low(painter: Painter) {
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+    *LOW_PAINTER.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, painter));
+    mark_shown(Place::Low);
+}
+
+/// The low place's painted picture for a `width` x `height` output and its number, unless
+/// none is shown or it is the one numbered `drawn`.
+fn painted_low(drawn: u64, width: u32, height: u32) -> Option<Option<(u64, Painted)>> {
+    let (number, painter) = LOW_PAINTER.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    if number == drawn {
+        return Some(None);
+    }
+    let painted = painter(width, height)?;
+    let fits = painted.width > 0
+        && painted.height > 0
+        && painted.pixels.len() == (painted.width * painted.height) as usize
+        && painted.left + painted.width <= width
+        && painted.top + painted.height <= height;
+    Some(fits.then_some((number, painted)))
 }
 
 /// Shows nothing in the low place from the next present on.
@@ -816,7 +857,9 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Picture, Place, SLOTS, Texel, changed_panel, encode, perf, raster, scale, size};
+    use super::{
+        Look, PLACES, Painted, Panel, Picture, Place, SLOTS, Texel, changed_panel, encode, painted_low, perf, raster, scale, size,
+    };
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -849,6 +892,8 @@ mod copy {
         buffer: ID3D12Resource,
         footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         inset: u32,
+        /// Where a painted picture's top left corner goes, in place of its place's.
+        at: Option<(u32, u32)>,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -936,7 +981,7 @@ mod copy {
         };
         // SAFETY: the new mapped buffer holds pitch bytes for each row.
         unsafe { encode(picture, texel, data, pitch as usize) };
-        Some(Prepared { buffer, footprint, inset })
+        Some(Prepared { buffer, footprint, inset, at: None })
     }
 
     pub(super) fn prepare_corner(panel: &Panel, output: Output) -> Option<Prepared> {
@@ -991,6 +1036,19 @@ mod copy {
             *drawn = None;
         }
         let d = drawn.get_or_insert_with(|| Drawn { output, panel: None, number: 0 });
+        if place == Place::Low {
+            match painted_low(d.number, width, height) {
+                Some(Some((number, painted))) => {
+                    let Painted { left, top, width: w, height: h, pixels } = painted;
+                    let picture = Picture { width: w, height: h, pixels };
+                    d.panel = Some(Prepared { at: Some((left, top)), ..prepare(host, &picture, format, texel, 0)? });
+                    d.number = number;
+                    return record_prepared(list, back, width, height, place, d.panel.as_ref()?);
+                }
+                Some(None) => return record_prepared(list, back, width, height, place, d.panel.as_ref()?),
+                None => {}
+            }
+        }
         let look_of = |panel: &Panel| match place {
             Place::Middle => {
                 let s = scale(panel, width, height);
@@ -1019,17 +1077,21 @@ mod copy {
         place: Place,
         panel: &Prepared,
     ) -> Option<ID3D12Resource> {
-        let Prepared { buffer, footprint, inset } = panel;
+        let Prepared { buffer, footprint, inset, at } = panel;
         let inset = *inset;
         let f = footprint.Footprint;
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
-            Place::Top => ((width - f.Width) / 2, inset),
-            Place::Low => ((width - f.Width) / 2, (height * 2 / 3).min(height - f.Height - inset)),
+        let (x, y) = match (place, at) {
+            (_, Some((x, y))) if x + f.Width <= width && y + f.Height <= height => (*x, *y),
+            (_, Some(_)) => return None,
+            (place, None) => match place {
+                Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+                Place::Corner => (inset, inset),
+                Place::Top => ((width - f.Width) / 2, inset),
+                Place::Low => ((width - f.Width) / 2, (height * 2 / 3).min(height - f.Height - inset)),
+            },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.

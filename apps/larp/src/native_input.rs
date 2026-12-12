@@ -1510,10 +1510,11 @@ pub(crate) fn table_camera_key(live: &native_live::Live, action: u32) -> Option<
     (is_focus_camera(action) && at_stroke_game()).then(|| table_camera_keys(live).next()).flatten()
 }
 
-/// The gym set on screen while the aim button holds it (`None`: hidden): a pink meter below the middle of
-/// the screen, its middle line the anchor (where the aim button was pressed), filled right of it while
-/// the mouse is above (lifting) and left of it while below (lowering), to `place` (-1 to 1, the reach)
-/// ([`native_gym`]). Drawn again only when the fill moves by a step.
+/// The gym set on screen while the aim button holds it (`None`: hidden): an upright pink meter right of
+/// the player, its middle line the anchor (where the aim button was pressed), filled up from it while
+/// the mouse is above (lifting) and down from it while below (lowering), to `place` (-1 to 1, the reach)
+/// ([`native_gym`]). Only the bar is drawn: no text, no panel. Drawn again only when the fill moves by a
+/// step.
 fn gym_bar(place: Option<f32>) {
     const NONE: i32 = i32::MIN;
     const STEPS: f32 = 48.0;
@@ -1527,27 +1528,41 @@ fn gym_bar(place: Option<f32>) {
         return;
     }
     let fill = step as f32 / STEPS;
-    // A bar across a small panel below the middle of the output (this layer's text panels have no
-    // upright picture): the middle is the anchor, the fill runs right of it while the mouse is
-    // above (lifting) and left of it while below (lowering).
-    use larp_gpu::overlay::{Band, Panel, Row, Span, Tone};
-    const FILL: [u8; 3] = [232, 104, 152];
-    const EMPTY: [u8; 3] = [96, 44, 66];
-    let middle = 32768u16;
-    let reach = (fill.abs() * f32::from(middle)).round() as u16;
-    let parts = if fill >= 0.0 {
-        vec![(middle, EMPTY), (reach, FILL)]
-    } else {
-        vec![(middle - reach, EMPTY), (reach, FILL)]
-    };
-    let title = Span { column: 1, text: "Weights: mouse up lifts, down lowers".to_owned(), tone: Tone::Dim };
-    larp_gpu::overlay::show_low(Panel {
-        columns: 40,
-        rows: vec![
-            Row { band: Band::Plain, spans: vec![title] },
-            Row { band: Band::Meter { parts, mark: Some(middle), thick: 8 }, spans: Vec::new() },
-        ],
-    });
+    larp_gpu::overlay::show_painted_low(std::sync::Arc::new(move |width: u32, height: u32| {
+        // Styled like the title's own meters (the stamina bar, the bike's pink ring): a filled bar in
+        // a thin black frame, upright, split in half by a thin black line at the anchor. The output's
+        // height sets every size and the place: right of the player, its middle a little under the
+        // output's.
+        const FILL: [u8; 3] = [232, 104, 152];
+        const EMPTY: [u8; 3] = [72, 33, 50];
+        const LINE: [u8; 3] = [0, 0, 0];
+        let tall = ((height as f32 * 0.16) as u32).max(40) & !1;
+        let thick = (height / 80).max(6);
+        let line = (height / 720).max(1);
+        let lower = (height as f32 * 0.074) as u32;
+        let right = (height as f32 * 0.42) as u32;
+        let (w, h) = (thick + 2 * line, tall + 2 * line);
+        let left = (width / 2 + right).checked_sub(w / 2)?;
+        let top = (height / 2 + lower).checked_sub(h / 2)?;
+        let mid = line + tall / 2;
+        let reach = (fill.abs() * (tall / 2) as f32).round() as u32;
+        let (from, to) = if fill >= 0.0 { (mid - reach, mid) } else { (mid, mid + reach) };
+        let mut pixels = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let frame = y < line || y >= h - line || x < line || x >= w - line;
+                let split = y >= mid - line / 2 && y < mid + line.div_ceil(2);
+                pixels.push(if frame || split {
+                    LINE
+                } else if y >= from && y < to {
+                    FILL
+                } else {
+                    EMPTY
+                });
+            }
+        }
+        Some(larp_gpu::overlay::Painted { left, top, width: w, height: h, pixels })
+    }));
 }
 
 /// The strongest mode of the modes of the actions that are active: position wins.
