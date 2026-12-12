@@ -454,7 +454,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "LeanForward", aliases: &["lean_forward", "BikeLeanForward", "bike_lean_forward"], label: "Vehicle Lean Forward", about: "While driving: lean forward (left stick up). The key's pad buttons rest there. Several keys allowed.", default_text: "Shift" },
     ControlMeta { key: "LeanBack", aliases: &["lean_back", "BikeLeanBack", "bike_lean_back"], label: "Vehicle Lean Back", about: "While driving: lean back (left stick down). Bind one side (RCtrl) to keep the other (LCtrl) for its pad button. Several keys allowed.", default_text: "Ctrl" },
     ControlMeta { key: "BikeBoost", aliases: &["bike_boost"], label: "Motorbike Boost", about: "On a motorbike or moped (not a bicycle): presses LS (boost / nitro, horn with it, as on the pad) in place of the key's driving role (Mouse2: drive-by aim).", default_text: "Mouse2" },
-    ControlMeta { key: "SoftTriggers", aliases: &["soft_triggers"], label: "Soft Triggers (toggle)", about: "On foot: LT / RT (RMB / LMB) ramp up while held and back down when let go, for minigames that want partial pressure. They turn on by themselves at the safe drill (SoftTriggersAuto = 1), where this key turns them off; elsewhere it turns them on until the minigame, seat or stick context changes. A notice at the bottom shows when they are on.", default_text: "T" },
+    ControlMeta { key: "SoftTriggers", aliases: &["soft_triggers"], label: "Soft Triggers (toggle)", about: "On foot: LT / RT (RMB / LMB) ramp up while held and back down when let go, for minigames that want partial pressure. They turn on by themselves at the safe drill (SoftTriggersAuto = 1), where this key turns them off; elsewhere it turns them on until the minigame, seat or stick context changes.", default_text: "T" },
     ControlMeta { key: "CinematicCamera", aliases: &["cinematic_camera"], label: "Vehicle Cinematic Camera", about: "In any vehicle: toggles the cinematic camera (holds D-Pad Down and taps Menu, the title's Quick Navigation 'CINEMATIC'). On foot it does nothing.", default_text: "Y" },
     ControlMeta { key: "VehicleMenu", aliases: &["vehicle_menu"], label: "Vehicle / Radio Menu (Driving)", about: "Hold while driving: D-Pad Left (vehicle menu: mode, car, radio), W/S choose. On foot it does nothing (Alt stays Mouse -> Right Stick).", default_text: "LAlt" },
     ControlMeta { key: "LookUp", aliases: &[], label: "Right Stick Up (Minigame)", about: "Keyboard Right Stick up fallback. Hold the mouse right-stick modifier (default Alt) for full WASD in vehicles.", default_text: "I" },
@@ -2083,7 +2083,7 @@ impl TriggerMode {
     }
 }
 
-/// The `SoftTriggers` toggle and its notice at the bottom of the screen.
+/// The `SoftTriggers` toggle; each switch is logged with its reason (no notice on screen).
 #[derive(Default)]
 struct SoftToggle {
     key_was: bool,
@@ -2093,19 +2093,15 @@ struct SoftToggle {
     suppressed: bool,
     /// T turned soft triggers on away from the drill.
     manual: bool,
-    notice: Option<String>,
+    logged: Option<(bool, bool)>,
 }
 
 impl SoftToggle {
-    /// Whether the triggers ramp this frame; updates the notice.
-    fn step(&mut self, auto: bool, drill: bool, on_foot: bool, context: StickContext, key: bool, key_vk: u8) -> bool {
+    /// Whether the triggers ramp this frame; logs each switch.
+    fn step(&mut self, auto: bool, drill: bool, on_foot: bool, context: StickContext, key: bool) -> bool {
         let on = self.decide(auto, drill, on_foot, context, key);
-        let notice = on_foot.then(|| soft_notice(on, drill, key_vk)).flatten();
-        if notice != self.notice {
-            match &notice {
-                Some(text) => larp_gpu::overlay::show_notice(notice_panel(text)),
-                None => larp_gpu::overlay::hide_notice(),
-            }
+        let state = (on, on_foot && drill);
+        if self.logged.unwrap_or((false, false)) != state {
             let reason = match (on, drill) {
                 (true, true) => "script LT + RT active (drill, cable hook...)",
                 (true, false) => "turned on with the SoftTriggers key",
@@ -2113,7 +2109,7 @@ impl SoftToggle {
                 (false, false) => "drill ended, or the seat / stick context changed, or the key turned them off",
             };
             tracing::info!(on, drill, manual = self.manual, suppressed = self.suppressed, reason, "mouse and keyboard: soft triggers switched");
-            self.notice = notice;
+            self.logged = Some(state);
         }
         on
     }
@@ -2142,27 +2138,6 @@ impl SoftToggle {
 fn soft_triggers() -> std::sync::MutexGuard<'static, SoftToggle> {
     static S: OnceLock<Mutex<SoftToggle>> = OnceLock::new();
     S.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The notice at the bottom of the screen: soft triggers on, or the drill
-/// with them off (how to turn them on). `None`: no notice.
-fn soft_notice(on: bool, drill: bool, key: u8) -> Option<String> {
-    let key = if key == 0 { "SoftTriggers key".to_owned() } else { vk_name(key) };
-    match (on, drill) {
-        (true, true) => Some(format!("Analog triggers ON - hold LMB / RMB to press gradually, click for a full press   [{key}] off")),
-        (true, false) => Some(format!("Soft triggers ON - LMB / RMB press gradually   [{key}] off")),
-        (false, true) => Some(format!("Analog triggers off - press [{key}] to press LMB / RMB gradually")),
-        (false, false) => None,
-    }
-}
-
-/// One line of text as an overlay panel.
-fn notice_panel(text: &str) -> larp_gpu::overlay::Panel {
-    use larp_gpu::overlay::{Band, Panel, Row, Span, Tone};
-    Panel {
-        columns: u16::try_from(text.len()).unwrap_or(u16::MAX),
-        rows: vec![Row { band: Band::Plain, spans: vec![Span { column: 0, text: text.to_owned(), tone: Tone::Text }] }],
-    }
 }
 
 /// Keep both ramps and momentary pressures with the mouse so losing focus
@@ -2966,7 +2941,6 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
         in_world && actual_seat == Seat::None && crate::vehicle::in_world(),
         context,
         soft_key,
-        b.soft_triggers,
     );
     let mode = TriggerMode::select(
         gameplay && !unlocked && context != StickContext::Radio && !larp_gpu::pipeline::holding_input(),
@@ -5462,12 +5436,8 @@ mod tests {
         assert!(!s.decide(false, true, true, idle, false));
         assert!(s.decide(false, true, true, idle, true));
         assert!(!s.decide(false, false, true, idle, false));
-        // The notice says what is on and how to change it.
-        assert!(soft_notice(true, true, b'T').unwrap().ends_with("[T] off"));
-        assert!(soft_notice(true, false, b'T').unwrap().starts_with("Soft triggers ON"));
-        assert_eq!(soft_notice(false, true, b'T').unwrap(), "Analog triggers off - press [T] to press LMB / RMB gradually");
-        assert_eq!(soft_notice(false, false, b'T'), None);
     }
+
 
     fn click_sprint_keys(b: &Bindings) -> Vec<u8> {
         bound_keys_of(b)

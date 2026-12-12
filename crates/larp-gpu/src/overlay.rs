@@ -99,11 +99,9 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
-    /// The middle of the bottom: short notices ([`show_notice`]).
-    Bottom = 3,
 }
 
-const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Bottom];
+const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -112,7 +110,7 @@ struct Slot {
     panel: Mutex<Option<(u64, Panel)>>,
 }
 
-static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
+static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -185,17 +183,6 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
-}
-
-/// Shows `panel` in the middle of the bottom from the next present on, in
-/// place of the one shown there (a short notice, as "soft triggers on").
-pub fn show_notice(panel: Panel) {
-    put(Place::Bottom, panel);
-}
-
-/// Shows no panel at the bottom from the next present on.
-pub fn hide_notice() {
-    take_away(Place::Bottom);
 }
 
 /// Whether a panel is to be drawn.
@@ -865,7 +852,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * asked * steps).round() / steps).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
+    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -996,7 +983,7 @@ mod copy {
                 let s = scale(panel, width, height);
                 (s > 0).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top | Place::Bottom => corner_look(panel, output),
+            Place::Corner | Place::Top => corner_look(panel, output),
         };
         if let Some((number, panel)) = changed_panel(place, d.number) {
             // An unrenderable replacement must not freeze the old panel.
@@ -1029,8 +1016,6 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => (inset, inset),
             Place::Top => ((width - f.Width) / 2, inset),
-            // A sixth of the height above the bottom, over the title's subtitle line.
-            Place::Bottom => ((width - f.Width) / 2, (height - f.Height).saturating_sub(height / 6).max(inset)),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1075,7 +1060,7 @@ mod copy {
             assert_eq!(panel_scale(), 100);
             for (asked, kept) in [(50, 75), (75, 75), (125, 125), (200, 200), (900, 200), (100, 100)] {
                 ask_panel_scale(asked);
-                let [menu, corner, banner, _bottom] = PLACES.map(output);
+                let [menu, corner, banner] = PLACES.map(output);
                 assert_eq!(corner.panel_percent, Some(kept));
                 assert_eq!(corner == original[1], kept == 100);
                 assert_eq!(menu, original[0]);
