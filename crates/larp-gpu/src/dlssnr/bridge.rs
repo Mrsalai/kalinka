@@ -386,6 +386,38 @@ mod tests {
         }
     }
 
+    /// With `direct`, NR moves each BT.2020 channel by at most 1.5 x paper white, for coloured
+    /// pixels and NR outputs too, and for very high white points: a laptop panel reporting
+    /// 52,800 nits at paper white 150 gives `white_rel` 352.
+    #[test]
+    fn hdr_bridge_nr_change_per_channel_is_bounded() {
+        let nr_outputs: Vec<[f32; 3]> = (0..27)
+            .map(|i: u8| [i % 3, i / 3 % 3, i / 9].map(|c| f32::from(c) / 2.0))
+            .collect();
+        for (paper_white, max_nits) in [(203.0, 1000.0), (150.0, 10000.0), (150.0, 52800.0)] {
+            for max_rgb in [false, true] {
+                let p = Params {
+                    max_rgb,
+                    ..Params::new(paper_white, max_nits)
+                };
+                for orig in pq_inputs() {
+                    for &nr in &nr_outputs {
+                        let out = resolve(orig, nr, 1.0, false, &p);
+                        for c in 0..3 {
+                            let moved =
+                                (pq_to_nits(out[c]) - pq_to_nits(orig[c])).abs() / p.paper_white;
+                            assert!(
+                                moved <= 1.5 + 1e-3,
+                                "white_rel {} max_rgb {max_rgb}: {orig:?} with NR {nr:?} moved channel {c} by {moved} x paper white",
+                                p.white_rel
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// NR handing back exactly what it was given leaves the picture as it was,
     /// above paper white and outside BT.709 too, for both NR surface formats and any gain.
     #[test]
