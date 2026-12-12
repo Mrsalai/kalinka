@@ -1597,7 +1597,7 @@ fn progress() {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
-        let mut shown: Option<(u64, u64)> = None;
+        let mut shown: Option<(u64, u64, BulkLimit)> = None;
         let mut last = (0, 0);
         let mut tail_since = None;
         loop {
@@ -1655,10 +1655,21 @@ fn progress() {
                 empty_since = None;
             }
             let visible = !hide_banner && (hold || (!startup_only && of >= SHOWN_FROM));
-            if visible && shown != Some((made, of)) {
-                shown = Some((made, of));
-                crate::overlay::show_at_top(progress_panel(made, of));
-            } else if !visible && shown.take().is_some() {
+            if visible {
+                // A memory cap can change while the count stands still. Read
+                // the scheduler's decision without blocking a worker or
+                // taking another memory sample on the progress thread.
+                let limit = if waiting != 0 && bulk_building() {
+                    QUEUE.try_lock().map(|q| q.bulk_limit)
+                        .unwrap_or_else(|_| shown.map_or(BulkLimit::Full, |s| s.2))
+                } else {
+                    BulkLimit::Full
+                };
+                if shown != Some((made, of, limit)) {
+                    shown = Some((made, of, limit));
+                    crate::overlay::show_at_top(progress_panel(made, of, limit));
+                }
+            } else if shown.take().is_some() {
                 crate::overlay::hide_top();
             }
         }
@@ -1670,12 +1681,12 @@ fn progress() {
 }
 
 /// The progress panel: the count, and a bar under it.
-fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
+fn progress_panel(made: u64, of: u64, limit: BulkLimit) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;
     let count = format!("{made} / {of}");
     let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
-    Panel {
+    let mut panel = Panel {
         columns: COLUMNS,
         rows: vec![
             Row {
@@ -1690,7 +1701,16 @@ fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
                 spans: Vec::new(),
             },
         ],
+    };
+    if limit != BulkLimit::Full {
+        let cap = limit.slots(usize::MAX);
+        let text = format!("Low memory - up to {cap} worker{}", if cap == 1 { "" } else { "s" });
+        panel.rows.push(Row {
+            band: Band::Plain,
+            spans: vec![Span { column: 0, text, tone: Tone::Fixed }],
+        });
     }
+    panel
 }
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
@@ -2962,6 +2982,26 @@ mod tests {
             assert_eq!(limit.slots(8), count);
         }
         assert_eq!(BulkLimit::Critical.update(None), BulkLimit::Full);
+    }
+
+    #[test]
+    fn progress_shows_the_memory_cap_until_compilation_recovers() {
+        // #1195 had 6.4 GiB of physical RAM free but only 1917 MiB of commit.
+        let mut q = Queue::new();
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        q.push(&p, QUEUED);
+        let normal = progress_panel(15, 98_000, BulkLimit::Full);
+        assert_eq!(normal.rows.len(), 2);
+        for (commit, expected) in [(1917, "2 workers"), (950, "1 worker"), (2050, "2 workers")] {
+            assert!(q.pause_for_memory(2, || Some((commit << 20, 6527 << 20))));
+            let panel = progress_panel(15, 98_000, q.bulk_limit);
+            assert_eq!(panel.rows[..2], normal.rows);
+            let note = &panel.rows[2].spans[0].text;
+            assert!(note.contains("Low memory") && note.ends_with(expected));
+            assert!(note.len() <= usize::from(panel.columns));
+        }
+        assert!(!q.pause_for_memory(2, || Some((RESUME_BYTES, 6527 << 20))));
+        assert_eq!(progress_panel(15, 98_000, q.bulk_limit), normal);
     }
 
     #[test]
