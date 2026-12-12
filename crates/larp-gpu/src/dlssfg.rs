@@ -726,15 +726,29 @@ fn pending_input(title_list: This, inputs: Option<Inputs>) {
     // title's, `crate::list::thin`.)
     let key = crate::list::submitted_as(title_list) as usize;
     let mut pending = held(&PENDING);
+    if record_pending(&mut pending, key, inputs) {
+        UNSUBMITTED.fetch_add(1, Relaxed);
+    }
+    PENDING_ANY.store(true, Relaxed);
+}
+
+/// Return whether a different list had to be evicted.
+fn record_pending<T>(pending: &mut Vec<(usize, T)>, key: usize, inputs: T) -> bool {
     // A list recorded again without having been submitted, and lists the
     // title threw away.
     pending.retain(|(k, _)| *k != key);
-    if pending.len() >= 8 {
+    let full = pending.len() >= 8;
+    if full {
         pending.remove(0);
-        UNSUBMITTED.fetch_add(1, Relaxed);
     }
     pending.push((key, inputs));
-    PENDING_ANY.store(true, Relaxed);
+    full
+}
+
+/// No entry leaves the submitted slot alone. An entry containing None clears it.
+fn take_pending<T>(pending: &mut Vec<(usize, T)>, key: usize) -> Option<T> {
+    let i = pending.iter().position(|(k, _)| *k == key)?;
+    Some(pending.remove(i).1)
 }
 
 /// The title submits `lists`, in this order, on the thread that presents:
@@ -746,8 +760,7 @@ pub(crate) fn submitted(lists: &[This]) {
     }
     let mut pending = held(&PENDING);
     for &list in lists {
-        if let Some(i) = pending.iter().position(|(k, _)| *k == list as usize) {
-            let (_, mut inputs) = pending.remove(i);
+        if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
             let mut submitted = held(&SUBMITTED);
             // A dispatch no present took: its reset still counts.
             if let Some(inputs) = &mut inputs {
@@ -2207,6 +2220,35 @@ pub(crate) fn report(frames: f64) {
 mod tests {
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
     use super::{Duration, Instant, Shown, VecDeque, schedule_remaining};
+    use super::{record_pending, take_pending};
+
+    #[test]
+    fn a_missed_upscale_clears_only_the_list_that_reaches_submission() {
+        let mut pending = Vec::new();
+        record_pending(&mut pending, 1, Some(41));
+        record_pending(&mut pending, 2, Some(42));
+        record_pending(&mut pending, 1, None);
+        assert_eq!(take_pending(&mut pending, 3), None);
+        assert_eq!(take_pending(&mut pending, 2), Some(Some(42)));
+        assert_eq!(take_pending(&mut pending, 1), Some(None));
+        assert_eq!(take_pending(&mut pending, 1), None);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn retrying_a_missed_upscale_in_a_full_queue_keeps_other_lists() {
+        let mut pending = Vec::new();
+        for key in 0..8 {
+            assert!(!record_pending(&mut pending, key, Some(key)));
+        }
+        assert!(!record_pending(&mut pending, 7, None));
+        assert!(!record_pending(&mut pending, 7, Some(77)));
+        assert_eq!(take_pending(&mut pending, 7), Some(Some(77)));
+        for key in 0..7 {
+            assert_eq!(take_pending(&mut pending, key), Some(Some(key)));
+        }
+        assert!(pending.is_empty());
+    }
 
     #[test]
     fn fsr_spacing_starts_when_the_first_present_is_submitted() {

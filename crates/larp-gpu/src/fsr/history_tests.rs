@@ -43,6 +43,19 @@ fn only_a_successful_dispatch_consumes_a_gap() {
 }
 
 #[test]
+fn a_rejected_explicit_reset_survives_more_skips_until_one_success() {
+    let upscaler = runtime();
+    assert!(!step(&upscaler, false, ffx::OK));
+    // The title requests a reset only once, on the failing camera cut.
+    assert!(step(&upscaler, true, ffx::ERROR));
+    assert!(step(&upscaler, false, ffx::ERROR));
+    upscaler.missed();
+    upscaler.missed();
+    assert!(step(&upscaler, false, ffx::OK));
+    assert!(!step(&upscaler, false, ffx::OK));
+}
+
+#[test]
 #[ignore = "requires a D3D12 device and signed FidelityFX binaries under LARP_FSR_PATH"]
 fn native_aa_recovers_from_a_missed_dispatch() {
     use crate::host::transition;
