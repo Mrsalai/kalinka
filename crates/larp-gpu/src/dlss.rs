@@ -308,10 +308,15 @@ fn selection() -> u64 {
     }
 }
 
-/// DLSS or FSR answers as the title was last told, or as asked before it
-/// was told anything (for the settings menu).
-pub(crate) fn on() -> bool {
-    upscaler() != OWN
+/// TAAU supplies no frame-generation inputs. Before the first selection
+/// only an explicit TAAU request counts. Auto can still be probing adapters.
+/// A live change takes effect at the same reset as the render targets.
+pub(crate) fn using_taau() -> bool {
+    taau_for(TAKEN.load(Relaxed), ASKED_UPSCALER.load(Relaxed))
+}
+
+fn taau_for(taken: u64, requested: u32) -> bool {
+    if taken == NOT_TAKEN { requested == OWN } else { upscaler_of(taken) == OWN }
 }
 
 // Tequila 94e3ef8: the first samplers can precede the first dispatch.
@@ -2092,6 +2097,20 @@ mod tests {
         for budget in [None, Some((1280, 800))] {
             let request = feature_request(Console::SeriesS, budget, output, output, output, false);
             assert_eq!(request.quality, 2);
+        }
+    }
+
+    #[test]
+    fn taau_blocks_frame_generation_only_while_selected() {
+        let selected = |backend: u32| (u64::from(backend) << super::UPSCALER_SHIFT) | u64::from(QUALITY.to_bits());
+        assert!(super::taau_for(super::NOT_TAKEN, OWN));
+        assert!(!super::taau_for(super::NOT_TAKEN, super::DEFAULT));
+        for backend in [DLSS, FSR, XESS] {
+            assert!(!super::taau_for(super::NOT_TAKEN, backend));
+            // Neither direction of a pending F10 change takes effect early.
+            assert!(!super::taau_for(selected(backend), OWN));
+            assert!(super::taau_for(selected(OWN), backend));
+            assert!(!super::taau_for(selected(backend), backend));
         }
     }
 
