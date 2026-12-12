@@ -981,6 +981,7 @@ export default {
   "Start": "开始",
   "Starting PowerShell": "启动 PowerShell",
   "Starting update…": "正在开始更新…",
+  "Start the game when shader preparation finishes": "着色器准备完成后启动游戏",
   "Starting…": "正在启动…",
   "Startup": "启动",
   "Stick Look Sensitivity": "摇杆视角灵敏度",

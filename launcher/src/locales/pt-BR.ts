@@ -834,6 +834,7 @@ export default {
   "Start": "Iniciar",
   "Starting PowerShell": "Iniciando o PowerShell",
   "Starting update…": "Iniciando atualização…",
+  "Start the game when shader preparation finishes": "Iniciar o jogo ao concluir a preparação dos shaders",
   "Starting…": "Iniciando…",
   "Startup": "Inicialização",
   "Stick Look Sensitivity": "Sensibilidade da câmera no analógico",

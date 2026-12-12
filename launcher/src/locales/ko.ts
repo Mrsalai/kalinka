@@ -993,6 +993,7 @@ export default {
   "Start": "시작",
   "Starting PowerShell": "PowerShell 시작 중",
   "Starting update…": "업데이트 시작 중…",
+  "Start the game when shader preparation finishes": "셰이더 준비가 끝나면 게임 시작",
   "Starting…": "시작 중…",
   "Startup": "시작",
   "Stick Look Sensitivity": "스틱 시점 감도",

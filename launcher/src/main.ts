@@ -205,6 +205,7 @@ let lookKeysOpen = false
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats = new ShaderStats()
 let shaderResult: { interrupted: boolean } | undefined
+let playAfterShaders: Paths | undefined
 
 /* ============================================================================
  * Utilities
@@ -718,6 +719,7 @@ function resetLiveMetrics(kind: ProcessKind): void {
   if (kind === 'shaders') {
     shaderStats = new ShaderStats()
     shaderResult = undefined
+    playAfterShaders = undefined
   }
 }
 
@@ -1117,6 +1119,11 @@ function updateShaderDrawer(): void {
     }
   }
   if (cancelBtn) cancelBtn.disabled = stopping
+  const autoPlay = el<HTMLInputElement>('after-shaders-play')
+  if (autoPlay) {
+    autoPlay.checked = !!playAfterShaders
+    autoPlay.disabled = starting || stopping || !ready
+  }
 
   if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '…'
   if (track && fill) {
@@ -1429,6 +1436,10 @@ function renderPlay(): string {
             <div class="shader-counter"><dt>${tx('Pipelines')}</dt><dd id="shader-c-pipelines">—</dd></div>
             <div class="shader-counter"><dt>${tx('Elapsed')}</dt><dd id="shader-c-elapsed">00:00</dd></div>
           </dl>
+          <label class="shader-autoplay">
+            ${renderSwitch('after-shaders', 'play', 'Start the game when shader preparation finishes', !!playAfterShaders)}
+            ${tx('Start the game when shader preparation finishes')}
+          </label>
         </div>
 
       <section class="quick-card" aria-label="${tx('Quick graphics settings')}">
@@ -3127,6 +3138,8 @@ async function refreshSettings(report = false): Promise<void> {
 
 function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<boolean> {
   if (updateInstalling) return Promise.resolve(false)
+  // Don't automatically launch a different executable or game folder.
+  playAfterShaders = undefined
   if (key !== 'cacheDir') return savePath(key, value)
   // The input's change event runs on blur, before Open receives its click.
   // Keep that edit's result even if validation finishes before the click.
@@ -3253,7 +3266,7 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (revision === updateRevision && typeof chosen === 'string') await changePath(key, chosen)
 }
 
-async function launchProcess(kind: ProcessKind): Promise<void> {
+async function launchProcess(kind: ProcessKind, requestedPaths?: Paths): Promise<void> {
   if (isBusyProcess() || runtimeBusy || modsBusy || updateInstalling) return
   if (!pathsReady(kind, pathStates)) return
   starting = true
@@ -3274,6 +3287,8 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     }
     await flushPendingWrites()
     if (needsCache && edit !== cacheEdit) return
+    // A folder selection can finish while the automatic launch waits for saves.
+    if (requestedPaths && Object.entries(requestedPaths).some(([key, path]) => config.paths[key as keyof Paths] !== path)) return
     if (revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
     await invoke<void>('start_process', { config, kind, changes: {} })
   } catch (error) {
@@ -3287,6 +3302,7 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
 
 async function stopProcess(): Promise<void> {
   if (stopping || !process?.active) return
+  playAfterShaders = undefined
   stopping = true
   updateChrome()
   try {
@@ -4440,6 +4456,9 @@ function wireEvents(): void {
       void changeMods(() => setMod(action, checked))
     } else if (target.dataset.autoscroll && target instanceof HTMLInputElement) {
       setAutoScroll(target.checked)
+    } else if (target.dataset.afterShaders && target instanceof HTMLInputElement) {
+      playAfterShaders = target.checked && !target.disabled && process?.active && process.kind === 'shaders'
+        ? { ...config.paths } : undefined
     } else if (target.dataset.launcherLanguage) {
       void changeLanguage(target.value).catch(error => setNotice(error, true))
     } else if (target.dataset.path) {
@@ -4504,6 +4523,7 @@ function wireEvents(): void {
 
     if (target.dataset.path === 'cacheDir') {
       // Invalidate older checks as soon as typing resumes, before the next blur.
+      playAfterShaders = undefined
       cacheEdit = { value: target.value }
     } else if (target.id === 'setting-search') {
       if (!search.trim()) untestedOpen = !!el<HTMLDetailsElement>('advanced-disclosure')?.open
@@ -4883,6 +4903,33 @@ async function changeLanguage(value: string): Promise<void> {
   void saveConfig().catch(() => { /* saveConfig already reports errors. */ })
 }
 
+function handleProcessStatus(payload: ProcessStatus): void {
+  const wasActive = !!process?.active
+  const wasPreparing = wasActive && process?.kind === 'shaders'
+  process = payload
+  if (tab === 'Mods' && wasActive !== process.active) renderPane()
+  if (process.active && !wasActive) resetLiveMetrics(process.kind)
+  if (!process.active) {
+    const interrupted = process.cancelled || process.failed
+    // A 100% progress update can precede cancellation or a failed exit.
+    const requestedPaths = wasPreparing && process.kind === 'shaders'
+      && !stopping && !interrupted && !shaderStats.incomplete ? playAfterShaders : undefined
+    playAfterShaders = undefined
+    stopping = false
+    if (process.kind === 'shaders') shaderResult = { interrupted }
+    telemetry.startedAt = null
+    if (process.failed && process.message) {
+      const refined = refineFailureNotice(process)
+      setNotice(refined.text, true, refined.actions)
+    } else {
+      setNotice(process.message, process.failed)
+    }
+    if (process.kind === 'play') void refreshSettings()
+    if (requestedPaths) void launchProcess('play', requestedPaths)
+  }
+  updateChrome()
+}
+
 async function main(): Promise<void> {
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
@@ -4891,25 +4938,7 @@ async function main(): Promise<void> {
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
 
   await Promise.all([
-    listen<ProcessStatus>('process-status', ({ payload }) => {
-      const wasActive = !!process?.active
-      process = payload
-      if (tab === 'Mods' && wasActive !== process.active) renderPane()
-      if (process.active && !wasActive) resetLiveMetrics(process.kind)
-      if (!process.active) {
-        stopping = false
-        if (process.kind === 'shaders') shaderResult = { interrupted: process.cancelled || process.failed }
-        telemetry.startedAt = null
-        if (process.failed && process.message) {
-          const refined = refineFailureNotice(process)
-          setNotice(refined.text, true, refined.actions)
-        } else {
-          setNotice(process.message, process.failed)
-        }
-        if (process.kind === 'play') void refreshSettings()
-      }
-      updateChrome()
-    }),
+    listen<ProcessStatus>('process-status', ({ payload }) => handleProcessStatus(payload)),
     listen<LogLine[]>('process-log', ({ payload }) => {
       const ts = formatTimestamp()
       const currentKind = process?.kind

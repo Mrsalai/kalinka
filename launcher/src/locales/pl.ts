@@ -834,6 +834,7 @@ export default {
   "Start": "Uruchom",
   "Starting PowerShell": "Uruchamianie PowerShell",
   "Starting update…": "Uruchamianie aktualizacji…",
+  "Start the game when shader preparation finishes": "Uruchom grę po zakończeniu przygotowywania shaderów",
   "Starting…": "Uruchamianie…",
   "Startup": "Uruchamianie",
   "Stick Look Sensitivity": "Czułość rozglądania się drążkiem",

@@ -834,6 +834,7 @@ export default {
   "Start": "Başlat",
   "Starting PowerShell": "PowerShell başlatılıyor",
   "Starting update…": "Güncelleme başlatılıyor…",
+  "Start the game when shader preparation finishes": "Gölgelendiricilerin hazırlanması bitince oyunu başlat",
   "Starting…": "Başlatılıyor…",
   "Startup": "Başlangıç",
   "Stick Look Sensitivity": "Çubukla bakış hassasiyeti",

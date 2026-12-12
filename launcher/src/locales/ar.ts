@@ -834,6 +834,7 @@ export default {
   "Start": "بدء",
   "Starting PowerShell": "جارٍ تشغيل PowerShell",
   "Starting update…": "جارٍ بدء التحديث…",
+  "Start the game when shader preparation finishes": "ابدأ اللعبة عند انتهاء تحضير المظللات",
   "Starting…": "جارٍ البدء…",
   "Startup": "بدء التشغيل",
   "Stick Look Sensitivity": "حساسية النظر بالعصا",

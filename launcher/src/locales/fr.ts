@@ -1016,6 +1016,7 @@ export default {
   "Start": "Démarrer",
   "Starting PowerShell": "Démarrage de PowerShell",
   "Starting update…": "Démarrage de la mise à jour…",
+  "Start the game when shader preparation finishes": "Lancer le jeu à la fin de la préparation des shaders",
   "Starting…": "Démarrage…",
   "Startup": "Démarrage",
   "Stick Look Sensitivity": "Sensibilité de la visée au joystick",
