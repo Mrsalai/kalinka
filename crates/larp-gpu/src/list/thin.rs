@@ -690,16 +690,28 @@ fn start() {
         std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
         Some("0" | "normal" | "off" | "NORMAL" | "OFF")
     );
-    let fast_cores = matches!(
-        std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
-        Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
-    );
+    let cores_asked = std::env::var("LARP_THIN_CORES").ok().map(|v| v.trim().to_ascii_lowercase());
+    let fast_cores = matches!(cores_asked.as_deref(), Some("1" | "fast" | "pcores"));
+    // Default on a symmetric multi-CCD CPU whose title runs on one cache domain:
+    // the translators on the other, so they never preempt the title's threads
+    // (which cannot move off theirs). `all`: anywhere, as before.
+    let spare = if fast_cores || matches!(cores_asked.as_deref(), Some("all" | "0" | "off" | "any")) {
+        0
+    } else {
+        crate::host::spare_cores()
+    };
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
             if fast_cores {
                 crate::host::frame_thread();
+            } else if spare != 0 {
+                // SAFETY: plain call on our own thread; a refusal leaves it unbound.
+                unsafe {
+                    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+                    let _ = SetThreadAffinityMask(GetCurrentThread(), spare);
+                }
             }
             if boost_prio {
                 crate::host::disable_thread_power_throttling();
@@ -731,7 +743,13 @@ fn start() {
     tracing::info!(
         threads = n,
         priority = if boost_prio { "above_normal" } else { "normal" },
-        cores = if fast_cores { "fast" } else { "all" },
+        cores = if fast_cores {
+            "fast"
+        } else if spare != 0 {
+            "other cache domain"
+        } else {
+            "all"
+        },
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
 }

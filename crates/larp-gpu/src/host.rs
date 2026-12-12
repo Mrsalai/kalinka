@@ -1576,6 +1576,20 @@ pub fn set_frame_threads(count: usize) {
     FRAME_THREADS.store(count, Ordering::Relaxed);
 }
 
+static SPARE_CORES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Records the processors outside the title's that are of the same core class
+/// (the other cache domain of a symmetric multi-CCD CPU): the deferred-list
+/// translators run there, off the title's cores. `0`: none.
+pub fn set_spare_cores(mask: usize) {
+    SPARE_CORES.store(mask, Ordering::Relaxed);
+}
+
+/// See [`set_spare_cores`].
+pub(crate) fn spare_cores() -> usize {
+    SPARE_CORES.load(Ordering::Relaxed)
+}
+
 /// Effective logical processor count for title/frame threads (`<=12T` guards use
 /// this so 6P+8E hybrid CPUs pinned to 12 P-core threads get 6-core protections).
 pub(crate) fn effective_frame_threads() -> usize {

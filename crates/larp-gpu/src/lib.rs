@@ -144,7 +144,7 @@ mod writers;
 
 pub use host::{
     alt_enter, ask_display_mode, display_mode_status, on_background_thread, on_every_report,
-    on_failure, on_frame_thread, set_frame_threads,
+    on_failure, on_frame_thread, set_frame_threads, set_spare_cores,
     on_report, on_window_input, window_input,
 };
 pub use hostmem::title_wc_heap;
