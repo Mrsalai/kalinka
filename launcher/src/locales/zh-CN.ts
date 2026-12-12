@@ -18,6 +18,7 @@ export default {
   "DNS lookup failed.": "DNS 查询失败。",
   "Connection failed.": "连接失败。",
   "Network request failed.": "网络请求失败。",
+  "GPU failure (0x887A0005). GPU crash details were off. Enable them to collect more information in launcher.log if the crash repeats. This may reduce performance.": "GPU 故障（0x887A0005）。“GPU 崩溃详情”当时处于关闭状态。启用该选项后，若再次崩溃，launcher.log 将记录更多信息。这可能会降低性能。",
   "GPU crash details": "GPU 崩溃详情",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "GPU 崩溃时将更多信息保存到 launcher.log。可能会降低性能。",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "此版本需要支持 x86-64-v3 的处理器。不可用的功能：{0}。",

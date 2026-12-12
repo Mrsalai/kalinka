@@ -17,6 +17,7 @@ export default {
   "DNS lookup failed.": "فشل البحث عبر DNS.",
   "Connection failed.": "تعذّر الاتصال.",
   "Network request failed.": "فشل طلب الشبكة.",
+  "GPU failure (0x887A0005). GPU crash details were off. Enable them to collect more information in launcher.log if the crash repeats. This may reduce performance.": "خطأ في بطاقة الرسومات (0x887A0005). كان خيار «تفاصيل تعطل بطاقة الرسومات» معطّلاً. فعّله لجمع مزيد من المعلومات في launcher.log إذا تكرر التعطل. قد ينخفض الأداء.",
   "GPU crash details": "تفاصيل تعطل بطاقة الرسومات",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "يحفظ تفاصيل إضافية في launcher.log عند تعطل بطاقة الرسومات. قد يقلل الأداء.",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "يتطلب هذا الإصدار معالجًا يدعم x86-64-v3. الميزات غير المتاحة: {0}.",

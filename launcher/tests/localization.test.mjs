@@ -21,6 +21,7 @@ registerHooks({
 const { backendText } = await import('../src/backend-text.ts')
 const { esc, renderChoices, renderSwitch } = await import('../src/ui.ts')
 const read = file => readFileSync(new URL(file, import.meta.url), 'utf8')
+const gpuDetailsOff = 'GPU failure (0x887A0005). GPU crash details were off. Enable them to collect more information in launcher.log if the crash repeats. This may reduce performance.'
 const languages = LAUNCHER_LANGUAGES.map(([code]) => code).filter(code => !['en', 'auto'].includes(code))
 globalThis.document = { documentElement: {} }
 
@@ -290,6 +291,7 @@ function requiredMessages() {
     "LLVM aborted after an invalid cast (0xC0000409). Include launcher.log in your report.",
     "Game breakpoint at +0x19f4f58 (0x80000003). The 3840×2160 mode in the log is fixed and can differ from your output resolution. Include launcher.log and crashes.log in your report.",
     "Game breakpoint at +0x56a2afd (0x80000003). Try turning off Ultrawide in Graphics and restarting the game.",
+    gpuDetailsOff,
     "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.",
     "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.",
   ]) {
@@ -453,6 +455,55 @@ test('startup recovery renders localized notices and opens only the relevant des
     assert.equal(result.text, message)
     assert.ok(result.actions.every(a => !['notice-open-runtimes', 'notice-pick-game'].includes(a.action)))
   }
+})
+
+test('a GPU removal without diagnostics links to the existing switch without enabling it', async () => {
+  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
+  const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) &&
+    ['refineFailureNotice', 'runAction', 'selectTab'].includes(node.name?.text))
+  const filter = { value: 'unrelated' }
+  const switchId = 'option-gpuCrashDiagnostics'
+  assert.ok(advancedEngineFields.includes('gpuCrashDiagnostics'))
+  assert.ok(renderSwitch('option', 'gpuCrashDiagnostics', 'GPU crash details', false).includes('id="' + switchId + '"'))
+  let focused = 0
+  const option = { checked: false, focus() { focused++ }, closest() {} }
+  const state = {
+    t, tab: 'Play', settingsTab: 'game', search: filter.value, capturingBind: null, notice: undefined,
+    setupChecks: [{ title: 'GPU', fix: true }], isBulkSetupFix: () => true,
+    drawSettingsTabContent() {}, renderPane() {}, refreshSettings() {},
+    el(id) {
+      if (state.tab !== 'Settings' || state.settingsTab !== 'advanced') return
+      if (id === 'setting-search') return filter
+      if (id === switchId && !state.search) return option
+    },
+  }
+  runInNewContext(ts.transpileModule(functions.map(node => node.getText()).join('\n'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText, state)
+  const notice = message => state.refineFailureNotice({ message, startupError: null })
+  for (const code of languages) {
+    await setLanguage(code, null)
+    const { text, actions } = notice(gpuDetailsOff)
+    assert.deepEqual(Array.from(actions, a => a.action), ['notice-open-gpu-diagnostics', 'notice-open-setup', 'open-logs'])
+    assert.notEqual(backendText(text), gpuDetailsOff)
+    assert.match(backendText(text), /0x887A0005/)
+    assert.match(backendText(text), /launcher\.log/)
+  }
+  for (const raw of ['GPU failure (0x887A0005). Check the driver.', 'internal VODKA error: ' + gpuDetailsOff]) {
+    assert.ok(notice(raw).actions.every(a => a.action !== 'notice-open-gpu-diagnostics'))
+  }
+  state.setupChecks = []
+  const { actions } = notice(gpuDetailsOff)
+  assert.deepEqual(Array.from(actions, a => a.action), ['notice-open-gpu-diagnostics', 'open-logs'])
+  await state.runAction(actions[0].action)
+  assert.equal(focused, 1)
+  state.capturingBind = { action: 'jump' }
+  state.search = 'unrelated'
+  await state.runAction(actions[0].action)
+  assert.equal(focused, 2)
+  assert.equal(filter.value, '')
+  assert.equal(state.capturingBind, null)
+  assert.equal(option.checked, false)
 })
 
 test('save import results and option changes render localized, escaped labels', async () => {

@@ -17,6 +17,7 @@ export default {
   "DNS lookup failed.": "DNS-Abfrage fehlgeschlagen.",
   "Connection failed.": "Verbindung fehlgeschlagen.",
   "Network request failed.": "Netzwerkanfrage fehlgeschlagen.",
+  "GPU failure (0x887A0005). GPU crash details were off. Enable them to collect more information in launcher.log if the crash repeats. This may reduce performance.": "GPU-Fehler (0x887A0005). „Details zu GPU-Abstürzen“ war ausgeschaltet. Aktiviere die Option, damit bei einem weiteren Absturz mehr Informationen in launcher.log stehen. Das kann die Leistung verringern.",
   "GPU crash details": "Details zu GPU-Abstürzen",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "Speichert bei einem GPU-Absturz mehr Details in launcher.log. Kann die Leistung reduzieren.",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "Diese Version benötigt eine x86-64-v3-CPU. Nicht verfügbare Funktionen: {0}.",

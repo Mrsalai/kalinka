@@ -19,6 +19,7 @@ export default {
   "DNS lookup failed.": "DNS 조회에 실패했습니다.",
   "Connection failed.": "연결할 수 없습니다.",
   "Network request failed.": "네트워크 요청에 실패했습니다.",
+  "GPU failure (0x887A0005). GPU crash details were off. Enable them to collect more information in launcher.log if the crash repeats. This may reduce performance.": "GPU 오류(0x887A0005). ‘GPU 오류 세부 정보’가 꺼져 있었습니다. 이 옵션을 켜면 문제가 다시 발생할 때 launcher.log에 더 많은 정보가 기록됩니다. 성능이 저하될 수 있습니다.",
   "GPU crash details": "GPU 오류 세부 정보",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "GPU 오류 발생 시 launcher.log에 추가 정보를 기록합니다. 성능이 저하될 수 있습니다.",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "이 버전에는 x86-64-v3 CPU가 필요합니다. 사용할 수 없는 기능은 {0}입니다.",

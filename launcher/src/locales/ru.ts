@@ -18,6 +18,7 @@ export default {
   "DNS lookup failed.": "Ошибка поиска DNS.",
   "Connection failed.": "Не удалось подключиться.",
   "Network request failed.": "Ошибка сетевого запроса.",
+  "GPU failure (0x887A0005). GPU crash details were off. Enable them to collect more information in launcher.log if the crash repeats. This may reduce performance.": "Сбой видеокарты (0x887A0005). Параметр «Подробности сбоев видеокарты» был отключён. Включите его, чтобы при повторном сбое в launcher.log сохранилось больше информации. Это может снизить производительность.",
   "GPU crash details": "Подробности сбоев видеокарты",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "Сохраняет сведения о сбое видеокарты в launcher.log. Может снизить производительность.",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "Для этой версии нужен процессор x86-64-v3. Недоступные функции: {0}.",

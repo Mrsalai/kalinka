@@ -498,6 +498,12 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
   const missingFixes = setupChecks.filter(isBulkSetupFix)
   const warnings = setupChecks.filter(c => (c.status === 'bad' || c.status === 'warn') && !c.fix)
 
+  if (raw.startsWith('GPU failure (0x887A0005). GPU crash details were off.')) {
+    const actions: NoticeAction[] = [{ label: 'GPU crash details', action: 'notice-open-gpu-diagnostics', primary: true }]
+    if (missingFixes.length) actions.push({ label: 'Open PC Setup', action: 'notice-open-setup' })
+    return { text: raw, actions: [...actions, logs] }
+  }
+
   const actions: NoticeAction[] = []
   if (missingFixes.length > 0) {
     actions.push({ label: t('Apply missing fixes ({0})', missingFixes.length), action: 'setup-apply-all', primary: true })
@@ -3931,6 +3937,21 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       else selectTab('Settings')
       el('category-graphics')?.focus()
       break
+    case 'notice-open-gpu-diagnostics': {
+      // The switch can be hidden by a previous Advanced search. Selecting
+      // it here leaves the performance trade-off to the player.
+      capturingBind = null
+      search = ''
+      const filter = el<HTMLInputElement>('setting-search')
+      if (filter) filter.value = ''
+      settingsTab = 'advanced'
+      if (tab === 'Settings') drawSettingsTabContent()
+      else selectTab('Settings')
+      const option = el('option-gpuCrashDiagnostics')
+      option?.focus({ preventScroll: true })
+      option?.closest('.setting-row')?.scrollIntoView({ block: 'center' })
+      break
+    }
     case 'hero-play':
     case 'topbar-launch':
       if (process?.active) await stopProcess()

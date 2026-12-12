@@ -762,6 +762,7 @@ struct Diagnostics {
     llvm_abort: Option<LlvmAbort>,
     ultrawide_requested: bool,
     ultrawide_patched: bool,
+    gpu_diagnostics_off: bool,
     /// #927: receipt time, stderr line number and archive offset of the last two failures.
     packs: [Option<(Instant, u64, u64)>; 2],
     stderr_lines: u64,
@@ -794,6 +795,12 @@ impl Diagnostics {
                 })
                 && packs_breakpoint(trimmed))
             .then(Instant::now);
+            // #1206: host_gpu_failed uses 0x887A0005 for every GPU failure.
+            // Only a removal report explicitly saying DRED was off warrants
+            // that suggestion. A later fault supersedes this one.
+            self.gpu_diagnostics_off = line.source == "stderr"
+                && trimmed.starts_with("larp: host gpu failure: host gpu device removed after ")
+                && trimmed.contains("; no gpu diagnostics requested.");
             self.fault.clear();
             self.fault
                 .push(line.text.trim().trim_start_matches("larp: ").to_owned());
@@ -1394,6 +1401,9 @@ fn diagnose_failure(kind: Kind, code: Option<i32>, diagnostics: &Diagnostics, cr
     let hex = raw as u32;
     let lower = crash_tail.to_ascii_lowercase();
     if matches!(hex, 0x887A_0005..=0x887A_0007) {
+        if kind == Kind::Play && hex == 0x887A_0005 && diagnostics.gpu_diagnostics_off {
+            return "GPU failure (0x887A0005). GPU crash details were off. Enable them to collect more information in launcher.log if the crash repeats. This may reduce performance.".into();
+        }
         return format!("GPU failure (0x{hex:08X}). Check the driver and see launcher.log for details.");
     }
     if commit_failure(&lower) {
@@ -2014,6 +2024,42 @@ mod tests {
         ] {
             let text = diagnose_run(Kind::Shaders, code, None, &invalid);
             assert!(text.starts_with("Prepare Shaders stopped on an illegal instruction (0xC000001D)."));
+        }
+    }
+
+    #[test]
+    fn offer_gpu_details_only_for_an_explicit_uninstrumented_removal() {
+        const OFF: &str = "larp: host GPU failure: host GPU device removed after 1 submissions sent ahead of 32 lists; no GPU diagnostics requested. Enable GPU crash details in Settings > Advanced to collect DRED data.; device removed: Экземпляр устройства GPU приостановлен. (0x887A0005)";
+        let exit = Some(0x887A_0005_u32 as i32);
+        let message = |lines: &[&str]| {
+            let d = diagnostics(lines);
+            d.exit_message(Kind::Play, exit, &d.fault.join("\n"))
+        };
+        let hint = message(&[OFF]);
+        assert!(hint.starts_with("GPU failure (0x887A0005). GPU crash details were off."));
+        assert!(hint.contains("launcher.log") && hint.contains("performance"));
+        let generic = message(&[]);
+        assert_ne!(generic, hint);
+        for line in [
+            OFF.replace("no GPU diagnostics requested.", "no device-removed data from this D3D12."),
+            OFF.replace("device removed after", "queue failed after"),
+            format!("title said: {OFF}"),
+            format!("ERROR larp_gpu::host: {OFF}"),
+        ] {
+            assert_eq!(message(&[&line]), generic, "{line}");
+        }
+        assert_eq!(message(&[OFF, "larp: host GPU failure: device removed"]), generic);
+        let mut stdout = Diagnostics::default();
+        stdout.observe(&Line { source: "stdout", text: OFF.to_owned() }, &OFF.to_ascii_lowercase());
+        assert_eq!(stdout.exit_message(Kind::Play, exit, OFF), generic);
+        let d = diagnostics(&[OFF]);
+        for (kind, code) in [
+            (Kind::Shaders, exit),
+            (Kind::Profile, exit),
+            (Kind::Play, Some(0x887A_0006_u32 as i32)),
+            (Kind::Play, Some(0xC000_0409_u32 as i32)),
+        ] {
+            assert_eq!(d.exit_message(kind, code, OFF), diagnose_run(kind, code, None, OFF));
         }
     }
 
