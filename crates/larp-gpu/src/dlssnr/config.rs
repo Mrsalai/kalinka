@@ -556,16 +556,16 @@ impl Config {
                         self.scale = f.clamp(0.25, 1.0);
                     }
                 }
-                    "hdr_bridge" => {
-                        if let Some(b) = parse_bool(val) {
-                            self.hdr_bridge = b;
-                        }
+                "hdr_bridge" => {
+                    if let Some(b) = parse_bool(val) {
+                        self.hdr_bridge = b;
                     }
-                    "hdr_bridge_curve" => {
-                        if let Some(b) = parse_curve(val) {
-                            self.hdr_bridge_max_rgb = b;
-                        }
+                }
+                "hdr_bridge_curve" => {
+                    if let Some(b) = parse_curve(val) {
+                        self.hdr_bridge_max_rgb = b;
                     }
+                }
                 "control_mask_rgb" => {
                     if matches!(val.to_ascii_lowercase().as_str(), "off" | "none" | "0") {
                         self.control_mask_rgb = None;
@@ -960,6 +960,17 @@ pub(crate) fn changes(before: &Config, after: &Config) -> String {
         format!("{:.2}", before.scale),
         format!("{:.2}", after.scale),
     );
+    f(
+        "hdr_bridge",
+        before.hdr_bridge.to_string(),
+        after.hdr_bridge.to_string(),
+    );
+    let curve = |max_rgb: bool| if max_rgb { "maxrgb" } else { "channel" };
+    f(
+        "hdr_bridge_curve",
+        curve(before.hdr_bridge_max_rgb).into(),
+        curve(after.hdr_bridge_max_rgb).into(),
+    );
     out.join(", ")
 }
 
@@ -1007,6 +1018,15 @@ mod tests {
             "local_tone 0.00 -> 0.20, mix_amount 0.60 -> 0.85"
         );
         assert_eq!(changes(&a, &a), "");
+        let hdr = Config {
+            hdr_bridge: true,
+            hdr_bridge_max_rgb: true,
+            ..a.clone()
+        };
+        assert_eq!(
+            changes(&a, &hdr),
+            "hdr_bridge false -> true, hdr_bridge_curve channel -> maxrgb"
+        );
     }
 
     #[test]
@@ -1087,10 +1107,16 @@ mod tests {
         cfg.apply_env_with(|k| (k == "LARP_DLSS_NR_HDR_CURVE").then(|| "MaxRGB".into()));
         assert!(cfg.hdr_bridge_max_rgb);
         cfg.apply_env_with(|k| (k == "LARP_DLSS_NR_HDR_CURVE").then(|| "bogus".into()));
-        assert!(cfg.hdr_bridge_max_rgb, "an unreadable value leaves it as it was");
+        assert!(
+            cfg.hdr_bridge_max_rgb,
+            "an unreadable value leaves it as it was"
+        );
         cfg.apply_ini_text("[dlss5]\nhdr_bridge_curve = channel\n");
         assert!(!cfg.hdr_bridge_max_rgb);
-        let on = Config { hdr_bridge_max_rgb: true, ..Config::default() };
+        let on = Config {
+            hdr_bridge_max_rgb: true,
+            ..Config::default()
+        };
         assert!(on.eval_changed(&Config::default()));
         assert_eq!(on.build_key(), Config::default().build_key());
         assert!(INI_TEMPLATE.contains("# hdr_bridge_curve = channel"));
@@ -1124,9 +1150,15 @@ mod tests {
         cfg.apply_ini_text("[dlss5]\nscale = 2\n");
         assert!((cfg.scale - 1.0).abs() < 1e-6, "above 1 is the full size");
         cfg.apply_ini_text("[dlss5]\nscale = 0.1\n");
-        assert!((cfg.scale - 0.25).abs() < 1e-6, "below a quarter is a quarter");
+        assert!(
+            (cfg.scale - 0.25).abs() < 1e-6,
+            "below a quarter is a quarter"
+        );
         cfg.apply_ini_text("[dlss5]\nscale = half\n");
-        assert!((cfg.scale - 0.25).abs() < 1e-6, "an unreadable value leaves it as it was");
+        assert!(
+            (cfg.scale - 0.25).abs() < 1e-6,
+            "an unreadable value leaves it as it was"
+        );
         // A new size is a new feature (`nr_size` keys it), not an NR reset of the old one.
         assert_eq!(cfg.build_key(), Config::default().build_key());
         assert!(INI_TEMPLATE.contains("# scale = 1.0"));

@@ -20,9 +20,13 @@
 //! (test `hlsl_has_the_same_constants`); the knee, fade and white point reach
 //! the shader as root constants from [`Params`].
 
+// Written as in ST 2084 and the HLSL copy in `shaders.rs`
+// (`hlsl_has_the_same_constants`), rather than rounded to f32.
+#[allow(clippy::excessive_precision)]
 pub(crate) const PQ_M1: f32 = 0.1593017578125;
 pub(crate) const PQ_M2: f32 = 78.84375;
 pub(crate) const PQ_C1: f32 = 0.8359375;
+#[allow(clippy::excessive_precision)]
 pub(crate) const PQ_C2: f32 = 18.8515625;
 pub(crate) const PQ_C3: f32 = 18.6875;
 /// SDR encoding handed to NR (the same 2.2 `planes.rs` assumes for the interface).
@@ -37,12 +41,14 @@ pub(crate) const FADE_HI: f32 = 2.0;
 pub(crate) const SOFT_CAP: f32 = 1.0;
 
 /// BT.709 -> BT.2020 (linear), as `planes.rs`.
+#[allow(clippy::excessive_precision)]
 pub(crate) const BT709_TO_2020: [[f32; 3]; 3] = [
     [0.6274039, 0.3292830, 0.0433131],
     [0.0690973, 0.9195404, 0.0113623],
     [0.0163914, 0.0880133, 0.8955953],
 ];
 /// BT.2020 -> BT.709 (linear): the inverse of [`BT709_TO_2020`].
+#[allow(clippy::excessive_precision)]
 pub(crate) const BT2020_TO_709: [[f32; 3]; 3] = [
     [1.6604910, -0.5876411, -0.0728499],
     [-0.1245505, 1.1328999, -0.0083494],
@@ -206,10 +212,22 @@ fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
 /// `PASS 3` without split screen or HUD: the PQ output for the PQ input
 /// `orig`, NR's SDR output `nr` and the blend gain `k` (1 for `direct`).
 pub(crate) fn resolve(orig: [f32; 3], nr: [f32; 3], k: f32, rgba8: bool, p: &Params) -> [f32; 3] {
-    let orig = orig.map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
+    let orig = orig.map(|c| {
+        if c.is_finite() {
+            c.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    });
     let rel = rel709_from_pq(orig, p);
     let in_q = sdr_from_pq(orig, p).map(|c| as_nr_surface(c, rgba8));
-    let nr = nr.map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
+    let nr = nr.map(|c| {
+        if c.is_finite() {
+            c.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    });
     let m = rel[0].max(rel[1]).max(rel[2]);
     let fade = 1.0 - smoothstep(p.fade_lo, p.fade_hi, m);
     let (a, b) = (rel_from_sdr3(nr, p), rel_from_sdr3(in_q, p));
@@ -263,11 +281,18 @@ mod tests {
 
     #[test]
     fn hdr_bridge_gamut_matrices_are_inverse() {
-        for (i, c) in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].into_iter().enumerate() {
+        for (i, c) in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            .into_iter()
+            .enumerate()
+        {
             let back = mul(&BT2020_TO_709, mul(&BT709_TO_2020, c));
             for j in 0..3 {
                 let want = if i == j { 1.0 } else { 0.0 };
-                assert!((back[j] - want).abs() < 2e-5, "column {i} row {j}: {}", back[j]);
+                assert!(
+                    (back[j] - want).abs() < 2e-5,
+                    "column {i} row {j}: {}",
+                    back[j]
+                );
             }
         }
         // White stays white.
@@ -297,7 +322,10 @@ mod tests {
             let n = p.paper_white * p.white_rel * i as f32 / 100.0;
             let s = sdr_from_pq([nits_to_pq(n); 3], &p)[0];
             let back = tone_inv(s.powf(SDR_GAMMA), &p) * p.paper_white;
-            assert!((back - n).abs() <= 0.002 * n.max(1.0), "{n} nits came back as {back}");
+            assert!(
+                (back - n).abs() <= 0.002 * n.max(1.0),
+                "{n} nits came back as {back}"
+            );
         }
     }
 
@@ -362,16 +390,22 @@ mod tests {
     /// above paper white and outside BT.709 too, for both NR surface formats and any gain.
     #[test]
     fn hdr_bridge_identity_nr_is_exact() {
-        for p in [params(), Params { max_rgb: true, ..params() }] {
-        for rgba8 in [false, true] {
-            for k in [1.0, 2.0, 5.0] {
-                for orig in pq_inputs() {
-                    let nr = sdr_from_pq(orig, &p).map(|c| as_nr_surface(c, rgba8));
-                    let out = resolve(orig, nr, k, rgba8, &p);
-                    assert_eq!(out, orig, "max_rgb {} rgba8 {rgba8} k {k}", p.max_rgb);
+        for p in [
+            params(),
+            Params {
+                max_rgb: true,
+                ..params()
+            },
+        ] {
+            for rgba8 in [false, true] {
+                for k in [1.0, 2.0, 5.0] {
+                    for orig in pq_inputs() {
+                        let nr = sdr_from_pq(orig, &p).map(|c| as_nr_surface(c, rgba8));
+                        let out = resolve(orig, nr, k, rgba8, &p);
+                        assert_eq!(out, orig, "max_rgb {} rgba8 {rgba8} k {k}", p.max_rgb);
+                    }
                 }
             }
-        }
         }
     }
 
@@ -379,8 +413,14 @@ mod tests {
     /// (the fade keeps the steep part of the inverse out), and not at all above the fade.
     #[test]
     fn hdr_bridge_small_nr_change_stays_small() {
-        for (max_nits, max_rgb) in [450.0, 600.0, 1000.0, 1500.0, 4000.0].into_iter().flat_map(|m| [(m, false), (m, true)]) {
-            let p = Params { max_rgb, ..Params::new(203.0, max_nits) };
+        for (max_nits, max_rgb) in [450.0, 600.0, 1000.0, 1500.0, 4000.0]
+            .into_iter()
+            .flat_map(|m| [(m, false), (m, true)])
+        {
+            let p = Params {
+                max_rgb,
+                ..Params::new(203.0, max_nits)
+            };
             let mut worst = 0.0f32;
             for i in 0..=2000 {
                 let n = p.paper_white * p.white_rel * i as f32 / 2000.0;
@@ -396,7 +436,10 @@ mod tests {
                     }
                 }
             }
-            assert!(worst < 0.1, "max {max_nits}: one step moved {worst} x paper white");
+            assert!(
+                worst < 0.1,
+                "max {max_nits}: one step moved {worst} x paper white"
+            );
         }
     }
 
@@ -412,7 +455,10 @@ mod tests {
         let two = rel(resolve(orig, nr, 2.0, false, &p));
         let want = rel_from_sdr(nr[1], &p);
         assert!((one - want).abs() < 2e-3, "{one} vs {want}");
-        assert!(((0.3 - two) - 2.0 * (0.3 - one)).abs() < 2e-3, "gain 2: {two}");
+        assert!(
+            ((0.3 - two) - 2.0 * (0.3 - one)).abs() < 2e-3,
+            "gain 2: {two}"
+        );
         // A darker NR gives a darker picture, never a brighter one.
         assert!(one < 0.3 && two < one);
     }
@@ -420,7 +466,9 @@ mod tests {
     /// NR's saturation change, as it made it in SDR, against what reaches the HDR picture.
     /// Bright skin (largest channel 0.8-0.95x paper white, inside the shoulder, before the fade).
     fn saturation_gain(p: &Params, scale: f32) -> f32 {
-        let sat = |c: [f32; 3]| (c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])) / c[0].max(c[1]).max(c[2]);
+        let sat = |c: [f32; 3]| {
+            (c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])) / c[0].max(c[1]).max(c[2])
+        };
         let rel = [1.0, 0.7, 0.4].map(|c| c * scale);
         let orig = mul(&BT709_TO_2020, rel).map(|c| nits_to_pq(c * p.paper_white));
         let in_q = sdr_from_pq(orig, p).map(|c| as_nr_surface(c, false));
@@ -437,7 +485,10 @@ mod tests {
         let p = Params::new(203.0, 450.0);
         for scale in [0.8, 0.9, 0.95] {
             let g = saturation_gain(&Params { max_rgb: true, ..p }, scale);
-            assert!((g - 1.0).abs() < 0.05, "max_rgb at {scale}: NR's saturation change x{g}");
+            assert!(
+                (g - 1.0).abs() < 0.05,
+                "max_rgb at {scale}: NR's saturation change x{g}"
+            );
         }
         // The per-channel shoulder is what amplifies it (the cause of the oversaturated picture).
         let g = saturation_gain(&p, 0.9);

@@ -330,7 +330,11 @@ pub(crate) fn perf_line() -> Option<String> {
         .map(|d| format!("  d={d:.2}%"))
         .unwrap_or_default();
     // Reduced size: the part of the output NR runs at.
-    let scale = if cfg.scale < 0.999 { format!(" x{:.2}", cfg.scale) } else { String::new() };
+    let scale = if cfg.scale < 0.999 {
+        format!(" x{:.2}", cfg.scale)
+    } else {
+        String::new()
+    };
     Some(format!(
         "{}/{} {}%{scale}  {ms}{delta}",
         cfg.preset.short_name(),
@@ -481,8 +485,17 @@ fn nr_size(size: [u32; 2], scale: f32) -> [u32; 2] {
 }
 
 impl Surfaces {
-    fn new(size: [u32; 2], nr_size: [u32; 2], nr_format: DXGI_FORMAT, out_format: DXGI_FORMAT) -> Option<Self> {
-        let nr_keep = if nr_size == size { None } else { Some(make_uav_texture(nr_size, nr_format)?) };
+    fn new(
+        size: [u32; 2],
+        nr_size: [u32; 2],
+        nr_format: DXGI_FORMAT,
+        out_format: DXGI_FORMAT,
+    ) -> Option<Self> {
+        let nr_keep = if nr_size == size {
+            None
+        } else {
+            Some(make_uav_texture(nr_size, nr_format)?)
+        };
         Some(Self {
             size,
             nr_size,
@@ -707,13 +720,19 @@ pub(crate) fn apply(
     let out_format = crate::host::swap_format(src_format).unwrap_or(DXGI_FORMAT_R8G8B8A8_UNORM);
     let build = applied_build;
     // Reduced size only where its shader variants compiled (else as before, logged once by `shaders`).
-    let nr_size = if shaders.scaled_ready() { nr_size(size, cfg.scale) } else { size };
+    let nr_size = if shaders.scaled_ready() {
+        nr_size(size, cfg.scale)
+    } else {
+        size
+    };
 
     let mut retired: Vec<Box<dyn Any + Send>> = Vec::new();
-    let surfaces_ok = session
-        .surfaces
-        .as_ref()
-        .is_some_and(|s| s.size == size && s.nr_size == nr_size && s.nr_format == nr_format && s.out_format == out_format);
+    let surfaces_ok = session.surfaces.as_ref().is_some_and(|s| {
+        s.size == size
+            && s.nr_size == nr_size
+            && s.nr_format == nr_format
+            && s.out_format == out_format
+    });
     if !surfaces_ok {
         if let Some(old) = session.surfaces.take() {
             retired.push(Box::new(old));
@@ -772,7 +791,10 @@ pub(crate) fn apply(
     ) && shaders.bridge_ready();
     let hdr_bridge = bridge_on.then(|| {
         let max_nits = crate::hdr::display_info().map_or(1000.0, |[_, max, _]| max);
-        bridge::Params { max_rgb: cfg.hdr_bridge_max_rgb, ..bridge::Params::new(crate::hdr::paper_white(), max_nits) }
+        bridge::Params {
+            max_rgb: cfg.hdr_bridge_max_rgb,
+            ..bridge::Params::new(crate::hdr::paper_white(), max_nits)
+        }
     });
     if let Some(b) = &hdr_bridge {
         // Logged again when the curve is switched live (1 = channel, 2 = maxrgb).
@@ -803,7 +825,13 @@ pub(crate) fn apply(
     unsafe {
         let to_uav: Vec<_> = prep_targets
             .iter()
-            .map(|r| transition(r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+            .map(|r| {
+                transition(
+                    r,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )
+            })
             .collect();
         list.ResourceBarrier(&to_uav);
     }
@@ -825,7 +853,13 @@ pub(crate) fn apply(
     unsafe {
         let to_srv: Vec<_> = prep_targets
             .iter()
-            .map(|r| transition(r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+            .map(|r| {
+                transition(
+                    r,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )
+            })
             .collect();
         list.ResourceBarrier(&to_srv);
     }
