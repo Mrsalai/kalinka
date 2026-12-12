@@ -82,6 +82,19 @@ The launcher's **PC Setup** page (opened once on first start) checks the usual c
 
 `.dll` and `.asi` mods in a `mods` folder beside `vodka.exe` load before the game starts (ported from LarpCity). `.asi` files beside ViceHook (`vicehook.dll`) are left to it. `LARP_MODS_DIR` adds another folder, `LARP_NO_MODS=1` turns loading off. Mods run with full access to your PC: only use ones you trust.
 
+### Seasons (with Dynamic Weather Fix)
+
+By default the weather season follows the story, so in Chapter 1 it stays in the dry season. With **Dynamic Weather Fix** on (`LARP_WEATHER_FIX=1`), `LARP_WEATHER_SEASON` picks the season yourself. Leave it unset to keep the story's seasons.
+
+| Value | Effect |
+|---|---|
+| `0`–`7` | Hold that season (0 is the dry season the story starts in; 5 and 6 are the wet season). |
+| `random` | A new season every `LARP_WEATHER_SEASON_DAYS` in-game days (1–30, default 2), switched at 06:00. Every season comes up before any repeats, weighted towards the wet season. |
+| `florida` | Like `random`, but mostly the wet season and the seasons either side of it, with an occasional dry day. |
+| `year` | A compressed calendar year: the seasons in order with their real relative lengths, one year every `LARP_WEATHER_YEAR_DAYS` in-game days (8–365, default 24). |
+
+The season changes only in free roam, never during a mission or while a script holds the weather. Set the variable before starting `vodka.exe` (the launcher passes it through). The log notes each change.
+
 ### Ultrawide (built-in VI-Ultrawide)
 
 Turn on **Ultrawide** in the launcher's Graphics page (or set `LARP_ULTRAWIDE=1`) to play at your monitor's own resolution: 21:9, 32:9 or any other shape, with the HUD and menus laid out for it and the loading art fitted. It is [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) by **outcome**, built into `vodka.exe` (no `dxgi.dll` needed). Its options (a fixed `res_x`/`res_y` instead of the monitor's, `fov_scale`, `hud_scale`, `disable_upscaling`, ...) are in `ultrawide\uw-options.ini` beside `vodka.exe`, created on the first start with it on. Off by default; 16:9 players need nothing.

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Added a season override for the experimental Dynamic Weather Fix. `LARP_WEATHER_SEASON` holds one season (`0`–`7`) or changes it over time (`random`, `florida` or `year`), so the weather is no longer stuck in Chapter 1's dry season. Unset, the seasons follow the story as before. See README → Seasons.
+
 ## 0.6.3 - First menu input and reflections
 
 - Fixed the first menu ignoring keyboard, mouse and controller input during startup compilation on supported builds. Thanks to the players who reported this in #756 and #781.
