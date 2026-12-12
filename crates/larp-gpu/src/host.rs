@@ -2142,6 +2142,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             }
         }
         let (device, selected, desc) = select_device(usage)?;
+        crate::pipeline::cache::activate(&selected);
         let adapter = selected.cast::<IDXGIAdapter3>().ok();
         let nvidia = desc.VendorId == 0x10de;
         let amd = desc.VendorId == 0x1002;

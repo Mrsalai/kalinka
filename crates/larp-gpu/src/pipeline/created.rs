@@ -50,6 +50,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::PCSTR;
 
+pub(super) mod lists;
+
 use super::Shader;
 use super::host::GraphicsState;
 
@@ -525,6 +527,15 @@ pub(crate) enum StoredShader {
 }
 
 impl StoredShader {
+    /// Offline batches borrow the original bytes without adding every
+    /// translation to the game's permanent shared shader registry.
+    pub(super) fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Bytes(_, bytes) => bytes,
+            Self::Shared(shader) => &shader.container,
+        }
+    }
+
     pub(crate) fn resolve(&mut self, stage: &'static str) -> Arc<Shader> {
         match self {
             Self::Shared(shader) => Arc::clone(shader),

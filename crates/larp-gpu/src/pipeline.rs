@@ -1159,6 +1159,8 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+pub mod cache;
+mod pack;
 mod created;
 pub(crate) mod emulation;
 pub(crate) mod host;

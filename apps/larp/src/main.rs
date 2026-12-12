@@ -88,6 +88,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect or repair the pipeline cache without starting the game.
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+    },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -204,6 +209,19 @@ enum Command {
     Nvprofile,
 }
 
+#[derive(Subcommand)]
+enum CacheAction {
+    /// Import personal lists and migrate legacy blobs without compiling.
+    Prepare,
+    /// Verify lists and blob hashes, then back up and remove damaged records.
+    Check,
+    /// Count creations and host blobs and check for a GPU driver change.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Unimplemented {
     Trap,
@@ -241,6 +259,16 @@ fn main() -> Result<()> {
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
+    let _cache_session = match &cli.command {
+        Command::Run { execute: true, .. }
+        | Command::PrepareShaders { .. }
+        | Command::Translate { pipelines: true, .. }
+        | Command::Cache { action: CacheAction::Prepare } => {
+            let dir = larp_core::Config::load()?.cache_subdir("pipelines")?;
+            Some(larp_gpu::pipeline::cache::start(&dir, false)?)
+        }
+        _ => None,
+    };
     match cli.command {
         Command::Inspect {
             file,
@@ -303,6 +331,19 @@ fn main() -> Result<()> {
                 mods::load_mods();
             }
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+        }
+        Command::Cache { action } => {
+            let cfg = larp_core::Config::load()?;
+            match action {
+                CacheAction::Prepare => {
+                    let dir = cfg.cache_dir.join("pipelines");
+                    larp_gpu::pipeline::cache::prepare(&dir)?;
+                    larp_gpu::pipeline::cache::status(&dir, false)?;
+                }
+                CacheAction::Check => larp_gpu::pipeline::cache::check(&cfg.cache_subdir("pipelines")?)?,
+                CacheAction::Status { json } => larp_gpu::pipeline::cache::status(&cfg.cache_dir.join("pipelines"), json)?,
+            }
+            Ok(())
         }
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),

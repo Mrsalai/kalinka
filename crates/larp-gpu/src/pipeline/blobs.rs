@@ -1,4 +1,6 @@
-//! Compiled host pipelines kept on disk, one cached blob each.
+//! Compiled host pipelines in a driver-specific pack on Windows.
+//! The legacy per-file backend below remains in use for PIX, Proton and
+//! installations where the driver identity could not be determined.
 //!
 //! Each host pipeline's own cache, `GetCachedBlob`, is kept in a file of
 //! its own, named by a hash of all that its host description holds
@@ -59,6 +61,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// The cache's folder for pipelines: the entries in `blobs/` under it, the
 /// lists of the title's creations (`super::created`) beside them.
 static DIR: OnceLock<PathBuf> = OnceLock::new();
+pub(super) static PACK: OnceLock<super::pack::Pack> = OnceLock::new();
 
 /// Keeps compiled pipelines and the lists of the title's creations in
 /// `dir` from now on.
@@ -315,7 +318,7 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
     header
 }
 
-fn validated_payload(bytes: &[u8]) -> Option<&[u8]> {
+pub(super) fn validated_payload(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.len() <= HEADER || &bytes[..8] != TAG {
         return None;
     }
@@ -331,7 +334,7 @@ fn hex_pair(pair: &[u8; 2]) -> Option<u8> {
     Some((digit(pair[0])? << 4) | digit(pair[1])?)
 }
 
-fn parse_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
+pub(super) fn parse_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
     let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
     if pairs.len() != N || !remainder.is_empty() {
         return None;
@@ -432,14 +435,19 @@ fn disk_index(dir: &Path) -> &'static DiskIndex {
 
 fn invalidate_indexed(name: &str) {
     if let (Some(dir), Some(key)) = (entries(), parse_hex(name)) {
-        disk_index(dir).remove(&key);
+        if let Some(pack) = PACK.get() {
+            pack.forget(&key);
+        } else {
+            disk_index(dir).remove(&key);
+        }
     }
 }
 
 thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
-    /// and whether [`pipeline`] passed one over because it had one.
-    static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// whether [`pipeline`] passed one over because it had one, and whether
+    /// a compute pipeline is passed over too (offline `warm`).
+    static WARMING: std::cell::Cell<(bool, bool, bool)> = const { std::cell::Cell::new((false, false, false)) };
     /// The last graphics or mesh pipeline name for the warm manifest
     /// on this thread ([`take_last_name`]).
     static LAST_NAME: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -463,10 +471,27 @@ pub(crate) fn entries_dir() -> Option<&'static Path> {
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
-    WARMING.set((warming, false));
-    let made = make();
-    let (_, passed) = WARMING.replace((false, false));
-    (made, passed)
+    with_warming(warming, false, make)
+}
+
+/// Like [`unless_on_disk`], and a compute pipeline whose blob is on disk is
+/// passed over too: for offline `warm`, which makes pipelines for their
+/// blobs alone.
+pub(crate) fn unless_on_disk_any<T>(make: impl FnOnce() -> T) -> (T, bool) {
+    with_warming(true, true, make)
+}
+
+// Mesh emulation needs a live compute PSO even during an offline warm.
+// Restore the enclosing policy on return and when a compile panic unwinds.
+fn with_warming<T>(warming: bool, compute: bool, make: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore((bool, bool, bool));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WARMING.set(self.0);
+        }
+    }
+    let _restore = Restore(WARMING.replace((warming, false, compute)));
+    (make(), passed_over())
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on
@@ -477,14 +502,19 @@ pub(crate) fn passed_over() -> bool {
 }
 
 /// Record the name once for the manifest and check the cache when warming.
-/// A compute pipeline always needs its host object and never uses the manifest.
+/// A compute pipeline needs its host object in the game and never uses the
+/// manifest; offline `warm` passes one over too when it is on disk.
 fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
+    let (warming, _, compute) = WARMING.get();
     if kind == "compute" {
-        return false;
+        if !compute {
+            return false;
+        }
+    } else {
+        LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     }
-    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && on_disk(name) {
-        WARMING.set((true, true));
+    if warming && on_disk(name) {
+        WARMING.set((true, true, compute));
         return true;
     }
     false
@@ -498,6 +528,9 @@ pub(crate) fn on_disk(name: &str) -> bool {
     }
     let Some(dir) = entries() else { return false };
     if let Some(key) = parse_hex(name) {
+        if let Some(pack) = PACK.get() {
+            return pack.contains(&key);
+        }
         return disk_index(dir).contains(&key);
     }
     std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
@@ -521,6 +554,15 @@ fn read(name: &str) -> Found {
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
+    if let (Some(pack), Some(key)) = (PACK.get(), parse_hex(name)) {
+        let found = match pack.read(&key) {
+            Ok(Some(bytes)) => Found::Blob(Arc::from(bytes)),
+            Ok(None) => Found::Absent,
+            Err(_) => Found::Damaged,
+        };
+        COUNTS.read.add(began.elapsed());
+        return found;
+    }
     let bytes = std::fs::read(path_of(dir, name));
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
@@ -535,6 +577,9 @@ fn read(name: &str) -> Found {
 /// The offline preparation hint needs a valid payload, not just a filename.
 /// Never use this as a substitute for driver validation when loading a PSO.
 pub(super) fn valid_payload(name: &str) -> bool {
+    if let (Some(pack), Some(key)) = (PACK.get(), parse_hex(name)) {
+        return matches!(pack.read(&key), Ok(Some(_)));
+    }
     // Check the file in place without building a second, resident PSO.
     use std::io::Read;
     let Some(dir) = entries() else { return false };
@@ -1018,7 +1063,21 @@ fn send(job: Job) -> bool {
                     &CREATED_WANTED,
                     |name, blob, replace| {
                         super::make::sync_worker_priority(super::make::bulk_building(), &mut current_bulk);
-                        if let Some(dir) = entries() {
+                        if let (Some(pack), Some(key)) = (PACK.get(), parse_hex(&name)) {
+                            let began = Instant::now();
+                            match pack.put(key, &blob, replace) {
+                                Ok(()) => {
+                                    COUNTS.written.fetch_add(1, Relaxed);
+                                    COUNTS.written_bytes.fetch_add(blob.len() as u64, Relaxed);
+                                }
+                                Err(e) => {
+                                    if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                                        tracing::warn!(error = %e, "pipeline pack write failed");
+                                    }
+                                }
+                            }
+                            COUNTS.write.add(began.elapsed());
+                        } else if let Some(dir) = entries() {
                             write(dir, disk_index(dir), &name, &blob, replace);
                         }
                         forget(&name, &blob);
@@ -1134,17 +1193,20 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
-/// At the end (`end_title`): waits up to 2 s for the
-/// writer's queue to be written, then says the counts.
-pub(crate) fn end() {
+/// Waits up to `timeout` for the writer's queue to be written.
+pub(crate) fn flush_writer(timeout: Duration) {
     let (lock, done) = &FLUSH;
     let held = lock.lock().unwrap_or_else(|e| e.into_inner());
     drop(
-        done.wait_timeout_while(held, Duration::from_secs(2), |_| {
-            COUNTS.queue.load(Acquire) > 0
-        })
-        .unwrap_or_else(|e| e.into_inner()),
+        done.wait_timeout_while(held, timeout, |_| COUNTS.queue.load(Acquire) > 0)
+            .unwrap_or_else(|e| e.into_inner()),
     );
+}
+
+/// At the end (`end_title`): waits up to 2 s for the
+/// writer's queue to be written, then says the counts.
+pub(crate) fn end() {
+    flush_writer(Duration::from_secs(2));
     say("the end");
 }
 
@@ -1207,6 +1269,24 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_mesh_compute_restores_offline_policy_even_on_panic() {
+        let (_, passed) = unless_on_disk_any(|| {
+            assert_eq!(WARMING.get(), (true, false, true));
+            let inner = std::panic::catch_unwind(|| {
+                unless_on_disk(false, || {
+                    assert_eq!(WARMING.get(), (false, false, false));
+                    panic!("test pipeline failure");
+                })
+            });
+            assert!(inner.is_err());
+            assert_eq!(WARMING.get(), (true, false, true));
+            WARMING.set((true, true, true));
+        });
+        assert!(passed);
+        assert_eq!(WARMING.get(), (false, false, false));
+    }
 
     #[test]
     fn only_graphics_and_mesh_record_warm_manifest_names() {
