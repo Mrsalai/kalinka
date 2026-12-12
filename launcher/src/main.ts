@@ -991,7 +991,7 @@ function defaultResolutionLabel(): string {
 
 function renderResolutionSelectHtml(id: string): string {
   const resDef = definitions.get('resolution')
-  const choices = resDef?.choices ?? ['1280x720', '1600x900', '1920x1080', '2560x1440', '3840x2160']
+  const choices = resDef?.choices ?? ['1280x720', '1600x900', '1920x1080', '2560x1440', '3840x2160', '5120x2160']
   const current = config.launch.resolution
   const opts: [string, string][] = [
     ['default', defaultResolutionLabel()],
