@@ -503,6 +503,8 @@ LeanBack = Ctrl
 CinematicCamera = Y
 SoftTriggers = T
 SoftTriggersAuto = 1
+# LeanCars = 0 leans on two-wheelers only: in a car or boat the lean keys press their pad buttons
+LeanCars = 1
 BikeBoost = Mouse2
 MoveUp = W
 MoveDown = S
@@ -613,6 +615,9 @@ struct Bindings {
     soft_triggers: u8,
     /// `SoftTriggersAuto`: soft triggers on by themselves at the drill.
     soft_auto: bool,
+    /// `LeanCars = 0`: lean on two-wheelers only; in a car or boat the lean
+    /// keys keep their pad buttons and the left stick stays level.
+    lean_cars: bool,
     /// LT/RT holds and their top-row decrease/increase keys. Zero means unavailable.
     light_triggers: [u8; 2],
     trigger_trim: [[u8; 2]; 2],
@@ -945,6 +950,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         cinematic_camera: b'Y',
         soft_triggers: b'T',
         soft_auto: true,
+        lean_cars: true,
         bike_boost: 2,
         light_triggers: [0; 2],
         trigger_trim: [[0; 2]; 2],
@@ -1127,6 +1133,10 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         }
         if out.eq_ignore_ascii_case("SoftTriggers") || out.eq_ignore_ascii_case("soft_triggers") {
             b.soft_triggers = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            continue;
+        }
+        if out.eq_ignore_ascii_case("LeanCars") || out.eq_ignore_ascii_case("lean_cars") {
+            b.lean_cars = flag(input).ok_or_else(err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("SoftTriggersAuto") || out.eq_ignore_ascii_case("soft_triggers_auto") {
@@ -2170,6 +2180,9 @@ struct AnalogTriggers {
     pressed_at: [Option<Instant>; 2],
     tap_until: [Option<Instant>; 2],
     tap: [bool; 2],
+    /// A trigger was held past a click in this scripted moment: it wants
+    /// pressure (the drill), so clicks only ramp until the moment ends.
+    held_long: bool,
 }
 
 /// A press shorter than this is a click: a full press for [`TAP_PULSE`].
@@ -2185,15 +2198,20 @@ impl AnalogTriggers {
             self.last = None;
             self.pressed_at = [None; 2];
             self.tap_until = [None; 2];
+            self.held_long = false;
         }
         self.tap = [false; 2];
         if mode == TriggerMode::Scripted {
             for i in 0..2 {
                 match (held[i], self.pressed_at[i]) {
                     (true, None) => self.pressed_at[i] = Some(now),
+                    (true, Some(at)) if now.duration_since(at) > TAP_CLICK => {
+                        self.held_long = true;
+                        self.tap_until = [None; 2];
+                    }
                     (false, Some(at)) => {
                         self.pressed_at[i] = None;
-                        if now.duration_since(at) <= TAP_CLICK {
+                        if !self.held_long && now.duration_since(at) <= TAP_CLICK {
                             self.tap_until[i] = Some(now + TAP_PULSE);
                         }
                     }
@@ -2421,7 +2439,11 @@ fn eval_pad(
         key != 0 && held(key)
     };
     let driving = in_world && matches!(seat, Seat::Driver | Seat::BoatDriver);
-    // Holding D-Pad Down opens GTA VI's Quick Navigation / Camera overlay
+    // While driving the lean keys only lean (0.7.0). `LeanCars = 0` keeps the
+    // lean to two-wheelers: in a car or boat a lean key presses its pad
+    // buttons as on foot (Shift = LS horn, as before 0.7.0).
+    let leaning = driving && (b.lean_cars || two_wheeler_now());
+        // Holding D-Pad Down opens GTA VI's Quick Navigation / Camera overlay
     // (`CINEMATIC [Esc]`, `MARKERS [Tab][Q]`, `CAMERA 1/2/3 [Space]`); yield
     // Space handbrake and aircraft yaw/shoot overrides so overlay buttons work
     // natively in cars and aircraft while keeping W/S/A/D driving intact.
@@ -2429,7 +2451,7 @@ fn eval_pad(
     let quick_nav_held = in_world
         && b.buttons
             .iter()
-            .any(|&(vk, bit)| bit == DOWN && !(driving && lean_key(b, vk)) && other_held(vk));
+            .any(|&(vk, bit)| bit == DOWN && !(leaning && lean_key(b, vk)) && other_held(vk));
     // Lean consumes Ctrl and Shift while driving (#814). Keep non-lean
     // LS mappings working for players who already moved their horn (#278).
     let horn_active = driving && !cinematic && !quick_nav_held && !radial_wheel && b.horn != 0;
@@ -2477,7 +2499,7 @@ fn eval_pad(
         .buttons
         .iter()
         .filter(|&&(vk, bit)| {
-            !(driving && lean_key(b, vk))
+            !(leaning && lean_key(b, vk))
                 && !(horn_active && vk == b.horn)
                 && !(handbrake_active && vk == b.handbrake)
                 && !(yaw_left_vk != 0 && vk == yaw_left_vk)
@@ -2598,8 +2620,8 @@ fn eval_pad(
                     && key_sides(lean).into_iter().any(|vk| !driving_key(vk) && key_held(keys, vk))
             })
         };
-        let lean_fwd = u8::from(lean_held(0)) as f32;
-        let lean_back = u8::from(lean_held(1)) as f32;
+        let lean_fwd = u8::from(leaning && lean_held(0)) as f32;
+        let lean_back = u8::from(leaning && lean_held(1)) as f32;
         let lean = lean_fwd - lean_back;
         // In Cinematic / scripted vehicle cameras, let W/S also drive left_y when
         // Shift/Ctrl are not held so scripted vehicle minigames keep W/S on Left Stick.
@@ -2651,6 +2673,21 @@ thread_local! {
 #[cfg(test)]
 fn motorbike_now() -> bool {
     TEST_MOTORBIKE.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn two_wheeler_now() -> bool {
+    crate::vehicle::two_wheeler()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TWO_WHEELER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn two_wheeler_now() -> bool {
+    TEST_TWO_WHEELER.with(std::cell::Cell::get)
 }
 
 fn positional_mode(wheel: bool, manual: bool, locked: bool, radio: bool) -> u8 {
@@ -3617,6 +3654,39 @@ mod tests {
     }
 
     #[test]
+    fn lean_cars_off_leaves_a_car_to_the_pad_buttons_and_leans_bikes_only() {
+        let b = parse("LS = Shift\nLeanForward = Shift\nLeanCars = 0\n").unwrap();
+        assert!(!b.lean_cars);
+        let drive = |b: &Bindings| eval_pad(b, |k| k == 0xA0 || k == 0x10, &[ks(0xA0)], Seat::Driver, false, false, UiMode::None,
+            PadState::default(), 0, [0.0; 2], GameplayControls::default());
+        let car = drive(&b);
+        assert_ne!(car.buttons & LEFT_STICK, 0);
+        assert_eq!(car.left_y, 0.0);
+        TEST_TWO_WHEELER.with(|t| t.set(true));
+        let bike = drive(&b);
+        TEST_TWO_WHEELER.with(|t| t.set(false));
+        assert_eq!(bike.buttons & LEFT_STICK, 0);
+        assert_eq!(bike.left_y, 1.0);
+        // The default (0.7.0): the lean key only leans in a car too.
+        let upstream = parse("LS = Shift\nLeanForward = Shift\n").unwrap();
+        assert!(upstream.lean_cars);
+        assert_eq!(drive(&upstream).buttons & LEFT_STICK, 0);
+        assert_eq!(drive(&upstream).left_y, 1.0);
+    }
+    #[test]
+    fn the_pre_070_vehicle_scheme_is_a_few_lines_of_bindings() {
+        let ini = "A = Space, N, Enter\nLS = Shift\nDpadDown = LCtrl, Down\nBikeLeanBack = X, RCtrl\nLeanCars = 0\nHorn = none\nAircraftPitchForward = none\nAircraftPitchBack = none\n";
+        let b = parse(&with_default_keys(ini)).unwrap();
+        assert!(!b.lean_cars && b.horn == 0);
+        assert!(b.flight.pitch.iter().all(Vec::is_empty), "{:?}", b.flight.pitch);
+        assert_eq!(b.lean[1], vec![b'X', 0xA3]);
+        let car = eval_pad(&b, |k| matches!(k, 0xA0 | 0x10 | 0xA2 | 0x11), &[ks(0xA0), ks(0xA2)], Seat::Driver, false, false,
+            UiMode::None, PadState::default(), 0, [0.0; 2], GameplayControls::default());
+        assert_ne!(car.buttons & LEFT_STICK, 0);
+        assert_ne!(car.buttons & DOWN, 0);
+        assert_eq!(car.left_y, 0.0);
+    }
+    #[test]
     fn bracket_steps_round_trip_at_low_sensitivity() {
         // The live store and sensitivity are process-wide. Use a fresh store
         // and a private bindings.ini for the actual hotkey/save/reload path.
@@ -3735,6 +3805,30 @@ mod tests {
         assert!(held > 0.3 && held < 0.6, "{held}");
         analog.step(ms(1100), TriggerMode::Scripted, [false, false], [None; 2]);
         assert!(pad(&analog)[1] < held);
+        // After a hold (the drill) a feathering tap never jumps to a full press.
+        for (n, down) in [(1200, true), (1300, false), (1400, false), (1500, true), (1550, false)] {
+            analog.step(ms(n), TriggerMode::Scripted, [down; 2], [None; 2]);
+            let [lt, rt] = pad(&analog);
+            assert!(lt < 0.9 && rt < 0.9, "{n}: {lt} {rt}");
+        }
+        // The next scripted moment starts clean: a click is a press again.
+        analog.step(ms(1600), TriggerMode::Off, [false; 2], [None; 2]);
+        analog.step(ms(1700), TriggerMode::Scripted, [false, true], [None; 2]);
+        analog.step(ms(1750), TriggerMode::Scripted, [false, false], [None; 2]);
+        assert_eq!(pad(&analog)[1], 1.0);
+    }
+
+    #[test]
+    fn with_no_scripted_moment_the_triggers_are_the_plain_mouse_buttons() {
+        let mut analog = AnalogTriggers::default();
+        let at = Instant::now();
+        for (n, down) in [(0, true), (50, false), (100, true), (400, true), (450, false)] {
+            analog.step(at + Duration::from_millis(n), TriggerMode::Off, [down; 2], [None; 2]);
+            let pad = PadState { left_trigger: f32::from(u8::from(down)), right_trigger: f32::from(u8::from(down)), ..PadState::default() };
+            let s = analog.finish(pad, true);
+            assert_eq!([s.pad.left_trigger, s.pad.right_trigger], [f32::from(u8::from(down)); 2]);
+            assert!(s.retain_taps);
+        }
     }
 
     #[test]
