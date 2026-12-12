@@ -1423,6 +1423,45 @@ fn worker_stack_override_preserves_zero_and_caps_large_requests() {
 /// Before the host device is made (`blobs::prepare_host`).
 pub(crate) fn prepare_host() {
     blobs::prepare_host();
+    exit_after();
+}
+
+/// `LARP_EXIT_AFTER=<seconds>`: the run ends itself that long after the
+/// host is prepared, with the blobs written ([`save_pipeline_cache`]) and
+/// through `std::process::exit`, so the host driver's own exit runs. A run
+/// ended by SIGKILL instead (the bench scripts' timers) can leave NVIDIA's
+/// shader disk cache unreadable to the next run: it then compiled every
+/// pipeline again (89% of its time in libnvidia-gpucomp) from a cache
+/// folder that had served a warm run.
+///
+/// `LARP_EXIT_FILE=<path>`: the same once that file exists (checked each
+/// second), for scripts that end a run when they see it is done; the file
+/// is removed first.
+fn exit_after() {
+    let seconds = std::env::var("LARP_EXIT_AFTER").ok().and_then(|v| v.trim().parse::<u64>().ok());
+    let file = std::env::var_os("LARP_EXIT_FILE").map(std::path::PathBuf::from);
+    if seconds.is_none() && file.is_none() {
+        return;
+    }
+    if let Some(f) = &file {
+        let _ = std::fs::remove_file(f);
+    }
+    let _ = std::thread::Builder::new().name("larp-exit-after".into()).spawn(move || {
+        let began = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let timed = seconds.is_some_and(|s| began.elapsed().as_secs() >= s);
+            let asked = file.as_ref().is_some_and(|f| f.exists());
+            if timed || asked {
+                tracing::info!(timed, asked, "LARP_EXIT_AFTER / LARP_EXIT_FILE: ending the run");
+                if let Some(f) = &file {
+                    let _ = std::fs::remove_file(f);
+                }
+                save_pipeline_cache();
+                std::process::exit(0);
+            }
+        }
+    });
 }
 
 /// At the end of a run: the pipelines' blobs still queued are written
