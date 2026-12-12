@@ -201,7 +201,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // The host can split the live X count up to the dispatch guard.
         // An out-of-range record runs empty, like other invalid commands.
         if (split && g.y <= 1u && g.z <= 1u) {
-            g = given.x <= GROUPS ? given : uint3(0u, 0u, 0u);
+            g = given.x <= min(GROUPS, SPLIT * PART) ? given : uint3(0u, 0u, 0u);
         }
         // x * y fits 32 bits; the whole count may not.
         if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
@@ -351,8 +351,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 dst_args[at + 2u] = groups.y;
                 dst_args[at + 3u] = groups.z;
             }
-            dst_args[dst_at + SPLIT * 4u] = (groups.y == 0u || groups.z == 0u)
-                ? 0u : (groups.x + 65534u) / 65535u;
+            dst_args[dst_at + SPLIT * PART_WORDS] = (groups.y == 0u || groups.z == 0u)
+                ? 0u : (groups.x + PART - 1u) / PART;
             return;
         }
         dst_args[dst_at] = groups.x;
@@ -1024,10 +1024,16 @@ mod guarded_tests {
     }
 
     #[test]
-    fn guarded_programs_otherwise_run_unclamped() {
-        // The guard matters only where `bounded` would run the record as made.
+    fn guarded_programs_keep_the_guard_or_a_bounded_split() {
+        // Multi-record RT commands still use the existing guard. A single
+        // large command may instead take the group-limited split path.
         for h in GUARDED {
-            assert!(bounded(h).is_some(), "{h} is already executed in parts");
+            if OVER.contains(h) {
+                assert_eq!(bounded(h), None);
+                assert_eq!(split_flags(h), IN_PARTS);
+            } else {
+                assert!(bounded(h).is_some(), "{h} has no guard path");
+            }
         }
     }
 }
@@ -1198,7 +1204,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn both_final_gathers_split_through_native_4k() {
+    fn both_final_gathers_split_through_native_5k_ultrawide() {
         assert!(OVER.windows(2).all(|pair| pair[0] < pair[1]));
         for hash in ["2dc364df5d3278b8", "940c2635dc1312f4"] {
             assert_eq!(bounded(hash), None, "{hash}");
@@ -1220,6 +1226,8 @@ mod tests {
             (5120, 1440, 4),
             (3840, 2160, 4),
             (3840, 2176, 4), // padded to 136 tile rows
+            (5120, 2160, 6),
+            (5120, 2176, 6), // padded native 5K ultrawide
         ] {
             let groups = width.div_ceil(16) * height.div_ceil(16) * 8;
             assert_eq!(groups.div_ceil(PART), parts, "{width}x{height}");
@@ -1241,25 +1249,25 @@ mod tests {
         ] {
             let tiles = width.div_ceil(16) * height.div_ceil(16);
             assert_eq!((tiles * 8).div_ceil(PART), parts, "{width}x{height}");
-            // At four groups per tile, even the padded 32:9 grid fits
-            // today's split wherever the unsplit one-group tile passes fit.
+            assert!(tiles * 8 <= GROUP_LIMIT);
+            assert!(parts <= SPLIT);
+            // Unsplit one-group tile passes still have their separate 65,535 limit.
             assert_eq!(tiles <= PART, parts <= 8);
-            assert_eq!(tiles * 4 <= SPLIT * PART, parts <= 8);
         }
     }
 
     #[test]
     fn split_records_fit_the_host_signature_and_scratch() {
         assert_eq!(PART, 65_535);
-        assert_eq!(SPLIT_BYTES, 48);
+        assert_eq!(SPLIT_BYTES, u64::from(SPLIT) * PART_BYTES + 4);
         assert_eq!(BUDGET, 1 << 27);
         let source = clamp_source(SPLIT);
         assert!(source.contains("static const uint GROUPS = 1u << 20;"));
         assert!(source.contains(&format!("static const uint BUDGET = {BUDGET}u;")));
-        assert_eq!(SPLIT * PART / 8, 32_767);
-        assert_eq!(Some(PART_BYTES as u32), min_stride(2));
-        assert_eq!(validate_layout((2, PART_BYTES as u32, SPLIT), 0, None), Some(SPLIT_BYTES));
-        assert_eq!(SPLIT_BYTES, size_of::<[[u32; 3]; SPLIT as usize]>() as u64);
+        assert!(SPLIT * PART >= GROUP_LIMIT);
+        assert_eq!(Some(12), min_stride(2));
+        assert_eq!(validate_layout((2, 12, 1), 0, None), Some(12));
+        assert_eq!(SPLIT_COUNT_OFFSET, size_of::<[[u32; 4]; SPLIT as usize]>() as u64);
     }
 
     #[cfg(windows)]
@@ -1280,9 +1288,9 @@ mod tests {
         // parts, on isolated buffers only. Never execute the generated work.
         let groups = 480 * 136 * 8;
         let (records, words) = amd_readback::<4>(&device, groups, 0)?;
-        assert_eq!(records, [PART, 0, 0, 0].map(|x| [x, 1, 1]));
-        assert_eq!(words[0], PART * 64);
-        assert_eq!(words[5], 1);
+        assert_eq!(records, [[0; 3]; 4]);
+        assert_eq!(words[0], 0);
+        assert_eq!(words[5], 0);
 
         let cost = groups * 64;
         let (records, words) = amd_readback::<8>(&device, groups, BUDGET - cost)?;
@@ -1312,7 +1320,7 @@ mod tests {
         } else {
             make_from(device, &clamp_source(N as u32))?
         };
-        let split_bytes = N as u64 * PART_BYTES;
+        let split_bytes = N as u64 * PART_BYTES + 4;
         // Only four tiny committed buffers. No global host, pools, or presentation.
         let buffer = |kind, bytes, state| -> windows::core::Result<ID3D12Resource> {
             let mut desc = crate::poolheap::buffer_desc(bytes);
@@ -1413,7 +1421,7 @@ mod tests {
 
             let mut mapped = std::ptr::null_mut();
             back.Map(0, None, Some(&mut mapped))?;
-            let records = mapped.cast::<[[u32; 3]; N]>().read_unaligned();
+            let records = mapped.cast::<[[u32; 4]; N]>().read_unaligned().map(|r| [r[1], r[2], r[3]]);
             let words = mapped
                 .cast::<u8>()
                 .add(split_bytes as usize)
@@ -1454,7 +1462,7 @@ mod tests {
         let records = unsafe {
             let mut mapped = std::ptr::null_mut();
             back.Map(0, None, Some(&mut mapped)).unwrap();
-            let records = mapped.cast::<[[u32; 3]; SPLIT as usize]>().read_unaligned();
+            let records = mapped.cast::<[[u32; 4]; SPLIT as usize]>().read_unaligned().map(|r| [r[1], r[2], r[3]]);
             back.Unmap(0, Some(&D3D12_RANGE::default()));
             records
         };
@@ -1466,27 +1474,19 @@ mod tests {
     #[test]
     #[ignore = "requires D3D12 to run the clamp and read back its records"]
     fn the_card_writes_every_group_into_one_part() {
-        for (given, expected) in [
-            (0, [0, 0, 0, 0]),
-            (1, [1, 0, 0, 0]),
-            (PART, [PART, 0, 0, 0]),
-            (PART + 1, [PART, 1, 0, 0]),
-            (131_070, [PART, PART, 0, 0]),
-            (131_071, [PART, PART, 1, 0]),
-            (16_384 * 8, [PART, PART, 2, 0]),
-            (153_920, [PART, PART, 22_850, 0]),
-            (3 * PART, [PART, PART, PART, 0]),
-            (3 * PART + 1, [PART, PART, PART, 1]),
-            (259_200, [PART, PART, PART, 62_595]),
-            (262_140, [PART; 4]),
-            // Beyond capacity the original single-dispatch clamp still applies.
-            (262_141, [PART, 0, 0, 0]),
-            (u32::MAX, [PART, 0, 0, 0]),
-        ] {
-            assert_eq!(split_on_card([given, 1, 1]), expected.map(|x| [x, 1, 1]), "{given}");
+        for given in [0, 1, PART, PART + 1, 131_071, 259_200, 262_141,
+                      345_600, 348_160, 691_200, GROUP_LIMIT, GROUP_LIMIT + 1, u32::MAX] {
+            let total = if given <= GROUP_LIMIT { given } else { 0 };
+            let records = split_on_card([given, 1, 1]);
+            assert_eq!(records.iter().map(|r| r[0]).sum::<u32>(), total, "{given}");
+            for (part, record) in records.iter().enumerate() {
+                assert_eq!(record[0], total.saturating_sub(part as u32 * PART).min(PART), "{given}");
+            }
         }
-        // Multi-dimensional dispatches must never opt into the extended X range.
-        assert_eq!(split_on_card([PART + 1, 2, 1]), [[PART, 2, 1], [0, 2, 1], [0, 2, 1], [0, 2, 1]]);
+        // Multi-dimensional dispatches keep the existing per-dimension guard.
+        let records = split_on_card([PART + 1, 2, 1]);
+        assert_eq!(records[0], [PART, 2, 1]);
+        assert!(records[1..].iter().all(|r| *r == [0, 2, 1]));
     }
 
     #[test]
