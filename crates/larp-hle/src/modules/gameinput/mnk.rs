@@ -2097,7 +2097,7 @@ impl SoftToggle {
                 None => larp_gpu::overlay::hide_notice(),
             }
             let reason = match (on, drill) {
-                (true, true) => "drill: script LT + RT active",
+                (true, true) => "script LT + RT active (drill, cable hook...)",
                 (true, false) => "turned on with the SoftTriggers key",
                 (false, true) => "turned off at the drill with the SoftTriggers key",
                 (false, false) => "drill ended, or the seat / stick context changed, or the key turned them off",
@@ -2139,9 +2139,9 @@ fn soft_triggers() -> std::sync::MutexGuard<'static, SoftToggle> {
 fn soft_notice(on: bool, drill: bool, key: u8) -> Option<String> {
     let key = if key == 0 { "SoftTriggers key".to_owned() } else { vk_name(key) };
     match (on, drill) {
-        (true, true) => Some(format!("Drill: soft triggers ON - hold / let go LMB and RMB to set the pressure   [{key}] off")),
+        (true, true) => Some(format!("Analog triggers ON - hold LMB / RMB to press gradually, click for a full press   [{key}] off")),
         (true, false) => Some(format!("Soft triggers ON - LMB / RMB press gradually   [{key}] off")),
-        (false, true) => Some(format!("Drill: press [{key}] for soft triggers (gradual LMB / RMB)")),
+        (false, true) => Some(format!("Analog triggers off - press [{key}] to press LMB / RMB gradually")),
         (false, false) => None,
     }
 }
@@ -2164,7 +2164,17 @@ struct AnalogTriggers {
     pressure: [Option<f32>; 2],
     last: Option<Instant>,
     held_over: [bool; 2],
+    /// When each trigger's keys went down while scripted, and a quick tap's
+    /// full press: some scripted LT + RT moments (the underwater cable's
+    /// "Hook") want a plain click, which the ramp alone never reaches.
+    pressed_at: [Option<Instant>; 2],
+    tap_until: [Option<Instant>; 2],
+    tap: [bool; 2],
 }
+
+/// A press shorter than this is a click: a full press for [`TAP_PULSE`].
+const TAP_CLICK: Duration = Duration::from_millis(220);
+const TAP_PULSE: Duration = Duration::from_millis(150);
 
 impl AnalogTriggers {
     fn step(&mut self, now: Instant, mode: TriggerMode, held: [bool; 2], trim: [Option<i8>; 2]) {
@@ -2173,6 +2183,24 @@ impl AnalogTriggers {
             self.pressure = [None; 2];
             self.level = [0.0; 2];
             self.last = None;
+            self.pressed_at = [None; 2];
+            self.tap_until = [None; 2];
+        }
+        self.tap = [false; 2];
+        if mode == TriggerMode::Scripted {
+            for i in 0..2 {
+                match (held[i], self.pressed_at[i]) {
+                    (true, None) => self.pressed_at[i] = Some(now),
+                    (false, Some(at)) => {
+                        self.pressed_at[i] = None;
+                        if now.duration_since(at) <= TAP_CLICK {
+                            self.tap_until[i] = Some(now + TAP_PULSE);
+                        }
+                    }
+                    _ => {}
+                }
+                self.tap[i] = self.tap_until[i].is_some_and(|until| now < until);
+            }
         }
         if mode != TriggerMode::Scripted {
             // A trigger still down when the drill finishes must be released
@@ -2207,7 +2235,7 @@ impl AnalogTriggers {
     fn finish(&self, mut pad: PadState, retain_taps: bool) -> Sample {
         for (i, trigger) in [&mut pad.left_trigger, &mut pad.right_trigger].into_iter().enumerate() {
             if self.mode == TriggerMode::Scripted {
-                *trigger = self.pressure[i].unwrap_or(self.level[i]);
+                *trigger = if self.tap[i] { 1.0 } else { self.pressure[i].unwrap_or(self.level[i]) };
             } else if let Some(p) = self.pressure[i] {
                 // Explicit clicks still win in manual right-stick mode.
                 *trigger = trigger.max(p);
@@ -3681,6 +3709,32 @@ mod tests {
         }
         assert_eq!(positional_mode(true, false, false, false), 1);
         assert_eq!(positional_mode(false, false, true, false), 3);
+    }
+
+    #[test]
+    fn a_quick_click_while_scripted_is_a_full_press_and_a_hold_still_ramps() {
+        let mut analog = AnalogTriggers::default();
+        let at = Instant::now();
+        let ms = |n| at + Duration::from_millis(n);
+        let pad = |a: &AnalogTriggers| {
+            let s = a.finish(PadState::default(), false);
+            [s.pad.left_trigger, s.pad.right_trigger]
+        };
+        analog.step(ms(0), TriggerMode::Scripted, [false, true], [None; 2]);
+        analog.step(ms(100), TriggerMode::Scripted, [false, false], [None; 2]);
+        assert_eq!(pad(&analog), [0.0, 1.0]);
+        analog.step(ms(200), TriggerMode::Scripted, [false, false], [None; 2]);
+        assert_eq!(pad(&analog)[1], 1.0);
+        analog.step(ms(300), TriggerMode::Scripted, [false, false], [None; 2]);
+        assert!(pad(&analog)[1] < 0.1);
+        // A hold longer than a click ramps and lets go without a spike.
+        for n in 4..=10 {
+            analog.step(ms(n * 100), TriggerMode::Scripted, [false, true], [None; 2]);
+        }
+        let held = pad(&analog)[1];
+        assert!(held > 0.3 && held < 0.6, "{held}");
+        analog.step(ms(1100), TriggerMode::Scripted, [false, false], [None; 2]);
+        assert!(pad(&analog)[1] < held);
     }
 
     #[test]
@@ -5317,7 +5371,7 @@ mod tests {
         // The notice says what is on and how to change it.
         assert!(soft_notice(true, true, b'T').unwrap().ends_with("[T] off"));
         assert!(soft_notice(true, false, b'T').unwrap().starts_with("Soft triggers ON"));
-        assert_eq!(soft_notice(false, true, b'T').unwrap(), "Drill: press [T] for soft triggers (gradual LMB / RMB)");
+        assert_eq!(soft_notice(false, true, b'T').unwrap(), "Analog triggers off - press [T] to press LMB / RMB gradually");
         assert_eq!(soft_notice(false, false, b'T'), None);
     }
 
