@@ -28,6 +28,8 @@ export default {
   "Choose a save folder separate from the current VODKA saves.": "請選擇與目前 VODKA 存檔資料夾相互獨立的存檔資料夾。",
   "Backup already exists. Please retry the import.": "備份已存在。請重新匯入。",
   "Unusable save containers: {0}. Choose another backup.": "無法讀取以下存檔資料：{0}。請選擇其他備份。",
+  "Game breakpoint at +0x19f4f58 (0x80000003). The 3840×2160 mode in the log is fixed and can differ from your output resolution. Include launcher.log and crashes.log in your report.": "遊戲在 +0x19f4f58 處中斷（0x80000003）。記錄中的 3840×2160 顯示模式是固定值，可能與實際輸出解析度不同。請在回報時附上 launcher.log 和 crashes.log。",
+  "Game breakpoint at +0x56a2afd (0x80000003). Try turning off Ultrawide in Graphics and restarting the game.": "遊戲在 +0x56a2afd 處中斷（0x80000003）。請嘗試在「畫面」中關閉「超寬螢幕」，然後重新啟動遊戲。",
   "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.": "AMD 著色器編譯器當機（0xC0000005）。請更新 Radeon 驅動程式。若再次當機，請分享 launcher.log。",
   "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.": "AMD 著色器編譯器當機（0xC0000005）。請更新 AMD Radeon 驅動程式，並試用 Series S 設定檔。若再次當機，請分享 launcher.log。",
   "Choose a data folder with a regular saves directory: {0}": "請選擇含有名為 saves 的一般資料夾的資料目錄：{0}",

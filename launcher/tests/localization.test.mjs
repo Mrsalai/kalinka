@@ -282,6 +282,8 @@ function requiredMessages() {
     "Backup already exists. Please retry the import.",
     "bindings.ini changed outside the launcher. Your changes were not saved. Reload the file and try again.",
     "LLVM aborted after an invalid cast (0xC0000409). Include launcher.log in your report.",
+    "Game breakpoint at +0x19f4f58 (0x80000003). The 3840×2160 mode in the log is fixed and can differ from your output resolution. Include launcher.log and crashes.log in your report.",
+    "Game breakpoint at +0x56a2afd (0x80000003). Try turning off Ultrawide in Graphics and restarting the game.",
     "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.",
     "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.",
   ]) {
@@ -301,6 +303,8 @@ function requiredMessages() {
 }
 
 test('startup recovery renders localized notices and opens only the relevant destination', async () => {
+  const breakpoints = [...read('../src-tauri/src/process.rs').matchAll(/"(Game breakpoint at [^"]+)"/g)]
+    .map(match => match[1])
   const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
   const names = ['refineFailureNotice', 'setNotice', 'renderNotice', 'runAction', 'selectTab', 'refreshRuntimes', 'pickPath', 'wireEvents']
   const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
@@ -369,6 +373,18 @@ test('startup recovery renders localized notices and opens only the relevant des
     assert.equal(show('gameImage'), 'notice-pick-game')
     assert.match(host.innerHTML, /998/)
     assert.match(host.innerHTML, /game_scarlett_master\.exe/)
+    for (const [site, expected] of [
+      ['+0x19f4f58', ['open-logs']],
+      ['+0x56a2afd', ['notice-open-graphics', 'open-logs']],
+    ]) {
+      const message = breakpoints.find(text => text.includes(site))
+      assert.ok(message, site)
+      const { text, actions } = state.refineFailureNotice({ message })
+      assert.deepEqual(Array.from(actions, item => item.action), expected)
+      assert.notEqual(backendText(text), message)
+      assert.ok(backendText(text).includes(site))
+      assert.ok(backendText(text).includes('0x80000003'))
+    }
   }
   assert.deepEqual(calls, [])
   state.wireEvents()

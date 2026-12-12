@@ -28,6 +28,8 @@ export default {
   "Choose a save folder separate from the current VODKA saves.": "현재 VODKA 세이브 폴더와 분리된 세이브 폴더를 선택하세요.",
   "Backup already exists. Please retry the import.": "백업이 이미 있습니다. 가져오기를 다시 시도하세요.",
   "Unusable save containers: {0}. Choose another backup.": "다음 저장 데이터를 읽을 수 없습니다: {0}. 다른 백업을 선택하세요.",
+  "Game breakpoint at +0x19f4f58 (0x80000003). The 3840×2160 mode in the log is fixed and can differ from your output resolution. Include launcher.log and crashes.log in your report.": "게임이 +0x19f4f58에서 중단되었습니다(0x80000003). 로그에 표시되는 3840×2160 모드는 고정값이며 출력 해상도와 다를 수 있습니다. 문제를 신고할 때 launcher.log와 crashes.log를 첨부하세요.",
+  "Game breakpoint at +0x56a2afd (0x80000003). Try turning off Ultrawide in Graphics and restarting the game.": "게임이 +0x56a2afd에서 중단되었습니다(0x80000003). 그래픽에서 울트라와이드를 끈 뒤 게임을 다시 시작해 보세요.",
   "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.": "AMD 셰이더 컴파일러가 비정상 종료되었습니다(0xC0000005). Radeon 드라이버를 업데이트하세요. 문제가 반복되면 launcher.log 파일을 공유하세요.",
   "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.": "AMD 셰이더 컴파일러 충돌(0xC0000005). AMD Radeon 드라이버를 업데이트하고 Series S 프로필을 사용해 보세요. 문제가 반복되면 launcher.log 파일을 공유하세요.",
   "Choose a data folder with a regular saves directory: {0}": "saves라는 일반 폴더가 있는 데이터 폴더를 선택하세요: {0}",

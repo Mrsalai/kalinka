@@ -26,6 +26,8 @@ export default {
   "Choose a save folder separate from the current VODKA saves.": "Выберите папку сохранений, отдельную от текущей папки сохранений VODKA.",
   "Backup already exists. Please retry the import.": "Резервная копия уже существует. Повторите импорт.",
   "Unusable save containers: {0}. Choose another backup.": "Не удалось прочитать данные сохранения: {0}. Выберите другую резервную копию.",
+  "Game breakpoint at +0x19f4f58 (0x80000003). The 3840×2160 mode in the log is fixed and can differ from your output resolution. Include launcher.log and crashes.log in your report.": "Игра остановилась на +0x19f4f58 (0x80000003). Режим 3840×2160 в журнале задан жёстко и может отличаться от разрешения вывода. Приложите к отчёту launcher.log и crashes.log.",
+  "Game breakpoint at +0x56a2afd (0x80000003). Try turning off Ultrawide in Graphics and restarting the game.": "Игра остановилась на +0x56a2afd (0x80000003). Попробуйте отключить «Сверхширокий экран» в разделе «Графика» и перезапустить игру.",
   "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.": "Сбой компилятора шейдеров AMD (0xC0000005). Обновите драйвер Radeon. Если сбой повторится, поделитесь файлом launcher.log.",
   "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.": "Сбой компилятора шейдеров AMD (0xC0000005). Обновите драйвер AMD Radeon и попробуйте профиль Series S. Если сбой повторится, поделитесь файлом launcher.log.",
   "Choose a data folder with a regular saves directory: {0}": "Выберите каталог данных с обычной папкой saves: {0}",

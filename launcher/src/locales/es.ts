@@ -31,6 +31,8 @@ export default {
   "Choose a save folder separate from the current VODKA saves.": "Elige una carpeta de partidas separada de la que usa VODKA.",
   "Backup already exists. Please retry the import.": "Ya existe una copia de seguridad. Vuelve a intentar la importación.",
   "Unusable save containers: {0}. Choose another backup.": "No se pueden leer los datos de guardado de {0}. Elige otra copia de seguridad.",
+  "Game breakpoint at +0x19f4f58 (0x80000003). The 3840×2160 mode in the log is fixed and can differ from your output resolution. Include launcher.log and crashes.log in your report.": "El juego se detuvo en +0x19f4f58 (0x80000003). El modo 3840×2160 del registro es fijo y puede diferir de tu resolución de salida. Adjunta launcher.log y crashes.log a tu informe.",
+  "Game breakpoint at +0x56a2afd (0x80000003). Try turning off Ultrawide in Graphics and restarting the game.": "El juego se detuvo en +0x56a2afd (0x80000003). Prueba a desactivar «Ultrapanorámico» en «Gráficos» y reinicia el juego.",
   "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.": "El compilador de shaders de AMD ha fallado (0xC0000005). Actualiza el controlador Radeon. Si vuelve a fallar, comparte el archivo launcher.log.",
   "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.": "Fallo en el compilador de shaders de AMD (0xC0000005). Actualiza el controlador AMD Radeon y prueba el perfil Series S. Si vuelve a fallar, comparte el archivo launcher.log.",
   "Choose a data folder with a regular saves directory: {0}": "Elige una carpeta de datos que contenga una carpeta normal llamada «saves»: {0}",

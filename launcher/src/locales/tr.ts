@@ -31,6 +31,8 @@ export default {
   "Choose a save folder separate from the current VODKA saves.": "VODKA’nın şu anda kullandığı kayıt klasöründen ayrı bir klasör seçin.",
   "Backup already exists. Please retry the import.": "Yedek zaten var. İçe aktarmayı yeniden deneyin.",
   "Unusable save containers: {0}. Choose another backup.": "Şu kayıt verileri okunamıyor: {0}. Başka bir yedek seçin.",
+  "Game breakpoint at +0x19f4f58 (0x80000003). The 3840×2160 mode in the log is fixed and can differ from your output resolution. Include launcher.log and crashes.log in your report.": "Oyun +0x19f4f58 konumunda durdu (0x80000003). Günlükteki 3840×2160 modu sabittir ve çıkış çözünürlüğünüzden farklı olabilir. Raporunuza launcher.log ve crashes.log dosyalarını ekleyin.",
+  "Game breakpoint at +0x56a2afd (0x80000003). Try turning off Ultrawide in Graphics and restarting the game.": "Oyun +0x56a2afd konumunda durdu (0x80000003). Grafikler bölümünde “Ultra geniş ekran” seçeneğini kapatıp oyunu yeniden başlatmayı deneyin.",
   "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.": "AMD shader derleyicisi çöktü (0xC0000005). Radeon sürücünüzü güncelleyin. Sorun tekrarlanırsa launcher.log dosyasını paylaşın.",
   "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.": "AMD shader derleyicisi çöktü (0xC0000005). AMD Radeon sürücünüzü güncelleyin ve Series S profilini deneyin. Sorun tekrarlanırsa launcher.log dosyasını paylaşın.",
   "Choose a data folder with a regular saves directory: {0}": "“saves” adlı normal bir klasör içeren bir veri klasörü seçin: {0}",

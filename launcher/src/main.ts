@@ -465,6 +465,14 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
   // Keep native crash details in the console. Only the current child's diagnosis
   // can offer a startup action, never an HRESULT quoted in another message.
   const logs = { label: 'Open Logs Folder', action: 'open-logs' }
+  // Only the native diagnosis has the matching game image and this run's
+  // Ultrawide patch state. Avoid unrelated setup fixes for these breakpoints.
+  if (raw.startsWith('Game breakpoint at +0x56a2afd (0x80000003).')) {
+    return { text: raw, actions: [{ label: 'Open Graphics Settings', action: 'notice-open-graphics', primary: true }, logs] }
+  }
+  if (raw.startsWith('Game breakpoint at +0x19f4f58 (0x80000003).')) {
+    return { text: raw, actions: [logs] }
+  }
   if (startupError === 'agility') {
     return {
       text: 'Direct3D 12 failed to start (0x887E0003). Check the Agility SDK and install or repair it if needed.',

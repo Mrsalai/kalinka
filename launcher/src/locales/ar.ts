@@ -31,6 +31,8 @@ export default {
   "Choose a save folder separate from the current VODKA saves.": "اختر مجلد حفظ منفصلًا عن مجلد ملفات الحفظ الحالي في VODKA.",
   "Backup already exists. Please retry the import.": "النسخة الاحتياطية موجودة بالفعل. أعد محاولة الاستيراد.",
   "Unusable save containers: {0}. Choose another backup.": "تعذّرت قراءة بيانات الحفظ التالية: {0}. اختر نسخة احتياطية أخرى.",
+  "Game breakpoint at +0x19f4f58 (0x80000003). The 3840×2160 mode in the log is fixed and can differ from your output resolution. Include launcher.log and crashes.log in your report.": "توقفت اللعبة عند ‎+0x19f4f58 (0x80000003)‎. وضع العرض ‎3840×2160‎ في السجل ثابت وقد يختلف عن دقة الإخراج. أرفق الملفين launcher.log وcrashes.log ببلاغك.",
+  "Game breakpoint at +0x56a2afd (0x80000003). Try turning off Ultrawide in Graphics and restarting the game.": "توقفت اللعبة عند ‎+0x56a2afd (0x80000003)‎. جرّب إيقاف خيار «شاشة فائقة العرض» ضمن «الرسومات» ثم أعد تشغيل اللعبة.",
   "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.": "تعطّل مترجم المظللات من AMD (0xC0000005). حدّث برنامج تشغيل Radeon. إذا تكرر العطل، فشارك ملف launcher.log.",
   "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.": "تعطّل مترجم المظللات من AMD (0xC0000005). حدّث برنامج تشغيل AMD Radeon وجرّب ملف تعريف Series S. إذا تكرر العطل، فشارك ملف launcher.log.",
   "Choose a data folder with a regular saves directory: {0}": "اختر مجلد بيانات يحتوي على مجلد عادي باسم saves: {0}",

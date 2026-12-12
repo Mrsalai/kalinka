@@ -709,6 +709,20 @@ enum LlvmAbort {
     InvalidCast,
 }
 
+// Emitted by memory_patcher only after the writes finish. A started
+// patcher can still time out, reject the game image, or lose the gate.
+fn ultrawide_patch_applied(line: &str) -> bool {
+    let Some((base, count)) = line
+        .strip_prefix("uw: patched the game in memory at 0x")
+        .and_then(|text| text.strip_suffix(" patches)"))
+        .and_then(|text| text.split_once(" ("))
+    else {
+        return false;
+    };
+    u64::from_str_radix(base, 16).is_ok_and(|address| address != 0)
+        && count.parse::<usize>().is_ok_and(|n| n > 0)
+}
+
 fn packs_breakpoint(header: &str) -> bool {
     header
         .strip_prefix("larp: unhandled exception 0x80000003 at larp-image-")
@@ -746,6 +760,8 @@ struct Diagnostics {
     terminal: Option<StartupError>,
     sdk: Option<SdkFailure>,
     llvm_abort: Option<LlvmAbort>,
+    ultrawide_requested: bool,
+    ultrawide_patched: bool,
     /// #927: receipt time, stderr line number and archive offset of the last two failures.
     packs: [Option<(Instant, u64, u64)>; 2],
     stderr_lines: u64,
@@ -817,6 +833,12 @@ impl Diagnostics {
             .map_or(trimmed, |(_, rest)| rest.trim_start());
         if self.fault.is_empty() {
             self.observe_storage(trace);
+            // The patcher and the main thread may report in either order.
+            // Limit the suggestion to the explicit, non-hosted case (#428).
+            if trace.starts_with("info vodka::mods: ultrawide on res=") {
+                self.ultrawide_requested = trace.ends_with(" patching=true toggled=true hosted=false");
+            }
+            self.ultrawide_patched |= ultrawide_patch_applied(trimmed);
         }
         self.terminal = if trace.starts_with(
             "error larp_gpu::host: host device: no d3d12 device; command lists will not run error=",
@@ -902,7 +924,7 @@ impl Diagnostics {
         {
             return "LLVM aborted after an invalid cast (0xC0000409). Include launcher.log in your report.".into();
         }
-        diagnose_run(kind, code, self.panic.as_deref(), tail)
+        diagnose_failure(kind, code, self, tail)
     }
 
     fn startup_error(&self, kind: Kind, code: Option<i32>, tail: &str) -> Option<StartupError> {
@@ -1365,7 +1387,7 @@ fn commit_failure(lower: &str) -> bool {
         || lower.contains("windows commit limit reached")
 }
 
-fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: &str) -> String {
+fn diagnose_failure(kind: Kind, code: Option<i32>, diagnostics: &Diagnostics, crash_tail: &str) -> String {
     let Some(raw) = code else {
         return format!("{} ended unexpectedly", kind.label());
     };
@@ -1391,7 +1413,7 @@ fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: 
         {
             return format!("{} stopped after a reported GPU failure (exit 0x{hex:08X}). Check launcher.log for the device error.", kind.label());
         }
-        if let Some(panic) = panic {
+        if let Some(panic) = diagnostics.panic.as_deref() {
             return diagnose_panic(kind, code, panic);
         }
     }
@@ -1433,6 +1455,20 @@ fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: 
             format!("{} stopped unexpectedly (0xC0000409). This code alone does not identify the cause. Check launcher.log for the last error (Console → Open Logs Folder).", kind.label())
         }
         0x8000_0003 => {
+            // These offsets refer to one game image. The fixed mode in
+            // dxgi::display_size is independent of the output (#1198, #445).
+            if kind == Kind::Play && module == "larp-image-b99f876b74d4a77f.dll" {
+                if game_offset == Some(0x19f4f58) {
+                    return "Game breakpoint at +0x19f4f58 (0x80000003). The 3840×2160 mode in the log is fixed and can differ from your output resolution. Include launcher.log and crashes.log in your report.".into();
+                }
+                // #428, #540, #940: a setting to try, not a proven cause.
+                if game_offset == Some(0x56a2afd)
+                    && diagnostics.ultrawide_requested
+                    && diagnostics.ultrawide_patched
+                {
+                    return "Game breakpoint at +0x56a2afd (0x80000003). Try turning off Ultrawide in Graphics and restarting the game.".into();
+                }
+            }
             if game_offset == Some(0x3e42541) {
                 "Game Assertion (0x80000003): Missing data\\ttdb\\graphics\\ttdb_graphics.ttpf in your game folder. Re-verify your game dump.".into()
             } else if matches!(game_offset, Some(0x2237178 | 0x2237320)) {
@@ -1539,6 +1575,14 @@ mod tests {
             diagnostics.observe(&line, &line.text.to_ascii_lowercase());
         }
         diagnostics
+    }
+
+    fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, tail: &str) -> String {
+        Diagnostics {
+            panic: panic.map(str::to_owned),
+            ..Diagnostics::default()
+        }
+        .exit_message(kind, code, tail)
     }
 
     fn recovery(kind: Kind, code: i32, stderr: &[&str]) -> Option<StartupError> {
@@ -1853,6 +1897,69 @@ mod tests {
         let (message, hint) = diagnose();
         assert!(message.contains("os error 1455"));
         assert_eq!(hint, None);
+    }
+
+    #[test]
+    fn game_breakpoint_guidance_requires_matching_exit_image_and_direct_site() {
+        let display = BREAK.replace("4da6315", "19f4f58");
+        let wide = BREAK.replace("4da6315", "56a2afd");
+        let active = "2026-12-12T07:25:47.262617Z  INFO vodka::mods: ultrawide on res=3440x1440 patching=true toggled=true hosted=false";
+        let applied = "uw: patched the game in memory at 0x7ffcfc920000 (118 patches)";
+        let mode = "INFO larp_gpu::dxgi: display: the mode reported to the title width=3840 height=2160";
+        let message = |lines: &[&str]| {
+            let d = diagnostics(lines);
+            d.exit_message(Kind::Play, BREAK_EXIT, &d.fault.join("\n"))
+        };
+        let text = message(&[mode, &display]);
+        assert!(text.contains("+0x19f4f58") && text.contains("output resolution"));
+        assert!(text.contains("launcher.log") && text.contains("crashes.log"));
+        assert!(!text.contains("Ultrawide") && !text.contains("AMD"));
+        assert_eq!(text, message(&[active, applied, &display]));
+        assert!(message(&[active, applied, &wide]).contains("turning off Ultrawide"));
+        assert!(message(&[applied, active, &wide]).contains("turning off Ultrawide"));
+
+        for header in [&display, &wide] {
+            let d = diagnostics(&[active, applied]);
+            for other in [
+                header.replace("b99f876b74d4a77f", "b99f876b74d4a770"),
+                header.replace("larp-image-", "other-"),
+                header.replace("unhandled", "first-chance"),
+                header.replace("0x80000003", "0xc0000005"),
+                format!("{header}0"),
+                format!("{BREAK}\n  #1  {}", header.split_once(" at ").unwrap().1),
+                format!("{header}\n{BREAK}"),
+            ] {
+                assert!(!d.exit_message(Kind::Play, BREAK_EXIT, &other).contains("Game breakpoint at"), "{other}");
+            }
+            for (kind, exit) in [(Kind::Shaders, BREAK_EXIT), (Kind::Profile, BREAK_EXIT), (Kind::Play, Some(1))] {
+                assert!(!d.exit_message(kind, exit, header).contains("Game breakpoint at"));
+            }
+            let oom = format!("{header}\ntitle said: Windows commit limit reached");
+            assert!(d.exit_message(Kind::Play, BREAK_EXIT, &oom).contains("1455"));
+        }
+        for other in [
+            mode.to_owned(),
+            format!("title said: {active}"),
+            active.replace("patching=true", "patching=false"),
+            active.replace("toggled=true", "toggled=false"),
+            active.replace("hosted=false", "hosted=true"),
+        ] {
+            assert!(!message(&[&other, applied, &wide]).contains("Ultrawide"), "{other}");
+        }
+        for failed in [
+            "uw: the host went on without the patches; none made",
+            "uw: game image not found in memory; no ultrawide patches",
+            "uw: game code differs at 0x1234; no ultrawide patches",
+            "uw: patched the game in memory at 0x1234 (0 patches)",
+            "uw: patched the game in memory at 0xZZZ (118 patches)",
+            "title said: uw: patched the game in memory at 0x1234 (118 patches)",
+        ] {
+            assert!(!message(&[active, failed, &wide]).contains("Ultrawide"), "{failed}");
+        }
+        assert!(!message(&[active, &wide]).contains("Ultrawide"));
+        assert!(!message(&[applied, &wide]).contains("Ultrawide"));
+        assert!(!message(&[active, &wide, applied]).contains("Ultrawide"));
+        assert!(!message(&[applied, &wide, active]).contains("Ultrawide"));
     }
 
     #[test]
