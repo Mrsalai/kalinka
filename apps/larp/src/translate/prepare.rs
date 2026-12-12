@@ -68,17 +68,26 @@ impl Queue {
     }
 
     fn take(&self, slots: &impl Fn() -> usize) -> Option<(Vec<u8>, bool)> {
-        let q = lock(&self.state);
-        let mut q = self
-            .ready
-            .wait_while(q, |q| {
-                if q.waiting.is_empty() {
-                    !q.closed
-                } else {
-                    q.active >= slots().max(1)
+        let mut q = lock(&self.state);
+        loop {
+            if q.waiting.is_empty() {
+                if q.closed {
+                    return None;
                 }
-            })
-            .unwrap_or_else(|e| e.into_inner());
+                q = self.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+            } else if q.active < slots().max(1) {
+                break;
+            } else {
+                // Discovery can be blocked on the byte cap while the active
+                // workers are in the driver. Memory may recover without any
+                // queue event (#988). Resample only when work is waiting.
+                q = self
+                    .ready
+                    .wait_timeout(q, Duration::from_millis(250))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
         let bytes = q.waiting.pop_front()?;
         q.active += 1;
         Some(bytes)
@@ -516,6 +525,48 @@ mod tests {
             drop(Close(&q));
             assert!(blocked.join().unwrap().is_err());
         });
+    }
+
+    #[test]
+    fn a_throttled_worker_notices_more_memory_without_another_push_or_completion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc::channel;
+
+        let queue = Queue::default();
+        queue.push(vec![1], false, 2).unwrap();
+        queue.push(vec![2], false, 2).unwrap();
+        let first = queue.take(&|| 1).unwrap();
+        let slots = AtomicUsize::new(1);
+        let (checked_tx, checked_rx) = channel();
+        let (taken_tx, taken_rx) = channel();
+        std::thread::scope(|scope| {
+            let queue = &queue;
+            let slots = &slots;
+            scope.spawn(move || {
+                let job = queue
+                    .take(&|| {
+                        let n = slots.load(Ordering::Acquire);
+                        if n == 1 {
+                            let _ = checked_tx.send(());
+                        }
+                        n
+                    })
+                    .unwrap();
+                queue.finish(job.0.capacity());
+                let _ = taken_tx.send(job.0);
+            });
+            // No other worker finishes, and the producer cannot add more
+            // work. Only a new headroom sample can admit the waiting job.
+            let checked = checked_rx.recv_timeout(Duration::from_secs(5));
+            slots.store(2, Ordering::Release);
+            let result = taken_rx.recv_timeout(Duration::from_secs(2));
+            // Also wake an old, indefinitely parked implementation before
+            // asserting, so this regression fails without hanging the suite.
+            queue.finish(first.0.capacity());
+            checked.unwrap();
+            assert_eq!(result.unwrap(), [2]);
+        });
+        assert_eq!(lock(&queue.state).bytes, 0);
     }
 
     #[test]
