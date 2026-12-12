@@ -759,6 +759,7 @@ fn show_controls(s: &State) {
     let top = s.menu.top[CONTROLS_PAGE];
     let mut rows = Vec::new();
     rows.push(title_bar(CONTROLS_PAGE));
+    rows.extend(world_row());
     rows.push(row(
         Band::Plain,
         vec![
@@ -851,6 +852,18 @@ fn show_controls(s: &State) {
 }
 
 /// The panel for the menu as it stands, shown from the next present.
+/// The current weather and season, when something reports them
+/// ([`super::set_world_line`]).
+fn world_row() -> Option<Row> {
+    let line = super::world_line();
+    if line.is_empty() {
+        return None;
+    }
+    let max = (COLUMNS - 2) as usize;
+    let line = if line.chars().count() > max { line.chars().take(max).collect() } else { line };
+    Some(row(Band::Plain, vec![span(1, line, Tone::Value)]))
+}
+
 fn show(s: &State) {
     let page = s.menu.page;
     if page == CONTROLS_PAGE {
@@ -862,6 +875,7 @@ fn show(s: &State) {
     let top = s.menu.top[page];
     let mut rows = Vec::new();
     rows.push(title_bar(page));
+    rows.extend(world_row());
     let about_page = match PAGES[page] {
         Page::Picture => "Read in the title's code.",
         Page::Untested => "Read by the title; their effect on this host is not known.",

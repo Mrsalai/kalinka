@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Added a season override for the experimental Dynamic Weather Fix. `LARP_WEATHER_SEASON` holds one season (`0`–`7`) or changes it over time (`random`, `florida` or `year`), so the weather is no longer stuck in Chapter 1's dry season. Unset, the seasons follow the story as before. See README → Seasons.
+- Added an experimental Rain Fix (`LARP_RAIN_FIX=1`, launcher: Rain Fix): wet weather types in game 1.0.2.1 point at presets that do not rain, so storms came without rain. They now use the game's own rainy presets, and the falling rain follows the weather. The F10 panel shows the current weather, season and rain fix state. Rain fix by Enlil (from his ReShade add-on, after KetcappDev's Larp Universal Rain Fix), ported to VODKA. See README → Rain Fix.
 
 ## 0.6.3 - First menu input and reflections
 

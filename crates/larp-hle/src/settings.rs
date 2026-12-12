@@ -328,6 +328,24 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
 pub fn load(path: PathBuf) {
+    load_file(path);
+}
+
+/// A line about the world shown under the F10 panel's title (the current
+/// weather and season), set by whoever reads them (`apps/larp` `rain`).
+/// Empty: no line.
+static WORLD_LINE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Sets the F10 panel's world line ([`WORLD_LINE`]).
+pub fn set_world_line(line: String) {
+    *WORLD_LINE.lock().unwrap_or_else(|e| e.into_inner()) = line;
+}
+
+pub(crate) fn world_line() -> String {
+    WORLD_LINE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn load_file(path: PathBuf) {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

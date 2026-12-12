@@ -95,6 +95,10 @@ By default the weather season follows the story, so in Chapter 1 it stays in the
 
 The season changes only in free roam, never during a mission or while a script holds the weather. Set the variable before starting `vodka.exe` (the launcher passes it through). The log notes each change.
 
+### Rain Fix
+
+In game 1.0.2.1 the weather types the seasons use point at precipitation presets that do not rain, so rain clouds and thunder come but little or nothing falls. Turn on **Rain Fix (Experimental)** in the launcher's Game & Paths page (or set `LARP_RAIN_FIX=1`) to point each wet weather type at the game's own rainy preset of that kind and let the falling rain follow the weather. Missions and cutscenes keep their own rain. It works on its own or together with the season override. The F10 panel then shows the current weather, the season and the rain fix's state under its title (also with `LARP_WEATHER_STATUS=1` alone). The rain fix is **Enlil**'s (from his ReShade add-on, after KetcappDev's Larp Universal Rain Fix, MIT), ported to VODKA. Off by default.
+
 ### Ultrawide (built-in VI-Ultrawide)
 
 Turn on **Ultrawide** in the launcher's Graphics page (or set `LARP_ULTRAWIDE=1`) to play at your monitor's own resolution: 21:9, 32:9 or any other shape, with the HUD and menus laid out for it and the loading art fitted. It is [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) by **outcome**, built into `vodka.exe` (no `dxgi.dll` needed). Its options (a fixed `res_x`/`res_y` instead of the monitor's, `fov_scale`, `hud_scale`, `disable_upscaling`, ...) are in `ultrawide\uw-options.ini` beside `vodka.exe`, created on the first start with it on. Off by default; 16:9 players need nothing.
