@@ -535,3 +535,43 @@ test('key capture distinguishes numpad digits and respects layout letters', () =
     ['KeyW', 'ц', 'W'], ['NumpadEnter', 'Enter', 'Enter'],
   ]) assert.equal(token({ code, key }), expected, code)
 })
+
+// The updater's progress lines reach the update banner as English text over IPC.
+// Read them from the native source so a pattern here cannot drift from what is sent.
+function updaterProgress() {
+  const updater = read('../src-tauri/src/updater.rs')
+  const lines = [...updater.matchAll(/emit_progress\(\s*app,\s*"(\w+)",\s*(?:format!\(\s*)?"([^"]+)"/g)]
+    .map(([, stage, message]) => ({ stage, message }))
+  for (const stage of ['checking', 'downloading', 'verifying', 'installing', 'restarting']) {
+    assert.ok(lines.some(line => line.stage === stage), 'no ' + stage + ' line found in updater.rs')
+  }
+  return lines
+}
+
+test('every updater progress line is shown in the selected language', async () => {
+  const lines = updaterProgress()
+  const restart = lines.find(line => line.stage === 'restarting').message.replace('{}', '0.7.1')
+  for (const code of languages) {
+    await setLanguage(code, null)
+    for (const { message } of lines) {
+      const sent = message.replace('{}', '0.7.1')
+      assert.notEqual(backendText(sent), sent, code + ' shows the English line: ' + sent)
+    }
+    assert.equal(backendText(restart), t('Updated to v{0} — restarting VODKA…', '0.7.1'), code)
+  }
+  await setLanguage('en', null)
+})
+
+test('updater lines without a version are translated whole, never as a file name', async () => {
+  const fixed = updaterProgress().map(line => line.message).filter(message => !message.includes('{}'))
+  assert.ok(fixed.includes('Verifying SHA-256 checksum…'))
+  for (const code of languages) {
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    await setLanguage(code, null)
+    for (const message of fixed) {
+      assert.ok(catalog[message]?.trim(), code + ' has no translation for: ' + message)
+      assert.equal(backendText(message), catalog[message], code)
+    }
+  }
+  await setLanguage('en', null)
+})

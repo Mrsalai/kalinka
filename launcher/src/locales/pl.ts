@@ -24,6 +24,7 @@ export default {
   "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).": "Sterownik przydziela więcej pamięci na shadery dla vodka.exe. Dzięki temu rzadziej dochodzi do resetów GPU z błędem 0x887A0005.",
   "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.": "W katalogu z plikiem vodka.exe brakuje folderu shader-replace. Wypakuj całe archiwum vodka-win64.zip wraz z folderem shader-replace do jednego katalogu.",
   "Downloading official archive": "Pobieranie oficjalnego archiwum",
+  "Verifying SHA-256 checksum…": "Weryfikowanie sumy kontrolnej SHA-256…",
   "Verifying archive files": "Weryfikowanie plików w archiwum",
   "Installing verified files": "Instalowanie zweryfikowanych plików",
   "Another launcher operation is in progress": "W launcherze trwa już inna operacja",
