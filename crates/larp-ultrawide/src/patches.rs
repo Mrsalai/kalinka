@@ -1331,10 +1331,10 @@ mod tests {
 #[cfg(test)]
 mod output_tests {
     #[test]
-    fn output_dump() {
+    fn output_patch_has_the_expected_site_and_length() {
         let (at, old, new) = super::output(7680, 4320);
         assert_eq!((at, old.len(), new.len()), (0x224352b, 61, 61));
-        std::fs::write("/tmp/out_patch.bin", &new).unwrap();
+        assert_ne!(old, new);
     }
 
     #[test]
