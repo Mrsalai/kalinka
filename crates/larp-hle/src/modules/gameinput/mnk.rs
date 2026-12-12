@@ -60,52 +60,53 @@ pub(crate) fn is_mouse_button(vk: u8) -> bool {
     matches!(vk, 1 | 2 | 4..=6)
 }
 
-// Keep down edges separately for the 8 ms pad poll and the title's native
-// vehicle aim update. A release between reads only clears the held bit.
-const PAD_PRESS: u32 = 8;
-const AIM_PRESS: u32 = 16;
+// Keep down edges separately for the 8 ms pad poll and the native update.
+// Only GetAsyncKeyState supplies holds. A release outside the window may
+// never deliver a button-up message (#1104, #1113).
+const PAD_PRESS: u32 = 0;
+const AIM_PRESS: u32 = 8;
 // Keep a short, per-button deadline for clicks across hitches (#532).
 // A stale click must not affect the next scene, while a hold has no deadline.
 const TAP_KEEP_US: u64 = 500_000;
 
 #[derive(Default)]
 struct MouseButtons {
-    bits: AtomicU32,
+    pending: AtomicU32,
     pressed_at: [AtomicU64; 7],
 }
 
 static LATCHED: MouseButtons = MouseButtons {
-    bits: AtomicU32::new(0),
+    pending: AtomicU32::new(0),
     pressed_at: [const { AtomicU64::new(0) }; 7],
 };
 
 impl MouseButtons {
-    fn note(&self, vk: u8, held: bool, now: u64) {
+    fn press(&self, vk: u8, now: u64) {
         let bit = 1u32 << vk;
-        if held {
-            self.pressed_at[usize::from(vk)].store(now, Relaxed);
-            self.bits.fetch_or(bit | (bit << PAD_PRESS) | (bit << AIM_PRESS), Release);
-        } else {
-            self.bits.fetch_and(!bit, Relaxed);
-        }
+        self.pressed_at[usize::from(vk)].store(now, Relaxed);
+        self.pending.fetch_or((bit << PAD_PRESS) | (bit << AIM_PRESS), Release);
     }
 
     fn take(&self, shift: u32, now: u64) -> u32 {
-        let bits = self.bits.fetch_and(!(0xff << shift), Acquire);
-        let mut held = bits & 0xff;
-        let mut pending = (bits >> shift) & 0xff & !held;
+        let bits = self.pending.fetch_and(!(0xff << shift), Acquire);
+        let mut pending = (bits >> shift) & 0xff;
+        let mut taps = 0;
         while pending != 0 {
             let vk = pending.trailing_zeros() as usize;
             if now.saturating_sub(self.pressed_at[vk].load(Relaxed)) <= TAP_KEEP_US {
-                held |= 1 << vk;
+                taps |= 1 << vk;
             }
             pending &= pending - 1;
         }
-        held
+        taps
+    }
+
+    fn pad_buttons(&self, physical: u32, now: u64) -> u32 {
+        physical | self.take(PAD_PRESS, now)
     }
 
     fn clear(&self) {
-        self.bits.store(0, Relaxed);
+        self.pending.store(0, Relaxed);
     }
 }
 
@@ -146,8 +147,9 @@ pub(crate) fn note_button(message: u32, wparam: usize) -> bool {
         SWALLOWED.fetch_or(1 << vk, Relaxed);
         return true;
     }
-    LATCHED.note(vk, held, super::now());
-    if !held {
+    if held {
+        LATCHED.press(vk, super::now());
+    } else {
         SWALLOWED.fetch_and(!(1 << vk), Relaxed);
     }
     true
@@ -260,7 +262,7 @@ pub(crate) fn mouse_button_held(vk: u8, presses: u32) -> bool {
         return false;
     }
     // SAFETY: plain Win32 query.
-    (presses | LATCHED.bits.load(Relaxed)) & (1 << vk) != 0 || unsafe { GetAsyncKeyState(i32::from(vk)) } < 0
+    presses & (1 << vk) != 0 || unsafe { GetAsyncKeyState(i32::from(vk)) } < 0
 }
 
 pub(crate) fn force_on_foot_mode() -> bool {
@@ -2256,7 +2258,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     FOCUS_CLICK.fetch_and(physical, Relaxed);
     SWALLOWED.fetch_and(physical, Relaxed);
     let swallowed = ignored_buttons() & physical;
-    let mouse_buttons = physical | LATCHED.take(PAD_PRESS, super::now());
+    let mouse_buttons = LATCHED.pad_buttons(physical, super::now());
     let ui_pad = super::menumouse::pad(ui, physical);
     let now = Instant::now();
     static START: OnceLock<Instant> = OnceLock::new();
@@ -3274,33 +3276,59 @@ mod tests {
     }
 
     #[test]
+    fn a_missed_mouse_up_returns_lt_to_the_host_pad() {
+        use super::super::{taps::Taps, with_keys};
+
+        let b = stock_bindings();
+        // On foot the title retains taps. Scripted vehicle cameras read LT directly.
+        for (seat, cinematic) in [(Seat::None, false), (Seat::Driver, true)] {
+            let buttons = MouseButtons::default();
+            let mut taps = Taps::default();
+            let mut poll = |now, physical: u32, host_lt| {
+                let down = buttons.pad_buttons(physical, now);
+                let held = |vk| is_mouse_button(vk) && down & (1 << vk) != 0;
+                let pad = eval_pad(
+                    &b, held, &[], seat, cinematic, false, UiMode::None, PadState::default(),
+                    0, [0.0; 2], GameplayControls::default(),
+                );
+                let host = PadState { left_trigger: host_lt, ..PadState::default() };
+                let reading = with_keys(host, &taps.poll(pad, !cinematic, now));
+                taps.read(reading);
+                reading.left_trigger
+            };
+            buttons.press(2, 0);
+            assert_eq!(poll(0, 1 << 2, 0.0), 1.0);
+            assert_eq!(poll(TAP_KEEP_US + 1, 1 << 2, 0.0), 1.0);
+            // Released outside the window. No WM_RBUTTONUP reaches the latch.
+            assert_eq!(poll(TAP_KEEP_US + 2, 0, 0.0), 0.0);
+            assert_eq!(poll(TAP_KEEP_US + 3, 0, 0.4), 0.4);
+            assert_eq!(poll(TAP_KEEP_US + 4, 0, 1.0), 1.0);
+            assert_eq!(poll(TAP_KEEP_US + 5, 0, 0.0), 0.0);
+            assert_eq!(buttons.take(AIM_PRESS, TAP_KEEP_US + 6), 0);
+        }
+    }
+
+    #[test]
     fn mouse_press_between_polls_reaches_both_consumers_once() {
         let buttons = MouseButtons::default();
-        buttons.note(2, true, 0);
-        buttons.note(2, false, 1);
-        for reader in [PAD_PRESS, AIM_PRESS] {
-            assert_eq!(buttons.take(reader, 2), 1 << 2);
-            assert_eq!(buttons.take(reader, 2), 0);
+        for readers in [[PAD_PRESS, AIM_PRESS], [AIM_PRESS, PAD_PRESS]] {
+            buttons.press(2, 0);
+            for reader in readers {
+                assert_eq!(buttons.take(reader, TAP_KEEP_US), 1 << 2);
+                assert_eq!(buttons.take(reader, TAP_KEEP_US), 0);
+            }
         }
-        buttons.note(2, true, 0);
-        for reader in [AIM_PRESS, PAD_PRESS, PAD_PRESS, AIM_PRESS] {
-            assert_eq!(buttons.take(reader, 2), 1 << 2);
-        }
-        buttons.note(2, false, 1);
-        assert_eq!(buttons.take(PAD_PRESS, 2), 0);
     }
 
     #[test]
     fn stale_clicks_expire_individually_and_focus_loss_clears_both_readers() {
         let buttons = MouseButtons::default();
-        buttons.note(1, true, 0);
-        buttons.note(1, false, 1);
-        buttons.note(2, true, 100);
-        buttons.note(2, false, 101);
-        buttons.note(5, true, 0);
-        assert_eq!(buttons.take(PAD_PRESS, TAP_KEEP_US + 1), (1 << 2) | (1 << 5));
-        assert_eq!(buttons.take(AIM_PRESS, TAP_KEEP_US + 101), 1 << 5);
-        buttons.note(6, true, TAP_KEEP_US + 102);
+        buttons.press(1, 0);
+        buttons.press(2, 100);
+        buttons.press(5, 0);
+        assert_eq!(buttons.pad_buttons(1 << 5, TAP_KEEP_US + 1), (1 << 2) | (1 << 5));
+        assert_eq!(buttons.take(AIM_PRESS, TAP_KEEP_US + 101), 0);
+        buttons.press(6, TAP_KEEP_US + 102);
         buttons.clear();
         for reader in [AIM_PRESS, PAD_PRESS] {
             assert_eq!(buttons.take(reader, TAP_KEEP_US + 103), 0);
