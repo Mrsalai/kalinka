@@ -1020,14 +1020,16 @@ impl Feed {
                 false
             }
         });
+        // A merge can add a stripe that was free when the first piece
+        // was queued. A direct write there would race the older copy.
+        if self.direct != 0 {
+            direct::queued(at as usize, (at + len) as usize);
+        }
         if merged {
             return;
         }
         let was_empty = self.queued.is_empty();
         self.queued.push(Queued { seq, buffer, offset, arena, data: data as usize, at, len, pieces: 1, room });
-        if self.direct != 0 {
-            direct::queued(at as usize, (at + len) as usize);
-        }
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -1088,6 +1090,11 @@ impl Feed {
         let len = byte_len as u64;
         let extend = self.queued.last_mut().and_then(|last| {
             let offset = staged_offset(last.at, last.len, last.room, at, len)?;
+            // Reusing the arena padding bypasses push_queued. Only its
+            // newly covered tail can reach a previously unmarked stripe.
+            if self.direct != 0 && offset + len > last.len {
+                direct::queued((last.at + last.len) as usize, (at + len) as usize);
+            }
             last.len = last.len.max(offset + len);
             Some((last.data + offset as usize) as *mut u8)
         });
