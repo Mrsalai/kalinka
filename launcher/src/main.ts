@@ -679,8 +679,9 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   pendingSettingWrites[key] = nextValue
 
   // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
-  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()) ||
-    (nextValue === 'default' && !isNvidiaGpu()))) {
+  // Auto is FSR on a card known not to be NVIDIA. A card not identified yet keeps what is saved.
+  const autoIsFsr = nextValue === 'default' && ['amd', 'intel'].includes(vendor(hardware))
+  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()) || autoIsFsr)) {
     const fg = settingValue('frame_generation')
     if (fg === '3x' || fg === '4x') {
       values.frame_generation = '2x'
