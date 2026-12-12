@@ -389,6 +389,17 @@ impl Pending {
         &self.key
     }
 
+    // A retained pipeline stays in MAKING even after publishing its result.
+    // Failed compiles publish Some(None) and are also finished.
+    fn pending_state(&self) -> Option<&'static str> {
+        match self.queue_state.load(Ordering::Relaxed) {
+            QUEUED => Some("queued"),
+            REQUESTED => Some("requested"),
+            MAKING if self.made.get().is_none() => Some("making"),
+            _ => None,
+        }
+    }
+
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
     /// if a draw has asked for it or if it cannot be made (which is kept
     /// as the answer); a graphics pipeline nothing has asked for is
@@ -1587,12 +1598,36 @@ fn progress() {
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64)> = None;
+        let mut last = (0, 0);
+        let mut tail_since = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
             let hold = HOLD.load(Ordering::Relaxed);
+            // No draw need be waiting on the last few startup jobs (#1021).
+            // Look them up once per stall, even with the banner hidden.
+            if (made, waiting) != last {
+                last = (made, waiting);
+                tail_since = (1..=4).contains(&waiting).then(Instant::now);
+            } else if let Some(since) = tail_since
+                && since.elapsed() >= Duration::from_secs(30)
+                && let Ok(shared) = SHARED.try_lock()
+            {
+                let pending: Vec<_> = shared.iter().flat_map(|map| map.values())
+                    .filter_map(|p| Some((p.pending_state()?, p.clone())))
+                    .take(4)
+                    .collect();
+                drop(shared);
+                tail_since = None;
+                for (state, p) in pending {
+                    tracing::warn!(
+                        waiting, state, key = %p.key, shaders = ?p.shaders,
+                        "pipelines: no progress for 30 seconds, pipeline still pending"
+                    );
+                }
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
@@ -2703,6 +2738,21 @@ mod tests {
         assert_eq!(WAITING.load(Ordering::Relaxed), 0);
         assert_eq!(BUSY.load(Ordering::Relaxed), 0);
         assert_eq!(FINISHED.load(Ordering::Relaxed), before + 2);
+    }
+
+    #[test]
+    fn stalled_tail_ignores_unqueued_released_and_failed_pipelines() {
+        let p = Pending::new(Vec::new(), None);
+        assert_eq!(p.pending_state(), None);
+        for (state, name) in [(QUEUED, "queued"), (REQUESTED, "requested"), (MAKING, "making")] {
+            p.queue_state.store(state, Ordering::Relaxed);
+            assert_eq!(p.pending_state(), Some(name));
+        }
+        assert!(p.release_if_unasked());
+        assert_eq!(p.pending_state(), None);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let _ = p.made.set(None);
+        assert_eq!(p.pending_state(), None);
     }
 
     #[test]
