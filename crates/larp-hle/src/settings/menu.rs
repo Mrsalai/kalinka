@@ -29,6 +29,8 @@ pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
 /// F7 switches the `first_person` option even when the menu is closed.
 pub const FIRST_PERSON: u32 = 0x200;
+/// F12 takes a screenshot (`larp_gpu::screenshot`), menu open or not.
+pub const SCREENSHOT: u32 = 0x400;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
@@ -46,9 +48,9 @@ const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
-const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
-const CONTROLS_PAGE: usize = 2;
-const PAGE_COUNT: usize = 3;
+const PAGES: [Page; 3] = [Page::Picture, Page::Untested, Page::Discord];
+const CONTROLS_PAGE: usize = 3;
+const PAGE_COUNT: usize = 4;
 
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
@@ -251,6 +253,9 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
 
     let pressed = held & !s.menu.held;
     s.menu.held = held;
+    if pressed & SCREENSHOT != 0 {
+        larp_gpu::screenshot::take();
+    }
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
@@ -681,8 +686,8 @@ fn when_text(when: When) -> (&'static str, Tone) {
 
 fn title_bar(page: usize) -> Row {
     let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 42;
-    for (i, name) in ["Picture", "Untested", "Controls"].iter().enumerate() {
+    let mut column = 32;
+    for (i, name) in ["Picture", "Untested", "Discord", "Controls"].iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
@@ -883,6 +888,7 @@ fn show(s: &mut State) {
     let about_page = match PAGES[page] {
         Page::Picture => "Read in the title's code.",
         Page::Untested => "Read by the title; their effect on this host is not known.",
+        Page::Discord => "Rich Presence in your Discord profile.",
     };
     rows.push(row(
         Band::Plain,

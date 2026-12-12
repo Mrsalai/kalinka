@@ -1259,6 +1259,8 @@ pub struct Hooks {
     /// accurate motion vectors.
     pub turn_limit: Option<Load>,
     pub weather: Option<Weather>,
+    pub presence: Option<Presence>,
+    pub ui_texts: Option<UiTexts>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2170,7 +2172,65 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    presence: Some(Presence {
+        // push r15, r14, r13.
+        changed: Function { rva: 0x1C0_D130, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+    }),
+    ui_texts: Some(UiTexts {
+        // push r14, rsi, rdi, rbx.
+        assign: Function { rva: 0xEB_BAA0, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+        // push rsi, rdi, rbx; sub rsp, 20h.
+        make: Function { rva: 0xD0_7540, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+    }),
 }];
+
+/// Where the title's interface makes its texts, read only to learn where
+/// it names districts and missions (`larp_hle::discord` `learn`).
+#[derive(Debug, Clone, Copy)]
+pub struct UiTexts {
+    /// `ui_string_assign_n(string, text, len)`: a UI runtime string given
+    /// `len` bytes at `text` (`ui_string_assign` title+0xEBBA60, the one the
+    /// button prompts use, measures C text and ends here).
+    pub assign: Function,
+    /// `ui_string_make(manager, len, 0, text, len)`: a new string node of
+    /// the UI runtime's manager with `len` bytes of `text` copied in.
+    pub make: Function,
+}
+
+/// The title's rich presence for the console's own service: the fields it
+/// reports (the game type, the activity, the region of the map, the
+/// character, the chapter), read by the layer for Discord
+/// (`larp_hle::discord`).
+///
+/// Read in build 1.0.2.1: the presence's set up (title+0x2208CA0) fills a
+/// table of five field handlers (title+0x7134DD0, filled again by
+/// title+0x5AAA570: 0 game type, title+0x324EF90 writes `"GameType"`; 1
+/// activity, title+0x58523B0 `"Activity"`; 2 region, title+0x5852090
+/// `"Region"`; 3 character, title+0x324F660 `"Ped"`; 4 chapter,
+/// title+0x324FD30 `"Chapter"`) and subscribes [`Presence::changed`] to the
+/// title's presence events. Each handler gets the field's number as text
+/// (`"0x%08x"`, title+0x20098C0) and hands JSON to the presence set
+/// (title+0x55DCC30, with a `PrSet0x...` id), which needs the console's
+/// online service.
+#[derive(Debug, Clone, Copy)]
+pub struct Presence {
+    /// `presence_changed(user: u32, _, data: *const Fields, _)`: `data` is
+    /// 0x100 bytes, an i32 count of fields at +0, a 64-bit mask at +4 (a
+    /// field whose bit is clear is unset) and the fields from +0xC, each a
+    /// u32 header and its value; the value's size by the header's top four
+    /// bits (title+0x152D7E0: 4, 4, 8, 8, -, 4, -, 8 for 0 to 7). For the
+    /// five fields above the header is the field's number (top bits 0) and
+    /// the value an i32, a hash of a name. It skips everything for a user
+    /// of 4 or more or without a profile, after the hook has read it.
+    pub changed: Function,
+}
+
+/// The fields of [`Presence`], by number.
+pub const PRESENCE_GAME_TYPE: u32 = 0;
+pub const PRESENCE_ACTIVITY: u32 = 1;
+pub const PRESENCE_REGION: u32 = 2;
+pub const PRESENCE_CHARACTER: u32 = 3;
+pub const PRESENCE_CHAPTER: u32 = 4;
 
 /// The title's first-person view, which no control of its reaches
 /// (`larp_hle::firstperson`). Seen working in this build on foot and in a

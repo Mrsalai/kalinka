@@ -2472,6 +2472,170 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The title's presence handler as it was (`larp_game::hooks::Presence`).
+static PRESENCE_CHANGED: AtomicUsize = AtomicUsize::new(0);
+
+/// At the entry of the title's presence handler: its field block (the
+/// third argument) to the Discord presence (`larp_hle::discord`).
+extern "C" fn presence_seen(data: usize) {
+    // SAFETY: the handler's field block, 0x100 bytes, or null.
+    unsafe { larp_hle::discord::presence_changed(data as *const u8) };
+}
+
+/// In place of the presence handler: the flags and every register a
+/// caller passes something in are kept over [`presence_seen`] (given the
+/// third argument, r8; called with its shadow space, the stack on 16
+/// bytes), then the handler as it was runs with them.
+#[unsafe(naked)]
+extern "C" fn presence_changed() {
+    core::arch::naked_asm!(
+        "pushfq",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "sub rsp, 0x88",
+        "movups [rsp + 0x20], xmm0",
+        "movups [rsp + 0x30], xmm1",
+        "movups [rsp + 0x40], xmm2",
+        "movups [rsp + 0x50], xmm3",
+        "movups [rsp + 0x60], xmm4",
+        "movups [rsp + 0x70], xmm5",
+        "mov rcx, r8",
+        "call {seen}",
+        "movups xmm0, [rsp + 0x20]",
+        "movups xmm1, [rsp + 0x30]",
+        "movups xmm2, [rsp + 0x40]",
+        "movups xmm3, [rsp + 0x50]",
+        "movups xmm4, [rsp + 0x60]",
+        "movups xmm5, [rsp + 0x70]",
+        "add rsp, 0x88",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "popfq",
+        "jmp qword ptr [rip + {original}]",
+        seen = sym presence_seen,
+        original = sym PRESENCE_CHANGED,
+    )
+}
+
+/// Detours the title's presence handler in the image at `base`, if it is a
+/// build we have it for: the Discord presence then shows the region,
+/// activity, chapter and character the title reports. Call before the
+/// title runs.
+pub fn presence(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.presence.as_ref()) else {
+        println!("discord        no hook for this build (presence handler): the presence shows no game data");
+        return;
+    };
+    let f = &p.changed;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the hook keeps the handler's registers and stack.
+    match unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, presence_changed as *const () as usize, &PRESENCE_CHANGED)
+    } {
+        Ok(()) => tracing::debug!("hook: the presence handler at title+{:#x} (Discord)", f.rva),
+        Err(e) => println!("discord        the presence handler at title+{:#x} not hooked: {e}; no game data", f.rva),
+    }
+}
+
+/// The title's UI string functions as they were, and the image's base
+/// (`larp_game::hooks::UiTexts`).
+static UI_ASSIGN: AtomicUsize = AtomicUsize::new(0);
+static UI_MAKE: AtomicUsize = AtomicUsize::new(0);
+static UI_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// A text the title's interface makes: `ret` the return address into its
+/// caller, `len` bytes at `text`.
+extern "C" fn ui_assigning(ret: usize, text: usize, len: usize) {
+    let place = ret.wrapping_sub(UI_BASE.load(Ordering::Relaxed));
+    // SAFETY: the title's text, `len` bytes, as the function about to copy it reads them.
+    unsafe { larp_hle::discord::ui_text(place, "assign", text as *const u8, len) };
+}
+
+extern "C" fn ui_making(ret: usize, text: usize, len: usize) {
+    let place = ret.wrapping_sub(UI_BASE.load(Ordering::Relaxed));
+    // SAFETY: as above.
+    unsafe { larp_hle::discord::ui_text(place, "make", text as *const u8, len) };
+}
+
+/// In place of `ui_string_assign_n(string, text, len)`: every register and
+/// the flags kept over [`ui_assigning`] (the return address, rdx, r8).
+#[unsafe(naked)]
+extern "C" fn ui_assign() {
+    core::arch::naked_asm!(
+        "pushfq", "push rax", "push rcx", "push rdx", "push r8", "push r9", "push r10", "push r11",
+        "sub rsp, 0x88",
+        "movups [rsp + 0x20], xmm0", "movups [rsp + 0x30], xmm1", "movups [rsp + 0x40], xmm2",
+        "movups [rsp + 0x50], xmm3", "movups [rsp + 0x60], xmm4", "movups [rsp + 0x70], xmm5",
+        "mov rcx, [rsp + 0xC8]",
+        "call {seen}",
+        "movups xmm0, [rsp + 0x20]", "movups xmm1, [rsp + 0x30]", "movups xmm2, [rsp + 0x40]",
+        "movups xmm3, [rsp + 0x50]", "movups xmm4, [rsp + 0x60]", "movups xmm5, [rsp + 0x70]",
+        "add rsp, 0x88",
+        "pop r11", "pop r10", "pop r9", "pop r8", "pop rdx", "pop rcx", "pop rax", "popfq",
+        "jmp qword ptr [rip + {original}]",
+        seen = sym ui_assigning,
+        original = sym UI_ASSIGN,
+    )
+}
+
+/// In place of `ui_string_make(manager, len, 0, text, len)`: the same over
+/// [`ui_making`] (the return address, r9, the fifth argument).
+#[unsafe(naked)]
+extern "C" fn ui_make() {
+    core::arch::naked_asm!(
+        "pushfq", "push rax", "push rcx", "push rdx", "push r8", "push r9", "push r10", "push r11",
+        "sub rsp, 0x88",
+        "movups [rsp + 0x20], xmm0", "movups [rsp + 0x30], xmm1", "movups [rsp + 0x40], xmm2",
+        "movups [rsp + 0x50], xmm3", "movups [rsp + 0x60], xmm4", "movups [rsp + 0x70], xmm5",
+        "mov rcx, [rsp + 0xC8]",
+        "mov rdx, r9",
+        "mov r8, [rsp + 0xF0]",
+        "call {seen}",
+        "movups xmm0, [rsp + 0x20]", "movups xmm1, [rsp + 0x30]", "movups xmm2, [rsp + 0x40]",
+        "movups xmm3, [rsp + 0x50]", "movups xmm4, [rsp + 0x60]", "movups xmm5, [rsp + 0x70]",
+        "add rsp, 0x88",
+        "pop r11", "pop r10", "pop r9", "pop r8", "pop rdx", "pop rcx", "pop rax", "popfq",
+        "jmp qword ptr [rip + {original}]",
+        seen = sym ui_making,
+        original = sym UI_MAKE,
+    )
+}
+
+/// With `discord_learn` on: detours the title's UI string functions, so
+/// each text its interface makes is written down once
+/// (`larp_hle::discord` `learn`). Call before the title runs.
+pub fn ui_texts(blake3_hex: &str, base: usize) {
+    if !larp_hle::discord::learning() {
+        return;
+    }
+    let Some(u) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.ui_texts.as_ref()) else {
+        println!("discord        learning: no hook for this build (the interface's texts)");
+        return;
+    };
+    UI_BASE.store(base, Ordering::Release);
+    for (f, hook, original, what) in [
+        (&u.assign, ui_assign as *const () as usize, &UI_ASSIGN, "ui_string_assign_n"),
+        (&u.make, ui_make as *const () as usize, &UI_MAKE, "ui_string_make"),
+    ] {
+        // SAFETY: the table is for this exact image, mapped at `base`, and no title code runs
+        // yet; the hook keeps the function's registers and stack.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => println!("discord        learning: {what} at title+{:#x} hooked, its texts go to discord-ui.log", f.rva),
+            Err(e) => println!("discord        learning: {what} at title+{:#x} not hooked: {e}", f.rva),
+        }
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's

@@ -30,10 +30,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, DISCORD_TEXT_KEYS, Kind, Page, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, SCREENSHOT, TOGGLE, UP, input,
     input_with_keys,
 };
 
@@ -240,7 +240,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
-        Target::TextureDetail | Target::FirstPerson => match text.trim() {
+        Target::TextureDetail
+        | Target::FirstPerson
+        | Target::DiscordRpc
+        | Target::DiscordTimer
+        | Target::DiscordStatus
+        | Target::DiscordButtons
+        | Target::DiscordLearn
+        | Target::DiscordLine { .. } => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
@@ -299,6 +306,18 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
+        Target::DiscordRpc => crate::discord::set_enabled(value != Some(0.0)),
+        Target::DiscordTimer => crate::discord::set_timer(value != Some(0.0)),
+        Target::DiscordStatus => crate::discord::set_status_shown(value != Some(0.0)),
+        Target::DiscordButtons => crate::discord::set_buttons(value != Some(0.0)),
+        Target::DiscordLearn => crate::discord::set_learn(value == Some(1.0)),
+        Target::DiscordLine { second } => crate::discord::set_line(
+            second,
+            crate::discord::Line::from_value(
+                value,
+                if second { crate::discord::Line::StoryMode } else { crate::discord::Line::District },
+            ),
+        ),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
         // [`screen_effect_kept`].
         Target::ScreenEffect(effect) => {
@@ -333,6 +352,11 @@ fn ours_status(target: Target) -> String {
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
+        Target::DiscordRpc => crate::discord::status(),
+        Target::DiscordLine { second } => crate::discord::line_status(second),
+        Target::DiscordLearn => crate::discord::learn_status(),
+        Target::DiscordStatus => crate::discord::game_status(),
+        Target::DiscordTimer | Target::DiscordButtons => String::new(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::Hdr => larp_gpu::hdr::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
@@ -429,6 +453,8 @@ pub fn load(path: PathBuf) {
             String::new()
         }
     };
+    // Legacy files may have no Discord section. Apply the defaults in
+    // memory and let save_choice add the section on the first edit.
     let file = file::File::parse(&text);
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
@@ -448,6 +474,9 @@ pub fn load(path: PathBuf) {
         );
     }
     for e in file.entries() {
+        if DISCORD_TEXT_KEYS.contains(&e.key) {
+            continue;
+        }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
@@ -525,6 +554,7 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    give_discord_texts(&file);
     *state() = Some(State {
         path,
         file,
@@ -534,6 +564,42 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
+}
+
+/// The Discord presence's free texts as the file has them
+/// (`larp_game::settings::DISCORD_TEXT_KEYS`), to the presence.
+fn give_discord_texts(file: &file::File) {
+    let [details, state, image] = DISCORD_TEXT_KEYS.map(|k| file.value(k));
+    crate::discord::set_texts(
+        details.unwrap_or_default(),
+        state.unwrap_or_default(),
+        image.filter(|i| !i.is_empty() && !i.eq_ignore_ascii_case("default")),
+    );
+}
+
+/// The settings file changed on disk (`crate::discord`'s thread looks):
+/// the Discord presence's free texts are read from it again, edited while
+/// the game runs, and kept in the file as the menu writes it back.
+pub(crate) fn discord_texts_changed() {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    let Ok(text) = std::fs::read_to_string(&s.path) else { return };
+    let disk = file::File::parse(&text);
+    let mut changed = false;
+    for key in DISCORD_TEXT_KEYS {
+        let new = disk.value(key);
+        if new != s.file.value(key)
+            && let Some(v) = new
+        {
+            let v = v.to_owned();
+            s.file.set(key, &v, Page::Discord);
+            changed = true;
+        }
+    }
+    if changed {
+        give_discord_texts(&s.file);
+        println!("settings       {}: the Discord texts read again", s.path.display());
+    }
 }
 
 /// The output size this run asks for (the environment's); `None` where the
@@ -721,7 +787,13 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => None,
+            | Target::PanelScale
+            | Target::DiscordRpc
+            | Target::DiscordLine { .. }
+            | Target::DiscordTimer
+            | Target::DiscordStatus
+            | Target::DiscordButtons
+            | Target::DiscordLearn => None,
         }
     }
 }
@@ -759,7 +831,13 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => {}
+            | Target::PanelScale
+            | Target::DiscordRpc
+            | Target::DiscordLine { .. }
+            | Target::DiscordTimer
+            | Target::DiscordStatus
+            | Target::DiscordButtons
+            | Target::DiscordLearn => {}
         }
     }
 }

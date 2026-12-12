@@ -34,6 +34,7 @@ pub(super) fn section(page: Page) -> &'static str {
     match page {
         Page::Picture => "picture",
         Page::Untested => "untested",
+        Page::Discord => "discord",
     }
 }
 
@@ -104,6 +105,14 @@ impl File {
         }
     }
 
+    /// The value of the key's last line, if the file has it.
+    pub(super) fn value(&self, key: &str) -> Option<&str> {
+        self.lines
+            .iter()
+            .rev()
+            .find_map(|l| entry(l).filter(|(k, _)| *k == key).map(|(_, v)| v))
+    }
+
     pub(super) fn text(&self) -> String {
         let mut text = String::from(if self.bom { "\u{feff}" } else { "" });
         text.push_str(&self.lines.join(self.newline));
@@ -170,6 +179,7 @@ pub(super) fn default_text() -> String {
                 "; Untested: settings the title reads whose effect on this host is not known. Quality levels:\n\
                  ; low, medium, high, ultra.\n",
             ),
+            Page::Discord => {}
         }
         out.push_str(&format!("[{}]\n", section(page)));
         for s in SETTINGS.iter().filter(|s| s.page == page && !s.at_launch() && !s.ini_only()) {
@@ -183,5 +193,46 @@ pub(super) fn default_text() -> String {
             out.push_str(&format!("{} = default\n", s.key));
         }
     }
+    out.push('\n');
+    out.push_str(&discord_section());
+    out
+}
+
+/// The options of a page, each with its comment, at default.
+fn options(out: &mut String, page: Page) {
+    for s in SETTINGS.iter().filter(|s| s.page == page && !s.at_launch()) {
+        out.push('\n');
+        out.push_str(&format!("; {}. {}\n", s.label, s.about));
+        let mut tail = format!("Values: {}. {}", values(s), when(s.when));
+        if let Some(var) = s.env {
+            tail.push_str(&format!(" {var} wins over it."));
+        }
+        out.push_str(&format!("; {tail}\n"));
+        out.push_str(&format!("{} = default\n", s.key));
+    }
+}
+
+/// The Discord section as a new file has it: the options and the free
+/// texts (`larp_game::settings::DISCORD_TEXT_KEYS`).
+pub(super) fn discord_section() -> String {
+    let mut out = String::from(
+        "; Discord Rich Presence, shown through the Discord app running on this PC (the menu's Discord page).\n\
+         ; District, mission, chapter and character are what the game reports, by the names discord-names.ini\n\
+         ; (beside this file) gives; a line with nothing known shows nothing.\n",
+    );
+    out.push_str(&format!("[{}]\n", section(Page::Discord)));
+    options(&mut out, Page::Discord);
+    out.push_str(
+        "\n; Custom first line: the text the first line shows when it is custom. No ; or # in it. Read again while\n\
+         ; the game runs.\n\
+         discord_details_text = \n\
+         \n\
+         ; Custom second line: the text the second line shows when it is custom.\n\
+         discord_state_text = \n\
+         \n\
+         ; Large picture: an image's key in the Discord application's art assets, or an https URL of a picture.\n\
+         ; default is the key logo.\n\
+         discord_image = default\n",
+    );
     out
 }

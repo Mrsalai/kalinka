@@ -80,6 +80,21 @@ pub enum Target {
     TrafficDensity,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
+    /// Discord Rich Presence (`larp_hle::discord`): 0 off, 1 on.
+    DiscordRpc,
+    /// What a line of the presence shows (`larp_hle::discord`): the
+    /// first line (details) or the second (state). Values: [`LINE`]'s.
+    DiscordLine { second: bool },
+    /// The presence's "elapsed" timer from the layer's start: 0 off, 1 on.
+    DiscordTimer,
+    /// The layer's status of the game (compiling shaders, loading, in menus,
+    /// away) after the second line: 0 off, 1 on.
+    DiscordStatus,
+    /// A button under the presence that opens larp-amd's GitHub page: 0 off, 1 on.
+    DiscordButtons,
+    /// The texts the title's interface makes, written down to find where the
+    /// title names its districts and missions (`larp_hle::discord`): 0 off, 1 on.
+    DiscordLearn,
 }
 
 impl Target {
@@ -105,6 +120,13 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::DiscordRpc => Some("on"),
+            Target::DiscordLine { second: false } => Some("title"),
+            Target::DiscordLine { second: true } => Some("off"),
+            Target::DiscordTimer => Some("on"),
+            Target::DiscordStatus => Some("off"),
+            Target::DiscordButtons => Some("off"),
+            Target::DiscordLearn => Some("off"),
         }
     }
 
@@ -130,7 +152,13 @@ impl Target {
             | Target::Hdr
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => false,
+            | Target::PanelScale
+            | Target::DiscordRpc
+            | Target::DiscordLine { .. }
+            | Target::DiscordTimer
+            | Target::DiscordStatus
+            | Target::DiscordButtons
+            | Target::DiscordLearn => false,
         }
     }
 }
@@ -151,6 +179,24 @@ pub enum ScreenEffect {
     /// `CS_*ApplyDiffusionInScattering_HeatHaze` (`larp_gpu::shader_cache`).
     HeatHaze,
 }
+
+/// What a line of the Discord presence shows, by its value: the number is
+/// [`DiscordLine`]'s (`larp_hle::discord`).
+pub const LINE: &[Choice] = &[
+    c("off", 0.0),
+    c("story mode", 1.0),
+    c("district", 2.0),
+    c("mission", 3.0),
+    c("chapter", 4.0),
+    c("character", 5.0),
+    c("custom", 6.0),
+    c("title", 7.0),
+];
+
+/// The settings file's keys of the Discord presence's own texts, which are
+/// free text and so no [`Setting`]: the custom text of the first and of
+/// the second line, and the large picture's asset key (or an https URL).
+pub const DISCORD_TEXT_KEYS: [&str; 3] = ["discord_details_text", "discord_state_text", "discord_image"];
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
 /// width x 65536 + height. Both sides are below 65536, so the number is
@@ -249,6 +295,8 @@ pub enum Page {
     Picture,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
+    /// Discord Rich Presence.
+    Discord,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -853,6 +901,16 @@ pub const SETTINGS: &[Setting] = &[
     untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    Setting {
+        key: "discord_rpc",
+        page: Page::Discord,
+        label: "Discord Rich Presence",
+        about: "Shows what you play in your Discord profile, through the Discord app running on this PC. Without it the layer tries again every 15 seconds.",
+        target: Target::DiscordRpc,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_DISCORD"),
+    },
 ];
 
 #[cfg(test)]
