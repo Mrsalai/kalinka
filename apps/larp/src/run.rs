@@ -360,13 +360,6 @@ pub fn run(
     Ok(())
 }
 
-/// The title's calls into the console's ray-tracing structure builder
-/// (`XboxBvhBuilder.dll`) go to `larp_gpu::bvh`, which answers the prebuild with the host's
-/// sizes and the build, rehydrate and copy calls with host structures alone (the prebuild with
-/// the DLL's own when the host has no ray tracing), and the title's structure memory is the
-/// layer's buffers (`crate::hooks::bvh_memory`). Only if all four imports are there and both
-/// memory functions are detoured; else no import is touched (a detour placed runs the function
-/// as it was), and nothing builds the title's structures.
 /// The known build the executable at `exe`, whose BLAKE3 is `file_hash`,
 /// declares itself to be in the declaration beside it
 /// (`larp_game::declared_build`); `None` when it is a known build already,
@@ -402,6 +395,13 @@ fn declared_build(exe: &Path, file_hash: &str) -> Option<&'static larp_game::Kno
     }
 }
 
+/// The title's calls into the console's ray-tracing structure builder
+/// (`XboxBvhBuilder.dll`) go to `larp_gpu::bvh`, which answers the prebuild with the host's
+/// sizes and the build, rehydrate and copy calls with host structures alone (the prebuild with
+/// the DLL's own when the host has no ray tracing), and the title's structure memory is the
+/// layer's buffers (`crate::hooks::bvh_memory`). Only if all four imports are there and both
+/// memory functions are detoured; else no import is touched (a detour placed runs the function
+/// as it was), and nothing builds the title's structures.
 fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
     use larp_hle::bvh;
     const DLL: &str = "xboxbvhbuilder";
