@@ -151,15 +151,21 @@ test('Graphics groups the F9 size with its switch and translates both the label 
   }
 })
 
-test('PC Setup localizes the missing mesh shader warning while keeping the device name', async () => {
+test('PC Setup localizes independent GPU warnings while keeping the device name', async () => {
   const warning = 'This GPU reports no mesh shaders. Parts of the world may be invisible.'
+  const dxr = 'This GPU lacks DXR 1.1. Some surfaces may appear dark.'
+  const radeon = 'AMD Radeon (Experimental)'
   assert.ok(read('../src-tauri/src/pcsetup.rs').includes(JSON.stringify(warning)))
+  assert.ok(read('../src-tauri/src/pcsetup.rs').includes(JSON.stringify(dxr)))
   const adapter = 'AMD Radeon RX 5700 XT · 8 GB VRAM · '
   for (const code of languages) {
     await setLanguage(code, null)
     const catalog = (await import('../src/locales/' + code + '.ts')).default
     assert.ok(catalog[warning]?.trim(), code)
-    assert.equal(backendText(adapter + warning), adapter + catalog[warning])
+    assert.ok(catalog[dxr]?.trim(), code)
+    for (const notes of [[warning], [dxr], [warning, dxr], [radeon, dxr]]) {
+      assert.equal(backendText(adapter + notes.join(' · ')), adapter + notes.map(note => catalog[note]).join(' · '), code)
+    }
   }
 })
 
