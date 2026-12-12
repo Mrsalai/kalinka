@@ -511,6 +511,9 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
     // Existing files can already use N for a different action. Keep that
     // key and serialize Horn = none instead of masking it on the next save.
     let horn_key_taken = b.keys.values().flatten().any(|key| key == "N" || key == "0x4E");
+    // The game reads a missing Focus line as CapsLock alone. Never add the
+    // default file's Mouse4 to Focus when the file gives it to another action.
+    let focus_mouse_taken = b.keys.values().flatten().any(|key| key == "Mouse4" || key == "0x05");
     let pitch_explicit = seen_actions.contains("AircraftPitchForward") || seen_actions.contains("AircraftPitchBack");
     for &action in BACKFILL_ACTIONS {
         if pitch_explicit && matches!(action, "AircraftPitchForward" | "AircraftPitchBack") {
@@ -522,7 +525,11 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
         if !seen_actions.contains(action)
             && let Some(def_keys) = defaults.keys.get(action)
         {
-            b.keys.insert(action.to_owned(), def_keys.clone());
+            let mut keys = def_keys.clone();
+            if action == "Focus" && focus_mouse_taken {
+                keys.retain(|key| key != "Mouse4");
+            }
+            b.keys.insert(action.to_owned(), keys);
         }
     }
     Ok(b)
@@ -849,6 +856,24 @@ mod tests {
         }
         assert_eq!(parse("Y = N\nHorn = P").unwrap().keys["Horn"], ["P"]);
         assert_eq!(parse("Y = N\nHorn = N").unwrap().keys["Horn"], ["N"]);
+    }
+
+    #[test]
+    fn legacy_focus_does_not_take_an_existing_key() {
+        // The game reads a file that has actions but no Focus line as
+        // Focus = CapsLock only (crates/larp-hle gameinput/mnk.rs
+        // `decode_bindings`: `focus: vec![0x14]`), so a Mouse4 that such a
+        // file gives to another action does one thing in game. Saving writes
+        // the Focus line, so loading must not add Mouse4 to it.
+        for action in ["RB = Q, Mouse4", "LB = mouse4", "Y = 0x05", "Headlights = XButton1"] {
+            let parsed = parse(action).unwrap();
+            assert_eq!(parsed.keys["Focus"], ["CapsLock"], "{action}");
+            let saved = format_ini(&validate_and_normalize(parsed.clone()).unwrap());
+            assert!(saved.contains("\nFocus = CapsLock\n"), "{action}: {saved}");
+            assert_eq!(parse(&saved).unwrap().keys, parsed.keys, "{action}");
+        }
+        // An explicit choice is honoured, shared key included.
+        assert_eq!(parse("RB = Mouse4\nFocus = Mouse4").unwrap().keys["Focus"], ["Mouse4"]);
     }
 
     #[test]
