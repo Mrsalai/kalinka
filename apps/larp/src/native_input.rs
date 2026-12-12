@@ -589,6 +589,15 @@ fn close_aim_hash() -> u32 {
     *H.get_or_init(|| action_hash("INPUT_ACCURATE_AIM"))
 }
 
+/// The horn is on: in a vehicle. Its key as a key source only taps it (a short honk however long it is
+/// held, live), so it holds the pretend pad's left stick click instead, which honks as long as it is held.
+static HORN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn horn_hash() -> u32 {
+    static H: OnceLock<u32> = OnceLock::new();
+    *H.get_or_init(|| action_hash("INPUT_VEH_HORN"))
+}
+
 /// Whether the window in front belongs to this process (the game's).
 fn our_window_in_front() -> bool {
     // Every key native input reads goes through this: none while the F10 menu is up.
@@ -980,6 +989,7 @@ fn bind_keyboard() {
     GOLF_ACTIVE.store(golf_on(|h| active.contains(&h)), Ordering::Relaxed);
     SHOP_TABS_ACTIVE.store(active.contains(&shop_tab_hashes()[2]), Ordering::Relaxed);
     CLOSE_AIM_ACTIVE.store(active.contains(&close_aim_hash()), Ordering::Relaxed);
+    HORN_ACTIVE.store(active.contains(&horn_hash()), Ordering::Relaxed);
     if bits != 0 {
         larp_hle::native::NATIVE_BUTTONS.fetch_or(bits, Ordering::Relaxed);
     }
@@ -2056,6 +2066,7 @@ fn feed_action_buttons() {
     let gym_up = GYM_ACTIVE.load(Ordering::Relaxed);
     let all = PRESSES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     let mut close_aim = false;
+    let mut horn = false;
     native_live::read(|live| {
         let aiming = pad_value(LT_SOURCE) > 0.3 || live.buttons.get(&LT_SOURCE).is_some_and(|keys| keys.iter().any(|&vk| vk_down(vk)));
         for (n, standin) in all.iter().enumerate() {
@@ -2075,6 +2086,10 @@ fn feed_action_buttons() {
                 // As the pretend pad's stick click: from a key the zoom starts and drops at once (live).
                 close_aim |= down;
                 (down, value) = (false, 0.0);
+            } else if standin.action == horn_hash() && HORN_ACTIVE.load(Ordering::Relaxed) {
+                // As the pretend pad's left stick click: from a key the horn only taps.
+                horn |= down;
+                (down, value) = (false, 0.0);
             }
             let mut state = f32::from_bits(PRESS_FED[n].load(Ordering::Relaxed));
             if state == value {
@@ -2087,6 +2102,7 @@ fn feed_action_buttons() {
         }
     });
     larp_hle::native::set_close_aim(close_aim);
+    larp_hle::native::set_horn(horn);
 }
 
 /// Mapping objects to patch: every control's own list, plus every mapping the

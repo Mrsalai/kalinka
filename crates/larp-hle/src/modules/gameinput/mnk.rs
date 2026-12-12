@@ -2430,7 +2430,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
 fn native_pad(ui_pad: PadState) -> PadState {
     let mut pad = ui_pad;
     let (tab_left, tab_right) = crate::native::shop_tabs();
-    for (pressed, bit) in [(tab_left, LEFT_SHOULDER), (tab_right, RIGHT_SHOULDER), (crate::native::close_aim(), RIGHT_STICK)] {
+    for (pressed, bit) in [(tab_left, LEFT_SHOULDER), (tab_right, RIGHT_SHOULDER), (crate::native::close_aim(), RIGHT_STICK), (crate::native::horn(), LEFT_STICK)] {
         if pressed {
             pad.buttons |= bit;
         }

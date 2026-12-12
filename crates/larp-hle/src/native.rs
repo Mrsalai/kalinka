@@ -213,6 +213,18 @@ pub(crate) fn close_aim() -> bool {
     CLOSE_AIM.load(Relaxed)
 }
 
+/// The horn's key, held in a vehicle: the pretend pad's left stick click (from a key source the horn
+/// only taps).
+static HORN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_horn(held: bool) {
+    HORN.store(held, Relaxed);
+}
+
+pub(crate) fn horn() -> bool {
+    HORN.load(Relaxed)
+}
+
 /// A controller's buttons (GameInput bits) and its left and right triggers.
 static PAD_BUTTONS: [std::sync::atomic::AtomicU32; 3] =
     [const { std::sync::atomic::AtomicU32::new(0) }; 3];
