@@ -216,6 +216,8 @@ thread_local! {
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
+    /// OPTIONS16 on this device and the player's GPU upload preference.
+    gpu_upload: bool,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
     /// Each queue's fence, signalled behind what goes to it.
@@ -2245,6 +2247,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
         crate::pipeline::samplers::prime(&device);
         Ok(Host {
+            gpu_upload: gpu_upload_enabled(&device),
             device,
             queues: [queue, compute],
             fences: [fence, compute_fence],
@@ -2270,6 +2273,43 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             shadow_od,
         })
     }
+}
+
+fn gpu_upload_enabled(device: &ID3D12Device) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let requested = crate::perf_flags::env_bool(&ON, "LARP_GPU_UPLOAD", "GPU upload heaps");
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+    // SAFETY: a plain feature query with a buffer of the matching size.
+    let query = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS16,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    let supported = query.is_ok() && options.GPUUploadHeapSupported.as_bool();
+    let enabled = requested && supported;
+    tracing::info!(supported, enabled, "host device: D3D12 GPU upload heaps");
+    enabled
+}
+
+/// A committed buffer occupies at least one complete D3D12 placement unit.
+/// Unsupported devices must not consume the shared VRAM placement budget.
+fn gpu_upload_reservation(enabled: bool, size: u64) -> Option<u64> {
+    if !enabled {
+        return None;
+    }
+    size.max(1).checked_next_multiple_of(u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT))
+}
+
+#[test]
+fn dynamic_uploads_reserve_complete_pages_only_when_enabled() {
+    let page = 64 << 10;
+    assert_eq!(gpu_upload_reservation(false, page), None);
+    assert_eq!(gpu_upload_reservation(true, 0), Some(page));
+    assert_eq!(gpu_upload_reservation(true, page), Some(page));
+    assert_eq!(gpu_upload_reservation(true, page + 1), Some(2 * page));
+    assert_eq!(gpu_upload_reservation(true, u64::MAX), None);
 }
 
 /// What the host device must have for the layer's barriers: D3D12 enhanced
@@ -3315,7 +3355,7 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    if let Some(made) = host.card_mapped_buffer(Pool::Bind, size) {
+    if let Some(made) = host.dynamic_upload(Pool::Bind, size) {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
@@ -3393,7 +3433,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     // SAFETY: as above; a plain query.
     let card = unsafe {
         let mut heap = D3D12_HEAP_PROPERTIES::default();
-        buffer.GetHeapProperties(Some(&mut heap), None).is_ok() && heap.Type.0 == 5 // GPU_UPLOAD
+        buffer.GetHeapProperties(Some(&mut heap), None).is_ok() && heap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD
     };
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
@@ -3897,7 +3937,10 @@ impl HeapScatter {
         }
         drop(bufs);
         let cap = need_bytes.max(256 * 1024).next_multiple_of(256 * 1024);
-        let (buffer, data) = host.upload_buffer(Pool::Upload, cap)?;
+        // These entries are rewritten only once their submission has landed.
+        // The scatter shader reads them directly and the CPU never reads them.
+        let (buffer, data) = host.dynamic_upload(Pool::Upload, cap)
+            .or_else(|| host.upload_buffer(Pool::Upload, cap))?;
         name(&buffer, || "heap scatter entries".into());
         // SAFETY: a live upload buffer.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
@@ -16262,19 +16305,17 @@ impl Host {
     }
 
     pub(crate) fn card_mapped_supported(&self) -> bool {
-        static SUPPORTED: OnceLock<bool> = OnceLock::new();
-        *SUPPORTED.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: a plain query into a struct of its size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS16,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
-        })
+        self.gpu_upload
+    }
+
+    /// Only for CPU-written, shader-read buffers with a system-memory fallback.
+    /// Charge the committed size once on allocation, never on pool reuse.
+    fn dynamic_upload(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let bytes = gpu_upload_reservation(self.gpu_upload, size)?;
+        if !crate::cardmem::may_place(bytes) {
+            return None;
+        }
+        self.card_mapped_buffer(pool, size)
     }
 
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
@@ -16302,16 +16343,21 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
+        // An empty read range tells D3D12 the CPU will only write the mapping.
+        // Keep the read range unrestricted for shader-written windows.
+        let read = D3D12_RANGE::default();
+        let read_range = (!uav).then_some(&raw const read);
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             self.device
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
+                    b.Map(0, read_range, Some(&mut data))
                 })
         };
         match made {
+            Ok(()) if data.is_null() => None,
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
