@@ -367,6 +367,10 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
+    /// A host without mesh shaders: where the next emulated mesh dispatch writes
+    /// (`crate::pipeline::emulation`), and the address its two pipelines are bound with.
+    mesh_chunk: crate::pipeline::emulation::Chunk,
+    mesh_output: u64,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -2965,6 +2969,8 @@ impl State {
     pub(crate) fn clear(&mut self) {
         use crate::host::Reuse;
         let State {
+            mesh_chunk,
+            mesh_output,
             pipeline,
             heaps,
             graphics,
@@ -3068,6 +3074,8 @@ impl State {
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
+        *mesh_chunk = Default::default();
+        *mesh_output = 0;
         #[cfg(feature = "diagnostics")]
         {
             *quad_unused = false;
@@ -4303,6 +4311,12 @@ impl State {
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    if srv && slot == larp_shader::emit::SLOT_MESH {
+                        // Ours: what an emulated mesh program wrote, for its vertex shader.
+                        // SAFETY: an open list; the buffer lives as long as the process.
+                        unsafe { self.sent.set(list, compute, param, Arg::Srv, self.mesh_output) };
+                        continue;
+                    }
                     if srv && slot == larp_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -4395,6 +4409,12 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == larp_shader::emit::SLOT_MESH {
+                    // Ours: where an emulated mesh program writes.
+                    // SAFETY: an open list; the buffer lives as long as the process.
+                    unsafe { self.sent.set(list, compute, param, Arg::Uav, self.mesh_output) };
+                    continue;
+                }
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
                     // to structure view k (`crate::rt`; a replacement that declares positions).
@@ -5928,6 +5948,60 @@ impl State {
         out
     }
 
+    /// A mesh dispatch of `x` groups on a host without mesh shaders (`crate::pipeline::emulation`):
+    /// the mesh program as a compute dispatch with the title's graphics arguments, then a draw
+    /// of three vertices for every primitive slot of those groups.
+    // shortcut: a barrier either side of every dispatch, so the card runs them one at a time
+    // with their draws. If that is what costs the frame rate, dispatch a pass's groups ahead
+    // of its draws, behind one barrier.
+    fn emulated_mesh(&mut self, list: &HostList, e: &'static crate::pipeline::emulation::Emulation, x: u32) -> bool {
+        use crate::pipeline::emulation;
+        if x == 0 {
+            return true;
+        }
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            return false;
+        }
+        let l7 = &list.list7;
+        let Some((output, fresh)) = self.mesh_chunk.take(list.id(), u64::from(x) * u64::from(e.group_bytes)) else {
+            once!(x, "mesh emulation: a dispatch dropped, its output does not fit the buffer");
+            emulation::count_too_big();
+            return false;
+        };
+        if fresh {
+            emulation::before_writes(l7);
+        }
+        self.mesh_output = output;
+        // The mesh program's root arguments are the title's graphics ones.
+        std::mem::swap(&mut self.graphics, &mut self.compute);
+        self.table_slots.swap(0, 1);
+        let bound = self.bind(list, &e.compute.0, true);
+        std::mem::swap(&mut self.graphics, &mut self.compute);
+        self.table_slots.swap(0, 1);
+        if bound {
+            // SAFETY: an open list with the compute pipeline and its arguments set.
+            list.note_gpu_work();
+            list.bump_indirect_epoch();
+            unsafe { list.list.Dispatch(x, 1, 1) };
+            emulation::after_writes(l7);
+        }
+        if !bound || !self.prepare_for(list, false, true) {
+            return false;
+        }
+        // SAFETY: an open list with everything set.
+        unsafe {
+            list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.list.DrawInstanced(x * e.max_primitives * 3, 1, 0, 0);
+        }
+        if self.topology_set {
+            let topology = self.topology;
+            self.set_topology(list, topology);
+        }
+        inc_drawn();
+        emulation::count_drawn(x);
+        true
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
@@ -5946,6 +6020,14 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        if let Some(e) = crate::pipeline::host_pipeline(self.pipeline as This).and_then(|p| p.emulation.as_deref()) {
+            let ran = self.emulated_mesh(list, e, x);
+            self.queried(list, ran);
+            if !ran {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
         let ran = self.prepare_for(list, false, true);
         if ran {
             #[cfg(feature = "diagnostics")]
@@ -7995,6 +8077,11 @@ impl State {
             DISPATCH => p.compute,
             _ => false,
         };
+        if kind == MESH && p.emulation.is_some() {
+            crate::pipeline::emulation::count_indirect();
+            once!("mesh emulation: indirect mesh dispatches are not drawn");
+            return false;
+        }
         if !matches_kind {
             why(&format!(
                 "pipeline mismatch (compute {}, mesh {}, topology {})",

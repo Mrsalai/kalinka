@@ -3087,6 +3087,8 @@ thread_local! {
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_kills_going_on`].
     static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_mesh_compute`].
+    static MESH_COMPUTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// [from larp #3535] Runs `f` with every lane of a pixel program going on past its kills
@@ -3103,6 +3105,19 @@ pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
         }
     }
     let _restore = Restore(KILLS_GO_ON.replace(true));
+    f()
+}
+
+/// Runs `f` with mesh programs lowered as compute programs that store their
+/// outputs ([`super::translate_mesh_compute`]).
+pub(super) fn with_mesh_compute<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MESH_COMPUTE.set(self.0);
+        }
+    }
+    let _restore = Restore(MESH_COMPUTE.replace(true));
     f()
 }
 
@@ -3664,7 +3679,7 @@ impl<'a> Lower<'a> {
         let mut no_barrier = HashSet::new();
         let (mut mesh_mode, mut mesh_plan, mut mesh_class) = (MeshExact::Off, None, None);
         if let StageIo::Ms(ms) = &x.native.io {
-            mesh_mode = super::mesh_exact();
+            mesh_mode = if MESH_COMPUTE.get() { MeshExact::Off } else { super::mesh_exact() };
             if mesh_mode != MeshExact::Off {
                 let blocks: HashSet<usize> = x.io.exports.iter().map(|e| e.site.0).collect();
                 match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
@@ -3683,6 +3698,7 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            s.mesh_compute = MESH_COMPUTE.get();
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -7434,8 +7450,9 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        if !self.s.mesh_compute {
+            self.s.op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        }
         self.mesh_counted(e);
         self.mesh_pre_cull(mesh, p, false);
         if self.mesh_mode.counts() && self.mesh_plan.is_none() {
@@ -7450,7 +7467,6 @@ impl<'a> Lower<'a> {
     /// program's own count).
     fn mesh_pre_cull(&mut self, mesh: super::shader::Mesh, p: V, always: bool) {
         let threads = self.s.threads.expect("mesh")[0];
-        let void = self.s.t.void;
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -7469,17 +7485,62 @@ impl<'a> Lower<'a> {
             let guard = (always || (pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
-            self.s.op(
-                self.cur,
-                "emitIndices",
-                Attr::NoUnwind,
-                void,
-                169,
-                &[index, z, z, z],
-            );
-            self.mesh_wrote(2);
+            self.mesh_primitive(index, [z, z, z]);
             self.end_guarded(at, &[]);
         }
+    }
+
+    /// Mesh: primitive `index` of the group has vertices `corners`.
+    fn mesh_primitive(&mut self, index: V, corners: [V; 3]) {
+        if !self.s.mesh_compute {
+            let void = self.s.t.void;
+            let [a, b, c] = corners;
+            self.s
+                .op(self.cur, "emitIndices", Attr::NoUnwind, void, 169, &[index, a, b, c]);
+            return;
+        }
+        let stride = self.mesh_bytes().primitive;
+        for (k, corner) in corners.into_iter().enumerate() {
+            let at = self.mesh_at(index, stride, 4 * k as u32);
+            self.mesh_store(at, corner);
+        }
+    }
+
+    /// A mesh program run as compute: its output buffer's layout.
+    fn mesh_bytes(&self) -> super::shader::MeshBytes {
+        super::shader::MeshBytes::of(self.s.mesh.expect("mesh"), &self.s.outputs, &self.s.prims)
+    }
+
+    /// `index * stride + base`.
+    fn mesh_at(&mut self, index: V, stride: u32, base: u32) -> V {
+        let c = self.cur;
+        let (stride, base) = (self.s.m.i32(stride), self.s.m.i32(base));
+        let at = self.s.m.bin(c, Bin::Mul, index, stride);
+        self.s.m.bin(c, Bin::Add, at, base)
+    }
+
+    /// A mesh program run as compute: the dword `value` stored `at` bytes into
+    /// its group's part of the output buffer.
+    fn mesh_store(&mut self, at: V, value: V) {
+        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        let h = self.s.root_uav_handle(super::shader::SLOT_MESH);
+        let each = self.mesh_bytes().group;
+        let base = self.mesh_at(group, each, 0);
+        let c = self.cur;
+        let at = self.s.m.bin(c, Bin::Add, base, at);
+        let (i32t, void) = (self.s.t.i32, self.s.t.void);
+        let iu = self.s.m.undef(i32t);
+        let (mask, align) = (self.s.m.i8(1), self.s.m.i32(4));
+        self.s.op(
+            c,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[h, at, iu, value, iu, iu, iu, mask, align],
+        );
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -15558,6 +15619,23 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            if mesh && self.s.mesh_compute {
+                let el = &elements(self, primitive)[id];
+                let (Some(row), first) = (el.row, el.col) else {
+                    continue;
+                };
+                let thread = self.mesh_thread();
+                let layout = self.mesh_bytes();
+                let (stride, base) = if primitive {
+                    (layout.primitive, 16)
+                } else {
+                    (layout.vertex, layout.vertices_at)
+                };
+                let at = self.mesh_at(thread, stride, base + 16 * row + 4 * u32::from(first + col));
+                self.mesh_store(at, x);
+                continue;
+            }
+            let el = &mut elements(self, primitive)[id];
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -15654,13 +15732,8 @@ impl<'a> Lower<'a> {
         // count is culled (live), or counted (verify).
         let culled = self.mesh_check_primitive(flat, culled, indices);
         let c = self.cur;
-        let mut args = vec![flat];
-        for i in indices {
-            args.push(self.s.m.select(c, culled, z, i));
-        }
-        let void = self.s.t.void;
-        self.s
-            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        let corners = indices.map(|i| self.s.m.select(c, culled, z, i));
+        self.mesh_primitive(flat, corners);
         self.mesh_wrote(2);
         self.end_guarded(at, &[]);
         Ok(())

@@ -214,6 +214,35 @@ pub fn mesh_report_slot() -> u32 {
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// A mesh program run as compute for a host without mesh shaders
+/// (`super::translate_mesh_compute`): the raw buffer its outputs go to,
+/// `u<SLOT_MESH>` in [`ROOT_CBV_SPACE`] to the program and `t<SLOT_MESH>` to
+/// the vertex shader that draws them (`super::mesh_emulation_vs`). Its layout
+/// is [`MeshBytes`].
+pub const SLOT_MESH: u8 = 247;
+
+/// Where a mesh program run as compute leaves its outputs: each group its own
+/// `group` bytes, its primitives first (`primitive` bytes each: the three
+/// vertex numbers within the group, a dword unused, then 16 bytes a register of
+/// the per-primitive outputs), then its vertices from `vertices_at` (`vertex`
+/// bytes each, 16 a register).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MeshBytes {
+    pub primitive: u32,
+    pub vertex: u32,
+    pub vertices_at: u32,
+    pub group: u32,
+}
+
+impl MeshBytes {
+    pub fn of(mesh: Mesh, outputs: &[SigElement], prims: &[SigElement]) -> Self {
+        let rows = |e: &[SigElement]| e.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+        let primitive = 16 + 16 * rows(prims);
+        let vertex = 16 * rows(outputs);
+        let vertices_at = primitive * mesh.max_primitives;
+        Self { primitive, vertex, vertices_at, group: vertices_at + vertex * mesh.max_vertices }
+    }
+}
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// Dwords of the [`SLOT_FAULTS`] buffer.
@@ -352,6 +381,8 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// `mesh` is lowered as such and declared a compute program ([`SLOT_MESH`]).
+    pub mesh_compute: bool,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -451,6 +482,7 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            mesh_compute: false,
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -867,6 +899,13 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        // A mesh program run as compute declares neither mesh state nor signatures.
+        if self.mesh_compute {
+            self.mesh = None;
+            self.inputs.clear();
+            self.outputs.clear();
+            self.prims.clear();
+        }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a

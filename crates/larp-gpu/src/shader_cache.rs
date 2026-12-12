@@ -257,6 +257,13 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// A mesh program's translation as compute
+/// (`larp_shader::emit::translate_mesh_compute`), an entry of its own.
+pub(crate) fn host_shader_mesh_compute(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_mesh_compute(c).map_err(|e| e.to_string());
+    translation(container, "shader-mesh-compute.dxil", translate)
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
