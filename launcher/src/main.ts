@@ -469,9 +469,11 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
       actions: [{ label: 'Open Runtimes', action: 'notice-open-runtimes', primary: true }, logs],
     }
   }
-  if (startupError === 'gameBuild') {
+  if (startupError === 'gameBuild' || startupError === 'gameImage') {
     return {
-      text: 'Unsupported game build. Choose a folder with an unmodified game_scarlett_master.exe from a supported build.',
+      text: startupError === 'gameImage'
+        ? 'Windows could not load the game image (error 998). Check that the selected folder contains the original game_scarlett_master.exe.'
+        : 'Unsupported game build. Choose a folder with an unmodified game_scarlett_master.exe from a supported build.',
       actions: [{ label: 'Choose Folder', action: 'notice-pick-game', primary: true }, logs],
     }
   }

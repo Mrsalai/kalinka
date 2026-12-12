@@ -140,7 +140,7 @@ export interface ProcessStatus {
   total: number | null
   failed: boolean
   cancelled: boolean
-  startupError: 'agility' | 'gameBuild' | null
+  startupError: 'agility' | 'gameBuild' | 'gameImage' | null
 }
 
 export interface LogLine {
