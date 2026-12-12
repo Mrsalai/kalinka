@@ -66,6 +66,7 @@ pub mod xefg;
 mod fsrfg;
 pub mod activity;
 pub mod capture;
+pub mod screenshot;
 pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]

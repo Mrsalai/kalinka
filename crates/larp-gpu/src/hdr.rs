@@ -96,6 +96,13 @@ pub(crate) fn pq_encode(nits: f64) -> f64 {
     ((PQ_C1 + PQ_C2 * p) / (1.0 + PQ_C3 * p)).powf(PQ_M2)
 }
 
+/// SMPTE ST 2084 EOTF for a full-range 10-bit PQ component.
+pub(crate) fn pq_nits(code: u16) -> f32 {
+    let p = (f64::from(code.min(1023)) / 1023.0).powf(1.0 / PQ_M2);
+    let y = ((p - PQ_C1).max(0.0) / (PQ_C2 - PQ_C3 * p)).powf(1.0 / PQ_M1);
+    (10000.0 * y) as f32
+}
+
 /// An SDR colour (8-bit, gamma 2.2, BT.709) as an R10G10B10A2 word on an
 /// HDR10 output: BT.2020 in PQ, its white at `white` nits.
 pub(crate) fn pq_word([r, g, b]: [u8; 3], white: f32) -> u32 {
@@ -259,6 +266,16 @@ mod tests {
         for (nits, code) in [(80.0, 497), (100.0, 520), (203.0, 594), (400.0, 668), (1000.0, 769), (10000.0, 1023)] {
             assert_eq!((pq_encode(nits) * 1023.0).round() as u32, code, "{nits} nits");
         }
+    }
+
+    #[test]
+    fn pq_decode_round_trips_every_hdr10_code() {
+        for code in 0..=1023 {
+            let encoded = pq_encode(f64::from(pq_nits(code)));
+            assert_eq!((encoded * 1023.0).round() as u16, code);
+        }
+        assert_eq!(pq_nits(0), 0.0);
+        assert_eq!(pq_nits(1023), 10_000.0);
     }
 
     #[test]
