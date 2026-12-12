@@ -676,7 +676,8 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   pendingSettingWrites[key] = nextValue
 
   // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
-  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()))) {
+  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()) ||
+    (nextValue === 'default' && !isNvidiaGpu()))) {
     const fg = settingValue('frame_generation')
     if (fg === '3x' || fg === '4x') {
       values.frame_generation = '2x'
@@ -685,7 +686,10 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   }
 
   const readable = label ?? definitions.get(key)?.label ?? key
-  const valLabel = key === 'upscaler' && nextValue === 'off' ? t('Game Default (TAAU)')
+  // Name the option as its own control labels it: "default" is Off, Borderless or Full for some settings.
+  const option = segmentedTitleControls[key]?.find(opt => opt.matches?.includes(nextValue) ?? opt.value === nextValue)
+  const valLabel = option ? t(option.label)
+    : titleSwitchOff[key] === nextValue ? t('Off')
     : nextValue === 'default' ? t('Auto') : formatChoiceLabel(nextValue)
   const flashMsg = `${t(readable)}: ${t(valLabel)}`
 
