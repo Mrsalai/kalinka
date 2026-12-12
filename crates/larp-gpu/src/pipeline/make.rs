@@ -1794,7 +1794,31 @@ struct Queue {
     /// Shaders whose first pipeline is still being made, and by which
     /// worker, until that worker pops again ([`Queue::done`]).
     compiling: Vec<(usize, usize)>,
+    /// One reusable slot per worker. Unlike `compiling`, this also covers
+    /// pipelines whose stages all saw earlier use.
+    active: Vec<Option<Arc<Pending>>>,
     bulk_limit: BulkLimit,
+}
+
+/// Format only at the low-memory warning (#1079). The scheduler's stage
+/// keys are process addresses; use the stable pipeline and shader hashes.
+struct ActivePipelines<'a>(&'a [Option<Arc<Pending>>]);
+
+impl std::fmt::Debug for ActivePipelines<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut pipelines = f.debug_map();
+        for (i, slot) in self.0.iter().enumerate() {
+            // A warmup can release a pipeline and another worker reclaim
+            // it before the original worker gets back to Queue::done.
+            if let Some(p) = slot
+                && p.pending_state() == Some("making")
+                && !self.0[..i].iter().flatten().any(|other| Arc::ptr_eq(p, other))
+            {
+                pipelines.entry(&p.key(), &p.shaders);
+            }
+        }
+        pipelines.finish()
+    }
 }
 
 impl Queue {
@@ -1807,6 +1831,7 @@ impl Queue {
             queued: VecDeque::new(),
             requested: VecDeque::new(),
             compiling: Vec::new(),
+            active: Vec::new(),
             bulk_limit: BulkLimit::Full,
         }
     }
@@ -1814,6 +1839,9 @@ impl Queue {
     /// Worker `worker` made what it popped last.
     fn done(&mut self, worker: usize) {
         self.compiling.retain(|&(w, _)| w != worker);
+        if let Some(slot) = self.active.get_mut(worker) {
+            *slot = None;
+        }
     }
 
     // Called under QUEUE immediately before claiming work, including
@@ -1838,6 +1866,7 @@ impl Queue {
                         avail_commit_mb = commit >> 20,
                         avail_phys_mb = phys >> 20,
                         workers = next.slots(usize::MAX),
+                        compiling = ?ActivePipelines(&self.active),
                         "host pipeline workers: low Windows memory headroom, throttling bulk compile"
                     );
                 }
@@ -1870,7 +1899,11 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn begin(&mut self, worker: usize, p: &Pending) {
+    fn begin(&mut self, worker: usize, p: &Arc<Pending>) {
+        if self.active.len() <= worker {
+            self.active.resize_with(worker + 1, || None);
+        }
+        self.active[worker] = Some(p.clone());
         for (key, started) in p.stage_keys() {
             // The queue lock serializes first use. Only a quad pixel
             // program has the low bit set in its stage key.
@@ -2938,6 +2971,12 @@ mod tests {
         queue.done(1);
         assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &shared));
         assert!(queue.compiling.is_empty());
+        // Even with no first-use stages, the warning names the pipeline
+        // by its stable key and both stage hashes, never their addresses.
+        assert_eq!(
+            format!("{:?}", ActivePipelines(&queue.active)),
+            format!("{{\"{}\": [vertex vertex, pixel pixel]}}", shared.key()),
+        );
 
         queue.push(&quad, QUEUED);
         assert!(Arc::ptr_eq(&queue.pop(1).unwrap(), &quad));
@@ -2950,6 +2989,36 @@ mod tests {
         queue.push(&normal, QUEUED);
         assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &normal));
         assert!(queue.compiling.is_empty());
+    }
+
+    #[test]
+    fn memory_warning_omits_waiting_released_finished_and_duplicate_jobs() {
+        let mut queue = Queue::new();
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let other = Arc::new(Pending::quad_of(&p));
+        let snapshot = |q: &Queue| format!("{:?}", ActivePipelines(&q.active));
+        let one = format!("{{\"{}\": []}}", p.key());
+        queue.push(&p, QUEUED);
+        queue.push(&other, QUEUED);
+        assert_eq!(snapshot(&queue), "{}");
+        assert!(Arc::ptr_eq(&queue.pop(2).unwrap(), &p));
+        assert_eq!(snapshot(&queue), one);
+        assert!(p.release_if_unasked());
+        assert_eq!(snapshot(&queue), "{}");
+        // Before worker 2 retires its slot, worker 0 takes the first draw.
+        queue.push(&p, REQUESTED);
+        assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &p));
+        assert_eq!(snapshot(&queue), one);
+        queue.done(2);
+        assert_eq!(snapshot(&queue), one);
+        assert!(Arc::ptr_eq(&queue.pop(1).unwrap(), &other));
+        assert_eq!(snapshot(&queue), format!("{{\"{}\": [], \"{}\": []}}", p.key(), other.key()));
+        let _ = other.made.set(None);
+        assert_eq!(snapshot(&queue), one);
+        queue.done(0);
+        assert_eq!(snapshot(&queue), "{}");
+        assert!(queue.pop(1).is_none());
+        assert!(queue.active.iter().all(Option::is_none));
     }
 
 
