@@ -1636,6 +1636,14 @@ pub(crate) fn set_wheel_weapon_switch_enabled(on: bool) -> Result<PathBuf, Strin
     mutate_key("WheelWeaponSwitch", &["wheel_weapon_switch"], if on { "1" } else { "0" })
 }
 
+pub(crate) fn auto_pad_layout_enabled() -> bool {
+    load_bindings().is_some_and(|b| b.auto_pad_layout)
+}
+
+pub(crate) fn set_auto_pad_layout(on: bool) -> Result<PathBuf, String> {
+    mutate_key("AutoPadLayout", &["auto_pad_layout"], if on { "1" } else { "0" })
+}
+
 pub(crate) fn format_binding(control_key: &str) -> String {
     let Some(b) = load_bindings() else {
         return "(off)".to_owned();
@@ -2894,6 +2902,14 @@ mod tests {
         set_binding("A", Some(0x20)).unwrap();
         assert!(!load_bindings().unwrap().auto_pad_layout);
         assert!(std::fs::read_to_string(&path).unwrap().contains("AutoPadLayout = 0"));
+        // F10 must pick up an external edit even before the watcher reloads it.
+        save_atomic(&path, "MoveUp = S\nauto_pad_layout = 0\n").unwrap();
+        set_auto_pad_layout(true).unwrap();
+        assert!(auto_pad_layout_enabled());
+        assert_eq!(forward(), vec![b'S']);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "MoveUp = S\nAutoPadLayout = 1\n");
+        set_auto_pad_layout(false).unwrap();
+        assert!(!auto_pad_layout_enabled());
         std::fs::write(&path, "MoveUp = S\n").unwrap();
         set_aim_sensitivity(0.0014).unwrap();
         assert_eq!(forward(), vec![b'S']);
@@ -2904,6 +2920,8 @@ mod tests {
         // thread-local cache sees the failed edit.
         let temp = path.with_extension("ini.new");
         std::fs::create_dir(&temp).unwrap();
+        assert!(set_auto_pad_layout(false).is_err());
+        assert!(auto_pad_layout_enabled());
         let result = set_aim_sensitivity(0.002);
         let step = step_aim_sensitivity(1.15);
         std::fs::remove_dir(temp).unwrap();
