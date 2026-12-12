@@ -304,10 +304,10 @@ pub(crate) fn record(
 /// generated pictures (DLSS-G `UIColorAndAlpha`, XeSS-FG `RES_UI`): the
 /// title's planes `over` and the layer's panels (`crate::overlay`) drawn
 /// over nothing into a texture of `size`, premultiplied, 0 where there is no
-/// interface, in the back buffer's encoding. Of the back buffer's format
-/// (`back_format`), so the panels copy in as they do into it; half floats in
-/// place of a 10-bit format, whose 2-bit alpha is too coarse (there the
-/// panels hold the 10-bit values in half floats). Recorded on `list` with the
+/// interface, of the back buffer's format and encoding (`back_format`), so
+/// the panels copy in as they do into it. Not half floats for a 10-bit back
+/// buffer, for all its finer alpha: DLSS-G then generated white pictures.
+/// Recorded on `list` with the
 /// planes readable by pixel shaders; left in [`crate::dlssfg::PICTURE_REST`].
 /// One texture is kept and drawn again each frame (generators copy it at the
 /// tag): callers hold what is returned until `list` has run.
@@ -318,7 +318,7 @@ pub(crate) fn ui_alone(
     back_format: DXGI_FORMAT,
     over: &[crate::dlssfg::Over],
 ) -> Option<(ID3D12Resource, Option<Vec<ID3D12Resource>>)> {
-    let format = if back_format == DXGI_FORMAT_R10G10B10A2_UNORM { DXGI_FORMAT_R16G16B16A16_FLOAT } else { back_format };
+    let format = back_format;
     static MADE: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
     let rest = crate::dlssfg::PICTURE_REST;
     let ui = {
@@ -356,7 +356,7 @@ pub(crate) fn ui_alone(
     let panels = crate::overlay::shown().then(|| {
         // SAFETY: as above.
         unsafe { list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]) };
-        let panels = crate::overlay::record_ui(host, list, &ui, format, back_format, size[0], size[1]);
+        let panels = crate::overlay::record(host, list, &ui, format, size[0], size[1]);
         // SAFETY: as above.
         unsafe { list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COPY_DEST, rest)]) };
         panels
