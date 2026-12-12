@@ -60,7 +60,7 @@ const ROWS: &[(&str, &str, Option<usize>, &[&str])] = &[
     ("Next character  (in selector)", GENERAL, None, &["INPUT_SCRIPT_RB", "INPUT_SWITCH_CHARACTER"]),
     ("Map", GENERAL, None, &["View"]),
     ("Minimap  (hold for camera menu)", GENERAL, None, &["DpadDown"]),
-    ("Context action / Interact", GENERAL, None, &["INPUT_CONTEXT", "INPUT_LOOT", "INPUT_LOOT2", "INPUT_CONTEXT_Y", "INPUT_INTERACT_LOCKON_Y", "INPUT_INTERACT_LOCKON_ROB", "INPUT_SHOP_BUY", "INPUT_MINIGAME_ACTION"]),
+    ("Context action / Interact", GENERAL, None, &["INPUT_CONTEXT", "INPUT_LOOT", "INPUT_LOOT2", "INPUT_CONTEXT_Y", "INPUT_INTERACT_LOCKON_Y", "INPUT_INTERACT_LOCKON_ROB", "INPUT_SHOP_BUY", "INPUT_MINIGAME_ACTION", "INPUT_SCRIPT_RDOWN"]),
     ("Menu select", GENERAL, None, &["INPUT_FRONTEND_ACCEPT", "INPUT_CURSOR_ACCEPT"]),
     ("Menu back", GENERAL, None, &["INPUT_FRONTEND_CANCEL", "INPUT_CURSOR_CANCEL", "INPUT_GAME_MENU_CANCEL"]),
     ("Menu tab left", GENERAL, None, &["INPUT_FRONTEND_LB", "INPUT_GAME_MENU_TAB_LEFT", "INPUT_GAME_MENU_TAB_LEFT_ALT"]),

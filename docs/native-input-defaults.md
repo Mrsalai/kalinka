@@ -74,10 +74,10 @@ These are the defaults of [`native-bindings.example.ini`](native-bindings.exampl
 | Radio volume up (in radio menu) | E | `INPUT_HUD_QUICK_SELECT_AUDIO_VOLUME_INCREASE` |
 | Radio tab left (in radio menu) | Wheel up | `INPUT_HUD_QUICK_SELECT_AUDIO_SELECTION_PREV` |
 | Radio tab right (in radio menu) | Wheel down | `INPUT_HUD_QUICK_SELECT_AUDIO_SELECTION_NEXT` |
-| Next character (in selector) | E | `INPUT_SCRIPT_RB`, `INPUT_SWITCH_CHARACTER` |
+| Next character (in selector) | Middle mouse | `INPUT_SCRIPT_RB`, `INPUT_SWITCH_CHARACTER` |
 | Map | M | `View` |
 | Minimap (hold for camera menu) | Z, Down arrow | `DpadDown` |
-| Context action / Interact | E | `INPUT_CONTEXT`, `INPUT_LOOT`, `INPUT_LOOT2`, `INPUT_CONTEXT_Y`, `INPUT_INTERACT_LOCKON_Y`, `INPUT_INTERACT_LOCKON_ROB`, `INPUT_SHOP_BUY`, `INPUT_MINIGAME_ACTION` (keypads) |
+| Context action / Interact | E | `INPUT_CONTEXT`, `INPUT_LOOT`, `INPUT_LOOT2`, `INPUT_CONTEXT_Y`, `INPUT_INTERACT_LOCKON_Y`, `INPUT_INTERACT_LOCKON_ROB`, `INPUT_SHOP_BUY`, `INPUT_MINIGAME_ACTION` (keypads), `INPUT_SCRIPT_RDOWN` (scene prompts) |
 | Menu select | LMB | `INPUT_FRONTEND_ACCEPT`, `INPUT_CURSOR_ACCEPT` |
 | Menu back | RMB | `INPUT_FRONTEND_CANCEL`, `INPUT_CURSOR_CANCEL`, `INPUT_GAME_MENU_CANCEL` |
 | Menu tab left | Q | `INPUT_FRONTEND_LB`, `INPUT_GAME_MENU_TAB_LEFT`, `INPUT_GAME_MENU_TAB_LEFT_ALT` (shops, wardrobe) |
@@ -262,7 +262,7 @@ The bench press, pull-ups, squats, deadlifts and kettlebell. A controller holds 
 - **Below the anchor is a trigger's travel.** The first half of the way down lowers the weight under control; further down the triggers ease off, and at the bottom (120 counts) they are let go: the weight drops on the player and costs stamina, as when a controller lets both triggers go. A slammed mouse drops it; a slow, short move lowers it.
 - The mouse counts past the anchor stop at 120 either way (`Tuning::reach` in `native_gym.rs`), so crossing back is always a short move.
 - An upright pink meter right of the player, in the style of the game's own meters, shows the mouse's place: the thin line across its middle is the anchor, the fill goes up from it while lifting and down while lowering.
-- **Left mouse is the tap** (a controller's A, Space by default): spammed on the bike and treadmill to keep the meter in its zone, and the push harder on the weights, so a set plays one-handed on the mouse. Space still works. It is pressed as the virtual pad's A only while a set is up, not bound to the action: the game uses the same action for every scene's A button, and a binding put the left mouse on all of their prompts. During a set the left mouse reaches nothing else. The depth reaches the game as the virtual pad's analog triggers, since the game reads native input's mouse-button sources as all or nothing.
+- **Left mouse is the tap** (a controller's A, E on the keyboard): spammed on the bike and treadmill to keep the meter in its zone, and the push harder on the weights, so a set plays one-handed on the mouse. E still works. It is pressed as the virtual pad's A only while a set is up, not bound to the action: the game uses the same action for every scene's A button, and a binding put the left mouse on all of their prompts. During a set the left mouse reaches nothing else. The depth reaches the game as the virtual pad's analog triggers, since the game reads native input's mouse-button sources as all or nothing.
 
 ---
 
