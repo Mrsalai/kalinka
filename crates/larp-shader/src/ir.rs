@@ -1093,11 +1093,9 @@ pub(crate) fn stall_guard_off() -> bool {
 }
 
 pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
-    let before = STALL_GUARD_OFF.replace(true);
-    let wide = STILL_WIDE.replace(false);
-    let r = f();
-    STALL_GUARD_OFF.set(before);
-    (r, STILL_WIDE.replace(wide))
+    crate::with_translation_setting(&STALL_GUARD_OFF, true, || {
+        crate::with_translation_setting(&STILL_WIDE, false, || (f(), STILL_WIDE.get()))
+    })
 }
 
 pub(crate) fn note_still_wide() {
@@ -1114,18 +1112,31 @@ pub(crate) fn loops_open() -> bool {
 
 /// Runs `f` with [`loops_open`] for the program being translated on this thread.
 pub(crate) fn with_loops_open<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = LOOPS_OPEN.replace(on);
-    let r = f();
-    LOOPS_OPEN.set(before);
-    r
+    crate::with_translation_setting(&LOOPS_OPEN, on, f)
 }
 
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
 pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = GONE.replace(on);
-    let r = f();
-    GONE.set(before);
-    r
+    crate::with_translation_setting(&GONE, on, f)
+}
+
+#[cfg(all(test, panic = "unwind"))]
+#[test]
+fn a_panicking_translation_restores_the_outer_stall_guard() {
+    let failed = std::panic::catch_unwind(|| {
+        without_stall_guard(|| {
+            note_still_wide();
+            with_gone(true, || with_loops_open(true, || panic!("failed translation")));
+        });
+    });
+    assert!(failed.is_err());
+    assert!(!stall_guard_off() && !STILL_WIDE.get() && !gone_on() && !loops_open());
+    let (off, wide) = without_stall_guard(|| {
+        note_still_wide();
+        stall_guard_off()
+    });
+    assert!(off && wide);
+    assert!(!stall_guard_off() && !STILL_WIDE.get());
 }
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
