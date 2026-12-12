@@ -1,9 +1,9 @@
 //! The settings menu over the game: toggled with F10, driven by a pad's
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
-//! gives the buttons held at each of its polls). While it is open, and
-//! until everything is let go after it closes, the title is given no pad
-//! or keyboard input. Drawn by `larp_gpu::overlay`.
+//! gives the buttons held at each of its polls). The menu takes input while
+//! open and briefly waits for its own controls to be released on closing.
+//! Drawn by `larp_gpu::overlay`.
 
 mod fov;
 
@@ -34,6 +34,8 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
+/// A stuck button must not keep the title without input after closing (#1078).
+const RELEASE_LIMIT: Duration = Duration::from_secs(2);
 
 const COLUMNS: u16 = 76;
 /// Options shown at once; the list scrolls past them.
@@ -126,10 +128,29 @@ pub(super) struct Menu {
     held: u32,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// Closed, and the title gets nothing until all is let go.
-    swallow: bool,
+    /// Menu actions still held since closing, and the latest time to wait for them.
+    release: Option<(u32, Instant)>,
     /// A line for the next panel (status / feedback note).
     note: Option<String>,
+}
+
+impl Menu {
+    fn waiting_for_release(&mut self, anything: bool, now: Instant) -> bool {
+        let Some((actions, deadline)) = &mut self.release else {
+            return false;
+        };
+        // A new key or an off-centre stick cannot extend the wait. Once a
+        // menu action was released, pressing it again is a fresh input.
+        *actions &= self.held;
+        if anything && *actions != 0 {
+            if now < *deadline {
+                return true;
+            }
+            tracing::warn!(actions = *actions, "settings menu: returning input with controls still held");
+        }
+        self.release = None;
+        false
+    }
 }
 
 /// The options of settings page `page`, by index into the state's: not one given
@@ -182,6 +203,17 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    poll(s, held, anything, raw_vks)
+}
+
+fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+    let pressed = held & !s.menu.held;
+    s.menu.held = held;
+    // Keep an exit even if a held key prevents a rebind from starting or finishing.
+    if s.menu.open && pressed & TOGGLE != 0 {
+        close(s);
+        return true;
+    }
 
     // While listening for a rebind, capture the next keyboard key or Mouse1..Mouse5 click.
     if s.menu.open
@@ -195,7 +227,6 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
                 s.menu.rebind = Some(rb);
                 mnk::set_capturing_rebind(true);
             }
-            s.menu.held = held;
             return true;
         }
         let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
@@ -204,11 +235,6 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0));
         if let Some(vk) = key_vk {
             mnk::set_capturing_rebind(false);
-            if vk == 0x79 /* VK_F10 */ {
-                close(s);
-                s.menu.held = held;
-                return true;
-            }
             s.menu.rebind = None;
             s.menu.rebind_swallow = true;
             let meta = mnk::CONTROLS[rb.control_idx];
@@ -236,7 +262,6 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             }
             show(s);
         }
-        s.menu.held = held;
         return true;
     }
 
@@ -245,12 +270,9 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         if raw_vks.is_empty() && held == 0 {
             s.menu.rebind_swallow = false;
         }
-        s.menu.held = held;
         return true;
     }
 
-    let pressed = held & !s.menu.held;
-    s.menu.held = held;
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
@@ -260,21 +282,13 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         }
     }
     if pressed & TOGGLE != 0 {
-        if s.menu.open {
-            close(s);
-        } else {
-            s.menu.open = true;
-            s.menu.swallow = false;
-            show(s);
-        }
+        s.menu.open = true;
+        s.menu.release = None;
+        show(s);
         return true;
     }
     if !s.menu.open {
-        if s.menu.swallow && anything {
-            return true;
-        }
-        s.menu.swallow = false;
-        return false;
+        return s.menu.waiting_for_release(anything, Instant::now());
     }
     let now = Instant::now();
     let mut act = pressed;
@@ -311,7 +325,7 @@ fn close(s: &mut State) {
     s.menu.rebind_swallow = false;
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.swallow = true;
+    s.menu.release = Some((s.menu.held, Instant::now() + RELEASE_LIMIT));
     overlay::hide();
 }
 
@@ -1009,6 +1023,60 @@ fn show(s: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn open_menu() -> State {
+        State {
+            path: Default::default(),
+            file: file::File::parse(""),
+            opts: Vec::new(),
+            menu: Menu { open: true, ..Menu::default() },
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    #[test]
+    fn closing_waits_only_for_menu_actions_still_held_since_close() {
+        let mut s = open_menu();
+        assert!(poll(&mut s, TOGGLE | UP, true, &[0x79]));
+        assert!(!s.menu.open);
+        assert!(poll(&mut s, TOGGLE, true, &[0x79]));
+        // Up was released and pressed again. The new press belongs to the title.
+        assert!(!poll(&mut s, UP, true, &[]));
+        assert!(!poll(&mut s, 0, true, &[b'W']));
+
+        let mut s = open_menu();
+        s.menu.page = CONTROLS_PAGE;
+        assert!(poll(&mut s, BACK, true, &[0x1B]));
+        assert!(!s.menu.open);
+        assert!(poll(&mut s, BACK, true, &[0x1B]));
+        // A pad trigger still reads held, with no menu action associated.
+        assert!(!poll(&mut s, 0, true, &[]));
+    }
+
+    #[test]
+    fn stuck_menu_control_cannot_extend_or_rearm_the_release_timeout() {
+        let mut s = open_menu();
+        assert!(poll(&mut s, TOGGLE, true, &[0x79]));
+        let (_, deadline) = s.menu.release.unwrap();
+        assert!(s.menu.waiting_for_release(true, deadline - Duration::from_millis(1)));
+        assert!(!s.menu.waiting_for_release(true, deadline));
+        assert!(!poll(&mut s, TOGGLE, true, &[0x79]));
+        assert!(!s.menu.open);
+    }
+
+    #[test]
+    fn f10_can_close_during_both_rebind_release_waits() {
+        for starting in [true, false] {
+            let mut s = open_menu();
+            s.menu.rebind = starting.then_some(Rebind { control_idx: 0, wait_release: true });
+            s.menu.rebind_swallow = !starting;
+            assert!(poll(&mut s, TOGGLE, true, &[b'W', 0x79]));
+            assert!(!s.menu.open && s.menu.rebind.is_none() && !s.menu.rebind_swallow);
+            assert!(!poll(&mut s, 0, true, &[b'W']));
+        }
+    }
 
     #[test]
     fn reflection_quality_waits_for_restart_in_both_directions() {
