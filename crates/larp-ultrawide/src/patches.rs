@@ -1381,11 +1381,13 @@ mod tests {
 #[cfg(test)]
 mod output_tests {
     #[test]
-    fn output_dump() {
+    fn output_patch_replaces_the_full_sequence() {
         let (at, old, new) = super::output(7680, 4320);
         assert_eq!((at, old.len(), new.len()), (0x224352b, 61, 61));
         assert_eq!(&new[1..5], &7680u32.to_le_bytes());
         assert_eq!(&new[12..16], &4320u32.to_le_bytes());
+        assert_ne!(old, new);
+        assert_eq!(new, super::output_code(7680, 4320));
     }
 
     #[test]
