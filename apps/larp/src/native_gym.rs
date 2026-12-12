@@ -15,10 +15,15 @@
 //! 2026-12-10: the whole bar had to be crossed before the bench unracked, lifted or lowered); a move's
 //! direction alone sent the mouse off the pad (a deadlift ran 4,500 counts up). So here the aim button
 //! (right mouse) is the set and where it was pressed is the anchor: the mouse above the anchor is full
-//! force, below it the floor (the weight comes down), held still it stays. The place stops at
+//! force, below it the weight comes down, held still it stays. The place stops at
 //! [`Tuning::reach`] either way, so crossing back is always a short move on a small patch of the pad.
 //! The title itself decides what up and down do for each piece of equipment (the bench unracks on the
 //! first lift, the kettlebell has no rest band).
+//! Below the anchor is a trigger's travel, not one value: the first part ([`Tuning::fade`]) is the floor
+//! (the weight lowered under control), past it the depth fades to 0 at the reach, where the weight drops
+//! as it does when a controller lets both triggers go (it falls on the player and costs stamina). A
+//! single floor for every place below let a slammed mouse lower the weight gently: a perfect set every
+//! time (live, 2026-12-12).
 //! Released, the triggers go to 0 (the set ends, as letting both triggers go does). The left mouse
 //! button never reaches the game while a gym set is up (its other bindings knocked the player out of the
 //! set, as they did in pool).
@@ -37,8 +42,11 @@
 pub struct Tuning {
     /// The force when the set starts, the mouse still at the anchor (both triggers barely pressed).
     pub start: f32,
-    /// The force below the anchor (the weight comes down; 0 would let the set go).
+    /// The force just below the anchor (the weight comes down under control).
     pub floor: f32,
+    /// The part of the reach below the anchor (0 to 1) held at [`Tuning::floor`]; past it the force fades
+    /// to 0 at the reach, where the weight drops.
+    pub fade: f32,
     /// Mouse counts past the anchor either way that count: further is held at this, so coming back
     /// across the anchor is never more than this (the mouse stays on a small patch of the pad).
     pub reach: f32,
@@ -48,7 +56,7 @@ pub struct Tuning {
 
 impl Default for Tuning {
     fn default() -> Self {
-        Tuning { start: 0.1, floor: 0.05, reach: 120.0, up_sign: 1.0 }
+        Tuning { start: 0.1, floor: 0.05, fade: 0.5, reach: 120.0, up_sign: 1.0 }
     }
 }
 
@@ -90,7 +98,8 @@ impl Gym {
         let next = if self.offset > 0.0 {
             1.0
         } else if self.offset < 0.0 {
-            t.floor
+            let deep = -self.offset / t.reach;
+            if deep <= t.fade { t.floor } else { t.floor * (1.0 - (deep - t.fade) / (1.0 - t.fade)).max(0.0) }
         } else {
             f
         };
@@ -115,8 +124,21 @@ mod tests {
         assert_eq!(g.offset(), t.reach, "pushed far up, the place stops at the reach");
         assert_eq!(g.step(t.reach as i32 - 1, &t), 1.0, "still above");
         assert_eq!(g.step(2, &t), t.floor, "below the anchor after one reach down at most");
-        assert_eq!(g.step(5000, &t), t.floor);
+        assert_eq!(g.step(5000, &t), 0.0, "slammed to the bottom of the reach: the weight drops");
         assert_eq!(g.step(-(t.reach as i32) - 1, &t), 1.0, "and back above within one reach");
+    }
+
+    #[test]
+    fn below_the_anchor_is_a_travel() {
+        let t = Tuning::default();
+        let mut g = Gym::new();
+        g.step(0, &t);
+        let fade = (t.fade * t.reach) as i32;
+        assert_eq!(g.step(fade, &t), t.floor, "the first part below: lowered under control");
+        let half = (t.reach as i32 - fade) / 2;
+        let mid = g.step(half, &t);
+        assert!(mid > 0.0 && mid < t.floor, "further down: shallower ({mid})");
+        assert_eq!(g.step(t.reach as i32, &t), 0.0, "the bottom: let go");
     }
 
     #[test]
