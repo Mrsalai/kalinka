@@ -380,6 +380,19 @@ static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The pressure and the refusal count at its last step.
 static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
 
+// On a pressure change, report the same card sample that triggered it.
+// The periodic summary can predate a streaming burst by 900 frames (#1203).
+// Missing DXGI figures are absent from the log, distinct from a measured zero.
+fn pressure_card_mb(card: Option<Figures>) -> [Option<u64>; 4] {
+    let Some(f) = card else { return [None; 4] };
+    [
+        Some(f.used >> 20),
+        Some(f.budget >> 20),
+        Some(f.target() >> 20),
+        (f.system != f.budget).then_some(f.system >> 20),
+    ]
+}
+
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
 /// nothing.
@@ -394,19 +407,25 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (p, seen) = &mut *g;
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
-    let card_over = figures().is_some_and(|f| f.used > f.target());
+    let card = figures();
+    let card_over = card.is_some_and(|f| f.used > f.target());
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
     }
     if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+        let [card_mb, card_budget_mb, card_target_mb, card_system_budget_mb] = pressure_card_mb(card);
         tracing::info!(
             level,
             pool_mb = used >> 20,
             budget_mb = budget >> 20,
             refused,
             card_over,
+            card_mb,
+            card_budget_mb,
+            card_target_mb,
+            card_system_budget_mb,
             "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
              chooses); the nearest keep their detail longest"
         );
@@ -683,6 +702,20 @@ mod tests {
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+
+    #[test]
+    fn pressure_reports_the_cards_own_sample_even_below_its_budget() {
+        // The title pool's 3977 MiB in #1203 is not the card's budget.
+        // Use can cross the target between summaries without filling the card.
+        let f = Figures { budget: 5701 << 20, system: 5701 << 20, used: 5550 << 20 };
+        assert!(f.used > f.target() && f.used < f.budget);
+        assert_eq!(pressure_card_mb(Some(f)), [Some(5550), Some(5701), Some(5522), None]);
+        let capped = Figures { budget: 4096 << 20, used: 0, ..f };
+        assert_eq!(pressure_card_mb(Some(capped)), [Some(0), Some(4096), Some(3936), Some(5701)]);
+        let zero = Figures { budget: 0, system: 0, used: 0 };
+        assert_eq!(pressure_card_mb(Some(zero)), [Some(0), Some(0), Some(0), None]);
+        assert_eq!(pressure_card_mb(None), [None; 4]);
+    }
 
     #[test]
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {
