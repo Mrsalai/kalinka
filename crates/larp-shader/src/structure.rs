@@ -742,10 +742,16 @@ thread_local! {
 /// lane-mask branch is taken ([`Atom::QuadLive`] not made): for a program whose form with
 /// them going on with their quad does not translate.
 pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
-    let was = LIVE_QUADS.replace(false);
-    let r = f();
-    LIVE_QUADS.set(was);
-    r
+    crate::with_translation_setting(&LIVE_QUADS, false, f)
+}
+
+#[cfg(all(test, panic = "unwind"))]
+#[test]
+fn live_quads_survive_a_failed_non_pixel_translation() {
+    assert!(LIVE_QUADS.get());
+    let failed = std::panic::catch_unwind(|| without_live_quads(|| panic!("failed translation")));
+    assert!(failed.is_err());
+    assert!(LIVE_QUADS.get());
 }
 
 /// Builds the per-lane form of `program`.
