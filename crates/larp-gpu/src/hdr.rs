@@ -98,14 +98,19 @@ pub(crate) fn pq_encode(nits: f64) -> f64 {
 
 /// An SDR colour (8-bit, gamma 2.2, BT.709) as an R10G10B10A2 word on an
 /// HDR10 output: BT.2020 in PQ, its white at `white` nits.
-pub(crate) fn pq_word([r, g, b]: [u8; 3], white: f32) -> u32 {
+pub(crate) fn pq_word(rgb: [u8; 3], white: f32) -> u32 {
+    let [cr, cg, cb] = pq_rgb(rgb, white).map(|v| (v * 1023.0).round() as u32);
+    cr | cg << 10 | cb << 20 | 3 << 30
+}
+
+/// [`pq_word`]'s channels before they are put in 10 bits: 0 to 1.
+pub(crate) fn pq_rgb([r, g, b]: [u8; 3], white: f32) -> [f64; 3] {
     let lin = [r, g, b].map(|c| (f64::from(c) / 255.0).powf(2.2));
     let code = |row: &[f64; 3]| {
         let l = row[0] * lin[0] + row[1] * lin[1] + row[2] * lin[2];
-        (pq_encode(l * f64::from(white)) * 1023.0).round() as u32
+        pq_encode(l * f64::from(white))
     };
-    let [cr, cg, cb] = P709_TO_P2020.each_ref().map(code);
-    cr | cg << 10 | cb << 20 | 3 << 30
+    P709_TO_P2020.each_ref().map(code)
 }
 
 /// The display to go by: the first output (of any card) in HDR, else the first.
