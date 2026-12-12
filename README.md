@@ -84,7 +84,7 @@ The launcher's **PC Setup** page (opened once on first start) checks the usual c
 
 ### Seasons (with Dynamic Weather Fix)
 
-By default the weather season follows the story, so in Chapter 1 it stays in the dry season. With **Dynamic Weather Fix** on (`LARP_WEATHER_FIX=1`), `LARP_WEATHER_SEASON` picks the season yourself. Leave it unset to keep the story's seasons.
+By default the weather season follows the story, so in Chapter 1 it stays in the dry season. With **Dynamic Weather Fix** on (`LARP_WEATHER_FIX=1`), `LARP_WEATHER_SEASON` lets you pick the season yourself. Leave it unset to keep the story's seasons.
 
 | Value | Effect |
 |---|---|
