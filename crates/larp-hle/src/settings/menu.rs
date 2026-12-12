@@ -147,6 +147,7 @@ impl Menu {
             }
             tracing::warn!(actions = *actions, "settings menu: returning input with controls still held");
         }
+        tracing::info!("settings menu: input returned to game");
         self.release = None;
         false
     }
@@ -283,6 +284,7 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     if pressed & TOGGLE != 0 {
         s.menu.open = true;
         s.menu.release = None;
+        tracing::info!("settings menu: opened");
         show(s);
         return true;
     }
@@ -326,6 +328,7 @@ fn close(s: &mut State) {
     s.menu.note = None;
     s.menu.release = Some((s.menu.held, Instant::now() + RELEASE_LIMIT));
     overlay::hide();
+    tracing::info!("settings menu: closed, waiting for menu controls to be released");
 }
 
 fn control_choice_count(row: ControlRow) -> usize {
@@ -1108,25 +1111,75 @@ mod tests {
         }
     }
 
+    // Saving a live choice touches the same process-wide queue as applying it.
+    fn in_menu_child() -> bool {
+        const CHILD: &str = "LARP_TEST_SETTINGS_MENU";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    #[test]
+    fn changing_either_frame_rate_from_30_to_60_releases_input_after_f10() {
+        use crate::settings::Opt;
+        use std::sync::atomic::Ordering;
+
+        if !in_menu_child() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("larp-fps-menu-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("settings.ini");
+        for (page, key) in [(0, "frame_rate"), (1, "desired_fps")] {
+            let def = larp_game::settings::SETTINGS.iter().find(|d| d.key == key).unwrap();
+            let choice = |text| def.choices.iter().position(|c| c.text == text).unwrap();
+            let mut s = open_menu();
+            s.live = true;
+            s.path = path.clone();
+            s.menu.page = page;
+            s.opts.push(Opt {
+                def,
+                wanted: Some(choice("30")),
+                running: Some(choice("30")),
+                queued: None,
+                title: Some(30.0),
+                env: None,
+            });
+            // Confirm 30 -> 40 -> 60, then hide F10 with an unrelated
+            // movement key held. A live settings update is still pending.
+            for action in [CONFIRM, RIGHT, RIGHT, CONFIRM] {
+                assert!(poll(&mut s, action, true, &[]));
+                assert!(poll(&mut s, 0, true, &[b'W']));
+            }
+            assert_eq!(s.opts[0].queued, Some(Some(choice("60"))));
+            assert!(poll(&mut s, TOGGLE, true, &[b'W', 0x79]));
+            assert!(!s.menu.open);
+            assert!(!poll(&mut s, 0, true, &[b'W']));
+            assert!(s.menu.release.is_none());
+            assert!(QUEUED.swap(false, Ordering::AcqRel));
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn reflection_quality_waits_for_restart_in_both_directions() {
         use crate::settings::{BLOCK_SIZE, applying, load};
         use std::sync::atomic::Ordering;
 
-        // load and applying touch process-wide settings shared with other tests.
-        const CHILD: &str = "LARP_TEST_REFLECTION_RESTART";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed;"),
-                "{stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if !in_menu_child() {
             return;
         }
 
