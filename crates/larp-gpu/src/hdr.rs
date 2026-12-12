@@ -199,7 +199,17 @@ fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
             }
         }
     }
-    let picked = pick_output(&all, |d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)?;
+    // The screen asked for, where one is: its HDR state and luminance are
+    // what the title is told.
+    let asked = crate::monitor::chosen().and_then(|name| {
+        all.iter()
+            .position(|d| crate::monitor::named(&d.DeviceName, name))
+    });
+    let picked = asked.or_else(|| {
+        pick_output(&all, |d| {
+            d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        })
+    })?;
     Some(all[picked])
 }
 

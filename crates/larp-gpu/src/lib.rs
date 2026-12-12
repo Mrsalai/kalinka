@@ -91,6 +91,7 @@ mod fillclose;
 mod formatviews;
 mod halves;
 mod host;
+mod monitor;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]

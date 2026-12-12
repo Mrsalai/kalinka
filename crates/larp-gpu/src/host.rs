@@ -15801,6 +15801,15 @@ impl Host {
             // windowed was requested via settings or LARP_DISPLAY_MODE.
             let asked = DISPLAY_ASKED.load(Ordering::Acquire);
             let env_mode = std::env::var("LARP_DISPLAY_MODE").ok();
+            // Posted first: borderless covers the screen the window is on.
+            if crate::monitor::chosen().is_some() {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_APP_BORDERLESS,
+                    WPARAM(TO_CHOSEN_SCREEN),
+                    LPARAM(0),
+                );
+            }
             if startup_borderless(asked, env_mode.as_deref()) {
                 let _ = PostMessageW(
                     Some(hwnd),
@@ -17033,6 +17042,11 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
             refit_borderless(HWND(hwnd));
             return true;
         }
+        if wparam == TO_CHOSEN_SCREEN {
+            let _dpi = PerMonitorDpiAwareness::enter();
+            crate::monitor::move_to_chosen(HWND(hwnd));
+            return true;
+        }
         let is_borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let want_windowed = wparam == usize::from(ASKED_WINDOWED);
         if is_borderless == want_windowed {
@@ -17186,6 +17200,10 @@ static BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// `WM_APP_BORDERLESS` parameter: fit an already borderless window again
 /// ([`refit_borderless`]).
 const REFIT: usize = 3;
+
+/// `WM_APP_BORDERLESS` parameter: move the window to the screen asked for
+/// (`LARP_MONITOR`, [`crate::monitor`]).
+const TO_CHOSEN_SCREEN: usize = 4;
 
 /// Fits `(sw, sh)` inside `(mw, mh)` preserving aspect ratio; returns `(ox, oy, w, h)`.
 /// Bars of at most 1% of the monitor's side are not kept: stretching that
