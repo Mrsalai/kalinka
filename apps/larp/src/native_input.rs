@@ -554,12 +554,27 @@ fn feed_axes() {
     }
 }
 
-/// Each frame: the lean action's "Axis" keys, plus - minus, as the pretend pad's left stick.
+/// Each frame: the lean action's "Axis" keys, plus - minus, as the pretend pad's left stick. On a
+/// lift ([`LIFT_ACTIVE`]) the movement keys move it too: W raises, S lowers, as its prompt says.
 fn feed_lean() {
     let (plus, minus) = native_live::read(|live| live.axes.get(&action_hash(LEAN_ACTION)).copied()).unwrap_or_default();
+    let [up, down, _, _] = native_live::read(|live| live.moves);
+    let lift = LIFT_ACTIVE.load(Ordering::Relaxed);
     let front = our_window_in_front();
     let held = |vk: u32| front && vk_down(vk);
-    larp_hle::native::set_lean(f32::from(u8::from(held(plus))) - f32::from(u8::from(held(minus))));
+    let back = held(plus) || (lift && held(down));
+    let forward = held(minus) || (lift && held(up));
+    larp_hle::native::set_lean(f32::from(u8::from(back)) - f32::from(u8::from(forward)));
+}
+
+/// A scissor lift is up: the lean action on with no throttle (on a bike or in a car the throttle is
+/// on too). Its raise / lower is the lean, read from a pad's left stick only (live: W / S did nothing,
+/// Shift raised it, and Ctrl, a controller's B, got off the lift instead of lowering it).
+static LIFT_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn throttle_hash() -> u32 {
+    static H: OnceLock<u32> = OnceLock::new();
+    *H.get_or_init(|| action_hash("INPUT_VEH_ACCELERATE"))
 }
 
 /// A shop's or the wardrobe's tabs are on (from the mapping scan): the second pair of tab actions, which no
@@ -990,6 +1005,7 @@ fn bind_keyboard() {
     SHOP_TABS_ACTIVE.store(active.contains(&shop_tab_hashes()[2]), Ordering::Relaxed);
     CLOSE_AIM_ACTIVE.store(active.contains(&close_aim_hash()), Ordering::Relaxed);
     HORN_ACTIVE.store(active.contains(&horn_hash()), Ordering::Relaxed);
+    LIFT_ACTIVE.store(active.contains(&action_hash(LEAN_ACTION)) && !active.contains(&throttle_hash()), Ordering::Relaxed);
     if bits != 0 {
         larp_hle::native::NATIVE_BUTTONS.fetch_or(bits, Ordering::Relaxed);
     }
