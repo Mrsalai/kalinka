@@ -15,22 +15,28 @@ const script = new Script(ts.transpileModule(handlers.map(node => node.getText(m
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
 }).outputText)
 
-function fixture() {
+async function fixture() {
   const events = {}, calls = []
   class HTMLInputElement {}
   const toggle = Object.assign(new HTMLInputElement(), { dataset: { afterShaders: 'play' } })
   const state = {
     HTMLInputElement, ShaderStats, calls, toggle, tab: 'Play', process: undefined, playAfterShaders: undefined,
-    config: { paths: { larpExe: 'F:/first/vodka.exe' } },
+    config: { paths: { gameDir: 'F:/first', larpExe: 'F:/first/vodka.exe' } },
     ready: true, starting: false, stopping: false, modsBusy: false, runtimeBusy: false,
     updateInstalling: false, updateRevision: 0, pathStates: {}, cacheEdit: undefined,
     app: { addEventListener(type, handler) { events[type] = handler } },
     document: { addEventListener() {} }, window: { addEventListener() {}, setInterval() {} },
     el: id => ({ 'after-shaders-play': toggle, 'shader-drawer': {} })[id],
     updateChrome() { state.updateShaderDrawer() }, pathsReady: () => state.ready,
-    setNotice() {}, refineFailureNotice: () => ({}), savePath: async () => true,
+    setNotice() {}, refineFailureNotice: () => ({}),
+    async savePath(key, value) { state.config.paths[key] = value; return true },
     flushPendingWrites: () => state.writes,
     invoke(command, args) { calls.push([command, args?.kind]) },
+    async prepare() {
+      await state.launchProcess('shaders')
+      assert.deepEqual(calls.pop(), ['start_process', 'shaders'])
+      state.status(true)
+    },
     status(active, extra) {
       state.handleProcessStatus({ kind: 'shaders', active, message: 'Preparing shaders', ...extra })
     },
@@ -38,12 +44,12 @@ function fixture() {
   }
   script.runInNewContext(state)
   state.wireEvents()
-  state.status(true)
+  await state.prepare()
   return state
 }
 
 test('shader autoplay waits for success and pending saves and can only run once', async () => {
-  const s = fixture()
+  const s = await fixture()
   assert.equal(s.toggle.checked, false)
   s.check(true)
   s.shaderStats.ingest('PROGRESS 10/10')
@@ -57,8 +63,9 @@ test('shader autoplay waits for success and pending saves and can only run once'
   writes.resolve()
   await tick()
   s.status(false)
-  s.status(true)
+  await s.prepare()
   assert.equal(s.toggle.checked, false)
+  s.shaderStats.ingest('PROGRESS 10/10')
   s.status(false)
   await tick()
   assert.deepEqual(s.calls, [['start_process', 'play']])
@@ -66,11 +73,11 @@ test('shader autoplay waits for success and pending saves and can only run once'
 
 test('shader autoplay stays off after cancellation, incomplete work or a changed launch target', async () => {
   for (const reason of ['off', 'uncheck', 'cancelled', 'failed', 'stop', 'partial', 'path', 'unready', 'update', 'save']) {
-    const s = fixture()
+    const s = await fixture()
     if (reason !== 'off') s.check(true)
     if (reason === 'uncheck') s.check(false)
     if (reason === 'stop') void s.stopProcess()
-    if (reason === 'partial') s.shaderStats.ingest('PROGRESS 9/10')
+    s.shaderStats.ingest(reason === 'partial' ? 'PROGRESS 9/10' : 'PROGRESS 10/10')
     if (reason === 'path') await s.changePath('gameDir', 'F:/other')
     if (reason === 'unready') s.ready = false
     if (reason === 'update') s.updateInstalling = true
@@ -82,14 +89,57 @@ test('shader autoplay stays off after cancellation, incomplete work or a changed
   }
 })
 
-test('a late executable change cancels an automatic launch before IPC', async () => {
-  const s = fixture()
-  const writes = Promise.withResolvers()
-  s.writes = writes.promise
-  s.check(true)
+test('a late executable change before opt-in or during the final save cancels autoplay', async () => {
+  for (const beforeOptIn of [true, false]) {
+    const s = await fixture()
+    const writes = Promise.withResolvers()
+    s.writes = writes.promise
+    if (beforeOptIn) s.config.paths.larpExe = 'F:/second/vodka.exe'
+    s.check(true)
+    s.shaderStats.ingest('PROGRESS 10/10')
+    s.status(false)
+    if (!beforeOptIn) s.config.paths.larpExe = 'F:/second/vodka.exe'
+    writes.resolve()
+    await tick()
+    assert.deepEqual(s.calls, [])
+  }
+})
+
+test('switching folders disables autoplay until a new preparation uses the new folder', async () => {
+  const s = await fixture()
+  s.tab = 'Settings'
+  await s.changePath('gameDir', 'F:/second')
+  s.tab = 'Play'
+  s.updateChrome()
+  assert.equal(s.toggle.disabled, true)
+  s.check(true) // even a delayed change event from the previous control cannot arm it
+  s.shaderStats.ingest('PROGRESS 8/8')
   s.status(false)
-  s.config.paths.larpExe = 'F:/second/vodka.exe'
-  writes.resolve()
   await tick()
   assert.deepEqual(s.calls, [])
+
+  await s.prepare()
+  assert.equal(s.toggle.disabled, false)
+  assert.equal(s.toggle.checked, false)
+  s.check(true)
+  s.shaderStats.ingest('prepared 7/8 shaders (7 cached, 0 newly translated, 0 pipelines, 1 skipped)')
+  s.status(false)
+  await tick()
+  assert.deepEqual(s.calls, [['start_process', 'play']])
+})
+
+test('autoplay needs a successful shader, even on a clean exit with completed progress', async () => {
+  for (const lines of [
+    [],
+    ['PROGRESS 0/0', 'prepared 0/0 shaders (no shader containers found)'],
+    ['PROGRESS 8/8', 'prepared 0/8 shaders (0 cached, 0 newly translated, 0 pipelines, 8 skipped)'],
+    ['programs 0 translated of 8'],
+  ]) {
+    const s = await fixture()
+    s.check(true)
+    for (const line of lines) s.shaderStats.ingest(line)
+    s.status(false)
+    await tick()
+    assert.deepEqual(s.calls, [], lines.join(' / '))
+  }
 })

@@ -205,7 +205,7 @@ let lookKeysOpen = false
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats = new ShaderStats()
 let shaderResult: { interrupted: boolean } | undefined
-let playAfterShaders: Paths | undefined
+let playAfterShaders: { paths: Paths; enabled: boolean } | undefined
 
 /* ============================================================================
  * Utilities
@@ -719,7 +719,6 @@ function resetLiveMetrics(kind: ProcessKind): void {
   if (kind === 'shaders') {
     shaderStats = new ShaderStats()
     shaderResult = undefined
-    playAfterShaders = undefined
   }
 }
 
@@ -1121,8 +1120,8 @@ function updateShaderDrawer(): void {
   if (cancelBtn) cancelBtn.disabled = stopping
   const autoPlay = el<HTMLInputElement>('after-shaders-play')
   if (autoPlay) {
-    autoPlay.checked = !!playAfterShaders
-    autoPlay.disabled = starting || stopping || !ready
+    autoPlay.checked = !!playAfterShaders?.enabled
+    autoPlay.disabled = starting || stopping || !ready || !playAfterShaders
   }
 
   if (pctEl) pctEl.textContent = pct != null ? `${pct}%` : '…'
@@ -1438,7 +1437,7 @@ function renderPlay(): string {
             <div class="shader-counter"><dt>${tx('Elapsed')}</dt><dd id="shader-c-elapsed">00:00</dd></div>
           </dl>
           <label class="shader-autoplay">
-            ${renderSwitch('after-shaders', 'play', 'Start the game when shader preparation finishes', !!playAfterShaders)}
+            ${renderSwitch('after-shaders', 'play', 'Start the game when shader preparation finishes', !!playAfterShaders?.enabled, !playAfterShaders)}
             ${tx('Start the game when shader preparation finishes')}
           </label>
         </div>
@@ -3291,8 +3290,12 @@ async function launchProcess(kind: ProcessKind, requestedPaths?: Paths): Promise
     // A folder selection can finish while the automatic launch waits for saves.
     if (requestedPaths && Object.entries(requestedPaths).some(([key, path]) => config.paths[key as keyof Paths] !== path)) return
     if (revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
+    // Bind the switch to the exact paths sent to Prepare. Changing a path
+    // disarms it until another preparation starts, even after a tab change.
+    if (kind === 'shaders') playAfterShaders = { paths: { ...config.paths }, enabled: false }
     await invoke<void>('start_process', { config, kind, changes: {} })
   } catch (error) {
+    if (kind === 'shaders') playAfterShaders = undefined
     telemetry.startedAt = null
     setNotice(error, true)
   } finally {
@@ -4458,8 +4461,9 @@ function wireEvents(): void {
     } else if (target.dataset.autoscroll && target instanceof HTMLInputElement) {
       setAutoScroll(target.checked)
     } else if (target.dataset.afterShaders && target instanceof HTMLInputElement) {
-      playAfterShaders = target.checked && !target.disabled && process?.active && process.kind === 'shaders'
-        ? { ...config.paths } : undefined
+      if (playAfterShaders && process?.active && process.kind === 'shaders') {
+        playAfterShaders.enabled = target.checked && !target.disabled
+      }
     } else if (target.dataset.launcherLanguage) {
       void changeLanguage(target.value).catch(error => setNotice(error, true))
     } else if (target.dataset.path) {
@@ -4913,8 +4917,8 @@ function handleProcessStatus(payload: ProcessStatus): void {
   if (!process.active) {
     const interrupted = process.cancelled || process.failed
     // A 100% progress update can precede cancellation or a failed exit.
-    const requestedPaths = wasPreparing && process.kind === 'shaders'
-      && !stopping && !interrupted && !shaderStats.incomplete ? playAfterShaders : undefined
+    const requestedPaths = wasPreparing && process.kind === 'shaders' && playAfterShaders?.enabled
+      && !stopping && !interrupted && shaderStats.canAutoPlay ? playAfterShaders.paths : undefined
     playAfterShaders = undefined
     stopping = false
     if (process.kind === 'shaders') shaderResult = { interrupted }
