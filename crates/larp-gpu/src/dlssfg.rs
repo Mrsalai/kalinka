@@ -271,6 +271,15 @@ pub(crate) fn ui_apart() -> bool {
     UI_APART.load(Relaxed)
 }
 
+/// Says once, when the interface is asked apart, what it is handed with.
+fn log_ui_once(wanted: bool, over: &[Over], format: DXGI_FORMAT) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if ui_apart() && !SAID.swap(true, Relaxed) {
+        let planes: Vec<i32> = over.iter().map(|o| o.1.0).collect();
+        tracing::info!(wanted, ?planes, back = format.0, "frame generation: interface apart");
+    }
+}
+
 /// Asks for the interface apart from the picture ([`UI_APART`]) or not.
 pub fn ask_ui_apart(on: bool) {
     if UI_APART.swap(on, Relaxed) != on {
@@ -1856,8 +1865,11 @@ fn streamline_frame(
         sl_stretched(p, window, format)
     };
     // The interface alone, where the title gives it in planes of its own
-    // and it is asked for: DLSS-G lays it over each generated picture.
-    let ui_wanted = ui_apart() && (!over.is_empty() || crate::overlay::shown()) && hudless.is_some();
+    // and it is asked for: DLSS-G lays it over each generated picture. Not
+    // the layer's panels alone: with the title's interface in its picture,
+    // DLSS-G composed such a texture into a white screen.
+    let ui_wanted = ui_apart() && !over.is_empty() && hudless.is_some();
+    log_ui_once(ui_wanted, over, format);
     let mut ui: Option<(ID3D12Resource, Option<Vec<ID3D12Resource>>)> = None;
     let stretch = size != window;
     let mut tagged = false;

@@ -15607,7 +15607,7 @@ impl Host {
             if xefg {
                 // The interface alone, where asked and the title gives it
                 // in planes of its own: XeSS lays it over its pictures.
-                let ui = (crate::dlssfg::ui_apart() && (drawn || crate::overlay::shown()))
+                let ui = (crate::dlssfg::ui_apart() && drawn)
                     .then(|| crate::planes::ui_alone(self, list, [width, height], format, &laid))
                     .flatten();
                 if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, ui.as_ref().map(|(ui, _)| ui), [width, height]) {
