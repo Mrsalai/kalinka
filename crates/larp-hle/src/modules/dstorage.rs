@@ -502,12 +502,12 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
 
 // On smaller CPUs a burst of ordinary reads can occupy every logical
 // processor alongside title recording and list translation. Keep normal
-// priority for audio and streaming progress, and leave dedicated E-core
+// priority for audio and streaming progress, and leave dedicated background
 // placement and explicit worker overrides alone. Two workers on a 6C/12T
 // host kept the camera transition smooth even on the initial cache miss.
-fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
-    if ecores >= 4 {
-        base.min(ecores)
+fn streaming_workers(base: usize, parallelism: usize, background: usize) -> usize {
+    if background >= 4 {
+        base.min(background)
     } else if parallelism <= 12 {
         base.min(2)
     } else {
@@ -542,7 +542,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let ecores = crate::modules::placement::background_ecores_count();
+        let background = crate::modules::placement::background_count();
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -550,7 +550,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             .map_or_else(
                 || {
                     let base = dstorage_workers_for(total_ram_gib(), parallelism);
-                    streaming_workers(base, parallelism, ecores)
+                    streaming_workers(base, parallelism, background)
                 },
                 |n| n.clamp(1, 64),
             );
@@ -596,7 +596,7 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
-    crate::modules::placement::bind_background_ecores(true);
+    crate::modules::placement::bind_background(true);
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
     // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),

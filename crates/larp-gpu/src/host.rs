@@ -1677,7 +1677,7 @@ static FRAME_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 // Scheduling and hitch counters adapted from recompdev/tequila v0.1.0
 // (GPL-3.0). Keep the callbacks here so the GPU crate stays independent of HLE.
 /// Sets what background worker threads call to bind (`true`) or unbind (`false`)
-/// onto non-frame cores (E-cores on Intel hybrid CPUs).
+/// onto non-frame cores (E-cores or the CCD with the smaller L3).
 pub fn on_background_thread(bind: fn(bool)) {
     let _ = ON_BACKGROUND_THREAD.set(bind);
 }
@@ -1698,11 +1698,10 @@ pub(crate) fn effective_frame_threads() -> usize {
     }
 }
 
-/// Binds (`ecores_only = true`) or unbinds (`false`) the current background
-/// worker thread onto non-frame cores (E-cores on Intel hybrid CPUs).
-pub(crate) fn background_thread(ecores_only: bool) {
+/// Bind a worker to non-frame cores or restore its previous affinity.
+pub(crate) fn background_thread(background_only: bool) {
     if let Some(bind) = ON_BACKGROUND_THREAD.get() {
-        bind(ecores_only);
+        bind(background_only);
     }
 }
 

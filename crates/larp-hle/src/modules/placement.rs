@@ -13,11 +13,12 @@
 //! - `fast`, the default: the threads that run the title are bound to the
 //!   host's better cores ([`better`]), with the layer's threads that do a
 //!   frame's work beside them, and the title's masks are not passed on: the
-//!   host's scheduler spreads those threads over those cores. Every other
-//!   thread runs on all the processors the process was started with, so
-//!   that compiles and writes do not take processors from the title's
-//!   threads while the others idle: the layer's pipeline workers, its
-//!   writers and watchers, the emulated console units (storage, XMA), and
+//!   host's scheduler spreads those threads over those cores. Decompression
+//!   and in-world compiles can use the efficiency cores or, on an asymmetric
+//!   dual-CCD CPU, the smaller L3 domain (`LARP_BG_ECORES=0` opts out).
+//!   Every other thread runs on all the processors the process was started
+//!   with, including workers compiling during bulk loads, the layer's
+//!   writers and watchers, the emulated console's audio unit (XMA), and
 //!   the host libraries' threads (the host D3D12's, the card driver's, the
 //!   host's thread pool). The process itself is not bound: a thread's mask
 //!   must lie inside its process's. A new thread starts with its process's
@@ -205,30 +206,42 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     masks.into_iter().fold(0, |all, mask| all | mask)
 }
 
+/// Select frame processors and the processors to exclude from background
+/// offload. Preserve E-core placement on hybrid CPUs. With one core class,
+/// only two distinct, disjoint L3 domains of unequal size identify a spare
+/// CCD. Equal L3 sizes or partial topology should leave workers unrestricted.
+fn placement_masks(caches: &[(u64, u64)], fast: u64, all: u64) -> (u64, u64) {
+    let under = largest_cache_mask(caches, fast);
+    let preferred = if under != 0 { under } else { fast };
+    let separate_ccd = fast == all
+        && matches!(caches, [(a, x), (b, y)] if *a != 0 && *b != 0 && a != b
+            && x & y == 0 && x | y == all);
+    (preferred, if separate_ccd { preferred } else { fast })
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
 /// the fastest class, those under the largest third-level cache where cache
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches
 /// span multiple CCDs; otherwise all of that class. `None` where the host
 /// does not describe its cores or has several processor groups.
 fn better() -> Option<(u64, u64)> {
-    /// A cache's entry: its level at 8, its size at 12, its processors'
-    /// mask at 40 and their group at 48.
+    /// A cache's entry: its level at 8, its size at 12, group count at 38
+    /// (reserved on older Windows), mask at 40 and group at 48.
     const ENTRY: usize = 56;
     let cores = classed_cores().ok()?;
     let fastest = cores.iter().map(|core| core.0).max()?;
+    let all = cores.iter().fold(0, |mask, core| mask | core.1);
     let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
     // (size, the processors under it) of each third-level cache over them.
     let caches: Vec<(u64, u64)> = described(CACHE)
         .unwrap_or_default()
         .iter()
-        .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
+        .filter(|entry| entry.len() >= ENTRY && entry[8] == 3
+            && word(entry, 38, 2) <= 1 && word(entry, 48, 2) == 0)
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
         .filter(|cache| cache.1 & fast != 0)
         .collect();
-    let under = largest_cache_mask(&caches, fast);
-    let preferred = if under & fast != 0 { under & fast } else { fast };
-    // A second equal-class cache domain is not an efficiency core.
-    Some((preferred, fast))
+    Some(placement_masks(&caches, fast, all))
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -266,8 +279,8 @@ pub fn start() {
     if let Some(mask) = bound_to() {
         larp_gpu::set_frame_threads(mask.count_ones() as usize);
         larp_gpu::on_frame_thread(frame_thread);
-        if background_ecores_mask().is_some() {
-            larp_gpu::on_background_thread(bind_background_ecores);
+        if background_mask().is_some() {
+            larp_gpu::on_background_thread(bind_background);
         }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
@@ -275,12 +288,12 @@ pub fn start() {
 }
 
 static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
-fn spare_cores(allowed: u64, fast: u64) -> u64 {
-    let slow = allowed & !fast;
-    if slow.count_ones() >= 4 && (allowed & fast).count_ones() >= 4 { slow } else { 0 }
+fn spare_cores(allowed: u64, protected: u64) -> u64 {
+    let spare = allowed & !protected;
+    if spare.count_ones() >= 4 && (allowed & protected).count_ones() >= 4 { spare } else { 0 }
 }
 
-fn background_ecores_enabled() -> bool {
+fn background_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         !matches!(
@@ -290,8 +303,8 @@ fn background_ecores_enabled() -> bool {
     })
 }
 
-fn background_ecores_mask() -> Option<usize> {
-    if !background_ecores_enabled() {
+fn background_mask() -> Option<usize> {
+    if !background_enabled() {
         return None;
     }
     let bg = BACKGROUND_MASK.load(Relaxed);
@@ -302,34 +315,32 @@ fn background_ecores_mask() -> Option<usize> {
     }
 }
 
-/// Number of background E-cores available for offload (0 when disabled or non-hybrid).
-pub(crate) fn background_ecores_count() -> usize {
-    background_ecores_mask().map_or(0, |m| m.count_ones() as usize)
+/// Logical processors dedicated to background work, zero if unrestricted.
+pub(crate) fn background_count() -> usize {
+    background_mask().map_or(0, |m| m.count_ones() as usize)
 }
 
-/// Binds (`ecores_only = true`) or unbinds (`false`) the current background worker
-/// thread onto non-frame E-cores so background decompression/compiles never preempt
-/// P-core title/render threads on hybrid CPUs (e.g. i5-14600KF 6P+8E).
-pub(crate) fn bind_background_ecores(ecores_only: bool) {
-    let Some(bg_mask) = background_ecores_mask() else { return };
+/// Place a worker on spare processors or restore its original affinity.
+pub(crate) fn bind_background(background_only: bool) {
+    let Some(bg_mask) = background_mask() else { return };
     // Restore the worker's original affinity on bulk loads. Its inherited
     // mask may be narrower than the process-wide mask.
     thread_local! { static OLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
     let previous = OLD.get();
-    if ecores_only == (previous != 0) { return; }
+    if background_only == (previous != 0) { return; }
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
-    let old = set(current_thread(), if ecores_only { bg_mask } else { previous });
+    let old = set(current_thread(), if background_only { bg_mask } else { previous });
     if old == 0 {
         tracing::debug!("thread placement: background affinity request declined");
         return;
     }
-    OLD.set(if ecores_only { old } else { 0 });
+    OLD.set(if background_only { old } else { 0 });
     static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if ecores_only && !LOGGED.swap(true, Relaxed) {
+    if background_only && !LOGGED.swap(true, Relaxed) {
         tracing::info!(
-            ecores = listed(bg_mask as u64),
+            processors = listed(bg_mask as u64),
             count = bg_mask.count_ones(),
-            "thread placement: background decompression & in-world pipeline workers offloaded to E-cores (LARP_BG_ECORES=1)"
+            "thread placement: background decompression and in-world pipeline workers on spare processors"
         );
     }
 }
@@ -351,7 +362,7 @@ fn chosen() -> Option<usize> {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     }
-    let Some((better, fast)) = better() else {
+    let Some((better, protected)) = better() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
@@ -364,11 +375,11 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
-    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
+    BACKGROUND_MASK.store(spare_cores(allowed as u64, protected), Relaxed);
     tracing::info!(
         bound = listed(wanted),
         free = listed(allowed as u64),
-        background = ?background_ecores_mask().map(|m| listed(m as u64)),
+        background = ?background_mask().map(|m| listed(m as u64)),
         "thread placement: selected title and background processors"
     );
     Some(wanted as usize)
@@ -752,6 +763,38 @@ mod tests {
         assert_eq!(super::spare_cores(0x7fff, 0x0fff), 0);
         assert_eq!(super::spare_cores(0xffff, 0xffff), 0);
         assert_eq!(super::spare_cores(0xf001, 0x0fff), 0);
+    }
+
+    #[test]
+    fn asymmetric_ccds_leave_the_larger_cache_to_frame_threads() {
+        // Six or eight cores per CCD, with SMT. Do not assume the V-Cache CCD comes first.
+        for low in [0x0fff, 0xffff] {
+            let high = low << 16;
+            let all = low | high;
+            for (large, small) in [(low, high), (high, low)] {
+                let (frame, protected) = super::placement_masks(&[(32, small), (96, large)], all, all);
+                assert_eq!(frame, large);
+                assert_eq!(super::spare_cores(all, protected), small);
+                assert_eq!(super::spare_cores(large, protected), 0);
+                assert_eq!(super::spare_cores(small, protected), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_equal_and_overlapping_l3_masks_do_not_reserve_a_background_ccd() {
+        let all = 0xffff_ffff;
+        for caches in [
+            &[(96, all)][..],
+            &[(32, 0xffff), (32, 0xffff_0000)],
+            &[(96, 0xffff), (32, 0x0fff_0000)],
+            &[(96, 0xffff), (32, 0xffff_8000)],
+        ] {
+            let (_, protected) = super::placement_masks(caches, all, all);
+            assert_eq!(super::spare_cores(all, protected), 0);
+        }
+        let (_, protected) = super::placement_masks(&[(96, 0xff), (32, 0xff00)], 0xffff, all);
+        assert_eq!(super::spare_cores(all, protected), 0xffff_0000);
     }
 
     #[test]
