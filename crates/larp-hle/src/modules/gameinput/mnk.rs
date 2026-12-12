@@ -1494,13 +1494,12 @@ fn bound_keys_of(b: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         )
     };
     let axis = |idx: usize| -> Vec<u8> { dedup(b.axes[idx].clone()) };
-    let a_keys = if !b.sprint.is_empty() && matches!(b.sprint_mode, SprintMode::TapA | SprintMode::HoldA) {
-        let mut combined = b.sprint.clone();
-        combined.extend(btn(A));
-        dedup(combined)
-    } else {
-        btn(A)
-    };
+    // The same cap is used for menu confirmation, where auto-sprint is
+    // inactive. Prefer a direct A binding and keep sprint as a fallback (#1137).
+    let mut a_keys = btn(A);
+    if a_keys.is_empty() && matches!(b.sprint_mode, SprintMode::TapA | SprintMode::HoldA) {
+        a_keys = dedup(b.sprint.clone());
+    }
     vec![
         (C::Menu, btn(MENU)),
         (C::View, btn(VIEW)),
@@ -4187,19 +4186,6 @@ mod tests {
         assert_eq!(keys_of(C::Right), vec![b'E', 39]);
         assert!(keys_of(C::RightStickUp).is_empty());
 
-        // Dedicated Sprint key in tap/holda mode also surfaces Shift on A prompts; click/hold (LS) does not.
-        let tap_sprint = parse("Sprint = Shift\nSprintMode = tap\nA = Enter\n").expect("tap sprint parses");
-        let tap_bound = bound_keys_of(&tap_sprint);
-        assert_eq!(
-            tap_bound.iter().find(|(k, _)| *k == C::A).map(|(_, v)| v.clone()).unwrap_or_default(),
-            vec![16, 13]
-        );
-        let click_sprint = parse("Sprint = Shift\nSprintMode = click\nA = Enter\n").expect("click sprint parses");
-        assert_eq!(
-            click_sprint_keys(&click_sprint),
-            vec![13]
-        );
-
         // Legacy v2026.12.05 bindings.ini (Enabled, MouseSensitivity, unknown keys, [section]) parses cleanly.
         let legacy = parse(
             "[Controls]\n\
@@ -4382,11 +4368,22 @@ mod tests {
         assert_eq!(off_aim_x.buttons & X, X);
     }
 
-    fn click_sprint_keys(b: &Bindings) -> Vec<u8> {
-        bound_keys_of(b)
-            .into_iter()
-            .find(|(k, _)| *k == larp_core::pad::PadControl::A)
-            .map(|(_, v)| v)
-            .unwrap_or_default()
+    #[test]
+    fn menu_a_prompt_prefers_direct_bindings_over_auto_sprint() {
+        use larp_core::pad::{PadControl, VK_RETURN};
+        let keys = |mode: &str, a: &str| {
+            let b = parse(&format!("Sprint = LShift\nSprintMode = {mode}\nA = {a}\n")).unwrap();
+            bound_keys_of(&b).into_iter().find(|(k, _)| *k == PadControl::A).unwrap().1
+        };
+        for mode in ["tap", "holda", "click", "hold"] {
+            assert_eq!(keys(mode, "Enter"), [VK_RETURN]);
+            assert_eq!(keys(mode, "Shift, Enter"), [0x10, VK_RETURN]);
+        }
+        for mode in ["tap", "holda"] {
+            assert_eq!(keys(mode, "none"), [0xA0]);
+        }
+        for mode in ["click", "hold"] {
+            assert!(keys(mode, "none").is_empty());
+        }
     }
 }
