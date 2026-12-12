@@ -459,7 +459,8 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
     let anything = !keys.is_empty() || pad.pressed();
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let taken = menu::input_with_keys(held, anything, &raw_vks);
-    keys.retain(|key| key.virtual_key != 0x76);
+    // Keep the layer's F7 and F10 out of the title even after the release timeout.
+    keys.retain(|key| !matches!(key.virtual_key, 0x76 | 0x79));
     mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
     mnk::update_pad_cursor(pad.pressed(), !raw_vks.is_empty());
     let holding = larp_gpu::pipeline::holding_input();
