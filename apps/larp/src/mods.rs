@@ -52,6 +52,24 @@ fn load_library(path: &Path) -> Result<(), u32> {
     }
 }
 
+/// Whether the file at `path` is a loaded module of this process.
+#[cfg(windows)]
+fn is_loaded(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: a NUL-terminated UTF-16 path; the handle is only compared with null.
+    !unsafe { GetModuleHandleW(wide.as_ptr()) }.is_null()
+}
+
+#[cfg(not(windows))]
+fn is_loaded(_path: &Path) -> bool {
+    false
+}
+
 #[cfg(not(windows))]
 fn load_library(_path: &Path) -> Result<(), u32> {
     Err(0)
@@ -200,7 +218,8 @@ fn unlisted_resolution() -> Option<(u32, u32)> {
 }
 
 /// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless
-/// `LARP_NO_MODS=1`.
+/// `LARP_NO_MODS=1`, and shows their count while the title loads
+/// ([`larp_gpu::overlay::mods`]).
 pub fn load_mods() {
     if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
@@ -217,13 +236,18 @@ pub fn load_mods() {
                 .collect()
         })
         .collect();
+    let (mut loaded, mut failed) = (0, 0);
+    // Counted once their host has loaded them.
+    let mut left: Vec<PathBuf> = Vec::new();
     load_folders(folders, load_library, |event| match event {
         ModEvent::Loaded(dll) => {
+            loaded += 1;
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
             eprintln!("Mod {name} loaded ({}).", dll.display());
         }
         ModEvent::Failed(dll, code) => {
+            failed += 1;
             let name = file_stem(&dll);
             tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
             eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
@@ -233,7 +257,11 @@ pub fn load_mods() {
             let host_file = host.file_name().unwrap_or_default().to_string_lossy();
             tracing::info!(mod_name = %name, path = %asi.display(), host = %host.display(), "mod left to its plugin host");
             eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
+            left.push(asi);
         }
+    });
+    larp_gpu::overlay::mods::show(loaded + failed + left.len(), move || {
+        loaded + left.iter().filter(|asi| is_loaded(asi)).count()
     });
 }
 
