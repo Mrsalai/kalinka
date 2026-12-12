@@ -1194,7 +1194,7 @@ function renderMfgBannerOnPlay(): string {
   const fgVal = settingValue('frame_generation')
   const fgActive = fgVal !== 'default' && fgVal !== 'off'
   const genVal = settingValue('frame_generator')
-  const usingDlssFg = fgActive && genVal !== 'fsr' && genVal !== 'xess'
+  const usingDlssFg = fgActive && settingValue('upscaler') !== 'off' && genVal !== 'fsr' && genVal !== 'xess'
 
   if (!stack.checked) return ''
 
@@ -1272,6 +1272,21 @@ function renderXessBannerOnPlay(): string {
     </div>`
 }
 
+// The game's TAAU path never submits depth and motion vectors to the
+// frame generator (#1175). Keep the selected multiplier for later use.
+function frameGenerationHint(): string {
+  const fg = settingValue('frame_generation')
+  if (fg !== 'default' && fg !== 'off') {
+    if (settingValue('upscaler') === 'off') {
+      return t('Frame generation is inactive with TAAU. Choose DLSS, FSR or XeSS as the upscaler.')
+    }
+    const gen = settingValue('frame_generator')
+    if (gen === 'xess' && !isIntelGpu()) return t('Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).')
+    if (gen === 'fsr') return t('AMD FSR inserts 1 generated frame (2×) on any GPU.')
+  }
+  return t('Adds extra frames for smoother motion.')
+}
+
 function renderQuickGraphicsInner(): string {
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
@@ -1308,11 +1323,7 @@ function renderQuickGraphicsInner(): string {
       )}
       ${row(
         t('Frame generation'),
-        !fgOff && gen === 'xess' && !isIntelGpu()
-          ? t('Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).')
-          : !fgOff && gen === 'fsr'
-            ? t('AMD FSR inserts 1 generated frame (2×) on any GPU.')
-            : t('Adds extra frames for smoother motion.'),
+        frameGenerationHint(),
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
           renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
       )}
@@ -1442,7 +1453,8 @@ function renderTitleSettingRow(def: Definition): string {
   const modified = isRes ? isLaunchModified('resolution') : isTitleModified(def.key)
   const dim = getFieldDimState(def.key)
   const id = 'setting-' + def.key
-  const desc = dim.disabled && dim.offHint ? dim.offHint
+  const desc = def.key === 'frame_generation' ? frameGenerationHint()
+    : dim.disabled && dim.offHint ? dim.offHint
     : def.key === 'upscaler_mode' && isSeriesS() && !nativeAvailable()
       ? 'Series S DLAA requires DLSS and a resolution up to 2560×1440.'
       : friendlyDescriptions[def.key] ?? def.description
