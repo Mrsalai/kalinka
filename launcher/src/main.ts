@@ -1198,12 +1198,12 @@ function renderFirstRunSetup(): string {
 }
 
 function renderMfgBannerOnPlay(): string {
-  if (!isNvidiaGpu()) return ''
+  if (!isNvidiaGpu() || settingValue('upscaler') === 'off') return ''
   const stack = dlssFgStackState()
   const fgVal = settingValue('frame_generation')
   const fgActive = fgVal !== 'default' && fgVal !== 'off'
   const genVal = settingValue('frame_generator')
-  const usingDlssFg = fgActive && settingValue('upscaler') !== 'off' && genVal !== 'fsr' && genVal !== 'xess'
+  const usingDlssFg = fgActive && genVal !== 'fsr' && genVal !== 'xess'
 
   if (!stack.checked) return ''
 
@@ -1255,6 +1255,7 @@ function renderMfgBannerOnPlay(): string {
 function renderXessBannerOnPlay(): string {
   if (!runtimesChecked) return ''
   const up = settingValue('upscaler')
+  if (up === 'off') return ''
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
   const gen = settingValue('frame_generator')
@@ -1744,7 +1745,7 @@ function renderUpscalingCallout(): string {
 }
 
 function renderDlssRuntimeCallouts(): string {
-  if (!runtimesChecked) return ''
+  if (!runtimesChecked || settingValue('upscaler') === 'off') return ''
   const dlssAvailable = !getFieldDimState('dlssInt8').disabled
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
