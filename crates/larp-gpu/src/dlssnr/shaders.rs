@@ -369,7 +369,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     // direct: all of NR's change; mix: times mix_amount (to 5); ratio: as mix up to 1.
     float k = blend_mode == 0u ? 1.0 : clamp(mix_amount, 0.0, blend_mode == 1u ? 5.0 : 1.0);
-    // Above paper white the change fades out: highlights stay the title's.
+    // With `hdr_bridge_fade` set, the change fades out over that range: brighter areas stay the title's.
     float fade = 1.0 - smoothstep(fade_lo, fade_hi, max(rel.r, max(rel.g, rel.b)));
     float3 d709 = (rel_from_sdr(nr_rgb) - rel_from_sdr(in_q)) * (k * fade);
     // Added to the unclamped original: colours outside BT.709 are kept.
@@ -963,7 +963,7 @@ mod tests {
             ],
             [0.0; 6]
         );
-        let p = bridge::Params::new(203.0, 1000.0);
+        let p = bridge::Params::new(203.0, bridge::DEFAULT_KNEE, None, 1000.0);
         let on = with_bridge(base, Some(&p), DXGI_FORMAT_R8G8B8A8_UNORM);
         assert_eq!(on.flags, FLAG_MEASURE_DELTA | FLAG_NR_RGBA8);
         assert_eq!(on.paper_white, 203.0);

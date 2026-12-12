@@ -11,8 +11,9 @@
 //! those codes as SDR (wrong picture). With `LARP_DLSS_NR_HDR=1`
 //! (`hdr_bridge = on` in `dlss5.ini`; off by default) NR works on an SDR
 //! working copy: the PQ picture is tone mapped to SDR for NR and only NR's
-//! change is brought back, in linear light, faded out from 1x to 2x paper
-//! white, and added to the unchanged HDR picture ([`bridge`]). It is not HDR
+//! change is brought back, in linear light, and added to the unchanged HDR
+//! picture ([`bridge`]; its paper white, knee and an optional fade are
+//! `hdr_bridge_white`, `hdr_bridge_knee` and `hdr_bridge_fade`). It is not HDR
 //! processing by NR, and it does nothing in SDR or with another format. It
 //! adds no HUD-less capture: NR sees the same frame as without it.
 //!
@@ -791,21 +792,33 @@ pub(crate) fn apply(
     ) && shaders.bridge_ready();
     let hdr_bridge = bridge_on.then(|| {
         let max_nits = crate::hdr::display_info().map_or(1000.0, |[_, max, _]| max);
+        let paper_white = cfg.hdr_bridge_white.unwrap_or_else(crate::hdr::paper_white);
         bridge::Params {
             max_rgb: cfg.hdr_bridge_max_rgb,
-            ..bridge::Params::new(crate::hdr::paper_white(), max_nits)
+            ..bridge::Params::new(
+                paper_white,
+                cfg.hdr_bridge_knee,
+                cfg.hdr_bridge_fade,
+                max_nits,
+            )
         }
     });
     if let Some(b) = &hdr_bridge {
-        // Logged again when the curve is switched live (1 = channel, 2 = maxrgb).
-        static SAID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-        let curve = 1 + b.max_rgb as u8;
-        if SAID.swap(curve, std::sync::atomic::Ordering::Relaxed) != curve {
+        // Logged again whenever the bridge's shape changes (live `dlss5.ini` edits).
+        static SAID: Mutex<Option<bridge::Params>> = Mutex::new(None);
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if *said != Some(*b) {
+            *said = Some(*b);
             tracing::info!(
                 paper_white = b.paper_white,
                 white_rel = b.white_rel,
                 knee = b.knee,
-                fade = format_args!("{}..{}", b.fade_lo, b.fade_hi),
+                fade = %if b.fade_on() {
+                    format!("{}..{}", b.fade_lo, b.fade_hi)
+                } else {
+                    "off".to_owned()
+                },
+                max_change = b.max_change(),
                 curve = if b.max_rgb { "maxrgb" } else { "channel" },
                 "dlssnr: HDR bridge on (PQ picture tone mapped for NR, its change brought back in linear light)"
             );

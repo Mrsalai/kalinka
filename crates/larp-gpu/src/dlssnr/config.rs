@@ -284,6 +284,14 @@ pub struct Config {
     pub hdr_bridge: bool,
     /// `LARP_DLSS_NR_HDR_CURVE`, `hdr_bridge_curve`: `channel` (default) or `maxrgb`.
     pub hdr_bridge_max_rgb: bool,
+    /// `hdr_bridge_white`: the bridge's paper white in nits; `None` (`paper`) follows
+    /// `LARP_HDR_PAPER_WHITE`, as the first version did.
+    pub hdr_bridge_white: Option<f32>,
+    /// `hdr_bridge_knee`: the tone map's knee, x the bridge's paper white.
+    pub hdr_bridge_knee: f32,
+    /// `hdr_bridge_fade`: NR's change fades out from the first to the second (x the bridge's
+    /// paper white); `None` (`off`) keeps it at every brightness.
+    pub hdr_bridge_fade: Option<(f32, f32)>,
     /// `scale`: NR runs at this part of the output's size
     /// (0.25..1), and only its change is filtered up onto the full picture.
     pub scale: f32,
@@ -319,6 +327,9 @@ impl Default for Config {
             control_mask_rgb: None,
             hdr_bridge: false,
             hdr_bridge_max_rgb: false,
+            hdr_bridge_white: Some(super::bridge::DEFAULT_PAPER_WHITE),
+            hdr_bridge_knee: super::bridge::DEFAULT_KNEE,
+            hdr_bridge_fade: None,
             scale: 1.0,
         }
     }
@@ -387,6 +398,8 @@ impl Config {
             || self.control_mask_rgb != other.control_mask_rgb
             || self.hdr_bridge != other.hdr_bridge
             || self.hdr_bridge_max_rgb != other.hdr_bridge_max_rgb
+            || self.hdr_bridge_white != other.hdr_bridge_white
+            || (self.hdr_bridge_knee - other.hdr_bridge_knee).abs() > 1e-4
     }
 
     pub(crate) fn apply_env(&mut self) {
@@ -566,6 +579,22 @@ impl Config {
                         self.hdr_bridge_max_rgb = b;
                     }
                 }
+                "hdr_bridge_white" => {
+                    if let Some(w) = parse_bridge_white(val) {
+                        self.hdr_bridge_white = w;
+                    }
+                }
+                "hdr_bridge_knee" => {
+                    if let Some(f) = parse_finite(val) {
+                        self.hdr_bridge_knee =
+                            f.clamp(super::bridge::KNEE_RANGE.0, super::bridge::KNEE_RANGE.1);
+                    }
+                }
+                "hdr_bridge_fade" => {
+                    if let Some(f) = parse_fade(val) {
+                        self.hdr_bridge_fade = f;
+                    }
+                }
                 "control_mask_rgb" => {
                     if matches!(val.to_ascii_lowercase().as_str(), "off" | "none" | "0") {
                         self.control_mask_rgb = None;
@@ -597,6 +626,33 @@ fn parse_curve(s: &str) -> Option<bool> {
         "channel" | "per_channel" => Some(false),
         _ => None,
     }
+}
+
+/// `hdr_bridge_white`: `paper` -> follow `LARP_HDR_PAPER_WHITE`, or nits (80..1000).
+fn parse_bridge_white(s: &str) -> Option<Option<f32>> {
+    let s = s.trim();
+    if matches!(
+        s.to_ascii_lowercase().as_str(),
+        "paper" | "paper_white" | "paperwhite"
+    ) {
+        return Some(None);
+    }
+    parse_finite(s).map(|n| Some(n.clamp(80.0, 1000.0)))
+}
+
+/// `hdr_bridge_fade`: `off` -> no fade, or `from-to` (also `from..to`, `from,to`) x the
+/// bridge's paper white, with `0 <= from < to <= 100`.
+fn parse_fade(s: &str) -> Option<Option<(f32, f32)>> {
+    let s = s.trim();
+    if matches!(s.to_ascii_lowercase().as_str(), "off" | "none" | "0") {
+        return Some(None);
+    }
+    let (lo, hi) = s
+        .split_once("..")
+        .or_else(|| s.split_once('-'))
+        .or_else(|| s.split_once(','))?;
+    let (lo, hi) = (parse_finite(lo)?, parse_finite(hi)?);
+    (lo >= 0.0 && hi > lo && hi <= 100.0).then_some(Some((lo, hi)))
 }
 
 pub(crate) fn parse_bool(s: &str) -> Option<bool> {
@@ -692,9 +748,15 @@ pub(crate) const INI_TEMPLATE: &str = "\
 
 # HDR10 (LARP_HDR=1)
 # hdr_bridge = off           # on: NR gets a tone mapped SDR copy of the PQ picture and only its change
-#                            # comes back (linear light, faded out from 1x to 2x paper white); off: as before
+#                            # comes back (in linear light); off: as before
 # hdr_bridge_curve = channel # maxrgb: the shoulder keeps the colour ratios (NR's saturation change
 #                            # is not amplified in bright areas); channel: per channel, as before
+# hdr_bridge_white = 180     # nits the SDR copy is built around (80..1000), or paper (LARP_HDR_PAPER_WHITE);
+#                            # 180 with knee 0.3 puts highlights about where the game's SDR picture has them
+# hdr_bridge_knee = 0.30     # 0.10..0.90 x that white: the tone map's shoulder starts here
+# hdr_bridge_fade = off      # off, or from-to x that white (e.g. 1-2): NR's change fades out over it,
+#                            # so brighter areas keep the game's own look
+#                            # (the first version: white = paper, knee = 0.75, fade = 1-2)
 
 # One-shot debug triggers (set to 1 and save to trigger once)
 # force_rebuild = 0
@@ -971,6 +1033,24 @@ pub(crate) fn changes(before: &Config, after: &Config) -> String {
         curve(before.hdr_bridge_max_rgb).into(),
         curve(after.hdr_bridge_max_rgb).into(),
     );
+    let white = |w: Option<f32>| w.map_or("paper".into(), |n| format!("{n:.0}"));
+    f(
+        "hdr_bridge_white",
+        white(before.hdr_bridge_white),
+        white(after.hdr_bridge_white),
+    );
+    f(
+        "hdr_bridge_knee",
+        format!("{:.2}", before.hdr_bridge_knee),
+        format!("{:.2}", after.hdr_bridge_knee),
+    );
+    let fade =
+        |f: Option<(f32, f32)>| f.map_or("off".into(), |(lo, hi)| format!("{lo:.2}-{hi:.2}"));
+    f(
+        "hdr_bridge_fade",
+        fade(before.hdr_bridge_fade),
+        fade(after.hdr_bridge_fade),
+    );
     out.join(", ")
 }
 
@@ -1120,6 +1200,60 @@ mod tests {
         assert!(on.eval_changed(&Config::default()));
         assert_eq!(on.build_key(), Config::default().build_key());
         assert!(INI_TEMPLATE.contains("# hdr_bridge_curve = channel"));
+    }
+
+    #[test]
+    fn hdr_bridge_shape_keys_parse_live_and_the_first_version_is_one_setting_away() {
+        let d = Config::default();
+        assert_eq!(
+            d.hdr_bridge_white,
+            Some(super::super::bridge::DEFAULT_PAPER_WHITE)
+        );
+        assert_eq!(d.hdr_bridge_fade, None);
+        let mut cfg = d.clone();
+        let (rebuild, _) = cfg.apply_ini_text(
+            "[dlss5]\nhdr_bridge_white = paper\nhdr_bridge_knee = 0.75\nhdr_bridge_fade = 1-2\n",
+        );
+        assert!(!rebuild, "no NGX rebuild: the bridge reads them each frame");
+        assert_eq!(cfg.hdr_bridge_white, None);
+        assert!((cfg.hdr_bridge_knee - 0.75).abs() < 1e-6);
+        assert_eq!(cfg.hdr_bridge_fade, Some((1.0, 2.0)));
+        assert_eq!(cfg.build_key(), d.build_key());
+        assert!(
+            cfg.eval_changed(&d),
+            "NR's input changed: reset its history"
+        );
+        assert_eq!(
+            changes(&d, &cfg),
+            "hdr_bridge_white 180 -> paper, hdr_bridge_knee 0.30 -> 0.75, hdr_bridge_fade off -> 1.00-2.00"
+        );
+        // The fade only changes what comes back, not NR's input.
+        let faded = Config {
+            hdr_bridge_fade: Some((2.0, 4.0)),
+            ..d.clone()
+        };
+        assert!(!faded.eval_changed(&d));
+        cfg.apply_ini_text(
+            "hdr_bridge_white = 5000\nhdr_bridge_knee = 0\nhdr_bridge_fade = 2..4\n",
+        );
+        assert_eq!(cfg.hdr_bridge_white, Some(1000.0));
+        assert!((cfg.hdr_bridge_knee - 0.1).abs() < 1e-6);
+        assert_eq!(cfg.hdr_bridge_fade, Some((2.0, 4.0)));
+        cfg.apply_ini_text(
+            "hdr_bridge_white = bright\nhdr_bridge_knee = x\nhdr_bridge_fade = 3-1\n",
+        );
+        assert_eq!(cfg.hdr_bridge_white, Some(1000.0), "unreadable: as it was");
+        assert!((cfg.hdr_bridge_knee - 0.1).abs() < 1e-6);
+        assert_eq!(cfg.hdr_bridge_fade, Some((2.0, 4.0)));
+        cfg.apply_ini_text("hdr_bridge_fade = off\n");
+        assert_eq!(cfg.hdr_bridge_fade, None);
+        for key in [
+            "hdr_bridge_white = 180",
+            "hdr_bridge_knee = 0.30",
+            "hdr_bridge_fade = off",
+        ] {
+            assert!(INI_TEMPLATE.contains(&format!("# {key}")), "{key}");
+        }
     }
 
     #[test]

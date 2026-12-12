@@ -3,22 +3,28 @@
 //! With HDR10 on, the title renders its picture itself in PQ / BT.2020
 //! (`R10G10B10A2_UNORM`), and NR would read those codes as SDR. The bridge
 //! (shader passes `PASS 2` / `PASS 3` in `shaders.rs`):
-//! - prep: PQ -> nits (BT.2020) -> BT.709 relative to paper white -> negatives
-//!   clamped -> [`tone`] (identity to [`KNEE`], invertible shoulder reaching 1
-//!   at the display's peak) -> gamma 2.2: the SDR picture NR already accepts;
+//! - prep: PQ -> nits (BT.2020) -> BT.709 relative to the bridge's paper white
+//!   -> negatives clamped -> [`tone`] (identity to the knee, invertible
+//!   shoulder reaching 1 at the display's peak) -> gamma 2.2: the SDR picture
+//!   NR already accepts;
 //! - resolve: `delta = k * (inv(NR) - inv(in_q))` in linear BT.709, where
 //!   `in_q` is the prep value recomputed and rounded as the NR surface stores
 //!   it and `inv` is [`tone_inv_soft`] (exact to [`SOFT_CAP`], its tangent
 //!   above, so NR brightening a pixel to SDR white does not bring it back at
-//!   the display's peak); faded to 0 between [`FADE_LO`] and [`FADE_HI`] times paper white
-//!   (highlights stay the title's: near white the inverse's slope would turn a
-//!   tiny NR change into tens of nits), converted to BT.2020 and added to the
-//!   *unclamped* original, so colours outside BT.709 are kept.
+//!   the display's peak; the tangent keeps any change within `3 - 2 x knee`
+//!   times that white), optionally faded to 0 over a range of that white
+//!   (`hdr_bridge_fade`), converted to BT.2020 and added to the *unclamped*
+//!   original, so colours outside BT.709 are kept.
+//!
+//! The bridge's paper white and knee ([`DEFAULT_PAPER_WHITE`], [`DEFAULT_KNEE`])
+//! put the HDR picture's highlights about where the game's own SDR picture
+//! has them, so NR gets sunlit areas with their contrast rather than squeezed
+//! next to SDR white (where it can add little and its change came back faded).
 //!
 //! This file is the Rust copy of the HLSL for the tests. Keep both in step:
 //! the constants below appear verbatim in `shaders.rs` `SOURCE`
-//! (test `hlsl_has_the_same_constants`); the knee, fade and white point reach
-//! the shader as root constants from [`Params`].
+//! (test `hlsl_has_the_same_constants`); the paper white, knee, fade and white
+//! point reach the shader as root constants from [`Params`].
 
 // Written as in ST 2084 and the HLSL copy in `shaders.rs`
 // (`hlsl_has_the_same_constants`), rather than rounded to f32.
@@ -31,12 +37,22 @@ pub(crate) const PQ_C2: f32 = 18.8515625;
 pub(crate) const PQ_C3: f32 = 18.6875;
 /// SDR encoding handed to NR (the same 2.2 `planes.rs` assumes for the interface).
 pub(crate) const SDR_GAMMA: f32 = 2.2;
-/// Linear (relative to paper white) below this: the tone map is the identity.
-pub(crate) const KNEE: f32 = 0.75;
-/// NR's change is applied in full up to this (max channel, x paper white) ...
-pub(crate) const FADE_LO: f32 = 1.0;
-/// ... and not at all from this up.
-pub(crate) const FADE_HI: f32 = 2.0;
+/// `hdr_bridge_white`: the HDR level NR's SDR copy is built around, in nits (not the
+/// interface's `LARP_HDR_PAPER_WHITE` unless set to `paper`). With [`DEFAULT_KNEE`], a fit of
+/// GTA VI's SDR picture against its HDR10 picture of the same daylight scene (percentiles of
+/// the brightest channel matched): 64 nits comes out at SDR code 0.62 (the game: 0.60), 260 at
+/// 0.88 (0.875) and 500 at 0.94 (0.945) on a 1,000-nit display (0.87 and 0.93 at 1,650 nits),
+/// where the first version (paper white 150, knee 0.75) gave 0.68, 0.98 and 0.99.
+pub(crate) const DEFAULT_PAPER_WHITE: f32 = 180.0;
+/// `hdr_bridge_knee`: linear (x the bridge's paper white) below this, the tone map is the identity.
+pub(crate) const DEFAULT_KNEE: f32 = 0.3;
+/// The knee is kept inside this range (the shoulder needs room above it, and below it the
+/// tangent's bound `3 - 2 x knee` grows).
+pub(crate) const KNEE_RANGE: (f32, f32) = (0.1, 0.9);
+/// The tone map reaches 1 no lower than this (x paper white), for displays reporting a low peak.
+pub(crate) const MIN_WHITE_REL: f32 = 2.5;
+/// `hdr_bridge_fade = off`: limits no pixel reaches, so the fade is 1 everywhere.
+const FADE_OFF: (f32, f32) = (1.0e30, 2.0e30);
 /// The resolve's inverse is exact up to this (x paper white) and follows its tangent above.
 pub(crate) const SOFT_CAP: f32 = 1.0;
 
@@ -58,10 +74,13 @@ pub(crate) const BT2020_TO_709: [[f32; 3]; 3] = [
 /// The bridge's root constants.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Params {
+    /// The bridge's paper white in nits: the HDR picture is divided by it before the tone map.
     pub paper_white: f32,
     /// Where the tone map reaches 1: the display's peak over paper white.
     pub white_rel: f32,
     pub knee: f32,
+    /// NR's change is applied in full up to `fade_lo` (max channel, x paper white) and not at
+    /// all from `fade_hi` up; with the fade off, both are out of reach.
     pub fade_lo: f32,
     pub fade_hi: f32,
     /// `hdr_bridge_curve = maxrgb`: the shoulder scales the three channels by the
@@ -70,18 +89,42 @@ pub(crate) struct Params {
 }
 
 impl Params {
-    /// `paper_white` and `max_nits` as `crate::hdr` gives them.
-    pub(crate) fn new(paper_white: f32, max_nits: f32) -> Self {
+    /// The bridge's paper white (nits), knee and fade (x that white, `None` for off), and the
+    /// display's `max_nits` as `crate::hdr` gives it. The first version was
+    /// `new(LARP_HDR_PAPER_WHITE, 0.75, Some((1.0, 2.0)), max_nits)`.
+    pub(crate) fn new(
+        paper_white: f32,
+        knee: f32,
+        fade: Option<(f32, f32)>,
+        max_nits: f32,
+    ) -> Self {
         let paper_white = paper_white.max(1.0);
+        let (fade_lo, fade_hi) = fade
+            .filter(|&(lo, hi)| lo >= 0.0 && hi > lo)
+            .unwrap_or(FADE_OFF);
+        let mut white_rel = (max_nits / paper_white).max(MIN_WHITE_REL);
+        if fade_hi < FADE_OFF.0 {
+            // A white point inside the fade would leave the shoulder no room.
+            white_rel = white_rel.max(fade_hi * 1.25);
+        }
         Self {
             paper_white,
-            // A white point inside the fade would leave the shoulder no room.
-            white_rel: (max_nits / paper_white).max(FADE_HI * 1.25),
-            knee: KNEE,
-            fade_lo: FADE_LO,
-            fade_hi: FADE_HI,
+            white_rel,
+            knee: knee.clamp(KNEE_RANGE.0, KNEE_RANGE.1),
+            fade_lo,
+            fade_hi,
             max_rgb: false,
         }
+    }
+
+    pub(crate) fn fade_on(&self) -> bool {
+        self.fade_hi < FADE_OFF.0
+    }
+
+    /// The most NR can move a channel (x paper white): from black to SDR white through
+    /// [`tone_inv_soft`], at most `3 - 2 x knee`.
+    pub(crate) fn max_change(&self) -> f32 {
+        tone_inv_soft(1.0, self)
     }
 }
 
@@ -140,7 +183,7 @@ fn tone_slope(x: f32, p: &Params) -> f32 {
 /// [`tone_inv`] up to `tone(SOFT_CAP)`, its tangent line there above. Near SDR white the exact
 /// inverse climbs to `white_rel`, so NR brightening a pixel toward white would come back at up
 /// to the display's peak. The line is under the exact inverse (which is convex), increasing,
-/// and reaches at most 1.5 x paper white at SDR white with the knee at 0.75.
+/// and reaches at most `3 - 2 x knee` times paper white at SDR white (1.5 with the knee at 0.75).
 pub(crate) fn tone_inv_soft(y: f32, p: &Params) -> f32 {
     let yc = tone(SOFT_CAP, p);
     if y <= yc {
@@ -244,9 +287,19 @@ pub(crate) fn resolve(orig: [f32; 3], nr: [f32; 3], k: f32, rgba8: bool, p: &Par
 mod tests {
     use super::*;
 
-    /// The user's setup: paper white 203, an OLED of about 1000 nits.
-    fn params() -> Params {
-        Params::new(203.0, 1000.0)
+    /// The first version (`LARP_HDR_PAPER_WHITE`, knee 0.75, fade 1-2x), as in the user's
+    /// setup then: paper white 203, an OLED of about 1000 nits.
+    fn first(paper_white: f32, max_nits: f32) -> Params {
+        Params::new(paper_white, 0.75, Some((1.0, 2.0)), max_nits)
+    }
+
+    fn defaults(max_nits: f32) -> Params {
+        Params::new(DEFAULT_PAPER_WHITE, DEFAULT_KNEE, None, max_nits)
+    }
+
+    /// The first version's shape and the defaults, for what holds for any.
+    fn shapes(max_nits: f32) -> [Params; 2] {
+        [first(203.0, max_nits), defaults(max_nits)]
     }
 
     fn pq_inputs() -> Vec<[f32; 3]> {
@@ -302,115 +355,141 @@ mod tests {
 
     #[test]
     fn hdr_bridge_tone_map_round_trip() {
-        let p = params();
-        assert!((tone(p.white_rel, &p) - 1.0).abs() < 1e-6);
-        assert_eq!(tone(0.5, &p), 0.5);
-        let mut worst = 0.0f32;
-        let mut last = -1.0;
-        for i in 0..=10000 {
-            let x = p.white_rel * i as f32 / 10000.0;
-            let y = tone(x, &p);
-            assert!(y > last || x == 0.0, "tone map not increasing at {x}");
-            last = y;
-            worst = worst.max((tone_inv(y, &p) - x).abs() / x.max(1.0));
-        }
-        assert!(worst < 2e-4, "tone map round trip relative error {worst}");
-        // Continuous at the knee.
-        assert!((tone(KNEE + 1e-4, &p) - (KNEE + 1e-4)).abs() < 1e-5);
-        // Whole chain: PQ -> SDR -> back through the exact inverse, inside the display range.
-        for i in 0..=100 {
-            let n = p.paper_white * p.white_rel * i as f32 / 100.0;
-            let s = sdr_from_pq([nits_to_pq(n); 3], &p)[0];
-            let back = tone_inv(s.powf(SDR_GAMMA), &p) * p.paper_white;
+        for p in shapes(1000.0) {
+            assert!((tone(p.white_rel, &p) - 1.0).abs() < 1e-6);
+            assert_eq!(tone(0.9 * p.knee, &p), 0.9 * p.knee);
+            let mut worst = 0.0f32;
+            let mut last = -1.0;
+            for i in 0..=10000 {
+                let x = p.white_rel * i as f32 / 10000.0;
+                let y = tone(x, &p);
+                assert!(y > last || x == 0.0, "tone map not increasing at {x}");
+                last = y;
+                worst = worst.max((tone_inv(y, &p) - x).abs() / x.max(1.0));
+            }
             assert!(
-                (back - n).abs() <= 0.002 * n.max(1.0),
-                "{n} nits came back as {back}"
+                worst < 2e-4,
+                "knee {}: tone map round trip relative error {worst}",
+                p.knee
             );
+            // Continuous at the knee.
+            assert!((tone(p.knee + 1e-4, &p) - (p.knee + 1e-4)).abs() < 1e-5);
+            // Whole chain: PQ -> SDR -> back through the exact inverse, inside the display range.
+            for i in 0..=100 {
+                let n = p.paper_white * p.white_rel * i as f32 / 100.0;
+                let s = sdr_from_pq([nits_to_pq(n); 3], &p)[0];
+                let back = tone_inv(s.powf(SDR_GAMMA), &p) * p.paper_white;
+                assert!(
+                    (back - n).abs() <= 0.002 * n.max(1.0),
+                    "knee {}: {n} nits came back as {back}",
+                    p.knee
+                );
+            }
         }
     }
 
     /// The resolve's inverse: exact up to `tone(SOFT_CAP)`, then increasing, never above the
-    /// exact inverse, and bounded at SDR white, for every white point.
+    /// exact inverse, and bounded at SDR white by `3 - 2 x knee`, for every white point.
     #[test]
     fn hdr_bridge_soft_inverse_is_bounded_and_increasing() {
         for max_nits in [200.0, 450.0, 1000.0, 4000.0, 10000.0] {
-            let p = Params::new(203.0, max_nits);
-            let yc = tone(SOFT_CAP, &p);
-            let mut last = -1.0;
-            for i in 0..=10000 {
-                let y = i as f32 / 10000.0;
-                let x = tone_inv_soft(y, &p);
-                assert!(x >= last, "max {max_nits}: not increasing at {y}");
-                last = x;
-                assert!(
-                    x <= tone_inv(y, &p) + 1e-5,
-                    "max {max_nits}: above the exact inverse at {y}"
-                );
-                if y <= yc {
-                    assert_eq!(x, tone_inv(y, &p));
+            let lowest_knee = Params::new(203.0, KNEE_RANGE.0, None, max_nits);
+            for p in [first(203.0, max_nits), defaults(max_nits), lowest_knee] {
+                let yc = tone(SOFT_CAP, &p);
+                let mut last = -1.0;
+                for i in 0..=10000 {
+                    let y = i as f32 / 10000.0;
+                    let x = tone_inv_soft(y, &p);
+                    assert!(x >= last, "max {max_nits}: not increasing at {y}");
+                    last = x;
+                    assert!(
+                        x <= tone_inv(y, &p) + 1e-5,
+                        "max {max_nits}: above the exact inverse at {y}"
+                    );
+                    if y <= yc {
+                        assert_eq!(x, tone_inv(y, &p));
+                    }
                 }
+                assert!(
+                    last <= 3.0 - 2.0 * p.knee + 1e-5,
+                    "max {max_nits} knee {}: SDR white comes back as {last} x paper white",
+                    p.knee
+                );
+                assert_eq!(last, p.max_change());
+                // No step at the cap.
+                assert!((tone_inv_soft(yc + 1e-4, &p) - tone_inv(yc + 1e-4, &p)).abs() < 1e-3);
             }
-            assert!(
-                last <= 1.5,
-                "max {max_nits}: SDR white comes back as {last} x paper white"
-            );
-            // No step at the cap.
-            assert!((tone_inv_soft(yc + 1e-4, &p) - tone_inv(yc + 1e-4, &p)).abs() < 1e-3);
+            assert!(first(203.0, max_nits).max_change() <= 1.5);
         }
     }
 
-    /// NR brightening a pixel below the fade all the way to SDR white brings it to at most
-    /// 1.5 x paper white from paper white down, and not past the fade's end above (the exact
-    /// inverse gave `white_rel`, the display's peak).
+    /// NR brightening a pixel all the way to SDR white brings it to at most `max_change` x
+    /// paper white from paper white down, not past the fade's end inside the fade, and by at
+    /// most `max_change - 1` above without the fade (the exact inverse gave `white_rel`, the
+    /// display's peak).
     #[test]
     fn hdr_bridge_nr_push_to_white_stays_bounded() {
         for (max_nits, max_rgb) in [450.0, 1000.0, 3200.0]
             .into_iter()
             .flat_map(|m| [(m, false), (m, true)])
         {
-            let p = Params {
-                max_rgb,
-                ..Params::new(203.0, max_nits)
-            };
-            for i in 0..=200 {
-                let n = p.paper_white * p.fade_hi * i as f32 / 200.0;
-                let orig = [nits_to_pq(n); 3];
-                let out = pq_to_nits(resolve(orig, [1.0; 3], 1.0, false, &p)[1]) / p.paper_white;
-                let was = n / p.paper_white;
-                let limit = if was <= SOFT_CAP { 1.5 } else { p.fade_hi };
-                assert!(
-                    out <= limit + 2e-3,
-                    "max {max_nits} max_rgb {max_rgb}: {was} x paper white came back as {out}"
-                );
+            for shape in shapes(max_nits) {
+                let p = Params { max_rgb, ..shape };
+                for i in 0..=200 {
+                    let n = p.paper_white * p.white_rel * i as f32 / 200.0;
+                    let orig = [nits_to_pq(n); 3];
+                    let out =
+                        pq_to_nits(resolve(orig, [1.0; 3], 1.0, false, &p)[1]) / p.paper_white;
+                    let was = n / p.paper_white;
+                    let limit = if was <= SOFT_CAP {
+                        p.max_change()
+                    } else if p.fade_on() {
+                        p.fade_hi.max(was)
+                    } else {
+                        was + p.max_change() - SOFT_CAP
+                    };
+                    assert!(
+                        out <= limit + 2e-3,
+                        "max {max_nits} knee {} max_rgb {max_rgb}: {was} x paper white came back as {out}",
+                        p.knee
+                    );
+                }
             }
         }
     }
 
-    /// With `direct`, NR moves each BT.2020 channel by at most 1.5 x paper white, for coloured
-    /// pixels and NR outputs too, and for very high white points: a laptop panel reporting
-    /// 52,800 nits at paper white 150 gives `white_rel` 352.
+    /// With `direct`, NR moves each BT.2020 channel by at most `max_change` x paper white
+    /// (1.5 for the first version, under 2.4 with the defaults), for coloured pixels and NR
+    /// outputs too, and for very high white points: a laptop panel reporting 52,800 nits at
+    /// paper white 150 gives `white_rel` 352.
     #[test]
     fn hdr_bridge_nr_change_per_channel_is_bounded() {
         let nr_outputs: Vec<[f32; 3]> = (0..27)
             .map(|i: u8| [i % 3, i / 3 % 3, i / 9].map(|c| f32::from(c) / 2.0))
             .collect();
         for (paper_white, max_nits) in [(203.0, 1000.0), (150.0, 10000.0), (150.0, 52800.0)] {
-            for max_rgb in [false, true] {
-                let p = Params {
-                    max_rgb,
-                    ..Params::new(paper_white, max_nits)
-                };
-                for orig in pq_inputs() {
-                    for &nr in &nr_outputs {
-                        let out = resolve(orig, nr, 1.0, false, &p);
-                        for c in 0..3 {
-                            let moved =
-                                (pq_to_nits(out[c]) - pq_to_nits(orig[c])).abs() / p.paper_white;
-                            assert!(
-                                moved <= 1.5 + 1e-3,
-                                "white_rel {} max_rgb {max_rgb}: {orig:?} with NR {nr:?} moved channel {c} by {moved} x paper white",
-                                p.white_rel
-                            );
+            for (knee, fade) in [(0.75, Some((1.0, 2.0))), (DEFAULT_KNEE, None)] {
+                for max_rgb in [false, true] {
+                    let p = Params {
+                        max_rgb,
+                        ..Params::new(paper_white, knee, fade, max_nits)
+                    };
+                    let limit = p.max_change();
+                    assert!(limit <= 3.0 - 2.0 * knee + 1e-5);
+                    for orig in pq_inputs() {
+                        for &nr in &nr_outputs {
+                            let out = resolve(orig, nr, 1.0, false, &p);
+                            for c in 0..3 {
+                                let was = pq_to_nits(orig[c]);
+                                let moved = (pq_to_nits(out[c]) - was).abs() / p.paper_white;
+                                // f32 PQ round trips lose up to about 1e-4 of the level near 10,000 nits.
+                                let tol = 1e-3 + 1e-4 * was / p.paper_white;
+                                assert!(
+                                    moved <= limit + tol,
+                                    "white_rel {} knee {knee} max_rgb {max_rgb}: {orig:?} with NR {nr:?} moved channel {c} by {moved} x paper white",
+                                    p.white_rel
+                                );
+                            }
                         }
                     }
                 }
@@ -422,19 +501,20 @@ mod tests {
     /// above paper white and outside BT.709 too, for both NR surface formats and any gain.
     #[test]
     fn hdr_bridge_identity_nr_is_exact() {
-        for p in [
-            params(),
-            Params {
-                max_rgb: true,
-                ..params()
-            },
-        ] {
+        for p in shapes(1000.0)
+            .into_iter()
+            .flat_map(|p| [p, Params { max_rgb: true, ..p }])
+        {
             for rgba8 in [false, true] {
                 for k in [1.0, 2.0, 5.0] {
                     for orig in pq_inputs() {
                         let nr = sdr_from_pq(orig, &p).map(|c| as_nr_surface(c, rgba8));
                         let out = resolve(orig, nr, k, rgba8, &p);
-                        assert_eq!(out, orig, "max_rgb {} rgba8 {rgba8} k {k}", p.max_rgb);
+                        assert_eq!(
+                            out, orig,
+                            "knee {} max_rgb {} rgba8 {rgba8} k {k}",
+                            p.knee, p.max_rgb
+                        );
                     }
                 }
             }
@@ -442,61 +522,108 @@ mod tests {
     }
 
     /// One 8-bit step of NR's output moves the HDR picture by little, wherever it is
-    /// (the fade keeps the steep part of the inverse out), and not at all above the fade.
+    /// (the tangent above `SOFT_CAP` keeps the steep part of the inverse out), and not at all
+    /// above the fade when there is one.
     #[test]
     fn hdr_bridge_small_nr_change_stays_small() {
         for (max_nits, max_rgb) in [450.0, 600.0, 1000.0, 1500.0, 4000.0]
             .into_iter()
             .flat_map(|m| [(m, false), (m, true)])
         {
-            let p = Params {
-                max_rgb,
-                ..Params::new(203.0, max_nits)
-            };
-            let mut worst = 0.0f32;
-            for i in 0..=2000 {
-                let n = p.paper_white * p.white_rel * i as f32 / 2000.0;
-                let orig = [nits_to_pq(n); 3];
-                let in_q = sdr_from_pq(orig, &p).map(|c| as_nr_surface(c, false));
-                for step in [1.0 / 255.0, -1.0 / 255.0] {
-                    let nr = in_q.map(|c| (c + step).clamp(0.0, 1.0));
-                    let out = resolve(orig, nr, 1.0, false, &p);
-                    let moved = (pq_to_nits(out[1]) - pq_to_nits(orig[1])).abs() / p.paper_white;
-                    worst = worst.max(moved);
-                    if n > p.paper_white * FADE_HI * 1.001 {
-                        assert_eq!(out, orig, "{n} nits is above the fade");
+            for shape in shapes(max_nits) {
+                let p = Params { max_rgb, ..shape };
+                let mut worst = 0.0f32;
+                for i in 0..=2000 {
+                    let n = p.paper_white * p.white_rel * i as f32 / 2000.0;
+                    let orig = [nits_to_pq(n); 3];
+                    let in_q = sdr_from_pq(orig, &p).map(|c| as_nr_surface(c, false));
+                    for step in [1.0 / 255.0, -1.0 / 255.0] {
+                        let nr = in_q.map(|c| (c + step).clamp(0.0, 1.0));
+                        let out = resolve(orig, nr, 1.0, false, &p);
+                        let moved =
+                            (pq_to_nits(out[1]) - pq_to_nits(orig[1])).abs() / p.paper_white;
+                        worst = worst.max(moved);
+                        if p.fade_on() && n > p.paper_white * p.fade_hi * 1.001 {
+                            assert_eq!(out, orig, "{n} nits is above the fade");
+                        }
                     }
                 }
+                assert!(
+                    worst < 0.1,
+                    "max {max_nits} knee {}: one step moved {worst} x paper white",
+                    p.knee
+                );
             }
-            assert!(
-                worst < 0.1,
-                "max {max_nits}: one step moved {worst} x paper white"
-            );
         }
     }
 
-    /// Below paper white NR's change comes through as in SDR, scaled by the gain.
+    /// Below the knee NR's change comes through as in SDR, scaled by the gain.
     #[test]
-    fn hdr_bridge_change_below_paper_white_follows_nr() {
-        let p = params();
-        let orig = [nits_to_pq(0.3 * p.paper_white); 3];
-        let in_q = sdr_from_pq(orig, &p).map(|c| as_nr_surface(c, false));
-        let nr = in_q.map(|c| c - 0.05);
-        let rel = |out: [f32; 3]| pq_to_nits(out[1]) / p.paper_white;
-        let one = rel(resolve(orig, nr, 1.0, false, &p));
-        let two = rel(resolve(orig, nr, 2.0, false, &p));
-        let want = rel_from_sdr(nr[1], &p);
-        assert!((one - want).abs() < 2e-3, "{one} vs {want}");
-        assert!(
-            ((0.3 - two) - 2.0 * (0.3 - one)).abs() < 2e-3,
-            "gain 2: {two}"
-        );
-        // A darker NR gives a darker picture, never a brighter one.
-        assert!(one < 0.3 && two < one);
+    fn hdr_bridge_change_below_the_knee_follows_nr() {
+        for p in shapes(1000.0) {
+            let was = 0.25;
+            let orig = [nits_to_pq(was * p.paper_white); 3];
+            let in_q = sdr_from_pq(orig, &p).map(|c| as_nr_surface(c, false));
+            let nr = in_q.map(|c| c - 0.05);
+            let rel = |out: [f32; 3]| pq_to_nits(out[1]) / p.paper_white;
+            let one = rel(resolve(orig, nr, 1.0, false, &p));
+            let two = rel(resolve(orig, nr, 2.0, false, &p));
+            let want = rel_from_sdr(nr[1], &p);
+            assert!(
+                (one - want).abs() < 2e-3,
+                "knee {}: {one} vs {want}",
+                p.knee
+            );
+            assert!(
+                ((was - two) - 2.0 * (was - one)).abs() < 2e-3,
+                "knee {}: gain 2: {two}",
+                p.knee
+            );
+            // A darker NR gives a darker picture, never a brighter one.
+            assert!(one < was && two < one);
+        }
+    }
+
+    /// With the defaults, NR gets sunlit areas with their contrast: the stop from 300 to 600
+    /// nits spans at least 3x the SDR codes the first version gave it (at paper white 150),
+    /// and 600 nits stays clear of SDR white.
+    #[test]
+    fn hdr_bridge_defaults_keep_highlight_contrast_for_nr() {
+        let code = |p: &Params, n: f32| sdr_from_pq([nits_to_pq(n); 3], p)[1];
+        let span = |p: &Params| code(p, 600.0) - code(p, 300.0);
+        for max_nits in [1000.0, 1650.0, 4000.0] {
+            let (new, old) = (defaults(max_nits), first(150.0, max_nits));
+            assert!(
+                span(&new) > 3.0 * span(&old),
+                "max {max_nits}: 300-600 nits spans {} (first version {})",
+                span(&new),
+                span(&old)
+            );
+            assert!(code(&new, 600.0) < 0.97, "max {max_nits}");
+        }
+    }
+
+    /// A highlight past the first version's fade (500 nits) takes NR's change, bounded; with
+    /// that fade it was left as it was.
+    #[test]
+    fn hdr_bridge_highlights_take_nrs_change() {
+        let orig = [nits_to_pq(500.0); 3];
+        for p in [defaults(1000.0), first(150.0, 1000.0), first(203.0, 1000.0)] {
+            let in_q = sdr_from_pq(orig, &p).map(|c| as_nr_surface(c, false));
+            let darker = resolve(orig, in_q.map(|c| c - 0.02), 1.0, false, &p);
+            let brighter = resolve(orig, in_q.map(|c| c + 0.02), 1.0, false, &p);
+            if p.fade_on() {
+                assert_eq!((darker, brighter), (orig, orig), "first version: faded");
+                continue;
+            }
+            let (d, b) = (pq_to_nits(darker[1]), pq_to_nits(brighter[1]));
+            assert!(d < 485.0 && d > 400.0, "NR 0.02 darker: {d} nits");
+            assert!(b > 515.0 && b < 600.0, "NR 0.02 brighter: {b} nits");
+        }
     }
 
     /// NR's saturation change, as it made it in SDR, against what reaches the HDR picture.
-    /// Bright skin (largest channel 0.8-0.95x paper white, inside the shoulder, before the fade).
+    /// Bright skin (largest channel 0.8-0.95x paper white, inside the shoulder, before any fade).
     fn saturation_gain(p: &Params, scale: f32) -> f32 {
         let sat = |c: [f32; 3]| {
             (c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])) / c[0].max(c[1]).max(c[2])
@@ -514,17 +641,29 @@ mod tests {
 
     #[test]
     fn hdr_bridge_max_rgb_keeps_nr_saturation_change() {
-        let p = Params::new(203.0, 450.0);
-        for scale in [0.8, 0.9, 0.95] {
-            let g = saturation_gain(&Params { max_rgb: true, ..p }, scale);
-            assert!(
-                (g - 1.0).abs() < 0.05,
-                "max_rgb at {scale}: NR's saturation change x{g}"
-            );
+        for p in [first(203.0, 450.0), defaults(450.0), defaults(1650.0)] {
+            for scale in [0.8, 0.9, 0.95] {
+                let g = saturation_gain(&Params { max_rgb: true, ..p }, scale);
+                assert!(
+                    (g - 1.0).abs() < 0.05,
+                    "knee {} max_rgb at {scale}: NR's saturation change x{g}",
+                    p.knee
+                );
+            }
         }
-        // The per-channel shoulder is what amplifies it (the cause of the oversaturated picture).
-        let g = saturation_gain(&p, 0.9);
-        assert!(g > 1.3, "per channel at 0.9: x{g}");
+        // The per-channel shoulder is what amplifies it (the cause of the oversaturated picture)...
+        let g = saturation_gain(&first(203.0, 450.0), 0.9);
+        assert!(g > 1.3, "first version per channel at 0.9: x{g}");
+        // ...much less with the defaults' lower, longer shoulder.
+        for max_nits in [450.0, 1650.0] {
+            for scale in [0.5, 0.8, 0.9, 1.0, 1.5, 2.0] {
+                let g = saturation_gain(&defaults(max_nits), scale);
+                assert!(
+                    g < 1.2,
+                    "defaults ({max_nits}) per channel at {scale}: x{g}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -537,9 +676,15 @@ mod tests {
 
     #[test]
     fn hdr_bridge_white_point_leaves_room_for_the_fade() {
-        let p = Params::new(203.0, 200.0);
-        assert!(p.white_rel > FADE_HI);
-        assert!((Params::new(203.0, 1015.0).white_rel - 5.0).abs() < 1e-5);
+        let p = first(203.0, 200.0);
+        assert!(p.white_rel > p.fade_hi);
+        assert!((first(203.0, 1015.0).white_rel - 5.0).abs() < 1e-5);
+        // Without a fade, a display reporting a low peak still leaves the shoulder room.
+        assert_eq!(defaults(200.0).white_rel, MIN_WHITE_REL);
+        // A fade the wrong way round, or the knee out of range, falls back to safe values.
+        let odd = Params::new(180.0, 2.0, Some((2.0, 1.0)), 1000.0);
+        assert!(!odd.fade_on());
+        assert_eq!(odd.knee, KNEE_RANGE.1);
     }
 
     #[test]
