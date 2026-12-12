@@ -12,6 +12,7 @@ export type Language =
   | 'ru'
   | 'it'
   | 'pl'
+  | 'lt'
   | 'tr'
   | 'ko'
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Console'

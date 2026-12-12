@@ -44,6 +44,7 @@ export default {
   "Apply recommended settings": "Zastosuj zalecane ustawienia",
   "Applying…": "Stosowanie…",
   "Arabic": "Arabski",
+  "Lithuanian": "Litewski",
   "Async Compute Queue": "Kolejka obliczeń asynchronicznych",
   "Asynchronous compute": "Obliczenia asynchroniczne",
   "Auto": "Auto",

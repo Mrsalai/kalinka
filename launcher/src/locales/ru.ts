@@ -62,6 +62,7 @@ export default {
   "Applying NVIDIA shader profile (UAC prompt)…": "Применяется профиль шейдеров NVIDIA. Может появиться запрос UAC…",
   "Applying…": "Применение…",
   "Arabic": "Арабский",
+  "Lithuanian": "Литовский",
   "Async Compute Queue": "Асинхронная очередь вычислений",
   "Asynchronous compute": "Асинхронные вычисления",
   "Auto": "Авто",
