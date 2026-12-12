@@ -27,8 +27,7 @@ impl Asm {
     fn l(&mut self, l: &'static str) -> &mut Self { self.labels.push((l, self.c.len())); self }
     /// disp32 to `rva` for an instruction that has one imm8 after the displacement
     fn to_imm(&mut self, rva: usize) -> &mut Self { let n = self.at + self.c.len() + 5; self.c.extend(rel(rva, n)); self }
-    /// cmp byte [rip+rva], 0
-    fn cmp0(&mut self, rva: usize) -> &mut Self { self.b("803d"); let n = self.at + self.c.len() + 5; self.c.extend(rel(rva, n)); self.b("00") }
+    #[cfg(test)]
     fn rva(&self, l: &str) -> usize { self.at + self.labels.iter().find(|x| x.0 == l).unwrap().1 }
     fn resolve(&mut self) {
         for (p, l) in std::mem::take(&mut self.fix) {
@@ -163,45 +162,45 @@ fn loading_foreground_dispatch_hook(a:&mut Asm,at:usize,list:&mut Vec<Patch>,fac
     a.b("8b05").to(at+216).b("413b02").j("0f85","fg_color_done");
     a.b("3b05").to(at+208).j("0f85","fg_color_done");
     a.b("498b4620483b05").to(at+80).j("0f85","fg_color_done");
-        if !factor.is_finite() || factor<=0.0 || factor>=1.0 {return None}
-        a.b("41f6450b02").j("0f85","fg_color_done"); // 2D only
-        // AK logs: root=[0.15,0,0,0;0,0.15,0,-1080] at 7680x2160.
-        // Apply the affine in that buffer coordinate space. Scaling the
-        // already-cropped screen matrix requires conjugating the root origin.
-        let (w,h)=buffer;
-        let (gap_x,fit_y,_)=loading_anchor_offsets(w,h,factor)?;
-        if stretch_background {a.j("4c8d1d","fg_bg_table").b("4d39da").j("0f83","fg_background");}
-        // Save low lanes with legacy SSE (upper lanes unchanged). Original
-        // RSP+110 matrix is now +150; include the translation lanes +15c/+16c.
-        a.b("4883ec200f1104240f114c2410");
+    if !factor.is_finite() || factor<=0.0 || factor>=1.0 {return None}
+    a.b("41f6450b02").j("0f85","fg_color_done"); // 2D only
+    // AK logs: root=[0.15,0,0,0;0,0.15,0,-1080] at 7680x2160.
+    // Apply the affine in that buffer coordinate space. Scaling the
+    // already-cropped screen matrix requires conjugating the root origin.
+    let (w,h)=buffer;
+    let (gap_x,fit_y,_)=loading_anchor_offsets(w,h,factor)?;
+    if stretch_background {a.j("4c8d1d","fg_bg_table").b("4d39da").j("0f83","fg_background");}
+    // Save low lanes with legacy SSE (upper lanes unchanged). Original
+    // RSP+110 matrix is now +150; include the translation lanes +15c/+16c.
+    a.b("4883ec200f1104240f114c2410");
+    a.b("b8").d(factor.to_bits()).b("660f6ec8");
+    for off in [0x150u32,0x154,0x15c,0x160,0x164,0x16c] {
+        a.b("f30f108424").d(off).b("f30f59c1f30f118424").d(off);
+    }
+    // Fit height exactly fills the visible rectangle; center and bottom
+    // anchors therefore have the same vertical stage origin.
+    a.b("b8").d(fit_y.to_bits()).b("660f6ec8f30f108424").d(0x16c).b("f30f58c1f30f118424").d(0x16c);
+    a.b("418b02");
+    for hash in FG_LEFT_BOTTOM {a.b("3d").d(hash).j("0f84","fg_fit_restore");}
+    for hash in FG_RIGHT_BOTTOM {a.b("3d").d(hash).j("0f84","fg_right_anchor");}
+    a.b("b8").d((gap_x*0.5).to_bits()).j("e9","fg_add_x");
+    a.l("fg_right_anchor").b("b8").d(gap_x.to_bits());
+    a.l("fg_add_x").b("660f6ec8f30f108424").d(0x15c).b("f30f58c1f30f118424").d(0x15c);
+    a.l("fg_fit_restore");
+    a.b("0f1004240f104c24104883c420");
+    a.b("83cb40").j("e9","fg_color_done");
+    if stretch_background {
+        // Apply identical screen-space Y affine to all matched background
+        // shapes. Preserve X row, individual parallax and Cxform.
+        a.l("fg_background").b("4883ec200f1104240f114c2410");
         a.b("b8").d(factor.to_bits()).b("660f6ec8");
-        for off in [0x150u32,0x154,0x15c,0x160,0x164,0x16c] {
+        for off in [0x160u32,0x164,0x16c] {
             a.b("f30f108424").d(off).b("f30f59c1f30f118424").d(off);
         }
-        // Fit height exactly fills the visible rectangle; center and bottom
-        // anchors therefore have the same vertical stage origin.
         a.b("b8").d(fit_y.to_bits()).b("660f6ec8f30f108424").d(0x16c).b("f30f58c1f30f118424").d(0x16c);
-        a.b("418b02");
-        for hash in FG_LEFT_BOTTOM {a.b("3d").d(hash).j("0f84","fg_fit_restore");}
-        for hash in FG_RIGHT_BOTTOM {a.b("3d").d(hash).j("0f84","fg_right_anchor");}
-        a.b("b8").d((gap_x*0.5).to_bits()).j("e9","fg_add_x");
-        a.l("fg_right_anchor").b("b8").d(gap_x.to_bits());
-        a.l("fg_add_x").b("660f6ec8f30f108424").d(0x15c).b("f30f58c1f30f118424").d(0x15c);
-        a.l("fg_fit_restore");
         a.b("0f1004240f104c24104883c420");
-        a.b("83cb40").j("e9","fg_color_done");
-        if stretch_background {
-            // Apply identical screen-space Y affine to all matched background
-            // shapes. Preserve X row, individual parallax and Cxform.
-            a.l("fg_background").b("4883ec200f1104240f114c2410");
-            a.b("b8").d(factor.to_bits()).b("660f6ec8");
-            for off in [0x160u32,0x164,0x16c] {
-                a.b("f30f108424").d(off).b("f30f59c1f30f118424").d(off);
-            }
-            a.b("b8").d(fit_y.to_bits()).b("660f6ec8f30f108424").d(0x16c).b("f30f58c1f30f118424").d(0x16c);
-            a.b("0f1004240f104c24104883c420");
-            a.b("83cb40");
-        }
+        a.b("83cb40");
+    }
     a.l("fg_color_done").b("415b415a589d");
     a.b("498b07488d0d").to(0x5182060);
     let original=hex(ART_COLOR_ORIGINAL);
@@ -228,13 +227,15 @@ pub fn loading_release_patches(list:&mut Vec<Patch>,at:usize,(w,h,_,_,_,_):Start
     loading_anchor_offsets(w,h,factor)?;
     let dims=(w,h,w,0,h,0);
     if at.checked_add(LOADING_MEM)? > i32::MAX as usize {return None}
+    let mut candidate=list.clone();
     let mut a=Asm{at:at+0x100,c:vec![],labels:vec![],fix:vec![]};
-    loading_movie_entry(list,&mut a,at,SETVP,hex("56574883ec68"),true,dims)?;
-    loading_movie_entry(list,&mut a,at,HUD_UPDATE,hex("5657534883ec30"),false,dims)?;
-    loading_foreground_dispatch_hook(&mut a,at,list,factor,(w,h),stretch)?;
+    loading_movie_entry(&mut candidate,&mut a,at,SETVP,hex("56574883ec68"),true,dims)?;
+    loading_movie_entry(&mut candidate,&mut a,at,HUD_UPDATE,hex("5657534883ec30"),false,dims)?;
+    loading_foreground_dispatch_hook(&mut a,at,&mut candidate,factor,(w,h),stretch)?;
     a.resolve();
     if a.c.len()+0x100>LOADING_MEM{return None}
-    list.insert(0,(a.at,vec![0;a.c.len()],a.c));
+    candidate.insert(0,(a.at,vec![0;a.c.len()],a.c));
+    *list=candidate;
     Some(())
 }
 /// Safety: the aligned allocation and mapped title must remain live for this worker.
