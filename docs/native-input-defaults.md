@@ -262,7 +262,7 @@ The bench press, pull-ups, squats, deadlifts and kettlebell. A controller holds 
 - **Below the anchor is a trigger's travel.** The first half of the way down lowers the weight under control; further down the triggers ease off, and at the bottom (120 counts) they are let go: the weight drops on the player and costs stamina, as when a controller lets both triggers go. A slammed mouse drops it; a slow, short move lowers it.
 - The mouse counts past the anchor stop at 120 either way (`Tuning::reach` in `native_gym.rs`), so crossing back is always a short move.
 - An upright pink meter right of the player, in the style of the game's own meters, shows the mouse's place: the thin line across its middle is the anchor, the fill goes up from it while lifting and down while lowering.
-- The left mouse button does nothing during a set. The depth reaches the game as the virtual pad's analog triggers, since the game reads native input's mouse-button sources as all or nothing.
+- **Left mouse is the tap** (a controller's A, Space by default): spammed on the bike and treadmill to keep the meter in its zone, and the push harder on the weights, so a set plays one-handed on the mouse. Space still works. It is pressed as the virtual pad's A only while a set is up, not bound to the action: the game uses the same action for every scene's A button, and a binding put the left mouse on all of their prompts. During a set the left mouse reaches nothing else. The depth reaches the game as the virtual pad's analog triggers, since the game reads native input's mouse-button sources as all or nothing.
 
 ---
 

@@ -225,6 +225,19 @@ pub(crate) fn horn() -> bool {
     HORN.load(Relaxed)
 }
 
+/// The home gym's tap (`apps/larp` `native_gym`): the left mouse held in a set, the pretend pad's A. The set's
+/// `INPUT_SCRIPT_RDOWN` (the cardio machines' spammed press, the weights' push harder) is every script's A, so it
+/// gets no binding of its own: a line for it put the left mouse on every script's prompt, where it did nothing.
+static GYM_TAP: AtomicBool = AtomicBool::new(false);
+
+pub fn set_gym_tap(held: bool) {
+    GYM_TAP.store(held, Relaxed);
+}
+
+pub(crate) fn gym_tap() -> bool {
+    GYM_TAP.load(Relaxed)
+}
+
 /// A controller's buttons (GameInput bits) and its left and right triggers.
 static PAD_BUTTONS: [std::sync::atomic::AtomicU32; 3] =
     [const { std::sync::atomic::AtomicU32::new(0) }; 3];

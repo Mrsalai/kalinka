@@ -25,8 +25,9 @@
 //! single floor for every place below let a slammed mouse lower the weight gently: a perfect set every
 //! time (live, 2026-12-12).
 //! Released, the triggers go to 0 (the set ends, as letting both triggers go does). The left mouse
-//! button never reaches the game while a gym set is up (its other bindings knocked the player out of the
-//! set, as they did in pool).
+//! button reaches no binding while a gym set is up (its other bindings knocked the player out of the set, as
+//! they did in pool); it is the set's tap instead, the pretend pad's A (`INPUT_SCRIPT_RDOWN`: the cardio
+//! machines' spammed press, the weights' push harder), so a set plays one-handed on the mouse.
 //!
 //! The depth reaches the title as the pretend pad's analog triggers (`larp_hle::native::set_gym_triggers`),
 //! not native input's own trigger sources: those are KBM mouse-button sources, which the title reads as

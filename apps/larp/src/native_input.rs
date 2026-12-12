@@ -699,6 +699,11 @@ fn feed_mouse_buttons() {
     let set: extern "win64" fn(usize, *mut f32, u32, *const u32, f32) = unsafe { std::mem::transmute(base + KBM_SET_SOURCE) };
     // Not with the F10 menu up or another window in front: the buttons are let go.
     let captured = larp_hle::native::mouse_captured() && our_window_in_front();
+    // The gym's tap: in a set the left mouse is the pretend pad's A (`INPUT_SCRIPT_RDOWN`, the cardio machines'
+    // spammed press and the weights' push harder), so a set plays one-handed on the mouse. A pad button, not a
+    // binding: the action is every script's A ([`larp_hle::native::set_gym_tap`]).
+    // SAFETY: a plain query.
+    larp_hle::native::set_gym_tap(captured && GYM_ACTIVE.load(Ordering::Relaxed) && unsafe { GetAsyncKeyState(0x01) } < 0);
     for (n, &(source, vk)) in MOUSE_SOURCES.iter().enumerate() {
         // SAFETY: a plain query.
         let mut down = captured && unsafe { GetAsyncKeyState(vk) } < 0;
@@ -1000,7 +1005,10 @@ fn bind_keyboard() {
     unlock(base + SYSTEM_LOCK);
     let script_menu = script_menu_hashes().iter().any(|h| active.contains(h));
     SCRIPT_MENU.store(script_menu, Ordering::Relaxed);
-    GYM_ACTIVE.store(!script_menu && gym_hashes().iter().all(|h| active.contains(h)), Ordering::Relaxed);
+    let gym = !script_menu && gym_hashes().iter().all(|h| active.contains(h));
+    if GYM_ACTIVE.swap(gym, Ordering::Relaxed) != gym {
+        tracing::info!(on = gym, "native input: gym set actions (in a set the left mouse is the tap, the pretend pad's A)");
+    }
     GOLF_ACTIVE.store(golf_on(|h| active.contains(&h)), Ordering::Relaxed);
     SHOP_TABS_ACTIVE.store(active.contains(&shop_tab_hashes()[2]), Ordering::Relaxed);
     CLOSE_AIM_ACTIVE.store(active.contains(&close_aim_hash()), Ordering::Relaxed);
