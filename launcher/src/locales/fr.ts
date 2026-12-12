@@ -237,6 +237,7 @@ export default {
   "DLSS 5 depth guide": "Guidage par profondeur DLSS 5",
   "DLSS 5 motion vectors": "Vecteurs de mouvement DLSS 5",
   "DLSS 5 split compare": "Comparaison côte à côte DLSS 5",
+  "DLSS 5 render scale": "Échelle de rendu DLSS 5",
   "DLSS Frame Gen + Reflex": "DLSS Frame Gen + Reflex",
   "DLSS INT8 Acceleration (RTX 20/30)": "Accélération DLSS INT8 (RTX 20/30)",
   "DLSS INT8 Accelerator": "Accélérateur DLSS INT8",

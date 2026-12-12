@@ -240,6 +240,7 @@ export default {
   "DLSS 5 depth guide": "Данные глубины DLSS 5",
   "DLSS 5 motion vectors": "Векторы движения DLSS 5",
   "DLSS 5 split compare": "Раздельное сравнение DLSS 5",
+  "DLSS 5 render scale": "Масштаб рендеринга DLSS 5",
   "DLSS Frame Gen + Reflex": "Генерация кадров DLSS + Reflex",
   "DLSS INT8 Acceleration (RTX 20/30)": "Ускорение DLSS INT8 (RTX 20/30)",
   "DLSS INT8 Accelerator": "Ускоритель DLSS INT8",

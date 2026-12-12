@@ -226,6 +226,7 @@ export default {
   "DLSS 5 depth guide": "DLSS 5 깊이 가이드",
   "DLSS 5 motion vectors": "DLSS 5 모션 벡터",
   "DLSS 5 split compare": "DLSS 5 분할 비교",
+  "DLSS 5 render scale": "DLSS 5 렌더링 배율",
   "DLSS Frame Gen + Reflex": "DLSS 프레임 생성 + Reflex",
   "DLSS INT8 Acceleration (RTX 20/30)": "DLSS INT8 가속 (RTX 20/30)",
   "DLSS INT8 Accelerator": "DLSS INT8 가속기",

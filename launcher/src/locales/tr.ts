@@ -185,6 +185,7 @@ export default {
   "DLSS 5 depth guide": "DLSS 5 derinlik kılavuzu",
   "DLSS 5 motion vectors": "DLSS 5 hareket vektörleri",
   "DLSS 5 split compare": "DLSS 5 bölünmüş karşılaştırma",
+  "DLSS 5 render scale": "DLSS 5 işleme ölçeği",
   "DLSS Frame Gen + Reflex": "DLSS Kare Oluşturma + Reflex",
   "DLSS INT8 Acceleration (RTX 20/30)": "DLSS INT8 hızlandırma (RTX 20/30)",
   "DLSS INT8 Accelerator": "DLSS INT8 hızlandırıcı",

@@ -235,6 +235,7 @@ export default {
   "DLSS 5 depth guide": "DLSS 5 深度引導",
   "DLSS 5 motion vectors": "DLSS 5 運動向量",
   "DLSS 5 split compare": "DLSS 5 分割畫面比較",
+  "DLSS 5 render scale": "DLSS 5 渲染比例",
   "DLSS Frame Gen + Reflex": "DLSS 影格生成 + Reflex",
   "DLSS INT8 Acceleration (RTX 20/30)": "DLSS INT8 加速（RTX 20/30）",
   "DLSS INT8 Accelerator": "DLSS INT8 加速元件",
