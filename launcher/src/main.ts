@@ -1921,6 +1921,7 @@ async function refreshBindings(notify = false): Promise<void> {
     const payload = await invoke<BindingsPayload>('load_bindings', {
       bindingsPath: config.paths.bindings,
       gameDir: config.paths.gameDir,
+      dataDir: config.paths.dataDir,
     })
     if (revision !== bindingsRevision) return
     applyBindings(payload)
@@ -1944,7 +1945,7 @@ function persistBindings(label = t('Saved'), reset = false): Promise<void> {
   bindingsSaveTimer = undefined
   if (!bindingsState && !reset) return bindingsQueue
   const revision = ++bindingsRevision
-  const paths = { bindingsPath: config.paths.bindings, gameDir: config.paths.gameDir }
+  const paths = { bindingsPath: config.paths.bindings, gameDir: config.paths.gameDir, dataDir: config.paths.dataDir }
   const snapshot = reset ? undefined : structuredClone(bindingsState)
   bindingsLoading = reset
   if (reset) {
