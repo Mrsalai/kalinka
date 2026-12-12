@@ -24,7 +24,7 @@ function launcher(gpu, saved) {
       ['hdr', { label: 'HDR' }], ['display_mode', { label: 'Display mode' }], ['texture_detail', { label: 'Texture detail' }],
     ]),
     segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
-    isNvidiaGpu: () => gpu === 'nvidia', isIntelGpu: () => gpu === 'intel',
+    isNvidiaGpu: () => gpu === 'nvidia', isIntelGpu: () => gpu === 'intel', vendor: () => gpu, hardware: undefined,
     flushSettingWrites(message) { state.flashes.push(message) },
     window: { clearTimeout() {}, setTimeout() {} },
   }
@@ -44,6 +44,13 @@ test('switching the frame generator to Auto on a non-NVIDIA card clamps 3x/4x li
   const fsr = launcher('intel', { frame_generator: 'xess', frame_generation: '4x' })
   fsr.saveTitleSetting('frame_generator', 'fsr')
   assert.equal(fsr.settingValue('frame_generation'), '2x')
+})
+
+test('a card not identified yet keeps the saved multiplier when the generator goes to Auto', () => {
+  // The hardware probe is asynchronous and can fail: do not rewrite a saved 4x on a guess.
+  const app = launcher('unknown', { frame_generator: 'dlss', frame_generation: '4x' })
+  app.saveTitleSetting('frame_generator', 'default')
+  assert.equal(app.settingValue('frame_generation'), '4x')
 })
 
 test('the save confirmation names the option the player clicked, not "Auto"', () => {
