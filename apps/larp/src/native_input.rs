@@ -60,7 +60,9 @@ pub fn install(hash: &str, base: usize) {
         tracing::warn!("native input: 0x41c9310 is not the expected function; not placed");
         return;
     }
-    if !larp_hle::mouselook::fits(base) || !larp_hle::mouselook::installed() {
+    // The look hook is placed first (run.rs) and compares the entry's bytes itself; `fits` would
+    // see its jump there now, so only ask whether it went in.
+    if !larp_hle::mouselook::installed() {
         tracing::warn!("native input: the title's look function is not the expected one; not placed");
         return;
     }

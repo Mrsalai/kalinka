@@ -68,7 +68,7 @@ These are the defaults of [`native-bindings.example.ini`](native-bindings.exampl
 | Focus (on animals) | RMB | `INPUT_FOCUS_CAM`, `INPUT_FOCUS_CAM_HOLD`, `INPUT_INTERACT_LOCKON` |
 | Special ability | Caps Lock | `INPUT_SPECIAL_ABILITY` |
 | Character selector (hold) | Alt | `INPUT_SHOW_SWITCH_CHARACTER` |
-| Radio on foot (hold) | Q | `INPUT_PLAYER_MENU` |
+| Radio on foot (hold) | Y | `INPUT_PLAYER_MENU` |
 | Radio on / off (on foot) | E | `INPUT_ON_FOOT_RADIO_ON_OFF` |
 | Radio volume down (in radio menu) | Q | `INPUT_HUD_QUICK_SELECT_AUDIO_VOLUME_DECREASE` |
 | Radio volume up (in radio menu) | E | `INPUT_HUD_QUICK_SELECT_AUDIO_VOLUME_INCREASE` |
@@ -131,7 +131,7 @@ In a fist fight, tap LMB for a light attack and hold it for a heavy one, grab wi
 
 | Row in the tab | Default | Lines in the file |
 |---|---|---|
-| Vehicle settings | Q | `INPUT_VEH_OPEN_VEHICLE_MENU` |
+| Vehicle settings (hold) | Y | `INPUT_VEH_OPEN_VEHICLE_MENU` |
 | Headlights | H | `INPUT_VEH_HEADLIGHT_NEXT` |
 | Hook / unhook trailer | T | `INPUT_VEH_TOGGLE_HOOK_ATTACH` |
 | Arm up | Shift | `Axis INPUT_VEH_ARTICULATED_ARM_MOVE_UD` |
@@ -276,7 +276,7 @@ The bench press, pull-ups, squats, deadlifts and kettlebell. A controller holds 
 
 ## Menus
 
-- **Menu tabs on Q / E.** While a menu is up, every control on the LB / RB buttons follows the keys of `INPUT_FRONTEND_LB` / `INPUT_FRONTEND_RB` (Q / E), not the buttons' play keys (Tab / Q). So a menu never hears one key as both tabs. A controller keeps LB / RB. The tabs of a shop's menus and of the wardrobe change only at a controller's own buttons, so there the keys of `INPUT_GAME_MENU_TAB_LEFT` / `_RIGHT` are sent as LB / RB presses. The radio menu is the exception: its tabs are on the mouse wheel, because holding Q opens it.
+- **Menu tabs on Q / E.** While a menu is up, every control on the LB / RB buttons follows the keys of `INPUT_FRONTEND_LB` / `INPUT_FRONTEND_RB` (Q / E), not the buttons' play keys (Tab / Q). So a menu never hears one key as both tabs. A controller keeps LB / RB. The tabs of a shop's menus and of the wardrobe change only at a controller's own buttons, so there the keys of `INPUT_GAME_MENU_TAB_LEFT` / `_RIGHT` are sent as LB / RB presses. The radio menu is the exception: its tabs are on the mouse wheel, and Q / E are its volume.
 - **Close aim.** While aiming on foot, the keys of `INPUT_ACCURATE_AIM` (middle mouse) and of `RS` (`C`) are sent as a controller's right stick click: a press zooms to the sights or optic and it stays. From a key the zoom started and dropped at once. Middle mouse is the phone only when not aiming.
 - **Mouse buttons click.** While one of the game's menus is up, the mouse buttons stop pressing the controller buttons they are bound to (`RT = Mouse1`, `LT = Mouse2`) on the game's plain mappings; LMB / RMB act as menu select / back through their own lines.
 - **Wheel.** In the game's menus the wheel is the right stick up / down, so it scrolls what a controller's right stick scrolls there (a brief's transcript, for one); menu lists do not step with the wheel. On the world map it zooms, as without native input.
