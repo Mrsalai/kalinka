@@ -659,6 +659,8 @@ export default {
   "Native / DLAA": "Исходное разрешение / DLAA",
   "Native 1:1 Mouse Aim": "Прямое прицеливание мышью 1:1",
   "Native DLSS frame generation and Reflex (RTX 40/50 native; RTX 20/30 with MFG-Unlocker).": "Генерация кадров DLSS и Reflex. RTX 40/50 поддерживаются напрямую, RTX 20/30 — через MFG-Unlocker.",
+  "Automatic controller layout": "Автоматическая раскладка геймпада",
+  "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "Подстраивает клавиши при передвижении пешком под раскладку геймпада в игре. Отключите, чтобы использовать свои назначения напрямую.",
   "Native PC Actions": "Действия с клавиатуры и мыши",
   "Native action": "Действие игры",
   "Native mods": "Нативные моды",

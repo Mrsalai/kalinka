@@ -553,6 +553,8 @@ export default {
   "NVIDIA shader cache profile applied.": "NVIDIA shader önbelleği profili uygulandı.",
   "Native / DLAA": "Doğal / DLAA",
   "Native 1:1 Mouse Aim": "Fareyle doğrudan 1:1 nişan",
+  "Automatic controller layout": "Otomatik kontrolcü düzeni",
+  "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "Yaya klavye kontrollerini oyundaki kontrolcü düzenine uyarlar. Kendi tuş atamalarınızı doğrudan kullanmak için kapatın.",
   "Native PC Actions": "Oyunun yerleşik PC kontrolleri",
   "Native action": "Yerleşik eylem",
   "Native mods": "Yerel modlar",

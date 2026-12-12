@@ -638,6 +638,8 @@ export default {
   "Native / DLAA": "네이티브 / DLAA",
   "Native 1:1 Mouse Aim": "네이티브 1:1 마우스 조준",
   "Native DLSS frame generation and Reflex (RTX 40/50 native; RTX 20/30 with MFG-Unlocker).": "네이티브 DLSS 프레임 생성 및 Reflex입니다 (RTX 40/50 네이티브, RTX 20/30은 MFG-Unlocker 사용).",
+  "Automatic controller layout": "컨트롤러 레이아웃 자동 적용",
+  "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "도보 이동 시 키보드 조작을 게임 내 컨트롤러 레이아웃에 맞춥니다. 끄면 지정한 키를 그대로 사용합니다.",
   "Native PC Actions": "네이티브 PC 동작",
   "Native action": "네이티브 동작",
   "Native mods": "네이티브 모드",

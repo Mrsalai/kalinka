@@ -649,6 +649,8 @@ export default {
   "Native 1:1 Mouse Aim": "原生 1:1 滑鼠瞄準",
   "Native DLSS Frame Gen (RTX 20/30/40/50):": "原生 DLSS 影格生成（RTX 20/30/40/50）：",
   "Native DLSS frame generation and Reflex (RTX 40/50 native; RTX 20/30 with MFG-Unlocker).": "原生 DLSS 影格生成和 Reflex（RTX 40/50 原生支援，RTX 20/30 需要 MFG-Unlocker）。",
+  "Automatic controller layout": "自動套用控制器配置",
+  "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "讓步行時的鍵盤操作符合遊戲中的控制器配置。關閉後將直接使用你設定的按鍵綁定。",
   "Native PC Actions": "原生 PC 操作",
   "Native action": "原生操作",
   "Native mods": "原生模組",

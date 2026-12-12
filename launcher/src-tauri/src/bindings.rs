@@ -107,6 +107,7 @@ pub struct Bindings {
     pub keyboard_driving: bool,
     pub vehicle_auto_center: String,
     pub native_actions: bool,
+    pub auto_pad_layout: bool,
     pub wheel_weapon_switch: bool,
     pub sprint_mode: String,
     pub keys: BTreeMap<String, Vec<String>>,
@@ -174,6 +175,7 @@ impl Default for Bindings {
             keyboard_driving: true,
             vehicle_auto_center: "auto".to_owned(),
             native_actions: true,
+            auto_pad_layout: true,
             wheel_weapon_switch: true,
             sprint_mode: "tap".to_owned(),
             keys,
@@ -412,6 +414,7 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
         keyboard_driving: defaults.keyboard_driving,
         vehicle_auto_center: defaults.vehicle_auto_center.clone(),
         native_actions: defaults.native_actions,
+        auto_pad_layout: defaults.auto_pad_layout,
         wheel_weapon_switch: defaults.wheel_weapon_switch,
         sprint_mode: "tap".to_owned(),
         keys: ACTION_KEYS
@@ -491,6 +494,11 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
             b.vehicle_auto_center = normalize_auto_center(val)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid VehicleAutoCenter"))?
                 .to_owned();
+            continue;
+        }
+        if key.eq_ignore_ascii_case("AutoPadLayout") || key.eq_ignore_ascii_case("auto_pad_layout") {
+            b.auto_pad_layout = parse_flag(val)
+                .with_context(|| format!("bindings.ini line {line_no}: invalid AutoPadLayout"))?;
             continue;
         }
         if key.eq_ignore_ascii_case("NativeActions") || key.eq_ignore_ascii_case("native_actions") {
@@ -650,6 +658,7 @@ pub fn format_ini(b: &Bindings) -> String {
     out.push_str(&format!("KeyboardDriving = {}\n", u8::from(b.keyboard_driving)));
     out.push_str(&format!("VehicleAutoCenter = {}\n", b.vehicle_auto_center));
     out.push_str(&format!("NativeActions = {}\n", u8::from(b.native_actions)));
+    out.push_str(&format!("AutoPadLayout = {}\n", u8::from(b.auto_pad_layout)));
     out.push_str(&format!("WheelWeaponSwitch = {}\n", u8::from(b.wheel_weapon_switch)));
 
     let write_action = |out: &mut String, action: &str, write_none: bool| {
@@ -984,6 +993,33 @@ mod tests {
         }
         // An explicit choice is honoured, shared key included.
         assert_eq!(parse("RB = Mouse4\nFocus = Mouse4").unwrap().keys["Focus"], ["Mouse4"]);
+    }
+
+    #[test]
+    fn auto_pad_layout_round_trips_between_ini_and_launcher_without_changing_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let keys = "LS = Shift\nA = Space, Enter\nB = Ctrl, Backspace\nX = R, X\n";
+        fs::write(&path, keys).unwrap();
+        let initial = load(&path).unwrap().bindings;
+        let mut ui = serde_json::to_value(&initial).unwrap();
+        assert_eq!(ui["autoPadLayout"], true);
+        ui["autoPadLayout"] = false.into();
+        let edited = serde_json::from_value(ui).unwrap();
+        let saved = save_checked(&path, edited, Some(&initial)).unwrap();
+        assert_eq!(saved.bindings.keys, initial.keys);
+        assert_eq!(saved, load(&path).unwrap());
+        assert!(fs::read_to_string(&path).unwrap().contains("\nAutoPadLayout = 0\n"));
+
+        fs::write(&path, format!("auto_pad_layout = Off\n{keys}")).unwrap();
+        let alias = load(&path).unwrap().bindings;
+        assert_eq!(alias, saved.bindings);
+        save_checked(&path, initial.clone(), Some(&alias)).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\nAutoPadLayout = 1\n"));
+        assert!(!text.contains("auto_pad_layout"));
+        assert_eq!(load(&path).unwrap().bindings, initial);
+        assert!(parse("AutoPadLayout = invalid").is_err());
     }
 
     #[test]

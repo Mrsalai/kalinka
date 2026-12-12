@@ -553,6 +553,8 @@ export default {
   "NVIDIA shader cache profile applied.": "طُبّق ملف تعريف التخزين المؤقت لمظللات NVIDIA.",
   "Native / DLAA": "الدقة الأصلية / DLAA",
   "Native 1:1 Mouse Aim": "تصويب أصلي بالماوس بنسبة 1:1",
+  "Automatic controller layout": "تخطيط وحدة التحكم التلقائي",
+  "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "يطابق مفاتيح التحكم أثناء السير مع تخطيط وحدة التحكم في اللعبة. عطّل هذا الخيار لاستخدام تعيينات الأزرار مباشرةً.",
   "Native PC Actions": "أوامر الكمبيوتر الأصلية",
   "Native action": "أمر أصلي",
   "Native mods": "تعديلات DLL وASI",

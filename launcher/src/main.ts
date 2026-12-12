@@ -2291,6 +2291,9 @@ function renderKeybindsTab(): string {
         ${renderBindingSwitch('nativeActions', 'Native PC Actions',
           'Use the game’s keyboard controls for driving and other actions.')}
 
+        ${renderBindingSwitch('autoPadLayout', 'Automatic controller layout',
+          'Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.')}
+
         ${renderBindingSwitch('wheelWeaponSwitch', 'Scroll-Wheel Weapon Switch',
           'Scroll wheel cycles weapons on foot and items inside the Weapon Wheel (Map zoom and Menus unaffected).')}
 
@@ -4508,6 +4511,7 @@ function wireEvents(): void {
         | 'menuMouse'
         | 'keyboardDriving'
         | 'nativeActions'
+        | 'autoPadLayout'
         | 'wheelWeaponSwitch'
       bindingsState[key] = (target as HTMLInputElement).checked
       void persistBindings(t('Saved'))

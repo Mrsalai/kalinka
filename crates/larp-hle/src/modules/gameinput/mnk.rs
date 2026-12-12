@@ -442,6 +442,7 @@ AimSensitivity = 0.0015
 InvertY = 0
 MenuMouse = 1
 Prompts = auto
+AutoPadLayout = 1
 KeyboardDriving = 1
 VehicleAutoCenter = auto
 NativeActions = 1
@@ -539,6 +540,8 @@ struct Bindings {
     vehicle: VehicleSettings,
     native_actions: NativeActionSettings,
     prompts: PromptMode,
+    /// Follow the game's on-foot button layout unless the user mapped it directly.
+    auto_pad_layout: bool,
     /// 1-button Focus / Special (`LS + RS` simultaneously; default CapsLock).
     focus: Vec<u8>,
     /// Land-vehicle handbrake key (`Seat::Driver` -> `A`; default Space; yields to `X`
@@ -872,6 +875,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         vehicle: VehicleSettings::default(),
         native_actions: NativeActionSettings::default(),
         prompts: PromptMode::default(),
+        auto_pad_layout: true,
         focus: vec![0x14],
         handbrake: 0x20,
         land_literals: Vec::new(),
@@ -928,6 +932,10 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         }
         if out.eq_ignore_ascii_case("Prompts") {
             b.prompts = PromptMode::parse(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("AutoPadLayout") || out.eq_ignore_ascii_case("auto_pad_layout") {
+            b.auto_pad_layout = flag(input).ok_or_else(err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("KeyboardDriving") || out.eq_ignore_ascii_case("keyboard_driving") {
@@ -1416,6 +1424,15 @@ pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     };
     larp_game::prompts::use_driving_keys(driving_keys_of(&b));
     bound_keys_of(&b)
+}
+
+// The on-foot buttons and their keyboard labels must use the same routes.
+fn on_foot_layout(b: &Bindings, layout: PadLayout) -> (PadLayout, larp_game::prompts::KeyCapLayout) {
+    use larp_game::prompts::KeyCapLayout;
+    if !b.auto_pad_layout || layout == PadLayout::default() {
+        return (PadLayout::default(), KeyCapLayout::default());
+    }
+    (layout, KeyCapLayout::foot(|source| layout.source(source)))
 }
 
 fn driving_caps(b: &Bindings, seat: Seat, layout: PadLayout) -> larp_game::prompts::KeyCapLayout {
@@ -2389,23 +2406,18 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     m.triggers.step(now, mode, [aiming, b.axes[1].iter().copied().any(&held)], mode.trim(b, held));
     let on_foot = foot_gameplay && !any_cinematic && !minigame_override && !analog;
     let mut gameplay_controls = GameplayControls::default();
-    if on_foot {
-        gameplay_controls.layout = crate::native_actions::pad_layout(Seat::None);
+    // Menus, quick navigation, aircraft, F5 and physical pads retain their own icons.
+    let caps = if on_foot {
+        let (layout, caps) = on_foot_layout(b, crate::native_actions::pad_layout(Seat::None));
+        gameplay_controls.layout = layout;
         gameplay_controls.shoulder_bound = crate::native_actions::shoulder_bound();
         gameplay_controls.sprint_tap_release = sprint_tap_release && !unlocked && !positional_stick;
+        caps
     } else if in_world && driving && !radial_wheel && !quick_nav && !any_cinematic {
         gameplay_controls.layout = crate::native_actions::pad_layout(seat);
-    }
-    // Select pre-rendered keyboard labels for these routes. Menus, the
-    // quick-nav overlay, aircraft, F5 and physical pads retain their own icons.
-    let layout = gameplay_controls.layout;
-    use larp_game::prompts::KeyCapLayout;
-    let caps = if on_foot && layout != PadLayout::default() {
-        KeyCapLayout::foot(|source| layout.source(source))
-    } else if in_world && driving && !radial_wheel && !quick_nav && !any_cinematic {
-        driving_caps(b, seat, layout)
+        driving_caps(b, seat, gameplay_controls.layout)
     } else {
-        KeyCapLayout::default()
+        larp_game::prompts::KeyCapLayout::default()
     };
     caps.show();
     if gameplay && !analog {
@@ -2808,6 +2820,18 @@ mod tests {
     }
 
     #[test]
+    fn auto_pad_layout_is_a_live_setting_not_an_action_binding() {
+        assert!(parse(DEFAULT_BINDINGS_INI).unwrap().auto_pad_layout);
+        let b = parse("auto_pad_layout = off").unwrap();
+        assert!(!b.auto_pad_layout);
+        assert_eq!(b.axes[5], [b'W']);
+        assert!(parse_bindings("AutoPadLayout = 0", true).is_err());
+        assert!(parse_bindings("A = Space\nAutoPadLayout = maybe", true).is_err());
+        let text = "A = Space\nAutoPadLayout = 0\nAUTO_PAD_LAYOUT = Yes # restore";
+        assert!(parse_bindings(text, true).unwrap().auto_pad_layout);
+    }
+
+    #[test]
     fn only_stable_valid_external_edits_can_replace_bindings() {
         let mut watch = BindingWatch::default();
         let original = "MoveUp = W\n";
@@ -2857,7 +2881,7 @@ mod tests {
         let initial = crate::mouselook::sensitivity();
         assert!(set_aim_sensitivity(0.0014).is_err());
         assert_eq!(crate::mouselook::sensitivity(), initial);
-        save_atomic(&path, "MoveUp = Z\nAimSensitivity = 0.0012\n").unwrap();
+        save_atomic(&path, "MoveUp = Z\nAimSensitivity = 0.0012\nAutoPadLayout = 0\n").unwrap();
         let start = Instant::now();
         while forward() != vec![b'Z'] {
             assert!(start.elapsed() < Duration::from_secs(5));
@@ -2865,9 +2889,15 @@ mod tests {
         }
         assert_eq!(aim_sensitivity(), 0.0012);
         assert_eq!(crate::mouselook::sensitivity(), 0.0012);
+        // A live F10 rebind must preserve the layout choice on disk and in the poll cache.
+        assert!(!load_bindings().unwrap().auto_pad_layout);
+        set_binding("A", Some(0x20)).unwrap();
+        assert!(!load_bindings().unwrap().auto_pad_layout);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("AutoPadLayout = 0"));
         std::fs::write(&path, "MoveUp = S\n").unwrap();
         set_aim_sensitivity(0.0014).unwrap();
         assert_eq!(forward(), vec![b'S']);
+        assert!(load_bindings().unwrap().auto_pad_layout);
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.contains("MoveUp = S"));
         // Block the atomic save and check that neither the live hook nor the
@@ -3443,6 +3473,37 @@ mod tests {
             sprint.sample(&b, held, true, start);
             assert_eq!(sprint.sample(&b, held, true, start + SPRINT_TAP_ON), expected);
             assert_eq!(sprint.sample(&b, held, false, start + SPRINT_TAP_ON), (0, false));
+        }
+    }
+
+    #[test]
+    fn custom_on_foot_buttons_and_labels_can_bypass_the_detected_layout() {
+        let detected = PadLayout::with_routes(&[(6, 10), (10, 5), (5, 7), (7, 6)]);
+        let keys = "LS = Shift\nA = Space, Enter\nB = Ctrl, Backspace\nX = R, X\n";
+        for (setting, auto) in [("", true), ("AutoPadLayout = 1", true), ("AutoPadLayout = 0", false)] {
+            let b = parse(&format!("{keys}{setting}")).unwrap();
+            let (layout, caps) = on_foot_layout(&b, detected);
+            let controls = GameplayControls { layout, ..Default::default() };
+            let press = |vk, ui, radial| {
+                let keys = [ks(vk)];
+                eval_pad(
+                    &b, |vk| key_held(&keys, vk), &keys, Seat::None, false, radial,
+                    ui, PadState::default(), 0, [0.0; 2], controls,
+                ).buttons
+            };
+            for (vk, literal, routed) in [
+                (0x20, A, LEFT_STICK), (0xa0, LEFT_STICK, B), (0xa2, B, X), (b'R', X, A),
+            ] {
+                assert_eq!(press(vk, UiMode::None, false), if auto { routed } else { literal }, "{setting}");
+                assert_eq!(press(vk, UiMode::Menu, false), literal);
+                assert_eq!(press(vk, UiMode::None, true), literal);
+            }
+            if auto {
+                assert_eq!(caps.foot_label(10), Some(6));
+                assert_eq!(caps.foot_label(6), Some(7));
+            } else {
+                assert_eq!(caps, larp_game::prompts::KeyCapLayout::default());
+            }
         }
     }
 

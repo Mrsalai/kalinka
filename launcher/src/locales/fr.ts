@@ -675,6 +675,8 @@ export default {
   "Native 1:1 Mouse Aim": "Visée souris native 1:1",
   "Native DLSS Frame Gen (RTX 20/30/40/50):": "Génération d’images DLSS native (RTX 20/30/40/50) :",
   "Native DLSS frame generation and Reflex (RTX 40/50 native; RTX 20/30 with MFG-Unlocker).": "Génération d’images DLSS native et Reflex (natif sur RTX 40/50 ; RTX 20/30 avec MFG-Unlocker).",
+  "Automatic controller layout": "Configuration automatique de la manette",
+  "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "Adapte les touches du clavier à pied à la configuration de la manette dans le jeu. Désactivez cette option pour utiliser directement vos raccourcis.",
   "Native PC Actions": "Actions PC natives",
   "Native action": "Action native",
   "No": "Non",

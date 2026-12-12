@@ -570,6 +570,8 @@ export default {
   "NVIDIA shader cache profile applied.": "Profilo cache shader NVIDIA applicato.",
   "Native / DLAA": "Nativa / DLAA",
   "Native 1:1 Mouse Aim": "Mira nativa 1:1 con il mouse",
+  "Automatic controller layout": "Layout automatico del controller",
+  "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "Adatta i comandi da tastiera a piedi al layout del controller nel gioco. Disattiva per usare direttamente le tue assegnazioni.",
   "Native PC Actions": "Azioni native per PC",
   "Native action": "Azione nativa",
   "No": "No",
