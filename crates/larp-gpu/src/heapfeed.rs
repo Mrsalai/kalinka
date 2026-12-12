@@ -888,6 +888,21 @@ impl Feed {
         }
     }
 
+    // Both the conflict check and the flush must use LARP_HEAP_GAP.
+    // A bridge wider than the conflict check can overwrite a later snapshot.
+    fn bridge_gap(&self) -> u64 {
+        // Never fill gaps before the first flip registers card-owned ranges,
+        // or while checking the CPU model against individual announcements.
+        if self.cards_own.is_empty() {
+            return 0;
+        }
+        #[cfg(feature = "diagnostics")]
+        if self.model.is_some() {
+            return 0;
+        }
+        coalesce_gap()
+    }
+
     /// Flushes `pending_small` into `self.queued` as coalesced sequential
     /// upload-staging writes. Returns `Err(want)` if upload staging needs a new
     /// buffer; remaining blocks stay in `pending_small` to resume on retry.
@@ -902,20 +917,7 @@ impl Feed {
             return Ok(());
         };
         let heap_start = heap.start;
-        let check_active = {
-            #[cfg(feature = "diagnostics")]
-            {
-                self.model.is_some()
-            }
-            #[cfg(not(feature = "diagnostics"))]
-            {
-                false
-            }
-        };
-        // Keep gap bridging disabled while `cards_own` is empty (before the first
-        // frame-heap flip registers GPU-written heaps 4 & 5) or when LARP_HEAP_CHECK=1
-        // is active, so CPU-side gap reads can never overwrite GPU-owned ranges.
-        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { coalesce_gap() };
+        let max_gap = self.bridge_gap();
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
         coalesce_spans_into(
@@ -1073,7 +1075,6 @@ impl Feed {
         // write overlaps or lies within a bridgeable gap of buffered writes.
         let rel_from = (from - start) as u64;
         let rel_to = (to - start) as u64;
-        let pad = if self.cards_own.is_empty() { 0 } else { COALESCE_GAP };
         if !self.pending_small.is_empty()
             && pending_conflicts(
                 &self.pending_small,
@@ -1081,7 +1082,7 @@ impl Feed {
                 self.pending_max_end,
                 rel_from,
                 rel_to,
-                pad,
+                self.bridge_gap(),
             )
         {
             self.flush_pending(made)?;
@@ -3832,6 +3833,23 @@ mod coalesce_tests {
         assert!(pending_conflicts(&pending, 1000, 5032, 1500, 4000, 512));
         // Direct overlap with [5000, 5032) even with pad == 0 -> conflict
         assert!(pending_conflicts(&pending, 1000, 5032, 5016, 12_000, 0));
+    }
+
+    #[test]
+    fn a_wider_bridge_must_flush_before_an_interior_large_write() {
+        let mut writes = [
+            SmallWrite { at: 0, scratch_off: 0, len: 1 },
+            SmallWrite { at: 12289, scratch_off: 1, len: 1 },
+        ];
+        let mut blocks = Vec::new();
+        let owned = [(20000, 21000)];
+        for (gap, expected_blocks) in [(0, 2), (COALESCE_GAP, 2), (12288, 1)] {
+            coalesce_spans_into(&mut writes, 0, &owned, gap, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
+            assert_eq!(blocks.len(), expected_blocks);
+            // [4096, 8193) touches neither write. Only a wide bridge
+            // will copy across it when the buffered writes are flushed.
+            assert_eq!(pending_conflicts(&writes, 0, 12290, 4096, 8193, gap), expected_blocks == 1);
+        }
     }
 
     #[test]
