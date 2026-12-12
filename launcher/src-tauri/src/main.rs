@@ -32,6 +32,63 @@ struct Launcher {
     runner: process::Runner,
 }
 
+// Keep window changes independent of in-flight config saves and updates.
+// Only the maximized flag follows a portable install to another display.
+struct WindowState {
+    path: PathBuf,
+    maximized: Mutex<bool>,
+}
+
+impl WindowState {
+    fn load(base: &Path) -> Self {
+        let path = base.join("launcher-maximized.json");
+        let maximized = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or(false);
+        Self {
+            path,
+            maximized: Mutex::new(maximized),
+        }
+    }
+
+    fn maximized(&self) -> bool {
+        *self.maximized.lock().unwrap()
+    }
+
+    fn remember(&self, minimized: bool, maximized: bool) {
+        // Play can minimize the launcher automatically.
+        if minimized {
+            return;
+        }
+        let mut saved = self.maximized.lock().unwrap();
+        if *saved != maximized
+            && settings::atomic_write(&self.path, maximized.to_string().as_bytes()).is_ok()
+        {
+            *saved = maximized;
+        }
+    }
+}
+
+#[test]
+fn remembers_maximize_and_restore_but_never_minimize() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let load = || WindowState::load(base).maximized();
+    let state = WindowState::load(base);
+    assert!(!load());
+    state.remember(false, false);
+    assert!(!state.path.exists());
+    state.remember(false, true);
+    state.remember(true, false);
+    assert!(load());
+    WindowState::load(base).remember(false, false);
+    assert!(!load());
+    fs::write(&state.path, "invalid").unwrap();
+    assert!(!load());
+    assert!(!base.join("launcher-config.json").exists());
+}
+
 type Reply<T> = std::result::Result<T, String>;
 
 fn reply<T>(result: Result<T>) -> Reply<T> {
@@ -505,6 +562,9 @@ fn main() {
             };
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
+            let window_state = WindowState::load(&base);
+            let maximized = window_state.maximized();
+            app.manage(window_state);
             app.manage(Launcher {
                 base,
                 operations: Arc::default(),
@@ -514,6 +574,7 @@ fn main() {
             let window = &app.config().app.windows[0];
             let result = tauri::WebviewWindowBuilder::from_config(app, window)?
                 .data_directory(webview_data)
+                .maximized(maximized)
                 .build();
             #[cfg(windows)]
             if let Err(error) = &result {
@@ -523,6 +584,13 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "main"
+                && matches!(event, WindowEvent::Resized(_))
+                && let (Ok(minimized), Ok(maximized)) =
+                    (window.is_minimized(), window.is_maximized())
+            {
+                window.state::<WindowState>().remember(minimized, maximized);
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if !updater::begin_close() {
                     api.prevent_close();
