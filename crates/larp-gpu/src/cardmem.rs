@@ -35,8 +35,9 @@
 //!   slowly, so nothing here moves it; the player can ask for coarser
 //!   streamed textures (the texture detail, [`ask_texture_drop`]), and the
 //!   streaming pressure ([`Pressure`]) thins far textures first while the
-//!   pool refuses or the card is past its target, which the title then
-//!   streams by its own level choice;
+//!   pool refuses or the card is past its target (one level further while
+//!   past the budget itself), which the title then streams by its own level
+//!   choice;
 //! - the rest is required and is never refused.
 //!
 //! What was given up is counted in every build and said with the account's
@@ -281,9 +282,11 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// own jobs; its own priorities and prefetch by motion stay its own.
 ///
 /// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
-/// with refusals the elastic budget cannot absorb or the card's use past its target;
-/// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, the pool
-/// under nine tenths of its budget, the card under its target), the calm
+/// with refusals the elastic budget cannot absorb or the card's use past its
+/// target (up to [`CARD_OVER_MOST`]) or past the budget itself (up to
+/// [`CARD_SPILL_MOST`]); down one after a calm of [`LOWER_FRAMES`] frames (no
+/// refusals, the pool under nine tenths of its budget, the card under its
+/// target, or under its budget for the levels above [`CARD_OVER_MOST`]), the calm
 /// asked for doubling each time a lowering is undone soon after
 /// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
 /// stays at level 0: nothing changes there.
@@ -995,6 +998,33 @@ mod tests {
         let mut q = Pressure::default();
         let hot = Sample { refused: 5, ..SPILL };
         assert_eq!(run(&mut q, hot, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_card_flapping_around_its_budget_asks_for_a_longer_calm() {
+        // The DXGI budget moves by tens of MB while a title runs, so the use
+        // can cross it back and forth: each return past it soon after a
+        // lowering counts as a bounce and doubles the calm, as for refusals.
+        const SPILL: Sample = Sample { refused: 0, pool_milli: 500, card_over: true, card_spilling: true };
+        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true, card_spilling: false };
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, SPILL, RAISE_FRAMES * CARD_SPILL_MOST), [1, 2, 3]);
+        assert_eq!(p.bounces, 0);
+        assert_eq!(run(&mut p, OVER, LOWER_FRAMES), [CARD_OVER_MOST]);
+        // Past the budget again at once: back to 3, a bounce.
+        assert_eq!(run(&mut p, SPILL, RAISE_FRAMES), [CARD_SPILL_MOST]);
+        assert_eq!(p.bounces, 1);
+        // The next lowering waits twice as long.
+        assert!(run(&mut p, OVER, LOWER_FRAMES * 2 - 1).is_empty());
+        assert_eq!(run(&mut p, OVER, 1), [CARD_OVER_MOST]);
+        // However often it flaps, the bounces stay bounded and the level
+        // never leaves [CARD_OVER_MOST, CARD_SPILL_MOST].
+        for _ in 0..20 {
+            let up = run(&mut p, SPILL, RAISE_FRAMES);
+            let down = run(&mut p, OVER, LOWER_FRAMES << MOST_BOUNCES);
+            assert!(up.iter().chain(&down).all(|&l| (CARD_OVER_MOST..=CARD_SPILL_MOST).contains(&l)));
+        }
+        assert!(p.bounces <= MOST_BOUNCES);
     }
 
     #[test]
