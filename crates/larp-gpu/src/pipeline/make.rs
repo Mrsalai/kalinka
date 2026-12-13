@@ -2266,17 +2266,17 @@ fn fit_to_free_ram(counts: (usize, usize), avail_phys: Option<u64>) -> (usize, u
     (steady.min(cap), while_held.min(cap))
 }
 
-/// How many workers make pipelines: returns `(steady, while_held)`.
-/// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
-/// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
-fn worker_count() -> (usize, usize) {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let ram_gib = total_ram_gib();
-    let env_val = std::env::var("LARP_PIPELINE_WORKERS")
-        .or_else(|_| std::env::var("LARP_PRELOAD_THREADS"))
-        .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
-        .ok();
-    let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+/// The launcher's limit:N only reduces automatic counts. Preserve the old
+/// explicit overrides for scripts that supply a number or a named preset.
+fn configured_workers(
+    setting: Option<&str>,
+    logical: usize,
+    ram_gib: Option<u64>,
+    amd: bool,
+    avail_phys: Option<u64>,
+) -> (usize, usize) {
+    let value = setting.map(|s| s.trim().to_ascii_lowercase());
+    let asked = match value.as_deref() {
         Some("low") => Some((logical / 4).max(1)),
         Some("medium" | "med") => Some((logical / 2).max(2)),
         Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
@@ -2284,9 +2284,28 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let limits = worker_limits(logical, ram_gib, asked, larp_shader::emit::host_is_amd());
+    let limits = worker_limits(logical, ram_gib, asked, amd);
+    if asked.is_some() {
+        return limits;
+    }
+    let (steady, held) = fit_to_free_ram(limits, avail_phys);
+    let limit = value.as_deref().and_then(|v| v.strip_prefix("limit:"))
+        .and_then(|n| n.trim().parse::<usize>().ok()).filter(|&n| n > 0);
+    limit.map_or((steady, held), |n| (steady.min(n), held.min(n)))
+}
+
+/// How many workers make pipelines: returns `(steady, while_held)`.
+fn worker_count() -> (usize, usize) {
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let ram_gib = total_ram_gib();
+    let env_val = std::env::var("LARP_PIPELINE_WORKERS")
+        .or_else(|_| std::env::var("LARP_PRELOAD_THREADS"))
+        .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
+        .ok();
     let avail_phys = memory_status().map(|m| m.ull_avail_phys);
-    let (steady, while_held) = if asked.is_some() { limits } else { fit_to_free_ram(limits, avail_phys) };
+    let (steady, while_held) = configured_workers(
+        env_val.as_deref(), logical, ram_gib, larp_shader::emit::host_is_amd(), avail_phys,
+    );
     let workers = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
         .ok().and_then(|n| n.trim().parse::<usize>().ok())
         .map_or(steady, |n| n.clamp(1, while_held.max(1)));
@@ -2704,6 +2723,40 @@ fn say_drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launcher_worker_limit_only_reduces_the_fitted_counts() {
+        const GIB: u64 = 1 << 30;
+        for logical in [1, 4, 8, 16, 32, 64] {
+            for ram in [None, Some(16), Some(32), Some(128)] {
+                for amd in [false, true] {
+                    for free in [None, Some(GIB), Some(6 * GIB), Some(64 * GIB)] {
+                        let counts = |s: Option<&str>| configured_workers(s, logical, ram, amd, free);
+                        let (steady, held) = fit_to_free_ram(worker_limits(logical, ram, None, amd), free);
+                        assert_eq!(counts(None), (steady, held));
+                        for n in 1..=8 {
+                            let setting = format!("limit:{n}");
+                            assert_eq!(counts(Some(&setting)), (steady.min(n), held.min(n)));
+                        }
+                        for invalid in ["limit:", "limit:-1", "limit:0", "limit:max"] {
+                            assert_eq!(counts(Some(invalid)), (steady, held));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn launcher_ceiling_is_distinct_from_legacy_worker_overrides() {
+        let counts = |s| configured_workers(Some(s), 32, Some(16), true, Some(PHYS_PER_WORKER));
+        assert_eq!(counts(" LIMIT:8 "), (2, 2));
+        assert_eq!(counts("limit:1"), (1, 1));
+        assert_eq!(counts("12"), (12, 12));
+        assert_eq!(counts("medium"), (16, 16));
+        assert_eq!(counts("MAX"), (32, 32));
+        assert_eq!(counts("0"), (1, 1));
+    }
 
     #[test]
     fn amd_pipeline_exceptions_are_narrow_and_overridable() {
