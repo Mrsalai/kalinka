@@ -1,4 +1,11 @@
 export default {
+  "Aircraft Roll Left": "إمالة الطائرة يسارًا",
+  "Aircraft Roll Right": "إمالة الطائرة يمينًا",
+  "Aircraft Fire Override": "إطلاق مستقل للطائرة",
+  "Pilot-only bank left. Bind both roll directions to replace the shared movement axis in flight.": "إمالة لليسار أثناء قيادة الطائرة فقط. عيّن اتجاهي الإمالة لاستبدال محور الحركة المشترك أثناء الطيران.",
+  "Pilot-only bank right. Unbound keeps the shared movement axis; walking and driving never change.": "إمالة لليمين أثناء قيادة الطائرة فقط. دون تعيين يبقى محور الحركة المشترك؛ لا يتغير المشي أو قيادة السيارات.",
+  "Pilot-only weapon fire (RB), independent of yaw keys. None keeps the original fire mapping.": "إطلاق الأسلحة (RB) أثناء قيادة الطائرة فقط، مستقل عن مفاتيح الانعراج. دون تعيين يبقى الإطلاق الأصلي.",
+  "Air RB": "طيران RB",
   "Aircraft Pitch Forward": "خفض مقدمة الطائرة",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "اخفض مقدمة الطائرة. عيّن مفتاحين للتحكم في الميل لاستخدام مفتاحي التقدم والتراجع للتحكم في الدفع.",
   "Aircraft Pitch Back": "رفع مقدمة الطائرة",

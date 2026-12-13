@@ -1,4 +1,11 @@
 export default {
+  "Aircraft Roll Left": "Flugzeug nach links rollen",
+  "Aircraft Roll Right": "Flugzeug nach rechts rollen",
+  "Aircraft Fire Override": "Separate Flugzeug-Feuertaste",
+  "Pilot-only bank left. Bind both roll directions to replace the shared movement axis in flight.": "Nur beim Steuern nach links neigen. Beide Rollrichtungen belegen, um im Flug die gemeinsame Bewegungsachse zu ersetzen.",
+  "Pilot-only bank right. Unbound keeps the shared movement axis; walking and driving never change.": "Nur beim Steuern nach rechts neigen. Ohne Belegung bleibt die gemeinsame Bewegungsachse erhalten; Gehen und Fahren bleiben unverändert.",
+  "Pilot-only weapon fire (RB), independent of yaw keys. None keeps the original fire mapping.": "Waffenfeuer (RB) nur beim Steuern, unabhängig von den Giertasten. Ohne Belegung bleibt die bisherige Feuerbelegung erhalten.",
+  "Air RB": "Flug RB",
   "Aircraft Pitch Forward": "Flugzeugnase senken",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Senkt die Nase. Belege beide Nickrichtungen, um den Schub mit Vorwärts/Rückwärts zu steuern.",
   "Aircraft Pitch Back": "Flugzeugnase heben",

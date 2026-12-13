@@ -1,4 +1,11 @@
 export default {
+  "Aircraft Roll Left": "Przechylenie w lewo",
+  "Aircraft Roll Right": "Przechylenie w prawo",
+  "Aircraft Fire Override": "Osobny ostrzał w powietrzu",
+  "Pilot-only bank left. Bind both roll directions to replace the shared movement axis in flight.": "Przechylenie w lewo tylko podczas pilotowania. Przypisz oba kierunki, aby zastąpić wspólną oś ruchu podczas lotu.",
+  "Pilot-only bank right. Unbound keeps the shared movement axis; walking and driving never change.": "Przechylenie w prawo tylko podczas pilotowania. Brak przypisania zachowuje wspólną oś ruchu; chodzenie i jazda pozostają bez zmian.",
+  "Pilot-only weapon fire (RB), independent of yaw keys. None keeps the original fire mapping.": "Ostrzał (RB) tylko podczas pilotowania, niezależny od klawiszy odchylenia. Brak przypisania zachowuje pierwotne sterowanie ostrzałem.",
+  "Air RB": "Lot RB",
   "Aircraft Pitch Forward": "Opuść dziób",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Opuszcza dziób. Przypisz oba kierunki pochylenia, aby sterować ciągiem za pomocą klawiszy ruchu do przodu i do tyłu.",
   "Aircraft Pitch Back": "Unieś dziób",

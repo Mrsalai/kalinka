@@ -1,6 +1,13 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Aircraft Roll Left": "Roulis à gauche",
+  "Aircraft Roll Right": "Roulis à droite",
+  "Aircraft Fire Override": "Tir aérien indépendant",
+  "Pilot-only bank left. Bind both roll directions to replace the shared movement axis in flight.": "Incline à gauche uniquement en pilotant. Assignez les deux directions de roulis pour remplacer l’axe de déplacement commun en vol.",
+  "Pilot-only bank right. Unbound keeps the shared movement axis; walking and driving never change.": "Incline à droite uniquement en pilotant. Sans affectation, l’axe de déplacement commun est conservé ; la marche et la conduite restent inchangées.",
+  "Pilot-only weapon fire (RB), independent of yaw keys. None keeps the original fire mapping.": "Tir (RB) uniquement en pilotant, indépendant des touches de lacet. Sans affectation, le tir conserve sa commande d’origine.",
+  "Air RB": "Air : RB",
   "Aircraft Pitch Forward": "Piquer",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Baisse le nez de l’appareil. Assignez les deux sens du tangage pour régler la poussée avec les touches avancer et reculer.",
   "Aircraft Pitch Back": "Cabrer",

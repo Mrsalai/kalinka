@@ -1,4 +1,11 @@
 export default {
+  "Aircraft Roll Left": "Hava aracını sola yatır",
+  "Aircraft Roll Right": "Hava aracını sağa yatır",
+  "Aircraft Fire Override": "Ayrı hava aracı ateşi",
+  "Pilot-only bank left. Bind both roll directions to replace the shared movement axis in flight.": "Yalnızca pilotken sola yatırır. Uçuşta ortak hareket eksenini değiştirmek için her iki yatış yönüne de tuş atayın.",
+  "Pilot-only bank right. Unbound keeps the shared movement axis; walking and driving never change.": "Yalnızca pilotken sağa yatırır. Atanmamışsa ortak hareket eksenini korur; yürüme ve sürüş değişmez.",
+  "Pilot-only weapon fire (RB), independent of yaw keys. None keeps the original fire mapping.": "Yalnızca pilotken, sapma tuşlarından bağımsız silah ateşi (RB). Atanmamışsa özgün ateş atamasını korur.",
+  "Air RB": "Hava RB",
   "Aircraft Pitch Forward": "Burnu aşağı indir",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Burnu aşağı indirir. İleri ve geri tuşlarıyla gazı ayarlamak için her iki yunuslama yönüne de tuş atayın.",
   "Aircraft Pitch Back": "Burnu yukarı kaldır",

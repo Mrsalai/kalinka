@@ -1,6 +1,13 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Aircraft Roll Left": "항공기 왼쪽 롤",
+  "Aircraft Roll Right": "항공기 오른쪽 롤",
+  "Aircraft Fire Override": "항공기 발사 별도 지정",
+  "Pilot-only bank left. Bind both roll directions to replace the shared movement axis in flight.": "조종 중에만 왼쪽으로 기울입니다. 양쪽 롤 키를 모두 지정하면 비행 중 공용 이동 축을 대체합니다.",
+  "Pilot-only bank right. Unbound keeps the shared movement axis; walking and driving never change.": "조종 중에만 오른쪽으로 기울입니다. 미지정 시 공용 이동 축을 유지하며 도보와 운전 조작은 바뀌지 않습니다.",
+  "Pilot-only weapon fire (RB), independent of yaw keys. None keeps the original fire mapping.": "요 키와 별개로 조종 중에만 무기를 발사합니다(RB). 미지정 시 기존 발사 키를 유지합니다.",
+  "Air RB": "항공 RB",
   "Aircraft Pitch Forward": "기수 내리기",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "기수를 내립니다. 두 피치 방향에 모두 키를 지정하면 전진과 후진 키로 추력을 조절합니다.",
   "Aircraft Pitch Back": "기수 올리기",

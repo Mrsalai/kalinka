@@ -1,6 +1,13 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Aircraft Roll Left": "飛行器向左滾轉",
+  "Aircraft Roll Right": "飛行器向右滾轉",
+  "Aircraft Fire Override": "飛行器獨立開火",
+  "Pilot-only bank left. Bind both roll directions to replace the shared movement axis in flight.": "僅在駕駛飛行器時向左傾斜。綁定兩個滾轉方向後，飛行中將取代共用移動軸。",
+  "Pilot-only bank right. Unbound keeps the shared movement axis; walking and driving never change.": "僅在駕駛飛行器時向右傾斜。未綁定時保留共用移動軸；步行和駕車操作不變。",
+  "Pilot-only weapon fire (RB), independent of yaw keys. None keeps the original fire mapping.": "僅在駕駛飛行器時開火（RB），獨立於偏航按鍵。未綁定時保留原有開火對應。",
+  "Air RB": "飛行 RB",
   "Aircraft Pitch Forward": "機頭下俯",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "壓低機頭。為兩個俯仰方向都綁定按鍵後，即可用前進和後退鍵控制油門。",
   "Aircraft Pitch Back": "機頭上仰",

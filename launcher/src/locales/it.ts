@@ -1,4 +1,11 @@
 export default {
+  "Aircraft Roll Left": "Rollio a sinistra",
+  "Aircraft Roll Right": "Rollio a destra",
+  "Aircraft Fire Override": "Fuoco aereo separato",
+  "Pilot-only bank left. Bind both roll directions to replace the shared movement axis in flight.": "Inclina a sinistra solo durante il pilotaggio. Assegna entrambe le direzioni di rollio per sostituire in volo l’asse di movimento condiviso.",
+  "Pilot-only bank right. Unbound keeps the shared movement axis; walking and driving never change.": "Inclina a destra solo durante il pilotaggio. Senza assegnazione mantiene l’asse di movimento condiviso; camminata e guida non cambiano.",
+  "Pilot-only weapon fire (RB), independent of yaw keys. None keeps the original fire mapping.": "Fuoco delle armi (RB) solo durante il pilotaggio, indipendente dai tasti di imbardata. Senza assegnazione mantiene il comando di fuoco originale.",
+  "Air RB": "Volo RB",
   "Aircraft Pitch Forward": "Picchiata",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Abbassa il muso. Assegna entrambi i comandi di beccheggio per regolare la spinta con i tasti avanti e indietro.",
   "Aircraft Pitch Back": "Cabrata",

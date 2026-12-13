@@ -1,4 +1,11 @@
 export default {
+  "Aircraft Roll Left": "Alabeo a la izquierda",
+  "Aircraft Roll Right": "Alabeo a la derecha",
+  "Aircraft Fire Override": "Disparo de aeronave independiente",
+  "Pilot-only bank left. Bind both roll directions to replace the shared movement axis in flight.": "Inclina a la izquierda solo al pilotar. Asigna ambas direcciones de alabeo para sustituir el eje de movimiento compartido en vuelo.",
+  "Pilot-only bank right. Unbound keeps the shared movement axis; walking and driving never change.": "Inclina a la derecha solo al pilotar. Sin asignar conserva el eje de movimiento compartido; caminar y conducir no cambian.",
+  "Pilot-only weapon fire (RB), independent of yaw keys. None keeps the original fire mapping.": "Dispara armas (RB) solo al pilotar, independientemente de las teclas de guiñada. Sin asignar conserva el disparo original.",
+  "Air RB": "Aire RB",
   "Aircraft Pitch Forward": "Bajar el morro",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Baja el morro. Asigna ambas direcciones de cabeceo para controlar el empuje con las teclas de avance y retroceso.",
   "Aircraft Pitch Back": "Subir el morro",
