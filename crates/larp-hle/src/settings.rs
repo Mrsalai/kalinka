@@ -487,7 +487,22 @@ impl FileChoice {
                 &mut own
             }
         };
+        // Where the file is gone, it is written again from the text last
+        // written here, not from `file` or `fallback`: those can lack a
+        // change of another option that was written after they were taken.
+        static LAST: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let had = last.iter().position(|(path, _)| *path == self.path);
+        if let Some(i) = had {
+            if matches!(read_settings(&self.path), Ok(None)) {
+                *file = file::File::parse(&last[i].1);
+            }
+        }
         save_choice(&self.path, file, self.def, self.value)?;
+        match had {
+            Some(i) => last[i].1 = file.text(),
+            None => last.push((self.path.clone(), file.text())),
+        }
         match at {
             Some(i) => written[i].2 = self.revision,
             None => written.push((self.path.clone(), self.def.key, self.revision)),
@@ -2821,6 +2836,38 @@ mod tests {
         assert_eq!(choice("water_quality", "ultra", u64::MAX).write(None).unwrap(), true);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("; kept") && text.contains("water_quality = ultra"), "{text}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Review of the 0.7.0 port: a file that is gone is written again from
+    /// the text last written, so a text taken before another option's write
+    /// (F10's held file, a change's fallback) does not bring that option's
+    /// older value back.
+    #[test]
+    fn a_missing_file_comes_back_with_every_written_change() {
+        let path = std::env::temp_dir().join(format!("larp-recreate-{}.ini", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let def = |key: &str| SETTINGS.iter().find(|d| d.key == key).unwrap();
+        let choice = |key: &str, value: &'static str, revision: u64| FileChoice {
+            path: path.clone(),
+            def: def(key),
+            value,
+            revision,
+            fallback: "[untested]\ntaa = on\n".to_owned(),
+        };
+        // F10's held text, read before the other option's write.
+        let mut held = file::File::parse("[untested]\ntaa = on\n");
+        assert_eq!(choice("taa", "off", 1).write(None).unwrap(), true);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(choice("water_quality", "high", 2).write(Some(&mut held)).unwrap(), true);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("taa = off") && text.contains("water_quality = high"), "{text}");
+        assert!(held.text().contains("taa = off"), "{}", held.text());
+        // The same from a change's own fallback.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(choice("water_quality", "low", 3).write(None).unwrap(), true);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("taa = off") && text.contains("water_quality = low"), "{text}");
         let _ = std::fs::remove_file(&path);
     }
 
