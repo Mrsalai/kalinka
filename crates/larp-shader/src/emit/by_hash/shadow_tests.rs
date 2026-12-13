@@ -1,4 +1,4 @@
-//! #1172: an explicit experiment on two cascade shaders, without title files.
+//! Shadow program rules and cache keys, without title files.
 use super::{classifier_setting, lowering_of, rule_digest, shadow_pair_host, shadow_pair_target};
 use crate::dxbc::{Container, FourCC, u32_at};
 use crate::native::{
@@ -19,8 +19,26 @@ fn only_fixed_wave32_native_nvidia_can_opt_in() {
 
 // Exercise the real digest with a supplied hash and no title code.
 fn key_for(h: u64, typed: bool, paired: bool) -> [u8; 32] {
+    key_for_host(h, typed, paired, false)
+}
+
+fn key_for_host(h: u64, typed: bool, paired: bool, nvidia: bool) -> [u8; 32] {
     let c = Container { digest: [0; 16], version: (0, 0), size: 0, parts: vec![], raw: &[] };
-    rule_digest(&c, h, typed, paired)
+    rule_digest(&c, h, lowering_of(h, typed, nvidia), paired)
+}
+
+#[test]
+fn rounding_only_rekeys_the_nvidia_min_max_pyramid() {
+    const PYRAMID: u64 = 0x52a8_6f2c_41d1_882b;
+    assert_eq!(super::ROUNDED_POINT_SAMPLES, &[PYRAMID]);
+    for h in [PYRAMID, PYRAMID ^ 1, 0x9991e29feaa26e3e, 0xbe6ce5d849d51127] {
+        assert!(!lowering_of(h, false, false).rounded_points);
+        assert_eq!(lowering_of(h, false, true).rounded_points, h == PYRAMID);
+        for (typed, paired) in [(false, false), (true, true)] {
+            let key = |nvidia| key_for_host(h, typed, paired, nvidia);
+            assert_eq!(key(true) != key(false), h == PYRAMID, "{h:016x}");
+        }
+    }
 }
 
 #[test]
@@ -38,8 +56,8 @@ fn classifier_switch_respects_off_and_preserves_existing_opt_ins() {
 fn typed_flags_rekey_the_three_classifiers_only() {
     assert!(!crate::SWITCHES.contains(&"LARP_CLASSIFIER_UINT"));
     for h in [0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272] {
-        assert_eq!(lowering_of(h, false).uint_buffer, None);
-        assert_eq!(lowering_of(h, true).uint_buffer, Some((4, 480)));
+        assert_eq!(lowering_of(h, false, false).uint_buffer, None);
+        assert_eq!(lowering_of(h, true, false).uint_buffer, Some((4, 480)));
         assert_ne!(key_for(h, false, false), key_for(h, true, false));
         assert_eq!(key_for(h, true, false), key_for(h, true, true));
     }
