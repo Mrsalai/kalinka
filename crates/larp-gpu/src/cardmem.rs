@@ -586,6 +586,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         free_in_streamed_heaps_mb = mb(a.streamed_free),
         free_in_live_buffer_heaps_mb = buffers.map(|space| mb(space.free_in_live)),
         empty_buffer_heaps_mb = buffers.map(|space| mb(space.empty)),
+        reused_object_kept_mb = buffers.map(|space| mb(space.object_kept)),
+        reused_object_live_mb = buffers.map(|space| mb(space.object_live)),
         "card memory summary"
     );
 }

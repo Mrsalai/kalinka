@@ -2668,9 +2668,9 @@ impl Shadow {
 
     /// The copy of the buffer object `object` (`crate::bufobj`): as
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
-    /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
-    /// apart from the copies of memory the GPU owns.
-    fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
+    /// object's size on 64 KiB. A recycled placement returns its required
+    /// first upload extent. It may never be published without that upload.
+    fn uploaded_copy(object: Arc<crate::bufobj::Object>, allow_reuse: bool) -> Option<(Shadow, Option<u64>)> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         // `LARP_OBJECT_DIRECT=1` (opt-in, default off): in card memory the CPU
@@ -2681,12 +2681,14 @@ impl Shadow {
         } else {
             None
         };
-        let (buffer, object_direct, slab) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
-            None => match crate::ownedslab::shadow_buffer(size, false) {
-                Some((buffer, placed)) => (buffer, None, Some(placed)),
-                None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
-            },
+        let (buffer, object_direct, slab, recycled) = if let Some((buffer, map)) = direct {
+            (buffer, Some(Box::new(objdirect::Direct::new(map))), None, None)
+        } else if allow_reuse && let Some(buffer) = crate::ownedslab::recycled_object(size) {
+            (buffer, None, None, Some(size))
+        } else if let Some((buffer, placed)) = crate::ownedslab::shadow_buffer(size, false) {
+            (buffer, None, Some(placed), None)
+        } else {
+            (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None, None)
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -2699,7 +2701,7 @@ impl Shadow {
         shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
-        Some(shadow)
+        Some((shadow, recycled))
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -4509,6 +4511,19 @@ static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// and bytes each, then those that found no upload buffer.
 pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// Keep the cut length with the mapping. A recycled object's first copy
+/// covers its whole placement, even if the object ends mid-page.
+struct SendPiece {
+    piece: crate::staging::Piece,
+    len: u64,
+}
+
+impl Sends {
+    fn cut(&mut self, len: u64, made: &mut Option<crate::staging::Made>) -> Result<SendPiece, crate::staging::Want> {
+        Ok(SendPiece { piece: self.staging.cut_from(len, made)?, len })
+    }
+}
+
 /// [`OWNED_SENDS`] taken for a copy's first upload ([`Upload::First`]) by
 /// [`lookup`], with the piece of upload memory cut for it: under the table's
 /// write lock, before the copy is stored in the table and before that lock
@@ -4543,9 +4558,9 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 fn first_sends(
     len: u64,
     made: &mut Option<crate::staging::Made>,
-) -> Result<(std::sync::MutexGuard<'static, Sends>, crate::staging::Piece), crate::staging::Want> {
+) -> Result<(std::sync::MutexGuard<'static, Sends>, SendPiece), crate::staging::Want> {
     let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    let piece = sends.staging.cut_from(len, made)?;
+    let piece = sends.cut(len, made)?;
     OWNED_WAITING.store(true, Ordering::Release);
     Ok((sends, piece))
 }
@@ -4566,7 +4581,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        match sends.staging.cut_from(shadow.len, &mut made) {
+        match sends.cut(shadow.len, &mut made) {
             Ok(piece) => {
                 owned_upload_held(sends, piece, shadow, why);
                 // (Made for another length: dropped unlocked.)
@@ -4602,19 +4617,44 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
+/// Never read title memory beyond the object. Preserve the zero tail of
+/// a fresh allocation on the first upload to a reused range.
+fn upload_payload(staged: &mut [u8], len: usize) -> &mut [u8] {
+    let (payload, tail) = staged.split_at_mut(len);
+    if !tail.is_empty() {
+        tail.fill(0);
+    }
+    payload
+}
+
+#[test]
+fn recycled_upload_clears_the_entire_tail_and_preserves_neighbouring_pieces() {
+    for len in [1_usize, 255, 256, 257, 65535, 65536, 65537, 1 << 20] {
+        let extent = len.next_multiple_of(1 << 16);
+        let mut bytes = vec![0xac; extent + 2];
+        let payload = upload_payload(&mut bytes[1..=extent], len);
+        assert_eq!(payload.len(), len);
+        payload.fill(0x55);
+        assert!(bytes[1..=len].iter().all(|&b| b == 0x55));
+        assert!(bytes[1 + len..1 + extent].iter().all(|&b| b == 0));
+        assert_eq!((bytes[0], bytes[1 + extent]), (0xac, 0xac));
+    }
+}
+
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
 /// `shadow.len` bytes at least).
 fn owned_upload_held(
     mut sends: std::sync::MutexGuard<'static, Sends>,
-    piece: crate::staging::Piece,
+    SendPiece { piece, len: transfer }: SendPiece,
     shadow: &Arc<Shadow>,
     why: Upload,
 ) {
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-    // SAFETY: the upload memory's mapping, `len` bytes at least.
-    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    // SAFETY: Sends::cut reserved exactly this extent in the mapped buffer.
+    let staged = unsafe { std::slice::from_raw_parts_mut(data, transfer as usize) };
+    let into = upload_payload(staged, len as usize);
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -4661,7 +4701,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: transfer, arena });
     objdirect::queued(shadow);
     OWNED_WAITING.store(true, Ordering::Release);
 }
@@ -5259,6 +5299,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
     let mut upload: Option<crate::staging::Made> = None;
+    let mut allow_reuse = true;
     'ask: loop {
         // Most asks find the buffer's copy made and its class as it was:
         // under the read lock, which all recording threads share. Else what
@@ -5323,14 +5364,20 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         };
         let bytes = seen.end - key.0;
         // Made with no lock held.
-        let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
-            Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
-            Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
-                Some(fed) => fed,
-                None => Arc::new(mirrored(key.0, bytes, false)?),
-            },
-            Plan::Mirrored => Arc::new(mirrored(key.0, bytes, false)?),
+        let (copy, recycled) = match plan {
+            Plan::Uploaded(object) => {
+                let (shadow, extent) = Shadow::uploaded_copy(object, allow_reuse)?;
+                (Arc::new(shadow), extent)
+            }
+            Plan::Owned => (Arc::new(Shadow::owned_copy(key.0, bytes, false)?), None),
+            Plan::Fed(from, to) => {
+                let copy = match fed_for(key.0, bytes, from, to) {
+                    Some(fed) => fed,
+                    None => Arc::new(mirrored(key.0, bytes, false)?),
+                };
+                (copy, None)
+            }
+            Plan::Mirrored => (Arc::new(mirrored(key.0, bytes, false)?), None),
         };
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
@@ -5364,7 +5411,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
             let sends = if first && !no_memory {
-                match first_sends(copy.len, &mut upload) {
+                match first_sends(recycled.unwrap_or(copy.len), &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
                         // Nothing stored: both locks let go while it is made.
@@ -5372,6 +5419,13 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                         drop(upload.take());
                         match want.make() {
                             Some(made) => upload = Some(made),
+                            None if recycled.is_some() => {
+                                // Never expose a previous object's bytes. Retry
+                                // once with the original zeroed allocation path.
+                                drop(copy);
+                                allow_reuse = false;
+                                continue 'ask;
+                            }
                             None => no_memory = true,
                         }
                         continue;
@@ -5380,6 +5434,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             } else {
                 None
             };
+            debug_assert!(recycled.is_none() || sends.is_some());
             if let Some(object) = &copy.uploaded {
                 object.first_use();
             }
