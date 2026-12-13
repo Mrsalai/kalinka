@@ -459,6 +459,44 @@ pub(crate) fn will_copy<'a>(mut runs: impl Iterator<Item = &'a HostList>) -> boo
 }
 
 #[test]
+#[ignore = "requires a D3D12 adapter with enhanced barriers"]
+fn probing_an_exposure_target_preserves_pending_and_recorded_copies() {
+    let host = crate::host::host().expect("a D3D12 device");
+    crate::resource::with_test_exposure_target(|target| {
+        // The texture already exists when the first read Map asks for a buffer.
+        let texture = crate::resource::host_copy(target).unwrap();
+        let address = texture_buffer(target as usize, Case::ReadMap).unwrap();
+        for _ in 0..2 {
+            assert!(will_copy(std::iter::empty()));
+        }
+        let first = written(&[]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0.data, address);
+        assert!(Arc::ptr_eq(&first[0].1, &texture));
+        assert!(!will_copy(std::iter::empty()));
+
+        let other = host.new_list().unwrap();
+        other.close();
+        let writer = host.new_list().unwrap();
+        writer.uses(target, &texture, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32);
+        writer.close();
+        assert!(!will_copy([&other].into_iter()));
+        assert!(will_copy([&other, &writer].into_iter()));
+        let copies = written(&[&other, &writer, &writer]);
+        assert_eq!(copies.len(), 1);
+        assert!(Arc::ptr_eq(&first[0].0, &copies[0].0));
+        assert!(Arc::ptr_eq(&texture, &copies[0].1));
+        not_recorded(&copies);
+        assert!(will_copy([&other].into_iter()));
+        assert_eq!(written(&[&writer]).len(), 1);
+        assert!(!will_copy([&other].into_iter()));
+        not_recorded(&copies);
+    });
+    // The target went away before the retry.
+    assert!(!will_copy(std::iter::empty()));
+}
+
+#[test]
 fn readback_matches_resource_identity_on_either_side_of_the_size_cutoff() {
     let mut buffers = HashMap::from([(8, ()), (17, ())]);
     let mut writes = crate::host::FastMap::default();
