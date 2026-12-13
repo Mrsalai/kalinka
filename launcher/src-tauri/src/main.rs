@@ -487,9 +487,10 @@ fn webview_guidance_only_appears_when_runtime_detection_fails() {
 
 fn main() {
     std::hint::black_box(BUILD_ID);
+    let steam_launch = std::env::args_os().any(|arg| arg == "--steam-launch");
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             updater::cleanup_old_launcher();
             let legacy = Path::new("F:/UserData/larp-launcher");
             let portable = std::env::current_exe()
@@ -512,9 +513,19 @@ fn main() {
                 runner: process::Runner::default(),
             });
             let window = &app.config().app.windows[0];
-            let result = tauri::WebviewWindowBuilder::from_config(app, window)?
-                .data_directory(webview_data)
-                .build();
+            let builder = tauri::WebviewWindowBuilder::from_config(app, window)?
+                .data_directory(webview_data);
+            let result = if steam_launch {
+                // Keep Tauri's event loop alive without exposing the launcher UI.
+                let hidden = builder.visible(false).build()?;
+                let state = app.state::<Launcher>();
+                let config = Config::load(&state.base)?;
+                let changes = settings::load(&config.paths.data_dir)?;
+                state.runner.start_steam(app.handle().clone(), &state.base, config, changes)?;
+                Ok(hidden)
+            } else {
+                builder.build()
+            };
             #[cfg(windows)]
             if let Err(error) = &result {
                 show_window_error(error);
