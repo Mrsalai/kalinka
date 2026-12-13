@@ -950,11 +950,20 @@ fn should_boost_priority(env_value: Option<&str>, logical_cpus: usize) -> bool {
     }
 }
 
+/// The translators' thread priority, as Windows numbers it: above normal
+/// (1) or normal (0), by [`should_boost_priority`]. The storage workers run
+/// level with it (`larp_hle` dstorage `worker_priority`).
+pub(super) fn priority() -> i32 {
+    static PRIORITY: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+        i32::from(should_boost_priority(std::env::var("LARP_THIN_PRIORITY").ok().as_deref(), cpus))
+    })
+}
+
 fn start() {
     let n = threads();
-    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-    let boost_prio =
-        should_boost_priority(std::env::var("LARP_THIN_PRIORITY").ok().as_deref(), cpus);
+    let boost_prio = priority() > 0;
     let cores_asked = std::env::var("LARP_THIN_CORES").ok().map(|v| v.trim().to_ascii_lowercase());
     let fast_cores = matches!(cores_asked.as_deref(), Some("1" | "fast" | "pcores"));
     // Default on a symmetric multi-CCD CPU whose title runs on one cache domain:
@@ -2079,6 +2088,16 @@ mod scheduler_tests {
         let r = Arc::new(Recording::new(0));
         r.required.store(required, Release);
         r
+    }
+
+    #[test]
+    fn the_translators_run_above_normal_unless_asked_for_normal() {
+        assert!(should_boost_priority(None, 16));
+        assert!(!should_boost_priority(None, 8));
+        assert!(should_boost_priority(Some("on"), 8));
+        for normal in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
+            assert!(!should_boost_priority(Some(normal), 16));
+        }
     }
 
     #[test]
