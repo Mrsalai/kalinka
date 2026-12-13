@@ -317,6 +317,36 @@ test('DLSS-G HUD and subtitle recomposition is independent of the unlocker and n
   }
 })
 
+test('auto-soft keeps the manual launcher bias visible and inactive without changing the title setting', async () => {
+  const auto = launchFields.find(f => f.key === 'autoMipBias')
+  const manual = launchFields.find(f => f.key === 'mipBias')
+  assert.equal(auto.control, 'toggle')
+  assert.equal(manual.placeholder, 'Default')
+  assert.equal(advancedEngineFields.filter(key => key === auto.key).length, 1)
+  assert.equal(advancedEngineFields[advancedEngineFields.indexOf(auto.key) + 1], manual.key)
+  const state = launchFieldState({ autoMipBias: false, mipBias: -0.5 })
+  const toggle = Object.assign(new state.HTMLInputElement(), { type: 'checkbox', reportValidity: () => true })
+  const number = Object.assign(new state.HTMLInputElement(), { type: 'number', value: '', reportValidity: () => true })
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') assert.notEqual(t(auto.description), auto.description, code)
+    assert.ok(state.renderLaunchFieldRow(auto).includes('auto-soft'), code)
+    for (const checked of [true, false]) {
+      toggle.checked = checked
+      state.handleLaunchInput(toggle, auto.key)
+      const row = state.renderLaunchFieldRow(manual)
+      assert.match(row, /data-option="mipBias"\s+value="-0\.5"/)
+      assert.equal(/<input\b[^>]* disabled>/.test(row), checked, code)
+      assert.equal(/<button\b[^>]* disabled>/.test(row), checked, code)
+      assert.equal(state.getFieldDimState('manual_mip_bias').disabled, false)
+      if (checked) state.handleLaunchInput(number, manual.key)
+      assert.deepEqual(state.config.launch, { autoMipBias: checked, mipBias: -0.5 })
+    }
+  }
+  state.handleLaunchInput(number, manual.key)
+  assert.equal(state.config.launch.mipBias, null)
+})
+
 test('Graphics exposes only supported anisotropy levels and keeps texture mip bias', async () => {
   const field = launchFields.find(f => f.key === 'anisotropy')
   assert.equal(graphicsTabFields.filter(key => key === field.key).length, 1)

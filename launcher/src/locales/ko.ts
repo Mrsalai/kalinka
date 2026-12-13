@@ -1058,6 +1058,8 @@ export default {
   "Minimum anisotropic filtering": "최소 이방성 필터링 수준",
   "May sharpen tiled textures with mipmaps at shallow viewing angles and increase GPU time. Higher game settings stay in effect. Default keeps LARP_ANISOTROPY.": "밉맵이 있는 반복 텍스처를 비스듬히 볼 때 더 선명해질 수 있지만 GPU 처리 시간이 늘어날 수 있습니다. 게임의 설정값이 더 높으면 그대로 유지합니다. 기본값은 LARP_ANISOTROPY 값을 유지합니다.",
   "Choose Default, 2×, 4×, 8× or 16× for anisotropic filtering.": "이방성 필터링 수준으로 기본값, 2×, 4×, 8× 또는 16×를 선택하세요.",
+  "Automatic mip bias (auto-soft)": "자동 밉 바이어스 (auto-soft)",
+  "Uses the upscaling ratio in place of the saved launcher value. Adds to the game’s mip bias and may increase shimmer.": "런처에 저장된 값 대신 업스케일링 비율에 따라 조정합니다. 게임 자체의 밉 바이어스에 더해지며 반짝임이 심해질 수 있습니다.",
   "Texture Mip Bias": "텍스처 밉 바이어스",
   "Texture Retention Cache Budget": "텍스처 보존 캐시 예산",
   "Texture cache": "텍스처 캐시",

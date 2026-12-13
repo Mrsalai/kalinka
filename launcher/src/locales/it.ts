@@ -891,6 +891,8 @@ export default {
   "Minimum anisotropic filtering": "Livello minimo del filtro anisotropico",
   "May sharpen tiled textures with mipmaps at shallow viewing angles and increase GPU time. Higher game settings stay in effect. Default keeps LARP_ANISOTROPY.": "Può rendere più nitide le texture ripetute con mipmap viste di scorcio e aumentare il tempo di elaborazione della GPU. I valori più alti del gioco restano attivi. «Predefinito» mantiene LARP_ANISOTROPY.",
   "Choose Default, 2×, 4×, 8× or 16× for anisotropic filtering.": "Scegli Predefinito, 2×, 4×, 8× o 16× per il filtro anisotropico.",
+  "Automatic mip bias (auto-soft)": "Bias mip automatico (auto-soft)",
+  "Uses the upscaling ratio in place of the saved launcher value. Adds to the game’s mip bias and may increase shimmer.": "Usa il fattore di upscaling al posto del valore salvato nel launcher. Si somma al bias mip del gioco e può aumentare lo sfarfallio.",
   "Texture Mip Bias": "Bias del livello mip delle texture",
   "Texture cache": "Cache delle texture",
   "Texture detail": "Dettaglio texture",

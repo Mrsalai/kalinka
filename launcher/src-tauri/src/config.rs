@@ -89,6 +89,7 @@ pub struct LaunchOptions {
     pub dlss_preset: String,
     pub dlss_int8: String,
     pub rt: String,
+    pub auto_mip_bias: bool,
     pub mip_bias: Option<f32>,
     pub anisotropy: String,
     pub subrender_workers: u8,
@@ -133,6 +134,7 @@ impl Default for LaunchOptions {
             dlss_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
+            auto_mip_bias: false,
             mip_bias: None,
             anisotropy: DEFAULT.into(),
             subrender_workers: 8,
@@ -639,6 +641,21 @@ mod tests {
         let restored = serde_json::from_value::<Config>(saved).unwrap();
         assert!(restored.launch.frame_generation_ui);
         assert!(!restored.launch.use_mfg_unlocker);
+    }
+
+    #[test]
+    fn automatic_mip_bias_preserves_the_saved_manual_offset() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"mipBias":-0.5}}"#).unwrap();
+        assert!(!config.launch.auto_mip_bias);
+        for enabled in [true, false] {
+            config.launch.auto_mip_bias = enabled;
+            config.validate().unwrap();
+            let saved = serde_json::to_value(&config).unwrap();
+            assert_eq!(saved["launch"]["autoMipBias"], enabled);
+            config = serde_json::from_value(saved).unwrap();
+            assert_eq!(config.launch.auto_mip_bias, enabled);
+            assert_eq!(config.launch.mip_bias, Some(-0.5));
+        }
     }
 
     #[test]

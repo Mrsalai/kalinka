@@ -1074,6 +1074,8 @@ export default {
   "Minimum anisotropic filtering": "最低非等向性過濾等級",
   "May sharpen tiled textures with mipmaps at shallow viewing angles and increase GPU time. Higher game settings stay in effect. Default keeps LARP_ANISOTROPY.": "以小角度觀看表面時，採用 Mipmap 的重複材質可能更清晰，但會增加 GPU 處理時間。遊戲中更高的過濾等級會保留。選擇「預設」會保留 LARP_ANISOTROPY 的值。",
   "Choose Default, 2×, 4×, 8× or 16× for anisotropic filtering.": "請將非等向性過濾設為「預設」、2×、4×、8× 或 16×。",
+  "Automatic mip bias (auto-soft)": "自動 Mip 偏移（auto-soft）",
+  "Uses the upscaling ratio in place of the saved launcher value. Adds to the game’s mip bias and may increase shimmer.": "依升頻比例計算偏移，暫時取代啟動器中儲存的數值。此偏移會與遊戲本身的 Mip 偏移相加，可能使閃爍更明顯。",
   "Texture Mip Bias": "材質 Mip 偏移",
   "Texture Retention Cache Budget": "紋理保留快取預算",
   "Texture cache": "材質快取",

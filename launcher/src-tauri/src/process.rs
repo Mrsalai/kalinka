@@ -608,7 +608,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.ds_lightbar != "dynamic" && !launch.ds_lightbar.is_empty() {
         child.env("LARP_DS_LIGHTBAR", &launch.ds_lightbar);
     }
-    if let Some(bias) = launch.mip_bias {
+    if launch.auto_mip_bias {
+        child.env("LARP_MIP_BIAS", "auto-soft");
+    } else if let Some(bias) = launch.mip_bias {
         child.env("LARP_MIP_BIAS", bias.to_string());
     }
     if let Some(mb) = launch.kept_mips_mb {
@@ -2236,6 +2238,35 @@ mod tests {
                 ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn auto_soft_replaces_the_manual_launcher_offset_only_for_play() {
+        const KEY: &str = "LARP_MIP_BIAS";
+        assert!(is_managed_larp_env(KEY));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut config = shader_config(root);
+        for (manual, auto, expected) in [
+            (None, false, None),
+            (None, true, Some("auto-soft")),
+            (Some(-0.5), false, Some("-0.5")),
+            (Some(-0.5), true, Some("auto-soft")),
+            (Some(-0.5), false, Some("-0.5")),
+            (Some(0.0), false, Some("0")),
+        ] {
+            config.launch.mip_bias = manual;
+            config.launch.auto_mip_bias = auto;
+            for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
+                let child = prepare_command(&config, root, kind).unwrap();
+                let value = child.get_envs()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(KEY))
+                    .and_then(|(_, value)| value);
+                let wanted = if kind == Kind::Play { expected } else { None };
+                assert_eq!(value, wanted.map(std::ffi::OsStr::new), "{kind:?}");
+                assert_eq!(config.launch.mip_bias, manual);
+            }
         }
     }
 
