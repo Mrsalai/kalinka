@@ -202,7 +202,7 @@ pub(crate) const FAST_FP: u32 = 512;
 
 /// The lowering and clean-up passes that run before DXIL is written.
 /// `LARP_SHADER_OPT`:
-/// - unset: every pass.
+/// - unset: every pass but 256 ([`DEFAULT_OFF`]).
 /// - `0`: disable all optional passes.
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -253,8 +253,19 @@ pub fn amd_strict_fp() -> bool {
         && !*KEEP_FAST.get_or_init(|| std::env::var("LARP_AMD_FAST_FP").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
-/// unreadable.
+/// Passes left out when `LARP_SHADER_OPT` is unset or unreadable; naming
+/// them in the number still turns them on.
+///
+/// `FAST_MUL_LEGACY`: the legacy multiply's `0 x Inf = 0` is what the title's
+/// HDR lighting relies on near the sun, and the fast product is taken
+/// wherever `may_be_non_finite` cannot see an Inf coming, which misses
+/// texture reads and products that overflow. Issue 408: black discs on the
+/// sun and its glint on the water with the default 16383 on 0.7.0, gone with
+/// only this bit off (16127), at the same frame rate.
+const DEFAULT_OFF: u32 = FAST_MUL_LEGACY;
+
+/// `LARP_SHADER_OPT`'s value; every pass but [`DEFAULT_OFF`] when it is
+/// unset or unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
         .map(str::trim)
@@ -263,14 +274,16 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
-    parsed.map_or(all, |n| n & all)
+    parsed.map_or(all & !DEFAULT_OFF, |n| n & all)
 }
 
 #[cfg(test)]
 #[test]
-fn fast_legacy_mul_is_on_by_default_and_can_be_disabled() {
-    assert_ne!(parse_shader_opt(None) & FAST_MUL_LEGACY, 0);
-    assert_ne!(parse_shader_opt(Some("invalid")) & FAST_MUL_LEGACY, 0);
+fn fast_legacy_mul_is_off_by_default_and_can_be_enabled() {
+    assert_eq!(parse_shader_opt(None) & FAST_MUL_LEGACY, 0);
+    assert_eq!(parse_shader_opt(Some("invalid")) & FAST_MUL_LEGACY, 0);
+    assert_ne!(parse_shader_opt(None) & FAST_FP, 0);
+    assert_ne!(parse_shader_opt(Some("16383")) & FAST_MUL_LEGACY, 0);
     assert_eq!(parse_shader_opt(Some("0x100")), FAST_MUL_LEGACY);
     assert_eq!(parse_shader_opt(Some("256")), FAST_MUL_LEGACY);
     assert_eq!(parse_shader_opt(Some("0")), 0);
