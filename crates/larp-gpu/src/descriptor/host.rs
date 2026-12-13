@@ -104,6 +104,65 @@ pub(crate) struct HostHeap {
 /// bits), and not 0, which is a slot that shows nothing.
 const REMADE_AWAY: u64 = u32::MAX as u64;
 
+/// One buffer write made by the serialized heap walk itself. The walk
+/// already updates this slot's pick, so defer just this notification until
+/// it knows whether the pick actually describes the published descriptor.
+/// Other writes (including nested calls) always queue their own changes.
+pub(crate) struct HeapPassChange<'a> {
+    changed: &'a Mutex<std::collections::HashSet<u32>>,
+    index: u32,
+    pending: bool,
+    published: Option<([u32; 3], usize)>,
+}
+
+impl<'a> HeapPassChange<'a> {
+    fn new(changed: &'a Mutex<std::collections::HashSet<u32>>, index: u32) -> Self {
+        Self { changed, index, pending: false, published: None }
+    }
+
+    /// Called only after Picks::update. Re-read the complete record on a
+    /// potential match: entry_at alone omits the generation, and inline
+    /// records have no entry at all.
+    pub(crate) fn recorded(self, handle: u64, picked: Option<(Option<u32>, usize)>) {
+        self.finish(picked, || super::read_record::<3>(handle));
+    }
+
+    #[inline]
+    fn finish(mut self, picked: Option<(Option<u32>, usize)>, current: impl FnOnce() -> [u32; 3]) {
+        if let Some((record, resource)) = self.published
+            && let entry = (record[2] >> super::KIND_SHIFT == 0).then_some(record[1])
+            && picked == Some((entry, resource))
+            && current() == record
+        {
+            self.pending = false;
+        }
+    }
+}
+
+impl Drop for HeapPassChange<'_> {
+    fn drop(&mut self) {
+        // A failed make, missing copy, mismatched pick or aborted walk
+        // needs the original follow-up. Never remove another writer's slot.
+        if self.pending {
+            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(self.index);
+        }
+    }
+}
+
+#[inline]
+fn queue_buffer_change(
+    changed: &Mutex<std::collections::HashSet<u32>>,
+    index: u32,
+    is_buffer: bool,
+    pass: Option<&mut HeapPassChange<'_>>,
+) {
+    if let Some(pass) = pass && is_buffer {
+        pass.pending = true;
+    } else {
+        changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+    }
+}
+
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum By {
@@ -1392,7 +1451,7 @@ impl HostHeap {
         made.set(0);
         self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
         self.make_null(index);
-        self.note_buffer(index, None);
+        self.note_buffer(index, None, None);
     }
 
     /// Whether title slot `index` holds a host resource for what it shows.
@@ -1493,7 +1552,7 @@ impl HostHeap {
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all.
-    fn note_buffer(&self, index: u32, view: Option<&View>) {
+    fn note_buffer(&self, index: u32, view: Option<&View>, pass: Option<&mut HeapPassChange<'_>>) {
         if self.sampler {
             return;
         }
@@ -1534,10 +1593,7 @@ impl HostHeap {
             mirror.set_buffer(index, stride.is_some());
         }
         if was {
-            self.changed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(index);
+            queue_buffer_change(&self.changed, index, stride.is_some(), pass);
         }
     }
 
@@ -1828,7 +1884,7 @@ impl HostHeap {
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, true);
+        let _ = self.make_from(index, handle, by, true, None);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -1842,7 +1898,14 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from(index, handle, by, false)
+        self.make_from(index, handle, by, false, None)
+    }
+
+    /// Only the heap walk that updates Picks may consume its own write.
+    pub(crate) fn mirror_for_heap_pass(&self, index: u32, handle: u64) -> (Option<View>, Option<HeapPassChange<'_>>) {
+        let mut change = HeapPassChange::new(&self.changed, index);
+        let view = self.make_from(index, handle, By::Draw, false, Some(&mut change));
+        (view, change.pending.then_some(change))
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -1860,7 +1923,7 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
-    fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+    fn make_from(&self, index: u32, handle: u64, by: By, again: bool, mut pass: Option<&mut HeapPassChange<'_>>) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
@@ -2015,7 +2078,7 @@ impl HostHeap {
                 crate::texevents::not_shown(handle);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, None);
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
@@ -2072,7 +2135,7 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            self.note_buffer(index, Some(&view), pass.as_deref_mut());
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -2178,6 +2241,15 @@ impl HostHeap {
             }
             self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
             let kept = kept.map(|k| k.0);
+            // Only a real host resource qualifies, never a neutral stand-in.
+            // The caller can acknowledge it only after publication below.
+            if let Some(pass) = pass
+                && pass.pending
+                && let Some(Some(resource)) = &kept
+                && made.get() == key && key != 0 && key != REMADE_AWAY
+            {
+                pass.published = Some(([tag, i, generation], windows::core::Interface::as_raw(resource) as usize));
+            }
             // A title slot keeps why it reads nothing for the draws that
             // read it later; a texture not copied yet is copied by then.
             #[cfg(feature = "diagnostics")]
@@ -4266,6 +4338,53 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heap_walk_retries_unpublished_or_mismatched_buffer_picks() {
+        let retries = |record, published: bool, picked, current| {
+            let changed = Mutex::default();
+            let mut pass = HeapPassChange::new(&changed, 7);
+            queue_buffer_change(&changed, 7, true, Some(&mut pass));
+            pass.published = published.then_some((record, 123));
+            pass.finish(picked, || current);
+            changed.into_inner().unwrap().contains(&7)
+        };
+        let object = [VIEW_TAG, 9, 3];
+        let copy = Some((Some(9), 123));
+        assert!(!retries(object, true, copy, object));
+        assert!(retries(object, false, copy, object));
+        assert!(retries(object, true, None, object));
+        assert!(retries(object, true, Some((Some(9), 456)), object));
+        assert!(retries(object, true, Some((Some(8), 123)), object));
+        assert!(retries(object, true, copy, [VIEW_TAG, 9, 4]));
+        let inline = [VIEW_TAG, 9, super::super::PLACED << super::super::KIND_SHIFT];
+        assert!(!retries(inline, true, Some((None, 123)), inline));
+        assert!(retries(inline, true, copy, inline));
+        assert!(retries(inline, true, Some((None, 123)), [VIEW_TAG, 10, inline[2]]));
+    }
+
+    #[test]
+    fn heap_walk_keeps_aborted_nested_and_removed_slot_changes() {
+        let changed = Mutex::default();
+        let mut pass = HeapPassChange::new(&changed, 7);
+        queue_buffer_change(&changed, 7, true, Some(&mut pass));
+        assert!(changed.lock().unwrap().is_empty());
+        // A separate writer during the pass, even on the same thread.
+        queue_buffer_change(&changed, 7, true, None);
+        queue_buffer_change(&changed, 8, true, None);
+        let record = [VIEW_TAG, 9, 3];
+        pass.published = Some((record, 123));
+        pass.finish(Some((Some(9), 123)), || record);
+        {
+            let mut aborted = HeapPassChange::new(&changed, 10);
+            queue_buffer_change(&changed, 10, true, Some(&mut aborted));
+        }
+        let mut removal = HeapPassChange::new(&changed, 11);
+        queue_buffer_change(&changed, 11, false, Some(&mut removal));
+        assert!(!removal.pending);
+        drop(removal);
+        assert_eq!(changed.into_inner().unwrap(), std::collections::HashSet::from([7, 8, 10, 11]));
+    }
 
     #[test]
     fn one_texture_description_checks_format_mips_and_slices() {
