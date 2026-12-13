@@ -5,6 +5,65 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+fn requested_level(value: &str) -> u32 {
+    match value.trim() {
+        "2" => 2,
+        "4" => 4,
+        "8" => 8,
+        "16" => 16,
+        _ => 0,
+    }
+}
+
+/// One policy per device lifetime. Static sampler places and root signatures
+/// must agree with the descriptors created later by the title.
+pub(crate) fn anisotropy() -> u32 {
+    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let level = requested_level(&std::env::var("LARP_ANISOTROPY").unwrap_or_default());
+        if level != 0 {
+            tracing::info!(level, "LARP_ANISOTROPY: enabled for wrapping, mip-filtered textures");
+        }
+        level
+    })
+}
+
+/// Repeating UVs and a mip chain are a heuristic for surface textures.
+/// Preserve comparison/reduction filters, point taps, UI clamp and fixed
+/// mips. MaxAnisotropy is ignored for plain trilinear filtering.
+pub(crate) fn raise_filter(
+    level: u32,
+    filter: u32,
+    uv: [u32; 2],
+    current: u32,
+    comparison: u32,
+    lod: [f32; 2],
+) -> bool {
+    level != 0
+        && (filter == 0x15 || (filter == 0x55 && current < level))
+        && uv == [1, 1]
+        && matches!(comparison, 1 | 8)
+        && lod[0].is_finite()
+        && lod[1].is_finite()
+        && lod[1] - lod[0] >= 1.0
+}
+
+pub(crate) fn filtered(mut desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let level = anisotropy();
+    if level != 0 && raise_filter(
+        level,
+        desc.Filter.0 as u32,
+        [desc.AddressU.0 as u32, desc.AddressV.0 as u32],
+        desc.MaxAnisotropy,
+        desc.ComparisonFunc.0 as u32,
+        [desc.MinLOD, desc.MaxLOD],
+    ) {
+        desc.Filter = D3D12_FILTER_ANISOTROPIC;
+        desc.MaxAnisotropy = level;
+    }
+    desc
+}
+
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Fields {
@@ -106,7 +165,30 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 
 #[cfg(test)]
 mod tests {
-    use super::console;
+    use super::{console, raise_filter, requested_level};
+
+    #[test]
+    fn filtering_is_opt_in_and_never_weakens_existing_anisotropy() {
+        for value in ["", "1", "3", "0", "16x", "32", "-1"] {
+            assert_eq!(requested_level(value), 0);
+        }
+        for level in [2, 4, 8, 16] {
+            assert_eq!(requested_level(&level.to_string()), level);
+            assert!(raise_filter(level, 0x15, [1, 1], 16, 1, [0.0, 12.0]));
+            assert!(raise_filter(level, 0x55, [1, 1], 1, 8, [0.0, 12.0]));
+            assert!(!raise_filter(level, 0x55, [1, 1], 16, 1, [0.0, 12.0]));
+        }
+        assert!(!raise_filter(0, 0x15, [1, 1], 1, 1, [0.0, 12.0]));
+        for filter in [0, 0x14, 0x95, 0xd5, 0x115, 0x1d5] {
+            assert!(!raise_filter(16, filter, [1, 1], 1, 1, [0.0, 12.0]));
+        }
+        for lod in [[2.0, 2.0], [1.0, 0.0], [0.0, 0.5], [f32::NAN, 4.0]] {
+            assert!(!raise_filter(16, 0x15, [1, 1], 1, 1, lod));
+        }
+        assert!(!raise_filter(16, 0x15, [1, 1], 1, 4, [0.0, 4.0]));
+        assert!(!raise_filter(16, 0x15, [1, 3], 1, 1, [0.0, 4.0]));
+        assert!(!raise_filter(16, 0x15, [3, 1], 1, 1, [0.0, 4.0]));
+    }
 
     #[test]
     fn console_combines_the_two_bias_words_before_host_policy() {
