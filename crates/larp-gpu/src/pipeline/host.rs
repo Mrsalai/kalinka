@@ -6,7 +6,8 @@
 //! the immediate samplers, and directly indexed heaps.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -174,6 +175,15 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+// Most of a graphics key's text describes the eight blend targets. Streams
+// differing elsewhere (e.g. sample mask) can reuse just that part (#725).
+// Keep four strings per thread and recycle the oldest on a miss.
+const RECENT_BLENDS: usize = 4;
+thread_local! {
+    static BLEND_TEXT: RefCell<VecDeque<(D3D12_BLEND_DESC, String)>> =
+        const { RefCell::new(VecDeque::new()) };
+}
+
 impl GraphicsState {
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
@@ -270,14 +280,15 @@ impl GraphicsState {
 
     fn format_description(&self) -> String {
         use std::fmt::Write as _;
-        let mut out = String::with_capacity(512);
+        let mut out = String::with_capacity(4096);
+        self.write_blend(&mut out);
         let bounds = if self.depth_bounds { " depth-bounds" } else { "" };
         let _ = write!(
             out,
-            "{:?} {} {:?} {:?}{bounds} [",
-            self.blend, self.sample_mask, self.rasterizer, self.depth,
+            " {} {:?} {:?}{bounds} [",
+            self.sample_mask, self.rasterizer, self.depth
         );
-        let mut input = String::with_capacity(64);
+        let mut input = String::with_capacity(if self.inputs.is_empty() { 0 } else { 64 });
         for (i, (e, name)) in self.inputs.iter().zip(&self.names).enumerate() {
             if i > 0 {
                 out.push_str(", ");
@@ -296,6 +307,27 @@ impl GraphicsState {
             self.strip_cut.0, self.topology.0, self.targets, self.depth_format.0, self.samples
         );
         out
+    }
+
+    fn write_blend(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        BLEND_TEXT.with_borrow_mut(|blends| {
+            // Compare every field, including unbound targets, without reading
+            // padding. The key uses the original description before host_blend.
+            if let Some((_, text)) = blends.iter().rev().find(|(blend, _)| *blend == self.blend) {
+                out.push_str(text);
+                return;
+            }
+            let mut text = if blends.len() == RECENT_BLENDS {
+                blends.pop_front().unwrap().1
+            } else {
+                String::with_capacity(3072)
+            };
+            text.clear();
+            let _ = write!(text, "{:?}", self.blend);
+            out.push_str(&text);
+            blends.push_back((self.blend, text));
+        });
     }
 
     #[cfg(test)]
@@ -2275,6 +2307,66 @@ mod tests {
         custom.described.take();
         assert_eq!(custom.describe(), custom.describe_legacy());
         assert_eq!(custom.describe().as_ptr(), custom.describe().as_ptr());
+    }
+
+    #[test]
+    fn blend_descriptions_reuse_storage_and_keep_legacy_keys_after_eviction() {
+        let mut state = GraphicsState::default();
+        let shaders = [("vs", "1234567890abcdef"), ("ps", "fedcba0987654321")];
+        let check = |state: &GraphicsState| {
+            let old = state.describe_legacy();
+            assert_eq!(state.describe(), old);
+            let mut hash = blake3::Hasher::new();
+            for (stage, shader) in shaders {
+                hash.update(stage.as_bytes());
+                hash.update(shader.as_bytes());
+            }
+            hash.update(old.as_bytes());
+            assert_eq!(
+                super::super::make::key_of(shaders.into_iter(), Some(state)),
+                &hash.finalize().to_hex()[..32]
+            );
+        };
+        BLEND_TEXT.with_borrow_mut(VecDeque::clear);
+        check(&state);
+        let buffers = || {
+            BLEND_TEXT.with_borrow(|blends| {
+                blends.iter().map(|(_, text)| text.as_ptr()).collect::<Vec<_>>()
+            })
+        };
+        let original = buffers();
+        assert_eq!(original.len(), 1);
+        assert!(feed_subobject(&mut state, 9, 0x1234_5678u32));
+        check(&state);
+        assert_eq!(buffers(), original, "a different sample mask reuses the blend text");
+
+        // No targets are bound. All eight still contribute to the key.
+        let default = state.blend;
+        for i in 0..8 {
+            let mut blend = default;
+            blend.RenderTarget[i].RenderTargetWriteMask = 1;
+            assert!(feed_subobject(&mut state, 8, blend));
+            check(&state);
+        }
+        let retained = buffers();
+        assert_eq!(retained.len(), RECENT_BLENDS);
+        assert!(retained.contains(&original[0]), "cache misses reuse the oldest string");
+        for i in 8 - RECENT_BLENDS..8 {
+            let mut blend = default;
+            blend.RenderTarget[i].RenderTargetWriteMask = 1;
+            assert!(feed_subobject(&mut state, 8, blend));
+            check(&state);
+            assert_eq!(buffers(), retained, "all retained descriptions hit");
+        }
+        assert!(feed_subobject(&mut state, 8, default));
+        check(&state);
+        for (coverage, independent) in [(1, 0), (1, 1), (-1, 1), (0, 1), (1, 0)] {
+            let mut blend = default;
+            blend.AlphaToCoverageEnable.0 = coverage;
+            blend.IndependentBlendEnable.0 = independent;
+            assert!(feed_subobject(&mut state, 8, blend));
+            check(&state);
+        }
     }
 
     #[test]
