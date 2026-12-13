@@ -1183,7 +1183,9 @@ fn dump_one(
     let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
     let read = {
         crate::barriers::record_textures(&list.list, &there);
-        let read = read_back(&host.device, &list.list, texture);
+        // A buffer of its own: dumped textures differ in size, and would remake the
+        // presented frames' kept one (`KEPT`) at each.
+        let read = read_back_of(&host.device, &list.list, texture, 0, false);
         // The stencil plane of a depth-stencil target, which the title's
         // lighting reads (material class in the low bits; 0x08 "inside a
         // room", which the lamps of a room are multiplied by): the plane
