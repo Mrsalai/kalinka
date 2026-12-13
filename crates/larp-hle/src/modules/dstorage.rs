@@ -1323,14 +1323,14 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<Source, HRESULT> {
     let source = read_source(request)?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
         let n = inflate(&source, &mut packed)
             .map_err(|hr| fail_with_read(request, hr, "zlib before BCPack", Some(source.len())))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(Source(Cow::Owned(packed)));
     }
     Ok(source)
 }
@@ -1475,15 +1475,71 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+// Keep at most one ordinary archive read per worker. The buffer leaves
+// the slot during I/O and decoding, including error replay. Nested reads
+// therefore never alias a live source. Outliers leave the slot alone.
+const SOURCE_RETAIN: usize = 2 << 20;
+thread_local! {
+    static FILE_SCRATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+#[derive(Debug, PartialEq)]
+struct Source(Cow<'static, [u8]>);
+
+impl std::ops::Deref for Source {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        if let Cow::Owned(bytes) = &mut self.0
+            && (1..=SOURCE_RETAIN).contains(&bytes.capacity())
+        {
+            let _ = FILE_SCRATCH.try_with(|slot| {
+                let old = slot.take();
+                slot.set(if old.capacity() > bytes.capacity() { old } else { std::mem::take(bytes) });
+            });
+        }
+    }
+}
+
+fn file_buffer(size: usize) -> Result<Vec<u8>, HRESULT> {
+    let mut bytes = if size <= SOURCE_RETAIN { FILE_SCRATCH.take() } else { Vec::new() };
+    bytes.try_reserve_exact(size.saturating_sub(bytes.len())).map_err(|_| E_OUTOFMEMORY)?;
+    // read_exact_at must fill the entire slice before any bytes are exposed.
+    bytes.resize(size, 0);
+    Ok(bytes)
+}
+
+#[test]
+fn archive_buffers_reuse_storage_without_aliasing_active_reads() {
+    FILE_SCRATCH.set(Vec::new());
+    let first = Source(Cow::Owned(file_buffer(4096).unwrap()));
+    let ptr = first.as_ptr();
+    let nested = Source(Cow::Owned(file_buffer(128).unwrap()));
+    assert_ne!(ptr, nested.as_ptr());
+    drop(first);
+    drop(nested);
+    drop(Source(Cow::Owned(file_buffer(SOURCE_RETAIN + 1).unwrap())));
+    let next = file_buffer(512).unwrap();
+    assert_eq!(next.as_ptr(), ptr);
+    assert_eq!(next.len(), 512);
+    assert_eq!(FILE_SCRATCH.take().capacity(), 0);
+}
+
 /// Reads `request.source`'s file for `source_size` bytes at `offset`.
 ///
 /// The range is checked against the file's length first: a request past the
 /// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
 /// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
-fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+fn read_file_bytes(request: &Request) -> Result<Source, HRESULT> {
     let size = request.source_size as usize;
     if size == 0 {
-        return Ok(Vec::new());
+        return Ok(Source(Cow::Owned(Vec::new())));
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
@@ -1502,26 +1558,22 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     {
         return Err(fail_with_read(request, END_OF_FILE, "source range past EOF", Some(0)));
     }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(size)
-        .map_err(|_| fail_with_read(request, E_OUTOFMEMORY, "allocating source", Some(0)))?;
-    bytes.resize(size, 0);
+    let mut bytes = file_buffer(size).map_err(|hr| fail_with_read(request, hr, "allocating source", Some(0)))?;
     read_into(request, &mut bytes)?;
-    Ok(bytes)
+    Ok(Source(Cow::Owned(bytes)))
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<Source, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(Source(Cow::Borrowed(bytes)));
     }
-    Ok(Cow::Owned(read_file_bytes(request)?))
+    read_file_bytes(request)
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
