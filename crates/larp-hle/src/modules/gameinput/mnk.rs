@@ -508,6 +508,9 @@ LeanBack = Ctrl
 CinematicCamera = Y
 SoftTriggers = T
 SoftTriggersAuto = 1
+# The drill's own controls (hex hashes): only a scripted LT + RT with one of them active is the drill, so a gym
+# workout keeps plain triggers. Unset: 0x296afcea, 0xb2915fe0, 0x597c337f. none: every scripted LT + RT (as 0.7.0).
+# SoftTriggersDrill = 0x296afcea, 0xb2915fe0, 0x597c337f
 # LeanCars = 0 leans on two-wheelers only: in a car or boat the lean keys press their pad buttons
 LeanCars = 1
 # Heavy equipment whose left stick Y is an arm (boom, blade, forks, hook): the lean keys move it there even with
@@ -629,6 +632,9 @@ struct Bindings {
     soft_triggers: u8,
     /// `SoftTriggersAuto`: soft triggers on by themselves at the drill.
     soft_auto: bool,
+    /// `SoftTriggersDrill`: control hashes that tell the safe drill from other
+    /// scripted LT + RT moments (a gym workout); empty: any scripted pair.
+    soft_drill: Vec<u32>,
     /// `LeanCars = 0`: lean on two-wheelers only; in a car or boat the lean
     /// keys keep their pad buttons and the left stick stays level.
     lean_cars: bool,
@@ -975,6 +981,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         cinematic_camera: b'Y',
         soft_triggers: b'T',
         soft_auto: true,
+        soft_drill: crate::native_actions::DEFAULT_DRILL_SIGNATURE.to_vec(),
         lean_cars: true,
         arm_vehicles: DEFAULT_ARM_VEHICLES.to_vec(),
         follow_pad_layout: true,
@@ -1202,6 +1209,16 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         }
         if out.eq_ignore_ascii_case("SoftTriggersAuto") || out.eq_ignore_ascii_case("soft_triggers_auto") {
             b.soft_auto = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("SoftTriggersDrill") || out.eq_ignore_ascii_case("soft_triggers_drill") {
+            b.soft_drill.clear();
+            if !is_unbound(input) {
+                for item in input.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let hex = item.strip_prefix("0x").or_else(|| item.strip_prefix("0X")).unwrap_or(item);
+                    b.soft_drill.push(u32::from_str_radix(hex, 16).ok().ok_or_else(err)?);
+                }
+            }
             continue;
         }
         // Older files: the ramp now follows the title's own drill timing.
@@ -3094,7 +3111,10 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     // `SoftTriggers` (T) turns them off; elsewhere on foot T turns them on until
     // the drill, the seat or the stick context changes, so a forgotten toggle
     // cannot leave a later quick click (e.g. the cable hook) short of a press.
-    let drill = foot_gameplay && crate::native_actions::minigame_triggers_active();
+    // Only the drill's scripted LT + RT (`SoftTriggersDrill`): a gym workout
+    // raises the same pair and keeps plain, instant triggers.
+    crate::native_actions::set_drill_signature(&b.soft_drill);
+    let drill = foot_gameplay && crate::native_actions::drill_triggers_active();
     let soft_key = b.soft_triggers != 0 && ui == UiMode::None && !unlocked && held(b.soft_triggers);
     let soft = soft_triggers().step(
         b.soft_auto,
@@ -5665,6 +5685,10 @@ mod tests {
         assert_eq!((b.soft_triggers, b.soft_auto), (b'T', true));
         let b = parse("SoftTriggers = none\nSoftTriggerRise = 1.5\nSoftTriggerFall = 0\nSoftTriggersAuto = 0\n").unwrap();
         assert_eq!((b.soft_triggers, b.soft_auto), (0, false));
+        assert_eq!(b.soft_drill, crate::native_actions::DEFAULT_DRILL_SIGNATURE);
+        assert_eq!(parse("SoftTriggersDrill = 0x12AB, cd\n").unwrap().soft_drill, vec![0x12ab, 0xcd]);
+        assert!(parse("SoftTriggersDrill = none\n").unwrap().soft_drill.is_empty());
+        assert!(parse("SoftTriggersDrill = zz\n").is_err());
         assert!(CONTROLS.iter().any(|m| m.key == "SoftTriggers" && m.default_text == "T"));
     }
 

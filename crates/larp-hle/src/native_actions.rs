@@ -747,6 +747,37 @@ pub(crate) fn clear_wheel() {
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static KBM_SUBSCRIBED: AtomicBool = AtomicBool::new(false);
 static SCRIPT_TRIGGERS: AtomicBool = AtomicBool::new(false);
+/// The scripted trigger pair is the safe drill's: one of [`drill_signature`]'s
+/// controls was active on LT / RT / the left stick since the pair came up.
+static SCRIPT_DRILL: AtomicBool = AtomicBool::new(false);
+
+/// Controls seen only with the safe drill's scripted LT + RT (diagnostic log
+/// of 12 Dec, at every drill start): a second LT control on `0x3009` and the
+/// drill's own left-stick X / Y. A gym workout raises the same LT + RT pair.
+/// Empty: every scripted pair counts as the drill (as 0.7.0).
+pub(crate) const DEFAULT_DRILL_SIGNATURE: [u32; 3] = [0x296a_fcea, 0xb291_5fe0, 0x597c_337f];
+
+fn drill_signature_store() -> &'static Mutex<Vec<u32>> {
+    static SIGNATURE: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+    SIGNATURE.get_or_init(|| Mutex::new(DEFAULT_DRILL_SIGNATURE.to_vec()))
+}
+
+/// `SoftTriggersDrill` from bindings.ini.
+pub(crate) fn set_drill_signature(hashes: &[u32]) {
+    let mut s = drill_signature_store().lock().unwrap_or_else(|e| e.into_inner());
+    if s.as_slice() != hashes {
+        *s = hashes.to_vec();
+    }
+}
+
+fn drill_signature() -> Vec<u32> {
+    drill_signature_store().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The scripted trigger pair is up and it is the drill's ([`SCRIPT_DRILL`]).
+pub(crate) fn drill_triggers_active() -> bool {
+    SCRIPT_TRIGGERS.load(Ordering::Acquire) && SCRIPT_DRILL.load(Ordering::Acquire)
+}
 static STICK_CONTEXT: AtomicU8 = AtomicU8::new(StickContext::Idle as u8);
 static PHONE_STATE: AtomicU8 = AtomicU8::new(PHONE_CLOSED);
 static FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -853,10 +884,6 @@ pub(crate) fn minigame_right_stick_active() -> bool {
 
 pub(crate) fn right_stick_context(seat: impl FnOnce() -> crate::vehicle::Seat) -> StickContext {
     StickContext::resolve(STICK_CONTEXT.load(Ordering::Acquire), seat)
-}
-
-pub(crate) fn minigame_triggers_active() -> bool {
-    SCRIPT_TRIGGERS.load(Ordering::Acquire)
 }
 
 /// One coherent snapshot for the polling thread. Each nibble stores the
@@ -1021,8 +1048,15 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             let scan = scan_minigame_active(base as u64, &st.minigame_ctls, &st.camera_look_ctls);
             let (scan_ctx, matched_ctl) = scan.stick;
             let triggers = on_foot && scan.trigger_pair;
-            if SCRIPT_TRIGGERS.swap(triggers, Ordering::Release) != triggers {
-                tracing::info!(active = triggers, "native actions: trigger minigame context switched");
+            // Latched for the whole pair: the drill's own controls may come and go.
+            let drill = triggers && (scan.drill || SCRIPT_DRILL.load(Ordering::Acquire));
+            let was_drill = SCRIPT_DRILL.swap(drill, Ordering::Release);
+            if SCRIPT_TRIGGERS.swap(triggers, Ordering::Release) != triggers || (triggers && was_drill != drill) {
+                tracing::info!(
+                    active = triggers,
+                    drill,
+                    "native actions: trigger minigame context switched (drill = a SoftTriggersDrill control is active; otherwise e.g. a gym workout, plain triggers)"
+                );
             }
             if due_scan {
                 log_new_right_stick_controls(base as u64, &mut st.seen_right_stick_hashes);
@@ -1413,10 +1447,12 @@ unsafe fn read_layout(base: u64, count: usize, cptr: u64, st: &EngineState, cand
 struct MinigameScan {
     stick: (StickContext, Option<u16>),
     trigger_pair: bool,
+    /// A [`drill_signature`] control is active on LT / RT / the left stick.
+    drill: bool,
 }
 
 impl MinigameScan {
-    const IDLE: Self = Self { stick: (StickContext::Idle, None), trigger_pair: false };
+    const IDLE: Self = Self { stick: (StickContext::Idle, None), trigger_pair: false, drill: false };
 }
 
 /// Return the active right-stick context, control index and scripted trigger pair. A known
@@ -1521,6 +1557,8 @@ unsafe fn scan_minigame_active_in_map(
     }
     let mut script_lt = false;
     let mut script_rt = false;
+    let mut drill = false;
+    let signature = drill_signature();
     let mut known = None;
     let mut any_camera_look = false;
     let mut radio = None;
@@ -1536,6 +1574,7 @@ unsafe fn scan_minigame_active_in_map(
             let key = unsafe { (rec as *const u32).read_unaligned() };
             match key {
                 LEFT_TRIGGER | RIGHT_TRIGGER => {}
+                LEFT_X | LEFT_Y if !signature.is_empty() => {}
                 RIGHT_X | RIGHT_Y if scan_sticks => {}
                 _ => continue,
             }
@@ -1560,12 +1599,13 @@ unsafe fn scan_minigame_active_in_map(
                     }
                     // The drill exposes both scripted triggers. A single scripted
                     // prompt must still respond immediately to a digital press.
-                    if matches!(key, LEFT_TRIGGER | RIGHT_TRIGGER) {
+                    if matches!(key, LEFT_TRIGGER | RIGHT_TRIGGER | LEFT_X | LEFT_Y) {
                         if controls_ptr != 0 && usize::from(ctl) < controls_count {
                             let hash = unsafe { control_hash(controls_ptr, usize::from(ctl)) };
                             script_lt |= key == LEFT_TRIGGER && hash == HASH_SCRIPT_LT;
                             script_rt |= key == RIGHT_TRIGGER && hash == HASH_SCRIPT_RT;
-                            if !scan_sticks && script_lt && script_rt {
+                            drill |= signature.contains(&hash);
+                            if !scan_sticks && script_lt && script_rt && (drill || signature.is_empty()) {
                                 break 'groups;
                             }
                         }
@@ -1601,7 +1641,7 @@ unsafe fn scan_minigame_active_in_map(
     } else {
         (StickContext::Idle, None)
     };
-    MinigameScan { stick, trigger_pair: script_lt && script_rt }
+    MinigameScan { stick, trigger_pair: script_lt && script_rt, drill: drill || signature.is_empty() }
 }
 
 /// Logs each distinct active (`+0x41 == 1`) control hash bound to `RIGHT_X`/`RIGHT_Y`
@@ -3097,6 +3137,40 @@ mod tests {
         assert!(!scan(false, true, HASH_SCRIPT_RT).trigger_pair);
         assert!(!scan(true, false, HASH_SCRIPT_RT).trigger_pair);
         assert!(!scan(true, true, HASH_SCRIPT_LT).trigger_pair);
+        // No drill control (a gym workout): the pair is up, but it is not the drill.
+        assert!(!both.drill);
+    }
+
+    #[test]
+    fn the_drill_is_the_scripted_pair_with_its_own_left_stick() {
+        #[repr(align(8))]
+        struct Aligned<T>(T);
+        let scan = |stick_hash: u32| {
+            let mut controls = [[0u8; CONTROL_SIZE]; 3];
+            let mut mappings = Aligned([[0u8; 0x60]; 3]);
+            let mut entries = [0u64; 3];
+            let mut group = Aligned([0xffu8; 0x790]);
+            let sources = [(LEFT_TRIGGER, HASH_SCRIPT_LT), (RIGHT_TRIGGER, HASH_SCRIPT_RT), (LEFT_X, stick_hash)];
+            for (i, (key, hash)) in sources.into_iter().enumerate() {
+                controls[i][CONTROL_FLAGS_OFFSET as usize] = CONTROL_ENABLED_BIT;
+                controls[i][0x128..0x12c].copy_from_slice(&hash.to_le_bytes());
+                mappings.0[i][0x18..0x1a].copy_from_slice(&(i as u16).to_le_bytes());
+                mappings.0[i][0x41] = 1;
+                entries[i] = mappings.0[i].as_ptr() as u64;
+                group.0[i] = 1;
+                let rec = 0x10 + i * 0x78;
+                group.0[rec..rec + 4].copy_from_slice(&key.to_le_bytes());
+                group.0[rec + 0x0c..rec + 0x10].copy_from_slice(&1u32.to_le_bytes());
+                let list = std::ptr::addr_of!(entries[i]) as u64;
+                group.0[rec + 0x10..rec + 0x18].copy_from_slice(&list.to_le_bytes());
+            }
+            // SAFETY: the group, lists, mappings and controls above stay live during the scan.
+            unsafe { scan_minigame_active_in_map(1, group.0.as_ptr() as u64, 3, controls.as_ptr() as u64, &[], &[]) }
+        };
+        let drill = scan(DEFAULT_DRILL_SIGNATURE[1]);
+        assert!(drill.trigger_pair && drill.drill);
+        let gym = scan(0x1234_5678);
+        assert!(gym.trigger_pair && !gym.drill);
     }
 
     #[test]
