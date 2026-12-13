@@ -264,6 +264,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
+        Target::HdrPaperWhite => larp_gpu::hdr::parse_paper_white(&text).map(f64::from),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -314,6 +315,7 @@ fn ours(target: Target, value: Option<f64>) {
         // Borderless fullscreen by default unless windowed is chosen.
         Target::DisplayMode => larp_gpu::ask_display_mode(value.is_none_or(|v| v >= 0.5)),
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
+        Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
@@ -334,7 +336,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
-        Target::Hdr => larp_gpu::hdr::status(),
+        Target::Hdr | Target::HdrPaperWhite => larp_gpu::hdr::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::FirstPerson
@@ -718,6 +720,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -756,6 +759,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -1270,6 +1274,21 @@ mod tests {
         press(TOGGLE);
         assert_eq!(first_person_fov(), Some(91.0));
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn hdr_paper_white_setting_reaches_the_hud_at_once() {
+        let def = SETTINGS.iter().find(|d| d.target == Target::HdrPaperWhite).unwrap();
+        assert!(file::default_text().contains("hdr_paper_white = default\n"));
+        assert_eq!(parse(def, "190"), None);
+        if std::env::var_os("LARP_HDR_PAPER_WHITE").is_some() || std::env::var_os("DARNER_HDR_PAPER_WHITE").is_some() {
+            return;
+        }
+        for (text, nits) in [("203", 203.0), ("80", 80.0), ("default", 150.0)] {
+            let pick = parse(def, text).unwrap();
+            ours(def.target, pick.map(|i| def.choices[i].value));
+            assert_eq!(larp_gpu::hdr::paper_white(), nits, "{text}");
+        }
     }
 
     #[test]
