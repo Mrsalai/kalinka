@@ -774,6 +774,41 @@ fn drill_signature() -> Vec<u32> {
     drill_signature_store().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// The engine rev minigame (Wyman's motel): the player sits at the wheel with
+/// only the gas (`INPUT_VEH_ACCELERATE`) of the driving controls on and no
+/// steering on the left stick; the gauge wants a part-pressed throttle.
+static REV_THROTTLE: AtomicBool = AtomicBool::new(false);
+
+/// `SoftThrottle`'s default: `INPUT_VEH_ACCELERATE`. Empty: never.
+pub(crate) const DEFAULT_REV_SIGNATURE: [u32; 1] = [0x5b9f_d4e2];
+
+fn rev_signature_store() -> &'static Mutex<Vec<u32>> {
+    static SIGNATURE: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+    SIGNATURE.get_or_init(|| Mutex::new(DEFAULT_REV_SIGNATURE.to_vec()))
+}
+
+/// `SoftThrottle` from bindings.ini.
+pub(crate) fn set_rev_signature(hashes: &[u32]) {
+    let mut s = rev_signature_store().lock().unwrap_or_else(|e| e.into_inner());
+    if s.as_slice() != hashes {
+        *s = hashes.to_vec();
+    }
+}
+
+/// The rev minigame is on now ([`REV_THROTTLE`]).
+pub(crate) fn rev_throttle_active() -> bool {
+    REV_THROTTLE.load(Ordering::Acquire)
+}
+
+/// Driving, a `signature` control is on RT and nothing steers (normal
+/// driving always has the left stick X on; the rev minigame has none).
+fn rev_throttle_with(driving: bool, active: &[(u32, u32)], signature: &[u32]) -> bool {
+    driving
+        && !signature.is_empty()
+        && active.iter().any(|&(key, h)| key == RIGHT_TRIGGER && signature.contains(&h))
+        && !active.iter().any(|&(key, _)| key == LEFT_X)
+}
+
 /// The scripted trigger pair is up and it is the drill's ([`SCRIPT_DRILL`]).
 pub(crate) fn drill_triggers_active() -> bool {
     SCRIPT_TRIGGERS.load(Ordering::Acquire) && SCRIPT_DRILL.load(Ordering::Acquire)
@@ -1069,6 +1104,13 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                     _ => "closed",
                 };
                 tracing::info!(from = name(was_phone), to = name(phone), "native actions: phone state changed");
+            }
+            let rev_signature = rev_signature_store().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let rev = seat == Seat::Driver
+                && !rev_signature.is_empty()
+                && rev_throttle_with(true, &active_hashes_on(base as u64, &[RIGHT_TRIGGER, LEFT_X]), &rev_signature);
+            if REV_THROTTLE.swap(rev, Ordering::Release) != rev {
+                tracing::info!(active = rev, "native actions: rev minigame (SoftThrottle: gas on, no steering) switched");
             }
             let rs = rs_active_hashes(base as u64);
             let script_look = script_look_only_with(&rs);
@@ -1523,6 +1565,14 @@ unsafe fn scan_minigame_active(
 /// The hashes of the controls with an active mapping (`+0x41 == 1`) under
 /// `RIGHT_X` / `RIGHT_Y`, sorted. Read-only; runs under `SYSTEM_LOCK`.
 unsafe fn rs_active_hashes(base: u64) -> Vec<u32> {
+    let mut out: Vec<u32> = unsafe { active_hashes_on(base, &[RIGHT_X, RIGHT_Y]) }.into_iter().map(|(_, h)| h).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Active (`+0x41 == 1`) control hashes bound to `keys`, with their source.
+unsafe fn active_hashes_on(base: u64, keys: &[u32]) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     let Some((count, cptr)) = (unsafe { controls_header(base) }) else {
         return out;
@@ -1542,7 +1592,7 @@ unsafe fn rs_active_hashes(base: u64) -> Vec<u32> {
             }
             let rec = blk + 0x10 + j * 0x78;
             let key = unsafe { (rec as *const u32).read_unaligned() };
-            if key != RIGHT_X && key != RIGHT_Y {
+            if !keys.contains(&key) {
                 continue;
             }
             for (cnt_off, ptr_off) in [(0x0cu64, 0x10u64), (0x1cu64, 0x20u64)] {
@@ -1560,15 +1610,14 @@ unsafe fn rs_active_hashes(base: u64) -> Vec<u32> {
                     let active = unsafe { ((m + 0x41) as *const u8).read() };
                     if active == 1 && ctl < count {
                         let h = unsafe { control_hash(cptr, ctl) };
-                        if !out.contains(&h) {
-                            out.push(h);
+                        if !out.contains(&(key, h)) {
+                            out.push((key, h));
                         }
                     }
                 }
             }
         }
     }
-    out.sort_unstable();
     out
 }
 
@@ -3182,6 +3231,20 @@ mod tests {
         assert!(!scan(true, true, HASH_SCRIPT_LT).trigger_pair);
         // No drill control (a gym workout): the pair is up, but it is not the drill.
         assert!(!both.drill);
+    }
+
+    #[test]
+    fn the_rev_minigame_is_gas_without_steering() {
+        let sig = DEFAULT_REV_SIGNATURE;
+        let gas = (RIGHT_TRIGGER, 0x5b9f_d4e2);
+        // Motel, 13 Dec: at the wheel, the gas and its pair on RT, no left stick.
+        assert!(rev_throttle_with(true, &[gas, (RIGHT_TRIGGER, 0xb9f5_44b0)], &sig));
+        // Normal driving steers on the left stick X.
+        assert!(!rev_throttle_with(true, &[gas, (LEFT_X, 0x4d8f_b4c1)], &sig));
+        // The gas off between the minigame's pushes, on foot, or `SoftThrottle = none`.
+        assert!(!rev_throttle_with(true, &[(RIGHT_TRIGGER, 0xb9f5_44b0)], &sig));
+        assert!(!rev_throttle_with(false, &[gas], &sig));
+        assert!(!rev_throttle_with(true, &[gas], &[]));
     }
 
     #[test]

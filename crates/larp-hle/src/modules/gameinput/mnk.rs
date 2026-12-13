@@ -511,6 +511,9 @@ SoftTriggersAuto = 1
 # The drill's own controls (hex hashes): only a scripted LT + RT with one of them active is the drill, so a gym
 # workout keeps plain triggers. Unset: 0x296afcea, 0xb2915fe0, 0x597c337f. none: every scripted LT + RT (as 0.7.0).
 # SoftTriggersDrill = 0x296afcea, 0xb2915fe0, 0x597c337f
+# The engine rev minigame (motel): at the wheel with one of these gas controls on and no steering, the gas key
+# ramps RT up while held and down when let go, so the gauge can be held in its zone. none: plain gas.
+# SoftThrottle = 0x5b9fd4e2
 # LeanCars = 0 leans on two-wheelers only: in a car or boat the lean keys press their pad buttons
 LeanCars = 1
 # Heavy equipment whose left stick Y is an arm (boom, blade, forks, hook): the lean keys move it there even with
@@ -635,6 +638,9 @@ struct Bindings {
     /// `SoftTriggersDrill`: control hashes that tell the safe drill from other
     /// scripted LT + RT moments (a gym workout); empty: any scripted pair.
     soft_drill: Vec<u32>,
+    /// `SoftThrottle`: the gas controls that, on alone at the wheel with no
+    /// steering, are the engine rev minigame (RT ramps there); empty: never.
+    soft_throttle: Vec<u32>,
     /// `LeanCars = 0`: lean on two-wheelers only; in a car or boat the lean
     /// keys keep their pad buttons and the left stick stays level.
     lean_cars: bool,
@@ -982,6 +988,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         soft_triggers: b'T',
         soft_auto: true,
         soft_drill: crate::native_actions::DEFAULT_DRILL_SIGNATURE.to_vec(),
+        soft_throttle: crate::native_actions::DEFAULT_REV_SIGNATURE.to_vec(),
         lean_cars: true,
         arm_vehicles: DEFAULT_ARM_VEHICLES.to_vec(),
         follow_pad_layout: true,
@@ -1211,12 +1218,14 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
             b.soft_auto = flag(input).ok_or_else(err)?;
             continue;
         }
-        if out.eq_ignore_ascii_case("SoftTriggersDrill") || out.eq_ignore_ascii_case("soft_triggers_drill") {
-            b.soft_drill.clear();
+        let drill_key = out.eq_ignore_ascii_case("SoftTriggersDrill") || out.eq_ignore_ascii_case("soft_triggers_drill");
+        if drill_key || out.eq_ignore_ascii_case("SoftThrottle") || out.eq_ignore_ascii_case("soft_throttle") {
+            let list = if drill_key { &mut b.soft_drill } else { &mut b.soft_throttle };
+            list.clear();
             if !is_unbound(input) {
                 for item in input.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     let hex = item.strip_prefix("0x").or_else(|| item.strip_prefix("0X")).unwrap_or(item);
-                    b.soft_drill.push(u32::from_str_radix(hex, 16).ok().ok_or_else(err)?);
+                    list.push(u32::from_str_radix(hex, 16).ok().ok_or_else(err)?);
                 }
             }
             continue;
@@ -2790,6 +2799,41 @@ impl ArmTap {
 }
 
 /// A lean key also bound to LS is held (`LS = Shift` with `LeanForward = Shift`).
+/// RT in the engine rev minigame (`SoftThrottle`): the gas key moves it
+/// toward full over [`RevRamp::RISE`] and back to zero over [`RevRamp::FALL`].
+#[derive(Default)]
+struct RevRamp {
+    value: f32,
+    at: Option<Instant>,
+}
+
+impl RevRamp {
+    const RISE: f32 = 0.9;
+    const FALL: f32 = 0.9;
+
+    /// RT for this frame: `target` (the gas pressed, 0..1) ramped while `on`,
+    /// passed through and forgotten otherwise.
+    fn step(&mut self, on: bool, target: f32, now: Instant) -> f32 {
+        let dt = self.at.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32()).min(0.1);
+        self.at = Some(now);
+        if !on {
+            self.value = 0.0;
+            return target;
+        }
+        self.value = if target > self.value {
+            (self.value + dt / Self::RISE).min(target)
+        } else {
+            (self.value - dt / Self::FALL).max(target)
+        };
+        self.value
+    }
+}
+
+fn rev_ramp() -> &'static Mutex<RevRamp> {
+    static R: OnceLock<Mutex<RevRamp>> = OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
 fn arm_tap_key_held(b: &Bindings, held: impl Fn(u8) -> bool) -> bool {
     b.buttons.iter().any(|&(vk, bit)| bit == LEFT_STICK && lean_key(b, vk) && held(vk))
 }
@@ -3198,6 +3242,13 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
         if arm_tap().lock().unwrap_or_else(|e| e.into_inner()).step(arm, key, now) {
             pad.buttons |= LEFT_STICK;
         }
+    }
+    {
+        // The engine rev minigame (`SoftThrottle`): the gas ramps, so short
+        // presses hold the gauge in its zone; plain everywhere else.
+        crate::native_actions::set_rev_signature(&b.soft_throttle);
+        let rev = driving && ui == UiMode::None && crate::native_actions::rev_throttle_active();
+        pad.right_trigger = rev_ramp().lock().unwrap_or_else(|e| e.into_inner()).step(rev, pad.right_trigger, now);
     }
     {
         let key = b.cinematic_camera != 0 && ui == UiMode::None && !unlocked && held(b.cinematic_camera);
@@ -5694,6 +5745,26 @@ mod tests {
         assert_eq!(parse("SoftTriggersDrill = 0x12AB, cd\n").unwrap().soft_drill, vec![0x12ab, 0xcd]);
         assert!(parse("SoftTriggersDrill = none\n").unwrap().soft_drill.is_empty());
         assert!(parse("SoftTriggersDrill = zz\n").is_err());
+        assert_eq!(b.soft_throttle, crate::native_actions::DEFAULT_REV_SIGNATURE);
+        assert_eq!(parse("SoftThrottle = 0x12AB\n").unwrap().soft_throttle, vec![0x12ab]);
+        assert!(parse("SoftThrottle = none\n").unwrap().soft_throttle.is_empty());
+        // The ramp: up over RISE while the gas is held, down over FALL, plain when off.
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+        let mut r = RevRamp::default();
+        assert_eq!(r.step(true, 1.0, t0), 0.0);
+        let mut v = 0.0;
+        for n in 1..=45 {
+            v = r.step(true, 1.0, ms(n * 10));
+        }
+        assert!((v - 0.5).abs() < 0.02, "{v}");
+        for n in 46..=70 {
+            v = r.step(true, 0.0, ms(n * 10));
+        }
+        assert!((v - 0.222).abs() < 0.02, "{v}");
+        assert_eq!(r.step(false, 1.0, ms(710)), 1.0);
+        // Back on: from zero again.
+        assert!(r.step(true, 1.0, ms(720)) < 0.02);
         assert!(CONTROLS.iter().any(|m| m.key == "SoftTriggers" && m.default_text == "T"));
     }
 
