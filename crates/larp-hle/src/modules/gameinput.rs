@@ -420,6 +420,9 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// held on the host's pads (joined) and keyboard. While the menu takes the
 /// input the title gets a pad at rest and no keys.
 fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
+    if crate::gyro::panel_open() {
+        return (PadState::default(), Vec::new());
+    }
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 11] = [
@@ -1588,6 +1591,7 @@ impl Hub {
             (pads, ps_slots, keys, scripted)
         };
         auto.sample_into(mode, &pads, &ps_slots, reports, playstation::pads_into);
+        crate::gyro::set_ps_pad_active(!reports.is_empty() || ps_slots.contains(&true));
         {
             let mut targets = lock(&self.motor_targets);
             if mode == playstation::Mode::Native {
@@ -1614,7 +1618,11 @@ impl Hub {
         stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let host_pad = joined_input(mode, &pads, hid_ps_pad);
+        let mut host_pad = joined_input(mode, &pads, hid_ps_pad);
+        if crate::gyro::suppress_right_stick() {
+            host_pad.right_x = 0.0;
+            host_pad.right_y = 0.0;
+        }
         let (pad, keys) = menu_input(host_pad, perf_key(keys));
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
@@ -1671,17 +1679,24 @@ impl State {
         // when it is on (`mnk`), with a host pad or without; else the fixed
         // table's keys until a host pad has pressed something (with a pad
         // in the user's hands the keyboard is a keyboard).
-        let (typed, retain_taps) = match mnk::sample(&keys) {
-            _ if holding => (PadState::default(), false),
-            Some(sample) => (sample.pad, sample.retain_taps),
-            None if HOST_PAD_USED.load(Ordering::Relaxed) => (PadState::default(), false),
-            None => (fallback(&keys), false),
+        let (typed, retain_taps) = if crate::gyro::panel_open() {
+            // Still poll mnk so it releases raw mouse capture and resets sticks/wheels.
+            let _ = mnk::sample(&keys);
+            (PadState::default(), false)
+        } else {
+            match mnk::sample(&keys) {
+                _ if holding => (PadState::default(), false),
+                Some(sample) => (sample.pad, sample.retain_taps),
+                None if HOST_PAD_USED.load(Ordering::Relaxed) => (PadState::default(), false),
+                None => (fallback(&keys), false),
+            }
         };
         if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
         }
         let typed = self.taps.poll(typed, retain_taps, now);
-        self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
+        let final_pad = with_keys(pad, &typed);
+        self.update(devices, PAD, Some(Value::Pad(final_pad)), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -1739,8 +1754,12 @@ impl State {
 /// keyboard either way.
 fn host() -> Box<dyn Source> {
     match sdl::start() {
-        Ok(sdl) => sdl,
+        Ok(sdl) => {
+            crate::gyro::set_sdl_active(true);
+            sdl
+        }
         Err(why) => {
+            crate::gyro::set_sdl_active(false);
             tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
             Box::new(host::Host::default())
         }

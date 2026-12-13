@@ -1301,5 +1301,7 @@ export default {
   "{0}: {1} PC Setup fixes are not applied yet ({2}). Apply them below and try again.": "{0}：還有 {1} 項電腦檢查修復尚未應用（{2}）。請在下方應用後重試。",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0}：「電腦設定」中還有 {1} 項修復{2}尚未套用（{3}）。請在下方套用後再試一次。",
   "−1 Level": "降低 1 級",
-  "−2 Levels": "降低 2 級"
+  "−2 Levels": "降低 2 級",
+  "Optional Gyro Aiming": "選用陀螺儀瞄準",
+  "Optional gyro aiming mod tuned for GTA VI (L2 hold on foot, R3 toggle driving, F1 or R1 + B panel).": "針對 GTA VI 調校的選用陀螺儀瞄準模組（步行按住 L2，駕駛時按 R3 切換，F1 或 R1 + B 開啟面板）。"
 } satisfies Record<string, string>

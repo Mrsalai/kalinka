@@ -669,6 +669,7 @@ export const runtimeHighlights: Record<string, string> = {
   xess: 'Intel XeSS SR + FG',
   streamline: 'DLSS Frame Gen + Reflex',
   mfg: 'RTX 20/30/40 DLSS FG Unlocker',
+  gyro4all: 'Optional Gyro Aiming',
 }
 
 /* Crisp 1.5px stroke monochrome SVG icons (100% inline, CSP 'self' compliant) */

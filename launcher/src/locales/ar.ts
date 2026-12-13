@@ -1056,5 +1056,7 @@ export default {
   "{0}/{1} Verified": "تم التحقق من {0}/{1}",
   "{0}/{1} runtimes verified": "مكونات التشغيل التي تم التحقق منها: {0}/{1}",
   "−1 Level": "خفض مستوى واحد",
-  "−2 Levels": "خفض مستويين"
+  "−2 Levels": "خفض مستويين",
+  "Optional Gyro Aiming": "تصويب الجيروسكوب الاختياري",
+  "Optional gyro aiming mod tuned for GTA VI (L2 hold on foot, R3 toggle driving, F1 or R1 + B panel).": "تعديل اختياري لتصويب الجيروسكوب مضبوط لـ GTA VI (الضغط المستمر على L2 سيرًا، وتبديل R3 في المركبات، وF1 أو R1 + B للقائمة)."
 } satisfies Record<string, string>

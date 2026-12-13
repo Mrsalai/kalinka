@@ -36,6 +36,16 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        for sym in [
+            "vodka_gyro_api_version",
+            "vodka_gyro_set_active",
+            "vodka_gyro_get_state",
+            "vodka_gyro_add_turn",
+            "vodka_gyro_set_flags",
+            "vodka_gyro_wait_frame",
+        ] {
+            println!("cargo:rustc-link-arg-bins=/EXPORT:{sym}");
+        }
     }
     replacements();
     build_id();

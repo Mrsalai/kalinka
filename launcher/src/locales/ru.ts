@@ -1316,5 +1316,7 @@ export default {
   "{0}/{1} Verified": "Проверено {0}/{1}",
   "{0}/{1} runtimes verified": "Проверено компонентов: {0}/{1}",
   "−1 Level": "−1 уровень",
-  "−2 Levels": "−2 уровня"
+  "−2 Levels": "−2 уровня",
+  "Optional Gyro Aiming": "Опциональное гироприцеливание",
+  "Optional gyro aiming mod tuned for GTA VI (L2 hold on foot, R3 toggle driving, F1 or R1 + B panel).": "Опциональный мод гироприцеливания, настроенный для GTA VI (удержание L2 пешком, переключение R3 за рулём, меню на F1 или R1 + B)."
 } satisfies Record<string, string>

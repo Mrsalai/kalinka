@@ -1056,5 +1056,7 @@ export default {
   "{0}/{1} Verified": "{0}/{1} verificados",
   "{0}/{1} runtimes verified": "{0}/{1} componentes verificados",
   "−1 Level": "−1 nivel",
-  "−2 Levels": "−2 niveles"
+  "−2 Levels": "−2 niveles",
+  "Optional Gyro Aiming": "Apuntado con giroscopio opcional",
+  "Optional gyro aiming mod tuned for GTA VI (L2 hold on foot, R3 toggle driving, F1 or R1 + B panel).": "Mod opcional de apuntado con giroscopio ajustado para GTA VI (L2 mantenido a pie, R3 alternado al conducir, F1 o R1 + B para el menú)."
 } satisfies Record<string, string>

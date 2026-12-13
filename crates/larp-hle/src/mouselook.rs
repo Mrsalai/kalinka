@@ -143,6 +143,7 @@ impl LookMotion {
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
+static MOUSE_LOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
@@ -157,7 +158,10 @@ static STICK_DELTA: AtomicPair = AtomicPair::new();
 /// and counts it took: a second camera blending in during the same engine tick
 /// (or within 1.5 ms) gets the same counts.
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
+static LAST_GYRO_LOOK_US: AtomicU64 = AtomicU64::new(0);
+static LAST_GYRO_TAKE_US: AtomicU64 = AtomicU64::new(0);
 static LATCH: std::sync::Mutex<(usize, u64, u32, i32, i32)> = std::sync::Mutex::new((0, 0, 0, 0, 0));
+static GYRO_LATCH: std::sync::Mutex<(usize, u64, u32, f32, f32)> = std::sync::Mutex::new((0, 0, 0, 0.0, 0.0));
 /// The window raw input was registered for (fallback path when dedicated raw thread is off).
 static RAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
 /// True while the dedicated `HWND_MESSAGE` raw-input thread has registered mouse
@@ -184,26 +188,48 @@ fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
 
-/// The look hook is in: the mouse aims 1:1.
+#[inline]
+fn mouse_look_installed(base: usize, mouse_active: bool) -> bool {
+    base != 0 && mouse_active
+}
+
+/// The look hook is in and 1:1 mouse aiming is active.
 pub fn installed() -> bool {
+    mouse_look_installed(BASE.load(Ordering::Acquire), MOUSE_LOOK_ACTIVE.load(Ordering::Acquire))
+}
+
+/// The look hook is installed (for 1:1 mouse look and/or external gyro).
+pub(crate) fn hook_installed() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
-/// Installs the look hook if mouse and keyboard is on (`bindings.ini`), its
-/// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
-/// before the title runs.
+/// Installs the look hook if mouse and keyboard is on (`bindings.ini`) with
+/// `NativeAim` on, or if an external gyro mod is active, and the image
+/// (`blake3_hex`) is [`BUILD`]. Call before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
-    let Some(aim) = crate::modules::gameinput::aim_settings() else { return };
-    if !aim.native {
-        tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
-        return;
-    }
     if blake3_hex != BUILD {
-        tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
+        if crate::modules::gameinput::aim_settings().is_some_and(|a| a.native) {
+            tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
+        }
         return;
     }
+    let aim = crate::modules::gameinput::aim_settings();
+    let mouse_native = match aim {
+        Some(a) if a.native => {
+            MOUSE_LOOK_ACTIVE.store(true, Ordering::Release);
+            true
+        }
+        Some(_) => {
+            tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
+            false
+        }
+        None => false,
+    };
+    let (sens, invert_y, menus) = aim
+        .filter(|a| a.native)
+        .map_or((None, false, false), |a| (a.sensitivity, a.invert_y, a.menus));
     // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
-    unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
+    unsafe { install_with_mode(base, sens, invert_y, menus, mouse_native) };
 }
 
 /// Installs the look hook: `base` the title's image, of [`BUILD`];
@@ -213,6 +239,12 @@ pub fn install_for(blake3_hex: &str, base: usize) {
 /// # Safety
 /// `base` is the mapped title image of [`BUILD`], and no title thread runs.
 pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: bool) {
+    MOUSE_LOOK_ACTIVE.store(true, Ordering::Release);
+    // SAFETY: forwarded to [`install_with_mode`] under the same contract.
+    unsafe { install_with_mode(base, sensitivity, invert_y, menus, true) };
+}
+
+unsafe fn install_with_mode(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: bool, mouse_native: bool) {
     let sens = sensitivity.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(DEFAULT_SENS).clamp(0.00005, 0.05);
     SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(invert_y, Ordering::Relaxed);
@@ -228,16 +260,26 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
     // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => {
-            tracing::info!(
-                at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
-                sensitivity = sens,
-                invert_y,
-                "mouse aiming: 1:1 through the title's look (released on its menus, F10 and the weapon wheel)"
-            );
-            start_raw_input_thread();
-            // SAFETY: as this function.
-            if menus {
-                unsafe { install_menus(base) };
+            crate::gyro::set_look_hook_installed(true);
+            // SAFETY: as this function; map hooks are read-only state tracking used by pause/cursor/vehicle checks.
+            unsafe { install_map_state_hooks(base) };
+            if mouse_native {
+                tracing::info!(
+                    at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+                    sensitivity = sens,
+                    invert_y,
+                    "mouse aiming: 1:1 through the title's look (released on its menus, F10 and the weapon wheel)"
+                );
+                start_raw_input_thread();
+                // SAFETY: as this function.
+                if menus {
+                    unsafe { install_menus(base) };
+                }
+            } else {
+                tracing::info!(
+                    at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
+                    "gyro look: 1:1 LookInputBlock hook installed"
+                );
             }
         }
         Err(e) => {
@@ -248,6 +290,9 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
 }
 
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
+    if !MOUSE_LOOK_ACTIVE.load(Ordering::Relaxed) && !crate::gyro::is_active() {
+        return;
+    }
     // SAFETY: `callhook`'s saved registers and return slot.
     let regs = unsafe { &mut *regs };
     let block = regs.rcx;
@@ -264,10 +309,12 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
+    let mouse_active = MOUSE_LOOK_ACTIVE.load(Ordering::Relaxed);
+    let gyro_active = crate::gyro::is_active();
     // Check if GTA VI's own `look_pull` disabled camera look on this block:
     // `0x140a050a6` zeroes heading/pitch when `[block + 0x34c] == 0`, and
     // `0x140e4e51a`/`0x140e4e52c` multiply heading/pitch by `[block + 0x20..+0x28]`
-    // and `[block + 0x30..+0x38]`. When disabled, never inject 1:1 mouse deltas
+    // and `[block + 0x30..+0x38]`. When disabled, never inject 1:1 mouse/gyro deltas
     // into this block.
     let block_locked = unsafe {
         let count = (block as *const u8).add(0x34c).cast::<u32>().read_unaligned();
@@ -284,45 +331,70 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     } else {
         0
     };
+    let now = now_us();
+    LAST_GYRO_LOOK_US.store(now, Ordering::Relaxed);
     // A secondary camera can be idle while the live camera still needs
     // this tick's counts. Publish the same decision to routing and FrameWarp.
     let mut tick = TICK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let locked = tick.record(now_us(), now_ms, block_locked);
+    let locked = tick.record(now, now_ms, block_locked);
     let changed = LOOK_LOCKED_BY_BLOCK.swap(locked, Ordering::Relaxed) != locked;
-    if changed {
+    if changed && mouse_active {
         larp_gpu::framewarp::set_look_locked(locked);
     }
     drop(tick);
-    if changed {
+    if changed && mouse_active {
         tracing::info!(locked, "mouse aiming: LookInputBlock camera-look lock state changed");
     }
     if block_locked {
-        if locked {
+        if mouse_active && locked {
             discard_raw();
+        }
+        if gyro_active && locked {
+            crate::gyro::clear_turn();
+        }
+        if gyro_active {
+            crate::gyro::notify_look_tick();
         }
         return;
     }
 
-    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
-    // SAFETY: these are the two look scales in the live LookInputBlock.
-    let zoom = |at: usize| {
-        let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
-        if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
+    let (mx_dh, mx_dp) = if mouse_active && !crate::gyro::panel_open() {
+        let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
+        // SAFETY: these are the two look scales in the live LookInputBlock.
+        let zoom = |at: usize| {
+            let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
+            if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
+        };
+        let (sx, sy) = (zoom(0x30), zoom(0x34));
+        let inv_y = INVERT_Y.load(Ordering::Relaxed);
+        let scale = [sens * sx, if inv_y { sens * sy } else { -sens * sy }];
+        let (dx, dy) = take_delta(block as usize, now_ms, scale);
+        if dx == 0 && dy == 0 {
+            (0.0, 0.0)
+        } else {
+            // RAGE axes: mouse right turns clockwise (heading down), mouse
+            // up (dy < 0) raises the pitch.
+            (-(dx as f32) * sens * sx, if inv_y { dy as f32 } else { -(dy as f32) } * sens * sy)
+        }
+    } else {
+        (0.0, 0.0)
     };
-    let (sx, sy) = (zoom(0x30), zoom(0x34));
-    let inv_y = INVERT_Y.load(Ordering::Relaxed);
-    let scale = [sens * sx, if inv_y { sens * sy } else { -sens * sy }];
-    let (dx, dy) = take_delta(block as usize, now_ms, scale);
-    if dx == 0 && dy == 0 {
+    let (gy_dh, gy_dp) = if gyro_active && !crate::gyro::panel_open() {
+        take_gyro_delta(block as usize, now_ms, now)
+    } else {
+        (0.0, 0.0)
+    };
+    if gyro_active {
+        crate::gyro::notify_look_tick();
+    }
+    let dh = mx_dh + gy_dh;
+    let dp = mx_dp + gy_dp;
+    if dh == 0.0 && dp == 0.0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: `block` is the live `LookInputBlock` the look just filled.
         unsafe {
-            // RAGE axes: mouse right turns clockwise (heading down), mouse
-            // up (dy < 0) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if inv_y { dy as f32 } else { -(dy as f32) } * sens * sy;
             let heading = (block as *mut u8).cast::<f32>();
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
@@ -334,6 +406,27 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             (block as *mut u8).add(0x94).write(1);
         }
     });
+}
+
+#[inline]
+fn gyro_delta_stale(last: u64, now: u64) -> bool {
+    last == 0 || now.saturating_sub(last) >= MINIGAME_LOCK_US
+}
+
+fn take_gyro_delta(block: usize, engine_ms: u32, now: u64) -> (f32, f32) {
+    let mut latch = GYRO_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let (last_block, last_us, last_ms, last_dh, last_dp) = *latch;
+    if share_latched(last_block, block, last_us, now, last_ms, engine_ms) {
+        return (last_dh, last_dp);
+    }
+    let last = LAST_GYRO_TAKE_US.swap(now, Ordering::Relaxed);
+    let (dh, dp) = crate::gyro::take_turn();
+    if gyro_delta_stale(last, now) {
+        *latch = (block, now, engine_ms, 0.0, 0.0);
+        return (0.0, 0.0);
+    }
+    *latch = (block, now, engine_ms, dh, dp);
+    (dh, dp)
 }
 
 /// Decides whether a secondary camera block should reuse the latched delta from
@@ -394,6 +487,7 @@ fn take_delta(block: usize, engine_ms: u32, scale: [f32; 2]) -> (i32, i32) {
         || RIGHT_STICK_OVERRIDE.load(Ordering::Relaxed)
         || STICK_ROUTED.load(Ordering::Relaxed)
         || radial_wheel_active()
+        || crate::gyro::panel_open()
     {
         discard_raw();
         return (0, 0);
@@ -448,6 +542,17 @@ pub(crate) fn camera_locked_for_minigame() -> bool {
         return true;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    last != 0 && now_us().saturating_sub(last) >= MINIGAME_LOCK_US
+}
+
+pub(crate) fn gyro_camera_locked() -> bool {
+    if !hook_installed() {
+        return false;
+    }
+    if LOOK_LOCKED_BY_BLOCK.load(Ordering::Relaxed) {
+        return true;
+    }
+    let last = LAST_GYRO_LOOK_US.load(Ordering::Relaxed);
     last != 0 && now_us().saturating_sub(last) >= MINIGAME_LOCK_US
 }
 
@@ -1062,7 +1167,10 @@ use crate::modules::gameinput::menumouse::{self as mm, UiMode};
 /// What the mouse is for now: the map, a menu, or the world (also with F10
 /// open, or without the hooks).
 pub fn ui_mode() -> UiMode {
-    if !MENUS_ON.load(Ordering::Relaxed) || crate::modules::gameinput::f10_open() {
+    if !MENUS_ON.load(Ordering::Relaxed)
+        || crate::modules::gameinput::f10_open()
+        || crate::gyro::panel_open()
+    {
         return UiMode::None;
     }
     if map_active() {
@@ -1721,19 +1829,20 @@ unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
     });
 }
 
-/// The map's and the menus' hooks, after the look's.
+/// Map open/close state hooks (shared by menu mouse and gyro pause/cursor state).
 ///
 /// # Safety
 /// As [`install`].
-unsafe fn install_menus(base: usize) {
-    MENUS_ON.store(true, Ordering::Release);
-    let same = |rva: usize, bytes: &[u8]| image_bytes(base, rva, bytes.len()) == bytes;
+unsafe fn install_map_state_hooks(base: usize) {
+    if MAP_HOOKED.load(Ordering::Acquire) {
+        return;
+    }
     // SAFETY (each hook below): the image of [`BUILD`] before the title
-    // runs; each entry's prologue (or call site's target) is compared first.
+    // runs; each entry's prologue is compared first.
     match unsafe { callhook::hook_entry(base + MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE, map_update_entered) } {
         Ok(()) => {
             let bind = unsafe { callhook::hook_entry(base + MAP_BIND_INPUT, &MAP_BIND_PROLOGUE, map_bind_entered) };
-            let unbind = if same(MAP_UNBIND_INPUT, &MAP_UNBIND_CHECK) {
+            let unbind = if image_bytes(base, MAP_UNBIND_INPUT, MAP_UNBIND_CHECK.len()) == MAP_UNBIND_CHECK {
                 unsafe { callhook::hook_entry(base + MAP_UNBIND_INPUT, &MAP_UNBIND_PROLOGUE, map_unbound) }
             } else {
                 Ok(())
@@ -1746,6 +1855,18 @@ unsafe fn install_menus(base: usize) {
         }
         Err(e) => tracing::warn!("menu mouse: no map (its update is not the code expected: {e})"),
     }
+}
+
+/// The map's and the menus' hooks, after the look's.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_menus(base: usize) {
+    MENUS_ON.store(true, Ordering::Release);
+    let same = |rva: usize, bytes: &[u8]| image_bytes(base, rva, bytes.len()) == bytes;
+    // SAFETY (each hook below): the image of [`BUILD`] before the title
+    // runs; each entry's prologue (or call site's target) is compared first.
+    unsafe { install_map_state_hooks(base) };
     if MAP_HOOKED.load(Ordering::Relaxed) && same(MAP_ADD_TARGET_DELTA, &MAP_ADD_TARGET_DELTA_PROLOGUE) {
         match callhook::after_stub(map_cam_returned) {
             Ok(stub) => {
@@ -2042,5 +2163,18 @@ mod tests {
         assert!(!lock.record(10_000, 42, true));
         assert!(!lock.record(56_000, 42, true));
         assert!(lock.record(106_000, 42, true));
+    }
+
+    #[test]
+    fn gyro_delta_drops_stale_gaps_and_first_frame() {
+        assert!(super::gyro_delta_stale(0, 10_000));
+        assert!(!super::gyro_delta_stale(10_000, 26_000));
+        assert!(!super::gyro_delta_stale(10_000, 10_000 + super::MINIGAME_LOCK_US - 1));
+        assert!(super::gyro_delta_stale(10_000, 10_000 + super::MINIGAME_LOCK_US));
+        assert!(super::gyro_delta_stale(10_000, 1_000_000));
+        // NativeAim = 0 with gyro look hook installed keeps mouse 1:1 `installed()` false.
+        assert!(!super::mouse_look_installed(0x1_4000_0000, false));
+        assert!(super::mouse_look_installed(0x1_4000_0000, true));
+        assert!(!super::mouse_look_installed(0, true));
     }
 }

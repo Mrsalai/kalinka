@@ -226,6 +226,13 @@ pub fn set_keyboard_driving(on: bool) {
     }
 }
 
+/// Records the title base for read-only seat detection even when `bindings.ini` is off.
+pub fn set_title_base_for_read(blake3_hex: &str, base: usize) {
+    if blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+        let _ = BASE.compare_exchange(0, base, Ordering::Release, Ordering::Relaxed);
+    }
+}
+
 /// Installs vehicle seat + auto-center support when MnK (`bindings.ini`) is on
 /// and the image is build 1.0.2.1 (`blake3_hex`). Call before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
@@ -395,6 +402,24 @@ pub(crate) fn in_world() -> bool {
 
 /// Where the local player sits (`None` on foot, out of play, or unhooked).
 pub fn seat() -> Seat {
+    seat_state().0
+}
+
+#[inline]
+pub(crate) fn is_driving_seat_for_gyro(seat: Seat, wheelchair: bool) -> bool {
+    !wheelchair && matches!(seat, Seat::Driver | Seat::BoatDriver | Seat::AircraftPilot)
+}
+
+/// Whether the local player is driving/piloting a vehicle (`Driver`,
+/// `BoatDriver`, or `AircraftPilot`, excluding wheelchairs and passenger seats)
+/// so Gyro4All switches to the `Vehicle` view without breaking `L2` aiming in
+/// passenger seats.
+pub(crate) fn in_vehicle_for_gyro() -> bool {
+    let (s, wheelchair) = seat_state();
+    is_driving_seat_for_gyro(s, wheelchair)
+}
+
+fn seat_state() -> (Seat, bool) {
     static LAST: AtomicU8 = AtomicU8::new(0);
     static LAST_WHEELCHAIR: AtomicBool = AtomicBool::new(false);
     let base = BASE.load(Ordering::Acquire);
@@ -436,7 +461,7 @@ pub fn seat() -> Seat {
             "vehicle controls: wheelchair detected, keeping on-foot LT/RT aim and shoot"
         );
     }
-    seat
+    (seat, wheelchair)
 }
 
 unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
@@ -944,5 +969,16 @@ mod tests {
             pools[VEH_COMP_TAGS * 2 + 1] = VEH_TAGS_BITSET_OFF + 4;
             assert!(!veh_has_tag(base, veh_handle, VEH_TAG_WHEELCHAIR));
         }
+    }
+
+    #[test]
+    fn gyro_vehicle_view_only_applies_to_driving_seats() {
+        assert!(!super::is_driving_seat_for_gyro(Seat::None, false));
+        assert!(!super::is_driving_seat_for_gyro(Seat::Passenger, false));
+        assert!(!super::is_driving_seat_for_gyro(Seat::Passenger, true));
+        assert!(!super::is_driving_seat_for_gyro(Seat::Driver, true));
+        assert!(super::is_driving_seat_for_gyro(Seat::Driver, false));
+        assert!(super::is_driving_seat_for_gyro(Seat::BoatDriver, false));
+        assert!(super::is_driving_seat_for_gyro(Seat::AircraftPilot, false));
     }
 }

@@ -1836,8 +1836,18 @@ fn camera() -> Option<larp_hle::dlssfg::Camera> {
         let record = base + v.table + index as usize * v.record;
         let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
         let [near, far, fov_degrees, aspect] = ((record + v.perspective) as *const [f32; 4]).read_volatile();
+        larp_hle::gyro::set_fov(fov_degrees);
         Some(larp_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect })
     }
+}
+
+/// Gives the gyro bridge the title's viewport records so FOV zoom compensation
+/// works even when upscaling / frame generation is off.
+pub fn gyro_viewports(blake3_hex: &str, base: usize) {
+    let Some(v) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.viewports) else {
+        return;
+    };
+    larp_hle::gyro::set_viewports(base, v.table, v.record, v.index[0], v.perspective);
 }
 
 /// Gives frame generation the title's camera, if this build's viewport

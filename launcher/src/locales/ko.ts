@@ -1272,5 +1272,7 @@ export default {
   "{0}/{1} Verified": "{0}/{1} 검증됨",
   "{0}/{1} runtimes verified": "런타임 {0}/{1} 검증됨",
   "−1 Level": "−1단계",
-  "−2 Levels": "−2단계"
+  "−2 Levels": "−2단계",
+  "Optional Gyro Aiming": "선택적 자이로 조준",
+  "Optional gyro aiming mod tuned for GTA VI (L2 hold on foot, R3 toggle driving, F1 or R1 + B panel).": "GTA VI에 맞게 조정된 선택적 자이로 조준 모드 (도보 시 L2 홀드, 운전 시 R3 토글, F1 또는 R1 + B로 패널 열기)."
 } satisfies Record<string, string>

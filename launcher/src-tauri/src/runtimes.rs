@@ -298,6 +298,83 @@ const PACKAGES: &[Package] = &[
             "ae31d1d40ad47c017e7a61c94b40ee828475ebc544bf4a84711c70b7fa46db7c",
         )],
     },
+    Package {
+        id: "gyro4all",
+        title: "Gyro4All 1.15.1",
+        detail: "Optional gyro aiming mod tuned for GTA VI (L2 hold on foot, R3 toggle driving, F1 or R1 + B panel).",
+        folder: "mods",
+        source: Source::Archive {
+            url: "https://github.com/SixEyedVixen/Gyro4All/releases/download/v1.15.1/Gyro4All-v1.15.1.zip",
+            pin: Some("1961c9471b3ee8fb19f667db6afd59a1471eddb8a9f8a3c34fff66460d578bcb"),
+        },
+        members: &[
+            Member::new(
+                "Gyro4All.dll",
+                "winmm.dll",
+                "638cf5444c681627672f290a6f18d648b500d51fee904a1f13483a90fb74ad23",
+            ),
+            Member::new(
+                "Gyro4All/gyrolib.dll",
+                "Gyro4All/gyrolib.dll",
+                "7c44aff1d57eab77e7ed2f6f70d88d3ba8d7c00a9e2f052b9256f06d8428bce2",
+            ),
+            Member::new(
+                "Gyro4All/gyro4all.dll",
+                "Gyro4All/gyro4all.dll",
+                "bfb43ceadbe2b5fd351d2c3e204243922a2dad4cc30885080d9074b17caa030b",
+            ),
+            Member::new(
+                "Gyro4All/licenses/FONTS-LICENSE.txt",
+                "Gyro4All/licenses/FONTS-LICENSE.txt",
+                "dbb12324f83860daa789b43116beafb086f56ab54566261bb38f8a2ec54171b9",
+            ),
+            Member::new(
+                "Gyro4All/licenses/GamepadMotion.LICENSE",
+                "Gyro4All/licenses/GamepadMotion.LICENSE",
+                "206b2738a7c8d1c1e4c2a486a0c312887120caf56c53d3902145ec0e7b882397",
+            ),
+            Member::new(
+                "Gyro4All/licenses/Gyro4All-LICENSE.txt",
+                "Gyro4All/licenses/Gyro4All-LICENSE.txt",
+                "19200a6a9407e592065a5a504c0eefe58adf102c9ac5aa2151bd6f257faa7a9c",
+            ),
+            Member::new(
+                "Gyro4All/licenses/HIDAPI-LICENSE.txt",
+                "Gyro4All/licenses/HIDAPI-LICENSE.txt",
+                "ca97a2a3d9b5575027cbacfc60299cf4afb8a4df79cbc28b01cbb3ab5cbcae8d",
+            ),
+            Member::new(
+                "Gyro4All/licenses/ImGui.txt",
+                "Gyro4All/licenses/ImGui.txt",
+                "f20418b409e53c8c9f4e90917ff395554a60320d4dfbf833da89b339cad8628a",
+            ),
+            Member::new(
+                "Gyro4All/licenses/LICENSE",
+                "Gyro4All/licenses/LICENSE",
+                "b8301030daed9b72173d460010741178c2202dd55638e5cdecbe3297067e5fe3",
+            ),
+            Member::new(
+                "Gyro4All/licenses/MinHook-LICENSE.txt",
+                "Gyro4All/licenses/MinHook-LICENSE.txt",
+                "4f21f857550d7be854da6ea5f2da4e6775ca4e3fbb535e4f3d961c47d0bf3335",
+            ),
+            Member::new(
+                "Gyro4All/licenses/SDL-CHANGES.md",
+                "Gyro4All/licenses/SDL-CHANGES.md",
+                "a56a57d36d3a5b10c6221e01a42246c96428fd8e211c6eff4577a06067c14ea6",
+            ),
+            Member::new(
+                "Gyro4All/licenses/SDL.txt",
+                "Gyro4All/licenses/SDL.txt",
+                "f4c406cd23df8e2ea3e8bb1af62f15cb6b2439e4e5385828cf90301baea4d944",
+            ),
+            Member::new(
+                "Gyro4All/licenses/STB-LICENSE.txt",
+                "Gyro4All/licenses/STB-LICENSE.txt",
+                "9fd624ec044a752a88b84fad598054136ddbeb9740d1b9ac918b9b8a9d36f50a",
+            ),
+        ],
+    },
 ];
 
 #[derive(Clone, Copy, PartialEq, Serialize)]

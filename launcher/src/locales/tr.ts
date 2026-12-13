@@ -1056,5 +1056,7 @@ export default {
   "{0}/{1} Verified": "{0}/{1} doğrulandı",
   "{0}/{1} runtimes verified": "{0}/{1} bileşen doğrulandı",
   "−1 Level": "−1 seviye",
-  "−2 Levels": "−2 seviye"
+  "−2 Levels": "−2 seviye",
+  "Optional Gyro Aiming": "İsteğe Bağlı Jiroskop Nişan",
+  "Optional gyro aiming mod tuned for GTA VI (L2 hold on foot, R3 toggle driving, F1 or R1 + B panel).": "GTA VI için ayarlanmış isteğe bağlı jiroskop nişan modu (yürürken L2 basılı tutma, sürüşte R3 aç/kapa, panel için F1 veya R1 + B)."
 } satisfies Record<string, string>

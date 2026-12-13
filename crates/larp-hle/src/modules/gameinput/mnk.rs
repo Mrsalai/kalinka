@@ -2215,7 +2215,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     let hwnd = unsafe { wm::GetForegroundWindow() };
     let mut pid = 0;
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
-    if MENU_OPEN.load(Relaxed) || hwnd.is_null() || pid != std::process::id() {
+    if MENU_OPEN.load(Relaxed) || crate::gyro::panel_open() || hwnd.is_null() || pid != std::process::id() {
         crate::mouselook::set_captured(hwnd, false);
         crate::mouselook::set_right_stick_override(false);
         crate::mouselook::set_stick_routed(false);

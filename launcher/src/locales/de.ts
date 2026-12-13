@@ -1056,5 +1056,7 @@ export default {
   "{0}/{1} Verified": "{0}/{1} geprüft",
   "{0}/{1} runtimes verified": "{0}/{1} Runtimes geprüft",
   "−1 Level": "−1 Stufe",
-  "−2 Levels": "−2 Stufen"
+  "−2 Levels": "−2 Stufen",
+  "Optional Gyro Aiming": "Optionales Gyro-Zielen",
+  "Optional gyro aiming mod tuned for GTA VI (L2 hold on foot, R3 toggle driving, F1 or R1 + B panel).": "Optionale Gyro-Ziel-Mod, abgestimmt für GTA VI (L2 halten zu Fuß, R3 umschalten am Steuer, F1 oder R1 + B für das Menü)."
 } satisfies Record<string, string>

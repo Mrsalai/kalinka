@@ -1304,5 +1304,7 @@ export default {
   "{0}/{1} runtimes verified": "{0}/{1} composants vérifiés",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0} : {1} correctif(s) de Configuration PC {2} pas encore appliqué(s) ({3}). Appliquez-les ci-dessous puis réessayez.",
   "−1 Level": "−1 niveau",
-  "−2 Levels": "−2 niveaux"
+  "−2 Levels": "−2 niveaux",
+  "Optional Gyro Aiming": "Visée gyroscopique optionnelle",
+  "Optional gyro aiming mod tuned for GTA VI (L2 hold on foot, R3 toggle driving, F1 or R1 + B panel).": "Mod optionnel de visée gyroscopique réglé pour GTA VI (L2 maintenu à pied, R3 basculé au volant, F1 ou R1 + B pour le menu)."
 } satisfies Record<string, string>

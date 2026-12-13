@@ -1056,5 +1056,7 @@ export default {
   "{0}/{1} Verified": "Zweryfikowano {0}/{1}",
   "{0}/{1} runtimes verified": "Zweryfikowane komponenty: {0}/{1}",
   "−1 Level": "−1 poziom",
-  "−2 Levels": "−2 poziomy"
+  "−2 Levels": "−2 poziomy",
+  "Optional Gyro Aiming": "Opcjonalne celowanie żyroskopem",
+  "Optional gyro aiming mod tuned for GTA VI (L2 hold on foot, R3 toggle driving, F1 or R1 + B panel).": "Opcjonalny mod celowania żyroskopem dostrojony do GTA VI (przytrzymanie L2 pieszo, przełączanie R3 podczas jazdy, panel pod F1 lub R1 + B)."
 } satisfies Record<string, string>

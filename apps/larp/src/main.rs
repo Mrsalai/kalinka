@@ -75,6 +75,23 @@ fn tune_allocator() {
 #[used]
 static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
+/// Retain the `larp_hle::gyro` C-ABI symbols in the final `vodka.exe` binary
+/// so `/EXPORT:` emits them into the PE export directory for `Gyro4All`.
+#[repr(transparent)]
+struct GyroExport(*const ());
+// SAFETY: static code pointers only.
+unsafe impl Sync for GyroExport {}
+
+#[used]
+static GYRO_EXPORTS: [GyroExport; 6] = [
+    GyroExport(larp_hle::gyro::vodka_gyro_api_version as *const ()),
+    GyroExport(larp_hle::gyro::vodka_gyro_set_active as *const ()),
+    GyroExport(larp_hle::gyro::vodka_gyro_get_state as *const ()),
+    GyroExport(larp_hle::gyro::vodka_gyro_add_turn as *const ()),
+    GyroExport(larp_hle::gyro::vodka_gyro_set_flags as *const ()),
+    GyroExport(larp_hle::gyro::vodka_gyro_wait_frame as *const ()),
+];
+
 #[derive(Parser)]
 #[command(
     name = "vodka",
