@@ -109,9 +109,9 @@ These are the defaults of [`native-bindings.example.ini`](native-bindings.exampl
 | Throw grenade | G | `INPUT_QUICK_THROW_AIM` |
 | Detonate | G | `INPUT_DETONATE` |
 | Reload | R | `X`, `INPUT_RELOAD` |
-| Attack | LMB | `INPUT_MELEE_ATTACK_LIGHT`, `INPUT_MELEE_ATTACK`, `INPUT_MELEE_ATTACK_COMBO`, `INPUT_MELEE_GRAPPLE_ATTACK_LIGHT`, `INPUT_MELEE_GRAPPLE_ATTACK`, `INPUT_MELEE_ATTACK_HEAVY`, `INPUT_MELEE_GRAPPLE_ATTACK_HEAVY`, `INPUT_MELEE_GRAPPLE_ATTACK_HOLD_ON` |
-| Kick door open | R / LMB | `INPUT_MELEE_ATTACK_HOLD_ON` |
-| Grab | R | `INPUT_MELEE_GRAPPLE`, `INPUT_MELEE_GRAPPLE_HOLD_ON`, `INPUT_MELEE_GRAPPLE_AUTO_GRAB`, `INPUT_MELEE_GRAPPLE_RELEASE` |
+| Attack | R | `INPUT_MELEE_ATTACK_LIGHT`, `INPUT_MELEE_ATTACK`, `INPUT_MELEE_ATTACK_COMBO`, `INPUT_MELEE_GRAPPLE_ATTACK_LIGHT`, `INPUT_MELEE_GRAPPLE_ATTACK`, `INPUT_MELEE_ATTACK_HEAVY`, `INPUT_MELEE_GRAPPLE_ATTACK_HEAVY`, `INPUT_MELEE_GRAPPLE_ATTACK_HOLD_ON` |
+| Kick door open | R | `INPUT_MELEE_ATTACK_HOLD_ON` |
+| Grab | LMB | `INPUT_MELEE_GRAPPLE`, `INPUT_MELEE_GRAPPLE_HOLD_ON`, `INPUT_MELEE_GRAPPLE_AUTO_GRAB`, `INPUT_MELEE_GRAPPLE_RELEASE` |
 | Block / Dodge | Space | `INPUT_MELEE_BLOCK`, `INPUT_MELEE_COUNTER` |
 | Fire weapon | LMB | `RT` |
 | Weapon wheel | Tab | `LB` |
@@ -121,11 +121,11 @@ These are the defaults of [`native-bindings.example.ini`](native-bindings.exampl
 | Scope zoom in | Wheel up | `INPUT_SNIPER_ZOOM_IN_SECONDARY` |
 | Scope zoom out | Wheel down | `INPUT_SNIPER_ZOOM_OUT_SECONDARY` |
 
-At a door to break open, `R` kicks it and the prompt shows `R`. The left mouse is on the same line for fist fights, but does not kick the door.
+At a door to break open, `R` kicks it and the prompt shows `R`.
 
 While the weapon wheel is held, the mouse points at a slice, and the wheel (or LMB / RMB) cycles the items in it.
 
-In a fist fight, tap LMB for a light attack and hold it for a heavy one, grab with R and block or dodge with Space. R still reloads.
+In a fist fight, tap R for a light attack and hold it for a heavy one, grab with LMB and block or dodge with Space. R still reloads, and LMB still fires and throws. Attack is not on LMB, because the game keeps its throw and melee actions on at once: throwing a bottle in a bin kicked the bin instead.
 
 ### Vehicle general
 
