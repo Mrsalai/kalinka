@@ -861,13 +861,19 @@ impl Layout {
                 // Only join rows when both sides are tightly packed. Keep the
                 // usual row copies for large surfaces and never cross a depth gap.
                 if m.pitch == m.width && row_pitch == bytes && slice_len <= 64 * 1024 {
-                    copy_run::<DETILE>(
-                        src,
-                        dst,
-                        base as usize,
-                        z as usize * depth_pitch,
-                        slice_len,
-                    );
+                    // Bound each copy: a single large memcpy was slower on
+                    // Windows/Zen 3 for tightly packed, unaligned buffers.
+                    const CHUNK: usize = 2048;
+                    let linear_z = z as usize * depth_pitch;
+                    let tiled_z = base as usize;
+                    let mut at = 0;
+                    while slice_len - at >= CHUNK {
+                        copy_run::<DETILE>(src, dst, tiled_z + at, linear_z + at, CHUNK);
+                        at += CHUNK;
+                    }
+                    if at < slice_len {
+                        copy_run::<DETILE>(src, dst, tiled_z + at, linear_z + at, slice_len - at);
+                    }
                     continue;
                 }
                 for y in 0..m.height {
