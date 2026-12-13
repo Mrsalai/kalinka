@@ -502,7 +502,7 @@ export default {
   "Light through thin surfaces": "Luce attraverso superfici sottili",
   "Lighting & Global Illumination": "Luci e illuminazione globale",
   "Lighting quality": "Qualità dell’illuminazione",
-  "Caps above 60 FPS are experimental and may change game speed.": "I limiti oltre 60 FPS sono sperimentali e possono cambiare la velocità di gioco.",
+  "Limits FPS for steadier motion.": "Limita gli FPS per una fluidità più costante.",
   "Limits how far moving objects blur.": "Limita l’estensione della sfocatura degli oggetti in movimento.",
   "Limits how much video memory the game can use.": "Limita la memoria video che il gioco può usare.",
   "Live game stats": "Statistiche di gioco in tempo reale",

@@ -50,7 +50,7 @@ use std::time::Instant;
 const MOST_QUEUED: usize = 64;
 
 /// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
-pub(crate) fn opted_value(v: &str) -> bool {
+fn opted_value(v: &str) -> bool {
     let v = v.trim();
     v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
 }

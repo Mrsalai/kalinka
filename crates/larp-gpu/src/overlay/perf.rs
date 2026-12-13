@@ -90,16 +90,11 @@ pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Streamline reports all output frames, including the rendered frame.
-pub(crate) fn streamline_output(n: Option<u32>) {
-    if let Some(n) = n {
-        PRESENTS.fetch_add(u64::from(n), Ordering::Relaxed);
-    } else {
-        INCOMPLETE.store(true, Ordering::Relaxed);
-    }
+/// Frames shown by a present beyond the one it was given: those Streamline's
+/// frame generation adds to it.
+pub(crate) fn presented_more(n: u64) {
+    PRESENTS.fetch_add(n, Ordering::Relaxed);
 }
-
-static INCOMPLETE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The frame line's figures of its last second, as f32 bits (NaN before
 /// the first): the card's busy share in percent, and the megabytes of title
@@ -304,7 +299,7 @@ pub(super) use sampler::{drawn, off_present};
 
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Uses
 /// `select_nth_unstable_by` for the mean duration of the slowest fraction.
-pub(crate) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f32; 3]> {
+pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f32; 3]> {
     let count = times.len();
     if count < 100 {
         return None;
@@ -571,9 +566,6 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
-        if super::INCOMPLETE.swap(false, Ordering::Relaxed) {
-            s.presents.clear();
-        }
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();

@@ -1025,20 +1025,20 @@ function choicesFor(key: string, choices: string[]): string[] {
   return key === 'upscaler_mode' && !nativeAvailable() ? choices.filter(c => c !== 'native') : choices
 }
 
-function renderQuickSettingSelectHtml(key: 'upscaler_mode' | 'frame_rate', id: string, disabled = false): string {
-  const def = definitions.get(key)
-  const choices = choicesFor(key, def?.choices ?? (key === 'frame_rate' ? ['20', '30', '40', '60'] : ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance']))
-  const current = displayChoice(key)
+function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
+  const def = definitions.get('upscaler_mode')
+  const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'])
+  const current = displayChoice('upscaler_mode')
   const { console: profile, resolution } = config.launch
   const backend = settingValue('upscaler')
   const opts = ['default', ...choices].map(mode => {
     const label = mode === 'default' ? t('Auto') : formatChoiceLabel(mode)
-    const size = key === 'upscaler_mode' && renderDimensions(profile, resolution, mode, backend, isNvidiaGpu())
+    const size = renderDimensions(profile, resolution, mode, backend, isNvidiaGpu())
     return [mode, size ? `${label} · \u2066${size}\u2069` : label]
   })
   return `
     <div class="select-wrap">
-      <select id="${id}" class="select-native" aria-label="${tx(def?.label ?? (key === 'frame_rate' ? 'FPS cap' : 'Upscaler mode'))}" data-setting="${key}"${disabled ? ' disabled' : ''}>
+      <select id="${id}" class="select-native" aria-label="${tx(def?.label ?? 'Upscaler mode')}" data-setting="upscaler_mode"${disabled ? ' disabled' : ''}>
         ${opts.map(([v, l]) => `<option value="${esc(v)}"${current === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
       </select>
       <span class="select-chevron">${icons.chevron}</span>
@@ -1304,7 +1304,7 @@ function renderQuickGraphicsInner(): string {
           ? t('DLAA is unavailable with these settings. Using Quality.')
           : t('Boosts FPS by rendering fewer pixels.'),
         renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
-          renderQuickSettingSelectHtml('upscaler_mode', 'quick-upscaler-mode', up === 'off'),
+          renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
       )}
       ${row(
         t('Frame generation'),
@@ -1318,8 +1318,8 @@ function renderQuickGraphicsInner(): string {
       )}
       ${row(
         t('FPS cap'),
-        t(friendlyDescriptions.frame_rate),
-        renderQuickSettingSelectHtml('frame_rate', 'quick-frame-rate'),
+        t('Highest frame rate the game runs at.'),
+        renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
       )}
     </div>
     ${renderXessBannerOnPlay()}
@@ -1461,7 +1461,7 @@ function renderTitleSettingRow(def: Definition): string {
       </div>`
   } else if (def.key === 'upscaler_mode') {
     cellClass += ' wide'
-    controlHtml = renderQuickSettingSelectHtml('upscaler_mode', id, dim.disabled)
+    controlHtml = renderUpscalerModeSelectHtml(id, dim.disabled)
   } else if (!isRes && titleSwitchOff[def.key]) {
     controlHtml = renderSwitch('title-switch', def.key, def.label, current === 'on', dim.disabled)
   } else if (!isRes && segmentedTitleControls[def.key]) {

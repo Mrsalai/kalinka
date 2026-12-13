@@ -2103,12 +2103,7 @@ impl Store {
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| {
-        (target / 24)
-            .clamp(128 << 20, 512 << 20)
-            .saturating_sub(crate::cardmem::FG_RESERVE.load(Relaxed))
-            .max(64 << 20)
-    })
+    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.

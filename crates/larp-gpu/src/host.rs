@@ -24,9 +24,8 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
 mod cardwait;
-mod framebench;
-pub(crate) mod sendprep;
 mod sweepfree;
+pub(crate) mod sendprep;
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -14864,8 +14863,6 @@ impl Plots {
     }
 }
 
-static BENCH_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static BENCH_INVALID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// A copy counter pair (microseconds and bytes). The once-a-second line
 /// drains these counters *after* a present. Work between that sample and
 /// the drain belongs to the next interval.
@@ -14921,9 +14918,8 @@ fn hitch_copy_samples_straddle_the_second_counter_reset() {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
-    report_frames: u64,
-    benchmark: bool,
-    bench: Option<framebench::Window>,
+    #[cfg(feature = "diagnostics")]
+    copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
     /// When the frame before was presented, and the times between
@@ -14944,9 +14940,8 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
-            report_frames: 0,
-            benchmark: crate::dlssfg::config().benchmark,
-            bench: None,
+            #[cfg(feature = "diagnostics")]
+            copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
             presented: None,
@@ -14997,7 +14992,6 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-        let output = crate::dlssfg::measured_output();
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
         let thresh = hitch_threshold_us();
@@ -15012,38 +15006,6 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
-            if self.benchmark {
-                if BENCH_INVALID.swap(false, Ordering::Relaxed) {
-                    if self.bench.take().is_some() {
-                        tracing::warn!(
-                            "frame budget: present failed or occluded, press F11 to restart"
-                        );
-                    }
-                } else if BENCH_START.swap(false, Ordering::Relaxed) {
-                    let size = SWAPCHAIN_SIZE.load(Ordering::Acquire);
-                    tracing::info!(
-                        width = size >> 32,
-                        height = size as u32,
-                        render_and_output = ?crate::dlss::last_sizes(),
-                        ray_reconstruction = %crate::rr::status(),
-                        frame_warp = crate::framewarp::active(),
-                        dynamic_mfg = crate::streamline::dynamic(),
-                        "frame budget: warming up for 15 seconds"
-                    );
-                    self.bench = Some(framebench::Window::start(
-                        crate::frame::current(),
-                        crate::dlssfg::dlss_generation_requested(),
-                    ));
-                } else if let Some(window) = &mut self.bench {
-                    window.measured_frame(
-                        crate::frame::current(),
-                        dt_us,
-                        output,
-                        crate::dlss::last_sizes(),
-                        crate::rr::evaluations(),
-                    );
-                }
-            }
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
@@ -15074,7 +15036,10 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
-        self.report_frames += 1;
+        #[cfg(feature = "diagnostics")]
+        {
+            self.copy_stats_frames += 1;
+        }
         self.plots.frame();
         crate::list::thin_frame(now);
         crate::overlay::perf::frame();
@@ -15193,17 +15158,7 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        let busy = card_clock_line(frames, ms);
-        crate::overlay::perf::second(busy, copy_mb);
-        crate::dlssfg::sample_load(
-            crate::dlssfg::tuning::Load {
-                frame_ms: ms,
-                busy_percent: busy,
-                prep_ms: cpu,
-                gpu_wait_ms: gpu,
-            },
-            draws,
-        );
+        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
         crate::heaps::second();
         crate::heapfeed::line(frames);
@@ -15270,8 +15225,7 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
-            let report_frames = std::mem::take(&mut self.report_frames) as f64;
-            crate::submitahead::line(report_frames);
+            crate::submitahead::line(frames);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
@@ -15284,13 +15238,9 @@ impl Meter {
             );
             {
                 use crate::shadow::SMALL;
-                let taken: [f64; 2] = std::array::from_fn(|i| {
-                    SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / report_frames
-                });
-                let merge: [f64; 4] = std::array::from_fn(|i| {
-                    crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64
-                        / report_frames
-                });
+                let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let merge: [f64; 4] =
+                    std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 tracing::debug!(
                     "small title buffers' copies (under the least size of a copy in the card's memory) alive: {} in the \
                      PC's memory; per frame: {:.0} asked for in the card's memory, {:.0} in the PC's memory only; \
@@ -15324,16 +15274,11 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
-            crate::made::log(report_frames);
-            crate::allocators::log(report_frames);
+            crate::made::log(frames);
+            crate::allocators::log(frames);
             {
-                let why = [0, 1, 2, 3, 4].map(|i| {
-                    crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / report_frames
-                });
-                let freed = [0, 1].map(|i| {
-                    crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64
-                        / report_frames
-                });
+                let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 // The sweep is a diagnostics build's (`crate::draw`'s pass).
                 #[cfg(feature = "diagnostics")]
                 let sweep = {
@@ -15393,7 +15338,7 @@ impl Meter {
             }
             #[cfg(feature = "diagnostics")]
             {
-                crate::copystat::log(report_frames);
+                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
                 let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 for report in reports {
                     report();
@@ -15575,8 +15520,7 @@ impl Host {
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
-        let mut inline = None;
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, &mut inline);
+        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             p.meter.frame(p.hwnd);
@@ -15593,20 +15537,7 @@ impl Host {
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
             let slot = if late() && !read_now {
-                static LIMIT: OnceLock<Option<PresentLimit>> = OnceLock::new();
-                let mut finished = FINISHED.load(Ordering::Acquire);
-                if let Some(limit) = *LIMIT.get_or_init(|| {
-                    PresentLimit::parse(&std::env::var("LARP_PRESENT_LIMIT").unwrap_or_default())
-                }) {
-                    let reflex = limit == PresentLimit::Reflex
-                        && !xefg
-                        && inline.is_none()
-                        && crate::reflex::standalone_active();
-                    while let Some(target) = present_wait_target(&p.ahead, started(), finished, reflex) {
-                        relay_wait(WHY_MOST, |_| FINISHED.load(Ordering::Acquire) >= target);
-                        finished = FINISHED.load(Ordering::Acquire);
-                    }
-                }
+                let finished = FINISHED.load(Ordering::Acquire);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -15647,7 +15578,7 @@ impl Host {
             // scene before `planes::record` and `overlay::record` composite the
             // HUD/UI unwarped on top.
             let sl_warped = crate::dlssfg::take_streamline_warped();
-            let direct_warped = if inline.is_none() && sl_warped.is_none() && !xefg && crate::framewarp::active() {
+            let direct_warped = if sl_warped.is_none() && !xefg && crate::framewarp::active() {
                 crate::dlssfg::take_for_framewarp().and_then(|fw_in| {
                     let res = crate::framewarp::record_warp(
                         self,
@@ -15667,11 +15598,6 @@ impl Host {
             };
             let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
             list.CopyResource(&back, copy_src);
-            if let Some(count) = inline {
-                let start = std::time::Instant::now();
-                crate::dlssfg::streamline_frame(self, &p.swap_chain, shown, &laid, size, size, format, false, count, Some((copy, &back)));
-                note_hitch_us(HITCH_DLSSFG, start.elapsed().as_micros() as u64);
-            }
             if let Some(ref w) = sl_warped {
                 copy.hold(Box::new(w.clone()));
             }
@@ -15749,18 +15675,8 @@ impl Host {
                 }
                 let (sync_interval, flags) = present_params();
                 let present_t0 = std::time::Instant::now();
-                let marker = crate::reflex::dxgi_begin();
-                let result = p.swap_chain.Present(sync_interval, flags);
-                crate::reflex::dxgi_end(marker);
+                presented(p.swap_chain.Present(sync_interval, flags));
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
-                if !xefg && crate::dlssfg::reporting() {
-                    crate::dlssfg::after_present(result.0 == 0);
-                    if result.0 != 0 {
-                        presented(result);
-                    }
-                } else {
-                    presented(result);
-                }
                 if xefg {
                     crate::xefg::after_present();
                 }
@@ -15920,65 +15836,6 @@ impl Host {
             })
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PresentLimit {
-    Auto,
-    Reflex,
-}
-
-impl PresentLimit {
-    fn parse(value: &str) -> Option<Self> {
-        let value = value.trim();
-        if value.eq_ignore_ascii_case("auto") {
-            Some(Self::Auto)
-        } else if value.eq_ignore_ascii_case("reflex") {
-            Some(Self::Reflex)
-        } else {
-            None
-        }
-    }
-}
-
-fn present_wait_target<T>(ahead: &[(T, u64)], started: u64, finished: u64, reflex: bool) -> Option<u64> {
-    let limit = if reflex || started.saturating_sub(finished) > 2 {
-        1
-    } else {
-        2
-    };
-    let pending = ahead
-        .iter()
-        .map(|&(_, flown)| flown)
-        .filter(|&n| n > finished);
-    if pending.clone().count() >= limit {
-        pending.min()
-    } else {
-        None
-    }
-}
-
-#[test]
-fn auto_present_waits_only_for_the_oldest_pending_present() {
-    let slots = [((), 12), ((), 11)];
-    assert_eq!(present_wait_target(&slots, 12, 10, false), Some(11));
-    assert_eq!(present_wait_target(&slots, 13, 11, false), None);
-    assert_eq!(present_wait_target(&slots, 20, 11, false), Some(12));
-    assert_eq!(present_wait_target(&slots, 20, 12, false), None);
-}
-
-#[test]
-fn reflex_present_limit_is_opt_in_and_falls_back_to_auto() {
-    assert!(PresentLimit::parse("").is_none());
-    assert!(PresentLimit::parse("1").is_none());
-    assert!(PresentLimit::parse(" AUTO ") == Some(PresentLimit::Auto));
-    assert!(PresentLimit::parse(" Reflex ") == Some(PresentLimit::Reflex));
-    let slots = [((), 12), ((), 11)];
-    assert_eq!(present_wait_target(&slots, 12, 10, true), Some(11));
-    assert_eq!(present_wait_target(&slots, 12, 11, true), Some(12));
-    assert_eq!(present_wait_target(&slots, 12, 12, true), None);
-    assert_eq!(present_wait_target(&slots, 12, 11, false), None);
-    assert_eq!(present_wait_target(&slots, 14, 11, false), Some(12));
 }
 
 /// A visible top-level window of this process: the one the title made, if
@@ -16159,11 +16016,10 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
+    crate::overlay::perf::presented();
     if result.0 == 0 {
-        crate::overlay::perf::presented();
         return;
     }
-    BENCH_INVALID.store(true, Ordering::Relaxed);
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.contains(&result.0) {
@@ -17009,16 +16865,6 @@ pub fn display_mode_status() -> String {
 /// generation (made for the picture's size) is told anything.
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     let shown = SHOWN_IN.load(Ordering::Acquire);
-    const VK_F11: usize = 0x7A;
-    if message == WM_KEYDOWN
-        && wparam == VK_F11
-        && lparam & (1 << 30) == 0
-        && hwnd as usize == shown
-        && crate::dlssfg::config().benchmark
-    {
-        BENCH_START.store(true, Ordering::Relaxed);
-        return true;
-    }
     if message == WM_APP_BORDERLESS && hwnd as usize == shown {
         if wparam == REFIT {
             refit_borderless(HWND(hwnd));

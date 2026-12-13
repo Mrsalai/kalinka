@@ -482,7 +482,7 @@ export default {
   "Light through thin surfaces": "İnce yüzeylerden geçen ışık",
   "Lighting & Global Illumination": "Aydınlatma ve genel aydınlatma",
   "Lighting quality": "Aydınlatma kalitesi",
-  "Caps above 60 FPS are experimental and may change game speed.": "60 FPS üzerindeki sınırlar deneyseldir ve oyun hızını değiştirebilir.",
+  "Limits FPS for steadier motion.": "Daha tutarlı hareket için FPS'yi sınırlar.",
   "Limits how far moving objects blur.": "Hareketli nesnelerin bulanıklık mesafesini sınırlar.",
   "Limits how much video memory the game can use.": "Oyunun kullanabileceği ekran kartı belleğini sınırlar.",
   "Live game stats": "Canlı oyun istatistikleri",

@@ -115,15 +115,9 @@ pub fn init_from_env() {
     });
 }
 
+/// Selected only by the manual frame_warp entry in settings.ini.
 pub fn set_mode(mode: Mode) {
     init_from_env();
-    let mode = if crate::dlssfg::config().benchmark
-        && std::env::var("LARP_FRAME_WARP").as_deref() == Ok("off")
-    {
-        Mode::Off
-    } else {
-        mode
-    };
     let prev = MODE.swap(mode as u8, Ordering::AcqRel);
     if prev != mode as u8 {
         GENERATION.fetch_add(1, Ordering::AcqRel);

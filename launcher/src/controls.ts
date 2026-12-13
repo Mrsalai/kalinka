@@ -528,7 +528,7 @@ export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Press Alt+Enter to switch between windowed and borderless.',
   hdr: 'Turn on HDR in Windows first. Restart the game to apply.',
   resolution: 'Higher resolutions look sharper and use more video memory.',
-  frame_rate: 'Caps above 60 FPS are experimental and may change game speed.',
+  frame_rate: 'Limits FPS for steadier motion.',
   upscaler: 'Boosts FPS by rendering fewer pixels.',
   upscaler_mode: 'Choose Quality for detail, Performance for speed or DLAA for native resolution.',
   ray_reconstruction: 'Uses DLSS to reduce noise in reflections and lighting.',
@@ -582,6 +582,13 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   display_mode: [
     { value: 'default', label: 'Borderless', matches: ['default', 'borderless'] },
     { value: 'windowed', label: 'Windowed' },
+  ],
+  frame_rate: [
+    { value: 'default', label: 'Auto' },
+    { value: '20', label: '20' },
+    { value: '30', label: '30' },
+    { value: '40', label: '40' },
+    { value: '60', label: '60' },
   ],
   upscaler: [
     { value: 'default', label: 'Auto' },

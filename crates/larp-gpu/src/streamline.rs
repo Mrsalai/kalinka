@@ -38,13 +38,11 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
 use windows::core::Interface;
-
-use crate::dlssfg::tuning::Mode;
 
 /// Streamline 2.14.16, the SDK these structures are from.
 const SDK_VERSION: u64 = (2 << 48) | (14 << 32) | (16 << 16) | 0xfedc;
@@ -77,9 +75,6 @@ const fn dlssg_result_ok(result: i32) -> bool {
 const BUFFER_DEPTH: u32 = 0;
 const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
-const BUFFER_UI_COLOR_ALPHA: u32 = 23;
-const DYNAMIC_RESOLUTION: u32 = 1 << 1;
-const REQUEST_VRAM: u32 = 1 << 2;
 
 /// `ResourceLifecycle::eOnlyValidNow`: Streamline copies the resource on
 /// the list it is tagged with.
@@ -876,7 +871,7 @@ pub(crate) struct Tag<'a> {
 /// Tags frame `frame`'s depth, motion vectors and (if there is one) its
 /// HUD-less picture on `list`, which runs before its present: Streamline
 /// copies each there.
-pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>, ui: Option<Tag>) -> bool {
+pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>) -> bool {
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
     let resource = |t: &Tag| {
@@ -905,9 +900,8 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         Some((resource(&depth), BUFFER_DEPTH, depth.extent)),
         Some((resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent)),
         hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent)),
-        ui.as_ref().map(|u| (resource(u), BUFFER_UI_COLOR_ALPHA, u.extent)),
     ];
-    let mut tags = std::array::from_fn::<ResourceTag, 4, _>(|_| ResourceTag {
+    let mut tags = std::array::from_fn::<ResourceTag, 3, _>(|_| ResourceTag {
         base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
         resource: std::ptr::null_mut(),
         kind: 0,
@@ -929,46 +923,13 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
     // SAFETY: tags of the SDK's layout over stack resources alive for the call;
     // an open list of ours.
     let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count as u32, list.as_raw()) };
-    if result != 0 && ui.is_some() {
-        REFUSED_UI.store(true, Relaxed);
-        tracing::warn!(result, "Streamline rejected UI tags. Subsequent frames use the scene alone.");
-    }
     said("slSetTagForFrame", result);
     result == 0
 }
 
+/// The DLSS-G options last given: 0 for none yet, else 1 + mode * 8 +
+/// frames generated.
 static GIVEN: AtomicU32 = AtomicU32::new(0);
-static SUPPORTS_DYNAMIC: AtomicBool = AtomicBool::new(false);
-static REFUSED_DYNAMIC: AtomicBool = AtomicBool::new(false);
-static REFUSED_UI: AtomicBool = AtomicBool::new(false);
-static REFUSED_DRS: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn drs_available() -> bool {
-    !REFUSED_DRS.load(Relaxed)
-}
-
-pub(crate) fn ui_available() -> bool {
-    !REFUSED_UI.load(Relaxed)
-}
-
-pub(crate) fn current_mode() -> Mode {
-    Mode::decode(GIVEN.load(Relaxed))
-}
-
-pub(crate) fn dynamic() -> bool {
-    current_mode().id == Mode::DYNAMIC
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Layout {
-    pub mode: Mode,
-    pub render: [u32; 2],
-    pub output: [u32; 2],
-    pub color: u32,
-    pub vectors: u32,
-    pub depth: u32,
-    pub ui: u32,
-}
 /// If Streamline rejected a higher requested `num_frames_to_generate` (e.g.
 /// 3x/4x on a card whose driver caps DLSS-G at 2x), remember the stepped-down
 /// maximum so we don't churn `slDLSSGSetOptions` on every present.
@@ -987,73 +948,47 @@ pub(crate) fn stepped_down_max() -> Option<u32> {
 /// Returns `Some(active_count)` on success (possibly stepped down to what the
 /// card supports), or `None` if Streamline refused even 1 generated frame.
 pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
-    configure(on, count, false)
-}
-
-fn options(Mode { id: mode, count, ui, drs }: Mode) -> DlssgOptions {
-    DlssgOptions {
-        base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
-        mode,
-        num_frames_to_generate: count,
-        flags: RETAIN_RESOURCES_WHEN_OFF | if drs { DYNAMIC_RESOLUTION } else { 0 },
-        dynamic_res_width: 0,
-        dynamic_res_height: 0,
-        num_back_buffers: 0,
-        mvec_depth_width: 0,
-        mvec_depth_height: 0,
-        color_width: 0,
-        color_height: 0,
-        color_buffer_format: 0,
-        mvec_buffer_format: 0,
-        depth_buffer_format: 0,
-        hudless_buffer_format: 0,
-        ui_buffer_format: 0,
-        on_error_callback: std::ptr::null(),
-        reserved15: 2,
-        queue_parallelism_mode: 0,
-        enable_user_interface_recomposition: u8::from(ui),
-        dynamic_target_frame_rate: if mode == Mode::DYNAMIC { crate::dlssfg::config().target } else { 0.0 },
-    }
-}
-
-pub(crate) fn configure(on: bool, count: u32, ui: bool) -> Option<u32> {
     let api = api()?;
     let requested = count.max(1);
-    let config = crate::dlssfg::config();
-    let dynamic = on && config.dynamic && SUPPORTS_DYNAMIC.load(Relaxed) && !REFUSED_DYNAMIC.load(Relaxed);
-    let initial = Mode {
-        id: if dynamic { Mode::DYNAMIC } else { u32::from(on) },
-        count: if on { requested.min(stepped_down_max().unwrap_or(requested)) } else { 1 },
-        ui: on && ui && ui_available(),
-        drs: on && config.drs_fps > 0 && drs_available(),
+    let effective = if on {
+        let cap = STEPPED_DOWN_MAX.load(Relaxed);
+        if cap > 0 { requested.min(cap) } else { requested }
+    } else {
+        requested
     };
+    let key = 1 + u32::from(on) * 8 + effective;
+    if GIVEN.load(Relaxed) == key {
+        return Some(effective);
+    }
     let viewport = viewport();
-    let mut choice = initial;
+    let mut try_count = effective;
     loop {
-        let key = choice.key();
-        let Mode { id: mode, count: try_count, ui, drs } = choice;
-        let dynamic = mode == Mode::DYNAMIC;
-        let cached = GIVEN.load(Relaxed) == key;
-        if cached && choice == initial {
-            return Some(try_count);
-        }
-        let result = if cached {
-            RESULT_OK
-        } else {
-            let options = options(choice);
-            // SAFETY: options of the SDK's layout, alive for the call.
-            unsafe { (api.dlssg_set_options)(&viewport, &options) }
+        let options = DlssgOptions {
+            base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
+            mode: u32::from(on),
+            num_frames_to_generate: try_count,
+            flags: RETAIN_RESOURCES_WHEN_OFF,
+            dynamic_res_width: 0,
+            dynamic_res_height: 0,
+            num_back_buffers: 0,
+            mvec_depth_width: 0,
+            mvec_depth_height: 0,
+            color_width: 0,
+            color_height: 0,
+            color_buffer_format: 0,
+            mvec_buffer_format: 0,
+            depth_buffer_format: 0,
+            hudless_buffer_format: 0,
+            ui_buffer_format: 0,
+            on_error_callback: std::ptr::null(),
+            reserved15: 2,
+            queue_parallelism_mode: 0,
+            enable_user_interface_recomposition: 0,
+            dynamic_target_frame_rate: 0.0,
         };
+        // SAFETY: options of the SDK's layout, alive for the call.
+        let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
         if dlssg_result_ok(result) {
-            if initial.drs && !drs {
-                REFUSED_DRS.store(true, Relaxed);
-            }
-            if initial.ui && !ui {
-                REFUSED_UI.store(true, Relaxed);
-            }
-            if initial.id != mode {
-                REFUSED_DYNAMIC.store(true, Relaxed);
-            }
             if on && try_count < requested {
                 STEPPED_DOWN_MAX.store(try_count, Relaxed);
                 tracing::info!(
@@ -1062,26 +997,16 @@ pub(crate) fn configure(on: bool, count: u32, ui: bool) -> Option<u32> {
                     "Streamline: stepped DLSS-G generated frame count down to what this card supports"
                 );
             }
-            GIVEN.store(key, Relaxed);
-            if !on {
-                crate::cardmem::FG_RESERVE.store(0, Relaxed);
-            }
-            if on {
-                tracing::info!(
-                    dynamic, ui, drs, dynamic_requested = config.dynamic,
-                    fixed_multiplier = ?(!dynamic).then_some(try_count + 1),
-                    target = config.target, "DLSS-G configuration"
-                );
-            }
+            GIVEN.store(1 + u32::from(on) * 8 + try_count, Relaxed);
             tracing::debug!(on, count = try_count, result, "Streamline: DLSS-G options given");
             return Some(try_count);
         }
-        let Some(next) = choice.fallback(initial) else {
-            said("slDLSSGSetOptions", result);
-            return None;
-        };
-        tracing::warn!(result, ?choice, ?next, "DLSS-G configuration rejected");
-        choice = next;
+        if on && try_count > 1 {
+            try_count -= 1;
+            continue;
+        }
+        said("slDLSSGSetOptions", result);
+        return None;
     }
 }
 
@@ -1131,10 +1056,6 @@ pub(crate) fn dlssg_vsync_supported() -> Option<bool> {
 /// presented to each of the title's since the last ask, and the most it
 /// can generate to one.
 pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
-    read_state(None)
-}
-
-pub(crate) fn read_state(layout: Option<Layout>) -> Option<(u32, u32, u32)> {
     let api = api()?;
     let mut state = DlssgState {
         base: Base::new(Guid(0xcc8ac8e1, 0xa179, 0x44f5, [0x97, 0xfa, 0xe7, 0x41, 0x12, 0xf9, 0xbc, 0x61]), 4),
@@ -1150,29 +1071,9 @@ pub(crate) fn read_state(layout: Option<Layout>) -> Option<(u32, u32, u32)> {
         is_dynamic_mfg_supported: 0,
     };
     let viewport = viewport();
-    let estimate = layout.map(|l| {
-        let mut o = options(l.mode);
-        o.flags |= REQUEST_VRAM;
-        o.num_back_buffers = buffers();
-        [o.mvec_depth_width, o.mvec_depth_height] = l.render;
-        [o.color_width, o.color_height] = l.output;
-        o.color_buffer_format = l.color;
-        o.hudless_buffer_format = l.color;
-        o.mvec_buffer_format = l.vectors;
-        o.depth_buffer_format = l.depth;
-        o.ui_buffer_format = l.ui;
-        o
-    });
-    let args = estimate.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
-    // SAFETY: both the optional estimate parameters and output live through the call.
-    let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, args) };
+    // SAFETY: a state of the SDK's layout for it to write; no options.
+    let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
     if dlssg_result_ok(result) {
-        SUPPORTS_DYNAMIC.store(state.is_dynamic_mfg_supported == 1, Relaxed);
-        if layout.is_some() {
-            let reserve = (state.estimated_vram_usage_in_bytes / 8).min(256 << 20);
-            crate::cardmem::FG_RESERVE.store(reserve, Relaxed);
-            tracing::info!(estimated_mb = state.estimated_vram_usage_in_bytes >> 20, "DLSS-G VRAM estimate");
-        }
         if result == RESULT_WARN_OUT_OF_VRAM {
             static WARNED_VRAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !WARNED_VRAM.swap(true, Relaxed) {
@@ -1195,9 +1096,6 @@ pub(crate) fn read_state(layout: Option<Layout>) -> Option<(u32, u32, u32)> {
         }
         Some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
     } else {
-        if layout.is_some() {
-            crate::cardmem::FG_RESERVE.store(0, Relaxed);
-        }
         said("slDLSSGGetState", result);
         None
     }

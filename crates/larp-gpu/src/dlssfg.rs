@@ -94,69 +94,6 @@ use windows::core::Interface;
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
 
-pub(crate) mod tuning;
-
-pub(crate) struct Config {
-    pub optimize: bool,
-    pub benchmark: bool,
-    pub dynamic: bool,
-    pub target: f32,
-    pub drs_fps: u32,
-    ui: bool,
-}
-
-pub(crate) fn config() -> &'static Config {
-    static CONFIG: OnceLock<Config> = OnceLock::new();
-    CONFIG.get_or_init(|| {
-        let enabled = |name| std::env::var(name).is_ok_and(|s| crate::submitahead::opted_value(&s));
-        let fps = |name| {
-            std::env::var(name)
-                .ok()
-                .and_then(|s| s.trim().parse::<u32>().ok())
-                .filter(|n| (30..=1000).contains(n))
-                .unwrap_or(0)
-        };
-        Config {
-            optimize: enabled("LARP_DLSSG_OPTIMIZE"),
-            benchmark: enabled("LARP_FRAME_BENCH"),
-            dynamic: enabled("LARP_DLSSG_DYNAMIC"),
-            target: fps("LARP_DLSSG_TARGET_FPS") as f32,
-            drs_fps: fps("LARP_DLSSG_DRS_FPS"),
-            ui: enabled("LARP_DLSSG_UI"),
-        }
-    })
-}
-
-static SCALE_STEPS: AtomicU32 = AtomicU32::new(0);
-
-pub(crate) fn adjusted_scale(scale: f32) -> f32 {
-    let steps = SCALE_STEPS.load(Relaxed);
-    (scale - steps as f32 * 0.04).max(scale.min(1.0 / 3.0))
-}
-
-pub(crate) fn sample_load(load: tuning::Load, draws: f64) {
-    let fps = config().drs_fps;
-    if fps == 0 {
-        return;
-    }
-    static SCALE: Mutex<Option<tuning::Scale>> = Mutex::new(None);
-    let mut slot = held(&SCALE);
-    if !crate::streamline::drs_available() || !dlss_wanted() || crate::dlss::upscaler() != crate::dlss::DLSS {
-        *slot = None;
-        SCALE_STEPS.store(0, Relaxed);
-        return;
-    }
-    let scale = slot.get_or_insert_with(Default::default);
-    if draws < 500.0 || !SL_LIVE.load(Relaxed) {
-        scale.interrupted();
-        return;
-    }
-    if scale.update(1000.0 / f64::from(fps), load) {
-        SCALE_STEPS.store(scale.steps, Relaxed);
-        tracing::info!(ms = load.frame_ms, busy = load.busy_percent, steps = scale.steps, "DLSS-G render scale changed");
-    }
-}
-
 /// The most frames generated to one of the title's (a 4x rate).
 const MOST_GENERATED: u32 = 3;
 
@@ -378,23 +315,7 @@ pub fn status() -> String {
     let count = asked.min(most);
     let active = (running(), generated_each()) == (Some(generator), count);
     if generator == Generator::Dlss {
-        if !active {
-            return dlss_status(asked, most, None);
-        }
-        if !SL_LIVE.load(Relaxed) {
-            return "DLSS frame generation is paused.".to_owned();
-        }
-        if let Some(t) = tracking().as_ref() {
-            match t.status {
-                None => return "DLSS frame statistics are unavailable.".to_owned(),
-                Some(0) => {}
-                Some(bits) => return format!("DLSS reported a problem (code {bits:#x})."),
-            }
-        }
-        if crate::streamline::dynamic() {
-            return "DLSS dynamic multi frame generation is active.".to_owned();
-        }
-        return dlss_status(asked, SL_LAST_COUNT.load(Relaxed), Some(SL_PRESENTS.load(Relaxed)));
+        return dlss_status(asked, most, active.then(|| SL_PRESENTS.load(Relaxed)));
     }
     let mut said = if active {
         format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version())
@@ -479,19 +400,6 @@ pub struct Camera {
 }
 
 static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
-
-#[derive(Clone, Copy)]
-pub(crate) struct CameraSample {
-    pub camera: Option<Camera>,
-    consumed: crate::framewarp::ConsumedInput,
-}
-
-pub(crate) fn sample_camera() -> CameraSample {
-    CameraSample {
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
-        consumed: crate::framewarp::snapshot_consumed(),
-    }
-}
 
 /// Sets what reads the title's camera on the thread that records its
 /// upscaler dispatch. Without one no frame is generated.
@@ -742,16 +650,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    dispatched_with_camera(list, title_list, d, sample_camera);
-}
-
-pub(crate) fn dispatched_with_camera(
-    list: &HostList,
-    title_list: This,
-    d: &Dispatched,
-    sample: impl FnOnce() -> CameraSample,
-) {
-    if !wants_inputs() {
+    if generated_each() == 0 && !crate::xefg::presents() && !crate::framewarp::wants_inputs() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -784,7 +683,6 @@ pub(crate) fn dispatched_with_camera(
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
-    let CameraSample { camera, consumed } = sample();
     let inputs = Inputs {
         copies,
         render: d.render,
@@ -797,24 +695,14 @@ pub(crate) fn dispatched_with_camera(
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera,
-        consumed,
+        camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        consumed: crate::framewarp::snapshot_consumed(),
     };
     if crate::framewarp::active() {
         let view = inputs.camera.as_ref().filter(|_| !inputs.reset).and_then(|c| View::of(c, &inputs));
         crate::framewarp::publish_view(view, inputs.consumed);
     }
     pending_input(title_list, Some(inputs));
-}
-
-fn wants_inputs() -> bool {
-    generated_each() != 0 || crate::xefg::presents() || crate::framewarp::wants_inputs()
-}
-
-pub(crate) fn discard_inputs(title_list: This) {
-    if wants_inputs() {
-        pending_input(title_list, None);
-    }
 }
 
 fn pending_input(title_list: This, inputs: Option<Inputs>) {
@@ -951,31 +839,15 @@ pub(crate) struct View {
     pub(crate) aspect: f32,
 }
 
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-impl Camera {
-    fn projection(&self) -> [f64; 4] {
-        [
-            f64::from(self.near.min(self.far)),
-            f64::from(self.near.max(self.far)),
-            f64::from(self.fov_degrees).to_radians(),
-            f64::from(self.aspect),
-        ]
-    }
-
-    pub(crate) fn checked_axes(
-        &self,
-        planes: [f32; 2],
-        dispatch_fov: f32,
-    ) -> Option<[[f64; 3]; 4]> {
-        if !dispatch_fov.is_finite() || !planes.into_iter().all(f32::is_finite) {
-            return None;
-        }
-        let m = self.matrix;
+impl View {
+    /// From the title's camera, if it is one: finite, its axes of length
+    /// one and at right angles, and its projection the one the dispatch
+    /// names.
+    fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let all = [right, up, back, at];
         if !all.iter().flatten().all(|v| v.is_finite()) {
             return None;
@@ -987,24 +859,18 @@ impl Camera {
         }
         // Whichever way round the record has them (the title swaps the
         // dispatch's two when its depth is inverted).
-        let [near, far, fov, aspect] = self.projection();
+        let (near, far) = (f64::from(camera.near.min(camera.far)), f64::from(camera.near.max(camera.far)));
+        let fov = f64::from(camera.fov_degrees).to_radians();
+        let aspect = f64::from(camera.aspect);
         if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
+        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
             return None;
         }
-        Some(all)
-    }
-}
-
-impl View {
-    fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
-        let [right, up, back, at] = camera.checked_axes(inputs.planes, inputs.fov)?;
-        let [near, far, fov, aspect] = camera.projection();
         let to_world = [
             [right[0], right[1], right[2], 0.0],
             [up[0], up[1], up[2], 0.0],
@@ -1503,7 +1369,6 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
-    inline: &mut Option<u32>,
 ) -> bool {
     if crate::xefg::presents() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
@@ -1521,16 +1386,7 @@ pub(crate) fn present(
                 drop_finished(&mut presenting);
             }
         }
-        if (config().optimize || config().ui)
-            && target.1 != 0
-            && !plain
-            && size == window
-            && !crate::framewarp::with_fg_active()
-        {
-            *inline = Some(target.1);
-            return false;
-        }
-        return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1, None);
+        return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
     }
     // FSR, shown by the layer; Streamline's goes off first.
     if SL_EACH.load(Relaxed) != 0 {
@@ -1766,19 +1622,15 @@ static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 // per byte. F10 can read a single snapshot without another SDK call or lock.
 static SL_PRESENTS: AtomicU64 = AtomicU64::new(0);
 
-static SL_SKIP_SAMPLE: AtomicBool = AtomicBool::new(true);
-
-fn continuous_interval(skip: &AtomicBool) -> bool {
-    !skip.swap(false, Relaxed)
-}
-
-fn valid_present_count(presented: u32) -> bool {
-    (1..=u32::from(u8::MAX)).contains(&presented)
+// Streamline reports the preceding present. Clear the old history on a
+// reset and discard the reset present itself when its count arrives.
+fn continuous_interval(skip_previous: &AtomicBool, reset: bool) -> bool {
+    !skip_previous.swap(reset, Relaxed) && !reset
 }
 
 fn recent_presents(previous: u64, continuous: bool, state: Option<(u32, u32, u32)>) -> u64 {
     match state {
-        Some((0, n, _)) if continuous && valid_present_count(n) => (previous << 8) | u64::from(n),
+        Some((0, n @ 1..=255, _)) if continuous => (previous << 8) | u64::from(n),
         _ => 0,
     }
 }
@@ -1806,8 +1658,6 @@ fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
 
 /// Streamline's frame generation off, its resources kept.
 fn streamline_off() {
-    SL_LIVE.store(false, Relaxed);
-    *tracking() = None;
     crate::streamline::dlssg(false, 1);
     SL_PRESENTS.store(0, Relaxed);
     SL_EACH.store(0, Relaxed);
@@ -1852,117 +1702,6 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
     Some(t)
 }
 
-static SL_LIVE: AtomicBool = AtomicBool::new(false);
-static SL_LAST_COUNT: AtomicU32 = AtomicU32::new(0);
-static TRACKING: Mutex<Option<Tracking>> = Mutex::new(None);
-static LAST_OUTPUT: AtomicU32 = AtomicU32::new(u32::MAX);
-
-#[derive(Default)]
-struct Tracking {
-    recovery: tuning::Recovery,
-    retry: bool,
-    requested: u32,
-    layout: Option<crate::streamline::Layout>,
-    estimate: Option<crate::streamline::Layout>,
-    estimate_retry: Option<Instant>,
-    status: Option<u32>,
-}
-
-fn tracking() -> MutexGuard<'static, Option<Tracking>> {
-    held(&TRACKING)
-}
-
-pub(crate) fn measured_output() -> Option<u32> {
-    let n = LAST_OUTPUT.swap(u32::MAX, Relaxed);
-    (n != u32::MAX).then_some(n)
-}
-
-pub(crate) fn dlss_generation_requested() -> bool {
-    asked() != 0 && chosen() == Generator::Dlss
-}
-
-pub(crate) fn reporting() -> bool {
-    SL_LIVE.load(Relaxed)
-}
-
-pub(crate) fn after_present(success: bool) {
-    if !SL_LIVE.load(Relaxed) {
-        return;
-    }
-    let mut lock = tracking();
-    let Some(t) = lock.as_mut() else { return };
-    let estimate = t.estimate.take();
-    let state = crate::streamline::read_state(estimate)
-        .filter(|&(_, presented, _)| valid_present_count(presented));
-    if estimate.is_some() {
-        t.estimate_retry = state.is_none().then(|| Instant::now() + Duration::from_secs(5));
-    }
-    if !success {
-        SL_PRESENTS.store(0, Relaxed);
-        t.recovery.pause();
-        t.retry = true;
-        return;
-    }
-    let continuous = continuous_interval(&SL_SKIP_SAMPLE);
-    SL_PRESENTS.store(recent_presents(SL_PRESENTS.load(Relaxed), continuous, state), Relaxed);
-    if let Some((_, presented, most)) = state {
-        raise_most(&DLSS_MOST, most);
-        LAST_OUTPUT.store(presented, Relaxed);
-        let extra = presented.saturating_sub(1);
-        GENERATED[Generator::Dlss.index()].fetch_add(u64::from(extra), Relaxed);
-        crate::overlay::perf::streamline_output(Some(presented));
-    } else {
-        crate::overlay::perf::streamline_output(None);
-    }
-    let status = state.map(|s| s.0);
-    if t.status != status {
-        match status {
-            Some(0) => tracing::info!("DLSS-G status OK"),
-            Some(bits) => tracing::warn!(bits, "DLSS-G status bits: 1 resolution, 2 Reflex, 4 HDR, 8 constants, 16 back buffer index"),
-            None => tracing::warn!("DLSS-G status unavailable"),
-        }
-        t.status = status;
-    }
-    let count = SL_LAST_COUNT.load(Relaxed);
-    let sample = state.map(|(status, presented, _)| (status, presented));
-    let action = t.recovery.observe(Instant::now(), count, sample, crate::streamline::dynamic());
-    if action != tuning::Action::Keep {
-        tracing::warn!(?action, ?sample, count, "DLSS-G recovery");
-        t.retry = true;
-    }
-}
-
-fn ui_texture(host: &Host, copy: &HostList, over: &[Over], size: [u32; 2]) -> Option<ID3D12Resource> {
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM as UI;
-    if !config().ui || !crate::streamline::ui_available() || over.is_empty() || crate::overlay::shown() || crate::hdr::hdr_active() {
-        return None;
-    }
-    static UI_TARGET: Mutex<Option<([u32; 2], ID3D12Resource)>> = Mutex::new(None);
-    let mut slot = held(&UI_TARGET);
-    if slot.as_ref().is_none_or(|(old, _)| *old != size) {
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(size[0]),
-            Height: size[1],
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: UI,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-            ..Default::default()
-        };
-        *slot = Some((size, texture(&desc, D3D12_RESOURCE_STATE_RENDER_TARGET)?));
-    }
-    let target = &slot.as_ref()?.1;
-    copy.hold(Box::new(target.clone()));
-    for (i, (plane, format)) in over.iter().enumerate() {
-        if !crate::planes::record(host, &copy.list, target, size, UI, &plane.texture, *format, i != 0) {
-            return None;
-        }
-    }
-    Some(target.clone())
-}
-
 /// The title presents a frame with DLSS chosen, `count` frames to be
 /// generated to each (0: off): its camera and inputs are given to Streamline
 /// for the present the caller then makes as it always does (false: the
@@ -1970,17 +1709,16 @@ fn ui_texture(host: &Host, copy: &HostList, over: &[Over], size: [u32; 2]) -> Op
 /// this one, each shown at its time. A frame without inputs (a menu, the
 /// loading screen, one read back at once) has DLSS-G off for its present.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn streamline_frame(
+fn streamline_frame(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
-    over: &[Over],
+    _over: &[Over],
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
     count: u32,
-    inline: Option<(&HostList, &ID3D12Resource)>,
 ) -> bool {
     let _zone = larp_tracy::zone!("frame generation: Streamline's inputs");
     let changed = count != SL_EACH.load(Relaxed);
@@ -1993,7 +1731,12 @@ pub(crate) fn streamline_frame(
         SL_EACH.store(count, Relaxed);
         GENERATED_EACH.store(count, Relaxed);
         RUNNING.store(Generator::Dlss.index() as u32 + 1, Relaxed);
-        tracing::info!(requested_multiplier = count + 1, "DLSS-G requested");
+        tracing::info!(
+            generated_each = count,
+            "DLSS frame generation: on, {count} generated to each frame of the title ({}x); Streamline presents \
+             and paces",
+            count + 1
+        );
     }
     if count == 0 {
         return false;
@@ -2006,17 +1749,13 @@ pub(crate) fn streamline_frame(
     if let Some(p) = side.as_mut() {
         p.reap();
     }
+    static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
     let off = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
         counter.fetch_add(1, Relaxed);
         SL_PRESENTS.store(0, Relaxed);
         *earlier = None;
-        if let Some(t) = tracking().as_mut() {
-            t.recovery.pause();
-            t.retry = false;
-        }
-        static PAUSED: AtomicBool = AtomicBool::new(false);
-        if SL_LIVE.swap(false, Relaxed) || !PAUSED.swap(true, Relaxed) {
-            tracing::info!(reason, "DLSS frame generation paused");
+        if SL_WAS_ON.swap(false, Relaxed) {
+            tracing::info!(reason, "DLSS frame generation: paused for frame");
         }
         crate::streamline::dlssg(false, count);
         false
@@ -2050,40 +1789,26 @@ pub(crate) fn streamline_frame(
     if !focused {
         WAS_FOCUSED.store(false, Relaxed);
     }
-    if !focused {
-        return off(&mut earlier, &STEPPED_ASIDE, "background");
-    }
-    let (retry, limit) = {
-        let mut lock = tracking();
-        let t = lock.get_or_insert_with(Default::default);
-        if t.requested != count {
-            *t = Tracking { requested: count, ..Default::default() };
-        }
-        (std::mem::take(&mut t.retry), t.recovery.ceiling.unwrap_or(count))
-    };
-    if focus_regained || retry {
+    if focus_regained {
         *earlier = None;
-        SL_LIVE.store(false, Relaxed);
-        if crate::streamline::dlssg_rearm(limit).is_none() {
-            tracing::warn!("Streamline refused to pause DLSS-G during recovery");
-        }
-        return false;
     }
-    let Some(motion) = tuning::motion(inputs.vectors_scale, inputs.vectors_size, inputs.jitter) else {
-        return off(&mut earlier, &NO_INPUTS, "invalid_motion");
-    };
-    let axes = view.axes();
-    let reset = inputs.reset || earlier.is_none() ||
-        (config().optimize && earlier.is_some_and(|prev| tuning::cut(prev.axes(), axes)));
-    let before = if reset { view } else { earlier.unwrap_or(view) };
-    let [right, up, forward, position] = axes;
+    let reset = inputs.reset || earlier.is_none();
+    let before = earlier.unwrap_or(view);
+    let [right, up, forward, position] = view.axes();
+    let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let mut constants = crate::streamline::Constants::default();
     constants.view_to_clip = single(&view.to_clip);
     constants.clip_to_view = single(&view.from_clip);
     constants.clip_to_prev_clip = single(&view.clip_to_clip_of(&before));
     constants.prev_clip_to_clip = single(&before.clip_to_clip_of(&view));
     constants.jitter = inputs.jitter;
-    constants.mvec_scale = motion;
+    // Streamline wants the vectors normalised (a screen's width is 1): the
+    // upscaler's scale (to pixels of the vectors' texture) over that size,
+    // as Darner gives it.
+    constants.mvec_scale = [
+        scale(inputs.vectors_scale[0]) / inputs.vectors_size[0].max(1) as f32,
+        scale(inputs.vectors_scale[1]) / inputs.vectors_size[1].max(1) as f32,
+    ];
     constants.position = position;
     constants.up = up;
     constants.right = right;
@@ -2100,145 +1825,261 @@ pub(crate) fn streamline_frame(
     if !crate::streamline::set_constants(frame, &constants) {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "set_constants");
     }
+    if side.is_none() {
+        *side = Presenting::new(host, swap_chain, (window, format));
+    }
+    let Some(p) = side.as_mut() else { return off(&mut earlier, &FAILED[Generator::Dlss.index()], "presenting_new") };
+    // The HUD-less colour, at the back buffer's size: the title's picture
+    // before its interface planes and our panel go over it (a copy where it
+    // has the window's size, drawn stretched where not). With it DLSS-G
+    // leaves the interface and the panel out of what it moves.
+    let hudless: Option<ID3D12Resource> = if size == window {
+        p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept.clone())
+    } else {
+        sl_stretched(p, window, format)
+    };
+    let stretch = size != window;
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
-    let extent = |[width, height]: [u32; 2]| crate::streamline::Extent { top: 0, left: 0, width, height };
-    let tag = |list: &ID3D12GraphicsCommandList, color: Option<&ID3D12Resource>, state: D3D12_RESOURCE_STATES, ui: Option<&ID3D12Resource>| {
-        use crate::streamline::Tag;
-        crate::streamline::tag(
-            frame, list,
-            Tag { texture: &inputs.copies.depth, state: INPUT_REST.0 as u32, extent: extent(inputs.render) },
-            Tag { texture: &inputs.copies.vectors, state: INPUT_REST.0 as u32, extent: extent(inputs.vectors_size) },
-            color.map(|texture| Tag { texture, state: state.0 as u32, extent: extent(window) }),
-            ui.map(|texture| Tag { texture, state: D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32, extent: extent(window) }),
-        )
-    };
-    let mut with_ui = false;
-    let ran = if let Some((copy, back)) = inline {
-        let ui = ui_texture(host, copy, over, window);
-        with_ui = ui.is_some();
-        // OnlyValidNow snapshots the back buffer before the title planes and overlay are drawn.
-        tagged = tag(&copy.list, Some(back), D3D12_RESOURCE_STATE_COPY_DEST, ui.as_ref());
-        copy.hold(Box::new(inputs.copies.clone()));
-        true
-    } else {
-        if side.is_none() {
-            *side = Presenting::new(host, swap_chain, (window, format));
-        }
-        let Some(p) = side.as_mut() else { return off(&mut earlier, &FAILED[Generator::Dlss.index()], "presenting_new") };
-        // The HUD-less colour, at the back buffer's size: the title's picture
-        // before its interface planes and our panel go over it (a copy where it
-        // has the window's size, drawn stretched where not). With it DLSS-G
-        // leaves the interface and the panel out of what it moves.
-        let hudless: Option<ID3D12Resource> = if size == window {
-            p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept.clone())
-        } else {
-            sl_stretched(p, window, format)
-        };
-        let stretch = size != window;
-        let ran = p.run(host, |list| {
-            // SAFETY: an open list of ours; the title's picture read where its
-            // layout holds a copy's read or bracketed to where one does; our
-            // picture and input copies in their states of rest, left in them.
-            unsafe {
-                if let Some(kept) = &hudless {
-                    if stretch {
-                        let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
-                        crate::barriers::record_textures(list, &read);
-                        list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-                        crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
-                        list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
-                        crate::barriers::record_textures(list, &unread);
-                    } else {
-                        let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-                        crate::barriers::record_textures(list, &read);
-                        let fw_src = if crate::framewarp::with_fg_active() {
-                            let fw_in = crate::framewarp::WarpFrameInputs {
-                                depth: inputs.copies.depth.clone(),
-                                depth_size: inputs.render,
-                                depth_inverted: inputs.depth_inverted,
-                                reset,
-                                view,
-                                consumed: inputs.consumed,
-                            };
-                            crate::framewarp::record_warp(
-                                host,
-                                list,
-                                &shown.texture,
-                                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                window,
-                                format,
-                                &fw_in,
-                                true,
-                            )
-                        } else {
-                            None
+    let ran = p.run(host, |list| {
+        // SAFETY: an open list of ours; the title's picture read where its
+        // layout holds a copy's read or bracketed to where one does; our
+        // picture and input copies in their states of rest, left in them.
+        unsafe {
+            if let Some(kept) = &hudless {
+                if stretch {
+                    let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
+                    crate::barriers::record_textures(list, &read);
+                    list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
+                    list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
+                    crate::barriers::record_textures(list, &unread);
+                } else {
+                    let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+                    crate::barriers::record_textures(list, &read);
+                    let fw_src = if crate::framewarp::with_fg_active() {
+                        let fw_in = crate::framewarp::WarpFrameInputs {
+                            depth: inputs.copies.depth.clone(),
+                            depth_size: inputs.render,
+                            depth_inverted: inputs.depth_inverted,
+                            reset: inputs.reset,
+                            view,
+                            consumed: inputs.consumed,
                         };
-                        let copy_from = fw_src.as_ref().unwrap_or(&shown.texture);
-                        list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                        list.CopyResource(kept, copy_from);
-                        list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
-                        crate::barriers::record_textures(list, &unread);
-                        if fw_src.is_some() {
-                            warped_for_present = Some(kept.clone());
-                        }
+                        crate::framewarp::record_warp(
+                            host,
+                            list,
+                            &shown.texture,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            window,
+                            format,
+                            &fw_in,
+                            true,
+                        )
+                    } else {
+                        None
+                    };
+                    let copy_from = fw_src.as_ref().unwrap_or(&shown.texture);
+                    list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list.CopyResource(kept, copy_from);
+                    list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
+                    crate::barriers::record_textures(list, &unread);
+                    if fw_src.is_some() {
+                        warped_for_present = Some(kept.clone());
                     }
                 }
             }
-            tagged = tag(list, hudless.as_ref(), PICTURE_REST, None);
-        });
-        p.retire(Box::new((hudless, inputs.copies.clone())));
-        ran
-    };
+        }
+        let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
+        tagged = crate::streamline::tag(
+            frame,
+            list,
+            crate::streamline::Tag {
+                texture: &inputs.copies.depth,
+                state: INPUT_REST.0 as u32,
+                extent: extent(inputs.render[0], inputs.render[1]),
+            },
+            crate::streamline::Tag {
+                texture: &inputs.copies.vectors,
+                state: INPUT_REST.0 as u32,
+                extent: extent(inputs.vectors_size[0], inputs.vectors_size[1]),
+            },
+            hudless.as_ref().map(|kept| crate::streamline::Tag {
+                texture: kept,
+                state: PICTURE_REST.0 as u32,
+                extent: extent(window[0], window[1]),
+            }),
+        );
+    });
+    p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
     if !ran || !tagged {
         *held(&SL_WARPED) = None;
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
     }
     *held(&SL_WARPED) = warped_for_present;
-    if !reporting() {
-        // The SDK counts since the previous query, including presents while generation was paused.
-        let _ = crate::streamline::dlssg_state();
-    }
-    let Some(active_count) = crate::streamline::configure(true, limit, with_ui) else {
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
-    };
-    let previous_count = SL_LAST_COUNT.swap(active_count, Relaxed);
-    let was_live = SL_LIVE.swap(true, Relaxed);
-    if reset || !was_live || previous_count != active_count {
+    static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
+    const POST_REARM_GRACE: u32 = 5;
+    static SKIP_PREVIOUS: AtomicBool = AtomicBool::new(false);
+    let continuous = continuous_interval(&SKIP_PREVIOUS, reset);
+    let rearm = |requested, grace| {
         SL_PRESENTS.store(0, Relaxed);
-        SL_SKIP_SAMPLE.store(true, Relaxed);
-    }
-    if config().optimize {
-        let layout = crate::streamline::Layout {
-            mode: crate::streamline::current_mode(),
-            render: inputs.render,
-            output: window,
-            color: format.0 as u32,
-            depth: inputs.copies.made_for[0].Format.0 as u32,
-            vectors: inputs.copies.made_for[1].Format.0 as u32,
-            ui: if with_ui { windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32 } else { 0 },
+        SKIP_PREVIOUS.store(true, Relaxed);
+        let result = crate::streamline::dlssg_rearm(requested);
+        // Only allow estimated presentations after a successful off call.
+        REARM_GRACE.store(if result.is_some() { grace } else { 0 }, Relaxed);
+        result
+    };
+    let active_count = if focus_regained {
+        let Some(rearmed) = rearm(count, POST_REARM_GRACE) else {
+            // Focus recovery already cleared the previous view and tried Off.
+            // Do not send a second slDLSSGSetOptions on this frame (#227).
+            FAILED[Generator::Dlss.index()].fetch_add(1, Relaxed);
+            SL_WAS_ON.store(false, Relaxed);
+            tracing::warn!(
+                requested = count,
+                "DLSS frame generation: window focus regained; re-arm failed, will retry on the next eligible present"
+            );
+            return false;
         };
-        let mut lock = tracking();
-        let t = lock.get_or_insert_with(Default::default);
-        if t.layout != Some(layout) || !was_live || t.estimate_retry.is_some_and(|at| Instant::now() >= at) {
-            t.layout = Some(layout);
-            t.estimate = Some(layout);
-        }
+        tracing::info!(
+            generated_each = rearmed,
+            "DLSS frame generation: window focus regained; DLSS-G re-enable scheduled"
+        );
+        rearmed
+    } else {
+        let Some(active) = crate::streamline::dlssg(true, count) else {
+            return off(&mut earlier, &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
+        };
+        active
+    };
+    SL_WAS_ON.store(true, Relaxed);
+    if active_count != count {
+        SL_EACH.store(active_count, Relaxed);
+        GENERATED_EACH.store(active_count, Relaxed);
     }
+    let continuous = continuous && focused && !changed && active_count == count;
     *earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
+    GENERATED[Generator::Dlss.index()].fetch_add(u64::from(active_count), Relaxed);
+    // How DLSS-G stands (as of the last present), each frame: a change of
+    // status is said at once, the rest every ten seconds or so. As Darner
+    // does: on, asked for 2 or more, yet showing one frame a present for
+    // SL_STUCK_AFTER presents in a row, it is switched off (on again at the
+    // next frame), at most SL_STUCK_TRIES times until it shows more again.
+    let state = crate::streamline::dlssg_state();
+    // This reading covers the preceding interval. Exclude transitions and
+    // record it before F9 applies its post-rearm grace estimate.
+    SL_PRESENTS.store(recent_presents(SL_PRESENTS.load(Relaxed), continuous, state), Relaxed);
+    let (status, presented) = if let Some((status, presented, most)) = state {
+        // The panel's shown rate (F9) counts only the frames Streamline actually
+        // generated. Allow a brief post-rearm grace window (5 presents) so
+        // Alt-Tab recovery does not flicker to 1x, but never fabricate generated
+        // frames when DLSS-G has genuinely stopped (#157).
+        let grace = REARM_GRACE.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1))).unwrap_or(0);
+        let extra = if presented >= 2 {
+            REARM_GRACE.store(0, Relaxed);
+            presented - 1
+        } else if status == 0 && focused && grace > 0 {
+            active_count
+        } else {
+            0
+        };
+        crate::overlay::perf::presented_more(u64::from(extra));
+        // What the menu offers and a count asked for is held to (monotonic: a
+        // transient 1 on resume never downgrades an offered 4x).
+        raise_most(&DLSS_MOST, most);
+        static STATUS: AtomicU32 = AtomicU32::new(0);
+        if STATUS.swap(status, Relaxed) != status {
+            tracing::warn!(
+                status = format_args!("{status:#x}"),
+                "DLSS frame generation: DLSS-G status changed (0 fine; bits: 1 resolution too low, \
+                 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 GetCurrentBackBufferIndex not called)"
+            );
+        }
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut last = held(&LAST);
+        if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+            *last = Some(Instant::now());
+            tracing::info!(
+                status = format_args!("{status:#x}"),
+                presented_each = presented,
+                most_generated = most,
+                hudless = hudless.is_some(),
+                "DLSS frame generation: running"
+            );
+        }
+        (status, presented)
+    } else {
+        // Issue #205: persistent slDLSSGGetState failures must still feed stuck-FG recovery
+        // rather than silently bypassing it.
+        (u32::MAX, 1)
+    };
+    static STUCK: AtomicU32 = AtomicU32::new(0);
+    static TRIES: AtomicU32 = AtomicU32::new(0);
+    static LAST_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
+    const SL_STUCK_AFTER: u32 = 90;
+    const SL_STUCK_TRIES: u32 = 3;
+    const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
+    if focus_regained || presented >= 2 {
+        STUCK.store(0, Relaxed);
+        TRIES.store(0, Relaxed);
+        *held(&LAST_RETRY) = None;
+    } else if !focused {
+        // While Alt-Tabbed / unfocused, DWM pauses DLSS-G frame pacing;
+        // never burn retry attempts while unfocused.
+        STUCK.store(0, Relaxed);
+    } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
+        let stuck = STUCK.fetch_add(1, Relaxed) + 1;
+        if stuck >= SL_STUCK_AFTER {
+            STUCK.store(0, Relaxed);
+            let tries = TRIES.fetch_add(1, Relaxed) + 1;
+            *held(&LAST_RETRY) = Some(Instant::now());
+            // During stuck retries keep reporting only observed presentations.
+            let outcome = if rearm(active_count, 0).is_some() {
+                "DLSS-G re-enable scheduled"
+            } else {
+                "DLSS-G re-arm failed"
+            };
+            tracing::warn!(
+                presents = SL_STUCK_AFTER,
+                tries,
+                state_ok = state.is_some(),
+                status = format_args!("{status:#x}"),
+                "DLSS frame generation: showed one frame per present; {outcome}"
+            );
+        }
+    } else {
+        // Issue #67 / #205: 30-fps pause/map screens or transient SDK errors can exhaust
+        // SL_STUCK_TRIES while the window stays focused. After a cooldown, re-arm automatically
+        // so gameplay recovers FG without needing an Alt-Tab cycle.
+        let ready_to_rearm = held(&LAST_RETRY).is_some_and(|t| t.elapsed() >= SL_RETRY_COOLDOWN);
+        if ready_to_rearm {
+            STUCK.store(0, Relaxed);
+            TRIES.store(0, Relaxed);
+            *held(&LAST_RETRY) = Some(Instant::now());
+            *earlier = None;
+            match rearm(active_count, POST_REARM_GRACE) {
+                Some(rearmed) => tracing::info!(
+                    generated_each = rearmed,
+                    state_ok = state.is_some(),
+                    status = format_args!("{status:#x}"),
+                    "DLSS frame generation: cooldown elapsed after stuck retries; DLSS-G re-enable scheduled"
+                ),
+                None => tracing::warn!(
+                    requested = active_count,
+                    state_ok = state.is_some(),
+                    status = format_args!("{status:#x}"),
+                    "DLSS frame generation: cooldown re-arm failed; Streamline unavailable or refused slDLSSGSetOptions"
+                ),
+            }
+        }
+    }
     false
 }
 
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
-    SL_LIVE.store(false, Relaxed);
-    if let Some(t) = tracking().as_mut() {
-        t.recovery.pause();
-        t.retry = false;
-        t.layout = None;
-    }
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         // Off for the resize (DLSS-G presents on a thread of its own while
         // on); the next frame with inputs turns it on again.
@@ -2306,9 +2147,6 @@ pub(crate) fn report(frames: f64) {
          next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted; since the \
          start {} FSR contexts made, {} input copy pairs",
         match (running(), generated_each()) {
-            (Some(Generator::Dlss), _) if !reporting() => "DLSS paused".to_owned(),
-            (Some(Generator::Dlss), _) if crate::streamline::dynamic() => "DLSS dynamic".to_owned(),
-            (Some(Generator::Dlss), _) => format!("DLSS {}x", SL_LAST_COUNT.load(Relaxed) + 1),
             (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
             _ => "off".to_owned(),
         },
@@ -2363,11 +2201,8 @@ mod tests {
     fn reset_present_is_discarded_when_its_count_arrives() {
         let skip = AtomicBool::new(false);
         let mut history = 0;
-        for (reset, count, expected) in [(false, 3, 3), (true, 1, 0), (false, 3, 3)] {
-            if reset {
-                skip.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            history = recent_presents(history, continuous_interval(&skip), Some((0, count, 3)));
+        for (reset, count, expected) in [(false, 3, 3), (true, 3, 0), (false, 1, 0), (false, 3, 3)] {
+            history = recent_presents(history, continuous_interval(&skip, reset), Some((0, count, 3)));
             assert_eq!(history, expected);
         }
     }
@@ -2380,29 +2215,6 @@ mod tests {
         for invalid in [None, Some((1, 2, 1)), Some((0, 0, 1)), Some((0, u32::MAX, 1))] {
             assert_eq!(recent_presents(prior, true, invalid), 0);
         }
-    }
-
-    #[test]
-    fn ignore_a_mismatched_or_invalid_camera_for_history() {
-        let mut c = super::Camera {
-            matrix: std::array::from_fn(|i| std::array::from_fn(|j| f32::from(i == j))),
-            near: 0.1,
-            far: 1000.0,
-            fov_degrees: 60.0,
-            aspect: 16.0 / 9.0,
-        };
-        let planes = [c.far, c.near];
-        let fov = c.fov_degrees.to_radians();
-        assert!(c.checked_axes(planes, fov).is_some());
-        assert!(c.checked_axes(planes, fov * 0.75).is_none());
-        assert!(c.checked_axes(planes, f32::INFINITY).is_none());
-        assert!(c.checked_axes([c.near, f32::INFINITY], fov).is_none());
-        assert!(c.checked_axes([1.0, c.far], fov).is_none());
-        c.matrix[3][0] = f32::NAN;
-        assert!(c.checked_axes(planes, fov).is_none());
-        c.matrix[3][0] = 0.0;
-        c.matrix[1] = c.matrix[0];
-        assert!(c.checked_axes(planes, fov).is_none());
     }
 
     #[test]

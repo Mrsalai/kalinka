@@ -482,7 +482,7 @@ export default {
   "Light through thin surfaces": "نفاذ الضوء عبر الأسطح الرقيقة",
   "Lighting & Global Illumination": "الإضاءة والإضاءة الشاملة",
   "Lighting quality": "جودة الإضاءة",
-  "Caps above 60 FPS are experimental and may change game speed.": "حدود الإطارات التي تتجاوز 60 إطارًا في الثانية تجريبية وقد تغير سرعة اللعب.",
+  "Limits FPS for steadier motion.": "يحدّ من معدل الإطارات لحركة أكثر استقرارًا.",
   "Limits how far moving objects blur.": "يحدّ من امتداد ضبابية الأجسام المتحركة.",
   "Limits how much video memory the game can use.": "يحدّد أقصى مقدار من ذاكرة الفيديو يمكن للعبة استخدامه.",
   "Live game stats": "إحصاءات اللعبة المباشرة",

@@ -8,8 +8,6 @@
 //!   (else nothing). At 720 to 1080, 1440, 2160: -1.585, -2.0, -2.585.
 //! - `auto-soft`: `log2(ratio)` only (the guide's bound when `auto` flickers;
 //!   Intel's XeSS / AMD FSR formula): -0.585, -1.0, -1.585.
-//! - `stable`: `log2(ratio)` only while upscaling, preserving any negative
-//!   bias already set by the title.
 //! - a number (`-1.5`, `0.5`): that offset.
 //!
 //! The offset is added to the title's incoming `desc.MipLODBias` (so it stacks
@@ -20,7 +18,7 @@
 //! `min_lod >= max_lod`), and point samplers (point minification and
 //! magnification, not anisotropic).
 //!
-//! Timing: `auto`, `auto-soft` and `stable` read the render/display ratio at the
+//! Timing: `auto` and `auto-soft` read the active render/display ratio at the
 //! moment `host::make` builds the sampler (`dlss::resetting` / `dlss::dispatch`
 //! populate the ratio). Samplers created before the first upscaler reset or
 //! dispatch receive offset `0.0` until recreated; static samplers in root
@@ -55,7 +53,6 @@ pub(crate) enum Mode {
     Off,
     Auto,
     AutoSoft,
-    Stable,
     Offset(f32),
 }
 
@@ -67,9 +64,6 @@ pub(crate) fn parse(value: &str) -> Mode {
     }
     if value.eq_ignore_ascii_case("auto-soft") {
         return Mode::AutoSoft;
-    }
-    if value.eq_ignore_ascii_case("stable") {
-        return Mode::Stable;
     }
     match value.parse::<f32>() {
         Ok(v) if v.is_finite() => Mode::Offset(v.clamp(-MAX_OFFSET, MAX_OFFSET)),
@@ -83,8 +77,9 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
 }
 
-/// Pass the render-to-display width ratio while an upscaler is active,
-/// or `None` when off.
+/// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`
+/// and `auto-soft`. Pass `Some(render_width / display_width)` while an
+/// upscaler is active, or `None` when off.
 pub(crate) fn set_scale(ratio: Option<f32>) {
     let bits = ratio.filter(|r| r.is_finite() && *r > 0.0).map_or(0, f32::to_bits);
     RENDER_RATIO.store(bits, Relaxed);
@@ -100,25 +95,18 @@ fn describe(mode: Mode) -> String {
         Mode::Off => "off, the title's own bias".into(),
         Mode::Auto => "auto, log2(render/display) - 1 with upscaler on, else 0".into(),
         Mode::AutoSoft => "auto-soft, log2(render/display) with upscaler on, else 0".into(),
-        Mode::Stable => {
-            "stable, log2(render/display) when upscaling with nonnegative title bias".into()
-        }
         Mode::Offset(v) => format!("offset {v:+.3}"),
     }
 }
 
 /// The offset to add for `mode`, given the scene's width over the display's
 /// (`None`: upscaler off). Always finite.
-fn offset(mode: Mode, ratio: Option<f32>, own: f32) -> f32 {
+pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
     let log = |ratio: Option<f32>| ratio.filter(|r| r.is_finite() && *r > 0.0).map(f32::log2);
     let v = match mode {
         Mode::Off => 0.0,
         Mode::Auto => log(ratio).map_or(0.0, |l| l - 1.0),
         Mode::AutoSoft => log(ratio).unwrap_or(0.0),
-        Mode::Stable if own.is_finite() && own >= 0.0 => {
-            log(ratio.filter(|&r| r < 1.0)).unwrap_or(0.0)
-        }
-        Mode::Stable => 0.0,
         Mode::Offset(v) => v,
     };
     if v.is_finite() {
@@ -230,8 +218,7 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
         return desc;
     }
     let ratio = render_ratio();
-    let delta = offset(mode, ratio, desc.MipLODBias);
-    let (out, verdict) = apply(desc, delta);
+    let (out, verdict) = apply(desc, offset(mode, ratio));
     if SUMMARISED.load(Relaxed) {
         return out;
     }
@@ -242,7 +229,7 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
         tracing::info!(
             "LARP_MIP_BIAS: {}; offset now {:+.3} (render/display {})",
             describe(mode),
-            delta,
+            offset(mode, ratio),
             ratio.map_or("n/a, upscaler off".to_string(), |r| format!("{r:.3}"))
         );
     }
@@ -277,7 +264,6 @@ mod tests {
         assert_eq!(parse("inf"), Mode::Off);
         assert_eq!(parse(" auto "), Mode::Auto);
         assert_eq!(parse("AUTO-SOFT"), Mode::AutoSoft);
-        assert_eq!(parse(" STABLE "), Mode::Stable);
         assert_eq!(parse("-1.5"), Mode::Offset(-1.5));
         assert_eq!(parse("0.5"), Mode::Offset(0.5));
         assert_eq!(parse("-99"), Mode::Offset(-MAX_OFFSET));
@@ -285,7 +271,6 @@ mod tests {
 
     #[test]
     fn the_offsets_follow_the_guide() {
-        let offset = |mode, ratio| super::offset(mode, ratio, 0.0);
         let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
         let r = |render: f32, display: f32| Some(render / display);
         assert!(close(offset(Mode::Auto, r(720.0, 1080.0)), -1.585));
@@ -298,27 +283,10 @@ mod tests {
         for ratio in [None, Some(0.0), Some(-1.0), Some(f32::NAN), Some(f32::INFINITY)] {
             assert_eq!(offset(Mode::Auto, ratio), 0.0, "{ratio:?}");
             assert_eq!(offset(Mode::AutoSoft, ratio), 0.0, "{ratio:?}");
-            assert_eq!(offset(Mode::Stable, ratio), 0.0, "{ratio:?}");
         }
         assert_eq!(offset(Mode::Offset(0.5), None), 0.5);
         assert_eq!(offset(Mode::Offset(f32::NAN), None), 0.0);
         assert_eq!(offset(Mode::Off, r(720.0, 1080.0)), 0.0);
-    }
-
-    #[test]
-    fn stable_only_compensates_upscaling_without_stacking_negative_bias() {
-        let stable = |own: f32, ratio| {
-            let d = desc(|w| w[11] = own.to_bits());
-            let delta = offset(Mode::Stable, Some(ratio), d.MipLODBias);
-            apply(d, delta).0.MipLODBias
-        };
-        assert_eq!(stable(0.0, 0.5), -1.0);
-        assert_eq!(stable(0.25, 0.5), -0.75);
-        assert_eq!(stable(-0.25, 0.5), -0.25);
-        assert_eq!(stable(-1.5, 0.5), -1.5);
-        assert_eq!(stable(0.25, 1.0), 0.25);
-        assert_eq!(stable(0.25, 1.5), 0.25);
-        assert_eq!(offset(Mode::AutoSoft, Some(0.5), -0.25), -1.0);
     }
 
     #[test]

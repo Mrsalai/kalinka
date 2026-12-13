@@ -547,7 +547,7 @@ export default {
   "Light through thin surfaces": "薄面透光",
   "Lighting & Global Illumination": "光照与全局光照",
   "Lighting quality": "光照质量",
-  "Caps above 60 FPS are experimental and may change game speed.": "超过 60 FPS 的选项仍在测试中，可能会改变游戏速度。",
+  "Limits FPS for steadier motion.": "限制帧率，让画面更稳定。",
   "Limits how far moving objects blur.": "限制移动物体的拖影长度。",
   "Limits how much video memory the game can use.": "限制游戏可用的显存。",
   "Live game stats": "实时游戏数据",

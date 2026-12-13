@@ -294,22 +294,6 @@ mod tests {
     }
 
     #[test]
-    fn frame_rate_caps_round_trip_and_reset_to_auto() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path();
-        let set_cap = |cap: &str| save(dir, &Values::from([("frame_rate".into(), cap.into())]));
-        assert!(!load(dir).unwrap().contains_key("frame_rate"));
-        for cap in ["20", "30", "40", "60", "75", "90", "120", "144"] {
-            set_cap(cap).unwrap();
-            assert_eq!(load(dir).unwrap()["frame_rate"], cap);
-        }
-        assert!(set_cap("145").is_err());
-        assert_eq!(load(dir).unwrap()["frame_rate"], "144");
-        set_cap(DEFAULT).unwrap();
-        assert!(!load(dir).unwrap().contains_key("frame_rate"));
-    }
-
-    #[test]
     fn upscaler_mode_native_loads_by_text_and_number() {
         for line in ["upscaler_mode = native\r\n", "upscaler_mode = 1.0\r\n"] {
             let temp = tempfile::tempdir().unwrap();

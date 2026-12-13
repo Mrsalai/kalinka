@@ -574,7 +574,7 @@ export default {
   "Light through thin surfaces": "Свет сквозь тонкие поверхности",
   "Lighting & Global Illumination": "Освещение и глобальное освещение",
   "Lighting quality": "Качество освещения",
-  "Caps above 60 FPS are experimental and may change game speed.": "Ограничения выше 60 FPS экспериментальные и могут изменить скорость игры.",
+  "Limits FPS for steadier motion.": "Ограничивает FPS для более плавного движения.",
   "Limits how far moving objects blur.": "Ограничивает длину размытого следа за движущимися объектами.",
   "Limits how much video memory the game can use.": "Ограничивает объём видеопамяти, доступный игре.",
   "Live game stats": "Показатели игры в реальном времени",

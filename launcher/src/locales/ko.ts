@@ -556,7 +556,7 @@ export default {
   "Light through thin surfaces": "얇은 표면을 통과하는 빛",
   "Lighting & Global Illumination": "조명 및 전역 조명",
   "Lighting quality": "조명 품질",
-  "Caps above 60 FPS are experimental and may change game speed.": "60 FPS를 초과하는 제한은 실험적이며 게임 속도에 영향을 줄 수 있습니다.",
+  "Limits FPS for steadier motion.": "FPS를 제한해 움직임을 일정하게 유지합니다.",
   "Limits how far moving objects blur.": "움직이는 물체의 잔상이 퍼지는 거리를 제한합니다.",
   "Limits how much video memory the game can use.": "게임에서 사용할 수 있는 비디오 메모리의 양을 제한합니다.",
   "Live game stats": "실시간 게임 통계",

@@ -40,7 +40,6 @@ static ASKED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 static FAILED_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
-static SR_USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
@@ -343,12 +342,11 @@ impl View {
 
 pub(crate) fn note_view(words: &[u32]) {
     if let Some(view) = View::of_constants(words) {
-        let frame = crate::queue::presented() + 1;
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: captured camera view");
         }
-        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, frame));
+        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, crate::queue::presented() + 1));
     }
 }
 
@@ -375,15 +373,6 @@ fn translation_off() -> bool {
 fn hit_off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     turned_off(&OFF, "LARP_RR_HIT", Some("DARNER_RR_HIT"))
-}
-
-pub(crate) fn evaluations() -> (u64, u64) {
-    (USED.load(Relaxed), SR_USED.load(Relaxed))
-}
-
-fn sync_guides() -> bool {
-    static SYNC: OnceLock<bool> = OnceLock::new();
-    *SYNC.get_or_init(|| env_flag("LARP_RR_SYNC").unwrap_or(false))
 }
 
 fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
@@ -413,9 +402,6 @@ pub(crate) fn switching(by_rr: bool) -> bool {
 }
 
 pub(crate) fn took(by_rr: bool) {
-    if !by_rr {
-        SR_USED.fetch_add(1, Relaxed);
-    }
     let want = if by_rr { 2 } else { 1 };
     let before = LAST_TAKEN.swap(want, Relaxed);
     if before != 0 && before != want {
@@ -536,7 +522,7 @@ pub(crate) fn gather(
     } else {
         return fallback(&format!("G-buffer {} not yet seen", gbuffer::pass_key(&map.pass)));
     };
-    let limit = if sync_guides() { 0 } else { fresh_frames() };
+    let limit = fresh_frames();
     let fresh = now.saturating_sub(limit)..=now;
     if !fresh.contains(&bound.frame) {
         return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));

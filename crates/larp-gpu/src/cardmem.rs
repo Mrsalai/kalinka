@@ -50,9 +50,6 @@ use crate::hostmem::Pool;
 
 pub(crate) mod placeline;
 
-/// Extra space for frame generation allocations outside the current DXGI usage.
-pub(crate) static FG_RESERVE: AtomicU64 = AtomicU64::new(0);
-
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

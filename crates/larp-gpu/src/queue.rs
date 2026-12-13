@@ -1171,7 +1171,6 @@ extern "system" fn present(
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
     }
-    let mut presented = false;
     if planes > 0 && !plane_parameters.is_null() {
         // SAFETY: the title passes `planes` plane descriptions.
         let all = unsafe { std::slice::from_raw_parts(plane_parameters, planes as usize) };
@@ -1210,15 +1209,11 @@ extern "system" fn present(
             let reflex = crate::reflex::present_begin();
             let shown = host.present(&texture, &over, frame);
             crate::reflex::present_end(reflex);
-            presented = true;
             #[cfg(feature = "diagnostics")]
             blinks(frame, resource, shown);
             #[cfg(not(feature = "diagnostics"))]
             let _ = shown;
         }
-    }
-    if !presented {
-        crate::reflex::present_skipped();
     }
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
