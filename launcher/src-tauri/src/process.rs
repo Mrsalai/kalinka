@@ -458,6 +458,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
 
     let launch = &config.launch;
+    if let Some(workers) = launch.shader_workers {
+        // A bare number skips the runtime's initial RAM and driver limits.
+        // Auto leaves existing user overrides untouched.
+        child.env("LARP_PIPELINE_WORKERS", format!("limit:{workers}"));
+    }
     let saved_settings = crate::settings::load(&paths.data_dir).unwrap_or_default();
     let xess_fg_mult = if saved_settings
         .get("frame_generator")
@@ -631,6 +636,16 @@ fn prepare_args(mode: &str) -> &'static [&'static str] {
         "fast" => &[],
         "balanced" => &["--prepare-mode", "balanced"],
         _ => &["--pipelines"],
+    }
+}
+
+fn shader_command(child: &mut Command, action: &str, config: &Config) {
+    child
+        .arg(action)
+        .arg(&config.paths.game_dir)
+        .args(prepare_args(&config.launch.prepare_mode));
+    if let Some(workers) = config.launch.shader_workers {
+        child.arg("--jobs").arg(workers.to_string());
     }
 }
 
@@ -1156,10 +1171,7 @@ impl Runner {
             }
             Kind::Shaders => {
                 warn_foreign_shaders(config, root, output);
-                first
-                    .arg("prepare-shaders")
-                    .arg(&config.paths.game_dir)
-                    .args(prepare_args(&config.launch.prepare_mode));
+                shader_command(&mut first, "prepare-shaders", config);
             }
             Kind::Profile => {
                 first.arg("nvprofile");
@@ -1191,10 +1203,7 @@ impl Runner {
             output.message("Translating shaders in compatibility mode");
             output.note("This runtime uses translate. Compatibility mode may leave the gameplay cache unchanged.");
             let mut fallback = prepare_command(config, root, kind)?;
-            fallback
-                .arg("translate")
-                .arg(&config.paths.game_dir)
-                .args(prepare_args(&config.launch.prepare_mode));
+            shader_command(&mut fallback, "translate", config);
             let mut report = self.execute(fallback, output, false)?;
             report.compatibility_mode = true;
             return Ok(report);
@@ -2204,6 +2213,57 @@ mod tests {
     }
 
     #[test]
+    fn shader_workers_set_offline_jobs_and_only_a_safe_limit_for_play() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let game = root.join("game files");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game.clone(),
+                larp_exe: root.join("vodka.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pipeline_env = |child: &Command| {
+            child
+                .get_envs()
+                .find(|(key, _)| key.eq_ignore_ascii_case("LARP_PIPELINE_WORKERS"))
+                .map(|(_, value)| value.map(|v| v.to_owned()))
+        };
+        for workers in [None, Some(1), Some(8)] {
+            config.launch.shader_workers = workers;
+            let play = prepare_command(&config, root, Kind::Play).unwrap();
+            // None means no assignment or removal, preserving inherited settings.
+            assert_eq!(pipeline_env(&play), workers.map(|n| Some(format!("limit:{n}").into())));
+            let profile = prepare_command(&config, root, Kind::Profile).unwrap();
+            assert_eq!(pipeline_env(&profile), None);
+            for mode in ["full", "balanced", "fast"] {
+                config.launch.prepare_mode = mode.into();
+                for action in ["prepare-shaders", "translate"] {
+                    if mode == "balanced" && action == "translate" {
+                        continue; // Only the new subcommand supports Balanced.
+                    }
+                    let mut child = prepare_command(&config, root, Kind::Shaders).unwrap();
+                    shader_command(&mut child, action, &config);
+                    assert_eq!(pipeline_env(&child), None);
+                    let mut expected = vec![std::ffi::OsString::from(action), game.clone().into_os_string()];
+                    expected.extend(prepare_args(mode).iter().map(std::ffi::OsString::from));
+                    if let Some(n) = workers {
+                        expected.extend(["--jobs".into(), n.to_string().into()]);
+                    }
+                    assert!(child.get_args().eq(expected), "{action} {mode} {workers:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shader_progress_accepts_both_cli_formats() {
         assert_eq!(progress("PROGRESS 4/12 compiling"), Some((4, 12)));
         assert_eq!(
@@ -2455,7 +2515,12 @@ mod tests {
     }
 
     /// These overrides pass through unless the user explicitly selects a mode.
-    const OPTIONAL_OVERRIDES: &[&str] = &["LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP_DS_SDL"];
+    const OPTIONAL_OVERRIDES: &[&str] = &[
+        "LARP_D3D12_DRED",
+        "LARP_DUALSENSE",
+        "LARP_DS_SDL",
+        "LARP_PIPELINE_WORKERS",
+    ];
 
     /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
     /// without adding it to [`MANAGED_LARP_ENV_KEYS`] fails this test.
@@ -2535,6 +2600,7 @@ mod tests {
         launch.kept_mips_mb = Some(1024);
         launch.dstorage_cache_gb = Some(4);
         launch.gpu_crash_diagnostics = true;
+        launch.shader_workers = Some(4);
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
             .get_envs()
@@ -2549,6 +2615,7 @@ mod tests {
             "LARP_KEPT_MIPS_MB",
             "LARP_DSTORAGE_CACHE_GB",
             "LARP_D3D12_DRED",
+            "LARP_PIPELINE_WORKERS",
             "LARP_DUALSENSE",
             "LARP_DS_SDL",
         ] {
