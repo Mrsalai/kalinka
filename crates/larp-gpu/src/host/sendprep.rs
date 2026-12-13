@@ -173,15 +173,17 @@ struct Summary {
     title_writes: Vec<(usize, usize)>,
 }
 
-/// The summary of `hosts` (one title list's host lists). With `line` (the
+/// The host list count and summary of one title list. With `line` (the
 /// flights' writes in the air, joined, and by copy), what planning may take
 /// to the card is counted among the writes: copies that meet the flights'
 /// writes, and the bytes other copies' flights write under a refresh (a
 /// refresh followed by card copies closes them as that copy's writes).
-fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) -> Summary {
+fn summary(list: This, line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) -> (usize, Summary) {
     use super::Step;
     let mut s = Summary::default();
-    for h in hosts {
+    let mut count = 0;
+    for h in crate::list::host_lists_of(list) {
+        count += 1;
         let d = h.deferred();
         s.weight += 1;
         for step in &d.copies {
@@ -231,7 +233,7 @@ fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize
             }
         }
     }
-    s
+    (count, s)
 }
 
 /// The prefix's writes and reads, joined, for the checks of what follows.
@@ -244,7 +246,14 @@ struct Prefix {
 
 impl Prefix {
     fn take(&mut self, summaries: &[Summary]) {
-        let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied());
+        self.take_including(summaries, std::iter::empty);
+    }
+
+    fn take_including<I>(&mut self, summaries: &[Summary], extra: impl Fn() -> I)
+    where
+        I: Iterator<Item = (usize, usize, usize)>,
+    {
+        let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied()).chain(extra());
         super::join_ranges(&mut self.written, writes().map(|(_, a, b)| (a, b)));
         super::join_copy_ranges(&mut self.by_copy, writes());
         super::join_ranges(
@@ -266,6 +275,10 @@ fn rest_reason(p: &Prefix, rest: &[Summary]) -> Option<usize> {
     if rest.iter().any(|s| s.run) {
         return Some(CUT_RUN);
     }
+    range_reason(p, rest)
+}
+
+fn range_reason(p: &Prefix, rest: &[Summary]) -> Option<usize> {
     if rest.iter().flat_map(|s| s.title_writes.iter()).any(|&(a, b)| super::touches(&p.read, a, b)) {
         return Some(CUT_TITLE_WRITE);
     }
@@ -341,19 +354,17 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
         add(CUT_TWICE, 1);
         return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
     let (written, by_copy) = {
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
     };
-    let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
-        let mut summary = summary(hosts, Some((&written, &by_copy)));
+    let (counts, sums): (Vec<_>, Vec<_>) = lists.iter().map(|&list| {
+        let (count, mut summary) = summary(list, Some((&written, &by_copy)));
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
         summary.run |= crate::list::has_setup_sync(list);
-        summary
-    }).collect();
+        (count, summary)
+    }).unzip();
     let bounds = cut_bounds_with(&sums, parts(), threshold);
     Plan { bounds, hosts: counts, summaries: sums }
 }
@@ -365,12 +376,20 @@ fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
 
 fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize> {
     let n = sums.len();
-    let total: u64 = sums.iter().map(|s| s.weight).sum();
+    let mut total = 0;
+    let mut after_runs = 0;
+    for (i, s) in sums.iter().enumerate() {
+        total += s.weight;
+        if s.run {
+            after_runs = i + 1;
+        }
+    }
     if total < threshold {
         add(SMALL, 1);
         return vec![0, n];
     }
-    let targets: Vec<u64> = (1..groups).map(|k| total >> (groups - k)).collect();
+    let cuts = groups.saturating_sub(1);
+    let target = |index: usize| total >> (cuts - index);
     let mut bounds = vec![0];
     let mut t = 0;
     let mut weight = 0u64;
@@ -379,18 +398,25 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize
     let mut tries = 0;
     for j in 1..n {
         weight += sums[j - 1].weight;
-        if t >= targets.len() {
+        if t >= cuts {
             break;
         }
-        if weight < targets[t] {
+        if weight < target(t) {
             continue;
         }
-        prefix.take(&sums[covered..j]);
-        covered = j;
-        match rest_reason(&prefix, &sums[j..]) {
+        // A run in the suffix vetoes this cut independently of the prefix.
+        // Leave `covered` in place so the next range check includes it all.
+        let reason = if j < after_runs {
+            Some(CUT_RUN)
+        } else {
+            prefix.take(&sums[covered..j]);
+            covered = j;
+            range_reason(&prefix, &sums[j..])
+        };
+        match reason {
             None => {
                 bounds.push(j);
-                while t < targets.len() && weight >= targets[t] {
+                while t < cuts && weight >= target(t) {
                     t += 1;
                 }
             }
@@ -405,7 +431,7 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize
             }
         }
     }
-    add(MISSED, (targets.len() - t) as u64);
+    add(MISSED, (cuts - t) as u64);
     bounds.push(n);
     bounds
 }
@@ -630,20 +656,18 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
             return;
         }
         // Check against this group's actual write ranges, including
-        // the card copies that preparation added.
+        // the card copies that preparation added. Join the planned and
+        // actual writes together once for each index.
         let mut p = Prefix::default();
-        p.take(&call.summaries[call.bounds[g]..end]);
-        let more: Vec<(usize, usize, usize)> = back
-            .iter()
-            .flat_map(|(s, r)| {
-                let o = std::sync::Arc::as_ptr(s) as usize;
-                r.iter().map(move |&(a, b)| (o, a, b))
-            })
-            .chain(backs.iter().map(|&(a, b)| (0, a, b)))
-            .chain(super::closed_in_line(closed))
-            .collect();
-        super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut p.by_copy, more);
+        p.take_including(&call.summaries[call.bounds[g]..end], || {
+            back.iter()
+                .flat_map(|(s, r)| {
+                    let o = std::sync::Arc::as_ptr(s) as usize;
+                    r.iter().map(move |&(a, b)| (o, a, b))
+                })
+                .chain(backs.iter().map(|&(a, b)| (0, a, b)))
+                .chain(super::closed_in_line(closed))
+        });
         if let Some(why) = rest_reason(&p, rest) {
             add(DEP_UNSENT, 1);
             said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
@@ -732,6 +756,55 @@ mod tests {
         // The duplicate guard returns before the title lists are inspected.
         let list: This = std::ptr::dangling();
         assert_eq!(plan(&[list, list]).bounds, [0, 2]);
+    }
+
+    #[test]
+    fn null_lists_contribute_no_runs_or_weight() {
+        let null = std::ptr::null();
+        assert_eq!(quick_weight(&[null, null], 1), 0);
+        let (count, summary) = summary(null, None);
+        assert_eq!((count, summary.weight), (0, 0));
+    }
+
+    #[test]
+    fn a_run_veto_preserves_the_prefix_for_later_checks() {
+        let mut sums = [200, 100, 60, 40].map(|weight| Summary { weight, ..Summary::default() });
+        sums[0].writes.push((1, 10, 20));
+        sums[1].run = true;
+        // The run rejects the first cut. Its successor must still see
+        // the first list's write when refreshing another copy.
+        sums[2].reads.push((2, 15, 25, K_REFRESH));
+        assert_eq!(cut_bounds(&sums, 2), [0, 3, 4]);
+        sums[2].reads[0].0 = 1;
+        assert_eq!(cut_bounds(&sums, 2), [0, 2, 4]);
+    }
+
+    #[test]
+    fn run_vetoes_count_towards_the_attempt_limit() {
+        let mut sums = [512, 1, 1, 1, 1, 1].map(|weight| Summary { weight, ..Summary::default() });
+        sums[MAX_TRIES].run = true;
+        assert_eq!(cut_bounds(&sums, 3), [0, 6]);
+        sums[MAX_TRIES].run = false;
+        sums[MAX_TRIES - 1].run = true;
+        // Both targets have already been passed at the first viable cut.
+        assert_eq!(cut_bounds(&sums, 3), [0, MAX_TRIES, 6]);
+    }
+
+    #[test]
+    fn actual_and_planned_writes_share_ranges_but_keep_their_owners() {
+        let sums = [Summary {
+            writes: vec![(1, 20, 30), (2, 5, 10), (1, 10, 15)],
+            reads: vec![(3, 40, 50, K_REFRESH)],
+            ..Summary::default()
+        }];
+        let extra = [(1, 15, 20), (0, 25, 35), (2, 5, 10), (4, 80, 80)];
+        let mut p = Prefix::default();
+        p.take_including(&sums, || extra.into_iter());
+        assert_eq!(p.written, [(5, 35)]);
+        assert_eq!(p.by_copy, [(0, 25, 35), (1, 10, 30), (2, 5, 10)]);
+        assert_eq!(p.read, [(40, 50)]);
+        assert!(!meets_other(&p, 1, 10, 25));
+        assert!(meets_other(&p, 1, 25, 26));
     }
 
     #[test]
