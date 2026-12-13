@@ -271,6 +271,7 @@ pub(crate) struct Host {
     adapter: Option<IDXGIAdapter3>,
     /// Use the unoptimized tiled-shadow shader on affected Blackwell drivers.
     shadow_od: bool,
+    raytracing_tier: OnceLock<D3D12_RAYTRACING_TIER>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -2322,6 +2323,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             adapter,
             shadow_od,
+            raytracing_tier: OnceLock::new(),
         })
     }
 }
@@ -7477,6 +7479,24 @@ impl Drop for CutExecuted {
 }
 
 impl Host {
+    /// Share a successful OPTIONS5 query between pipeline preparation and
+    /// ray tracing setup. A failed query leaves the driver free to retry.
+    pub(crate) fn raytracing_tier(&self) -> Option<D3D12_RAYTRACING_TIER> {
+        if let Some(&tier) = self.raytracing_tier.get() {
+            return Some(tier);
+        }
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        // SAFETY: a plain query into a structure of the specified size.
+        unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }.ok()?;
+        Some(*self.raytracing_tier.get_or_init(|| options.RaytracingTier))
+    }
+
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
     pub(crate) fn mesh_shaders(&self) -> bool {

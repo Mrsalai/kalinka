@@ -874,6 +874,20 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// Only bypass a driver attempt when both the device tier and the shader's
+/// requirement are known. SFI0 stores feature requirements, which have a
+/// different bit layout from the translator's internal shader flags.
+fn unsupported_inline_rays(tier: Option<D3D12_RAYTRACING_TIER>, dxil: &[u8]) -> bool {
+    if tier.is_none_or(|t| t.0 >= D3D12_RAYTRACING_TIER_1_1.0) {
+        return false;
+    }
+    const D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1: u64 = 0x10_0000;
+    let Ok(container) = larp_shader::Container::parse(dxil) else { return false };
+    container.part(larp_shader::FourCC::SFI0)
+        .and_then(|part| part.data.try_into().ok())
+        .is_some_and(|bits| u64::from_le_bytes(bits) & D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1 != 0)
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
@@ -956,6 +970,19 @@ impl HostPipeline {
             return refuse("graphics state not kept (plain description)", shaders);
         }
         let host = host()?;
+        // On DXR 1.0 the replacement would fail at CreateComputePipelineState
+        // (#1217). Use the same fallback, including its own bindings and cache
+        // key, before building the replacement's root signature.
+        if compute.is_some() && can_fallback
+            && dxils[0].as_deref().is_some_and(|code| unsupported_inline_rays(host.raytracing_tier(), code))
+        {
+            static NOTICE: std::sync::Once = std::sync::Once::new();
+            NOTICE.call_once(|| tracing::warn!(
+                "host pipeline: compute replacements requiring DXR 1.1 will use the translation on this adapter. \
+                 Ray-traced shadows and reflections may be missing."
+            ));
+            return Self::build(shaders, g, quad, true);
+        }
         let any_stage_stores = stages.iter().any(|&(s, _, quad)| translation(s, quad, fallback).is_none_or(|t| t.stores));
         // System root SRVs bound to the same GPU VA in every stage (the heap's
         // shifts/strides tables and the title-memory directory): when both
@@ -2144,6 +2171,21 @@ mod tests {
         let _ = strings_off;
         out.extend_from_slice(&string_buf);
         out
+    }
+
+    #[test]
+    fn inline_ray_fallback_requires_a_known_lower_tier_and_an_explicit_feature_bit() {
+        let code = |bits: u64| dxbc_container(&[(*b"SFI0", bits.to_le_bytes().to_vec())]);
+        let rays = code(0x210_c800);
+        let old = Some(D3D12_RAYTRACING_TIER_1_0);
+        assert!(unsupported_inline_rays(old, &rays));
+        assert!(unsupported_inline_rays(Some(D3D12_RAYTRACING_TIER_NOT_SUPPORTED), &rays));
+        assert!(!unsupported_inline_rays(Some(D3D12_RAYTRACING_TIER_1_1), &rays));
+        assert!(!unsupported_inline_rays(None, &rays));
+        assert!(!unsupported_inline_rays(old, &code(0x200_c800)));
+        assert!(!unsupported_inline_rays(old, &dxbc_container(&[(*b"SFI0", vec![255; 4])])));
+        assert!(!unsupported_inline_rays(old, &dxbc_container(&[(*b"DXIL", vec![255; 8])])));
+        assert!(!unsupported_inline_rays(old, b""));
     }
 
     #[test]
