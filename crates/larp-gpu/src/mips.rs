@@ -230,7 +230,7 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -2190,6 +2190,11 @@ const COMPACT_MOST_REFUSED: u32 = 4;
 /// sparse heaps, moves refused.
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Backoff after a compaction pass that moved and dropped nothing while
+/// relocations were refused (#1468).
+static NEXT_COMPACT_FRAME: AtomicU64 = AtomicU64::new(0);
+static COMPACT_FAIL_STREAK: AtomicU32 = AtomicU32::new(0);
+
 /// Whether the compaction runs ([`compact`]): on, unless
 /// `LARP_COMPACT_TEXTURES=0`.
 fn compact_enabled() -> bool {
@@ -2227,6 +2232,9 @@ fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
 /// fragmentation without holding up streaming workers on the handles lock.
 /// The move itself always rechecks the live handles and the allocator.
 fn check_compaction() {
+    if crate::frame::current() < NEXT_COMPACT_FRAME.load(Relaxed) {
+        return;
+    }
     static COMPACT_ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let always = *COMPACT_ALWAYS.get_or_init(|| {
         std::env::var("LARP_COMPACT_TEXTURES")
@@ -2342,6 +2350,13 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
     }
     COMPACTED[0].fetch_add(moved as u64, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
+    if moved > 0 || dropped > 0 {
+        COMPACT_FAIL_STREAK.store(0, Relaxed);
+        NEXT_COMPACT_FRAME.store(0, Relaxed);
+    } else if refused > 0 {
+        let streak = COMPACT_FAIL_STREAK.fetch_add(1, Relaxed);
+        NEXT_COMPACT_FRAME.store(frame.saturating_add(15u64 << streak.min(4)), Relaxed);
+    }
 }
 
 /// The compaction since the start (the budget's line, `crate::cardmem`):

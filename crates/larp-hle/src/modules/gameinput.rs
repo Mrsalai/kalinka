@@ -315,6 +315,11 @@ trait Source: Send {
     /// left; high frequency, right). Apart from the source: the host's call
     /// can block, and must not hold up the readings.
     fn rumbler(&self) -> Rumbler;
+    /// Optional trigger-motor rumbler (slot; left trigger, right trigger) when
+    /// the host backend supports impulse triggers (SDL3).
+    fn trigger_rumbler(&self) -> Option<Rumbler> {
+        None
+    }
 }
 
 type Rumbler = Box<dyn FnMut(usize, Motors) + Send>;
@@ -1060,6 +1065,14 @@ mod auto_hid_tests {
     }
 
     #[test]
+    fn fold_trigger_rumble_preserves_xinput_trigger_effects() {
+        assert_eq!(fold_trigger_rumble(0.0, 0.0, 0.8, 0.4), (0.4, 0.2));
+        assert_eq!(fold_trigger_rumble(0.7, 0.9, 1.0, 1.0), (1.0, 1.0));
+        assert_eq!(fold_trigger_rumble(0.25, 0.5, 0.0, 0.0), (0.25, 0.5));
+        assert_eq!(fold_trigger_rumble(-0.5, 1.5, -1.0, 2.0), (0.0, 1.0));
+    }
+
+    #[test]
     fn idle_host_allows_hid_taps_and_axes() {
         let mut auto = AutoHid::default();
         let idle = Some(pad(0));
@@ -1308,8 +1321,35 @@ fn kind(index: usize) -> u32 {
     }
 }
 
+/// Whether PlayStation trigger effects are actually active (a PlayStation pad
+/// is present or forced on via `LARP_DS_TRIGGERS`), not merely armed in standby.
+fn playstation_triggers_active() -> bool {
+    if playstation::enabled() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        playstation::hooks_enabled() && playstation::present()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Folds left/right trigger rumble into the body motors when no hardware
+/// trigger-motor backend (DualSense or SDL3) is active so trigger rumble is
+/// never silently dropped on XInput pads (#1018).
+fn fold_trigger_rumble(low: f32, high: f32, left_trigger: f32, right_trigger: f32) -> (f32, f32) {
+    let lt = left_trigger.clamp(0.0, 1.0);
+    let rt = right_trigger.clamp(0.0, 1.0);
+    let low = (low.clamp(0.0, 1.0) + lt * 0.5).clamp(0.0, 1.0);
+    let high = (high.clamp(0.0, 1.0) + rt * 0.5).clamp(0.0, 1.0);
+    (low, high)
+}
+
 impl Device {
-    fn new(index: usize) -> Device {
+    fn new(index: usize, has_trigger_rumble: bool) -> Device {
         let mut id = [0; 32];
         id[..4].copy_from_slice(b"larp");
         id[31] = index as u8 + 1;
@@ -1318,11 +1358,11 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency, plus the trigger motors when the
-            // DualSense hooks are on (their levels drive the trigger rumble
-            // fallback; larpcity/larp#1525).
+            // Low and high frequency, plus the trigger motors only when
+            // PlayStation triggers are actually active (present or forced on)
+            // or SDL3 trigger rumble is wired (#1018; larpcity/larp#1525).
             rumble_motors: if index == PAD {
-                if playstation::hooks_enabled() { 0xF } else { 0x3 }
+                if playstation_triggers_active() || has_trigger_rumble { 0xF } else { 0x3 }
             } else {
                 0
             },
@@ -1459,9 +1499,13 @@ pub struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// Sets motor speeds on the host; taken by the rumble thread alone.
     rumbler: Mutex<Rumbler>,
+    /// Optional host trigger-motor rumbler (SDL3 `SDL_RumbleGamepadTriggers`).
+    trigger_rumbler: Option<Mutex<Rumbler>>,
     motor_targets: Mutex<Vec<MotorTarget>>,
     /// Newest pending motor request, packed by [`Feedback::motors`].
     rumble: AtomicU64,
+    /// Newest pending trigger-motor request, packed by [`Feedback::motors`].
+    trigger_rumble: AtomicU64,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -1486,15 +1530,19 @@ fn now() -> u64 {
 
 impl Hub {
     fn new(source: Box<dyn Source>) -> &'static Hub {
+        let trigger_rumbler = source.trigger_rumbler().map(Mutex::new);
+        let has_trigger_rumble = trigger_rumbler.is_some();
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
                 hub: std::ptr::null(),
             },
-            devices: std::array::from_fn(Device::new),
+            devices: std::array::from_fn(|index| Device::new(index, has_trigger_rumble)),
             rumbler: Mutex::new(source.rumbler()),
+            trigger_rumbler,
             motor_targets: Mutex::new(Vec::new()),
             rumble: AtomicU64::new(0),
+            trigger_rumble: AtomicU64::new(0),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 slots: Default::default(),
@@ -1534,33 +1582,54 @@ impl Hub {
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
             let mut last = Feedback::default();
+            let mut last_triggers = Feedback::default();
             let mut previous = Vec::new();
             loop {
                 std::thread::sleep(POLL);
-                hub.rumble(&mut last, &mut previous);
+                hub.rumble(&mut last, &mut last_triggers, &mut previous);
             }
         });
         hub
     }
 
     /// Route the newest motor levels to the active input source.
-    fn rumble(&self, last: &mut Feedback, previous: &mut Vec<MotorTarget>) {
+    fn rumble(&self, last: &mut Feedback, last_triggers: &mut Feedback, previous: &mut Vec<MotorTarget>) {
         let wanted = Motors(self.rumble.swap(0, Ordering::Relaxed));
         let send = wanted.needs_send(last, Feedback::current());
+        let wanted_triggers = Motors(self.trigger_rumble.swap(0, Ordering::Relaxed));
+        let send_triggers = self.trigger_rumbler.is_some()
+            && wanted_triggers.needs_send(last_triggers, Feedback::current());
         // Snapshot changes only. Never hold up a poll on slow host I/O.
         let changed = {
             let targets = lock(&self.motor_targets);
             (*targets != *previous).then(|| targets.clone())
         };
-        if !send && changed.is_none() {
+        if !send && !send_triggers && changed.is_none() {
             return;
         }
         let current = changed.as_ref().unwrap_or(previous);
-        let mut rumbler = lock(&self.rumbler);
-        motor_updates(previous, current, send.then_some(wanted), |target, output| match target {
-            MotorTarget::Host(slot) => rumbler(slot, output),
-            MotorTarget::Hid(id) => playstation::rumble(id, output),
-        });
+        if send || changed.is_some() {
+            let mut rumbler = lock(&self.rumbler);
+            motor_updates(previous, current, send.then_some(wanted), |target, output| match target {
+                MotorTarget::Host(slot) => rumbler(slot, output),
+                MotorTarget::Hid(id) => playstation::rumble(id, output),
+            });
+        }
+        if let Some(trigger_rumbler) = &self.trigger_rumbler
+            && (send_triggers || changed.is_some())
+        {
+            let mut trigger_rumbler = lock(trigger_rumbler);
+            motor_updates(
+                previous,
+                current,
+                send_triggers.then_some(wanted_triggers),
+                |target, output| {
+                    if let MotorTarget::Host(slot) = target {
+                        trigger_rumbler(slot, output);
+                    }
+                },
+            );
+        }
         if let Some(targets) = changed {
             *previous = targets;
         }
@@ -2187,9 +2256,9 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped. XInput has none; SDL drives them
-// (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
-// The title sends trigger levels in slot 0x50.
+// Trigger motors route to DualSense adaptive triggers when active, to SDL3
+// (`SDL_RumbleGamepadTriggers`) when SDL3 is loaded, or fold into low/high
+// body motors on XInput so trigger rumble is never silently dropped (#1018).
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -2200,16 +2269,23 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if !feedback.enabled() {
         return;
     }
-    let [low, high, left_trigger, right_trigger] = if params.is_null() {
+    let [mut low, mut high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
-    if playstation::enabled() {
+    let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+    let ps_active = playstation::enabled();
+    if ps_active {
         playstation::set_levels(feedback, left_trigger, right_trigger);
     }
-    let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+    if device.hub().trigger_rumbler.is_some() {
+        let wanted_triggers = feedback.motors(speed(left_trigger), speed(right_trigger));
+        device.hub().trigger_rumble.store(wanted_triggers.0, Ordering::Relaxed);
+    } else if !ps_active && (left_trigger > 0.0 || right_trigger > 0.0) {
+        (low, high) = fold_trigger_rumble(low, high, left_trigger, right_trigger);
+    }
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
     // this from its input update; the host's call can block, and under the

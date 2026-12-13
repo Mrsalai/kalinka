@@ -460,10 +460,12 @@ fn memory_only(o: &Options, hud_at: Option<usize>, pages_at: Option<usize>) -> V
             p.push((d, rel(0x75eaee0, d + 4).to_vec(), rel(at, d + 4).to_vec()));
         }
     }
-    let cave = fit_cave();
-    p.push((FIT_CAVE, vec![0; cave.len()], cave));
-    let call = |to: usize| [vec![0xe8], rel(to, FIT_HOOK + 5).to_vec()].concat();
-    p.push((FIT_HOOK, call(DESIGN_GETTER), call(FIT_CAVE)));
+    if o.fit_stretch {
+        let cave = fit_cave();
+        p.push((FIT_CAVE, vec![0; cave.len()], cave));
+        let call = |to: usize| [vec![0xe8], rel(to, FIT_HOOK + 5).to_vec()].concat();
+        p.push((FIT_HOOK, call(DESIGN_GETTER), call(FIT_CAVE)));
+    }
     if !o.loading_fill {
         p.extend(loading_art());
     }
@@ -1302,6 +1304,9 @@ mod tests {
         let o = crate::options::Options { res: Some((3440, 1440)), ..Default::default() };
         let p = super::memory_only(&o, None, None);
         assert!(p.iter().any(|(at, old, new)| *at == super::FIT_HOOK && *old == super::hex("e8497d51ff") && new[0] == 0xe8));
+        let o_off = crate::options::Options { res: Some((3440, 1440)), fit_stretch: false, ..Default::default() };
+        let p_off = super::memory_only(&o_off, None, None);
+        assert!(!p_off.iter().any(|(at, _, _)| *at == super::FIT_HOOK || *at == super::FIT_CAVE));
     }
 
     #[test]

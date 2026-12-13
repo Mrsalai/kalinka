@@ -6405,14 +6405,7 @@ impl State {
             let single_table_stage = plan.tables.len() == 1;
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
             let persistent = matches!(described, Described::Persistent(_));
-            // The diagnostic check reads constant records as well. Use the
-            // same guarded snapshot as the rest of a persistent bind.
-            #[cfg(feature = "diagnostics")]
-            let check_constants = persistent && !table_plan.constant_reads.is_empty();
-            #[cfg(not(feature = "diagnostics"))]
-            let check_constants = false;
             if let Some(built) = self.built_mut_opt(compute, at)
-                && !check_constants
                 && built.made
                 && built.part == part
                 && built.list == list_id

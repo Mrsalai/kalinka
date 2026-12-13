@@ -13,14 +13,16 @@
 //!    subscribes the control system (`0x41c9310(0)`) to the KBM device
 //!    (`0x9ab1bc0`) and wires only the surgical PC actions console pad emulation
 //!    cannot express cleanly:
-//!    - `WheelDown` / `WheelUp` on foot -> `INPUT_NEXT_WEAPON` / `INPUT_PREV_WEAPON`
+//!    - `WheelUp` / `WheelDown` on foot -> `INPUT_PREV_WEAPON` / `INPUT_NEXT_WEAPON`
 //!      (PC-only created mappings via `0x1405630`, anchored to `INPUT_JUMP`)
+//!      and `INPUT_SNIPER_ZOOM_IN*` / `INPUT_SNIPER_ZOOM_OUT*` (scopes & binoculars)
 //!    - `WheelDown` / `WheelUp` in Weapon Wheel -> `INPUT_HUD_QUICK_SELECT_NEXT/PREV_ITEM`
 //!    - `Headlights` (`H`) -> `INPUT_VEH_HEADLIGHT_NEXT` (tap without ducking)
 //!    - `QuickThrow` (`G`) -> `INPUT_QUICK_THROW_AIM`, `INPUT_DETONATE`, `INPUT_SCOPED_DETONATE`
 //!    - `SwitchShoulder` (`X`) -> `INPUT_SWITCH_SHOULDER`
 //!    - `Dive` (`Ctrl`) -> `INPUT_DIVE`
-//!    - `VehicleAim` (`Mouse2`) -> `INPUT_VEH_CAR_AIM`, `INPUT_VEH_BOAT_AIM`
+//!    - `VehicleAim` (`Mouse2`) -> `INPUT_VEH_CAR_AIM`, `INPUT_VEH_BOAT_AIM`,
+//!      `INPUT_VEH_BIKE_AIM`, `INPUT_VEH_AIM`
 //!
 //! Every mapping patch clones its own source set (and per-entry `states` array for
 //! `CLASS_PLAIN`) via the game's allocator (`0x4d9c140`) without mutating shared
@@ -108,7 +110,7 @@ const RIGHT_TRIGGER: u32 = 0x300c;
 const HASH_SCRIPT_LT: u32 = joaat("INPUT_SCRIPT_LT");
 const HASH_SCRIPT_RT: u32 = joaat("INPUT_SCRIPT_RT");
 
-/// Button copy sources (`0x1020..=0x1028`) and analog combo sources (`0x2200..=0x2208`).
+/// Button copy sources (`0x1020..=0x102a`) and analog combo sources (`0x2200..=0x220a`).
 /// Never overlaps `0x1040`/`0x1041` (cursor buttons).
 const BUTTON_SRC_BASE: u32 = 0x1020;
 const COMBO_SRC_BASE: u32 = 0x2200;
@@ -133,6 +135,16 @@ const HASH_SWITCH_SHOULDER: u32 = 0x827e_9ee8;
 const HASH_DIVE: u32 = 0x0605_2d11;
 const HASH_VEH_CAR_AIM: u32 = 0x6777_b840;
 const HASH_VEH_BOAT_AIM: u32 = 0x92f5_f01e;
+const HASH_VEH_BIKE_AIM: u32 = 0xf062_91e7;
+const HASH_VEH_AIM: u32 = 0xd7ca_fcef;
+const HASH_SNIPER_ZOOM_IN: u32 = 0xe456_8aa1;
+const HASH_SNIPER_ZOOM_OUT: u32 = 0xe40c_e39e;
+const HASH_SNIPER_ZOOM_IN_ALTERNATE: u32 = 0x3a98_97c1;
+const HASH_SNIPER_ZOOM_OUT_ALTERNATE: u32 = 0xbc82_0489;
+const HASH_SNIPER_ZOOM_IN_ONLY: u32 = 0xa5bd_cd3c;
+const HASH_SNIPER_ZOOM_OUT_ONLY: u32 = 0x4305_93aa;
+const HASH_SNIPER_ZOOM_IN_SECONDARY: u32 = 0x6be9_c207;
+const HASH_SNIPER_ZOOM_OUT_SECONDARY: u32 = 0x8a7b_8833;
 
 // The radio station list also suppresses normal camera look.
 const RADIO_STICK_HASH: u32 = 0x69cf_4b1f;
@@ -291,10 +303,12 @@ const SLOT_QUICK_THROW: usize = 5;
 const SLOT_SWITCH_SHOULDER: usize = 6;
 const SLOT_DIVE: usize = 7;
 const SLOT_VEHICLE_AIM: usize = 8;
-const SLOT_COUNT: usize = 9;
+const SLOT_ZOOM_IN: usize = 9;
+const SLOT_ZOOM_OUT: usize = 10;
+const SLOT_COUNT: usize = 11;
 
 /// Existing-mapping actions to patch: `(control_hash, slot, label)`.
-const PATCH_TARGETS: [(u32, usize, &str); 9] = [
+const PATCH_TARGETS: &[(u32, usize, &str)] = &[
     (HASH_HUD_QUICK_SELECT_NEXT_ITEM, SLOT_WHEEL_NEXT_HUD, "INPUT_HUD_QUICK_SELECT_NEXT_ITEM"),
     (HASH_HUD_QUICK_SELECT_PREV_ITEM, SLOT_WHEEL_PREV_HUD, "INPUT_HUD_QUICK_SELECT_PREV_ITEM"),
     (HASH_VEH_HEADLIGHT_NEXT, SLOT_HEADLIGHTS, "INPUT_VEH_HEADLIGHT_NEXT"),
@@ -304,16 +318,28 @@ const PATCH_TARGETS: [(u32, usize, &str); 9] = [
     (HASH_SWITCH_SHOULDER, SLOT_SWITCH_SHOULDER, "INPUT_SWITCH_SHOULDER"),
     (HASH_DIVE, SLOT_DIVE, "INPUT_DIVE"),
     (HASH_VEH_CAR_AIM, SLOT_VEHICLE_AIM, "INPUT_VEH_CAR_AIM"),
+    (HASH_VEH_BOAT_AIM, SLOT_VEHICLE_AIM, "INPUT_VEH_BOAT_AIM"),
+    (HASH_VEH_BIKE_AIM, SLOT_VEHICLE_AIM, "INPUT_VEH_BIKE_AIM"),
+    (HASH_VEH_AIM, SLOT_VEHICLE_AIM, "INPUT_VEH_AIM"),
+    (HASH_SNIPER_ZOOM_IN_ONLY, SLOT_ZOOM_IN, "INPUT_SNIPER_ZOOM_IN_ONLY"),
+    (HASH_SNIPER_ZOOM_OUT_ONLY, SLOT_ZOOM_OUT, "INPUT_SNIPER_ZOOM_OUT_ONLY"),
+    (HASH_SNIPER_ZOOM_IN_SECONDARY, SLOT_ZOOM_IN, "INPUT_SNIPER_ZOOM_IN_SECONDARY"),
+    (HASH_SNIPER_ZOOM_OUT_SECONDARY, SLOT_ZOOM_OUT, "INPUT_SNIPER_ZOOM_OUT_SECONDARY"),
+    (HASH_SNIPER_ZOOM_IN, SLOT_ZOOM_IN, "INPUT_SNIPER_ZOOM_IN"),
+    (HASH_SNIPER_ZOOM_OUT, SLOT_ZOOM_OUT, "INPUT_SNIPER_ZOOM_OUT"),
+    (HASH_SNIPER_ZOOM_IN_ALTERNATE, SLOT_ZOOM_IN, "INPUT_SNIPER_ZOOM_IN_ALTERNATE"),
+    (HASH_SNIPER_ZOOM_OUT_ALTERNATE, SLOT_ZOOM_OUT, "INPUT_SNIPER_ZOOM_OUT_ALTERNATE"),
 ];
-
-/// Boat aim shares `SLOT_VEHICLE_AIM` with car aim.
-const EXTRA_VEHICLE_AIM_HASH: u32 = HASH_VEH_BOAT_AIM;
 
 /// PC-only controls with no console mapping: created via `MAPPING_CTOR` and kept
 /// active alongside `INPUT_JUMP`.
-const CREATED_TARGETS: [(u32, usize, &str); 2] = [
+const CREATED_TARGETS: &[(u32, usize, &str)] = &[
     (HASH_NEXT_WEAPON, SLOT_WHEEL_NEXT_FOOT, "INPUT_NEXT_WEAPON"),
     (HASH_PREV_WEAPON, SLOT_WHEEL_PREV_FOOT, "INPUT_PREV_WEAPON"),
+    (HASH_SNIPER_ZOOM_IN, SLOT_ZOOM_IN, "INPUT_SNIPER_ZOOM_IN"),
+    (HASH_SNIPER_ZOOM_OUT, SLOT_ZOOM_OUT, "INPUT_SNIPER_ZOOM_OUT"),
+    (HASH_SNIPER_ZOOM_IN_ALTERNATE, SLOT_ZOOM_IN, "INPUT_SNIPER_ZOOM_IN_ALTERNATE"),
+    (HASH_SNIPER_ZOOM_OUT_ALTERNATE, SLOT_ZOOM_OUT, "INPUT_SNIPER_ZOOM_OUT_ALTERNATE"),
 ];
 
 /// Rockstar Jenkins one-at-a-time hash (ASCII-lowercased).
@@ -353,9 +379,6 @@ fn ptr_ok(at: u64) -> bool {
 }
 
 fn slot_for_hash(hash: u32) -> Option<usize> {
-    if hash == EXTRA_VEHICLE_AIM_HASH {
-        return Some(SLOT_VEHICLE_AIM);
-    }
     PATCH_TARGETS
         .iter()
         .find(|&&(h, _, _)| h == hash)
@@ -363,9 +386,6 @@ fn slot_for_hash(hash: u32) -> Option<usize> {
 }
 
 fn label_for_hash(hash: u32) -> &'static str {
-    if hash == EXTRA_VEHICLE_AIM_HASH {
-        return "INPUT_VEH_BOAT_AIM";
-    }
     PATCH_TARGETS
         .iter()
         .find(|&&(h, _, _)| h == hash)
@@ -1567,7 +1587,7 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState, count: usize, cptr: u6
         if let Some((ctx, stamp)) = anchor {
             let ctor: extern "win64" fn(usize, usize, *const u8) -> usize =
                 unsafe { std::mem::transmute(base + MAPPING_CTOR) };
-            for &(hash, slot, label) in &CREATED_TARGETS {
+            for &(hash, slot, label) in CREATED_TARGETS {
                 if st.created.iter().any(|c| c.hash == hash) {
                     continue;
                 }
@@ -1786,7 +1806,9 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
         in_world && vk_down(cfg.quick_throw),         // SLOT_QUICK_THROW
         in_world && vk_down(cfg.switch_shoulder),     // SLOT_SWITCH_SHOULDER
         in_world && vk_down(cfg.dive),                // SLOT_DIVE
-        vehicle_aim,                                 // SLOT_VEHICLE_AIM
+        vehicle_aim,                                  // SLOT_VEHICLE_AIM
+        wheel_dir == Some(WheelDir::Up) && !radial,   // SLOT_ZOOM_IN
+        wheel_dir == Some(WheelDir::Down) && !radial, // SLOT_ZOOM_OUT
     ];
 
     // SAFETY: verified `KBM_SET_SOURCE` prologue and `KBM_DEVICE` address.
@@ -1919,6 +1941,20 @@ mod tests {
         assert_eq!(joaat("INPUT_DIVE"), HASH_DIVE);
         assert_eq!(joaat("INPUT_VEH_CAR_AIM"), HASH_VEH_CAR_AIM);
         assert_eq!(joaat("INPUT_VEH_BOAT_AIM"), HASH_VEH_BOAT_AIM);
+        assert_eq!(joaat("INPUT_VEH_BIKE_AIM"), HASH_VEH_BIKE_AIM);
+        assert_eq!(joaat("INPUT_VEH_AIM"), HASH_VEH_AIM);
+        assert_eq!(joaat("INPUT_SNIPER_ZOOM_IN"), HASH_SNIPER_ZOOM_IN);
+        assert_eq!(joaat("INPUT_SNIPER_ZOOM_OUT"), HASH_SNIPER_ZOOM_OUT);
+        assert_eq!(joaat("INPUT_SNIPER_ZOOM_IN_ALTERNATE"), HASH_SNIPER_ZOOM_IN_ALTERNATE);
+        assert_eq!(joaat("INPUT_SNIPER_ZOOM_OUT_ALTERNATE"), HASH_SNIPER_ZOOM_OUT_ALTERNATE);
+        assert_eq!(joaat("INPUT_SNIPER_ZOOM_IN_ONLY"), HASH_SNIPER_ZOOM_IN_ONLY);
+        assert_eq!(joaat("INPUT_SNIPER_ZOOM_OUT_ONLY"), HASH_SNIPER_ZOOM_OUT_ONLY);
+        assert_eq!(joaat("INPUT_SNIPER_ZOOM_IN_SECONDARY"), HASH_SNIPER_ZOOM_IN_SECONDARY);
+        assert_eq!(joaat("INPUT_SNIPER_ZOOM_OUT_SECONDARY"), HASH_SNIPER_ZOOM_OUT_SECONDARY);
+        for &(hash, slot, label) in PATCH_TARGETS {
+            assert_eq!(slot_for_hash(hash), Some(slot));
+            assert_eq!(label_for_hash(hash), label);
+        }
         assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0xbd20_44f6)); // INPUT_LOCKPICK_RIGHT_LR
         assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0x1aaa_e62a)); // INPUT_LOCKPICK_RIGHT_UD
         assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0x4fd4_e558)); // INPUT_MINIGAME_FISHING_RIGHT_AXIS_X
