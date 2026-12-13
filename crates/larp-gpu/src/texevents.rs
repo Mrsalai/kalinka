@@ -247,17 +247,19 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
 /// slice: one run from 0 for one slice (`Layout::bytes_from`), one run per
 /// slice for several (slice s at s times the slice's size, its levels from
 /// `first` a prefix of it: `tex_mip_commit_levels_q` 0x1443C4850 reads and
-/// maps them so per slice). `None` where the layout's slices are not the
-/// title's (3D, thick blocks, several samples) and `first` is not 0.
+/// maps them so per slice). A thick 3D mip spans depth slabs of one
+/// subresource. Read the whole volume but keep the requested first mip
+/// for the copy. `None` for other multi-slice layouts where the slices
+/// are not the title's (thin 3D, several samples) and `first` is not 0.
 fn runs(layout: &larp_formats::texture::Layout, first: u32) -> Option<Vec<(u64, u64)>> {
     let d = &layout.desc;
-    if first == 0 || first >= d.mips {
+    if first == 0 || first >= d.mips || layout.thick {
         return Some(vec![(0, layout.size)]);
     }
     if layout.slices == 1 {
         return Some(vec![(0, layout.bytes_from(first))]);
     }
-    if layout.thick || d.dimension == larp_formats::texture::Dimension::Tex3d || d.samples != 1 {
+    if d.dimension == larp_formats::texture::Dimension::Tex3d || d.samples != 1 {
         return None;
     }
     let end = layout.mips[first as usize..]
@@ -1636,13 +1638,26 @@ fn not_there(r: &Registry, entry: (u64, u64), shape: &Shape, missing: u64, at_dr
 /// the layout's slices are not the title's (3D, thick), all or nothing.
 /// `NONE_THERE`: not even the smallest level.
 fn complete_from(address: u64, shape: &Shape) -> u32 {
-    let there = |pieces: &[(u64, u64)]| {
+    complete_from_runs(&shape.layout, shape.held, &shape.runs, |pieces| {
         pieces.iter().all(|&(at, len)| crate::texture::mapped_bytes((address + at) as *const u8, len as usize) >= len)
-    };
-    (shape.held..shape.layout.desc.mips.max(shape.held + 1))
-        .find(|&level| match runs(&shape.layout, level) {
+    })
+}
+
+fn complete_from_runs(
+    layout: &larp_formats::texture::Layout,
+    held: u32,
+    held_runs: &[(u64, u64)],
+    mut there: impl FnMut(&[(u64, u64)]) -> bool,
+) -> u32 {
+    // Every mip of a thick layout requires the same whole-volume read.
+    // Probe it once, even when some slabs are missing.
+    if layout.thick {
+        return if there(held_runs) { held } else { NONE_THERE };
+    }
+    (held..layout.desc.mips.max(held + 1))
+        .find(|&level| match runs(layout, level) {
             Some(pieces) => there(&pieces),
-            None => level == shape.held && there(&shape.runs),
+            None => level == held && there(held_runs),
         })
         .unwrap_or(NONE_THERE)
 }
@@ -3885,8 +3900,8 @@ fn feed_made(
             add(counts.left + kind, 1);
             continue;
         }
-        // The levels from `from` of each slice, where its slices are the
-        // title's; else all of it.
+        // A whole-volume read can still copy just the requested 3D mips.
+        // Only fall back to copying all levels when runs cannot describe them.
         let (first, runs) = match runs(&layout, from) {
             Some(r) => (from, r),
             None => (0, vec![(0, layout.size)]),
@@ -5709,6 +5724,42 @@ mod slots_showing_batch_tests {
 mod filled_tests {
     use super::shown_from_levels;
     use super::{NEVER_READ, NONE_THERE};
+
+    #[test]
+    fn thick_volume_reads_all_slabs_without_resetting_the_first_mip() {
+        use super::{complete_from_runs, runs};
+        use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+        let desc = Desc {
+            dimension: Dimension::Tex3d,
+            width: 64,
+            height: 64,
+            depth: 32,
+            mips: 7,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        };
+        let layout = Layout::new(&desc).unwrap();
+        assert!(layout.thick);
+        assert_eq!(layout.slices, 2);
+        let volume = [(0, layout.size)];
+        for first in [1, layout.first_tail_mip, desc.mips - 1] {
+            // None would cause the upload to include mip 0 as well.
+            assert_eq!(runs(&layout, first).as_deref(), Some(volume.as_slice()));
+            assert_eq!(complete_from_runs(&layout, first, &volume, |r| r == volume), first);
+            let mut probes = 0;
+            let present = complete_from_runs(&layout, first, &volume, |r| {
+                probes += 1;
+                r.iter().all(|&(at, len)| at + len <= layout.slice_size)
+            });
+            assert_eq!(present, NONE_THERE);
+            assert_eq!(probes, 1);
+        }
+        let linear = Layout::new(&Desc { swizzle: Swizzle::LINEAR, ..desc }).unwrap();
+        assert_eq!(runs(&linear, 1), None);
+    }
 
     #[test]
     fn views_start_at_the_first_level_with_bytes() {
