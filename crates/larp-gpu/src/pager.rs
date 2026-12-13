@@ -957,7 +957,16 @@ impl<const N: usize> FreeSignal<N> {
     }
 
     fn epoch(&self, idx: usize) -> u64 {
-        self.generations[idx].load(Ordering::Acquire)
+        self.load_epoch(idx, Ordering::Acquire)
+    }
+
+    // The largest run can only be satisfied by a release covering every
+    // size. Share its generation across the class. A smaller request adds
+    // the partial releases it alone tracks. Each eligible release advances
+    // exactly one term, including for the single-counter budget signal.
+    fn load_epoch(&self, idx: usize, order: Ordering) -> u64 {
+        let all = self.generations[N - 1].load(order);
+        if idx == N - 1 { all } else { all.wrapping_add(self.generations[idx].load(order)) }
     }
 
     fn notify_up_to(&self, count: usize) {
@@ -965,8 +974,11 @@ impl<const N: usize> FreeSignal<N> {
         if limit == 0 {
             return;
         }
+        // A full release publishes once, but still checks every eligible
+        // waiter. Pair the SeqCst update with the recheck after registration.
+        let first = if limit == N { limit - 1 } else { 0 };
         let mut last = 0u64;
-        for g in &self.generations[..limit] {
+        for g in &self.generations[first..limit] {
             last = g.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         }
         if self.waiters[..limit].iter().any(|w| w.load(Ordering::SeqCst) != 0) {
@@ -985,12 +997,12 @@ impl<const N: usize> FreeSignal<N> {
     ) {
         let guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
         let waiter = WaiterGuard::enter(&self.waiters[idx]);
-        if self.generations[idx].load(Ordering::SeqCst) == epoch {
+        if self.load_epoch(idx, Ordering::SeqCst) == epoch {
             on_enter_wait();
             let (guard, _) = self
                 .wait
                 .1
-                .wait_timeout_while(guard, backoff, |_| self.generations[idx].load(Ordering::Acquire) == epoch)
+                .wait_timeout_while(guard, backoff, |_| self.epoch(idx) == epoch)
                 .unwrap_or_else(|e| e.into_inner());
             drop(waiter);
             drop(guard);
@@ -2174,6 +2186,79 @@ mod tests {
         backoff_refusal_with(RefusalKind::Budget, Duration::from_millis(60));
         let waited = wait_start.elapsed();
         assert!(waited >= Duration::from_millis(35), "timeout path must park until backoff expires (waited {waited:?})");
+        assert_all_waiters_zero();
+    }
+
+    #[test]
+    fn partial_and_full_releases_advance_exactly_the_eligible_sizes() {
+        let signal = FreeSignal::<MAX_REUSABLE_SLOTS>::new();
+        let mut expected = [0u64; MAX_REUSABLE_SLOTS];
+        for n in (0..=MAX_REUSABLE_SLOTS + 1).chain((0..=MAX_REUSABLE_SLOTS).rev()) {
+            signal.notify_up_to(n);
+            for (idx, value) in expected.iter_mut().enumerate() {
+                *value += u64::from(idx < n);
+                assert_eq!(signal.epoch(idx), *value);
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_partial_and_full_releases_keep_their_counts() {
+        let signal = FreeSignal::<MAX_REUSABLE_SLOTS>::new();
+        let sizes = [1, 7, MAX_REUSABLE_SLOTS - 1, MAX_REUSABLE_SLOTS, MAX_REUSABLE_SLOTS];
+        std::thread::scope(|scope| {
+            for size in sizes {
+                let s = &signal;
+                scope.spawn(move || {
+                    for _ in 0..4096 {
+                        s.notify_up_to(size);
+                    }
+                });
+            }
+        });
+        for idx in 0..MAX_REUSABLE_SLOTS {
+            let count = sizes.iter().filter(|&&size| size > idx).count();
+            assert_eq!(signal.epoch(idx), 4096 * count as u64);
+        }
+    }
+
+    #[test]
+    fn registration_rechecks_both_generations_before_parking() {
+        let signal = FreeSignal::<3>::new();
+        let would_park = |idx, epoch| {
+            let mut entered = false;
+            signal.wait_timeout_with_hook(idx, epoch, Duration::ZERO, || entered = true);
+            entered
+        };
+        // A release between the retry loop's sample and registration
+        // cannot notify this thread. The locked recheck must catch it.
+        let before = signal.epoch(1);
+        signal.notify_up_to(1);
+        assert!(would_park(1, before));
+        signal.notify_up_to(2);
+        assert!(!would_park(1, before));
+        let after_partial = signal.epoch(1);
+        assert!(would_park(1, after_partial));
+        signal.notify_up_to(3);
+        assert!(!would_park(1, after_partial));
+        assert!(would_park(1, signal.epoch(1)));
+    }
+
+    #[test]
+    fn budget_release_wakes_small_and_large_slot_waiters() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let largest = MAX_REUSABLE_SLOTS as u32;
+        let kinds = [
+            RefusalKind::CpuSlots(1),
+            RefusalKind::CpuSlots(largest),
+            RefusalKind::GpuSlots(7),
+            RefusalKind::GpuSlots(largest),
+        ];
+        let waiters = kinds.map(|kind| spawn_parked_waiter(kind, Duration::from_secs(5)));
+        notify_freed(true, FreedSlots::default());
+        for waiter in waiters {
+            assert!(waiter.join() < Duration::from_secs(2));
+        }
         assert_all_waiters_zero();
     }
 
