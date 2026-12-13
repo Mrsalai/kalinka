@@ -10,6 +10,7 @@ Built on 0.7.0 with the open community fixes below merged and reviewed. None of 
 - Input: a mouse trigger no longer sticks (#1104, #1113), Space answers the gas station prompt in a car (#1010), the Settings FOV slider tracks the mouse correctly, and `LARP_DS_GENTLE_RUMBLE=1` removes the DualSense low-rumble 42% floor (#724).
 - Display & Launcher: added `2560x1080` (21:9) resolution support (#1482), added `fit_stretch` option in `uw-options.ini` to disable ultrawide laptop/console UI compression (#621), log lines show their own level (#1349), RTX 50 no longer asks for the MFG Unlocker (#1263), stale French shader-heap string removed (#1486), and updater, portable relaunch and save import fixes.
 - Build: two shaders compile on newer DXC (#1323).
+- Further fixes from reported issues: a `LARP_RT` set before starting the launcher now reaches the game (#1570); DualSense adaptive triggers keep working with Vibration & Haptics Strength at 0, which now mutes only vibration (#1691); `VehicleAutoCenter` applies to a controller when mouse and keyboard is off (#1751); Import saves asks before replacing the current saves (#1516); a DLSS mode change releases the old feature before making the new one instead of holding both in VRAM (#1656); and the shader compile memory throttle counts a System Managed pagefile's growth room, so it no longer sticks at 1-2 workers (#1657).
 - `ISSUE_VERDICTS.md` lists a verdict for every open issue at the time.
 
 ## Unreleased
