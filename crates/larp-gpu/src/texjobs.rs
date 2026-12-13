@@ -32,7 +32,7 @@
 //! that differs from what was written is taken as its new one.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// Where the title keeps them (absolute addresses): the three job limits
 /// (u32, 4 apart), `g_frame_step_ms_q` (u32) and
@@ -193,7 +193,7 @@ pub(crate) fn frame() {
             percent_for(crate::frame::interval_us(), SMOOTHED.load(Relaxed) / 16),
         ),
     };
-    PERCENT.store(percent, Relaxed);
+    let before = PERCENT.swap(percent, Relaxed);
     let off = demote_off();
     // SAFETY: the title's two limits and its speed threshold, plain numbers
     // its streaming reads.
@@ -210,6 +210,48 @@ pub(crate) fn frame() {
             }
         });
     }
+    say(before, percent);
+}
+
+/// The frame of the last line about the limits (`u64::MAX`: none yet).
+static SAID_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Frames between two lines about a change of the percentage, at least.
+const SAY_EVERY: u64 = 600;
+
+/// Whether a line is due at `frame`, the last one said at `said`
+/// (`u64::MAX`: none yet): the first once the title's own limits are
+/// `known`, then a percentage that `changed`, [`SAY_EVERY`] frames apart.
+fn worth_saying(said: u64, frame: u64, changed: bool, known: bool) -> bool {
+    if said == u64::MAX {
+        return known;
+    }
+    changed && frame.saturating_sub(said) >= SAY_EVERY
+}
+
+/// A line when the percentage the limits are held at changed from
+/// `before`, at most one every [`SAY_EVERY`] frames, and the first once the
+/// title's own limits are known: what was read and written can be told
+/// from a log.
+fn say(before: u32, percent: u32) {
+    let own = [OWN[0].load(Relaxed), OWN[1].load(Relaxed)];
+    let frame = crate::frame::current();
+    if !worth_saying(
+        SAID_AT.load(Relaxed),
+        frame,
+        before != percent,
+        own != [0, 0],
+    ) {
+        return;
+    }
+    SAID_AT.store(frame, Relaxed);
+    tracing::info!(
+        percent,
+        own = ?own,
+        held = ?[scaled(own[0], percent), scaled(own[1], percent)],
+        step_ms = SMOOTHED.load(Relaxed) / 16,
+        interval_us = crate::frame::interval_us(),
+        "texture streaming: mip job limits (fresh loads, entries) at the title's own times the frames it misses"
+    );
 }
 
 #[cfg(test)]
@@ -249,6 +291,18 @@ mod tests {
                 "step {step}: {a_second} of {meant}"
             );
         }
+    }
+
+    #[test]
+    fn a_line_comes_once_the_limits_are_known_then_for_changes_apart() {
+        // Nothing before the title's own limits are read.
+        assert!(!worth_saying(u64::MAX, 5, true, false));
+        // The first line as soon as they are, changed or not.
+        assert!(worth_saying(u64::MAX, 5, false, true));
+        // Then only for a change, and not sooner than SAY_EVERY frames.
+        assert!(!worth_saying(5, 5 + SAY_EVERY, false, true));
+        assert!(!worth_saying(5, 4 + SAY_EVERY, true, true));
+        assert!(worth_saying(5, 5 + SAY_EVERY, true, true));
     }
 
     #[test]
