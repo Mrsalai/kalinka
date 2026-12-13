@@ -132,7 +132,7 @@ Use the top row of number keys. Release the number to keep that pressure, then r
 
 **Aircraft** — With keyboard driving enabled, pilots use **W/S** for throttle, **Shift/Ctrl** for pitch, **Q/E** for yaw and **G** for landing gear. Throttle follows the forward and back bindings. Choose two non-conflicting pitch keys under **Vehicles & Aircraft** to keep those keys on throttle. If either direction has no usable key, forward and back control pitch instead.
 
-For an optional GTA V PC-style keyboard layout, edit the active `bindings.ini` or use **F10 → Controls**:
+For an optional GTA V PC-style keyboard layout, edit the active `bindings.ini`, use **F10 → Controls**, or open **Keybinds → Vehicles & Aircraft** in the launcher:
 
 ```ini
 AircraftYawLeft = A
@@ -146,6 +146,8 @@ AircraftGear = G
 ```
 
 These are editable file values, not a fixed preset. Save the file to reload valid changes during play. `Num4` means the numeric keypad, while `4` means the top number row; enable Num Lock for the keypad. Throttle continues to follow `MoveUp` / `MoveDown` (W/S by default), so changing those shared bindings also changes movement and ground-vehicle controls.
+
+`AircraftRollLeft`, `AircraftRollRight`, and `AircraftFire` are unbound by default in the launcher. Roll directions accept multiple keys; `AircraftFire` accepts one key. Clear the bindings to keep the original shared roll axis and fire mapping.
 
 Set both roll directions to usable, non-conflicting keys to replace the shared left/right movement axis **only while piloting**. A/D can then supply yaw without also banking. `AircraftFire` sends aircraft weapon fire independently of the yaw keys. On foot, in ground vehicles, as a passenger and in menus, the ordinary bindings remain active. Quick Navigation keeps its menu buttons, and manual right-stick / forced on-foot modes keep their existing behavior.
 
