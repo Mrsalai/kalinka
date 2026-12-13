@@ -3165,7 +3165,7 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
     let began = std::time::Instant::now();
     let host = crate::host::host();
     let texture = hosted.made();
-    let read = host.zip(texture).and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
+    let read = host.zip(texture).and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total).ok());
     add(WAIT_US, began.elapsed().as_micros() as u64);
     let Some(bytes) = read else {
         let cause = if host.is_none() {
@@ -3187,6 +3187,81 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
     Ok(plan.image(bytes))
 }
 
+/// A row cache miss can need several small mips. Bound the contiguous
+/// staging allocation and its CPU copy, falling back to individual levels
+/// for large textures. CPU-only and single-level readers never batch.
+const ROW_BATCH_LIMIT: u64 = 16 << 20;
+
+fn pack_row_plan(plan: &mut Plan, used: u64) -> Option<u64> {
+    let base = used.checked_next_multiple_of(PLACEMENT)?;
+    let end = base.checked_add(plan.total)?;
+    if end > ROW_BATCH_LIMIT || plan.total == 0 || plan.parts.is_empty() {
+        return None;
+    }
+    for (_, footprint) in &mut plan.parts {
+        if footprint.Offset >= plan.total {
+            return None;
+        }
+        footprint.Offset += base;
+    }
+    Some(end)
+}
+
+struct RowBatch {
+    bytes: Vec<u8>,
+    plans: std::vec::IntoIter<Plan>,
+}
+
+/// Only batch levels already in the card's resting texture. The driver's
+/// queries, command recording and fence wait all happen outside MIPS.
+/// Neither an in-progress upload nor a new resource object may reuse a plan
+/// made against earlier handle state.
+fn row_batch(
+    handle: u64,
+    shape: &Arc<Shape>,
+    hosted: &Arc<Hosted>,
+    epoch: u64,
+    levels: &[u32],
+) -> Option<Result<RowBatch, String>> {
+    if levels.len() < 2 {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let texture = hosted.made()?;
+    let mut plans = Vec::with_capacity(levels.len());
+    let mut parts = Vec::new();
+    let mut total = 0;
+    for &level in levels {
+        let mut p = plan(shape, hosted, level)?;
+        total = pack_row_plan(&mut p, total)?;
+        parts.extend_from_slice(&p.parts);
+        plans.push(p);
+    }
+    let current = with_mips(|m| {
+        let Ok(r) = record(m, handle) else { return false };
+        let (Some(l), Some((_, s, h))) = (&r.loaded, &r.shown) else { return false };
+        l.row_epoch == epoch && l.objects == 0 && l.sent && l.landing.is_none() && l.unsent.is_none()
+            && Arc::ptr_eq(shape, s) && Arc::ptr_eq(hosted, h)
+    });
+    if !current {
+        return None;
+    }
+    let began = std::time::Instant::now();
+    let read = host.read_now(texture, &parts, total);
+    add(WAIT_US, began.elapsed().as_micros() as u64);
+    let bytes = match read {
+        Ok(bytes) if bytes.len() as u64 == total => bytes,
+        Err(crate::host::ReadNowError::NoBuffer) => return None,
+        // A failed copy may already have reached the queue. Do not retry
+        // on the same list when completion has not been established.
+        _ => return Some(Err(unread(NOT_READ, true, || {
+            format!("reading rows of loaded handle {handle:#x} from the card failed")
+        }))),
+    };
+    add(IMAGES_CARD, plans.len() as u64);
+    Some(Ok(RowBatch { bytes, plans: plans.into_iter() }))
+}
+
 /// The start of a loaded texture's memory for the linear CPU row reader.
 /// A short placement can still contain a complete row terminated early.
 /// Otherwise, if the prefix is unavailable, rebuild the requested levels
@@ -3194,7 +3269,7 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
 pub fn memory_start(handle: u64, len: usize) -> Result<Arc<[u8]>, String> {
     enum Source {
         Saved(Arc<[u8]>),
-        Rebuild(Arc<Shape>, u64),
+        Rebuild(Arc<Shape>, u64, Option<Arc<Hosted>>),
     }
     let source = with_mips(|m| {
         let r = record(m, handle).map_err(|kind| unread(kind, true, || format!("reading rows of handle {handle:#x}")))?;
@@ -3209,14 +3284,15 @@ pub fn memory_start(handle: u64, len: usize) -> Result<Arc<[u8]>, String> {
         if l.objects > 0 {
             return Err(unread(READ_OBJECT, true, || format!("loaded handle {handle:#x} has a resource object")));
         }
-        let Some((_, shape, _)) = &r.shown else {
+        let Some((_, shape, hosted)) = &r.shown else {
             return Err(unread(NOT_READ, true, || format!("loaded handle {handle:#x} has no texture")));
         };
-        Ok(Source::Rebuild(shape.clone(), l.row_epoch))
+        let card = (l.sent && l.unsent.is_none() && l.landing.is_none()).then(|| hosted.clone());
+        Ok(Source::Rebuild(shape.clone(), l.row_epoch, card))
     })?;
-    let (shape, epoch) = match source {
+    let (shape, epoch, card) = match source {
         Source::Saved(bytes) => return Ok(bytes),
-        Source::Rebuild(shape, epoch) => (shape, epoch),
+        Source::Rebuild(shape, epoch, card) => (shape, epoch, card),
     };
     let _zone = larp_tracy::zone!("mips: a loaded texture's memory rebuilt");
     let layout = shape.layout();
@@ -3224,16 +3300,26 @@ pub fn memory_start(handle: u64, len: usize) -> Result<Arc<[u8]>, String> {
     let three_d = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
     let slices = if three_d { 1 } else { layout.slices };
     let mut tiled = vec![0u8; layout.size as usize];
-    for level in 0..layout.desc.mips.min(layout.mips.len() as u32) {
-        let mut image = None;
+    // place() adds slice * slice_size, so slice zero is always first.
+    let levels: smallvec::SmallVec<[u32; 16]> = (0..layout.desc.mips.min(layout.mips.len() as u32))
+        .filter(|&level| slices != 0 && place(layout, level, 0).0 < len as u64)
+        .collect();
+    let mut batch = card.as_ref().and_then(|h| row_batch(handle, &shape, h, epoch, &levels)).transpose()?;
+    for level in levels {
+        // Consume one image at a time even when the wait was shared.
+        let i = match &mut batch {
+            Some(RowBatch { bytes, plans }) => {
+                let p = plans.next().expect("one plan per requested level");
+                // SAFETY: pack_row_plan rebased every validated footprint
+                // into this readback. The returned length matches the plan.
+                p.image(unsafe { tight(bytes.as_ptr(), &p.parts, p.rows, p.row_bytes) })
+            }
+            None => read_level(handle, level, true)?,
+        };
         for slice in 0..slices {
             if place(layout, level, slice).0 >= len as u64 {
-                continue;
+                break;
             }
-            let i: &CpuImage = match image {
-                Some(ref i) => i,
-                None => image.insert(read_level(handle, level, true)?),
-            };
             let slice_bytes = i.row_bytes as usize * i.rows as usize;
             let rows = if three_d { i.bytes.get(..) } else { i.bytes.get(slice as usize * slice_bytes..) };
             let put = rows.map(|rows| layout.tile(&mut tiled, level, slice, rows, i.row_bytes as usize, slice_bytes));
@@ -3705,6 +3791,26 @@ mod row_tests {
     use super::*;
 
     #[test]
+    fn batched_rows_align_each_level_preserve_slices_and_bound_peak_bytes() {
+        let make = |total| Plan {
+            parts: [0, 512].map(|offset| (3, D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: offset, ..Default::default()
+            })).to_vec(),
+            total, rows: 1, row_bytes: 32, width: 8, height: 1, depth: 2,
+        };
+        let mut first = make(544);
+        let mut second = make(544);
+        let end = pack_row_plan(&mut first, 0).unwrap();
+        assert_eq!(end, 544);
+        assert_eq!(pack_row_plan(&mut second, end), Some(1568));
+        assert_eq!((second.parts[0].1.Offset, second.parts[1].1.Offset), (1024, 1536));
+        assert_eq!(pack_row_plan(&mut make(ROW_BATCH_LIMIT), 0), Some(ROW_BATCH_LIMIT));
+        assert_eq!(pack_row_plan(&mut make(ROW_BATCH_LIMIT), end), None);
+        assert_eq!(pack_row_plan(&mut make(544), u64::MAX), None);
+        assert_eq!(pack_row_plan(&mut make(512), 0), None);
+    }
+
+    #[test]
     fn a_single_whole_request_completes_without_tracking_a_range() {
         let mut landed = BTreeMap::new();
         assert_eq!(cover(&mut landed, 0, 64, 64), (64, false));
@@ -3780,6 +3886,59 @@ mod row_tests {
         assert!(why.starts_with(PREMISE_NAMES[UNKNOWN]), "{why}");
         assert!(why.contains("0x1234"), "{why}");
         assert!(level_image(0x1234, 0).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter, run separately with --exact"]
+    fn batched_gpu_rows_match_individual_reads_and_original_array_texels() {
+        let host = crate::host::offline_host().expect("D3D12 device");
+        // Linear RGBA8, three mips, two slices. Every row has pitch padding.
+        let desc = [3, 0, 0, 0, 67, 0, 11, 0x30002, 28, 1, 0, 1, 0, 0];
+        let layout = crate::resource::placed_layout(&desc).unwrap();
+        let mut placed = vec![0u8; layout.size as usize];
+        let mut expected = [Vec::new(), Vec::new(), Vec::new()];
+        for (level, m) in layout.mips.iter().enumerate() {
+            for slice in 0..2 {
+                for y in 0..m.height {
+                    for x in 0..m.width {
+                        let at = layout.offset(level as u32, x, y, slice).unwrap() as usize;
+                        let pixel = [x as u8, y as u8, level as u8, 0x80 + slice as u8];
+                        placed[at..at + 4].copy_from_slice(&pixel);
+                        expected[level].extend_from_slice(&pixel);
+                    }
+                }
+            }
+        }
+        let handle = hand_out_loaded(&Loaded {
+            texture: 0, desc, memory: placed.as_ptr() as usize, size: layout.size, row_prefix_len: 0,
+        });
+        field_names(handle, true);
+        let (shape, hosted, epoch, landing) = with_mips(|m| {
+            let r = record(m, handle).unwrap();
+            let (_, shape, hosted) = r.shown.as_ref().unwrap();
+            let l = r.loaded.as_ref().unwrap();
+            (shape.clone(), hosted.clone(), l.row_epoch, l.landing.clone())
+        });
+        if let Some(landing) = landing {
+            landing.wait();
+        }
+        // A synchronous submission drains the real upload and publishes it.
+        let list = host.new_list().unwrap();
+        list.close();
+        host.execute(&[&list]);
+        let levels = [2, 0, 1];
+        let RowBatch { bytes, plans } = row_batch(handle, &shape, &hosted, epoch, &levels)
+            .expect("expected the batched card path").expect("read all three levels");
+        assert_eq!(plans.len(), levels.len());
+        for (level, p) in levels.into_iter().zip(plans) {
+            // SAFETY: row_batch returned the full readback for these rebased footprints.
+            let packed = unsafe { tight(bytes.as_ptr(), &p.parts, p.rows, p.row_bytes) };
+            let single = read_level(handle, level, true).unwrap();
+            assert_eq!(packed, expected[level as usize], "mip {level} source");
+            assert_eq!(packed.as_slice(), &*single.bytes, "mip {level} single read");
+        }
+        assert_eq!(&*memory_start(handle, placed.len()).unwrap(), placed.as_slice());
+        field_names(handle, false);
     }
 }
 
