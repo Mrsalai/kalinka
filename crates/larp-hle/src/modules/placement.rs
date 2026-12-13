@@ -725,15 +725,15 @@ fn title_priority_min() -> Option<i32> {
 }
 
 /// The priority a title thread gets for the one it asks: time critical and
-/// the background mode values as asked, else no higher than `max` and no
-/// lower than `min`.
+/// the background mode values as asked, else no lower than `min` and no
+/// higher than `max` (the cap wins where a floor is set above it).
 fn title_priority(asked: i32, max: Option<i32>, min: Option<i32>) -> i32 {
     const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
     if asked >= THREAD_PRIORITY_TIME_CRITICAL {
         return asked;
     }
-    let capped = max.map_or(asked, |max| asked.min(max));
-    min.map_or(capped, |min| capped.max(min))
+    let floored = min.map_or(asked, |min| asked.max(min));
+    max.map_or(floored, |max| floored.min(max))
 }
 
 /// Clamps non-realtime title `SetThreadPriority` requests to [`title_priority_max`]
@@ -806,6 +806,9 @@ mod tests {
         // With no floor, the title's own.
         assert_eq!(title_priority(IDLE, CAP, None), IDLE);
         assert_eq!(title_priority(IDLE, None, None), IDLE);
+        // A floor set above the cap does not lift a thread over the cap.
+        assert_eq!(title_priority(IDLE, Some(-1), Some(0)), -1);
+        assert_eq!(title_priority(1, Some(-1), Some(0)), -1);
     }
 
     #[test]
