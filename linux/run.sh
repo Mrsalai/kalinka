@@ -8,12 +8,13 @@ print_env=0
 game=
 while (($#)); do
     case $1 in
-        --dry-run|--config)
-            [[ $mode == play ]] || die 'Choose either --dry-run or --config.'
+        --dry-run|--config|--prepare-shaders|--translate)
+            [[ $mode == play ]] || die 'Choose only one of --dry-run, --config, --prepare-shaders, or --translate.'
             mode=${1#--} ;;
         --print-env) print_env=1 ;;
         -h|--help)
             echo 'Usage: bash linux/run.sh [--print-env] [--dry-run] GAME_EXE_OR_DIR [-- vodka run options...]'
+            echo '       bash linux/run.sh [--print-env] --prepare-shaders|--translate GAME_DIR [-- options...]'
             echo '       bash linux/run.sh [--print-env] --config'
             echo 'Only --print-env skips Wine/Proton. --dry-run loads the title and stops after import binding.'
             exit 0 ;;
@@ -27,6 +28,15 @@ done
 if [[ $mode == config ]]; then
     [[ -z $game && $# == 0 ]] || die '--config takes no game path or additional arguments.'
     args=(config)
+elif [[ $mode == prepare-shaders || $mode == translate ]]; then
+    game=${game:-${LARP_GAME_DIR:-${LARP_GAME_EXE:-}}}
+    [[ -n $game ]] || die 'Pass the game folder, or set LARP_GAME_DIR.'
+    if [[ -f $game ]]; then
+        game=$(dirname -- "$game")
+    fi
+    [[ -d $game && -r $game ]] || die "Game folder missing or unreadable: $game"
+    game=$(linux_path "$game")
+    args=("$mode" "$(wine_path "$game")" "$@")
 else
     # Only the wrapper controls execution. The second separator belongs to
     # clap and everything beyond it is a literal argument for the title.
@@ -55,11 +65,11 @@ LARP_SHADER_REPLACE=$(wine_path "$shaders")
 # Explicit optional runtime folders and key bindings use Windows paths
 # inside the CLI. Keep already translated Windows overrides intact.
 extra_paths=()
-for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_STREAMLINE_DIR LARP_XESS_PATH LARP_SDL_PATH LARP_MODS_DIR LARP_MNK_BINDINGS; do
+for key in LARP_GAME_DIR LARP_FSR_PATH LARP_DLSS_PATH LARP_DLSS_INT8_DIR LARP_STREAMLINE_DIR LARP_XESS_PATH LARP_SDL_PATH LARP_MODS_DIR LARP_MNK_BINDINGS LARP_MFG_UNLOCKER; do
     value=${!key:-}
     [[ $value == /* ]] || continue
     path=$(linux_path "$value")
-    if [[ $key == LARP_MNK_BINDINGS ]]; then
+    if [[ $key == LARP_MNK_BINDINGS || $key == LARP_MFG_UNLOCKER ]]; then
         extra_paths+=("$(dirname -- "$path")")
     else
         extra_paths+=("$path")
@@ -71,7 +81,9 @@ export VKD3D_CONFIG=${VKD3D_CONFIG-pipeline_library_app_cache}
 if [[ $runner == proton ]]; then
     export STEAM_COMPAT_INSTALL_PATH=${STEAM_COMPAT_INSTALL_PATH:-$bin}
     expose_paths "$bin" "$shaders" "$data" "$cache" "$WINEPREFIX" "${extra_paths[@]}"
-    if [[ -n $game ]]; then expose_paths "$(dirname -- "$game")"; fi
+    if [[ -n $game ]]; then
+        if [[ -d $game ]]; then expose_paths "$game"; else expose_paths "$(dirname -- "$game")"; fi
+    fi
 else
     export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}d3d12,d3d12core,dxgi=n"
 fi
