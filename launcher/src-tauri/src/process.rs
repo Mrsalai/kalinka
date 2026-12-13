@@ -1064,7 +1064,7 @@ impl Runner {
             };
             output.note(&message);
             output.message(message);
-            let exit_code = i32::from(output.status.failed);
+            let exit_code = if output.status.failed { 1 } else { 0 };
             *active = Active::default();
             drop(active);
             if exit_when_done {
