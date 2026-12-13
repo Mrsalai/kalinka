@@ -8089,6 +8089,13 @@ impl State {
                     .map(|(b, o)| {
                         static LOGGED: std::sync::Once = std::sync::Once::new();
                         LOGGED.call_once(|| tracing::info!("RT lighting dispatch guard recorded (LARP_GUARD_RT_DISPATCH=1)"));
+                        if p.stages[0].shader.hash.as_str() == crate::indirect::LOCAL_LIGHTS_20 {
+                            static LIGHTS: std::sync::Once = std::sync::Once::new();
+                            LIGHTS.call_once(|| tracing::info!(
+                                shader = crate::indirect::LOCAL_LIGHTS_20, stride, max,
+                                "indirect lighting guard recorded for classified local lights"
+                            ));
+                        }
                         (Some(b), o, kind, stride)
                     })
             } else {
@@ -8105,8 +8112,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
                 let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
-                let bounded_ref = clamped.as_ref().unwrap_or(&args.buffer);
-                crate::indirect::record_check(list, (bounded_ref, at), tag.unwrap_or(u32::MAX))
+                // Inspect what the writer asked for, even when the optional
+                // guard will execute a bounded copy in scratch space.
+                crate::indirect::record_check(list, (&args.buffer, offset), tag.unwrap_or(u32::MAX))
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;

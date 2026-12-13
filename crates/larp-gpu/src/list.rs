@@ -2476,6 +2476,9 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
+    // Signature descriptors are not live GPU counts (#1462). Only format
+    // their types on failure, as trailing union words can be unused.
+    let signature_types = || args.iter().map(|arg| arg[0]).collect::<smallvec::SmallVec<[u32; 4]>>();
     let address = crate::resource::buffer_bytes(arguments).map(|(p, size)| (p as u64 + offset, size));
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     let mut ran = false;
@@ -2494,7 +2497,8 @@ extern "system" fn execute_indirect(
     } else {
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
-            "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
+            "indirect signature types {:?}: arguments in a buffer {}, count in a buffer {}",
+            signature_types(),
             address.is_some(),
             count.is_null() || counter.is_some()
         ));
@@ -2519,7 +2523,7 @@ extern "system" fn execute_indirect(
     if first {
         tracing::warn!(
             stride,
-            ?args,
+            signature_types = ?signature_types(),
             max,
             address = ?address.map(|(a, _)| format!("{a:#x}")),
             counted = !count.is_null(),
