@@ -2711,14 +2711,29 @@ const HOOKS: &[Hooks] = &[Hooks {
                     at: 0x5BA_9A47,
                     bytes: &[0x8B, 0x96, 0x18, 0x01, 0x00, 0x00, 0x44, 0x8B, 0x86, 0x1C, 0x01, 0x00, 0x00],
                 },
+                // The row base's reflection registration (`.data`, no pointer in these bytes): its name hash
+                // 0xD34F57DB, size 0x40, flags, then its members' offsets: Name +0x1C, Description +0x20,
+                // Enabled +0x39, CanRestoreDefault +0x3A.
+                Pin {
+                    name: "the row base's registration",
+                    at: 0x687_E318,
+                    bytes: &[
+                        0xDB, 0x57, 0x4F, 0xD3, 0x40, 0x00, 0x00, 0x00, 0x80, 0x05, 0x1C, 0x00, 0x00, 0x00, 0x20, 0x00,
+                        0x00, 0x00, 0x39, 0x00, 0x00, 0x00, 0x3A, 0x00, 0x00, 0x00,
+                    ],
+                },
+                // Its member list: flags 0, four members, the first described 0x0B bytes in.
+                Pin { name: "the row base's member list", at: 0x687_E250, bytes: &[0x00, 0x04, 0x00, 0x0B, 0x00] },
+                // That first member (the list + 0x0B, its hash at +0x18): 0xACEC22BE, type 11 (a string), subtype 7.
+                Pin { name: "the row base's first member", at: 0x687_E273, bytes: &[0xBE, 0x22, 0xEC, 0xAC, 0x0B, 0x07] },
             ],
             list_first: 0x118,
             list_end: 0x11C,
             list_count: 0x128,
             window_items: 0x11,
             radio_toggle: 0x9933_7444,
-            // The row base's member at +0x1C (reflection); a push of it relabelled a row in the game (an outside
-            // mod's rows under this layer, 2026-12-13).
+            // The row base's member at +0x1C, its first (pins "the row base's ..."); a push of it relabelled a row
+            // in the game (live checks R-kinds, 2026-12-13).
             name: 0xACEC_22BE,
         },
     }),
@@ -3193,5 +3208,18 @@ mod tests {
         assert!(has(dd.list_set_count.entry, &disp32(dd.list_count)));
         assert!(has(dd.list_window.entry, &disp32(dd.list_first)));
         assert!(!keys.contains(&dd.radio_toggle) && !keys.contains(&dd.name));
+        // The name member: the first of the row base's members, a string at the label's offset; the
+        // registration also holds the offsets of Description, Enabled and CanRestoreDefault the rows use.
+        let reg = ppin("row base's registration");
+        let offsets: Vec<usize> =
+            (0..4).map(|i| u32::from_le_bytes(reg[10 + 4 * i..14 + 4 * i].try_into().unwrap()) as usize).collect();
+        assert_eq!(offsets, [l.row_name, l.row_description, l.row_enabled, l.row_can_restore]);
+        let list = ppin("row base's member list");
+        assert_eq!((u16::from_le_bytes([list[1], list[2]]), list[3]), (4, 0x0B));
+        let first = dd.pins.iter().find(|p| p.name.contains("row base's first member")).unwrap();
+        let list_at = dd.pins.iter().find(|p| p.name.contains("row base's member list")).unwrap().at;
+        assert_eq!(first.at, list_at + 0x0B + 0x18);
+        assert_eq!(&first.bytes[..4], &dd.name.to_le_bytes());
+        assert_eq!(first.bytes[4], 11, "a string");
     }
 }
