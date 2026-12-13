@@ -133,7 +133,10 @@ enum Verdict {
 fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verdict) {
     let filter = desc.Filter.0;
     let reduction = (filter >> 7) & 3;
-    let verdict = if reduction == 1 || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER {
+    // The title uses both NEVER and ALWAYS on ordinary filtered samplers.
+    // Actual comparison filters stay excluded regardless of their function.
+    let plain = matches!(desc.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER | D3D12_COMPARISON_FUNC_ALWAYS);
+    let verdict = if reduction == 1 || !plain {
         Verdict::Comparison
     } else if reduction != 0 {
         Verdict::Reduction
@@ -342,6 +345,16 @@ mod tests {
         // Point magnification alone, or anisotropic, are biased.
         assert_eq!(apply(desc(|w| (w[11], w[1], w[2]) = (bias, 0, 1)), -2.0).1, Verdict::Changed);
         assert_eq!(apply(desc(|w| (w[11], w[1], w[2], w[13]) = (bias, 3, 3, 8)), -2.0).1, Verdict::Changed);
+    }
+
+    #[test]
+    fn always_is_plain_unless_the_filter_itself_compares() {
+        let mut sampler = desc(|w| w[16] = 8);
+        assert_eq!(apply(sampler, -0.5).0.MipLODBias, -0.5);
+        sampler.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR;
+        assert_eq!(apply(sampler, -0.5).1, Verdict::Comparison);
+        sampler.Filter = D3D12_FILTER_COMPARISON_ANISOTROPIC;
+        assert_eq!(apply(sampler, -0.5).1, Verdict::Comparison);
     }
 
     /// Off (the default) hands the description back as it came.

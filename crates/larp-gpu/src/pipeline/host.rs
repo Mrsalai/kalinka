@@ -1187,7 +1187,7 @@ impl HostPipeline {
                     });
                 }
             }
-            let level = if visibility == D3D12_SHADER_VISIBILITY_PIXEL && !t.replaced && !t.static_samplers.is_empty() {
+            let level = if visibility == D3D12_SHADER_VISIBILITY_PIXEL && !translated.replaced && !t.static_samplers.is_empty() {
                 crate::sampler::anisotropy()
             } else {
                 0
