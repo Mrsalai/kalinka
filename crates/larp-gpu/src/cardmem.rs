@@ -438,12 +438,14 @@ const SUMMARY_FRAMES: u64 = 900;
 /// figures a run on a small card is judged by.
 /// (LarpCity PR #5691.)
 fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
+    if !tracing::enabled!(tracing::Level::INFO) {
+        return;
+    }
     let mb = |b: u64| b >> 20;
     let Some(f) = figures() else { return };
     let (heaps, taken) = crate::texheap::blocks()
         .zip(crate::texheap::bytes())
         .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
-    let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
     let a = crate::hostmem::now();
     let pools = a
         .largest(crate::hostmem::Place::Card)
@@ -452,6 +454,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    let (kept, [moved, moved_bytes, dropped, no_room]) = crate::mips::report_compaction();
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
@@ -460,7 +463,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         target_mb = mb(f.target()),
         heaps_mb = mb(heaps),
         taken_mb = mb(taken),
-        kept_mb = mb(crate::mips::kept_bytes()),
+        kept_mb = mb(kept),
         moved,
         moved_mb = mb(moved_bytes),
         dropped,

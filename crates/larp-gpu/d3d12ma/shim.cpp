@@ -138,7 +138,19 @@ struct Heaps {
         int pool;
     };
     std::unordered_map<ID3D12Heap*, Held> taken;
+    // Writers already hold lock. A relaxed reader only needs to know
+    // whether to retry a fruitless move, never to access the map itself.
+    std::atomic<UINT64> revision{0};
+    void changed(int pool) noexcept {
+        if (pool != 1) {
+            revision.store(revision.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        }
+    }
 };
+
+extern "C" UINT64 larp_d3d12ma_revision(Heaps* heaps) noexcept {
+    return heaps->revision.load(std::memory_order_relaxed);
+}
 
 static const UINT64 MEDIUM_MOST = 1ULL << 20;   // 1 MiB
 static const UINT64 LARGE_MOST  = 4ULL << 20;   // 4 MiB
@@ -184,6 +196,7 @@ struct Piece final : IUnknown {
             Heaps::Held& held = heaps->taken[heap];
             held.taken += size;
             held.pool = pool;
+            heaps->changed(pool);
         }
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
@@ -205,6 +218,7 @@ struct Piece final : IUnknown {
                 if (it != heaps->taken.end()) {
                     it->second.taken -= (std::min)(it->second.taken, size);
                     if (it->second.taken == 0) heaps->taken.erase(it);
+                    heaps->changed(pool);
                 }
             }
             allocation->Release();
@@ -506,7 +520,7 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
 // the caller copies it into the new texture and lets it go. Fails (E_FAIL) where there is no such
 // place, or `old` was not placed in a pool's heap. (LarpCity PR #5691.)
 static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old, D3D12_RESOURCE_STATES state,
-                       ID3D12Resource** texture, UINT64* bytes) {
+                       ID3D12Resource** texture, UINT64* bytes, UINT32* refusal) {
     Piece* from = piece_of(old);
     if (!from) return E_FAIL;
     const int pool = from->pool;
@@ -526,7 +540,10 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
     in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
     D3D12MA::Allocation* allocation = nullptr;
     HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) {
+        if (hr == E_OUTOFMEMORY) *refusal = 1; // No fit with NEVER_ALLOCATE.
+        return hr;
+    }
     // Only into a heap that holds more than the one it leaves, or the move frees nothing.
     bool denser = false;
     try {
@@ -545,6 +562,7 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
     }
     if (!denser) {
         allocation->Release();
+        *refusal = 2; // The same or a less occupied heap. The pool did have room.
         return E_FAIL;
     }
     *bytes = allocation->GetSize();
@@ -557,10 +575,12 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
 }
 
 extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
-                                         D3D12_RESOURCE_STATES state, ID3D12Resource** texture, UINT64* bytes) {
+                                         D3D12_RESOURCE_STATES state, ID3D12Resource** texture, UINT64* bytes,
+                                         UINT32* refusal) {
     *texture = nullptr;
     *bytes = 0;
-    HRESULT hr = guarded([&] { return relocate(heaps, device, old, state, texture, bytes); });
+    *refusal = 0;
+    HRESULT hr = guarded([&] { return relocate(heaps, device, old, state, texture, bytes, refusal); });
     if (FAILED(hr)) *bytes = 0;
     return hr;
 }
