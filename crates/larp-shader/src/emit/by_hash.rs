@@ -58,24 +58,69 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
+const WATER_CODE: (usize, u64) = (78528, 0x50dd_1599_dd20_8467);
+
+// Most programs cannot match either table. Reject them before walking the full
+// bytecode with FNV, both when building the cache key and during translation.
+fn candidate_key(code: &[u8]) -> Option<u64> {
+    let len = code.len();
+    (CODE.iter().any(|r| r.len == len) || LDS_BYTES.iter().any(|e| e.0 == len))
+        .then(|| code_key(code))
+}
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
-pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    code_rules_for(code.len(), code_key(code))
+pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> + use<> {
+    let len = code.len();
+    candidate_key(code).into_iter().flat_map(move |fnv| code_rules_for(len, fnv))
 }
 
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     CODE.iter()
-        .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
+        .filter(|r| r.every_host || super::host_uses_wave32())
+        .filter(|r| match (r.len, r.fnv) {
+            (2240, 0x344d_95a2_00f6_26b7) => fog_tile_bounds(),
+            WATER_CODE => water_resolve_enabled(),
+            _ => true,
+        })
+}
+
+fn fog_tile_bounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FOG_TILE_BOUNDS")
+        .map_or(true, |v| classifier_setting(Some(&v))))
+}
+
+/// The water resolve's code and its indirect dispatch must agree throughout
+/// the process, including when rebuilding a pipeline from a saved container.
+fn water_resolve_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_WATER_RESOLVE").as_deref() == Ok("1"))
+}
+
+/// Whether the original compute program receives both halves of the water
+/// resolve change. The dispatch checks this once for the known container.
+pub fn water_resolve_for(container: &[u8]) -> bool {
+    if !water_resolve_enabled() {
+        return false;
+    }
+    let Ok(c) = Container::parse(container) else { return false };
+    super::translated_program(&c).is_ok_and(|p| {
+        p.stage == super::HwStage::Cs
+            && p.code.len() == WATER_CODE.0
+            && code_key(&p.code) == WATER_CODE.1
+            && code_rules_for(WATER_CODE.0, WATER_CODE.1)
+                .map(|r| (r.from, r.to))
+                .eq([(0x88, 0xe0), (0x1d0, 0x1d8)])
+    })
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
 /// this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
-    let rules: Vec<&Code> = code_rules(code).collect();
-    for rule in rules {
+    // The iterator holds the original key, so edits cannot affect later matches.
+    for rule in code_rules(code) {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
             code[at..at + 4].copy_from_slice(&word.to_le_bytes());
@@ -565,8 +610,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
 fn rule_digest(c: &Container, h: u64, typed_flags: bool, shadow_pairs: bool) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
     // Hash the stored code once for both the replacements and their LDS allocation.
-    let mut any = super::translated_program(c)
-        .is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
+    let mut any = super::translated_program(c).is_ok_and(|p| {
+        candidate_key(&p.code).is_some_and(|fnv| feed_code(&mut f, p.code.len(), fnv))
+    });
     // [`TABLE`], by the code's key
     let r = rules(c);
     if r != Rules::default() {
@@ -707,6 +753,9 @@ impl Feed {
         }
     }
 }
+
+#[cfg(test)]
+mod code_tests;
 
 #[cfg(test)]
 mod reflection_tests;
