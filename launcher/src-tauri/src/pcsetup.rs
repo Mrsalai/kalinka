@@ -197,7 +197,31 @@ fn facts() -> Facts {
     facts
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn meminfo_kb(key: &str) -> Option<u64> {
+    let text = fs::read_to_string("/proc/meminfo").ok()?;
+    text.lines().find_map(|line| {
+        let rest = line.strip_prefix(key)?;
+        rest.split_whitespace().next()?.parse::<u64>().ok()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn facts() -> Facts {
+    let hw = crate::hardware::detect();
+    let ram_gb = meminfo_kb("MemTotal:").map_or(0.0, |kb| kb as f64 / (1024.0 * 1024.0));
+    let vram_gb = hw.vram_bytes.map_or(0.0, |b| b as f64 / (1024.0 * 1024.0 * 1024.0));
+    Facts {
+        gpu: hw.gpu.unwrap_or_default(),
+        vendor: hw.vendor_id.unwrap_or(0),
+        vram_gb,
+        nvidia_driver: None,
+        adapters: usize::from(hw.vendor_id.is_some()),
+        ram_gb,
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 fn facts() -> Facts {
     Facts::default()
 }
@@ -309,6 +333,40 @@ fn managed_pagefile_drives(paging_files: &str, existing: Option<&str>, sys_drive
     drives
 }
 
+#[cfg(target_os = "linux")]
+fn check_pagefile(facts: &Facts) -> Check {
+    let title = "Swap & memory";
+    let Some(swap_kb) = meminfo_kb("SwapTotal:") else {
+        return Check::new("pagefile", title, Status::Info, "Could not be read.");
+    };
+    let swap_gb = swap_kb as f64 / (1024.0 * 1024.0);
+    let ram_gb = facts.ram_gb.max(0.0);
+    let total_gb = ram_gb + swap_gb;
+    if swap_kb == 0 {
+        Check::new(
+            "pagefile",
+            title,
+            Status::Warn,
+            format!("No swap configured ({ram_gb:.0} GB RAM). Enabling swap helps prevent OOM kills during shader compilation."),
+        )
+    } else if total_gb >= 36.0 {
+        Check::new(
+            "pagefile",
+            title,
+            Status::Ok,
+            format!("{swap_gb:.0} GB swap ({total_gb:.0} GB total with {ram_gb:.0} GB RAM)."),
+        )
+    } else {
+        Check::new(
+            "pagefile",
+            title,
+            Status::Warn,
+            format!("{swap_gb:.0} GB swap ({total_gb:.0} GB total with {ram_gb:.0} GB RAM). At least 36 GB combined RAM + swap is recommended."),
+        )
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 fn check_pagefile(facts: &Facts) -> Check {
     let title = "Windows pagefile";
     let raw = reg_value(MEMORY_KEY, "PagingFiles");
@@ -582,7 +640,7 @@ fn hags_check(mode: Option<u32>) -> Check {
 /// Files of the game dump whose absence the title asserts on.
 const GAME_FILES: &[(&str, &str)] = &[
     ("appdata0.rpf", "appdata0.rpf next to game_scarlett_master.exe"),
-    (r"data\ttdb\graphics\ttdb_graphics.ttpf", r"data\ttdb\graphics\ttdb_graphics.ttpf"),
+    ("data/ttdb/graphics/ttdb_graphics.ttpf", "data/ttdb/graphics/ttdb_graphics.ttpf"),
 ];
 
 fn check_game_files(game_dir: &Path) -> Check {
