@@ -172,7 +172,7 @@ impl Default for Theme {
     }
 }
 
-/// Use the Windows display language, which may differ from the regional format.
+/// Use the OS display language, which may differ from the regional format.
 pub fn system_language() -> Option<String> {
     #[cfg(windows)]
     {
@@ -182,6 +182,17 @@ pub fn system_language() -> Option<String> {
         let n = unsafe { LCIDToLocaleName(u32::from(GetUserDefaultUILanguage()), Some(&mut name), 0) };
         if n > 1 {
             return String::from_utf16(&name[..n as usize - 1]).ok();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(raw) = env::var(key) {
+                let tag = raw.split('.').next().unwrap_or("").split('@').next().unwrap_or("");
+                if !tag.is_empty() && tag != "C" && tag != "POSIX" {
+                    return Some(tag.replace('_', "-"));
+                }
+            }
         }
     }
     None
@@ -240,7 +251,17 @@ impl Config {
                     .map(Path::to_owned)
             })
             .unwrap_or_default();
-        let larp_exe = [beside, cwd.as_deref(), Some(game_dir.as_path())]
+        let repo_root = find_linux_repo_root(beside, cwd.as_deref());
+        let target_release = repo_root
+            .as_deref()
+            .map(|r| r.join("target").join("x86_64-pc-windows-msvc").join("release"));
+        let larp_exe = [
+            beside,
+            cwd.as_deref(),
+            repo_root.as_deref(),
+            target_release.as_deref(),
+            Some(game_dir.as_path()),
+        ]
             .into_iter()
             .flatten()
             .filter(|dir| !dir.as_os_str().is_empty())
@@ -262,14 +283,16 @@ impl Config {
                 PathBuf::new()
             }
         });
-        let data_dir = from_env("LARP_DATA_DIR")
+        let data_dir = from_env("LARP_LINUX_DATA")
+            .or_else(|| from_env("LARP_DATA_DIR"))
             .or_else(|| existing_subdir(&game_dir, "data"))
             .or_else(|| beside.and_then(|dir| existing_subdir(dir, "data")))
-            .unwrap_or_else(|| base.join("data"));
+            .unwrap_or_else(|| default_data_dir(base));
         // A portable install keeps its cache beside the launcher (#709).
-        let cache_dir = from_env("LARP_CACHE_DIR")
+        let cache_dir = from_env("LARP_LINUX_CACHE")
+            .or_else(|| from_env("LARP_CACHE_DIR"))
             .or_else(|| beside.and_then(|dir| existing_subdir(dir, "cache")))
-            .unwrap_or_else(|| base.join("cache"));
+            .unwrap_or_else(|| default_cache_dir(base));
         Self {
             paths: Paths {
                 game_dir,
@@ -561,6 +584,72 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
         }
     }
     false
+}
+
+#[cfg(not(windows))]
+fn default_data_dir(base: &Path) -> PathBuf {
+    let xdg = env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")));
+    xdg.map_or_else(|| base.join("data"), |dir| dir.join("vodka").join("data"))
+}
+
+#[cfg(windows)]
+fn default_data_dir(base: &Path) -> PathBuf {
+    base.join("data")
+}
+
+#[cfg(not(windows))]
+fn default_cache_dir(base: &Path) -> PathBuf {
+    let xdg = env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
+    xdg.map_or_else(|| base.join("cache"), |dir| dir.join("vodka"))
+}
+
+#[cfg(windows)]
+fn default_cache_dir(base: &Path) -> PathBuf {
+    base.join("cache")
+}
+
+fn find_linux_repo_root(beside: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
+    let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for start in [beside, cwd, Some(manifest_root.as_path())].into_iter().flatten() {
+        for ancestor in start.ancestors() {
+            if ancestor.join("linux").join("run.sh").is_file() {
+                return Some(ancestor.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+/// Locates `linux/run.sh` relative to `runtime_root` (the directory containing `vodka.exe`),
+/// the launcher executable, the current directory, or the compile-time checkout root.
+pub fn find_linux_run_script(runtime_root: &Path) -> Option<PathBuf> {
+    let exe = env::current_exe().ok();
+    let beside = exe.as_deref().and_then(Path::parent);
+    let cwd = env::current_dir().ok();
+    let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for start in [
+        Some(runtime_root),
+        beside,
+        cwd.as_deref(),
+        Some(manifest_root.as_path()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for ancestor in start.ancestors() {
+            let candidate = ancestor.join("linux").join("run.sh");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
