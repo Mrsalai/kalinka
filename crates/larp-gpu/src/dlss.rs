@@ -584,6 +584,7 @@ impl Map {
 
 /// The core's functions and what init gave.
 pub(crate) struct Ngx {
+    pub(crate) capability: GetParams,
     pub(crate) allocate: GetParams,
     pub(crate) destroy: DestroyParams,
     pub(crate) create: CreateFeature,
@@ -887,6 +888,7 @@ pub fn prepare() -> Result<String, String> {
     let preset = preset();
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
+        capability: get_capability,
         allocate,
         destroy,
         create,

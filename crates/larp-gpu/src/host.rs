@@ -257,6 +257,12 @@ pub(crate) struct Host {
     tiles_fence: ID3D12Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
+    /// Dedicated present queue (`D3D12_COMMAND_LIST_TYPE_DIRECT`) so
+    /// layer-paced frame generation can blit and Present while `queues[GRAPHICS]`
+    /// is busy rendering the next frame, preventing GPU queue collapse.
+    present_queue: ID3D12CommandQueue,
+    present_sync: ID3D12Fence,
+    present_sync_val: std::sync::atomic::AtomicU64,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The sizes of render target and depth-stencil descriptors, for the slots
@@ -2209,6 +2215,11 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let present_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })?;
+        let present_sync: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
@@ -2262,6 +2273,9 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            present_queue,
+            present_sync,
+            present_sync_val: std::sync::atomic::AtomicU64::new(0),
             event,
             rtv_size,
             dsv_size,
@@ -10690,6 +10704,47 @@ impl Host {
         Ok(())
     }
 
+    /// Whether the swap chain lives on our dedicated `present_queue` so
+    /// layer-paced frame generation can blit and `Present` independently of
+    /// `queues[GRAPHICS]`. Disabled when Streamline or XeSS owns the swap chain.
+    pub(crate) fn uses_present_queue(&self) -> bool {
+        !crate::xefg::on() && !crate::streamline::active()
+    }
+
+    /// Runs `list` on the swap chain's queue (`present_queue` when active,
+    /// else `queues[GRAPHICS]`) and signals `fence` with `value` behind it.
+    pub(crate) fn run_present(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+    ) -> windows::core::Result<()> {
+        let queue = if self.uses_present_queue() {
+            &self.present_queue
+        } else {
+            &self.queues[crate::queues::GRAPHICS]
+        };
+        // SAFETY: a closed list, our queue and the caller's fence.
+        unsafe {
+            crate::residency::execute(queue, &[Some(list.cast()?)]);
+            queue.Signal(fence, value)?;
+        }
+        Ok(())
+    }
+
+    /// Waits (bounded) for all plain presents submitted to `present_queue`.
+    fn wait_present_queue(&self) {
+        let target = self.present_sync_val.load(Ordering::Acquire);
+        if target == 0 {
+            return;
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // SAFETY: our fence.
+        while unsafe { self.present_sync.GetCompletedValue() } < target && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. The caller keeps the list and does not reset it before the
@@ -15477,6 +15532,7 @@ impl Host {
             invalidate_target_views();
             crate::dlssfg::before_resize();
             crate::framewarp::before_resize();
+            self.wait_present_queue();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -15536,8 +15592,13 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
+            let async_present = self.uses_present_queue();
             let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
+                let finished = if async_present {
+                    self.present_sync.GetCompletedValue()
+                } else {
+                    FINISHED.load(Ordering::Acquire)
+                };
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -15645,25 +15706,56 @@ impl Host {
             if state != D3D12_RESOURCE_STATE_PRESENT {
                 list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             }
+            if let Some(panel) = overlay {
+                if async_present {
+                    copy.hold(Box::new(panel));
+                } else {
+                    // Until the list that copies from it has run.
+                    retire(panel);
+                }
+            }
             crate::cardzones::layer_close(list);
             copy.close();
-            let flown = match slot {
-                Some(i) => {
-                    let flown = self.execute_own(copy);
-                    p.ahead[i].1 = flown;
-                    flown
+            let flown = if async_present {
+                let v1 = self.present_sync_val.fetch_add(1, Ordering::AcqRel) + 1;
+                if let Err(error) = self.queues[crate::queues::GRAPHICS].Signal(&self.present_sync, v1) {
+                    tracing::warn!(%error, "present_queue: graphics Signal failed");
                 }
-                None => {
-                    self.execute(&[copy]);
-                    0
+                if let Err(error) = self.present_queue.Wait(&self.present_sync, v1) {
+                    tracing::warn!(%error, "present_queue: Wait on graphics failed");
+                }
+                match copy.list.cast::<ID3D12CommandList>() {
+                    Ok(cmd) => crate::residency::execute(&self.present_queue, &[Some(cmd)]),
+                    Err(error) => tracing::warn!(%error, "present_queue: command list cast failed"),
+                }
+                let v2 = self.present_sync_val.fetch_add(1, Ordering::AcqRel) + 1;
+                if let Err(error) = self.present_queue.Signal(&self.present_sync, v2) {
+                    tracing::warn!(%error, "present_queue: Signal failed");
+                }
+                if let Err(error) = self.queues[crate::queues::GRAPHICS].Wait(&self.present_sync, v2) {
+                    tracing::warn!(%error, "present_queue: graphics Wait failed");
+                }
+                if let Some(i) = slot {
+                    p.ahead[i].1 = v2;
+                } else {
+                    self.wait_present_queue();
+                }
+                0
+            } else {
+                match slot {
+                    Some(i) => {
+                        let flown = self.execute_own(copy);
+                        p.ahead[i].1 = flown;
+                        flown
+                    }
+                    None => {
+                        self.execute(&[copy]);
+                        0
+                    }
                 }
             };
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
-            if let Some(panel) = overlay {
-                // Until the list that copies from it has run.
-                retire(panel);
-            }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
@@ -15774,7 +15866,17 @@ impl Host {
                 intel
             } else {
                 factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                    .CreateSwapChainForHwnd(
+                        if self.uses_present_queue() {
+                            &self.present_queue
+                        } else {
+                            &self.queues[crate::queues::GRAPHICS]
+                        },
+                        hwnd,
+                        &desc,
+                        None,
+                        None,
+                    )?
                     .cast::<IDXGISwapChain3>()?
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
