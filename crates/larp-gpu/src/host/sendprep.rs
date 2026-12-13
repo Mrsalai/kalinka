@@ -121,7 +121,8 @@ const LATER_BLOCKED: usize = 17;
 const UNMATCHED: usize = 18;
 const ORDER_BAD: usize = 19;
 const DEP_UNSENT: usize = 20;
-const N: usize = 21;
+const CUT_READBACK: usize = 21;
+const N: usize = 22;
 
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -488,9 +489,17 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     let planning = Instant::now();
     let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
     let plan = plan_with(lists, threshold);
-    add(PLAN_US, planning.elapsed().as_micros() as u64);
     let groups = plan.bounds.len() - 1;
-    if groups == 1 {
+    // Only probe actual split candidates, under the same submission lock
+    // and before detaching anything. Keep the readback and all title
+    // signals behind one fence. Unrelated batches retain their overlap.
+    let readback = groups > 1
+        && crate::copyback::buffers::will_copy(lists.iter().flat_map(|&list| crate::list::host_lists_of(list)));
+    add(PLAN_US, planning.elapsed().as_micros() as u64);
+    if readback {
+        add(CUT_READBACK, 1);
+    }
+    if groups == 1 || readback {
         return false;
     }
     let _clear = Clear;
@@ -707,7 +716,7 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
          groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
          outside_steps_ms_per_submission={outside:.3} submissions={} plan_check_ms_per_frame={:.3} \
          later_groups_waited_for_flights={} unmatched={}; cut-offs: named_twice={} run={} title_write={} read_refresh={} \
-         read_fill={} read_host={} read_copy={} targets_missed={}; must be zero: order_violations={} \
+         read_fill={} read_host={} read_copy={} targets_missed={} readback={}; must be zero: order_violations={} \
          sent_with_unsent_dependency={}",
         name(mode()),
         d[CALLS],
@@ -733,6 +742,7 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         d[CUT_READ_HOST],
         d[CUT_READ_COPY],
         d[MISSED],
+        d[CUT_READBACK],
         d[ORDER_BAD],
         d[DEP_UNSENT],
     );

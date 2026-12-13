@@ -439,6 +439,42 @@ pub(crate) fn forget(resource: usize) {
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
 }
 
+/// Test the smaller set. Most render targets are never mapped by the CPU.
+fn intersects<K, W>(buffers: &HashMap<usize, K>, writes: &crate::host::FastMap<usize, W>) -> bool {
+    if buffers.len() < writes.len() {
+        buffers.keys().any(|id| writes.contains_key(id))
+    } else {
+        writes.keys().any(|id| buffers.contains_key(id))
+    }
+}
+
+/// Probe the same two sources as `written` without taking any pending copy.
+/// A split could expose an early group's signals to the title before the
+/// last group copies the exposure targets into their CPU buffers (#912).
+pub(crate) fn will_copy<'a>(mut runs: impl Iterator<Item = &'a HostList>) -> bool {
+    let kepts = kept();
+    !kepts.first.is_empty()
+        || (!kepts.by_resource.is_empty()
+            && runs.any(|run| run.with_texture_writes(|writes| intersects(&kepts.by_resource, writes))))
+}
+
+#[test]
+fn readback_matches_resource_identity_on_either_side_of_the_size_cutoff() {
+    let mut buffers = HashMap::from([(8, ()), (17, ())]);
+    let mut writes = crate::host::FastMap::default();
+    assert!(!intersects(&buffers, &writes));
+    for id in [1, 7, 18, 19] {
+        writes.insert(id, ());
+        assert!(!intersects(&buffers, &writes));
+    }
+    writes.insert(8, ());
+    assert!(intersects(&buffers, &writes));
+    buffers.extend((100..110).map(|id| (id, ())));
+    assert!(intersects(&buffers, &writes));
+    buffers.remove(&8);
+    assert!(!intersects(&buffers, &writes));
+}
+
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
@@ -450,13 +486,15 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
             return work;
         }
         for run in runs {
-            for (resource, copy) in run.wrote() {
-                if let Some(k) = kepts.by_resource.get(&resource)
-                    && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
-                {
-                    work.push((k.clone(), copy));
+            run.with_texture_writes(|writes| {
+                for (resource, copy) in writes {
+                    if let Some(k) = kepts.by_resource.get(resource)
+                        && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
+                    {
+                        work.push((k.clone(), copy.clone()));
+                    }
                 }
-            }
+            });
         }
         !kepts.first.is_empty()
     };
