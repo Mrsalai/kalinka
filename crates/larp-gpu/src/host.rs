@@ -15682,7 +15682,7 @@ impl Host {
                     }
                     return None;
                 };
-                Some((&**plane, viewed))
+                Some(crate::dlssfg::Plane::new(&**plane, viewed, of))
             })
             .collect();
         // The scene plane sets the presentation size. Overlay planes, including
@@ -15693,11 +15693,7 @@ impl Host {
             if !ONCE.swap(true, Ordering::Relaxed) {
                 tracing::debug!(
                     first = ?size,
-                    over = ?over.iter().map(|plane| {
-                        // SAFETY: the presented planes stay live through this call.
-                        let d = unsafe { plane.0.texture.GetDesc() };
-                        (d.Width, d.Height)
-                    }).collect::<Vec<_>>(),
+                    over = ?over.iter().map(|plane| plane.size()).collect::<Vec<_>>(),
                     frame,
                     "present: the title presents more than one plane; the later ones are blended over the first"
                 );
@@ -15825,7 +15821,7 @@ impl Host {
             crate::cardzones::layer(list, false, "layer: the present's copy");
             let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
             for plane in &over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+                let (there, from) = crate::barriers::bracket(plane.source, crate::barriers::ACCESS_SHADER_RESOURCE);
                 read.extend(there);
                 unread.extend(from);
             }
@@ -15877,7 +15873,7 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 for plane in &over {
-                    crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
+                    crate::planes::record(self, list, &back, size, format, &plane.source.texture, plane.viewed, true);
                 }
             }
             let capture = save_frame

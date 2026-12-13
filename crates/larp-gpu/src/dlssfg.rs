@@ -972,10 +972,8 @@ struct OwnList {
 struct Pictures {
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
-    over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
+    over: Vec<Plane<ID3D12Resource>>,
     made_for: (u32, u32, i32),
-    /// Width, height and format of each of the title's planes over it.
-    over_for: Vec<(u64, u32, i32)>,
 }
 
 /// What FSR's context is made for: one is made again when any of it
@@ -1247,8 +1245,8 @@ impl Presenting {
                     if !whole {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     }
-                    for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                    for plane in &pictures.over {
+                        crate::planes::record(host, list, &back, size, format, &plane.source, plane.viewed, true);
                     }
                 }
                 if crate::overlay::shown() {
@@ -1307,10 +1305,12 @@ impl Presenting {
     /// generated ones, and our copies for the planes `over` it.
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
-        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
-        {
+        // The presenter already queried the source descriptions. Compare
+        // in draw order without building two vectors on every cache hit.
+        if let Some(p) = self.pictures.as_ref().filter(|p| {
+            p.made_for == key && p.generated.len() == count && p.over.len() == over.len()
+                && p.over.iter().zip(over).all(|(copy, plane)| copy.matches(plane))
+        }) {
             return Some(p.clone());
         }
         let desc = D3D12_RESOURCE_DESC {
@@ -1326,18 +1326,13 @@ impl Presenting {
         };
         let kept = texture(&desc, PICTURE_REST)?;
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
-        // As the title's, less what only its own use needs: a copy is
-        // written by copies and read by the draw.
-        let over = over_descs
-            .into_iter()
-            .zip(over)
-            .map(|(mut desc, plane)| {
-                desc.Alignment = 0;
-                desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                Some((texture(&desc, OVER_REST)?, plane.1))
+        let over = over.iter()
+            .map(|plane| {
+                let source = texture(&plane.desc, OVER_REST)?;
+                Some(Plane { source, desc: plane.desc, viewed: plane.viewed })
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
+        let made = Arc::new(Pictures { kept, generated, over, made_for: key });
         if let Some(old) = self.pictures.replace(made.clone()) {
             self.retire(Box::new(old));
         }
@@ -1384,27 +1379,49 @@ fn make_feature(made: Made) -> Option<Feature> {
     Some(Feature { context, made_for: made })
 }
 
-/// A plane the title lays over its picture (a title texture's host copy)
-/// and the format it is read in.
-pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT);
+/// A plane over the picture, with its copy description and draw format.
+pub(crate) struct Plane<T> {
+    pub(crate) source: T,
+    pub(crate) viewed: DXGI_FORMAT,
+    desc: D3D12_RESOURCE_DESC,
+}
+
+impl<T> Plane<T> {
+    pub(crate) fn new(source: T, viewed: DXGI_FORMAT, mut desc: D3D12_RESOURCE_DESC) -> Self {
+        // Our copy is only written by copies and read by the draw.
+        desc.Alignment = 0;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        Self { source, viewed, desc }
+    }
+
+    fn matches<U>(&self, plane: &Plane<U>) -> bool {
+        self.viewed == plane.viewed && self.desc == plane.desc
+    }
+
+    pub(crate) fn size(&self) -> (u64, u32) {
+        (self.desc.Width, self.desc.Height)
+    }
+}
+
+pub(crate) type Over<'a> = Plane<&'a crate::resource::HostTexture>;
 
 /// The UI is sampled before the SDR-to-PQ conversion, which preserves
 /// opacity. A 10-bit *back buffer* is fine, but a 2-bit source alpha is
 /// too coarse. Streamline 2.14.16 also excludes FP16/scRGB presentation.
 fn ui_alpha_plane<T: Copy>(
-    over: &[(T, DXGI_FORMAT)],
+    over: &[Plane<T>],
     back: DXGI_FORMAT,
     panel: &mut Option<bool>,
     panel_shown: impl FnOnce() -> bool,
 ) -> Option<(T, DXGI_FORMAT)> {
-    let &[plane] = over else { return None };
+    let [plane] = over else { return None };
     let rgba8 = |f| matches!(f, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM);
-    if !rgba8(plane.1) || !(rgba8(back) || back == DXGI_FORMAT_R10G10B10A2_UNORM) {
+    if !rgba8(plane.viewed) || !(rgba8(back) || back == DXGI_FORMAT_R10G10B10A2_UNORM) {
         return None;
     }
     let visible = panel_shown();
     *panel = Some(visible);
-    (!visible).then_some(plane)
+    (!visible).then_some((plane.source, plane.viewed))
 }
 
 /// `generator` goes off at the title's next present ([`switch`]) and stays
@@ -1648,16 +1665,17 @@ pub(crate) fn present(
         unsafe {
             let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
             for plane in over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+                let (there, from) = crate::barriers::bracket(plane.source, crate::barriers::ACCESS_COPY_SOURCE);
                 read.extend(there);
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
             list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
+            for (copy, plane) in pictures.over.iter().zip(over) {
+                let ours = &copy.source;
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.CopyResource(ours, &plane.0.texture);
+                list.CopyResource(ours, &plane.source.texture);
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
             }
             crate::barriers::record_textures(list, &unread);
@@ -1667,7 +1685,7 @@ pub(crate) fn present(
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
             if let Some(feature) = &feature {
-                let to_write: Vec<_> = pictures
+                let to_write: smallvec::SmallVec<[_; 4]> = pictures
                     .generated
                     .iter()
                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
@@ -1695,7 +1713,7 @@ pub(crate) fn present(
                     forward,
                 };
                 failure = feature.context.generate(list, &frame).err();
-                let to_show: Vec<_> = pictures
+                let to_show: smallvec::SmallVec<[_; 4]> = pictures
                     .generated
                     .iter()
                     .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
@@ -1864,7 +1882,7 @@ fn streamline_frame(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
-    ui_plane: Option<Over>,
+    ui_plane: Option<(&crate::resource::HostTexture, DXGI_FORMAT)>,
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
@@ -2388,24 +2406,40 @@ mod tests {
     }
 
     #[test]
+    fn plane_reuse_requires_matching_copy_shape_and_draw_format() {
+        use super::*;
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let desc = D3D12_RESOURCE_DESC { Width: 256, Height: 128, MipLevels: 1, Format: format, ..Default::default() };
+        let old = Plane::new(1, format, desc);
+        assert!(old.matches(&Plane::new(2, format, D3D12_RESOURCE_DESC {
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, Alignment: 65536, ..desc
+        })));
+        assert!(!old.matches(&Plane::new(2, DXGI_FORMAT_B8G8R8A8_UNORM, desc)));
+        assert!(!old.matches(&Plane::new(2, format, D3D12_RESOURCE_DESC { MipLevels: 2, ..desc })));
+        assert!(!old.matches(&Plane::new(2, format, D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..desc })));
+    }
+
+    #[test]
     fn dlss_mask_requires_one_ui_plane_and_no_later_panel() {
         use super::ui_alpha_plane;
         use windows::Win32::Graphics::Dxgi::Common::*;
-        let plane = (57, DXGI_FORMAT_R8G8B8A8_UNORM);
+        let plane = || super::Plane::new(57, DXGI_FORMAT_R8G8B8A8_UNORM, Default::default());
         for back in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM] {
             let mut panel = None;
-            assert_eq!(ui_alpha_plane(&[plane], back, &mut panel, || false), Some(plane));
+            assert_eq!(ui_alpha_plane(&[plane()], back, &mut panel, || false), Some((57, DXGI_FORMAT_R8G8B8A8_UNORM)));
             assert_eq!(panel, Some(false));
-            assert_eq!(ui_alpha_plane(&[plane], back, &mut panel, || true), None);
+            assert_eq!(ui_alpha_plane(&[plane()], back, &mut panel, || true), None);
             assert_eq!(panel, Some(true));
         }
         let mut panel = None;
         let skip = || -> bool { panic!("ordinary composite should decide panel visibility later") };
         let back = DXGI_FORMAT_R8G8B8A8_UNORM;
         assert_eq!(ui_alpha_plane::<i32>(&[], back, &mut panel, skip), None);
-        assert_eq!(ui_alpha_plane(&[plane, plane], back, &mut panel, skip), None);
-        assert_eq!(ui_alpha_plane(&[(57, DXGI_FORMAT_R10G10B10A2_UNORM)], back, &mut panel, skip), None);
-        assert_eq!(ui_alpha_plane(&[plane], DXGI_FORMAT_R16G16B16A16_FLOAT, &mut panel, skip), None);
+        assert_eq!(ui_alpha_plane(&[plane(), plane()], back, &mut panel, skip), None);
+        let low_alpha = super::Plane::new(57, DXGI_FORMAT_R10G10B10A2_UNORM, Default::default());
+        assert_eq!(ui_alpha_plane(&[low_alpha], back, &mut panel, skip), None);
+        assert_eq!(ui_alpha_plane(&[plane()], DXGI_FORMAT_R16G16B16A16_FLOAT, &mut panel, skip), None);
         assert_eq!(panel, None);
     }
 
