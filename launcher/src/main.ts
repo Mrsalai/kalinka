@@ -1,4 +1,5 @@
-import { runtimePlan, vendor } from './runtimePlan'
+import { logTag } from './logLevel'
+import { nativeMfg, runtimePlan, vendor } from './runtimePlan'
 import { updateFrameMetrics } from './frameMetrics'
 import { renderMods, type ModChange, type ModList } from './mods'
 import { ShaderStats } from './shaderStats'
@@ -397,7 +398,7 @@ function dlssFgStackState(): {
   }
   const dlssReady = ok('dlss')
   const streamlineReady = ok('streamline')
-  const mfgReady = ok('mfg')
+  const mfgReady = nativeMfg(hardware) || ok('mfg')
   const missingIds: string[] = []
   if (!dlssReady) missingIds.push('dlss')
   if (!streamlineReady) missingIds.push('streamline')
@@ -1202,6 +1203,8 @@ function renderMfgBannerOnPlay(): string {
   const usingDlssFg = fgActive && genVal !== 'fsr' && genVal !== 'xess'
 
   if (!stack.checked) return ''
+
+  if (nativeMfg(hardware) && stack.streamlineReady) return ''
 
   if (stack.streamlineReady && stack.mfgReady) {
     const enabled = config.launch.useMfgUnlocker
@@ -2732,7 +2735,8 @@ function formatPlainLog(line: StoredLogLine): string {
 function createLogRowElement(line: StoredLogLine): HTMLDivElement {
   const row = document.createElement('div')
   row.className = 'log-row'
-  row.dataset.source = line.source
+  const tag = logTag(line)
+  row.dataset.source = line.source === 'stderr' && !tag.error ? 'stdout' : line.source
 
   const time = document.createElement('span')
   time.className = 'log-time'
@@ -2740,7 +2744,7 @@ function createLogRowElement(line: StoredLogLine): HTMLDivElement {
 
   const src = document.createElement('span')
   src.className = 'log-src'
-  src.textContent = line.source === 'stdout' ? 'OUT' : line.source === 'stderr' ? 'ERR' : 'SYS'
+  src.textContent = tag.label
 
   const msg = document.createElement('span')
   msg.className = 'log-msg'
@@ -3931,7 +3935,8 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'install-dlss-fg': {
       const stack = dlssFgStackState()
-      const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
+      const wanted = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
+      const toInstall = wanted.filter(id => id !== 'mfg' || !nativeMfg(hardware))
       await installRuntimeIds(toInstall)
       if (isNvidiaGpu()) {
         applyBestPreset()
