@@ -46,11 +46,15 @@ use larp_shader::emit::Strips;
 const FILE: &str = "warm-manifest-v1.bin";
 const WATER_FILE: &str = "warm-manifest-v1-water.bin";
 
-/// Keep the default path and one alternate for the water shader. This lets
-/// a player compare the two without replacing the other variant's index on
-/// every launch. The full identity and blob checks still apply to both.
-fn manifest_path(dir: &Path, water: bool) -> PathBuf {
-    dir.join(if water { WATER_FILE } else { FILE })
+/// Keep both original paths for default filtering. Bound the alternates
+/// to the four supported minimum levels per water mode (#1314, #1422).
+/// Each index still has to pass the full identity and blob checks.
+fn manifest_path(dir: &Path, water: bool, anisotropy: u32) -> PathBuf {
+    let file = if water { WATER_FILE } else { FILE };
+    match anisotropy {
+        2 | 4 | 8 | 16 => dir.join(format!("{}-af{anisotropy}.bin", file.trim_end_matches(".bin"))),
+        _ => dir.join(file),
+    }
 }
 
 const MAGIC: &[u8; 8] = b"VICMAN01";
@@ -283,7 +287,8 @@ pub(crate) fn load() {
     let began = std::time::Instant::now();
     let Some(identity) = identity_now(dir) else { return };
     let water = larp_shader::emit::water_resolve_enabled();
-    let path = manifest_path(dir, water);
+    let anisotropy = crate::sampler::anisotropy();
+    let path = manifest_path(dir, water, anisotropy);
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
@@ -305,12 +310,13 @@ pub(crate) fn load() {
         tracing::info!(
             entries = count,
             water,
+            anisotropy,
             ?mode,
             ms,
             "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
         );
     } else {
-        tracing::info!(file = found, water, ?mode, ms, "pipeline warm manifest: no entries");
+        tracing::info!(file = found, water, anisotropy, ?mode, ms, "pipeline warm manifest: no entries");
     }
 }
 
@@ -845,23 +851,43 @@ mod tests {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
         let dir = std::env::temp_dir().join(format!("larp-manifest-test-{}-{nonce}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = manifest_path(&dir, false);
+        let path = manifest_path(&dir, false, 0);
         assert_eq!(path, dir.join(FILE));
         write_whole(&path, &bytes).unwrap();
         write_whole(&path, &twice).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), twice);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
-        let alternate = manifest_path(&dir, true);
+        let alternate = manifest_path(&dir, true, 0);
+        assert_eq!(alternate, dir.join(WATER_FILE));
         let other = [8; IDENTITY];
         let water = encode(&other, vec![(name(3), name(6))]);
         write_whole(&alternate, &water).unwrap();
-        let read = |water| std::fs::read(manifest_path(&dir, water)).unwrap();
+        let read = |water| std::fs::read(manifest_path(&dir, water, 0)).unwrap();
         assert_eq!(decode(&read(true), &other).unwrap().get(&name(3)), Some(&name(6)));
         assert_eq!(decode(&read(true), &identity), None);
         assert_eq!(decode(&read(false), &identity).unwrap().get(&name(3)), Some(&name(9)));
         write_whole(&path, &bytes).unwrap();
         assert_eq!(read(true), water);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        for enabled in [false, true] {
+            assert_eq!(manifest_path(&dir, enabled, 3), manifest_path(&dir, enabled, 0));
+            for af in [2, 4, 8, 16] {
+                let id = [af as u8; IDENTITY];
+                let data = encode(&id, vec![(name(1), name(if enabled { 2 } else { 3 }))]);
+                write_whole(&manifest_path(&dir, enabled, af), &data).unwrap();
+            }
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 10);
+        for enabled in [true, false] {
+            for af in [16, 8, 4, 2] {
+                let data = std::fs::read(manifest_path(&dir, enabled, af)).unwrap();
+                let index = decode(&data, &[af as u8; IDENTITY]).unwrap();
+                assert_eq!(index.get(&name(1)), Some(&name(if enabled { 2 } else { 3 })));
+                assert!(decode(&data, &[0; IDENTITY]).is_none());
+            }
+        }
+        assert_eq!(read(false), bytes);
+        assert_eq!(read(true), water);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
