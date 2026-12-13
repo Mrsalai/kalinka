@@ -523,6 +523,49 @@ test('catalogs cover launcher controls, messages and runtime descriptions', asyn
   }
 })
 
+// main.rs reply() sends errors as format!("{error:#}"): every .context(...) becomes an "outer: inner" prefix.
+const sendsContextChain = () => assert.match(read('../src-tauri/src/main.rs'), /result\.map_err\(\|error\| format!\("\{error:#\}"\)\)/)
+
+test('Play: the missing shader-replace launch error is localized', async () => {
+  const literal = /"(Missing 'shader-replace' folder next to vodka\.exe \(\{\}\)\.[^"]*)"/.exec(read('../src-tauri/src/process.rs'))?.[1]
+  assert.ok(literal, 'process.rs no longer sends this message')
+  const message = literal.replace('{}', 'C:\\Games\\VODKA\\shader-replace')
+  const key = 'Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.'
+  for (const code of languages) {
+    await setLanguage(code, null)
+    assert.notEqual(backendText(message), message, code + ' shows the English backend text')
+    assert.equal(backendText(message), t(key), code)
+  }
+})
+
+test('Play: the first shader scan line is not shown as raw tool output', async () => {
+  const sent = /println!\("(containers\s+scanning for shaders)"\)/.exec(read('../../apps/larp/src/translate/prepare.rs'))?.[1]
+  assert.ok(sent, 'prepare.rs no longer prints this line')
+  // process.rs forwards every "containers " line of a shader run as the status message.
+  assert.match(read('../src-tauri/src/process.rs'), /lower\.starts_with\("containers "\)/)
+  for (const code of languages) {
+    await setLanguage(code, null)
+    assert.notEqual(backendText(sent), sent, code + ' shows the raw tool output')
+    assert.equal(backendText(sent), t('Scanning game shader archives (~1–2 min on first pass)…'), code)
+  }
+})
+
+test('Updater: a failed download is not shown as a download in progress', async () => {
+  sendsContextChain()
+  const contexts = [...read('../src-tauri/src/updater.rs').matchAll(/\.context\("(Downloading [^"]+)"\)/g)].map(match => match[1])
+  assert.deepEqual(contexts, ['Downloading SHA256SUMS.txt', 'Downloading vodka-win64.zip'])
+  const cause = 'error sending request for url (https://example.invalid/file)'
+  for (const code of languages) {
+    await setLanguage(code, null)
+    for (const context of contexts) {
+      const message = context + ': ' + cause
+      const shown = backendText(message)
+      assert.notEqual(shown, t('Downloading {0}', message.slice('Downloading '.length)), code + ' puts the error cause into the progress template: ' + shown)
+      assert.ok(shown.endsWith(cause), code + ': ' + shown)
+    }
+  }
+})
+
 test('key capture distinguishes numpad digits and respects layout letters', () => {
   const file = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
   const capture = file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'domKeyToToken')
@@ -534,4 +577,44 @@ test('key capture distinguishes numpad digits and respects layout letters', () =
     ['Digit8', '8', '8'], ['Digit2', 'é', '2'], ['KeyQ', 'a', 'A'], ['KeyA', 'Q', 'Q'],
     ['KeyW', 'ц', 'W'], ['NumpadEnter', 'Enter', 'Enter'],
   ]) assert.equal(token({ code, key }), expected, code)
+})
+
+// The updater's progress lines reach the update banner as English text over IPC.
+// Read them from the native source so a pattern here cannot drift from what is sent.
+function updaterProgress() {
+  const updater = read('../src-tauri/src/updater.rs')
+  const lines = [...updater.matchAll(/emit_progress\(\s*app,\s*"(\w+)",\s*(?:format!\(\s*)?"([^"]+)"/g)]
+    .map(([, stage, message]) => ({ stage, message }))
+  for (const stage of ['checking', 'downloading', 'verifying', 'installing', 'restarting']) {
+    assert.ok(lines.some(line => line.stage === stage), 'no ' + stage + ' line found in updater.rs')
+  }
+  return lines
+}
+
+test('every updater progress line is shown in the selected language', async () => {
+  const lines = updaterProgress()
+  const restart = lines.find(line => line.stage === 'restarting').message.replace('{}', '0.7.1')
+  for (const code of languages) {
+    await setLanguage(code, null)
+    for (const { message } of lines) {
+      const sent = message.replace('{}', '0.7.1')
+      assert.notEqual(backendText(sent), sent, code + ' shows the English line: ' + sent)
+    }
+    assert.equal(backendText(restart), t('Updated to v{0} — restarting VODKA…', '0.7.1'), code)
+  }
+  await setLanguage('en', null)
+})
+
+test('updater lines without a version are translated whole, never as a file name', async () => {
+  const fixed = updaterProgress().map(line => line.message).filter(message => !message.includes('{}'))
+  assert.ok(fixed.includes('Verifying SHA-256 checksum…'))
+  for (const code of languages) {
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    await setLanguage(code, null)
+    for (const message of fixed) {
+      assert.ok(catalog[message]?.trim(), code + ' has no translation for: ' + message)
+      assert.equal(backendText(message), catalog[message], code)
+    }
+  }
+  await setLanguage('en', null)
 })

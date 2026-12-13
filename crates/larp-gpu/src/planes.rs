@@ -271,6 +271,15 @@ pub(crate) fn record(
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
     let target = host.rtv(0, Some(back), None);
+    // Once a run, for bug reports about a soft or broken HUD.
+    // SAFETY: a live resource.
+    let from = unsafe { plane.GetDesc() };
+    if blend && (from.Width, from.Height) != (u64::from(size[0]), size[1]) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("present planes: a {}x{} plane over a {}x{} window", from.Width, from.Height, size[0], size[1]);
+        });
+    }
     // SAFETY: an open list; a slot of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {

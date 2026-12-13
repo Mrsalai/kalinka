@@ -2385,7 +2385,10 @@ fn host_texture(
             };
             let held = |t: &ID3D12Resource| match place {
                 crate::poolheap::Where::Placed(pool_heap, _) => crate::poolheap::hold(t, pool_heap),
-                crate::poolheap::Where::Tiled(pool_heap, tiles) => crate::poolheap::map(t, pool_heap, tiles),
+                // (Held too, so that `poolheap::pooled` knows the tiled ones.)
+                crate::poolheap::Where::Tiled(pool_heap, tiles) => {
+                    crate::poolheap::map(t, pool_heap, tiles) && crate::poolheap::hold(t, pool_heap)
+                }
             };
             match (made, texture.take()) {
                 (Ok(()), Some(t)) if held(&t) => {

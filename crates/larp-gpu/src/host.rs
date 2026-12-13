@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
+use windows::Win32::UI::Input::Ime::{HIMC, ImmAssociateContext};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
@@ -2240,6 +2241,8 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
                 coherent_views = larp_shader::emit::coherent_views_enabled(),
                 no_live_quads = larp_shader::emit::no_live_quads(),
                 kills_go_on = larp_shader::emit::kills_go_on_key().as_deref().unwrap_or("off"),
+                strict_fp = larp_shader::emit::amd_strict_fp(),
+                shader_opt = larp_shader::emit::shader_opt(),
                 "host device: AMD card, its workarounds are on"
             );
         }
@@ -2373,8 +2376,8 @@ fn mark_fields(dirty: &std::sync::atomic::AtomicU16, bits: u16) {
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
-    /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
-    /// (`crate::barriers`): cast once when the list is made.
+    /// Queried once at construction. Use this for Barrier and inherited
+    /// recording methods instead of querying earlier list versions again.
     pub(crate) list7: ID3D12GraphicsCommandList7,
     /// True when this host list is backed by a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
     /// allocator (`LARP_ASYNC_COMPUTE=1`).
@@ -13332,7 +13335,6 @@ impl HostList {
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -13342,9 +13344,6 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
@@ -13359,7 +13358,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            self.list7.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -16770,6 +16769,14 @@ pub fn window_input(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lp
     WINDOW_INPUT.get().and_then(|f| f(hwnd, message, wparam, lparam))
 }
 
+/// Turns the input method off for a game window, on the thread that made it.
+/// The title reads keys and no typed text, and an IME (Chinese, Japanese,
+/// Korean) otherwise takes Shift and the letters typed while it is held.
+pub fn disable_ime(hwnd: *mut std::ffi::c_void) {
+    // SAFETY: a null context detaches the input method from this window only.
+    let _ = unsafe { ImmAssociateContext(HWND(hwnd), HIMC::default()) };
+}
+
 /// A window of the given client size, owned by its own message thread.
 fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -17414,7 +17421,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
-        CreateWindowExW(
+        let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("larp"),
@@ -17427,7 +17434,9 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             None,
             Some(instance.into()),
             None,
-        )
+        )?;
+        disable_ime(hwnd.0);
+        Ok(hwnd)
     }
 }
 
@@ -18338,5 +18347,41 @@ mod removal_report_tests {
         assert!(text.contains("; command 3 (op 42 DispatchMesh): first"), "{text}");
         assert!(text.contains("; command 5 (op 42 DispatchMesh): second"), "{text}");
         assert!(!text.contains("command 7"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod ime_tests {
+    use super::*;
+    use windows::Win32::UI::Input::Ime::{ImmGetContext, ImmReleaseContext};
+
+    fn has_input_method(hwnd: HWND) -> bool {
+        // SAFETY: a live window of this thread; the context is released.
+        unsafe {
+            let context = ImmGetContext(hwnd);
+            let present = !context.is_invalid();
+            if present {
+                let _ = ImmReleaseContext(hwnd, context);
+            }
+            present
+        }
+    }
+
+    #[test]
+    fn a_game_window_has_no_input_method() {
+        // SAFETY: a hidden window of a system class, destroyed on this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 1, 1,
+                None, None, None, None,
+            )
+        }
+        .unwrap();
+        // Windows gives every new window the thread's default context.
+        assert!(has_input_method(hwnd));
+        disable_ime(hwnd.0);
+        assert!(!has_input_method(hwnd));
+        // SAFETY: as above.
+        unsafe { DestroyWindow(hwnd) }.unwrap();
     }
 }

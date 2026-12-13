@@ -1464,6 +1464,12 @@ fn title_use() -> (u64, u64) {
     unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) }
 }
 
+/// Hand-outs refused for the title's budget since the start: the part of [`pressure_sample`]'s count that
+/// raising the budget answers.
+pub(crate) fn budget_refusals() -> u64 {
+    REFUSED_FOR_BUDGET.load(Relaxed)
+}
+
 /// The streamed pool as the streaming pressure reads it: hand-outs refused
 /// since the start, and the title's pool use and budget in bytes. `None`
 /// before the arena is open (the title's counters are not known yet).
@@ -1517,6 +1523,18 @@ fn elastic_arm(arena: u64) {
     ELASTIC_MOST.store(own.max(arena), Relaxed);
 }
 
+/// Whether the budget still has somewhere to rise to: below the arena's size, with the card under its target.
+fn may_rise(budget: u64, most: u64, card: u64, room: u64, target: u64) -> bool {
+    budget < most && card.saturating_sub(room) + ELASTIC_STEP <= target
+}
+
+/// Whether refusals for the budget are still being answered by raising it (#962).
+pub(crate) fn elastic_can_grow(card: u64, room: u64, target: u64) -> bool {
+    ELASTIC_BASE.load(Relaxed) != 0
+        && ARENA[1].load(Relaxed) != 0
+        && may_rise(title_use().1, ELASTIC_MOST.load(Relaxed), card, room, target)
+}
+
 /// The elastic budget's next value: `budget` now, `base` and `most` its
 /// bounds, the pool's use `used`, refusals for the budget this frame,
 /// `calm` frames without any, and the card's use against its target, of it
@@ -1533,7 +1551,7 @@ fn elastic_next(
     room: u64,
     target: u64,
 ) -> u64 {
-    if refused > 0 && card.saturating_sub(room) + ELASTIC_STEP <= target && budget < most {
+    if refused > 0 && may_rise(budget, most, card, room, target) {
         return (budget + ELASTIC_STEP).min(most);
     }
     if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
@@ -1565,11 +1583,19 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64) -> Option<u64> {
     if next == budget {
         return None;
     }
-    let l = Locked::take();
+    apply_elastic_step(&Locked::take(), budget, next)
+}
+
+// The first read was only a hint. A map may have taken the space we
+// intended to return while we waited for the title lock. In that case
+// defer this cut until a later frame.
+fn apply_elastic_step(l: &Locked, budget: u64, next: u64) -> Option<u64> {
+    if l.budget() != budget || (next < budget && l.used() > next) {
+        return None;
+    }
     // SAFETY: the title's pool budget, eight bytes in its image, written
     // under its lock as its pager reads it.
     unsafe { (l.0.budget as *mut u64).write_volatile(next) };
-    drop(l);
     Some(next)
 }
 
@@ -1638,7 +1664,7 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
 
-    fn with_map_pool(budget: u64, pages: u32, test: impl FnOnce(&Locked, &mut State)) {
+    fn with_map_pool(mut budget: u64, pages: u32, test: impl FnOnce(&Locked, &mut State)) {
         use windows_sys::Win32::System::Memory::{
             MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -1662,7 +1688,7 @@ mod tests {
             lock_fn: 0,
             unlock_fn: unlock as *const () as usize,
             used: (&raw mut used) as usize,
-            budget: (&raw const budget) as usize,
+            budget: (&raw mut budget) as usize,
             starved: (&raw mut starved) as usize,
             peak: (&raw mut peak) as usize,
             categories: 0,
@@ -1682,6 +1708,33 @@ mod tests {
             map[4 + 3 * i] = size;
         }
         map
+    }
+
+    #[test]
+    fn refusals_are_a_shortage_only_where_the_budget_cannot_rise() {
+        const GIB: u64 = 1 << 30;
+        assert!(may_rise(4 * GIB, 8 * GIB, 12 * GIB, 0, 22 * GIB));
+        assert!(!may_rise(8 * GIB, 8 * GIB, 12 * GIB, 0, 22 * GIB), "at the arena's size");
+        assert!(!may_rise(4 * GIB, 8 * GIB, 22 * GIB, 0, 22 * GIB), "the card is full");
+    }
+
+    #[test]
+    fn elastic_cut_checks_live_use_and_budget_under_lock() {
+        let step = ELASTIC_STEP;
+        with_map_pool(4 * step, 4, |t, _| {
+            let next = elastic_next(4 * step, step, 5 * step, 2 * step, 0, ELASTIC_CALM, 0, 0, 5 * step);
+            assert_eq!(next, 3 * step);
+            // A new allocation lands after the frame's unlocked snapshot.
+            t.set_used(next + PAGE as u64);
+            assert_eq!(apply_elastic_step(t, 4 * step, next), None);
+            assert_eq!(t.budget(), 4 * step);
+            t.set_used(next);
+            assert_eq!(apply_elastic_step(t, 4 * step, next), Some(next));
+            assert_eq!(apply_elastic_step(t, 4 * step, 5 * step), None);
+            assert_eq!(t.budget(), next);
+            assert_eq!(apply_elastic_step(t, next, 4 * step), Some(4 * step));
+            t.set_used(0); // Release the simulated allocation.
+        });
     }
 
     #[test]

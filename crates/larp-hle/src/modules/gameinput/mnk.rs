@@ -107,6 +107,14 @@ impl MouseButtons {
     fn clear(&self) {
         self.bits.store(0, Relaxed);
     }
+
+    /// Lets go of buttons the system no longer reports down. The window only
+    /// sees a button-up inside its client area or while it routes the mouse
+    /// itself, so a release it missed would hold the button (and the trigger
+    /// bound to it) until restart. A press still unread keeps its tap bits.
+    fn release_unheld(&self, physical: u32) {
+        self.bits.fetch_and(!(0xff & !physical), Relaxed);
+    }
 }
 
 pub(crate) fn take_aim_presses() -> u32 {
@@ -444,6 +452,8 @@ KeyboardDriving = 1
 VehicleAutoCenter = auto
 NativeActions = 1
 WheelWeaponSwitch = 1
+# 0 sends the keys as bound instead of following the title's controller layout.
+AutoPadLayout = 1
 Headlights = H
 QuickThrow = G
 SwitchShoulder = X
@@ -536,6 +546,8 @@ struct Bindings {
     aim: AimSettings,
     vehicle: VehicleSettings,
     native_actions: NativeActionSettings,
+    /// Follow the title's controller layout on foot and in vehicles (#1202).
+    auto_pad_layout: bool,
     prompts: PromptMode,
     /// 1-button Focus / Special (`LS + RS` simultaneously; default CapsLock).
     focus: Vec<u8>,
@@ -869,6 +881,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         aim: AimSettings::default(),
         vehicle: VehicleSettings::default(),
         native_actions: NativeActionSettings::default(),
+        auto_pad_layout: true,
         prompts: PromptMode::default(),
         focus: vec![0x14],
         handbrake: 0x20,
@@ -938,6 +951,10 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         }
         if out.eq_ignore_ascii_case("NativeActions") || out.eq_ignore_ascii_case("native_actions") {
             b.native_actions.enabled = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("AutoPadLayout") {
+            b.auto_pad_layout = flag(input).ok_or_else(err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("WheelWeaponSwitch") || out.eq_ignore_ascii_case("wheel_weapon_switch") {
@@ -1494,17 +1511,10 @@ fn bound_keys_of(b: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         )
     };
     let axis = |idx: usize| -> Vec<u8> { dedup(b.axes[idx].clone()) };
-    let a_keys = if !b.sprint.is_empty() && matches!(b.sprint_mode, SprintMode::TapA | SprintMode::HoldA) {
-        let mut combined = b.sprint.clone();
-        combined.extend(btn(A));
-        dedup(combined)
-    } else {
-        btn(A)
-    };
     vec![
         (C::Menu, btn(MENU)),
         (C::View, btn(VIEW)),
-        (C::A, a_keys),
+        (C::A, btn(A)),
         (C::B, btn(B)),
         (C::X, btn(X)),
         (C::Y, btn(Y)),
@@ -2028,7 +2038,7 @@ fn eval_pad(
         .buttons
         .iter()
         .filter(|&&(vk, bit)| {
-            !(driving && lean_key(vk))
+            !(driving && !radial_wheel && lean_key(vk))
                 && !(horn_active && vk == b.horn)
                 && !(handbrake_active && vk == b.handbrake)
                 && !(yaw_left_vk != 0 && vk == yaw_left_vk)
@@ -2257,6 +2267,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     FOCUS_CLICK.fetch_and(physical, Relaxed);
     SWALLOWED.fetch_and(physical, Relaxed);
     let swallowed = ignored_buttons() & physical;
+    LATCHED.release_unheld(physical);
     let mouse_buttons = physical | LATCHED.take(PAD_PRESS, super::now());
     let ui_pad = super::menumouse::pad(ui, physical);
     let now = Instant::now();
@@ -2380,6 +2391,9 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
         gameplay_controls.sprint_tap_release = sprint_tap_release && !unlocked && !positional_stick;
     } else if in_world && driving && !radial_wheel && !quick_nav && !any_cinematic {
         gameplay_controls.layout = crate::native_actions::pad_layout(seat);
+    }
+    if !b.auto_pad_layout {
+        gameplay_controls.layout = PadLayout::default();
     }
     // Select pre-rendered keyboard labels for these routes. Menus, the
     // quick-nav overlay, aircraft, F5 and physical pads retain their own icons.
@@ -2691,8 +2705,13 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     if ui != UiMode::None {
         match message {
             wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
-                // SAFETY: plain Win32 calls on the window's thread; a system cursor.
-                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+                // One pointer on the map: its ring, not the Windows arrow with it (beside the map's interface the
+                // arrow stays).
+                let ring_only = ui == UiMode::Map && super::menumouse::pointer_on_map(hwnd);
+                // SAFETY: plain Win32 calls on the window's thread; a system cursor or none.
+                unsafe {
+                    wm::SetCursor(if ring_only { std::ptr::null_mut() } else { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) })
+                };
                 return Some(1);
             }
             wm::WM_KILLFOCUS => forget_buttons(),
@@ -3289,6 +3308,22 @@ mod tests {
         }
         buttons.note(2, false, 1);
         assert_eq!(buttons.take(PAD_PRESS, 2), 0);
+    }
+
+    #[test]
+    fn a_release_the_window_missed_does_not_hold_the_button() {
+        let buttons = MouseButtons::default();
+        buttons.note(2, true, 0);
+        buttons.release_unheld(0);
+        // The press itself is still delivered once, as a tap.
+        assert_eq!(buttons.take(PAD_PRESS, 1), 1 << 2);
+        assert_eq!(buttons.take(PAD_PRESS, 2), 0);
+        buttons.note(2, true, 3);
+        buttons.release_unheld(1 << 2);
+        assert_eq!(buttons.take(PAD_PRESS, 4), 1 << 2);
+        assert_eq!(buttons.take(PAD_PRESS, 5), 1 << 2);
+        buttons.release_unheld(0);
+        assert_eq!(buttons.take(PAD_PRESS, 6), 0);
     }
 
     #[test]
@@ -3894,6 +3929,16 @@ mod tests {
     }
 
     #[test]
+    fn shift_and_ctrl_press_their_buttons_in_the_radio_wheel_while_driving() {
+        let b = stock_bindings();
+        for (vk, bit) in [(0xA0, A), (0xA2, LEFT_STICK)] {
+            let keys = [ks(vk)];
+            let pad = eval_pad(&b, |k| key_held(&keys, k), &keys, Seat::Driver, false, true, UiMode::None, PadState::default(), 0, [0.0; 2], GameplayControls::default());
+            assert_eq!(pad.buttons & bit, bit, "{vk:#x} in the radio wheel");
+        }
+    }
+
+    #[test]
     fn a_click_that_brings_the_window_to_the_front_presses_nothing() {
         // `WM_MOUSEACTIVATE`'s lParam: the hit test, then the mouse message.
         let activate = |hit: u32, mouse: u32| ((mouse as isize) << 16) | hit as isize;
@@ -4187,12 +4232,12 @@ mod tests {
         assert_eq!(keys_of(C::Right), vec![b'E', 39]);
         assert!(keys_of(C::RightStickUp).is_empty());
 
-        // Dedicated Sprint key in tap/holda mode also surfaces Shift on A prompts; click/hold (LS) does not.
+        // Menus share the A cap, so a dedicated Sprint key never takes it over.
         let tap_sprint = parse("Sprint = Shift\nSprintMode = tap\nA = Enter\n").expect("tap sprint parses");
         let tap_bound = bound_keys_of(&tap_sprint);
         assert_eq!(
             tap_bound.iter().find(|(k, _)| *k == C::A).map(|(_, v)| v.clone()).unwrap_or_default(),
-            vec![16, 13]
+            vec![13]
         );
         let click_sprint = parse("Sprint = Shift\nSprintMode = click\nA = Enter\n").expect("click sprint parses");
         assert_eq!(
@@ -4362,6 +4407,9 @@ mod tests {
         assert_eq!(walk_x.buttons & X, X);
 
         // When NativeActions = 0, aiming + X keeps Xbox X untouched.
+        assert!(parse("").unwrap().auto_pad_layout);
+        assert!(!parse("AutoPadLayout = 0").unwrap().auto_pad_layout);
+        assert!(parse("AutoPadLayout = maybe").is_err());
         let off = parse("NativeActions = 0\nWheelWeaponSwitch = 0\nLT = Mouse2\nX = Space, X\n")
             .expect("native actions off parses");
         assert!(!off.native_actions.enabled);

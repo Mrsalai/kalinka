@@ -15,13 +15,13 @@
 //! screen effects left out (`crate::shader_cache::postfx_asked`), the
 //! shader replacements, the static samplers' places (`super::samplers`), the
 //! host's D3D12 runtime and the environment's switches. The file holds a hash
-//! of all of them ([`Parts`]); a file of another identity is not read, and the
-//! next save writes it anew. A name with this run's own sampler places is never
+//! of all of them ([`Parts`]); each identity has its own file.
+//! A name with this run's own sampler places is never
 //! kept ([`note`]). A pipeline passed over by the manifest still has its blob
 //! checked on disk (`super::blobs::on_disk`), so a missing or deleted blob is
 //! made as before.
 //!
-//! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
+//! Each `warm-manifest-v1-<identity>.bin` beside the blobs holds [`MAGIC`], the
 //! identity (32 bytes), then records of 32 bytes: the title pipeline's key
 //! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
 //! record is ignored; of two records of one key the later wins. It is written
@@ -43,7 +43,7 @@ use std::sync::{Mutex, OnceLock};
 
 use larp_shader::emit::Strips;
 
-const FILE: &str = "warm-manifest-v1.bin";
+const LEGACY_FILE: &str = "warm-manifest-v1.bin";
 const MAGIC: &[u8; 8] = b"VICMAN01";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
@@ -59,6 +59,10 @@ const RUNTIME_ONLY: &[&str] = &[
     // Profile storage is independent of pipeline descriptions. The actual
     // post-processing settings are hashed separately in identity_now.
     "LARP_DATA_DIR",
+    // Native mod discovery and input routing do not describe host pipelines.
+    "LARP_MODS_DIR",
+    "LARP_NO_MODS",
+    "LARP_MNK",
     "LARP_UPLOAD_ARENA_SHARED",
     "LARP_UPLOAD_ARENA_AHEAD",
     "LARP_HEAP_GROW_ONE",
@@ -86,6 +90,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB",
     "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
+    // Resource placement and which thread records the same command lists.
+    "LARP_ALIAS_SHARE", "LARP_SHADOW_SLABS", "LARP_DEFER_LISTS",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
     "LARP_KEPT_MIPS_MB",
@@ -149,6 +155,28 @@ const RUNTIME_ONLY: &[&str] = &[
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
+/// Nor do these folders and files, which say where larp keeps or finds
+/// things outside the title's pipelines: its data, its cache (the blobs'
+/// folder is in the identity as the folder itself), captures, the input
+/// script, the mouse and keyboard bindings, and the upscaler, frame
+/// generation and pad libraries. The launcher sets most of them to folders
+/// of its install, so a change to one of them threw the manifest away. Not
+/// `LARP_SHADER_REPLACE`, whose replacements a description is made from,
+/// nor `LARP_GAME_DIR`, the title itself, nor `LARP_MFG_UNLOCKER`, a DLL
+/// loaded into the process. From larp #3899.
+const PLACES: [&str; 11] = [
+    "LARP_DATA_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_CAPTURE",
+    "LARP_INPUT_SCRIPT",
+    "LARP_MNK_BINDINGS",
+    "LARP_DLSS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_XESS_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_SDL_PATH",
+    "LARP_DLSS_INT8_DIR",
+];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,33 +282,39 @@ pub(crate) fn load() {
     };
     let began = std::time::Instant::now();
     let Some(identity) = identity_now(dir) else { return };
-    let path = dir.join(FILE);
-    let (entries, found) = match std::fs::read(&path) {
-        Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
+    let path = manifest_path(dir, &identity);
+    let (entries, source) = match read_manifest(&path, &identity) {
+        Ok(Some(entries)) => (entries, "scoped"),
+        Ok(None) => match read_manifest(&dir.join(LEGACY_FILE), &identity) {
+            Ok(Some(entries)) => (entries, "legacy"),
+            Ok(None) => (Entries::new(), "missing"),
+            Err(error) => (Entries::new(), error),
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
-        Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
-            (Entries::new(), "unreadable")
-        }
+        Err(error) => (Entries::new(), error),
     };
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: source == "legacy" }) };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
     let ms = began.elapsed().as_millis() as u64;
-    if count > 0 {
-        tracing::info!(
-            entries = count,
-            ?mode,
-            ms,
-            "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
-        );
-    } else {
-        tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+    tracing::info!(entries = count, source, ?mode, ms, "pipeline warm manifest: checked");
+}
+
+fn manifest_path(dir: &Path, identity: &[u8; IDENTITY]) -> PathBuf {
+    let hex = blake3::Hash::from_bytes(*identity).to_hex();
+    dir.join(format!("warm-manifest-v1-{hex}.bin"))
+}
+
+fn read_manifest(path: &Path, identity: &[u8; IDENTITY]) -> Result<Option<Entries>, &'static str> {
+    match std::fs::read(path) {
+        Ok(bytes) if !bytes.starts_with(MAGIC) || bytes.len() < HEADER => Err("invalid header"),
+        Ok(bytes) => decode(&bytes, identity).map(Some).ok_or("different identity"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "pipeline warm manifest: could not read");
+            Err("unreadable")
+        }
     }
 }
 
@@ -352,6 +386,11 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
     false
 }
 
+/// Whether the writer needs to checkpoint mappings even with no new blobs.
+pub(super) fn waiting() -> bool {
+    MANIFEST.get().is_some_and(|loaded| state(loaded).dirty)
+}
+
 /// Writes the manifest if it changed (`blobs::save_created`): the number of
 /// entries written, `None` without a manifest or a change. A failed write
 /// is tried again at the next save.
@@ -420,7 +459,7 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -637,6 +676,7 @@ fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
+        && !PLACES.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
 
@@ -738,7 +778,8 @@ mod tests {
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_SUBRENDER_WORKERS",
             "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB",
-            "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
+            "LARP_DATA_DIR", "LARP_MODS_DIR", "LARP_NO_MODS", "LARP_MNK", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
+            "LARP_ALIAS_SHARE", "LARP_SHADOW_SLABS", "LARP_DEFER_LISTS",
             "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
             "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
@@ -763,6 +804,105 @@ mod tests {
         }
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+        }
+        for place in PLACES {
+            assert!(!affects_blobs(OsStr::new(place)), "{place}");
+            assert!(
+                !larp_shader::SWITCHES.contains(&place),
+                "{place} is a translation switch"
+            );
+        }
+    }
+
+    /// The identity of [`parts`] with `vars` beside its own variable, taken
+    /// through [`blob_env`] as a run's environment is.
+    fn identity_with(vars: &[(&str, &str)]) -> [u8; IDENTITY] {
+        let mut p = parts();
+        p.env = blob_env(
+            [("LARP_X", "1")]
+                .iter()
+                .chain(vars)
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        );
+        p.identity()
+    }
+
+    /// The launcher's toggles that only change presenting, the overlay,
+    /// input or the store keep the manifest: "Allow tearing" off once
+    /// described every pipeline again.
+    #[test]
+    fn launcher_toggles_keep_the_warm_manifest() {
+        let base = identity_with(&[]);
+        let bytes = encode(&base, vec![(name(1), name(2))]);
+        let toggles = [
+            ("LARP_NO_TEARING", "1"),
+            ("LARP_PERF_OVERLAY", "mini"),
+            ("LARP_OVERLAY_THEME", "accent=#ff0000"),
+            ("LARP_DS_TRIGGERS", "0"),
+            ("LARP_DS_TRIGGER_STRENGTH", "weak"),
+            ("LARP_DS_HAPTICS", "0"),
+            ("LARP_DS_LIGHTBAR", "255,0,0"),
+            ("LARP_DSTORAGE_CACHE_GB", "64"),
+            ("LARP_DLSS_PRESET", "J"),
+            ("LARP_OWNED", "9NBLGGH4R315"),
+        ];
+        let changed: Vec<&str> = toggles
+            .iter()
+            .filter(|&&(key, value)| {
+                let entries = decode(&bytes, &identity_with(&[(key, value)]));
+                entries.and_then(|e| e.get(&name(1)).copied()) != Some(name(2))
+            })
+            .map(|&(key, _)| key)
+            .collect();
+        assert!(
+            changed.is_empty(),
+            "these changed the identity: {changed:?}"
+        );
+        assert_eq!(identity_with(&toggles), base, "all of them at once");
+    }
+
+    /// Where larp keeps its data, captures and input files, and where it
+    /// finds the upscaler, frame generation and pad libraries, change no
+    /// description (after larp #3899).
+    #[test]
+    fn moving_larps_own_folders_keeps_the_warm_manifest() {
+        let base = identity_with(&[]);
+        let moved = identity_with(&[
+            ("LARP_DATA_DIR", "D:\\runs\\a\\data"),
+            ("LARP_CACHE_DIR", "D:\\runs\\a\\cache"),
+            ("LARP_CAPTURE", "\"D:\\runs\\a\\cap\""),
+            ("LARP_INPUT_SCRIPT", "D:\\runs\\a\\pad.txt"),
+            ("LARP_MNK_BINDINGS", "D:\\runs\\a\\bindings.ini"),
+            ("LARP_DLSS_PATH", "D:\\dlss"),
+            ("LARP_FSR_PATH", "D:\\fsr"),
+            ("LARP_XESS_PATH", "D:\\xess"),
+            ("LARP_STREAMLINE_DIR", "D:\\sl"),
+            ("LARP_SDL_PATH", "D:\\sdl"),
+            ("LARP_DLSS_INT8_DIR", "D:\\int8"),
+        ]);
+        assert_eq!(moved, base);
+    }
+
+    /// What does change a description still changes the identity, and only
+    /// whole names are left out.
+    #[test]
+    fn description_inputs_still_change_the_identity() {
+        let base = identity_with(&[]);
+        for (key, value) in [
+            ("LARP_RESOLUTION", "2560x1600"),
+            ("LARP_ULTRAWIDE", "1"),
+            ("LARP_SHADER_REPLACE", "D:\\r"),
+            ("LARP_GAME_DIR", "D:\\title"),
+            ("LARP_MIP_BIAS", "auto"),
+            ("LARP_MFG_UNLOCKER", "D:\\mfg.dll"),
+            ("LARP_NO_TEARINGX", "1"),
+            ("LARP_CAPTURE_WORLD", "1"),
+        ] {
+            assert_ne!(
+                identity_with(&[(key, value)]),
+                base,
+                "{key} left the identity"
+            );
         }
     }
 
@@ -799,11 +939,20 @@ mod tests {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
         let dir = std::env::temp_dir().join(format!("larp-manifest-test-{}-{nonce}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(FILE);
+        let path = manifest_path(&dir, &identity);
         write_whole(&path, &bytes).unwrap();
         write_whole(&path, &twice).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), twice);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
+
+        let other_identity = [8; IDENTITY];
+        let other_path = manifest_path(&dir, &other_identity);
+        let other_entries = vec![(name(6), name(7))];
+        write_whole(&other_path, &encode(&other_identity, other_entries.clone())).unwrap();
+        assert_eq!(read_manifest(&path, &identity).unwrap().unwrap().get(&name(3)), Some(&name(9)));
+        assert_eq!(read_manifest(&other_path, &other_identity), Ok(Some(other_entries.into_iter().collect())));
+        assert_eq!(read_manifest(&other_path, &identity), Err("different identity"));
+        assert!(read_manifest(&dir.join(LEGACY_FILE), &identity).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -15,8 +15,11 @@ Use DLSSRR and DLSSINT8 to install the optional DLSS runtimes.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [string]$Destination = (Join-Path $PSScriptRoot '..'),
-    [ValidateSet('D3D12', 'DLSS', 'DLSSRR', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3')]
+    [string]$Destination,
+    [ArgumentCompleter({
+        param($command, $parameter, $word)
+        'D3D12', 'DLSS', 'DLSSRR', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3' -like "$word*"
+    })]
     [string[]]$Components = @('D3D12', 'DLSS', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3'),
     [switch]$Help
 )
@@ -27,6 +30,9 @@ if ($Help) {
     Get-Help $PSCommandPath -Detailed
     return
 }
+
+# Windows PowerShell leaves $PSScriptRoot empty in parameter defaults under -File.
+if (-not $Destination) { $Destination = Join-Path $PSScriptRoot '..' }
 
 function New-RuntimeFile {
     param([string]$Name, [string]$Sha256, [string]$Source = $Name)
@@ -153,7 +159,15 @@ function Get-VerificationError {
     param([string]$Path, [string]$Sha256, [string]$Signer)
 
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'file is missing' }
-    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash
+    # Not Get-FileHash: Windows PowerShell can lose it when PowerShell 7 modules are on PSModulePath.
+    $stream = [IO.File]::OpenRead($Path)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $actual = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+    } finally {
+        $sha.Dispose()
+        $stream.Dispose()
+    }
     if ($actual -ne $Sha256) { return "SHA-256 is $actual, expected $Sha256" }
     if ($Signer -and [IO.Path]::GetExtension($Path) -eq '.dll') {
         $signature = Get-AuthenticodeSignature -LiteralPath $Path
@@ -175,12 +189,21 @@ function Save-UpstreamFile {
     }
 }
 
+# -File passes "D3D12,SDL3" as one string, so split the list here and check the names after.
+$Components = @($Components -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$unknown = @($Components | Where-Object { -not $runtimes.ContainsKey($_) })
+if ($unknown) {
+    throw "Unknown component '$($unknown -join "', '")'. Choose from: $(($runtimes.Keys | Sort-Object) -join ', ')."
+}
+
 $Destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
 # PATH can hold more than one curl.exe (Windows' own and Git's): take the first.
 $curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $previousTls = [Net.ServicePointManager]::SecurityProtocol
 try {
     [Net.ServicePointManager]::SecurityProtocol = $previousTls -bor [Net.SecurityProtocolType]::Tls12
+    # Load the signature cmdlets from this PowerShell, not whichever copy PSModulePath lists first.
+    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1')
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     foreach ($component in ($Components | Select-Object -Unique)) {
         $runtime = $runtimes[$component]

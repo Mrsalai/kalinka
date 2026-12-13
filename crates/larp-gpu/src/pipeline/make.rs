@@ -276,6 +276,10 @@ fn preload_allowed_for(tier: u8) -> bool {
     allowed
 }
 
+/// What the workers are making now, named when memory runs low: a compile
+/// that takes all of it is one of these (#1079).
+static COMPILING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -1607,6 +1611,7 @@ fn progress() {
                         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
                         "pipelines: startup queue drained, switching to steady workers"
                     );
+                    super::blobs::report_startup_cache();
                     super::shed_dxil();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
@@ -1783,6 +1788,7 @@ impl Queue {
                         avail_commit_mb = commit >> 20,
                         avail_phys_mb = phys >> 20,
                         workers = next.slots(usize::MAX),
+                        compiling = ?*COMPILING.lock().unwrap_or_else(|e| e.into_inner()),
                         "host pipeline workers: low Windows memory headroom, throttling bulk compile"
                     );
                 }
@@ -2558,7 +2564,15 @@ fn workers() -> bool {
 fn worker_makes(p: &Pending, asked: Instant, make: impl FnOnce(&Pending)) {
     let began = Instant::now();
     BUSY.fetch_add(1, Ordering::Relaxed);
+    let name = p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join("+");
+    COMPILING.lock().unwrap_or_else(|e| e.into_inner()).push(name.clone());
     p.make_with(make);
+    {
+        let mut compiling = COMPILING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = compiling.iter().position(|n| *n == name) {
+            compiling.swap_remove(at);
+        }
+    }
     BUSY.fetch_sub(1, Ordering::Relaxed);
     let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
     WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);

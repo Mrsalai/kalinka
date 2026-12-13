@@ -126,8 +126,9 @@ pub(super) struct Menu {
     held: u32,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// Closed, and the title gets nothing until all is let go.
-    swallow: bool,
+    /// Set as it closes: the title gets nothing while anything is still held,
+    /// and not past this time (#1078).
+    swallow: Option<Instant>,
     /// A line for the next panel (status / feedback note).
     note: Option<String>,
 }
@@ -136,7 +137,7 @@ pub(super) struct Menu {
 /// at the launch alone.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch() && !s.opts[i].def.ini_only())
+        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch())
         .collect()
 }
 
@@ -264,16 +265,18 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             close(s);
         } else {
             s.menu.open = true;
-            s.menu.swallow = false;
+            s.menu.swallow = None;
             show(s);
         }
         return true;
     }
     if !s.menu.open {
-        if s.menu.swallow && anything {
+        if still_held(s.menu.swallow, anything, Instant::now()) {
             return true;
         }
-        s.menu.swallow = false;
+        if s.menu.swallow.take().is_some() && anything {
+            tracing::info!(virtual_keys = ?raw_vks, "settings menu: something is still held after it closed; the title gets the input back");
+        }
         return false;
     }
     let now = Instant::now();
@@ -301,6 +304,14 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     true
 }
 
+/// How long the input stays with the closed menu waiting for a release. One
+/// key that always reads as down would otherwise keep it for good.
+const RELEASE_WAIT: Duration = Duration::from_secs(2);
+
+fn still_held(until: Option<Instant>, anything: bool, now: Instant) -> bool {
+    anything && until.is_some_and(|until| now < until)
+}
+
 fn close(s: &mut State) {
     fov::cancel(s);
     s.menu.slider = None;
@@ -311,7 +322,7 @@ fn close(s: &mut State) {
     s.menu.rebind_swallow = false;
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.swallow = true;
+    s.menu.swallow = Some(Instant::now() + RELEASE_WAIT);
     overlay::hide();
 }
 
@@ -1092,6 +1103,16 @@ mod tests {
         }
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn a_key_that_never_reads_released_gets_the_input_back() {
+        let now = Instant::now();
+        let until = Some(now + RELEASE_WAIT);
+        assert!(still_held(until, true, now));
+        assert!(!still_held(until, false, now));
+        assert!(!still_held(until, true, now + RELEASE_WAIT));
+        assert!(!still_held(None, true, now));
     }
 
     /// The screen effects' help texts carry their warnings: each is shown whole in the

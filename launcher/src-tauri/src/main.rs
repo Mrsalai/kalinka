@@ -141,9 +141,10 @@ fn load_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
     game_dir: PathBuf,
+    data_dir: PathBuf,
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = state.settings_io.lock().unwrap();
-    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
+    let target = bindings::resolve_path(&bindings_path, &game_dir, &data_dir, &state.base);
     reply(bindings::load(&target))
 }
 
@@ -152,11 +153,13 @@ fn save_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
     game_dir: PathBuf,
+    data_dir: PathBuf,
     bindings: bindings::Bindings,
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = settings_write(&state.settings_io)?;
-    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
-    reply(bindings::save(&target, bindings))
+    reply(bindings::write_resolved(&bindings_path, &game_dir, &data_dir, &state.base, |path| {
+        bindings::save(path, bindings.clone())
+    }))
 }
 
 #[tauri::command]
@@ -164,10 +167,10 @@ fn reset_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
     game_dir: PathBuf,
+    data_dir: PathBuf,
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = settings_write(&state.settings_io)?;
-    let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
-    reply(bindings::reset(&target))
+    reply(bindings::write_resolved(&bindings_path, &game_dir, &data_dir, &state.base, bindings::reset))
 }
 
 #[tauri::command]
@@ -485,6 +488,9 @@ fn webview_guidance_only_appears_when_runtime_detection_fails() {
     assert!(!other.contains("WebView2"));
 }
 
+/// Present in the launcher's folder while its window was last closed maximized (#1150).
+const MAXIMIZED_MARK: &str = "window-maximized";
+
 fn main() {
     std::hint::black_box(BUILD_ID);
     tauri::Builder::default()
@@ -505,6 +511,7 @@ fn main() {
             };
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
+            let maximized = base.join(MAXIMIZED_MARK).is_file();
             app.manage(Launcher {
                 base,
                 operations: Arc::default(),
@@ -519,7 +526,10 @@ fn main() {
             if let Err(error) = &result {
                 show_window_error(error);
             }
-            result?;
+            let window = result?;
+            if maximized {
+                let _ = window.maximize();
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -528,7 +538,15 @@ fn main() {
                     api.prevent_close();
                     return;
                 }
-                let _ = window.state::<Launcher>().runner.stop();
+                let launcher = window.state::<Launcher>();
+                let mark = launcher.base.join(MAXIMIZED_MARK);
+                // Not worth holding up the close: a failure only forgets the window size.
+                let _ = match window.is_maximized() {
+                    Ok(true) => fs::write(mark, b""),
+                    Ok(false) => fs::remove_file(mark),
+                    Err(_) => Ok(()),
+                };
+                let _ = launcher.runner.stop();
             }
         })
         .invoke_handler(tauri::generate_handler![

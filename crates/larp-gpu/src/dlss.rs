@@ -644,7 +644,7 @@ fn core_folders() -> Vec<String> {
 }
 
 /// A text value under `HKEY_LOCAL_MACHINE`.
-fn registry_text(key: &str, value: &str) -> Option<String> {
+pub(super) fn registry_text(key: &str, value: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
     let key = wide(key);
     let value = wide(value);
@@ -935,6 +935,30 @@ struct Feature {
     last_evaluated: AtomicU64,
 }
 
+/// The Super Resolution feature of the context the title destroyed last, with that context's flags. The title
+/// remakes its context on a live settings change, mostly at the same sizes, so the next one takes it over
+/// instead of making one (#962).
+static SPARE: Mutex<Option<(u32, Arc<Feature>)>> = Mutex::new(None);
+
+/// Keeps `feature` for the next context; its next dispatch resets the history.
+fn keep_spare(flags: u32, feature: Arc<Feature>) {
+    feature.last_evaluated.store(u64::MAX, Relaxed);
+    let old = SPARE.lock().unwrap_or_else(|e| e.into_inner()).replace((flags, feature));
+    // Dropping the last share calls NGX and takes its lock.
+    drop(old);
+}
+
+/// The kept feature, if its context's flags (the NGX creation flags follow from them) were these; else it
+/// is released.
+fn take_spare(flags: u32) -> Option<Arc<Feature>> {
+    let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    spare.filter(|s| s.0 == flags).map(|s| s.1)
+}
+
+fn drop_spare() {
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+
 impl Drop for Feature {
     fn drop(&mut self) {
         let Some(ngx) = NGX.get() else { return };
@@ -1141,7 +1165,14 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
-    drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    let ctx = unsafe { Box::from_raw(ctx.cast::<Context>()) };
+    let feature = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.take();
+    // Kept only where DLSS still answers the next context; else its memory goes back now.
+    if upscaler_of(taken()) != DLSS {
+        drop_spare();
+    } else if let Some(feature) = feature {
+        keep_spare(ctx.flags, feature);
+    }
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -1360,8 +1391,10 @@ fn make_feature(
     } else {
         "right before the DLSS feature is made"
     });
+    let started = std::time::Instant::now();
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let result = unsafe { (ngx.create)(list, feature_id, params, &mut handle) };
+    let ms = started.elapsed().as_millis() as u64;
     memory(if packed.is_some() {
         "right after the DLSS Ray Reconstruction feature is made"
     } else {
@@ -1382,6 +1415,7 @@ fn make_feature(
         flags = format_args!("{flags:#x}"),
         ray_reconstruction = packed.is_some(),
         packed_roughness = packed,
+        ms,
         "DLSS: feature made"
     );
     Some(Feature {
@@ -1453,6 +1487,12 @@ fn ensure_feature(
     request: FeatureRequest,
 ) -> (Option<Arc<Feature>>, bool) {
     let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    // The previous context's: kept below if it fits this request, released by the replacement if not.
+    let mut kept = false;
+    if slot.feature.is_none() && request.packed.is_none() {
+        slot.feature = take_spare(ctx.flags);
+        kept = slot.feature.is_some();
+    }
     if slot.feature.as_ref().is_some_and(|f| {
         f.output == request.output
             && f.quality == request.quality
@@ -1461,6 +1501,9 @@ fn ensure_feature(
             && (f.auto_exposure || !request.auto_exposure)
             && f.packed == request.packed
     }) {
+        if kept {
+            tracing::info!("DLSS: feature kept from the title's previous context, none made");
+        }
         return (slot.feature.clone(), false);
     }
     // A refused request can coexist with a different, prewarmed SR
@@ -1846,6 +1889,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 if succeeded(result) {
                     if !keep_sr_with_rr() {
                         release_idle(&ctx.feature);
+                        drop_spare();
                     } else if made && crate::enabled_by_default("LARP_RR_PREWARM_SR") {
                         let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(sr) = standby_request(request, slot.feature.is_some(), slot.refused)
@@ -2014,6 +2058,29 @@ mod tests {
         Console, DLSS, FSR, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
         resolved_scale, sanitize_pre_exposure,
     };
+
+    #[test]
+    fn a_kept_feature_goes_only_to_a_context_with_its_flags_and_starts_afresh() {
+        // (No NGX in the tests: dropping these releases nothing.)
+        let feature = || {
+            std::sync::Arc::new(super::Feature {
+                handle: 0,
+                params: 0,
+                render: [2, 2],
+                output: [4, 4],
+                quality: 2,
+                auto_exposure: true,
+                packed: None,
+                last_evaluated: std::sync::atomic::AtomicU64::new(7),
+            })
+        };
+        super::keep_spare(0x29, feature());
+        assert!(super::take_spare(0x09).is_none());
+        assert!(super::take_spare(0x29).is_none(), "a mismatch releases it");
+        super::keep_spare(0x29, feature());
+        assert!(super::take_spare(0x29).expect("the same flags").needs_reset(0, false));
+    }
+
 
     #[test]
     fn aligned_dlss_sizes_and_ngx_modes_do_not_depend_on_capacity() {

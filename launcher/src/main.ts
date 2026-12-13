@@ -676,7 +676,9 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   pendingSettingWrites[key] = nextValue
 
   // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
-  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()))) {
+  // Auto is FSR on a card known not to be NVIDIA. A card not identified yet keeps what is saved.
+  const autoIsFsr = nextValue === 'default' && ['amd', 'intel'].includes(vendor(hardware))
+  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()) || autoIsFsr)) {
     const fg = settingValue('frame_generation')
     if (fg === '3x' || fg === '4x') {
       values.frame_generation = '2x'
@@ -685,7 +687,10 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   }
 
   const readable = label ?? definitions.get(key)?.label ?? key
-  const valLabel = key === 'upscaler' && nextValue === 'off' ? t('Game Default (TAAU)')
+  // Name the option as its own control labels it: "default" is Off, Borderless or Full for some settings.
+  const option = segmentedTitleControls[key]?.find(opt => opt.matches?.includes(nextValue) ?? opt.value === nextValue)
+  const valLabel = option ? t(option.label)
+    : titleSwitchOff[key] === nextValue ? t('Off')
     : nextValue === 'default' ? t('Auto') : formatChoiceLabel(nextValue)
   const flashMsg = `${t(readable)}: ${t(valLabel)}`
 
@@ -1891,6 +1896,7 @@ async function refreshBindings(notify = false): Promise<void> {
     const payload = await invoke<BindingsPayload>('load_bindings', {
       bindingsPath: config.paths.bindings,
       gameDir: config.paths.gameDir,
+      dataDir: config.paths.dataDir,
     })
     if (revision !== bindingsRevision) return
     applyBindings(payload)
@@ -1914,7 +1920,7 @@ function persistBindings(label = t('Saved'), reset = false): Promise<void> {
   bindingsSaveTimer = undefined
   if (!bindingsState && !reset) return bindingsQueue
   const revision = ++bindingsRevision
-  const paths = { bindingsPath: config.paths.bindings, gameDir: config.paths.gameDir }
+  const paths = { bindingsPath: config.paths.bindings, gameDir: config.paths.gameDir, dataDir: config.paths.dataDir }
   const snapshot = reset ? undefined : structuredClone(bindingsState)
   bindingsLoading = reset
   if (reset) {
@@ -3162,7 +3168,8 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       syncInput(key === 'mfgUnlocker' ? config.launch.mfgUnlocker : config.paths[key])
       return false
     }
-    if (key === 'bindings' || key === 'gameDir') {
+    // Without a chosen file, the bindings file follows the game and data folders.
+    if (key === 'bindings' || key === 'gameDir' || key === 'dataDir') {
       bindingsRevision++
       bindingsState = undefined
       bindingsLoading = false
@@ -3202,7 +3209,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
         setNotice(t('Data folder changed. Existing saves in "{0}" were not moved — use PC Setup → Import Saves if you want to copy them here.', previous))
       }
     }
-    if (key === 'bindings' || key === 'gameDir') await refreshBindings()
+    if (key === 'bindings' || key === 'gameDir' || key === 'dataDir') await refreshBindings()
     if (key === 'larpExe') {
       packages = []
       runtimesChecked = false

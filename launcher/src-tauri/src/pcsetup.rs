@@ -139,6 +139,8 @@ struct Facts {
     vram_gb: f64,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
     nvidia_driver: Option<(u32, u32)>,
+    /// AMD's user-mode driver version (e.g. 32.0.21045.29003), as Device Manager names it.
+    amd_driver: Option<u64>,
     /// Hardware (non-software) adapters.
     adapters: usize,
     ram_gb: f64,
@@ -182,9 +184,11 @@ fn facts() -> Facts {
                 facts.gpu = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
                 facts.vendor = desc.VendorId;
                 facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
-                if desc.VendorId == 0x10de {
-                    if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
-                        facts.nvidia_driver = Some(nvidia_version(umd as u64));
+                if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
+                    match desc.VendorId {
+                        0x10de => facts.nvidia_driver = Some(nvidia_version(umd as u64)),
+                        0x1002 => facts.amd_driver = Some(umd as u64),
+                        _ => {}
                     }
                 }
             }
@@ -366,11 +370,53 @@ fn check_gpu(facts: &Facts) -> Check {
         return Check::new("gpu", title, Status::Info, "Could not be read.");
     }
     let vram = format!("{} · {:.0} GB VRAM", facts.gpu, facts.vram_gb);
+    if lacks_dxr11(facts.vendor, &facts.gpu) {
+        return Check::new("gpu", title, Status::Bad, format!("{vram} · No DXR 1.1 ray tracing: the world can render black or invisible."));
+    }
     match facts.vendor {
         0x10de => Check::new("gpu", title, Status::Ok, vram),
         0x1002 => Check::new("gpu", title, Status::Info, format!("{vram} · AMD Radeon (Experimental)")),
         _ => Check::new("gpu", title, Status::Warn, vram),
     }
+}
+
+/// Cards known to have no DXR 1.1, which the layer's ray tracing needs: GeForce GTX and GT, and Radeon
+/// before the RX 6000 series (RX 400/500, RX 5000, Vega). Anything not recognised here is left alone.
+fn lacks_dxr11(vendor: u32, name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    let mut words = name.split_ascii_whitespace();
+    match vendor {
+        0x10de => words.any(|word| word == "GTX" || word == "GT"),
+        0x1002 if words.clone().any(|word| word == "VEGA") => name.contains("RX VEGA"),
+        0x1002 => {
+            words.any(|word| word == "RX")
+                && words.next().is_some_and(|model| {
+                    let digits = model.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+                    digits.len() == 3 || (digits.len() == 4 && digits.starts_with('5'))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// The AMD driver from which RX 6000 cards are reported to prepare shaders without hanging
+/// (Adrenalin 26.11.2, #1142).
+const MIN_RDNA2_DRIVER: [u64; 4] = [32, 0, 21045, 29003];
+
+fn check_amd_driver(facts: &Facts) -> Option<Check> {
+    let umd = facts.amd_driver?;
+    let name = facts.gpu.to_ascii_uppercase();
+    let rdna2 = name.split_once("RX 6").is_some_and(|(_, model)| model.bytes().take_while(u8::is_ascii_digit).count() == 3);
+    let version = [48, 32, 16, 0].map(|shift| (umd >> shift) & 0xffff);
+    (rdna2 && version < MIN_RDNA2_DRIVER).then(|| {
+        let [a, b, c, d] = version;
+        Check::new(
+            "driver",
+            "AMD driver",
+            Status::Warn,
+            format!("Version {a}.{b}.{c}.{d}. Update to AMD Adrenalin 26.11.2 or newer: older drivers can hang while preparing shaders on RX 6000 cards."),
+        )
+    })
 }
 
 fn check_driver(facts: &Facts) -> Option<Check> {
@@ -636,6 +682,16 @@ pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBu
         .find(|p| p.is_dir())
 }
 
+/// The `shader-replace` folder next to vodka.exe, when the configured one holds no shader at all (the install
+/// folder picked in its place): without the replacements some programs do not run and mirrors, glass and eyes
+/// render wrong (#1077). A folder with any pack in it, VODKA's or not, is the user's choice and stays.
+pub fn shipped_instead(configured: &Path, root: &Path) -> Option<PathBuf> {
+    let chosen = audit_shader_replace(configured);
+    let shipped = root.join("shader-replace");
+    (chosen.vodka_files == 0 && chosen.foreign_dxil == 0 && audit_shader_replace(&shipped).vodka_files > 0)
+        .then_some(shipped)
+}
+
 /// Match the shader filenames packaged by scripts/build-release.ps1.
 pub(crate) fn release_shader_name(name: &str) -> bool {
     let mut parts = name.split('.');
@@ -846,6 +902,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     let exe = &config.paths.larp_exe;
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
+    checks.extend(check_amd_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
     if let Some(reason) = crate::cpu::incompatibility(exe) {
@@ -1144,6 +1201,37 @@ mod tests {
     }
 
     #[test]
+    fn old_amd_drivers_are_flagged_on_rx_6000_only() {
+        let umd = |c: u64, d: u64| Some(32 << 48 | c << 16 | d);
+        let check = |gpu: &str, amd_driver| check_amd_driver(&Facts { gpu: gpu.into(), amd_driver, ..Facts::default() });
+        let old = check("AMD Radeon RX 6900 XT", umd(21045, 26001)).expect("old driver");
+        assert_eq!(old.status, Status::Warn);
+        assert!(old.detail.starts_with("Version 32.0.21045.26001. "), "{}", old.detail);
+        assert!(check("AMD Radeon RX 6600M", umd(21043, 99999 % 65536)).is_some());
+        assert!(check("AMD Radeon RX 6900 XT", umd(21045, 29003)).is_none());
+        assert!(check("AMD Radeon RX 6900 XT", umd(23002, 1)).is_none());
+        assert!(check("AMD Radeon RX 7900 XT", umd(21045, 26001)).is_none());
+        assert!(check("AMD Radeon RX 580 Series", umd(21045, 26001)).is_none());
+        assert!(check("AMD Radeon RX 6900 XT", None).is_none());
+    }
+
+    #[test]
+    fn cards_without_dxr_1_1_are_recognised_by_name() {
+        for name in ["NVIDIA GeForce GTX 1660 SUPER", "NVIDIA GeForce GTX 1080 Ti", "NVIDIA GeForce GT 1030"] {
+            assert!(lacks_dxr11(0x10de, name), "{name}");
+        }
+        for name in ["AMD Radeon RX 5700 XT", "AMD Radeon RX 5500M", "Radeon RX 580 Series", "Radeon RX Vega 64"] {
+            assert!(lacks_dxr11(0x1002, name), "{name}");
+        }
+        for name in ["NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 5070 Ti Laptop GPU", "NVIDIA RTX A4000"] {
+            assert!(!lacks_dxr11(0x10de, name), "{name}");
+        }
+        for name in ["AMD Radeon RX 6600", "AMD Radeon RX 7900 XTX", "AMD Radeon RX 9070 XT", "AMD Radeon(TM) Graphics", "AMD Radeon(TM) Vega 8 Graphics"] {
+            assert!(!lacks_dxr11(0x1002, name), "{name}");
+        }
+    }
+
+    #[test]
     fn radeon_does_not_offer_nvidia_fixes() {
         let facts = Facts { vendor: 0x1002, gpu: "AMD Radeon".into(), vram_gb: 12., ..Facts::default() };
         let check = check_gpu(&facts);
@@ -1370,6 +1458,21 @@ mod tests {
         assert_eq!(check.status, Status::Warn);
         assert!(check.detail.contains("1 missing"));
         assert!(check.fix.is_none());
+    }
+
+    #[test]
+    fn a_configured_folder_with_no_shaders_gives_way_to_the_shipped_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let shipped = temp.path().join("shader-replace");
+        fs::create_dir(&shipped).unwrap();
+        fs::write(shipped.join(SHIPPED_SHADERS[0]), b"x").unwrap();
+        // The install folder itself, picked by mistake.
+        assert_eq!(shipped_instead(temp.path(), temp.path()), Some(shipped.clone()));
+        assert_eq!(shipped_instead(&shipped, temp.path()), None);
+        let other = temp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("0123456789abcdef.compute.dxil"), b"x").unwrap();
+        assert_eq!(shipped_instead(&other, temp.path()), None, "another pack stays the user's choice");
     }
 
     #[test]
