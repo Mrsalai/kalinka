@@ -3212,6 +3212,15 @@ struct RowBatch {
     plans: std::vec::IntoIter<Plan>,
 }
 
+impl RowBatch {
+    fn next_image(&mut self) -> CpuImage {
+        let p = self.plans.next().expect("one plan per requested level");
+        // SAFETY: pack_row_plan rebased every validated footprint
+        // into this readback. The returned length matches the plan.
+        p.image(unsafe { tight(self.bytes.as_ptr(), &p.parts, p.rows, p.row_bytes) })
+    }
+}
+
 /// Only batch levels already in the card's resting texture. The driver's
 /// queries, command recording and fence wait all happen outside MIPS.
 /// Neither an in-progress upload nor a new resource object may reuse a plan
@@ -3308,12 +3317,7 @@ pub fn memory_start(handle: u64, len: usize) -> Result<Arc<[u8]>, String> {
     for level in levels {
         // Consume one image at a time even when the wait was shared.
         let i = match &mut batch {
-            Some(RowBatch { bytes, plans }) => {
-                let p = plans.next().expect("one plan per requested level");
-                // SAFETY: pack_row_plan rebased every validated footprint
-                // into this readback. The returned length matches the plan.
-                p.image(unsafe { tight(bytes.as_ptr(), &p.parts, p.rows, p.row_bytes) })
-            }
+            Some(batch) => batch.next_image(),
             None => read_level(handle, level, true)?,
         };
         for slice in 0..slices {
@@ -3927,17 +3931,47 @@ mod row_tests {
         list.close();
         host.execute(&[&list]);
         let levels = [2, 0, 1];
-        let RowBatch { bytes, plans } = row_batch(handle, &shape, &hosted, epoch, &levels)
+        let shared = || row_batch(handle, &shape, &hosted, epoch, &levels)
             .expect("expected the batched card path").expect("read all three levels");
-        assert_eq!(plans.len(), levels.len());
-        for (level, p) in levels.into_iter().zip(plans) {
-            // SAFETY: row_batch returned the full readback for these rebased footprints.
-            let packed = unsafe { tight(bytes.as_ptr(), &p.parts, p.rows, p.row_bytes) };
+        let mut batch = shared();
+        assert_eq!(batch.plans.len(), levels.len());
+        for level in levels {
+            let packed = batch.next_image();
             let single = read_level(handle, level, true).unwrap();
-            assert_eq!(packed, expected[level as usize], "mip {level} source");
-            assert_eq!(packed.as_slice(), &*single.bytes, "mip {level} single read");
+            assert_eq!(&*packed.bytes, &expected[level as usize][..], "mip {level} source");
+            assert_eq!(packed.bytes, single.bytes, "mip {level} single read");
         }
+        drop(batch);
         assert_eq!(&*memory_start(handle, placed.len()).unwrap(), placed.as_slice());
+
+        // Measure the actual synchronous read paths, bypassing the saved
+        // prefix and excluding the common retiling work. Alternate order
+        // to limit clock-state bias. No timing threshold on shared hardware.
+        let measure = |batched: bool| {
+            let start = std::time::Instant::now();
+            let mut batch = batched.then(shared);
+            for level in levels {
+                std::hint::black_box(match &mut batch {
+                    Some(b) => b.next_image(),
+                    None => read_level(handle, level, true).unwrap(),
+                });
+            }
+            drop(batch);
+            start.elapsed()
+        };
+        let mut samples = [[std::time::Duration::ZERO; 101]; 2];
+        for round in 0..109 {
+            for batched in [round % 2 == 0, round % 2 != 0] {
+                let elapsed = measure(batched);
+                if round >= 8 {
+                    samples[batched as usize][round - 8] = elapsed;
+                }
+            }
+        }
+        for (label, times) in ["individual", "batched"].into_iter().zip(&mut samples) {
+            times.sort_unstable();
+            eprintln!("{label} 3 levels x 2 slices, 101 samples: median {:?}, p95 {:?}", times[50], times[95]);
+        }
         field_names(handle, false);
     }
 }
