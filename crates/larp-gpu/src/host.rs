@@ -5506,7 +5506,38 @@ struct Line {
 // into; touched under the lock.
 unsafe impl Send for Line {}
 
+/// Planning and dependency checks need an immutable view after releasing
+/// the line lock. Each call still copies the current ranges under that
+/// lock. Only the storage is reused, never a previous view of the line.
+struct WriteSnapshot {
+    written: Vec<(usize, usize)>,
+    by_copy: Vec<(usize, usize, usize)>,
+}
+
+thread_local! {
+    static WRITE_SCRATCH: std::cell::Cell<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
+        const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+}
+
+impl Drop for WriteSnapshot {
+    fn drop(&mut self) {
+        self.written.reuse();
+        self.by_copy.reuse();
+        let _ = WRITE_SCRATCH.try_with(|slot| {
+            slot.set((std::mem::take(&mut self.written), std::mem::take(&mut self.by_copy)));
+        });
+    }
+}
+
 impl Line {
+    fn snapshot(&self) -> WriteSnapshot {
+        // Taking the scratch leaves an empty pair for a nested query.
+        let (mut written, mut by_copy) = WRITE_SCRATCH.take();
+        written.extend_from_slice(&self.written);
+        by_copy.extend_from_slice(&self.by_copy);
+        WriteSnapshot { written, by_copy }
+    }
+
     const fn new() -> Self {
         Self {
             line: Vec::new(),
@@ -5637,16 +5668,13 @@ impl ReadSettle {
 
     fn begin(runs: &[&HostList]) -> Self {
         READ_SETTLES[1].fetch_add(Self::flying(), Ordering::Relaxed);
-        let (written, by_copy) = {
-            let line = line();
-            (line.written.clone(), line.by_copy.clone())
-        };
+        let snapshot = line().snapshot();
         let (mut before, mut total) = (None, 0u64);
         for list in runs {
             for step in &list.deferred().copies {
-                if before.is_none() && blocked_by_steps(&written, &by_copy, std::iter::once(step)).is_some() {
+                if before.is_none() && blocked_by_steps(&snapshot.written, &snapshot.by_copy, std::iter::once(step)).is_some() {
                     before = Some(total);
-                    read_first(step, &written, &by_copy);
+                    read_first(step, &snapshot.written, &snapshot.by_copy);
                 }
                 total += 1;
             }
@@ -5983,7 +6011,7 @@ fn plan_card_order(runs: &[&HostList]) {
     }
     // The card copies go in a list of the card's own work.
     let card = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    let (written, by_copy, owners) = {
+    let (snapshot, owners) = {
         let line = line();
         if line.written.is_empty() {
             return;
@@ -6000,9 +6028,10 @@ fn plan_card_order(runs: &[&HostList]) {
                 }
             }
         }
-        (line.written.clone(), line.by_copy.clone(), owners)
+        (line.snapshot(), owners)
     };
-    let any_written = |from: usize, to: usize| touches(&written, from, to);
+    let WriteSnapshot { written, by_copy } = &snapshot;
+    let any_written = |from: usize, to: usize| touches(written, from, to);
     // The steps, one list after another: (list, step index, step address, kind,
     // the title bytes it touches, the copy pointer it names). Kinds: 0 copy
     // (and its source second), 1 fill, 2 refresh, 3 other reads, 4 shader
@@ -6112,7 +6141,7 @@ fn plan_card_order(runs: &[&HostList]) {
                     continue;
                 }
                 let why: Result<Planned, &str> = (|| {
-                    if touches(&written, dst, dst + len) {
+                    if touches(written, dst, dst + len) {
                         return Err("flights write its destination");
                     }
                     let source = crate::shadow::find(src as u64, len as u64).ok_or("no host copy of its source")?;
@@ -6186,7 +6215,7 @@ fn plan_card_order(runs: &[&HostList]) {
                     Ok(Planned::Copy(source, dest, src, len, extra))
                 })();
                 #[cfg(feature = "diagnostics")]
-                say_blocked_copy(runs[t.list], dst, src, len, &by_copy, why.as_ref().err().copied());
+                say_blocked_copy(runs[t.list], dst, src, len, by_copy, why.as_ref().err().copied());
                 match why {
                     Ok(p) => {
                         plan.insert(t.at, p);
@@ -6202,7 +6231,7 @@ fn plan_card_order(runs: &[&HostList]) {
                 }
                 let (from, to) = (t.from, t.to);
                 let mine = t.shadow_ptr;
-                if !touches_other(&written, &by_copy, mine, from, to) {
+                if !touches_other(written, by_copy, mine, from, to) {
                     continue;
                 }
                 let Some(copy) = clone_step_shadow(runs, t.list, t.step_idx) else {
@@ -6241,7 +6270,7 @@ fn plan_card_order(runs: &[&HostList]) {
                     Ok(Planned::Refresh(pieces))
                 })();
                 #[cfg(feature = "diagnostics")]
-                say_blocked_refresh(&copy, from, to, &by_copy, why.as_ref().err().copied());
+                say_blocked_refresh(&copy, from, to, by_copy, why.as_ref().err().copied());
                 match why {
                     Ok(p) => {
                         plan.insert(t.at, p);
@@ -6473,14 +6502,14 @@ fn flying() -> bool {
 /// read or write it anywhere; what the flights write is not there yet.
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     let _zone = larp_tracy::zone!("late_blocked");
-    let (written, by_copy) = {
+    let snapshot = {
         let line = line();
         if line.written.is_empty() {
             return None;
         }
-        (line.written.clone(), line.by_copy.clone())
+        line.snapshot()
     };
-    blocked_by(&written, &by_copy, runs, true)
+    blocked_by(&snapshot.written, &snapshot.by_copy, runs, true)
 }
 
 /// [`blocked_by`] over one slice of steps against `written` (joined) and
@@ -17798,6 +17827,30 @@ mod relay_tests {
     use super::*;
     use crate::queue::Written;
     use crate::queues::{COMPUTE, GRAPHICS};
+
+    #[test]
+    fn snapshots_keep_nested_queries_independent_and_recycle_only_bounded_storage() {
+        WRITE_SCRATCH.set((Vec::new(), Vec::new()));
+        let mut line = Line::new();
+        line.written.push((10, 20));
+        line.by_copy.push((3, 10, 20));
+        let outer = line.snapshot();
+        let buffers = (outer.written.as_ptr(), outer.by_copy.as_ptr());
+        line.written.clear();
+        line.by_copy.clear();
+        let nested = line.snapshot();
+        assert!(nested.written.is_empty() && nested.by_copy.is_empty());
+        drop(nested);
+        assert_eq!(outer.written, [(10, 20)]);
+        assert_eq!(outer.by_copy, [(3, 10, 20)]);
+        drop(outer);
+        let mut next = line.snapshot();
+        assert!(next.written.is_empty() && next.by_copy.is_empty());
+        assert_eq!((next.written.as_ptr(), next.by_copy.as_ptr()), buffers);
+        next.written.reserve(KEEP_BYTES / std::mem::size_of::<(usize, usize)>() + 1);
+        drop(next);
+        assert_eq!(line.snapshot().written.capacity(), 0);
+    }
 
     #[test]
     fn write_union_includes_every_owner_on_append_and_rebuild() {

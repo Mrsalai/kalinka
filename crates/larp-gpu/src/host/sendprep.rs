@@ -351,12 +351,9 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
         add(CUT_TWICE, 1);
         return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
     }
-    let (written, by_copy) = {
-        let line = super::line();
-        (line.written.clone(), line.by_copy.clone())
-    };
+    let snapshot = super::line().snapshot();
     let (counts, sums): (Vec<_>, Vec<_>) = lists.iter().map(|&list| {
-        let (count, mut summary) = summary(list, Some((&written, &by_copy)));
+        let (count, mut summary) = summary(list, Some((&snapshot.written, &snapshot.by_copy)));
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
         summary.run |= crate::list::has_setup_sync(list);
