@@ -916,6 +916,21 @@ impl PadLayout {
         self.0 = (self.0 & !(15 << shift)) | (u64::from(from ^ to) << shift);
     }
 
+    /// Keys written for `usual` (the player's own layout, pressed literally)
+    /// while the title uses `live`: each source of `usual` goes where `live`
+    /// put the same action. Identity when the two agree.
+    pub(crate) fn relative(live: Self, usual: Self) -> Self {
+        let mut result = Self::default();
+        for action in 0..14u8 {
+            let pressed = usual.source(action);
+            let now = live.source(action);
+            if pressed < 14 && now < 16 {
+                result.set(pressed, now);
+            }
+        }
+        result
+    }
+
     #[cfg(test)]
     pub(crate) fn with_routes(routes: &[(u8, u8)]) -> Self {
         let mut result = Self::default();
@@ -928,6 +943,21 @@ impl PadLayout {
 
 pub(crate) fn pad_layout(seat: Seat) -> PadLayout {
     PadLayout::for_seat(LAYOUT.load(Ordering::Acquire), seat)
+}
+
+/// The on-foot layout read outside scripted moments: the player's own
+/// (`FollowPadLayout = 0` names its buttons literally).
+static USUAL_FOOT_LAYOUT: AtomicU64 = AtomicU64::new(0);
+
+/// `FollowPadLayout = 0` on foot: literal keys, except while a scripted scene
+/// (a walk-and-talk, the scripted LT + RT pair) puts the title on another
+/// layout for a while; then the keys follow it from the player's usual one,
+/// so Shift still sprints and Space still jumps.
+pub(crate) fn literal_foot_layout() -> PadLayout {
+    if !SCRIPT_TRIGGERS.load(Ordering::Acquire) {
+        return PadLayout::default();
+    }
+    PadLayout::relative(pad_layout(Seat::None), PadLayout(USUAL_FOOT_LAYOUT.load(Ordering::Acquire)))
 }
 
 pub(crate) fn shoulder_bound() -> bool {
@@ -1122,6 +1152,9 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                         let layout = read_layout(base as u64, count, cptr, &st, &candidates);
                         let packed = PadLayout::tag(seat) | layout.0;
                         LAYOUT.store(packed, Ordering::Release);
+                        if seat == Seat::None && !SCRIPT_TRIGGERS.load(Ordering::Acquire) {
+                            USUAL_FOOT_LAYOUT.store(layout.0, Ordering::Release);
+                        }
                         let slot = match seat {
                             Seat::Driver => 1,
                             Seat::BoatDriver => 2,
@@ -3139,6 +3172,23 @@ mod tests {
         assert!(!scan(true, true, HASH_SCRIPT_LT).trigger_pair);
         // No drill control (a gym workout): the pair is up, but it is not the drill.
         assert!(!both.drill);
+    }
+
+    #[test]
+    fn literal_keys_follow_a_scenes_temporary_layout_from_the_usual_one() {
+        // The player's layout (log of 13 Dec): sprint (A) on LS, jump (X) on A,
+        // crouch (LS) on B, reload (B) on X; a walk-and-talk scene goes stock.
+        let usual = PadLayout::with_routes(&[(6, 10), (7, 6), (10, 5), (5, 7)]);
+        let scene = PadLayout::default();
+        let keys = PadLayout::relative(scene, usual);
+        // Shift (LS, sprint) now presses A, Space (A, jump) X, C (B, crouch) LS, R (X, reload) B.
+        assert_eq!([keys.source(10), keys.source(6), keys.source(5), keys.source(7)], [6, 7, 10, 5]);
+        // Untouched buttons and the usual layout itself stay literal.
+        assert_eq!(keys.source(0), 0);
+        assert_eq!(PadLayout::relative(usual, usual), PadLayout::default());
+        // A first scene before any usual layout was read: follow the scene.
+        let other = PadLayout::with_routes(&[(6, 7), (7, 6)]);
+        assert_eq!(PadLayout::relative(other, PadLayout::default()), other);
     }
 
     #[test]

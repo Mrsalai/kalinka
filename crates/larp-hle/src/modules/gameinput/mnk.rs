@@ -3137,7 +3137,12 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     // whatever controller layout the game is set to (as before 0.7.0).
     let follow = |layout: PadLayout| if b.follow_pad_layout { layout } else { PadLayout::default() };
     if on_foot {
-        gameplay_controls.layout = follow(crate::native_actions::pad_layout(Seat::None));
+        gameplay_controls.layout = if b.follow_pad_layout {
+            crate::native_actions::pad_layout(Seat::None)
+        } else {
+            // A scripted scene's temporary layout, from the player's usual one.
+            crate::native_actions::literal_foot_layout()
+        };
         gameplay_controls.shoulder_bound = crate::native_actions::shoulder_bound();
         gameplay_controls.sprint_tap_release = sprint_tap_release && !unlocked && !positional_stick;
     } else if in_world && driving && !radial_wheel && !quick_nav && !any_cinematic {
