@@ -48,6 +48,7 @@ use larp_game::settings::BLOCK_SIZE;
 use larp_hle::settings::Listing;
 
 use crate::apply::{self, RowState};
+use crate::guard::GUARD;
 use crate::image::peek;
 use crate::plan::{self, Section, Widget};
 use crate::rows::{self, Class, Obj};
@@ -1409,24 +1410,68 @@ fn focused_row(l: &larp_game::hooks::MenuLayout, builder: usize, focus: u32) -> 
 }
 
 // ---------------------------------------------------------------- detours
+//
+// Each runs our part under `GUARD` (`crate::guard`: a panic gives the
+// answer named at the call and leaves the title's menu to the title for the
+// rest of the run) and calls the title's function itself, outside it,
+// exactly once, before or after our part as before.
+
+/// Who answers a RESTORE prompt or a radio press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// The title's own: no tab of ours, or not ours shown.
+    Theirs,
+    /// Ours: our tab is shown.
+    Ours,
+    /// Neither: the shown tab cannot be read (the title's restore, or its
+    /// radio visit, could reach rows of ours).
+    Nothing,
+}
+
+/// The route by whether our tab is shown (`None`: no native menu, or for a
+/// radio press no lists in this run; `Some(None)`: the shown tab not
+/// readable).
+fn route(our_tab: Option<Option<bool>>) -> Route {
+    match our_tab {
+        None | Some(Some(false)) => Route::Theirs,
+        Some(Some(true)) => Route::Ours,
+        Some(None) => Route::Nothing,
+    }
+}
+
+/// The route of a prompt or press at `presenter` (`lists`: a radio press,
+/// ours only in a run with lists), decided also while the guard is off (our
+/// tab may still be shown after a panic); a panic in the decision gives
+/// `Nothing`.
+fn route_at(entry: &str, presenter: usize, lists: bool) -> Route {
+    GUARD.always(entry, Route::Nothing, || {
+        route(
+            MENU.get()
+                .filter(|m| !lists || m.kinds.dropdowns)
+                .map(|m| m.our_tab_shown(presenter)),
+        )
+    })
+}
 
 /// In place of the text lookup: the title's, then ours for a key of ours it
-/// has none for.
+/// has none for (fallback: the title's answer).
 pub(crate) extern "system" fn text_resolve(ctx: usize, hash: u32, flag: usize) -> *const u8 {
     // SAFETY: the function as it was, with its own arguments.
     let original: extern "system" fn(usize, u32, usize) -> *const u8 =
         unsafe { std::mem::transmute(TEXT_RESOLVE.load(Ordering::Acquire)) };
     let found = original(ctx, hash, flag);
-    let Some(m) = MENU.get() else { return found };
-    let (answer, theirs) = m
-        .texts
-        .answer(found, (m.base + m.t.text_missing) as *const u8, hash);
-    if theirs {
-        tracing::warn!(
-            "native menu: the title has a text of its own for key {hash:#010x}: its text is shown there, not ours"
-        );
-    }
-    answer
+    GUARD.run("the text lookup", found, || {
+        let Some(m) = MENU.get() else { return found };
+        let (answer, theirs) = m
+            .texts
+            .answer(found, (m.base + m.t.text_missing) as *const u8, hash);
+        if theirs {
+            tracing::warn!(
+                "native menu: the title has a text of its own for key {hash:#010x}: its text is shown there, not ours"
+            );
+        }
+        answer
+    })
 }
 
 /// In place of the tab list build: the title's tabs, then ours; the title's
@@ -1436,60 +1481,63 @@ pub(crate) extern "system" fn tab_list_build(presenter: usize) {
     let original: extern "system" fn(usize) =
         unsafe { std::mem::transmute(TAB_LIST_BUILD.load(Ordering::Acquire)) };
     original(presenter);
-    let Some(m) = MENU.get() else {
-        larp_hle::settings::title_menu_opened(None);
-        return;
-    };
-    // The copy the menu made at its open, as it holds it (its working copy
-    // is made from it).
-    let mut copy = vec![0u8; BLOCK_SIZE];
-    let read = m.presenter() == Some(presenter)
-        && crate::image::read_into(presenter + m.t.layout.presenter_at_open, &mut copy);
-    larp_hle::settings::title_menu_opened(read.then_some(copy.as_slice()));
-    m.add_tab(presenter);
+    GUARD.run("the tab list build", (), || {
+        let Some(m) = MENU.get() else { return };
+        // The copy the menu made at its open, as it holds it (its working
+        // copy is made from it).
+        let mut copy = vec![0u8; BLOCK_SIZE];
+        let read = m.presenter() == Some(presenter)
+            && crate::image::read_into(presenter + m.t.layout.presenter_at_open, &mut copy);
+        larp_hle::settings::title_menu_opened(read.then_some(copy.as_slice()));
+        m.add_tab(presenter);
+    });
 }
 
 /// In place of the sections finish: our rows first, if the tab is ours.
 pub(crate) extern "system" fn sections_finish(builder: usize, count: usize) -> u32 {
-    if let Some(m) = MENU.get() {
-        m.append(builder);
-    }
+    GUARD.run("the sections finish", (), || {
+        if let Some(m) = MENU.get() {
+            m.append(builder);
+        }
+    });
     // SAFETY: the function as it was, with its own arguments.
     let original: extern "system" fn(usize, usize) -> u32 =
         unsafe { std::mem::transmute(SECTIONS_FINISH.load(Ordering::Acquire)) };
     original(builder, count)
 }
 
-/// In place of the open menu's update: values changed elsewhere first.
+/// In place of the open menu's update: values changed elsewhere and the
+/// lists first (fallback: no layout asked), the list's window after the
+/// title's update laid it out (fallback: left as the title left it).
 pub(crate) extern "system" fn presenter_update(presenter: usize) {
-    let m = MENU.get();
-    let relayout = m.is_some_and(|m| m.update(presenter));
+    let relayout = GUARD.run("the presenter's update", false, || {
+        MENU.get().is_some_and(|m| m.update(presenter))
+    });
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) =
         unsafe { std::mem::transmute(PRESENTER_UPDATE.load(Ordering::Acquire)) };
     original(presenter);
-    if let Some(m) = m
-        && relayout
-    {
-        m.window_step(presenter);
+    if relayout {
+        GUARD.run("the list's window", (), || {
+            if let Some(m) = MENU.get() {
+                m.window_step(presenter);
+            }
+        });
     }
 }
 
-/// In place of the radio press: on our tab a list's (`Menu::press`), and
-/// never the title's, whose visit of the focused row's section would write
-/// into rows of ours (a byte at +0x50 of every row of its category); the
-/// title's own elsewhere; where the shown tab cannot be read, nothing.
+/// In place of the radio press: on our tab a list's (`Menu::press`; nothing
+/// after a panic), and never the title's, whose visit of the focused row's
+/// section would write into rows of ours (a byte at +0x50 of every row of
+/// its category); the title's own elsewhere; where the shown tab cannot be
+/// read, nothing.
 pub(crate) extern "system" fn radio_action(presenter: usize) {
-    let m = MENU.get();
-    let shown = m
-        .filter(|m| m.kinds.dropdowns)
-        .map(|m| m.our_tab_shown(presenter));
-    match radio_route(shown) {
-        Route::Ours => {
-            if let Some(m) = m {
+    match route_at("the radio press", presenter, true) {
+        Route::Ours => GUARD.run("the radio press", (), || {
+            if let Some(m) = MENU.get() {
                 m.press(presenter);
             }
-        }
+        }),
         Route::Nothing => {}
         Route::Theirs => {
             // SAFETY: the function as it was, with its argument.
@@ -1500,46 +1548,27 @@ pub(crate) extern "system" fn radio_action(presenter: usize) {
     }
 }
 
-/// Who answers a radio press.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Route {
-    /// The title's own radio action: no tab of ours, or not ours shown.
-    Theirs,
-    /// Ours: our tab is shown.
-    Ours,
-    /// Neither: the shown tab cannot be read (the title's visit could
-    /// reach rows of ours).
-    Nothing,
-}
-
-/// The route of a radio press, by whether our tab is shown (`None`: no
-/// lists of ours in this run; `Some(None)`: the shown tab not readable).
-fn radio_route(our_tab: Option<Option<bool>>) -> Route {
-    match our_tab {
-        None | Some(Some(false)) => Route::Theirs,
-        Some(Some(true)) => Route::Ours,
-        Some(None) => Route::Nothing,
-    }
-}
-
 /// In place of RESTORE DEFAULT: a guard that keeps the title's restore from
 /// ever touching a row of ours (it would restore the row's setting node,
 /// which is zeroed on our rows: a fault). On our tab, its focused row to
-/// `default`; the title's own elsewhere; where the shown tab cannot be read,
-/// nothing. Not reached on our tab today: the prompt is dim there and its
-/// key does nothing (`push_flags`).
+/// `default` (nothing after a panic); the title's own elsewhere; where the
+/// shown tab cannot be read, nothing. Not reached on our tab today: the
+/// prompt is dim there and its key does nothing (`push_flags`).
 pub(crate) extern "system" fn restore_default(presenter: usize) {
-    if let Some(m) = MENU.get() {
-        match m.our_tab_shown(presenter) {
-            Some(false) => {}
-            Some(true) => return m.restore_focused(presenter),
-            None => return,
+    match route_at("RESTORE DEFAULT", presenter, false) {
+        Route::Ours => GUARD.run("RESTORE DEFAULT", (), || {
+            if let Some(m) = MENU.get() {
+                m.restore_focused(presenter);
+            }
+        }),
+        Route::Nothing => {}
+        Route::Theirs => {
+            // SAFETY: the function as it was, with its argument.
+            let original: extern "system" fn(usize) =
+                unsafe { std::mem::transmute(RESTORE_DEFAULT.load(Ordering::Acquire)) };
+            original(presenter);
         }
     }
-    // SAFETY: the function as it was, with its argument.
-    let original: extern "system" fn(usize) =
-        unsafe { std::mem::transmute(RESTORE_DEFAULT.load(Ordering::Acquire)) };
-    original(presenter);
 }
 
 /// In place of RESTORE ALL: the same guard as [`restore_default`]. On our
@@ -1547,38 +1576,44 @@ pub(crate) extern "system" fn restore_default(presenter: usize) {
 /// shown tab cannot be read, nothing. Its prompt is drawn dim on our tab
 /// too; whether its key reaches this there was not checked in the game.
 pub(crate) extern "system" fn restore_all(presenter: usize) {
-    if let Some(m) = MENU.get() {
-        match m.our_tab_shown(presenter) {
-            Some(false) => {}
-            Some(true) => return m.restore_every(),
-            None => return,
+    match route_at("RESTORE ALL", presenter, false) {
+        Route::Ours => GUARD.run("RESTORE ALL", (), || {
+            if let Some(m) = MENU.get() {
+                m.restore_every();
+            }
+        }),
+        Route::Nothing => {}
+        Route::Theirs => {
+            // SAFETY: the function as it was, with its argument.
+            let original: extern "system" fn(usize) =
+                unsafe { std::mem::transmute(RESTORE_ALL.load(Ordering::Acquire)) };
+            original(presenter);
         }
     }
-    // SAFETY: the function as it was, with its argument.
-    let original: extern "system" fn(usize) =
-        unsafe { std::mem::transmute(RESTORE_ALL.load(Ordering::Acquire)) };
-    original(presenter);
 }
 
 // ---------------------------------------------------------------- row slots
 //
 // The title calls these through the vtable copies of our row objects only:
-// `row` is one of them (looked up, never trusted).
+// `row` is one of them (looked up, never trusted). Each runs under `GUARD`;
+// what one returns to the title is worked out outside it, as before.
 
 /// Slot 0 of the class and of the sub-objects: the title releases the row
 /// (at every build of the tab and at the menu's close). Ours is kept for
 /// the next build: nothing goes to the title's row pool.
 fn release(row: usize) {
-    let Some((r, part)) = MENU.get().and_then(|m| m.part_at(row)) else {
-        return;
-    };
-    *Menu::part_path(r, part)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
-    match part {
-        Part::Own => r.listed.store(false, Ordering::Release),
-        Part::Entry(n) => r.entries[n].listed.store(false, Ordering::Release),
-    }
+    GUARD.run("a row's release", (), || {
+        let Some((r, part)) = MENU.get().and_then(|m| m.part_at(row)) else {
+            return;
+        };
+        *Menu::part_path(r, part)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        match part {
+            Part::Own => r.listed.store(false, Ordering::Release),
+            Part::Entry(n) => r.entries[n].listed.store(false, Ordering::Release),
+        }
+    });
 }
 
 extern "system" fn row_release(row: usize, _flag: u32) -> usize {
@@ -1604,102 +1639,120 @@ extern "system" fn listener_release(listener: usize, _flag: u32) -> usize {
 }
 
 /// Slot 7: the row's numbers from the setting, without telling the widgets
-/// (a list's rows: their radios).
+/// (a list's rows: their radios; fallback: the numbers stay as they are).
 extern "system" fn row_refresh(row: usize) {
-    let Some(m) = MENU.get() else { return };
-    let Some((r, part)) = m.part_at(row) else {
-        return;
-    };
-    let Some(l) = larp_hle::settings::option(r.plan.def.key) else {
-        return;
-    };
-    let Some((obj, _)) = m.part_obj(r, part) else {
-        return;
-    };
-    if r.plan.widget == Widget::Dropdown {
-        let on = part == Part::Entry(m.list_entry(r, &l));
-        rows::write_numbers(obj, &m.t.layout, Class::Switch, rows::radio(on));
-    } else {
-        rows::write_numbers(obj, &m.t.layout, r.class, r.state.current(&r.plan, &l));
-    }
+    GUARD.run("a row's refresh", (), || {
+        let Some(m) = MENU.get() else { return };
+        let Some((r, part)) = m.part_at(row) else {
+            return;
+        };
+        let Some(l) = larp_hle::settings::option(r.plan.def.key) else {
+            return;
+        };
+        let Some((obj, _)) = m.part_obj(r, part) else {
+            return;
+        };
+        if r.plan.widget == Widget::Dropdown {
+            let on = part == Part::Entry(m.list_entry(r, &l));
+            rows::write_numbers(obj, &m.t.layout, Class::Switch, rows::radio(on));
+        } else {
+            rows::write_numbers(obj, &m.t.layout, r.class, r.state.current(&r.plan, &l));
+        }
+    });
 }
 
 /// Slot 8: the row's state, as the title's rows write theirs, and whether
 /// it is shown (state not 2): disabled while the option is of no use, a
-/// list's entry rows hidden while it is closed.
+/// list's entry rows hidden while it is closed. Fallback: the state byte
+/// as it is, and whether that is shown (the title reads both).
 extern "system" fn row_condition(row: usize) -> u8 {
-    MENU.get().map_or(1, |m| m.condition(row))
+    let held = || {
+        MENU.get()
+            .and_then(|m| peek::<u8>(row.wrapping_add(m.t.layout.row_state)))
+            .map_or(1, |state| u8::from(state != 2))
+    };
+    GUARD
+        .run("a row's condition", None, || {
+            Some(MENU.get().map_or(1, |m| m.condition(row)))
+        })
+        .unwrap_or_else(held)
 }
 
 /// Slot 9: the row is realised with binding path `path`: kept for later
-/// pushes, and the row's values pushed through it.
+/// pushes, and the row's values pushed through it (fallback: nothing
+/// pushed; the widgets show the row's fields as they are).
 extern "system" fn row_notify(row: usize, path: usize) {
-    let Some(m) = MENU.get() else { return };
-    let Some((r, part)) = m.part_at(row) else {
-        return;
-    };
-    let Some(l) = larp_hle::settings::option(r.plan.def.key) else {
-        return;
-    };
-    let copy = m.path_ok(path);
-    let have = copy.is_some();
-    *Menu::part_path(r, part)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = copy;
-    if r.plan.widget == Widget::Dropdown {
-        let entry = m.list_entry(r, &l);
-        if have {
-            m.push_flags(r, part);
-        }
-        let lay = &m.t.layout;
-        match part {
-            Part::Own => {
-                m.push_field(
-                    r,
-                    part,
-                    r.obj + lay.row_name,
-                    m.t.dropdown.name,
-                    Bits::U32(r.plan.head_key(entry)),
-                );
-                m.push_field(r, part, r.obj + lay.row_value, m.t.keys.value, Bits::U8(0));
+    GUARD.run("a row's notice", (), || {
+        let Some(m) = MENU.get() else { return };
+        let Some((r, part)) = m.part_at(row) else {
+            return;
+        };
+        let Some(l) = larp_hle::settings::option(r.plan.def.key) else {
+            return;
+        };
+        let copy = m.path_ok(path);
+        let have = copy.is_some();
+        *Menu::part_path(r, part)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = copy;
+        if r.plan.widget == Widget::Dropdown {
+            let entry = m.list_entry(r, &l);
+            if have {
+                m.push_flags(r, part);
             }
-            Part::Entry(n) => {
-                let at = r.entries[n].obj;
-                m.push_field(
-                    r,
-                    part,
-                    at + lay.row_value,
-                    m.t.keys.value,
-                    Bits::U8(u8::from(n == entry)),
-                );
+            let lay = &m.t.layout;
+            match part {
+                Part::Own => {
+                    m.push_field(
+                        r,
+                        part,
+                        r.obj + lay.row_name,
+                        m.t.dropdown.name,
+                        Bits::U32(r.plan.head_key(entry)),
+                    );
+                    m.push_field(r, part, r.obj + lay.row_value, m.t.keys.value, Bits::U8(0));
+                }
+                Part::Entry(n) => {
+                    let at = r.entries[n].obj;
+                    m.push_field(
+                        r,
+                        part,
+                        at + lay.row_value,
+                        m.t.keys.value,
+                        Bits::U8(u8::from(n == entry)),
+                    );
+                }
             }
+            return;
         }
-        return;
-    }
-    let shown = r.state.current(&r.plan, &l);
-    if !have {
-        rows::write_numbers(m.obj(r), &m.t.layout, r.class, shown);
-        return;
-    }
-    m.push_flags(r, Part::Own);
-    m.push(r, shown);
+        let shown = r.state.current(&r.plan, &l);
+        if !have {
+            rows::write_numbers(m.obj(r), &m.t.layout, r.class, shown);
+            return;
+        }
+        m.push_flags(r, Part::Own);
+        m.push(r, shown);
+    });
 }
 
 /// The listener's slot 1, after the title wrote the player's change into
 /// the row's `Value`: the option's choice it stands for is recorded on the
 /// row and shown, and the apply thread gives it to the settings. A row
 /// disabled takes no change (the title does not give one: its value is
-/// shown again); a list's rows change only by a press.
+/// shown again); a list's rows change only by a press. Fallback: the
+/// change is not taken.
 extern "system" fn listener_changed(listener: usize, member: *const u32, _kind: u8, _at: usize) {
-    let Some(m) = MENU.get() else { return };
-    let Some((r, part)) = m.part_at(listener.wrapping_sub(m.t.layout.row_listener)) else {
-        return;
-    };
-    if peek::<u32>(member as usize) != Some(m.t.keys.value) {
-        return;
-    }
-    let value = rows::read_value(m.obj(r), &m.t.layout, r.class);
-    m.player(r, part, value);
+    GUARD.run("a row's change", (), || {
+        let Some(m) = MENU.get() else { return };
+        let Some((r, part)) = m.part_at(listener.wrapping_sub(m.t.layout.row_listener)) else {
+            return;
+        };
+        if peek::<u32>(member as usize) != Some(m.t.keys.value) {
+            return;
+        }
+        let value = rows::read_value(m.obj(r), &m.t.layout, r.class);
+        m.player(r, part, value);
+    });
 }
 
 #[cfg(test)]
@@ -1871,11 +1924,11 @@ mod tests {
     /// The radio press: ours on our tab, the title's own elsewhere (and in
     /// a run without lists), nobody's where the tab cannot be read.
     #[test]
-    fn the_radio_press_goes_to_its_owner() {
-        assert_eq!(radio_route(None), Route::Theirs);
-        assert_eq!(radio_route(Some(Some(false))), Route::Theirs);
-        assert_eq!(radio_route(Some(Some(true))), Route::Ours);
-        assert_eq!(radio_route(Some(None)), Route::Nothing);
+    fn the_radio_press_and_restore_go_to_their_owner() {
+        assert_eq!(route(None), Route::Theirs);
+        assert_eq!(route(Some(Some(false))), Route::Theirs);
+        assert_eq!(route(Some(Some(true))), Route::Ours);
+        assert_eq!(route(Some(None)), Route::Nothing);
     }
 
     /// The walk RESTORE DEFAULT's detour makes to the focused row, over
