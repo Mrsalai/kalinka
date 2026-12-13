@@ -1632,9 +1632,10 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // 2), only makes four groups of a list entry; its test of the two widths (`s[6:7]`, 0x1b8)
     // flags every pixel as the traced one (0x338). So at ratio 1, with the list of 16x16 pixel
     // tiles (corner in pixels, four groups a tile), a texel is stored at twice its place and
-    // no pixel gets its own texel: the water has no reflection. As for the spatial filters above: `s90 = 2 - s75` is 1 at
-    // half resolution and 0 at full and takes the place of the literal 1 in the pixel's shift
-    // and in the stores' `+ 1`, and the offset table's index is `s74 * s89`, `s89 = 2 * s90`.
+    // no pixel gets its own texel: the water has no reflection. As for the spatial filters
+    // above: `s90 = 2 - s75` is 1 at half resolution and 0 at full and takes the place of the
+    // literal 1 in the pixel's shift and in the stores' `+ 1`, and the offset table's index
+    // is `s74 * s89`, `s89 = 2 * s90`.
     // At ratio 1 the four passes are then the thread's own pixel and each of the four stores
     // writes that pixel (the last one stays). The title's code names neither register. The
     // two words that make them were `v_nop` (0xfc, 0x114): `s75` holds the select there (until
