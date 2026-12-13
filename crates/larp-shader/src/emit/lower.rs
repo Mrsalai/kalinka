@@ -14516,10 +14516,11 @@ impl<'a> Lower<'a> {
                     let width = self.s.m.extract(c, d, 0);
                     let width = self.s.m.cast(c, Cast::UiToFp, width, self.s.t.f32);
                     let texels = self.s.m.bin(c, Bin::Mul, longer, width);
-                    // DXIL unary opcode 23 (`Log`) is base-2 log (`log2`); a
-                    // length of 0 gives minus infinity, which the sampler
-                    // clamps to level 0.
+                    // DXIL Log is base 2. A zero gradient gives -infinity.
                     let lod = self.unary(23, texels);
+                    // SampleLevel has no minimum-LOD argument. Apply the
+                    // image_sample_d_cl floor in mip levels, after log2.
+                    let lod = if has_cl { self.binary(35, lod, clamp) } else { lod };
                     args.extend(&os);
                     args.push(lod);
                     Some(("sampleLevel.f32", 62))
