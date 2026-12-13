@@ -3,6 +3,8 @@ import type { Definition, LaunchOptions, PathCheckState, Paths, ProcessKind, Set
 const requiredPaths: Record<ProcessKind, (keyof Paths)[]> = {
   play: ['gameDir', 'larpExe', 'dataDir', 'cacheDir'],
   shaders: ['gameDir', 'larpExe', 'cacheDir'],
+  warm: ['gameDir', 'larpExe', 'dataDir', 'cacheDir'],
+  cacheCheck: ['larpExe', 'dataDir', 'cacheDir'],
   profile: ['larpExe'],
 }
 

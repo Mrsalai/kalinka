@@ -62,6 +62,7 @@ import type {
   Bindings,
   BindingsPayload,
   Bootstrap,
+  CacheStatus,
   Config,
   Definition,
   Hardware,
@@ -89,6 +90,7 @@ import type {
 } from './types'
 import { backendText } from './backend-text'
 import { esc, navigationIndex, renderChoices, renderSwitch } from './ui'
+import { skyline } from './skyline'
 import './theme.css'
 import './style.css'
 import './shell.css'
@@ -156,6 +158,10 @@ let updateDismissed = false
 let packages: Package[] = []
 let runtimesChecked = false
 let runtimeRequest = 0
+let cacheRequest = 0
+let cacheStatus: CacheStatus | undefined
+let cacheError = ''
+let cacheLoading = false
 let settingsRequest = 0
 type CacheEdit = { value: string; saved?: Promise<boolean> }
 let cacheEdit: CacheEdit | undefined
@@ -275,7 +281,7 @@ function selectedRuntimes() {
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
   const xessNonIntel = gen === 'xess' && !isIntelGpu()
-  const fsrOnly2x = gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')
+  const fsrOnly2x = gen === 'fsr' || (!isNvidiaGpu() && (gen === 'default' || gen === 'dlss'))
   if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
   const reason = fsrOnly2x
     ? 'FSR Frame Generation supports 2× only.'
@@ -738,6 +744,7 @@ function getPageTitleHtml(): string {
   if (tab !== 'Play') return esc(t(tab))
   if (process?.active && process.kind === 'play') return tx('Playing')
   if (process?.active && process.kind === 'shaders') return esc(t('Prepare Shaders'))
+  if (process?.active && isCacheJob(process.kind)) return esc(cacheJobLabel(process))
   if (!ready) return tx('Set up VODKA')
   return esc(t('Ready to play'))
 }
@@ -745,9 +752,8 @@ function getPageTitleHtml(): string {
 function getTopbarSubtitle(): string {
   switch (tab) {
     case 'Play':
-      return ready
-        ? t('Changes save automatically')
-        : t('Select the game folder and vodka.exe.')
+      if (!ready) return t('Select the game folder and vodka.exe.')
+      return graphicsSummary()
     case 'Setup':
       return t('Check your PC for common problems.')
     case 'Settings':
@@ -782,6 +788,8 @@ function updateTopbarLiveChip(): void {
             ? ` ${Math.round((Math.min(process.done, process.total) / process.total) * 100)}%`
             : ''
         label.textContent = t('Shaders{0}', pct)
+      } else if (isCacheJob(process.kind)) {
+        label.textContent = cacheJobLabel(process)
       } else {
         label.textContent = t('NV Profile…')
       }
@@ -852,6 +860,8 @@ function updateChrome(): void {
             ? ` · ${Math.round((Math.min(process.done, process.total) / process.total) * 100)}%`
             : ''
         statusText.textContent = t('Shaders{0}', pct)
+      } else if (isCacheJob(process.kind)) {
+        statusText.textContent = cacheJobLabel(process)
       } else {
         statusText.textContent = t('NV Profile…')
       }
@@ -878,6 +888,7 @@ function updateChrome(): void {
 
   const titleEl = el('topbar-title')
   const metaEl = el('topbar-meta')
+  titleEl?.closest('.page-head')?.classList.toggle('with-cover', tab === 'Play' && ready)
   if (titleEl) titleEl.innerHTML = getPageTitleHtml()
   if (metaEl) metaEl.textContent = getTopbarSubtitle()
   updateTopbarLiveChip()
@@ -900,6 +911,7 @@ function updateChrome(): void {
   }
 
   updateHeroButtons()
+  updateCachePanel()
   updateShaderDrawer()
   updateSyncPill()
   drawUpdateUi()
@@ -940,7 +952,6 @@ function renderSegmentedHtml(
   const label = kind === 'setting' ? definitions.get(key)?.label : launchFields.find(f => f.key === key)?.label
   if (!isNvidiaGpu() && (key === 'upscaler' || key === 'frame_generator')) {
     options = options.filter(option => option.value !== 'dlss')
-    if (current === 'dlss') current = 'default'
   }
   return renderChoices(kind, key, label ?? key, current, options, disabled)
 }
@@ -1014,10 +1025,12 @@ function nativeAvailable(): boolean {
   return allowsNative(config.launch.console, config.launch.resolution, settingValue('upscaler'), isNvidiaGpu())
 }
 
-// Keep a saved Native preference when changing profile or resolution. Display
-// the effective fallback without silently overwriting the player's INI.
+// Show the available choice when moving an INI between GPUs or changing profiles.
+// Keep the player's saved preferences for when they switch back.
 function displayChoice(key: string): string {
   const value = settingValue(key)
+  if ((key === 'upscaler' || key === 'frame_generator') && value === 'dlss' && !isNvidiaGpu()) return 'default'
+  if (key === 'frame_generation' && frameGenerationOptions().some(opt => opt.value === value && opt.disabled)) return '2x'
   return key === 'upscaler_mode' && value === 'native' && !nativeAvailable() ? 'quality' : value
 }
 
@@ -1049,7 +1062,97 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
  * PLAY VIEW (First-Run 2-Step Setup OR Ready Quick-Launch + Quick Graphics)
  * ============================================================================ */
 
-// The Play/Stop button lives in the footer (updateChrome); the Play page only shows live stats.
+function graphicsSummary(): string {
+  const upscaler = displayChoice('upscaler')
+  const generation = displayChoice('frame_generation')
+  const parts = [
+    isSeriesS() ? 'Series S' : 'Series X',
+    config.launch.resolution === 'default' ? '' : formatChoiceLabel(config.launch.resolution),
+    upscaler === 'off' ? t('Game Default (TAAU)') : [
+      formatChoiceLabel(upscaler),
+      displayChoice('upscaler_mode') === 'default' ? '' : formatChoiceLabel(displayChoice('upscaler_mode')),
+    ].filter(Boolean).join(' '),
+    generation === 'default' || generation === 'off' ? '' : 'FG ' + formatChoiceLabel(generation),
+  ]
+  return parts.filter(Boolean).join(' · ')
+}
+
+function isCacheJob(kind: ProcessKind): boolean {
+  return kind === 'warm' || kind === 'cacheCheck'
+}
+
+function cacheJobLabel(job: ProcessStatus): string {
+  const label = job.kind === 'warm' ? t('Warming cache…') : t('Checking cache…')
+  return job.done != null && job.total
+    ? label + ' ' + Math.round(100 * job.done / job.total) + '%'
+    : label
+}
+
+async function refreshCacheStatus(automatic = true): Promise<void> {
+  const request = ++cacheRequest
+  cacheStatus = undefined
+  cacheError = ''
+  cacheLoading = ready && !isBusyProcess()
+  updateCachePanel()
+  if (!cacheLoading) return
+  try {
+    const status = await invoke<CacheStatus>('cache_status', { config, automatic })
+    if (request === cacheRequest) cacheStatus = status
+  } catch (error) {
+    if (request === cacheRequest) {
+      cacheError = String(error)
+      if (!automatic) setNotice(error, true)
+    }
+  } finally {
+    if (request === cacheRequest) {
+      cacheLoading = false
+      updateCachePanel()
+    }
+  }
+}
+
+function updateCachePanel(): void {
+  const label = el('cache-count')
+  const bar = el<HTMLProgressElement>('cache-progress')
+  const hints = el('cache-hints')
+  const reload = el<HTMLButtonElement>('cache-reload')
+  if (!label || !bar || !hints || !reload) return
+  const job = process?.active && isCacheJob(process.kind) ? process : undefined
+  const status = cacheStatus
+  // A single pipeline can produce multiple host blobs. Only a running
+  // command has a comparable work count and target for the progress bar.
+  const done = job?.done
+  const total = job?.total
+  const format = (value: number) => value.toLocaleString(getLanguage())
+  label.textContent = job
+    ? done != null && total ? format(done) + ' / ' + format(total) : cacheJobLabel(job)
+    : status
+      ? t('{0} cached blobs · {1} listed pipelines', format(status.ready), format(status.total))
+      : cacheLoading ? t('Checking…') : t('Not available')
+  label.title = cacheError || t('Cache directory: {0}', config.paths.cacheDir)
+  bar.hidden = !job
+  bar.max = total || 1
+  if (done != null && total) bar.value = done
+  else bar.removeAttribute('value')
+  reload.disabled = cacheLoading || isBusyProcess() || updateInstalling || runtimeBusy
+  const messages: string[] = []
+  if (status && !job) {
+    if (status.driverChanged) {
+      messages.push(tx('Graphics driver changed. Warm the cache again?'))
+    } else if (status.hasSeed && status.ready === 0) {
+      messages.push(tx('Pipeline lists are available. Warm the cache before playing.'))
+    } else if (!status.hasSeed && status.total === 0) {
+      messages.push(tx('Play once to record pipelines.'))
+    }
+    if (status.seekPenalty === true) {
+      messages.push(tx('The cache is on a slow drive. Choose an SSD in {0}.', t('Game & Paths')))
+    }
+  }
+  hints.innerHTML = messages.map(text => '<p>' + text + '</p>').join('') +
+    (status?.seekPenalty && !job ? `<button class="link-btn" type="button" data-jump-settings="game">${tx('Game & Paths')}${icons.arrowRight}</button>` : '')
+  hints.hidden = !messages.length
+}
+
 function updateHeroButtons(): void {
   updateHeroLiveReadout()
 }
@@ -1273,10 +1376,10 @@ function renderXessBannerOnPlay(): string {
 }
 
 function renderQuickGraphicsInner(): string {
-  const up = settingValue('upscaler')
-  const fg = settingValue('frame_generation')
+  const up = displayChoice('upscaler')
+  const fg = displayChoice('frame_generation')
   const fgOff = fg === 'default' || fg === 'off'
-  const gen = settingValue('frame_generator')
+  const gen = displayChoice('frame_generator')
 
   const row = (label: string, hint: string, control: string): string => `
       <div class="quick-item">
@@ -1377,6 +1480,20 @@ function renderPlay(): string {
 
   return `
     <div class="play-stack">
+      <section class="cache-panel" aria-label="${tx('Pipeline cache')}">
+        <div class="cache-summary">
+          <div class="cache-label">
+            <span id="cache-count" role="status"></span>
+            <button type="button" class="cache-reload" id="cache-reload" data-action="reload-cache" aria-label="${tx('Reload')}" title="${tx('Reload')}">${icons.refresh}</button>
+          </div>
+          <progress id="cache-progress" aria-labelledby="cache-count" hidden></progress>
+        </div>
+        <div class="cache-actions">
+          <button type="button" class="btn sm" data-process="warm">${tx('Warm cache')}</button>
+          <button type="button" class="btn sm" data-process="cacheCheck">${tx('Check and repair')}</button>
+        </div>
+        <div id="cache-hints" hidden></div>
+      </section>
       <section class="live-panel" id="hero-telemetry" aria-label="${tx('Live game stats')}" hidden>
         <div class="live-stat">
           <span class="live-stat-label">${tx('Frame rate')}</span>
@@ -2922,9 +3039,9 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
   const normalized = normalizeHex(hexValue)
   if (!isValidHex(normalized)) return
 
-  if (detectActivePreset(config.theme) === 'ink') {
-    const inkTokens = getPreset('ink').tokens
-    config.theme.colors = { ...inkTokens, ...config.theme.colors }
+  // Older builds stored Ink as a full set of overrides on Obsidian.
+  if (config.theme.preset === 'obsidian' && detectActivePreset(config.theme) === 'ink') {
+    config.theme = buildThemeForPreset('ink')
   }
 
   config.theme.colors[tokenKey] = normalized
@@ -3067,6 +3184,7 @@ async function refreshReady(): Promise<void> {
   })
 
   ready = pathsReady('play', pathStates)
+  void refreshCacheStatus()
   if (tab === 'Play' && (wasReady !== ready || !ready)) {
     renderPane()
   } else if (tab === 'Play') {
@@ -3261,7 +3379,9 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
     await flushPendingWrites()
     if (needsCache && edit !== cacheEdit) return
     if (revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
-    await invoke<void>('start_process', { config, kind, changes: {} })
+    // F10 reads explicit colors even for presets unknown to the game overlay.
+    const theme = { ...config.theme, colors: resolveEffectiveTokens(config.theme) }
+    await invoke<void>('start_process', { config: { ...config, theme }, kind, changes: {} })
   } catch (error) {
     telemetry.startedAt = null
     setNotice(error, true)
@@ -3872,6 +3992,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'stop-process':
       await stopProcess()
+      break
+    case 'reload-cache':
+      await refreshCacheStatus(false)
+      break
+    case 'show-console':
+      selectTab('Console')
       break
     case 'rail-status':
       if (process?.active || process?.failed) selectTab('Console')
@@ -4788,11 +4914,11 @@ function mountShell(): void {
             <div class="rail-links">
               <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" title="${tx('Join the VODKA server on Fluxer')}">
                 <span class="rail-link-icon">${icons.chat}</span>
-                <span class="rail-link-text"><strong>${tx('Join Fluxer')}</strong><small>${tx('VODKA community')}</small></span>
+                <span class="rail-link-text">${tx('Join Fluxer')}</span>
               </button>
               <button type="button" class="rail-link kofi" data-action="open-link" data-link="kofi" title="${tx('Support VODKA on Ko-fi')}">
                 <span class="rail-link-icon">${icons.kofi}</span>
-                <span class="rail-link-text"><strong>${tx('Support VODKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
+                <span class="rail-link-text">${tx('Support VODKA')}</span>
               </button>
             </div>
             <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates (GitHub, mirror git.gtahub.st)')}">
@@ -4806,6 +4932,7 @@ function mountShell(): void {
           <main class="canvas" id="canvas">
             <div class="canvas-inner">
               <header class="page-head">
+                ${skyline}
                 <h1 class="page-title" id="topbar-title">${tx('Play')}</h1>
                 <p class="page-meta" id="topbar-meta"></p>
               </header>
@@ -4886,13 +5013,16 @@ async function main(): Promise<void> {
         stopping = false
         if (process.kind === 'shaders') shaderResult = { interrupted: process.cancelled || process.failed }
         telemetry.startedAt = null
-        if (process.failed && process.message) {
+        if (isCacheJob(process.kind)) {
+          setNotice(process.message, process.failed, [{ label: t('Console'), action: 'show-console' }])
+        } else if (process.failed && process.message) {
           const refined = refineFailureNotice(process)
           setNotice(refined.text, true, refined.actions)
         } else {
           setNotice(process.message, process.failed)
         }
         if (process.kind === 'play') void refreshSettings()
+        if (process.kind !== 'profile') void refreshCacheStatus()
       }
       updateChrome()
     }),
@@ -4902,7 +5032,7 @@ async function main(): Promise<void> {
       const stamped: StoredLogLine[] = payload.map(line => {
         ingestLogMetrics(line)
         const looksShader =
-          currentKind === 'shaders' ||
+          currentKind === 'shaders' || currentKind === 'warm' || currentKind === 'cacheCheck' ||
           /^(?:PROGRESS |programs\s+\d+|containers\s+\d+|DXIL\s+|replaced\s+\d+)/i.test(line.text.trim())
         return {
           ...line,

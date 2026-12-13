@@ -15,14 +15,15 @@ export type Language =
   | 'tr'
   | 'ko'
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Mods' | 'Runtimes' | 'Console'
-export type ProcessKind = 'play' | 'shaders' | 'profile'
+export type ProcessKind = 'play' | 'shaders' | 'profile' | 'warm' | 'cacheCheck'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
 export type LogFilter = 'all' | 'game' | 'shaders'
-export type PresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk' | 'ink'
-export type BackendPresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk'
+export type PresetId =
+  | 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk' | 'ink'
+  | 'vice' | 'midnight' | 'forest' | 'crimson' | 'violet' | 'sunset' | 'arctic' | 'mint'
 
 export interface Paths {
   gameDir: string
@@ -141,6 +142,16 @@ export interface ProcessStatus {
   failed: boolean
   cancelled: boolean
   startupError: 'agility' | 'gameBuild' | null
+}
+
+export interface CacheStatus {
+  total: number
+  ready: number
+  driver: string | null
+  cachedDriver: string | null
+  driverChanged: boolean
+  seekPenalty: boolean | null
+  hasSeed: boolean
 }
 
 export interface LogLine {

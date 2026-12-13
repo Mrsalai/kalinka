@@ -409,7 +409,9 @@ impl Config {
         ensure!(
             matches!(
                 self.theme.preset.as_str(),
-                "ember" | "obsidian" | "paper" | "zinc" | "chalk"
+                "ember" | "obsidian" | "paper" | "zinc" | "chalk" | "ink"
+                    | "vice" | "midnight" | "forest" | "crimson"
+                    | "violet" | "sunset" | "arctic" | "mint"
             ),
             "Unknown theme"
         );
@@ -694,6 +696,19 @@ mod tests {
         };
         assert!(migrate_core_exe(&mut paths, None));
         assert_eq!(paths.larp_exe, vodka);
+    }
+
+    #[test]
+    fn new_palette_names_round_trip_and_unknown_names_fail_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        for id in ["ink", "vice", "midnight", "forest", "crimson", "violet", "sunset", "arctic", "mint"] {
+            config.theme.preset = id.into();
+            config.save(dir.path()).unwrap();
+            assert_eq!(Config::load(dir.path()).unwrap().theme.preset, id);
+        }
+        config.theme.preset = "missing".into();
+        assert!(config.validate().is_err());
     }
 
     #[test]

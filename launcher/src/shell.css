@@ -1,25 +1,7 @@
 /* ============================================================================
- * VODKA launcher shell: Downhill Revived's layout on VODKA's ember palette.
- *
- * Loaded after style.css and layered over it. Every colour below comes from
- * the 14 theme tokens (theme.css / Palette Studio), so all presets, light ones
- * included, keep working. The rules this file follows (from Downhill Revived):
- *   - a dark frame (title bar, rail, footer) around a slightly lighter page;
- *   - filled controls with no outlines, one corner radius (--r) for all of them;
- *   - big page title, label then control on hairline-separated rows;
- *   - the main action (Play / Stop) always at the end of the footer;
- *   - the italic wordmark is the only slanted thing.
- * Sizes are for a 1040x700 window; main.ts zooms the whole page with the window.
+ * VODKA launcher shell. Loaded after style.css. The default size is 1040x700.
+ * The footer keeps Play, Stop and Cancel in reach on every page.
  * ============================================================================ */
-
-@font-face {
-  font-family: Archivo;
-  src: url(./fonts/archivo-latin.woff2) format("woff2");
-  font-weight: 100 900;
-  font-stretch: 62% 125%;
-  font-style: normal;
-  font-display: block;
-}
 
 @font-face {
   font-family: Archivo;
@@ -31,8 +13,8 @@
 }
 
 :root {
-  --font-sans: Archivo, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  --font-display: Archivo, "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
   --r: 8px;
   --r-in: 6px;
   --radius-xs: var(--r-in);
@@ -56,14 +38,14 @@
 
 :root[lang="zh-CN"],
 :root[lang="zh-TW"] {
-  --font-sans: Archivo, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft JhengHei UI", system-ui, sans-serif;
-  --font-display: Archivo, "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", "Microsoft JhengHei UI", system-ui, sans-serif;
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft JhengHei UI", system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", "Microsoft JhengHei UI", system-ui, sans-serif;
   --font-mono: "Cascadia Mono", "JetBrains Mono", Consolas, "Microsoft YaHei UI", monospace;
 }
 
 :root[lang="ko"] {
-  --font-sans: Archivo, "Segoe UI Variable Text", "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
-  --font-display: Archivo, "Segoe UI Variable Display", "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
 }
 
 html[dir="rtl"] {
@@ -71,11 +53,6 @@ html[dir="rtl"] {
   --font-sans: "Segoe UI", "Noto Sans Arabic", Tahoma, Arial, system-ui, sans-serif;
   --font-display: var(--font-sans);
   --font-mono: "Cascadia Mono", Consolas, "Segoe UI", "Noto Sans Arabic", Tahoma, monospace;
-}
-
-html[dir="rtl"] .wordmark {
-  --font-display: Archivo, "Segoe UI", sans-serif;
-  font-family: var(--font-display);
 }
 
 html[dir="rtl"] :is(
@@ -92,7 +69,7 @@ html[dir="rtl"] :is(.page-title, .rail-link-text, .preset-name, .preset-tagline)
 
 html[dir="rtl"] :is(
   .setting-desc, .quick-hint, .step-copy small, .kb-toolbar-hint, .kb-capture-prompt,
-  .runtimes-dir-text, .runtime-files-note, .path-state-inline, .rail-link-text small,
+  .runtimes-dir-text, .runtime-files-note, .path-state-inline,
   .section-title, .adv-section-title, .adv-group-title, .live-stat-label, .shader-counter dt,
   .drawer-section-label, .swatch-field-label, .token-row-label, .preset-tagline, .runtime-tag
 ) {
@@ -102,7 +79,7 @@ html[dir="rtl"] :is(
 
 html,
 body {
-  font: 500 14px/1.45 var(--font-sans);
+  font: 400 14px/1.45 var(--font-sans);
   font-variant-numeric: tabular-nums;
   background: var(--frame);
   cursor: default;
@@ -198,11 +175,11 @@ select:disabled {
 }
 
 .wordmark-name {
-  font-family: var(--font-display);
+  font-family: Archivo, var(--font-display);
   font-style: italic;
   font-weight: 900;
   font-stretch: 118%;
-  font-size: 30px;
+  font-size: 26px;
   line-height: 0.86;
   letter-spacing: -0.02em;
   text-transform: uppercase;
@@ -211,15 +188,9 @@ select:disabled {
 
 .wordmark-by {
   align-self: flex-start;
-  padding-block: 2px;
-  padding-inline: 6px 7px;
-  border-radius: 4px;
-  background: var(--accent);
-  color: var(--accent-fg);
-  font-size: 10.5px;
-  font-weight: 800;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 500;
   line-height: 1.3;
 }
 
@@ -267,7 +238,7 @@ select:disabled {
   background: var(--accent);
   color: var(--accent-fg);
   font-family: var(--font-sans);
-  font-weight: 800;
+  font-weight: 650;
   font-size: 11px;
   padding: 2px 7px;
 }
@@ -277,78 +248,55 @@ select:disabled {
   padding: 0;
 }
 
-/* community + support links above the version card, each in its brand colour */
+/* Community and support links */
 .rail-links {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 2px;
   margin-bottom: 10px;
 }
 
 .rail-link {
-  --link-bg: #4641d9;
-  --link-hi: #5752ec;
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 50px;
-  padding: 8px 12px;
+  min-height: 32px;
+  padding: 4px 12px;
   border: 0;
   border-radius: var(--r);
-  background: var(--link-bg);
-  color: #fff;
+  background: transparent;
+  color: var(--fg-muted);
   cursor: pointer;
   text-align: start;
   transition: background 120ms ease;
 }
 
-.rail-link.kofi {
-  --link-bg: #1e9fd6;
-  --link-hi: #2db2ea;
-}
-
 .rail-link:hover {
-  background: var(--link-hi);
+  background: var(--raise);
+  color: var(--fg);
 }
 
 .rail-link-icon {
   display: grid;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: 17px;
+  height: 17px;
   flex: none;
 }
 
 .rail-link-icon svg {
-  width: 20px;
-  height: 20px;
+  width: 16px;
+  height: 16px;
 }
 
 .rail-link-text {
-  display: flex;
-  flex-direction: column;
   min-width: 0;
-  line-height: 1.2;
-  overflow: hidden;
-}
-
-.rail-link-text strong {
-  font-family: var(--font-sans);
+  line-height: 1.35;
   font-size: 13px;
-  font-weight: 800;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  font-weight: 500;
 }
 
-.rail-link-text small {
-  font-size: 11.5px;
-  font-weight: 600;
-  opacity: 0.82;
-  white-space: nowrap;
-}
-
-html[dir="rtl"] :is(.nav-label, .rail-link-text strong, .rail-link-text small, .rail-update-label) {
+html[dir="rtl"] :is(.nav-label, .rail-update-label) {
   white-space: normal;
   line-height: 1.35;
 }
@@ -380,7 +328,7 @@ html[dir="rtl"] .nav-item {
   border: 0;
   background: var(--accent);
   color: var(--accent-fg);
-  font-weight: 750;
+  font-weight: 600;
 }
 
 .rail-update-btn.has-update .dot.live {
@@ -390,7 +338,7 @@ html[dir="rtl"] .nav-item {
 .rail-update-ver {
   font-family: var(--font-sans);
   font-size: 13px;
-  font-weight: 800;
+  font-weight: 650;
   color: var(--fg);
   opacity: 1;
 }
@@ -410,7 +358,7 @@ html[dir="rtl"] .nav-item {
   min-height: 100%;
   display: flex;
   flex-direction: column;
-  padding: 26px 40px 22px;
+  padding: 18px 28px;
   margin: 0;
 }
 
@@ -425,13 +373,13 @@ html[dir="rtl"] .nav-item {
 }
 
 .page-head {
-  margin-bottom: 18px;
+  margin-bottom: 14px;
 }
 
 .page-title {
   font-family: var(--font-display);
-  font-size: 30px;
-  font-weight: 800;
+  font-size: 23px;
+  font-weight: 650;
   letter-spacing: -0.015em;
   line-height: 1.08;
   color: var(--fg);
@@ -439,7 +387,7 @@ html[dir="rtl"] .nav-item {
 
 .page-title b {
   color: var(--accent);
-  font-weight: 800;
+  font-weight: 650;
 }
 
 .page-meta {
@@ -532,12 +480,12 @@ html[dir="rtl"] .nav-item {
 }
 
 .btn-launch {
-  height: 46px;
-  min-width: 150px;
+  height: 48px;
+  min-width: 176px;
   padding: 0 26px;
   gap: 10px;
   font-size: 16px;
-  font-weight: 750;
+  font-weight: 600;
   letter-spacing: 0.01em;
 }
 
@@ -848,7 +796,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 .card-title {
   font-family: var(--font-display);
   font-size: 15px;
-  font-weight: 750;
+  font-weight: 600;
 }
 
 .notice,
@@ -902,7 +850,123 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
  * ------------------------------------------------------------------------ */
 
 .play-stack {
-  gap: 18px;
+  gap: 14px;
+}
+
+.skyline {
+  display: none;
+  --horizon: var(--bg);
+  --sun: var(--warn);
+  --sun-edge: var(--accent);
+}
+
+:root:is([data-theme="arctic"], [data-theme="mint"], [data-theme="chalk"], [data-theme="paper"]) .skyline {
+  --horizon: color-mix(in srgb, var(--accent), var(--fg));
+  --sun: #fff2ae;
+  --sun-edge: #ff9c67;
+}
+
+.page-head.with-cover {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 96px;
+  padding-block: 14px;
+  padding-inline: 20px 39%;
+  border-radius: var(--radius-md);
+  background: var(--raise);
+}
+
+.with-cover .skyline {
+  display: block;
+  position: absolute;
+  width: auto;
+  max-width: 48%;
+  height: 100%;
+  inset-block: 0;
+  inset-inline-end: 0;
+  transform: scaleX(var(--inline-sign));
+  mask-image: linear-gradient(90deg, transparent, black 42%);
+}
+
+.with-cover :is(.page-title, .page-meta) {
+  position: relative;
+}
+
+.cache-panel,
+.cache-actions,
+.cache-label,
+#cache-hints {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cache-panel {
+  gap: 8px 20px;
+}
+
+.cache-summary {
+  flex: 1 1 235px;
+  min-width: 0;
+}
+
+.cache-label {
+  color: var(--fg-muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.cache-reload {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: none;
+  padding: 0;
+  background: transparent;
+  border-radius: var(--r-in);
+}
+
+.cache-reload svg {
+  width: 14px;
+  height: 14px;
+}
+
+.cache-reload:hover:not(:disabled) {
+  color: var(--fg);
+  background: var(--raise-hi);
+}
+
+#cache-progress {
+  display: block;
+  width: 100%;
+  height: 5px;
+  margin-top: 4px;
+  accent-color: var(--accent);
+}
+
+#cache-progress::-webkit-progress-bar {
+  background: var(--border-strong);
+  border-radius: var(--radius-pill);
+}
+
+#cache-progress::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: var(--radius-pill);
+}
+
+#cache-hints {
+  flex-basis: 100%;
+  font-size: 13px;
+  color: var(--warn);
+}
+
+#cache-hints p {
+  margin: 0;
 }
 
 .section-head {
@@ -916,11 +980,9 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 
 .section-title {
   font-family: var(--font-display);
-  font-size: 12px;
-  font-weight: 750;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--fg-subtle);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--fg);
 }
 
 .quick-card {
@@ -940,8 +1002,8 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   flex-wrap: wrap;
   align-items: center;
   gap: 8px 20px;
-  min-height: 54px;
-  padding: 6px 0;
+  min-height: 50px;
+  padding: 5px 0;
   background: transparent;
   border-bottom: 1px solid var(--line);
 }
@@ -1006,7 +1068,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 }
 
 .mfg-inline-info strong {
-  font-weight: 750;
+  font-weight: 600;
 }
 
 /* live stats while the game runs */
@@ -1042,7 +1104,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 .live-stat-val {
   font-family: var(--font-display);
   font-size: 34px;
-  font-weight: 800;
+  font-weight: 650;
   font-stretch: 105%;
   line-height: 1;
   letter-spacing: -0.02em;
@@ -1079,7 +1141,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 .shader-pct {
   font-family: var(--font-display);
   font-size: 18px;
-  font-weight: 800;
+  font-weight: 650;
 }
 
 .shader-counters {
@@ -1102,7 +1164,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 .shader-counter dd {
   font-family: var(--font-sans);
   font-size: 15px;
-  font-weight: 750;
+  font-weight: 600;
 }
 
 /* first run */
@@ -1150,7 +1212,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   background: var(--raise);
   font-family: var(--font-sans);
   font-size: 13px;
-  font-weight: 800;
+  font-weight: 650;
 }
 
 .setup-step.done .step-num {
@@ -1304,7 +1366,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 .adv-group-title {
   font-family: var(--font-sans);
   font-size: 12px;
-  font-weight: 750;
+  font-weight: 600;
   letter-spacing: 0.08em;
   color: var(--fg-subtle);
   border-color: var(--line);
@@ -1461,7 +1523,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 
 .runtime-title {
   font-size: 15px;
-  font-weight: 750;
+  font-weight: 600;
 }
 
 .runtime-detail {
@@ -1553,7 +1615,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 
 .drawer-section-label {
   font-family: var(--font-sans);
-  font-weight: 750;
+  font-weight: 600;
 }
 
 .preset-card,
@@ -1603,7 +1665,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   }
 
   .wordmark-name {
-    font-size: 15px;
+    font-size: 12px;
   }
 
   .wordmark-by,
@@ -1720,7 +1782,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   }
 
   .page-title {
-    font-size: 25px;
+    font-size: 21px;
   }
 
   .btn-launch {

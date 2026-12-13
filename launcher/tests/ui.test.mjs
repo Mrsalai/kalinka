@@ -15,10 +15,12 @@ registerHooks({
 })
 const { navigationIndex, renderChoices, renderSwitch, esc } = await import('../src/ui.ts')
 
-test('Play, shader preparation and driver profile require only their own validated paths', () => {
+test('each operation requires only its own validated paths', () => {
   const required = {
     play: ['gameDir', 'larpExe', 'dataDir', 'cacheDir'],
     shaders: ['gameDir', 'larpExe', 'cacheDir'],
+    warm: ['gameDir', 'larpExe', 'dataDir', 'cacheDir'],
+    cacheCheck: ['larpExe', 'dataDir', 'cacheDir'],
     profile: ['larpExe'],
   }
   for (let mask = 0; mask < 16; mask++) {

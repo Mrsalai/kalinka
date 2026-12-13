@@ -30,6 +30,7 @@ function fixture() {
   const state = {
     pathFields, gameTabPathKeys, pathStates: { cacheDir: { state: 'missing', detail: 'Not set' } },
     config: { paths: { cacheDir: input.value } }, ready: false, pathsReady: () => true,
+    refreshCacheStatus() {}, resolveEffectiveTokens: () => ({}),
     updateInstalling: false, updateRevision: 0, cacheEdit: undefined, capturingBind: null, capturedButton: null,
     tab: 'Settings', settingsTab: 'game', HTMLElement, icons: {}, t: String, tx: String, esc: String, backendText: String,
     el: id => ({ 'path-cacheDir': input, 'open-cache': button, 'path-state-cacheDir': label, 'path-dot-cacheDir': dot })[id],
@@ -261,7 +262,7 @@ test('retyping a pending path opens once after its successful write and readines
   assert.deepEqual(s.opened, ['F:/A'])
 })
 
-test('launch waits for the latest cache folder or cancels if it fails or changes', async () => {
+for (const kind of ['shaders', 'warm', 'cacheCheck']) test(kind + ' waits for the latest cache folder or cancels if it fails or changes', async () => {
   for (const result of ['success', 'invalid', 'superseded']) {
     const s = fixture(), write = Promise.withResolvers()
     s.write = write.promise
@@ -269,7 +270,7 @@ test('launch waits for the latest cache folder or cancels if it fails or changes
     s.checks[0].resolve()
     await tick()
     s.press('F:/second')
-    const launch = s.launchProcess('shaders')
+    const launch = s.launchProcess(kind)
     write.resolve()
     await tick()
     assert.deepEqual(s.started, [])
