@@ -540,11 +540,13 @@ fn card_account_mb(a: &crate::hostmem::Account, used: u64) -> (u64, i64) {
 /// figures a run on a small card is judged by.
 /// (LarpCity PR #5691.)
 fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, interval: BudgetWindow) {
+    if !tracing::enabled!(tracing::Level::INFO) {
+        return;
+    }
     let mb = |b: u64| b >> 20;
     let (heaps, taken) = crate::texheap::blocks()
         .zip(crate::texheap::bytes())
         .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
-    let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
     let a = crate::hostmem::now();
     let pools = a
         .largest(crate::hostmem::Place::Card)
@@ -555,6 +557,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
     let (layer_allocated_mb, card_minus_layer_mb) = card_account_mb(&a, f.used);
     let buffers = crate::heaps::card_heap_space();
+    let (kept, [moved, moved_bytes, dropped, no_room]) = crate::mips::report_compaction();
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
@@ -569,7 +572,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         margin_pct = stream_margin_pct(),
         heaps_mb = mb(heaps),
         taken_mb = mb(taken),
-        kept_mb = mb(crate::mips::kept_bytes()),
+        kept_mb = mb(kept),
         moved,
         moved_mb = mb(moved_bytes),
         dropped,
@@ -667,11 +670,13 @@ fn upscaler_on() -> bool {
     crate::rr::ready() || crate::dlssfg::generated_each() > 0
 }
 
-/// Skip the texture heap check with `None`. Otherwise report whether the card
-/// is over target, the only case where a smaller fraction of free space
-/// justifies moving textures.
-pub(crate) fn compaction_pressure(always: bool) -> Option<bool> {
-    compaction_pressure_for(figures(), always, upscaler_on())
+/// The first flag relaxes the slack gate above target. A change in either
+/// flag cancels a retry delay, including the frame that reaches budget.
+/// A sustained overrun with unchanged heaps can still back off (#1468).
+pub(crate) fn compaction_pressure(always: bool) -> Option<(bool, bool)> {
+    let card = figures();
+    let over = compaction_pressure_for(card, always, upscaler_on())?;
+    Some((over, card.is_some_and(|f| f.used >= f.budget)))
 }
 
 fn compaction_pressure_for(figures: Option<Figures>, always: bool, upscaler: bool) -> Option<bool> {

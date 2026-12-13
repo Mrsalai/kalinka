@@ -632,6 +632,8 @@ pub(crate) struct Mips {
     /// By the address of their bytes.
     buffers: BTreeMap<usize, Buffer>,
     store: Store,
+    retry: Option<CompactionProbe>,
+    compaction: CompactionStats,
 }
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
@@ -2265,9 +2267,27 @@ pub(crate) fn submission() {
     if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
         return;
     }
-    with_mips(|m| m.store.trim());
-    if compact_enabled() {
-        check_compaction();
+    let pressure = compaction_pressure();
+    let probe = with_mips(|m| {
+        m.store.trim();
+        let previous = m.retry.take();
+        let (always, over, at_budget) = pressure?;
+        let state = CompactionState {
+            revision: crate::texheap::revision()?,
+            kept_tick: m.store.tick,
+            level: crate::cardmem::pressure_level(),
+            over,
+            at_budget,
+        };
+        let probe = CompactionProbe::due(previous, frame, state, always);
+        if probe.is_none() {
+            m.retry = previous;
+            m.compaction.skipped += 1;
+        }
+        probe
+    });
+    if let Some(probe) = probe {
+        check_compaction(probe);
     }
 }
 
@@ -2317,11 +2337,137 @@ const COMPACT_MOST_REFUSED: u32 = 4;
 /// sparse heaps, moves refused.
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Whether the compaction runs ([`compact`]): on, unless
-/// `LARP_COMPACT_TEXTURES=0`.
-fn compact_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_COMPACT_TEXTURES").as_deref() != Ok("0"))
+/// Cumulative CPU costs inside the existing handles lock. Selection
+/// includes kept drops. Relocation includes publishing the copy commands,
+/// whose eventual GPU execution is outside both timings.
+#[derive(Clone, Copy, Default)]
+struct CompactionStats {
+    no_space: u64,
+    rejected: u64,
+    other: u64,
+    skipped: u64,
+    selection_us: u64,
+    relocation_us: u64,
+}
+
+/// The periodic card summary already takes this lock for the kept bytes.
+/// Sample the refusal breakdown and its total under the same lock.
+pub(crate) fn report_compaction() -> (u64, [u64; 4]) {
+    let (kept, s, totals) = with_mips(|m| (m.store.kept_bytes, m.compaction, compacted()));
+    if s.no_space != 0 || s.rejected != 0 || s.other != 0 {
+        tracing::info!(
+            no_space = s.no_space,
+            rejected_heap = s.rejected,
+            other_failures = s.other,
+            skipped_frames = s.skipped,
+            selection_us = s.selection_us,
+            relocation_us = s.relocation_us,
+            "texture compaction since launch"
+        );
+    }
+    (kept, totals)
+}
+
+/// #1468: four refused moves every frame on a stable pool. After two
+/// fruitless passes, try every fourth frame at least: a handle can settle
+/// without an allocation change. A new kept texture or a change to the
+/// pool, pressure level or card thresholds warrants an immediate look.
+const RETRY_FRAMES: u64 = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CompactionState {
+    revision: u64,
+    kept_tick: u64,
+    level: u32,
+    over: bool,
+    at_budget: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CompactionProbe {
+    frame: u64,
+    state: CompactionState,
+    repeated: bool,
+}
+
+impl CompactionProbe {
+    fn due(previous: Option<Self>, frame: u64, state: CompactionState, always: bool) -> Option<Self> {
+        let previous = previous.filter(|p| {
+            !always && p.state == state && frame.checked_sub(p.frame).is_some_and(|age| (1..=RETRY_FRAMES).contains(&age))
+        });
+        if previous.is_some_and(|p| p.repeated && frame - p.frame < RETRY_FRAMES) {
+            return None;
+        }
+        Some(Self { frame, state, repeated: previous.is_some() })
+    }
+
+    fn retry(self, moved: usize, dropped: u64, no_space: u32, rejected: u32) -> Option<Self> {
+        // A busy worker, a partial pass or a driver error must not arm a delay.
+        (moved == 0 && dropped == 0 && no_space + rejected == COMPACT_MOST_REFUSED).then_some(self)
+    }
+}
+
+#[cfg(test)]
+mod compaction_retry_tests {
+    use super::*;
+
+    const STABLE: CompactionState = CompactionState {
+        revision: 42, kept_tick: 10, level: 2, over: true, at_budget: false,
+    };
+
+    #[test]
+    fn persistent_refusals_skip_at_most_three_passes_then_probe_again() {
+        // #1468: model 9,000 frames with no changes and four failures
+        // per pass. The first two passes still run on consecutive frames.
+        let mut previous = None;
+        let mut attempts = 0;
+        for frame in 0..9000 {
+            let due = CompactionProbe::due(previous, frame, STABLE, false);
+            assert_eq!(due.is_some(), frame == 0 || frame % 4 == 1, "frame {frame}");
+            if let Some(probe) = due {
+                attempts += 4;
+                previous = probe.retry(0, 0, 1, 3);
+            }
+        }
+        assert_eq!(attempts, 9004);
+    }
+
+    #[test]
+    fn progress_partial_failures_or_changes_cancel_the_delay() {
+        let probe = CompactionProbe { frame: 100, state: STABLE, repeated: true };
+        assert!(probe.retry(1, 0, 4, 0).is_none());
+        assert!(probe.retry(0, 1, 0, 4).is_none());
+        assert!(probe.retry(0, 0, 1, 2).is_none());
+        let last = probe.retry(0, 0, 4, 0);
+        assert!(CompactionProbe::due(last, 101, STABLE, false).is_none());
+        assert!(CompactionProbe::due(last, 101, STABLE, true).is_some());
+        assert!(CompactionProbe::due(last, 1, STABLE, false).is_some());
+        for changed in [
+            CompactionState { revision: 44, ..STABLE }, // equal-sized replacement
+            CompactionState { kept_tick: 11, ..STABLE },
+            CompactionState { level: 3, ..STABLE },
+            CompactionState { over: false, ..STABLE },
+            CompactionState { at_budget: true, ..STABLE },
+        ] {
+            let fresh = CompactionProbe::due(last, 101, changed, false).expect("retry on change");
+            let retry = fresh.retry(0, 0, 0, 4);
+            let second = CompactionProbe::due(retry, 102, changed, false).expect("confirm the new state");
+            let retry = second.retry(0, 0, 0, 4);
+            assert!(CompactionProbe::due(retry, 103, changed, false).is_none());
+        }
+    }
+}
+
+/// Whether to bypass retry delays, and the card's two pressure thresholds.
+fn compaction_pressure() -> Option<(bool, bool, bool)> {
+    static MODE: OnceLock<Option<bool>> = OnceLock::new();
+    let always = (*MODE.get_or_init(|| match std::env::var("LARP_COMPACT_TEXTURES") {
+        Ok(v) if v == "0" => None,
+        Ok(v) => Some(v.trim().eq_ignore_ascii_case("always")),
+        Err(_) => Some(false),
+    }))?;
+    let (over, at_budget) = crate::cardmem::compaction_pressure(always)?;
+    Some((always, over, at_budget))
 }
 
 /// The subresources of a texture of `desc` with one plane; none for a format
@@ -2353,14 +2499,8 @@ fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
 /// Heap statistics take allocator locks. Check pressure first and sample
 /// fragmentation without holding up streaming workers on the handles lock.
 /// The move itself always rechecks the live handles and the allocator.
-fn check_compaction() {
-    static COMPACT_ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let always = *COMPACT_ALWAYS.get_or_init(|| {
-        std::env::var("LARP_COMPACT_TEXTURES")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
-    });
-    let Some(card_over) = crate::cardmem::compaction_pressure(always) else { return };
-    if !crate::texheap::fragmented(card_over) {
+fn check_compaction(probe: CompactionProbe) {
+    if !crate::texheap::fragmented(probe.state.over) {
         return;
     }
     let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
@@ -2372,12 +2512,13 @@ fn check_compaction() {
     if let Ok(mut guard) = MIPS.try_lock()
         && let Some(m) = guard.as_mut()
     {
-        compact(m, &sparse);
+        compact(m, &sparse, probe);
     }
 }
 
-fn compact(m: &mut Mips, sparse: &[u64]) {
+fn compact(m: &mut Mips, sparse: &[u64], probe: CompactionProbe) {
     let Some(host) = crate::host::host() else { return };
+    let selecting = std::time::Instant::now();
     let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
     // Kept textures there go first: nothing shows them.
     let frame = crate::frame::current();
@@ -2428,6 +2569,9 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         .map(|(_, g)| g)
         .collect();
     order.sort_by_key(|g| g.rank);
+    m.compaction.selection_us += selecting.elapsed().as_micros() as u64;
+    let relocating = std::time::Instant::now();
+    let (mut no_space, mut rejected) = (0u32, 0u32);
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
     for g in order {
         if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
@@ -2435,10 +2579,17 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         }
         let Some(old) = g.hosted.made() else { continue };
         let Some(count) = single_plane_subresources(g.hosted.desc()) else { continue };
-        let Some((texture, size)) = crate::texheap::relocate(host, old) else {
-            refused += 1;
-            COMPACTED[3].fetch_add(1, Relaxed);
-            continue;
+        let (texture, size) = match crate::texheap::relocate(host, old) {
+            Ok(placed) => placed,
+            Err(reason) => {
+                refused += 1;
+                match reason {
+                    crate::texheap::MoveRefusal::NoSpace => no_space += 1,
+                    crate::texheap::MoveRefusal::RejectedHeap => rejected += 1,
+                    crate::texheap::MoveRefusal::Other => {}
+                }
+                continue;
+            }
         };
         let new = g.hosted.moved(texture, size);
         let mut ops = vec![Op::Copy { from: g.hosted.clone(), into: new.clone(), subresources: (0..count).map(|i| (i, i)).collect() }];
@@ -2458,6 +2609,12 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
     }
     COMPACTED[0].fetch_add(moved as u64, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
+    COMPACTED[3].fetch_add(u64::from(refused), Relaxed);
+    m.compaction.no_space += u64::from(no_space);
+    m.compaction.rejected += u64::from(rejected);
+    m.compaction.other += u64::from(refused - no_space - rejected);
+    m.compaction.relocation_us += relocating.elapsed().as_micros() as u64;
+    m.retry = probe.retry(moved, dropped, no_space, rejected);
 }
 
 /// The compaction since the start (the budget's line, `crate::cardmem`):
