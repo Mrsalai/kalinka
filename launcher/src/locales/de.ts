@@ -1002,6 +1002,8 @@ export default {
   "Water & Reflections": "Wasser & Reflexionen",
   "Water lighting quality": "Qualität der Wasserbeleuchtung",
   "Water quality": "Wasserqualität",
+  "Water reflection fix (experimental)": "Korrektur für Wasserreflexionen (experimentell)",
+  "Try this if shoreline reflections disappear with Ultra global illumination. Applies to the next shader preparation and game launch. Off keeps any LARP_WATER_RESOLVE override.": "Probiere diese Option, wenn bei globaler Beleuchtung auf „Ultra“ Spiegelungen am Ufer verschwinden. Sie gilt ab der nächsten Shader-Vorbereitung und dem nächsten Spielstart. Ausgeschaltet bleibt der Wert von LARP_WATER_RESOLVE erhalten.",
   "Water reflection height": "Höhe der Wasserreflexionen",
   "Water reflection width": "Breite der Wasserreflexionen",
   "Water screen-space reflection": "Wasserreflexionen im Screen Space",

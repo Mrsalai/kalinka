@@ -218,6 +218,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'waterResolve',
+    label: 'Water reflection fix (experimental)',
+    description: 'Try this if shoreline reflections disappear with Ultra global illumination. Applies to the next shader preparation and game launch. Off keeps any LARP_WATER_RESOLVE override.',
+    control: 'toggle',
+  },
+  {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
     description: 'Can improve smoothness. Turn off if your graphics driver crashes.',
@@ -469,6 +475,7 @@ export const graphicsTabFields: string[] = [
   'vsync',
   'frame_rate',
   'texture_detail',
+  'waterResolve',
   'gamma',
   'first_person',
   'first_person_fov',

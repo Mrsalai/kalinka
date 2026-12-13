@@ -1225,6 +1225,8 @@ export default {
   "Water & Reflections": "水體與反射",
   "Water lighting quality": "水面光照品質",
   "Water quality": "水體品質",
+  "Water reflection fix (experimental)": "水面反射修正（實驗性）",
+  "Try this if shoreline reflections disappear with Ultra global illumination. Applies to the next shader preparation and game launch. Off keeps any LARP_WATER_RESOLVE override.": "若將全域光照品質設為「極高」後，岸邊的倒影消失，請試用此選項。下次準備著色器與啟動遊戲時生效。關閉時保留環境變數 LARP_WATER_RESOLVE 的原有值。",
   "Water reflection height": "水面反射高度",
   "Water reflection width": "水面反射寬度",
   "Water screen-space reflection": "水面螢幕空間反射",

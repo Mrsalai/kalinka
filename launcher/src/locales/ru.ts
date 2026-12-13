@@ -1251,6 +1251,8 @@ export default {
   "Water & Reflections": "Вода и отражения",
   "Water lighting quality": "Качество освещения воды",
   "Water quality": "Качество воды",
+  "Water reflection fix (experimental)": "Исправление отражений на воде (экспериментально)",
+  "Try this if shoreline reflections disappear with Ultra global illumination. Applies to the next shader preparation and game launch. Off keeps any LARP_WATER_RESOLVE override.": "Попробуйте эту настройку, если при качестве глобального освещения «Ультра» пропадают отражения у берега. Она действует со следующей подготовки шейдеров и следующего запуска игры. При выключении сохраняется значение LARP_WATER_RESOLVE.",
   "Water reflection height": "Высота отражений на воде",
   "Water reflection width": "Ширина отражений на воде",
   "Water screen-space reflection": "Экранные отражения на воде",

@@ -1002,6 +1002,8 @@ export default {
   "Water & Reflections": "Su ve yansımalar",
   "Water lighting quality": "Su aydınlatma kalitesi",
   "Water quality": "Su kalitesi",
+  "Water reflection fix (experimental)": "Su yansımaları düzeltmesi (deneysel)",
+  "Try this if shoreline reflections disappear with Ultra global illumination. Applies to the next shader preparation and game launch. Off keeps any LARP_WATER_RESOLVE override.": "Genel aydınlatma Ultra olarak ayarlandığında kıyıdaki yansımalar kayboluyorsa bu seçeneği deneyin. Bir sonraki shader hazırlığında ve oyun başlangıcında uygulanır. Kapalıyken LARP_WATER_RESOLVE değeri korunur.",
   "Water reflection height": "Sudaki yansımaların yüksekliği",
   "Water reflection width": "Sudaki yansımaların genişliği",
   "Water screen-space reflection": "Suda ekran alanı yansımaları",

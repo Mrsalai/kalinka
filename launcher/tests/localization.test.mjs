@@ -224,6 +224,24 @@ test('PC Setup localizes independent GPU warnings while keeping the device name'
   }
 })
 
+test('Graphics exposes one localized water reflection switch and names the inherited override', async () => {
+  const field = launchFields.find(f => f.key === 'waterResolve')
+  assert.equal(field.control, 'toggle')
+  assert.equal(graphicsTabFields.filter(key => key === field.key).length, 1)
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') {
+      assert.notEqual(t(field.label), field.label, code)
+      assert.notEqual(t(field.description), field.description, code)
+    }
+    assert.ok(t(field.description).includes('LARP_WATER_RESOLVE'), code)
+    const html = renderSwitch('option', field.key, field.label, false)
+    assert.ok(html.includes('aria-label="' + esc(t(field.label)) + '"'), code)
+    assert.match(html, /data-option="waterResolve"/)
+    assert.doesNotMatch(html, / checked/)
+  }
+})
+
 test('shader preparation modes are available in Advanced and use translated labels', async () => {
   const field = launchFields.find(field => field.key === 'prepareMode')
   assert.equal(field.control, 'select')

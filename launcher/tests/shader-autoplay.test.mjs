@@ -9,7 +9,7 @@ import { ShaderStats } from '../src/shaderStats.ts'
 // Drive the real status and switch handlers without starting a native process.
 const main = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
 const names = ['wireEvents', 'resetLiveMetrics', 'updateShaderDrawer', 'handleProcessStatus',
-  'launchProcess', 'stopProcess', 'isBusyProcess', 'changePath']
+  'launchProcess', 'matchesPreparation', 'stopProcess', 'isBusyProcess', 'changePath']
 const handlers = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 const script = new Script(ts.transpileModule(handlers.map(node => node.getText(main)).join('\n'), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
@@ -21,7 +21,7 @@ async function fixture() {
   const toggle = Object.assign(new HTMLInputElement(), { dataset: { afterShaders: 'play' } })
   const state = {
     HTMLInputElement, ShaderStats, calls, toggle, tab: 'Play', process: undefined, playAfterShaders: undefined,
-    config: { paths: { gameDir: 'F:/first', larpExe: 'F:/first/vodka.exe' } },
+    config: { paths: { gameDir: 'F:/first', larpExe: 'F:/first/vodka.exe' }, launch: { waterResolve: false } },
     ready: true, starting: false, stopping: false, modsBusy: false, runtimeBusy: false,
     updateInstalling: false, updateRevision: 0, pathStates: {}, cacheEdit: undefined,
     app: { addEventListener(type, handler) { events[type] = handler } },
@@ -102,6 +102,40 @@ test('a late executable change before opt-in or during the final save cancels au
     writes.resolve()
     await tick()
     assert.deepEqual(s.calls, [])
+  }
+})
+
+test('shader autoplay requires the same water shader through the final save', async () => {
+  for (const timing of ['before opt-in', 'off tab', 'during save']) {
+    const s = await fixture()
+    const writes = Promise.withResolvers()
+    s.writes = writes.promise
+    if (timing === 'before opt-in') {
+      s.config.launch.waterResolve = true
+      s.updateChrome()
+      assert.equal(s.toggle.disabled, true)
+    }
+    s.check(true)
+    if (timing === 'off tab') {
+      s.tab = 'Settings'
+      s.config.launch.waterResolve = true
+    }
+    s.shaderStats.ingest('PROGRESS 10/10')
+    s.status(false)
+    assert.equal(s.starting, timing === 'during save', timing)
+    if (timing === 'during save') s.config.launch.waterResolve = true
+    writes.resolve()
+    await tick()
+    assert.deepEqual(s.calls, [], timing)
+
+    s.tab = 'Play'
+    await s.prepare()
+    assert.equal(s.toggle.disabled, false)
+    s.check(true)
+    s.shaderStats.ingest('PROGRESS 10/10')
+    s.status(false)
+    await tick()
+    assert.deepEqual(s.calls, [['start_process', 'play']], timing)
   }
 })
 

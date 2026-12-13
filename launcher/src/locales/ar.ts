@@ -1002,6 +1002,8 @@ export default {
   "Water & Reflections": "المياه والانعكاسات",
   "Water lighting quality": "جودة إضاءة المياه",
   "Water quality": "جودة المياه",
+  "Water reflection fix (experimental)": "إصلاح انعكاسات المياه (تجريبي)",
+  "Try this if shoreline reflections disappear with Ultra global illumination. Applies to the next shader preparation and game launch. Off keeps any LARP_WATER_RESOLVE override.": "جرّب هذا الخيار إذا اختفت الانعكاسات قرب الشاطئ عند ضبط الإضاءة الشاملة على «فائق». يسري عند تجهيز المظللات وتشغيل اللعبة في المرة القادمة. عند إيقافه تبقى قيمة متغير البيئة LARP_WATER_RESOLVE كما هي.",
   "Water reflection height": "ارتفاع انعكاسات المياه",
   "Water reflection width": "عرض انعكاسات المياه",
   "Water screen-space reflection": "انعكاسات المياه في مساحة الشاشة",

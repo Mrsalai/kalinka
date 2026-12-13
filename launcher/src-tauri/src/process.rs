@@ -402,6 +402,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         );
     };
     child.env("LARP_SHADER_REPLACE", dir);
+    if config.launch.water_resolve {
+        child.env("LARP_WATER_RESOLVE", "1");
+    }
     if kind == Kind::Shaders {
         return Ok(child);
     }
@@ -2212,24 +2215,53 @@ mod tests {
         assert!(!unsupported_preparation("unexpected argument '--workers'"));
     }
 
-    #[test]
-    fn shader_workers_set_offline_jobs_and_only_a_safe_limit_for_play() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
+    fn shader_config(root: &Path) -> Config {
         let game = root.join("game files");
         fs::create_dir_all(&game).unwrap();
         fs::create_dir_all(root.join("shader-replace")).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
-        let mut config = Config {
+        Config {
             paths: config::Paths {
-                game_dir: game.clone(),
+                game_dir: game,
                 larp_exe: root.join("vodka.exe"),
                 data_dir: root.join("data"),
                 cache_dir: root.join("cache"),
                 ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn water_resolve_matches_play_and_shader_preparation_without_clearing_overrides() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut config = shader_config(root);
+        let water_env = |child: &Command| {
+            child
+                .get_envs()
+                .find(|(key, _)| key.eq_ignore_ascii_case("LARP_WATER_RESOLVE"))
+                .map(|(_, value)| value.map(|v| v.to_owned()))
         };
+        for enabled in [false, true, false] {
+            config.launch.water_resolve = enabled;
+            let expected = enabled.then(|| Some(std::ffi::OsString::from("1")));
+            assert_eq!(water_env(&prepare_command(&config, root, Kind::Profile).unwrap()), None);
+            assert_eq!(water_env(&prepare_command(&config, root, Kind::Play).unwrap()), expected);
+            for action in ["prepare-shaders", "translate"] {
+                let mut child = prepare_command(&config, root, Kind::Shaders).unwrap();
+                shader_command(&mut child, action, &config);
+                assert_eq!(water_env(&child), expected, "{action}");
+            }
+        }
+    }
+
+    #[test]
+    fn shader_workers_set_offline_jobs_and_only_a_safe_limit_for_play() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut config = shader_config(root);
+        let game = config.paths.game_dir.clone();
         let pipeline_env = |child: &Command| {
             child
                 .get_envs()
@@ -2520,6 +2552,7 @@ mod tests {
         "LARP_DUALSENSE",
         "LARP_DS_SDL",
         "LARP_PIPELINE_WORKERS",
+        "LARP_WATER_RESOLVE",
     ];
 
     /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
@@ -2601,6 +2634,7 @@ mod tests {
         launch.dstorage_cache_gb = Some(4);
         launch.gpu_crash_diagnostics = true;
         launch.shader_workers = Some(4);
+        launch.water_resolve = true;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
             .get_envs()
@@ -2616,6 +2650,7 @@ mod tests {
             "LARP_DSTORAGE_CACHE_GB",
             "LARP_D3D12_DRED",
             "LARP_PIPELINE_WORKERS",
+            "LARP_WATER_RESOLVE",
             "LARP_DUALSENSE",
             "LARP_DS_SDL",
         ] {

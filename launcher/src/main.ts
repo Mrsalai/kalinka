@@ -206,7 +206,8 @@ let lookKeysOpen = false
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats = new ShaderStats()
 let shaderResult: { interrupted: boolean } | undefined
-let playAfterShaders: { paths: Paths; enabled: boolean } | undefined
+type ShaderPreparation = { paths: Paths; waterResolve: boolean; enabled: boolean }
+let playAfterShaders: ShaderPreparation | undefined
 
 /* ============================================================================
  * Utilities
@@ -1146,6 +1147,7 @@ function updateShaderDrawer(): void {
   if (cancelBtn) cancelBtn.disabled = stopping
   const autoPlay = el<HTMLInputElement>('after-shaders-play')
   if (autoPlay) {
+    if (playAfterShaders && !matchesPreparation(playAfterShaders)) playAfterShaders = undefined
     autoPlay.checked = !!playAfterShaders?.enabled
     autoPlay.disabled = starting || stopping || !ready || !playAfterShaders
   }
@@ -3304,8 +3306,14 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (revision === updateRevision && typeof chosen === 'string') await changePath(key, chosen)
 }
 
-async function launchProcess(kind: ProcessKind, requestedPaths?: Paths): Promise<void> {
+function matchesPreparation(prepared: ShaderPreparation): boolean {
+  return prepared.waterResolve === config.launch.waterResolve &&
+    Object.entries(prepared.paths).every(([key, path]) => config.paths[key as keyof Paths] === path)
+}
+
+async function launchProcess(kind: ProcessKind, prepared?: ShaderPreparation): Promise<void> {
   if (isBusyProcess() || runtimeBusy || modsBusy || updateInstalling) return
+  if (prepared && !matchesPreparation(prepared)) return
   if (!pathsReady(kind, pathStates)) return
   starting = true
   resetLiveMetrics(kind)
@@ -3326,11 +3334,13 @@ async function launchProcess(kind: ProcessKind, requestedPaths?: Paths): Promise
     await flushPendingWrites()
     if (needsCache && edit !== cacheEdit) return
     // A folder selection can finish while the automatic launch waits for saves.
-    if (requestedPaths && Object.entries(requestedPaths).some(([key, path]) => config.paths[key as keyof Paths] !== path)) return
+    if (prepared && !matchesPreparation(prepared)) return
     if (revision !== updateRevision || updateInstalling || !pathsReady(kind, pathStates)) return
     // Bind the switch to the exact paths sent to Prepare. Changing a path
     // disarms it until another preparation starts, even after a tab change.
-    if (kind === 'shaders') playAfterShaders = { paths: { ...config.paths }, enabled: false }
+    if (kind === 'shaders') {
+      playAfterShaders = { paths: { ...config.paths }, waterResolve: config.launch.waterResolve, enabled: false }
+    }
     await invoke<void>('start_process', { config, kind, changes: {} })
   } catch (error) {
     if (kind === 'shaders') playAfterShaders = undefined
@@ -4971,8 +4981,8 @@ function handleProcessStatus(payload: ProcessStatus): void {
   if (!process.active) {
     const interrupted = process.cancelled || process.failed
     // A 100% progress update can precede cancellation or a failed exit.
-    const requestedPaths = wasPreparing && process.kind === 'shaders' && playAfterShaders?.enabled
-      && !stopping && !interrupted && shaderStats.canAutoPlay ? playAfterShaders.paths : undefined
+    const prepared = wasPreparing && process.kind === 'shaders' && playAfterShaders?.enabled
+      && !stopping && !interrupted && shaderStats.canAutoPlay ? playAfterShaders : undefined
     playAfterShaders = undefined
     stopping = false
     if (process.kind === 'shaders') shaderResult = { interrupted }
@@ -4984,7 +4994,7 @@ function handleProcessStatus(payload: ProcessStatus): void {
       setNotice(process.message, process.failed)
     }
     if (process.kind === 'play') void refreshSettings()
-    if (requestedPaths) void launchProcess('play', requestedPaths)
+    if (prepared) void launchProcess('play', prepared)
   }
   updateChrome()
 }

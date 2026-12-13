@@ -167,6 +167,25 @@ mod tests {
     }
 
     #[test]
+    fn shoreline_resolve_uses_the_render_extent_independently_of_output_size() {
+        // #1224, Series X at 1920x1080. The confirmed dispatch used a
+        // 1472x832 trace. The output window is irrelevant to this decision.
+        let traced = View::Shader(1, None);
+        let written = View::Unordered(2, 0, None);
+        let select = |w, h| {
+            matching_views(&traced, &written, |id| {
+                Some(if id == 1 { texture(w, h, 1) } else { texture(1472, 832, 1) })
+            })
+        };
+        assert_eq!(select(1472, 832), Some((1472, 832)));
+        assert_eq!(select(736, 416), None);
+        assert_eq!(select(1920, 1080), None);
+        let describe = |_| Some(texture(1472, 832, 1));
+        assert_eq!(matching_views(&traced, &View::Unordered(1, 0, None), describe), None);
+        assert_eq!(matching_views(&traced, &View::Unordered(2, 1, None), describe), None);
+    }
+
+    #[test]
     fn compare_the_views_at_the_mip_actually_bound() {
         let mut srv = [0; 10];
         srv[1] = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;

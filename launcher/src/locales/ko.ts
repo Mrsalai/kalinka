@@ -1209,6 +1209,8 @@ export default {
   "Water & Reflections": "물 및 반사",
   "Water lighting quality": "수면 조명 품질",
   "Water quality": "물 품질",
+  "Water reflection fix (experimental)": "수면 반사 수정 (실험적)",
+  "Try this if shoreline reflections disappear with Ultra global illumination. Applies to the next shader preparation and game launch. Off keeps any LARP_WATER_RESOLVE override.": "전역 조명 품질을 울트라로 설정했을 때 물가의 반사가 사라지면 이 옵션을 사용해 보세요. 다음 셰이더 준비 및 게임 실행 시 적용됩니다. 끄면 LARP_WATER_RESOLVE 환경 변수의 기존 값이 유지됩니다.",
   "Water reflection height": "수면 반사 높이",
   "Water reflection width": "수면 반사 너비",
   "Water screen-space reflection": "수면 화면 공간 반사",

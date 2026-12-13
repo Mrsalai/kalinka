@@ -1002,6 +1002,8 @@ export default {
   "Water & Reflections": "Woda i odbicia",
   "Water lighting quality": "Jakość oświetlenia wody",
   "Water quality": "Jakość wody",
+  "Water reflection fix (experimental)": "Poprawka odbić na wodzie (eksperymentalna)",
+  "Try this if shoreline reflections disappear with Ultra global illumination. Applies to the next shader preparation and game launch. Off keeps any LARP_WATER_RESOLVE override.": "Wypróbuj tę opcję, jeśli przy jakości oświetlenia globalnego Ultra znikają odbicia przy brzegu. Zadziała przy następnym przygotowaniu shaderów i uruchomieniu gry. Po wyłączeniu wartość LARP_WATER_RESOLVE pozostanie bez zmian.",
   "Water reflection height": "Wysokość odbić na wodzie",
   "Water reflection width": "Szerokość odbić na wodzie",
   "Water screen-space reflection": "Odbicia na wodzie w przestrzeni ekranu",

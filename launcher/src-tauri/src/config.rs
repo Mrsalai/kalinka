@@ -104,6 +104,7 @@ pub struct LaunchOptions {
     pub vsync: bool,
     pub async_compute: bool,
     pub weather_fix: bool,
+    pub water_resolve: bool,
     pub gpu_crash_diagnostics: bool,
     #[serde(flatten, with = "ds_input")]
     pub ds_input: PlayStationInput,
@@ -145,6 +146,7 @@ impl Default for LaunchOptions {
             vsync: false,
             async_compute: true,
             weather_fix: false,
+            water_resolve: false,
             gpu_crash_diagnostics: false,
             ds_input: PlayStationInput::Auto,
             ds_triggers: true,
@@ -617,6 +619,21 @@ mod tests {
         }
         config.launch.prepare_mode = "unsupported".into();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn water_resolve_is_opt_in_for_new_and_existing_settings() {
+        assert!(!LaunchOptions::default().water_resolve);
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"weatherFix":true}}"#).unwrap();
+        assert!(!config.launch.water_resolve);
+        for enabled in [true, false] {
+            config.launch.water_resolve = enabled;
+            let saved = serde_json::to_value(&config).unwrap();
+            assert_eq!(saved["launch"]["waterResolve"], enabled);
+            let restored = serde_json::from_value::<Config>(saved).unwrap();
+            assert_eq!(restored.launch.water_resolve, enabled);
+            assert!(restored.launch.weather_fix);
+        }
     }
 
     #[test]
