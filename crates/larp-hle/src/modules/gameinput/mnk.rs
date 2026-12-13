@@ -1968,6 +1968,37 @@ impl GameplayControls {
     }
 }
 
+/// Whether the handbrake key is also bound to Xbox X (`X = Space, X` with
+/// `Handbrake = Space`), so an X prompt names it.
+fn handbrake_names_x(b: &Bindings) -> bool {
+    b.handbrake != 0 && b.buttons.iter().any(|&(vk, bit)| vk == b.handbrake && bit == X)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_X_PROMPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a prompt on screen pictures Xbox X ([`larp_game::prompts::shown`]),
+/// logged on each change (capped).
+fn x_prompt_shown() -> bool {
+    #[cfg(test)]
+    {
+        TEST_X_PROMPT.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        static LAST: AtomicBool = AtomicBool::new(false);
+        static LINES: AtomicU32 = AtomicU32::new(0);
+        let shown = larp_game::prompts::shown::face_prompt() == Some(larp_core::pad::PadControl::X);
+        if LAST.swap(shown, Ordering::Relaxed) != shown && LINES.fetch_add(1, Ordering::Relaxed) < 200 {
+            tracing::info!(shown, "driving: X prompt on screen, the handbrake key also sends X");
+        }
+        shown
+    }
+}
+
 /// Evaluates the virtual gamepad state for the current seat, UI mode, and held keys.
 #[allow(clippy::too_many_arguments)]
 fn eval_pad(
@@ -2071,6 +2102,11 @@ fn eval_pad(
     }
     if handbrake_active && held(b.handbrake) {
         vehicle_actions |= A;
+        // A prompt on screen asks for Xbox X (refuel at a pump) and names the
+        // handbrake key, as the first key bound to X: the key also sends X.
+        if handbrake_names_x(b) && x_prompt_shown() {
+            buttons |= X;
+        }
     }
     if yaw_left_vk != 0 && other_held(yaw_left_vk) {
         buttons |= X;
@@ -3864,6 +3900,23 @@ mod tests {
         }
         let numpad = parse("LS = Num2\n").unwrap();
         assert_eq!(press(&numpad, 0x62).buttons, LEFT_STICK);
+    }
+
+    #[test]
+    fn space_also_sends_x_while_an_x_prompt_is_on_screen_in_a_car() {
+        let b = stock_bindings();
+        let keys = [ks(0x20)];
+        let held = |vk: u8| key_held(&keys, vk);
+        let at = |seat| eval_pad(&b, held, &keys, seat, false, false, UiMode::None, PadState::default(), 0, [0.0; 2], GameplayControls::default());
+        assert_eq!(at(Seat::Driver).buttons, A, "no prompt: Space is the handbrake alone");
+        TEST_X_PROMPT.with(|c| c.set(true));
+        assert_eq!(at(Seat::Driver).buttons, A | X, "pump prompt: Space refuels and keeps the handbrake");
+        assert_eq!(at(Seat::BoatDriver).buttons, X, "boats keep Space = X");
+        let no_space_x = parse("KeyboardDriving = 1\nX = X\nHandbrake = Space\n").expect("bindings parse");
+        let keys2 = [ks(0x20)];
+        let pad = eval_pad(&no_space_x, |vk| key_held(&keys2, vk), &keys2, Seat::Driver, false, false, UiMode::None, PadState::default(), 0, [0.0; 2], GameplayControls::default());
+        assert_eq!(pad.buttons & X, 0, "the prompt names another key: Space stays the handbrake");
+        TEST_X_PROMPT.with(|c| c.set(false));
     }
 
     #[test]
