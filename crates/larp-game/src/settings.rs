@@ -43,7 +43,7 @@ pub enum Target {
     /// to 1.
     Sharpening,
     /// Which sharpening filter runs on DLSS output (`larp_gpu::sharpen`):
-    /// 0 AMD RCAS (default), 1 AMD CAS.
+    /// 0 AMD RCAS (default), 1 AMD CAS, 2 NVIDIA Image Scaling.
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
@@ -93,7 +93,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
             Target::RayReconstruction => Some("off"),
-            Target::Sharpener => Some("rcas"),
+            Target::Sharpener => Some("nis"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
             Target::FrameGeneration => Some("off"),
@@ -493,9 +493,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_sharpener",
         page: Page::Picture,
         label: "DLSS sharpener",
-        about: "Sharpening filter used with DLSS: AMD RCAS (anti-ringing + denoise, default) or AMD CAS (contrast-adaptive micro-contrast). Switches live.",
+        about: "DLSS sharpener: NIS (default; can emphasize bright-edge halos/bloom), RCAS (restrained), or CAS (fine detail). Switches live.",
         target: Target::Sharpener,
-        choices: &[c("rcas", 0.0), c("cas", 1.0)],
+        choices: &[c("rcas", 0.0), c("cas", 1.0), c("nis", 2.0)],
         when: When::Now,
         env: Some("LARP_SHARPENER"),
     },
@@ -926,6 +926,15 @@ mod tests {
         }
         assert!(mode.choices.iter().any(|c| c.text == "native" && c.value == 1.0));
         assert!(mode.choices.iter().any(|c| c.text == "quality" && c.value == 2.0 / 3.0));
+    }
+
+    #[test]
+    fn dlss_sharpener_defaults_to_nis() {
+        let sharpener = SETTINGS.iter().find(|s| s.key == "upscaler_sharpener").unwrap();
+        assert_eq!(sharpener.target.layer_default(), Some("nis"));
+        assert!(sharpener.choices.iter().any(|c| c.text == "rcas" && c.value == 0.0));
+        assert!(sharpener.choices.iter().any(|c| c.text == "cas" && c.value == 1.0));
+        assert!(sharpener.choices.iter().any(|c| c.text == "nis" && c.value == 2.0));
     }
 
     #[test]

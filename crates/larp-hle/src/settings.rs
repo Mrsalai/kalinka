@@ -218,10 +218,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
-        // DLSS sharpening filter: rcas (0) or cas (1).
+        // DLSS sharpening filter: rcas (0), cas (1) or NIS (2).
         Target::Sharpener => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "rcas" => Some(0.0),
             "1" | "cas" => Some(1.0),
+            "2" | "nis" => Some(2.0),
             _ => None,
         },
         // One of the option's own values, by its text.
@@ -293,7 +294,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
-        Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
+        Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(2.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
@@ -1187,6 +1188,14 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dlss_sharpener_setting_accepts_nis_name_and_value() {
+        let sharpener = SETTINGS.iter().find(|s| s.target == Target::Sharpener).unwrap();
+        assert_eq!(parse(sharpener, "nis"), Some(Some(2)));
+        assert_eq!(parse(sharpener, "2"), Some(Some(2)));
+        assert_eq!(parse(sharpener, "unsupported"), None);
+    }
 
     #[test]
     fn panel_scale_env_takes_a_percent_or_a_factor_within_bounds() {

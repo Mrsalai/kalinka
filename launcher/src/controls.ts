@@ -533,7 +533,7 @@ export const friendlyDescriptions: Record<string, string> = {
   upscaler_mode: 'Choose Quality for detail, Performance for speed or DLAA for native resolution.',
   ray_reconstruction: 'Uses DLSS to reduce noise in reflections and lighting.',
   upscaler_sharpening: 'Adjusts edge sharpness after upscaling.',
-  upscaler_sharpener: 'RCAS reduces halos. CAS brings out fine detail.',
+  upscaler_sharpener: 'NIS is the default DLSS sharpener and can emphasize bright-edge halos and bloom. RCAS is more restrained; CAS brings out fine detail.',
   frame_generation: 'Adds extra frames for smoother motion.',
   frame_generator: 'DLSS needs an RTX card. FSR works on most GPUs.',
   reflex: 'Reduces the delay between input and what you see.',
@@ -598,7 +598,8 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'xess', label: 'XeSS' },
   ],
   upscaler_sharpener: [
-    { value: 'default', label: 'RCAS', matches: ['default', 'rcas'] },
+    { value: 'default', label: 'NIS', matches: ['default', 'nis'] },
+    { value: 'rcas', label: 'RCAS' },
     { value: 'cas', label: 'CAS' },
   ],
   frame_generation: [

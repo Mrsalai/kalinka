@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Graphics
+- Make NVIDIA Image Scaling the default DLSS sharpener. RCAS and CAS remain selectable; NIS can emphasize bright-edge halos and bloom.
+
 ## 0.7.0 - Camera controls, background saves and experimental Radeon support
 
 ### Camera and launcher
