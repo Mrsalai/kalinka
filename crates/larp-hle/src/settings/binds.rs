@@ -102,7 +102,7 @@ const ROWS: &[(&str, &str, Option<usize>, &[&str])] = &[
     ("Brake / Reverse", CAR, None, &["INPUT_VEH_BRAKE", "INPUT_VEH_CAR_BRAKE", "INPUT_VEH_BOAT_BRAKE", "INPUT_VEH_UNDOCK_FROM_REVERSE"]),
     ("Lean forward", CAR, Some(1), &["Axis INPUT_VEH_MOVE_UD"]),
     ("Lean back", CAR, Some(0), &["Axis INPUT_VEH_MOVE_UD"]),
-    ("Fire drive-by weapon", CAR, None, &["INPUT_VEH_ATTACK", "INPUT_VEH_CAR_ATTACK"]),
+    ("Fire drive-by weapon", CAR, None, &["INPUT_VEH_ATTACK", "INPUT_VEH_CAR_ATTACK", "INPUT_VEH_BOAT_ATTACK"]),
     ("Handbrake", CAR, None, &["INPUT_VEH_HANDBRAKE", "INPUT_VEH_HANDBRAKE_ALT"]),
     ("Horn", CAR, None, &["INPUT_VEH_HORN"]),
     ("Bicycle sprint", CAR, None, &["INPUT_VEH_PUSHBIKE_SPRINT", "INPUT_VEH_PUSHBIKE_SPRINT_ALT"]),

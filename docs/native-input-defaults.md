@@ -146,7 +146,7 @@ In a fist fight, tap R for a light attack and hold it for a heavy one, grab with
 | Brake / Reverse | S | `INPUT_VEH_BRAKE`, `INPUT_VEH_CAR_BRAKE`, `INPUT_VEH_BOAT_BRAKE`, `INPUT_VEH_UNDOCK_FROM_REVERSE` |
 | Lean forward | Shift | `Axis INPUT_VEH_MOVE_UD` |
 | Lean back | Ctrl | `Axis INPUT_VEH_MOVE_UD` |
-| Fire drive-by weapon | LMB | `INPUT_VEH_ATTACK`, `INPUT_VEH_CAR_ATTACK` |
+| Fire drive-by weapon | LMB | `INPUT_VEH_ATTACK`, `INPUT_VEH_CAR_ATTACK`, `INPUT_VEH_BOAT_ATTACK` |
 | Handbrake | Space | `INPUT_VEH_HANDBRAKE`, `INPUT_VEH_HANDBRAKE_ALT` |
 | Horn | E | `INPUT_VEH_HORN` |
 | Bicycle sprint | Shift | `INPUT_VEH_PUSHBIKE_SPRINT`, `INPUT_VEH_PUSHBIKE_SPRINT_ALT` |
