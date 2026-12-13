@@ -286,6 +286,8 @@ export default {
   "Open shader cache": "Ouvrir le cache de shaders",
   "Optional. Mods here load first.": "Facultatif. Les mods de ce dossier se chargent en premier.",
   "Other downloads": "Autres téléchargements",
+  "HDR UI brightness": "Luminosité de l’interface en HDR",
+  "Paper white in nits for the separate HUD plane and VODKA overlays in HDR10.": "Blanc de référence en nits pour la couche distincte du HUD et les superpositions de VODKA en HDR10.",
   "Performance overlay size": "Taille de l’affichage des performances",
   "Plugins": "Plugins",
   "Processed": "Traités",

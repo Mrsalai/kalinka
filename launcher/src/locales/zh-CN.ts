@@ -315,6 +315,8 @@ export default {
   "Draw distance scale": "绘制距离比例",
   "Draws at a lower resolution and upscales the picture.": "以较低分辨率渲染，再放大画面。",
   "Drive-By Aim": "驾车瞄准",
+  "HDR UI brightness": "HDR 界面亮度",
+  "Paper white in nits for the separate HUD plane and VODKA overlays in HDR10.": "HDR10 模式下独立 HUD 图层和 VODKA 叠加层的纸白亮度（尼特）。",
   "Performance overlay size": "性能监控面板大小",
   "PlayStation input": "PlayStation 输入",
   "Native input": "原生",

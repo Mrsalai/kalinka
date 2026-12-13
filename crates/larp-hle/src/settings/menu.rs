@@ -597,7 +597,7 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
-        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+        match s.opts[o].env_name().filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
                 s.menu.note = Some(format!(
                     "Fixed by {var} in the environment: not changed here."
@@ -997,7 +997,7 @@ fn show(s: &mut State) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
     let (effect, effect_tone, state_line) = match selected {
-        Some(o) => match (&o.env, o.def.env) {
+        Some(o) => match (&o.env, o.env_name()) {
             (Some((text, _)), Some(var)) => (
                 format!("Fixed by {var}={text} in the environment; the file's value is not used."),
                 Tone::Fixed,

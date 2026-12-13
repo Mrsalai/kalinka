@@ -6,7 +6,7 @@
 //! Ported from Darner / bandaid (`hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -61,18 +61,37 @@ pub fn status() -> String {
     }
 }
 
-/// SDR UI paper white brightness in nits on an HDR10 output (`LARP_HDR_PAPER_WHITE`, 80..=500, default 150).
-pub fn paper_white() -> f32 {
-    static NITS: OnceLock<f32> = OnceLock::new();
-    *NITS.get_or_init(|| {
-        std::env::var("LARP_HDR_PAPER_WHITE")
-            .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(150.0)
-            .clamp(80.0, 500.0)
+const DEFAULT_WHITE: f32 = 150.0;
+static UI_WHITE: AtomicU32 = AtomicU32::new(DEFAULT_WHITE.to_bits());
+
+fn bounded_white(nits: f32) -> Option<f32> {
+    nits.is_finite().then(|| nits.clamp(80.0, 500.0))
+}
+
+/// Keep the launch override, including its legacy spelling, for standalone
+/// users of the GPU crate and for the settings menu's locked value.
+pub fn paper_white_env() -> Option<(&'static str, f32)> {
+    static ENV: OnceLock<Option<(&'static str, f32)>> = OnceLock::new();
+    *ENV.get_or_init(|| {
+        let (key, text) = ["LARP_HDR_PAPER_WHITE", "DARNER_HDR_PAPER_WHITE"]
+            .into_iter()
+            .find_map(|key| std::env::var(key).ok().map(|text| (key, text)))?;
+        Some((key, bounded_white(text.trim().parse().ok()?)?))
     })
+}
+
+/// Update the next HDR UI composite without touching the swap chain or scene.
+pub fn ask_paper_white(nits: Option<f32>) {
+    let white = nits.and_then(bounded_white).unwrap_or(DEFAULT_WHITE);
+    UI_WHITE.store(white.to_bits(), Ordering::Relaxed);
+}
+
+/// SDR UI paper white in nits on an HDR10 output (80..=500, default 150).
+pub fn paper_white() -> f32 {
+    match paper_white_env() {
+        Some((_, nits)) => nits,
+        None => f32::from_bits(UI_WHITE.load(Ordering::Relaxed)),
+    }
 }
 
 /// SMPTE ST 2084 constants.
@@ -258,6 +277,16 @@ mod tests {
     fn pq_matches_st_2084() {
         for (nits, code) in [(80.0, 497), (100.0, 520), (203.0, 594), (400.0, 668), (1000.0, 769), (10000.0, 1023)] {
             assert_eq!((pq_encode(nits) * 1023.0).round() as u32, code, "{nits} nits");
+        }
+    }
+
+    #[test]
+    fn paper_white_preserves_fractional_overrides_and_rejects_nonfinite_values() {
+        assert_eq!(bounded_white(0.0), Some(80.0));
+        assert_eq!(bounded_white(203.25), Some(203.25));
+        assert_eq!(bounded_white(501.0), Some(500.0));
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(bounded_white(value), None);
         }
     }
 

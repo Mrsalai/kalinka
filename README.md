@@ -216,6 +216,10 @@ If black squares appear around local lights at night, try **Settings → Advance
 
 For a repeatable GPU crash, enable **Settings → Advanced → GPU crash details** before launching again. This adds diagnostic overhead. Turn it off after collecting the log. Command-line users can set `LARP_D3D12_DRED=hw` for hardware breadcrumbs on supported devices.
 
+With HDR10 active, use **Settings → Graphics → HDR UI brightness** in the launcher or **F10 → Picture → HDR UI brightness** in game. The default is 150 nits. Try 203 if the UI looks dim. F10 applies the choice immediately to VODKA overlays and the separate SDR HUD plane. A HUD already drawn into the scene follows the game's exposure. SDR output and the HDR10 switch stay unchanged.
+
+The `[picture]` setting `hdr_paper_white = 203` selects the same preset. Use `default` to reset. The launch override `LARP_HDR_PAPER_WHITE` still takes precedence, accepts decimal values and clamps to 80–500 nits. The older `DARNER_HDR_PAPER_WHITE` works when the primary variable is absent.
+
 In F10, **Picture → Frame-rate cap** (`frame_rate`) limits rendered frames before frame generation. F9 shows the rendered rate first and the estimated output rate in parentheses when frame generation is active. At 2×, 30 rendered FPS gives about 60 output FPS and 60 gives about 120. For an unexpected reading, include the F9 figures and, for DLSS, the `presented_each` value from the `DLSS frame generation: running` line in `launcher.log`.
 
 **Untested → Desired frame rate** (`desired_fps`) is a separate game setting. If controls stop responding after a change, include the `settings menu:` lines from `launcher.log` in your report. They show whether the menu closed and released input.

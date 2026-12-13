@@ -335,6 +335,8 @@ export default {
   "Draw distance scale": "Дальность прорисовки",
   "Draws at a lower resolution and upscales the picture.": "Рендерит в более низком разрешении и масштабирует изображение.",
   "Drive-By Aim": "Прицеливание из транспорта",
+  "HDR UI brightness": "Яркость интерфейса в HDR",
+  "Paper white in nits for the separate HUD plane and VODKA overlays in HDR10.": "Яркость опорного белого в нитах для отдельного слоя HUD и оверлеев VODKA в режиме HDR10.",
   "Performance overlay size": "Размер панели производительности",
   "PlayStation input": "Ввод с контроллера PlayStation",
   "Native input": "Прямой",

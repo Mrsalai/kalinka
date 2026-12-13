@@ -462,6 +462,7 @@ export const graphicsTabFields: string[] = [
   'console',
   'display_mode',
   'hdr',
+  'hdr_paper_white',
   'resolution',
   'ultrawide',
   'allowTearing',

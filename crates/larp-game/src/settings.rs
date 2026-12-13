@@ -71,6 +71,8 @@ pub enum Target {
     DisplayMode,
     /// HDR10 output (`larp_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
     Hdr,
+    /// Paper white for the SDR UI plane and overlays on HDR10 output, in nits.
+    HdrPaperWhite,
     /// Composite draw distance scale (`lod_scale`, `grass_lod`, and inverse
     /// `small_cull_threshold` for `< 100%`) applied dynamically to un-overridden fields.
     DrawScale,
@@ -104,6 +106,7 @@ impl Target {
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
+            Target::HdrPaperWhite => Some("150"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
         }
     }
@@ -128,6 +131,7 @@ impl Target {
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale => false,
@@ -306,10 +310,10 @@ const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
 
-// Keep the INI text and the slider's numeric steps identical.
-macro_rules! degrees {
-    ($($angle:literal),+ $(,)?) => {
-        &[$(c(stringify!($angle), $angle as f64)),+]
+// Keep INI text and numeric menu choices identical.
+macro_rules! numbers {
+    ($($value:literal),+ $(,)?) => {
+        &[$(c(stringify!($value), $value as f64)),+]
     };
 }
 
@@ -426,6 +430,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("the title queries HDR capability once at startup"),
         env: Some("LARP_HDR"),
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR UI brightness",
+        about: "Paper white in nits for the separate HUD plane and VODKA overlays in HDR10.",
+        target: Target::HdrPaperWhite,
+        choices: numbers![80, 100, 120, 150, 180, 203, 250, 300, 350, 400, 450, 500],
+        when: When::Now,
+        env: Some("LARP_HDR_PAPER_WHITE"),
     },
     Setting {
         key: "frame_rate",
@@ -585,7 +599,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "First-person FOV",
         about: "Base horizontal field of view at 16:9. Zoom still works.",
         target: Target::FirstPersonFov,
-        choices: degrees![
+        choices: numbers![
             70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
             80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
             90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
@@ -926,6 +940,23 @@ mod tests {
         }
         assert!(mode.choices.iter().any(|c| c.text == "native" && c.value == 1.0));
         assert!(mode.choices.iter().any(|c| c.text == "quality" && c.value == 2.0 / 3.0));
+    }
+
+    #[test]
+    fn hdr_ui_brightness_changes_only_the_layer() {
+        let def = SETTINGS.iter().find(|s| s.key == "hdr_paper_white").unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::HdrPaperWhite);
+        assert_eq!(def.target.layer_default(), Some("150"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert_eq!(def.when, When::Now);
+        assert_eq!(def.env, Some("LARP_HDR_PAPER_WHITE"));
+        let steps = [80, 100, 120, 150, 180, 203, 250, 300, 350, 400, 450, 500];
+        assert_eq!(def.choices.len(), steps.len());
+        for (c, nits) in def.choices.iter().zip(steps) {
+            assert_eq!(c.text, nits.to_string());
+            assert_eq!(c.value, f64::from(nits));
+        }
     }
 
     #[test]

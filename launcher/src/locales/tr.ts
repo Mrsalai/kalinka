@@ -285,6 +285,8 @@ export default {
   "Downloading…": "İndiriliyor…",
   "Draw distance scale": "Görüş mesafesi çarpanı",
   "Drive-By Aim": "Araçtan nişan al",
+  "HDR UI brightness": "HDR arayüz parlaklığı",
+  "Paper white in nits for the separate HUD plane and VODKA overlays in HDR10.": "HDR10 modunda ayrı HUD katmanı ve VODKA kaplamaları için nit cinsinden referans beyaz parlaklığı.",
   "Performance overlay size": "Performans göstergesi boyutu",
   "PlayStation input": "PlayStation girişi",
   "Native input": "Yerel",

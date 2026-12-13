@@ -320,6 +320,8 @@ export default {
   "Draw distance scale": "표시 거리 배율",
   "Draws at a lower resolution and upscales the picture.": "낮은 내부 해상도로 렌더링한 뒤 고해상도로 업스케일합니다.",
   "Drive-By Aim": "차량 사격 조준",
+  "HDR UI brightness": "HDR UI 밝기",
+  "Paper white in nits for the separate HUD plane and VODKA overlays in HDR10.": "HDR10에서 별도의 HUD 레이어와 VODKA 오버레이에 적용할 기준 흰색 밝기(니트)입니다.",
   "Performance overlay size": "성능 오버레이 크기",
   "PlayStation input": "PlayStation 입력",
   "Native input": "네이티브",

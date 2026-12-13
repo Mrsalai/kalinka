@@ -285,6 +285,8 @@ export default {
   "Downloading…": "جارٍ التنزيل…",
   "Draw distance scale": "مقياس مسافة الرسم",
   "Drive-By Aim": "التصويب من المركبة",
+  "HDR UI brightness": "سطوع واجهة HDR",
+  "Paper white in nits for the separate HUD plane and VODKA overlays in HDR10.": "سطوع الأبيض المرجعي بوحدة نيت لطبقة HUD المنفصلة وتراكبات VODKA في وضع HDR10.",
   "Performance overlay size": "حجم عرض مؤشرات الأداء",
   "PlayStation input": "إدخال PlayStation",
   "Native input": "مباشر",

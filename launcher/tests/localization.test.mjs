@@ -6,6 +6,7 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import {
   launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, renderDimensions, segmentedTitleControls,
+  isBinarySwitchDef, titleSwitchOff,
   advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions,
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
@@ -147,6 +148,50 @@ test('PlayStation input uses one localized select and preserves effects while SD
         assert.ok(render(input).includes(warning), code)
         sdl[property] = []
       }
+    }
+  }
+})
+
+test('HDR UI brightness has its own localized selector with Auto (150) and explicit nit values', async () => {
+  const key = 'hdr_paper_white'
+  const label = 'HDR UI brightness'
+  const description = 'Paper white in nits for the separate HUD plane and VODKA overlays in HDR10.'
+  const choices = ['80', '100', '120', '150', '180', '203', '250', '300', '350', '400', '450', '500']
+  const def = { key, label, description, choices, defaultDetail: '150', launchOnly: false, advanced: false }
+  assert.equal(graphicsTabFields.filter(k => k === key).length, 1)
+  assert.equal(graphicsTabFields[graphicsTabFields.indexOf('hdr') + 1], key)
+  const settings = read('../../crates/larp-game/src/settings.rs')
+  for (const text of [key, label, description]) assert.ok(settings.includes(JSON.stringify(text)), text)
+
+  const main = ts.createSourceFile('main.ts', read('../src/main.ts'), ts.ScriptTarget.Latest, true)
+  const names = ['renderTitleSettingRow', 'getFieldDimState', 'displayChoice', 'isTitleModified', 'settingValue', 'formatChoiceLabel']
+  const declarations = main.statements.filter(node =>
+    (ts.isVariableStatement(node) && node.declarationList.declarations.some(d => d.name.getText() === 'TITLE_CASE')) ||
+    (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)))
+  const state = {
+    config: { launch: {} }, values: { hdr: 'off' }, pendingSettingWrites: {}, isNvidiaGpu: () => false,
+    friendlyDescriptions, segmentedTitleControls, titleSwitchOff, isBinarySwitchDef, icons: {},
+    t, esc, tx: (...args) => esc(t(...args)),
+  }
+  runInNewContext(ts.transpileModule(declarations.map(node => node.getText()).join('\n'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText, state)
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') {
+      assert.notEqual(t(label), label, code)
+      assert.notEqual(t(description), description, code)
+    }
+    for (const selected of ['default', '150', '203', '500']) {
+      state.values[key] = selected
+      const html = state.renderTitleSettingRow(def)
+      assert.ok(html.includes(esc(t(label))) && html.includes(esc(t(description))), code)
+      assert.match(html, /<select [^>]*data-setting="hdr_paper_white">/)
+      const options = [...html.matchAll(/<option value="([^"]+)"( selected)?>([^<]*)<\/option>/g)]
+      assert.deepEqual(options.map(([, value]) => value), ['default', ...choices], code)
+      assert.equal(options[0][3], esc(t('Auto ({0})', '150')), code)
+      assert.deepEqual(options.filter(option => option[2]).map(option => option[1]), [selected], code)
+      assert.equal(state.values.hdr, 'off')
     }
   }
 })

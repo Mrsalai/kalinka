@@ -61,6 +61,10 @@ struct Opt {
 }
 
 impl Opt {
+    fn env_name(&self) -> Option<&'static str> {
+        env_name(self.def)
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
@@ -87,6 +91,7 @@ impl Opt {
         match pick {
             None if self.def.target == Target::FirstPersonFov => "Game default".to_owned(),
             Some(i) if self.def.target == Target::FirstPersonFov => format!("{} deg", self.def.choices[i].text),
+            Some(i) if self.def.target == Target::HdrPaperWhite => format!("{} nits", self.def.choices[i].text),
             Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
                 "Game Default (TAAU)".to_owned()
             }
@@ -187,9 +192,16 @@ fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     (v.is_finite() && (min..=max).contains(&v)).then_some(v)
 }
 
+fn env_name(s: &Setting) -> Option<&'static str> {
+    if s.target == Target::HdrPaperWhite && let Some((name, _)) = larp_gpu::hdr::paper_white_env() {
+        return Some(name);
+    }
+    s.env
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
-    let var = s.env?;
+    let var = env_name(s)?;
     let text = std::env::var(var).ok()?;
     let value = match s.target {
         Target::UpscalerScale => text
@@ -264,6 +276,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
+        Target::HdrPaperWhite => larp_gpu::hdr::paper_white_env().map(|(_, nits)| f64::from(nits)),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -314,6 +327,7 @@ fn ours(target: Target, value: Option<f64>) {
         // Borderless fullscreen by default unless windowed is chosen.
         Target::DisplayMode => larp_gpu::ask_display_mode(value.is_none_or(|v| v >= 0.5)),
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
+        Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
@@ -334,7 +348,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
-        Target::Hdr => larp_gpu::hdr::status(),
+        Target::Hdr | Target::HdrPaperWhite => larp_gpu::hdr::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::FirstPerson
@@ -499,7 +513,7 @@ pub fn load(path: PathBuf) {
         .filter_map(|o| {
             o.env
                 .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
+                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.env_name().unwrap_or_default()))
         })
         .collect();
     println!(
@@ -523,7 +537,7 @@ pub fn load(path: PathBuf) {
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         let given = match &o.env {
-            Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            Some((_, v)) => format!("{} from {}", o.number(*v), o.env_name().unwrap_or_default()),
             None => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
@@ -721,6 +735,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -759,6 +774,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -1204,6 +1220,79 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_ui_brightness_changes_live_and_respects_both_override_names() {
+        use larp_gpu::hdr::{paper_white, paper_white_env};
+        use std::fs;
+
+        const CHILD: &str = "LARP_TEST_HDR_UI";
+        const KEY: &str = "LARP_HDR_PAPER_WHITE";
+        const LEGACY: &str = "DARNER_HDR_PAPER_WHITE";
+        // The menu and the environment cache are process-wide.
+        let Ok(case) = std::env::var(CHILD) else {
+            for case in ["edit", KEY, LEGACY] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, case)
+                    .env_remove(KEY)
+                    .env_remove(LEGACY);
+                if case != "edit" {
+                    cmd.env(LEGACY, "250.5");
+                }
+                if case == KEY {
+                    cmd.env(KEY, "900");
+                }
+                let out = cmd.output().unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success() && stdout.contains("1 passed;"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+            }
+            return;
+        };
+        let def = SETTINGS.iter().find(|s| s.target == Target::HdrPaperWhite).unwrap();
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(parse(def, "999"), None);
+        assert!(file::default_text().contains("hdr_paper_white = default\n"));
+        let path = std::env::temp_dir().join(format!("larp-hdr-ui-{}.ini", std::process::id()));
+        let text = "[picture]\nhdr = off\nhdr_paper_white = 180\n";
+        fs::write(&path, text).unwrap();
+        load(path.clone());
+        let press = |action| {
+            assert!(input(action, true));
+            input(0, false);
+        };
+        let row = SETTINGS.iter()
+            .filter(|s| s.page == def.page && !s.at_launch() && !s.ini_only())
+            .position(|s| s.target == def.target)
+            .unwrap();
+        press(TOGGLE);
+        for _ in 0..row {
+            press(DOWN);
+        }
+        if case == "edit" {
+            assert_eq!(paper_white(), 180.0);
+            for (label, nits) in [("203", 203.0), ("250", 250.0), ("300", 300.0), ("350", 350.0),
+                                  ("400", 400.0), ("450", 450.0), ("500", 500.0), ("default", 150.0)] {
+                press(CONFIRM);
+                press(RIGHT);
+                press(CONFIRM);
+                assert_eq!(paper_white(), nits);
+                assert_eq!(fs::read_to_string(&path).unwrap(), text.replace("180", label));
+                assert!(!QUEUED.load(Ordering::Acquire));
+            }
+        } else {
+            let expected = if case == KEY { 500.0 } else { 250.5 };
+            assert_eq!(paper_white_env(), Some((case.as_str(), expected)));
+            assert_eq!(env_name(def), Some(case.as_str()));
+            press(CONFIRM);
+            press(RIGHT);
+            press(CONFIRM);
+            assert_eq!(paper_white(), expected);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        press(TOGGLE);
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn panel_scale_env_takes_a_percent_or_a_factor_within_bounds() {
