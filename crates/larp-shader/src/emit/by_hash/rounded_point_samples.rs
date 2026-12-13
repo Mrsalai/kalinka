@@ -1,4 +1,4 @@
-// Data for by_hash::ROUNDED_POINT_SAMPLES, keyed per program by rules_for.
+// The entries of `by_hash::ROUNDED_POINT_SAMPLES` are data keyed per program by rules_for.
 &[
     // cascadeshadows_processing:CS_MinMaxGenerateMipMaps (#1246). Nine image_sample_l
     // instructions build levels 4..7 from the corners of 2x2 blocks of the previous

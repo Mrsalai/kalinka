@@ -4,7 +4,7 @@
 .SYNOPSIS
 Runs the local runtime and launcher checks without packaging or launching the game.
 .PARAMETER Scope
-Runtime runs the core library and CLI tests. Launcher builds the UI and tests
+Runtime runs the library, CLI and integration tests. Launcher builds the UI and tests
 the Tauri workspace. Full (the default) runs both.
 .EXAMPLE
 .\scripts\check.ps1 -Scope Runtime
@@ -37,13 +37,14 @@ $cargo = (Get-Command cargo -CommandType Application | Select-Object -First 1).S
 Push-Location -LiteralPath $repo
 try {
     if ($Scope -ne 'Launcher') {
+        # Share the host shader build across the CLI and libraries. Include
+        # the shader cache key and CLI output integration tests in this run.
         Invoke-Check $cargo @(
-            'test', '--locked', '--lib',
+            'test', '--locked', '--tests', '--no-fail-fast', '-p', 'larp',
             '-p', 'larp-core', '-p', 'larp-loader', '-p', 'larp-pipeline', '-p', 'larp-formats',
             '-p', 'larp-deflate', '-p', 'larp-opus',
             '-p', 'larp-gpu', '-p', 'larp-shader', '-p', 'larp-hle', '-p', 'larp-game', '-p', 'larp-ultrawide'
         )
-        Invoke-Check $cargo @('test', '--locked', '-p', 'larp')
     }
 
     if ($Scope -ne 'Runtime') {
