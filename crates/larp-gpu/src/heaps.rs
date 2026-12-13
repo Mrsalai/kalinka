@@ -238,11 +238,20 @@ fn upload_room_low(runs: impl Iterator<Item = u64>) -> bool {
     true
 }
 
+/// Skip the entire free list if even the sum of its runs is too small.
+/// Keep the iterator lazy so the two-slot cutoff also stops visiting heaps.
+#[inline]
+fn upload_heaps_low<R, I>(heaps: impl Iterator<Item = (u64, R)>) -> bool
+where
+    R: FnOnce() -> I,
+    I: Iterator<Item = u64>,
+{
+    upload_room_low(heaps.filter(|(free, _)| *free >= MOST).flat_map(|(_, runs)| runs()))
+}
+
 fn needs_room(pool: &Pool) -> bool {
     pool.growth == Growth::Ready && !PRESSURE.load(Ordering::Relaxed)
-        && upload_room_low(
-            pool.heaps.iter().flatten().filter(|h| h.free_bytes >= MOST).flat_map(|h| h.free.values().copied()),
-        )
+        && upload_heaps_low(pool.heaps.iter().flatten().map(|h| (h.free_bytes, move || h.free.values().copied())))
 }
 
 fn request_growth(device: &ID3D12Device) {
@@ -593,6 +602,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn upload_heaps_skip_small_free_lists_but_include_exact_fits() {
+        let visits = std::cell::Cell::new(0);
+        let heaps = [[MOST - STEP, 0], [MOST, 0], [MOST / 2, MOST / 2], [MOST, 0], [HEAP, 0]];
+        let mut candidates = heaps.into_iter().map(|runs| {
+            let free = runs.iter().sum();
+            let visits = &visits;
+            (free, move || runs.into_iter().inspect(move |_| visits.set(visits.get() + 1)))
+        });
+        assert!(!upload_heaps_low(candidates.by_ref()));
+        assert_eq!(visits.get(), 5);
+        assert_eq!(candidates.len(), 1);
     }
 
     #[test]
