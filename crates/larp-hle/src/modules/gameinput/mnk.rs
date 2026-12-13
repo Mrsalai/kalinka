@@ -444,6 +444,8 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "AircraftYawRight", aliases: &["aircraft_yaw_right", "YawRight"], label: "Aircraft Yaw Right (B)", about: "Yaw right in aircraft when KeyboardDriving=1 (default E; Delete disables).", default_text: "E" },
     ControlMeta { key: "AircraftPitchForward", aliases: &[], label: "Aircraft Pitch Forward", about: "Lower the nose. Bind both pitch directions to use forward/back for throttle.", default_text: "Shift" },
     ControlMeta { key: "AircraftPitchBack", aliases: &[], label: "Aircraft Pitch Back", about: "Raise the nose. Clear either pitch direction to restore forward/back for pitch.", default_text: "Ctrl" },
+    ControlMeta { key: "AircraftAccelerate", aliases: &["aircraft_accelerate", "AircraftThrottleUp"], label: "Aircraft Accelerate (RT)", about: "Piloting: throttle up (RT). Empty: MoveUp while pitch is on its own keys. Several keys allowed.", default_text: "" },
+    ControlMeta { key: "AircraftDecelerate", aliases: &["aircraft_decelerate", "AircraftThrottleDown"], label: "Aircraft Decelerate (LT)", about: "Piloting: throttle down / brake (LT). Empty: MoveDown while pitch is on its own keys. Several keys allowed.", default_text: "" },
     ControlMeta { key: "AircraftGear", aliases: &["aircraft_gear", "LandingGear"], label: "Aircraft Landing Gear (LS)", about: "Toggle landing gear while piloting. This key takes priority over Quick Throw.", default_text: "G" },
     ControlMeta { key: "Headlights", aliases: &["headlights"], label: "Vehicle Headlights (Native)", about: "Native PC headlights toggle in cars without ducking (requires NativeActions=1).", default_text: "H" },
     ControlMeta { key: "QuickThrow", aliases: &["quick_throw"], label: "Quick Throw / Detonate", about: "Native PC quick-throw while aiming and detonate explosives (requires NativeActions=1).", default_text: "G" },
@@ -495,6 +497,9 @@ AircraftYawRight = E
 AircraftPitchForward = Shift
 AircraftPitchBack = Ctrl
 AircraftGear = G
+# Own throttle keys while piloting, e.g. AircraftAccelerate = R, Num9 (unset: MoveUp / MoveDown)
+# AircraftAccelerate =
+# AircraftDecelerate =
 Focus = CapsLock, Mouse4
 RightStickMouse = Alt
 VehicleMenu = LAlt
@@ -609,6 +614,8 @@ struct Bindings {
     /// Driving lean keys (`LeanForward` / `LeanBack`, default Shift / Ctrl):
     /// while driving they only lean, their pad buttons rest.
     lean: [Vec<u8>; 2],
+    /// `AircraftAccelerate` / `AircraftDecelerate`: RT / LT while piloting.
+    aircraft_throttle: [Vec<u8>; 2],
     /// `CinematicCamera`: in a vehicle, D-Pad Down held + Menu tapped.
     cinematic_camera: u8,
     /// `BikeBoost`: LS on a motorbike / moped.
@@ -682,6 +689,9 @@ impl FlightControls {
         }
         if flight.gear != 0 {
             flight.consumed.extend(key_sides(flight.gear));
+        }
+        for &vk in b.aircraft_throttle.iter().flatten() {
+            flight.consumed.extend(key_sides(vk));
         }
         flight
     }
@@ -952,6 +962,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         right_stick_mouse: 0x12,
         vehicle_menu: 0xA4,
         lean: [vec![0x10], vec![0x11]],
+        aircraft_throttle: [Vec::new(), Vec::new()],
         cinematic_camera: b'Y',
         soft_triggers: b'T',
         soft_auto: true,
@@ -1084,6 +1095,18 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
             if !is_unbound(input) {
                 let keys = input.split(',').map(|k| key(k).ok_or_else(err)).collect::<Result<Vec<_>, _>>()?;
                 b.lean[direction].extend(keys);
+            }
+            continue;
+        }
+        let throttle = ["AircraftAccelerate", "AircraftDecelerate"].iter().position(|name| {
+            out.eq_ignore_ascii_case(name)
+                || CONTROLS.iter().any(|m| m.key == *name && m.aliases.iter().any(|a| out.eq_ignore_ascii_case(a)))
+        });
+        if let Some(direction) = throttle {
+            b.aircraft_throttle[direction].clear();
+            if !is_unbound(input) && !input.trim().is_empty() {
+                let keys = input.split(',').map(|k| key(k).ok_or_else(err)).collect::<Result<Vec<_>, _>>()?;
+                b.aircraft_throttle[direction].extend(keys);
             }
             continue;
         }
@@ -1972,6 +1995,12 @@ pub(crate) fn format_binding(control_key: &str) -> String {
     if control_key.eq_ignore_ascii_case("LeanBack") || control_key.eq_ignore_ascii_case("BikeLeanBack") {
         return fmt_list(&b.lean[1]);
     }
+    if control_key.eq_ignore_ascii_case("AircraftAccelerate") {
+        return fmt_list(&b.aircraft_throttle[0]);
+    }
+    if control_key.eq_ignore_ascii_case("AircraftDecelerate") {
+        return fmt_list(&b.aircraft_throttle[1]);
+    }
     if control_key.eq_ignore_ascii_case("Horn") {
         return fmt_one(b.horn);
     }
@@ -2554,9 +2583,22 @@ fn eval_pad(
     let mut left_y = move_up - move_down;
 
     if flying {
+        // `AircraftAccelerate` / `AircraftDecelerate` (empty: MoveUp / MoveDown
+        // once pitch has keys of its own, as in 0.7.0).
+        let [accelerate, decelerate] = &b.aircraft_throttle;
+        if !accelerate.is_empty() {
+            right_trigger = right_trigger.max(axis(accelerate));
+        }
+        if !decelerate.is_empty() {
+            left_trigger = left_trigger.max(axis(decelerate));
+        }
         if !b.flight.pitch[0].is_empty() {
-            right_trigger = right_trigger.max(move_up);
-            left_trigger = left_trigger.max(move_down);
+            if accelerate.is_empty() {
+                right_trigger = right_trigger.max(move_up);
+            }
+            if decelerate.is_empty() {
+                left_trigger = left_trigger.max(move_down);
+            }
             left_y = axis(&b.flight.pitch[0]) - axis(&b.flight.pitch[1]);
         }
         if b.flight.gear != 0 && held(b.flight.gear) {
@@ -3677,6 +3719,32 @@ mod tests {
     fn follow_pad_layout_defaults_on_and_reads_off() {
         assert!(parse(&with_default_keys("")).unwrap().follow_pad_layout);
         assert!(!parse(&with_default_keys("FollowPadLayout = 0\n")).unwrap().follow_pad_layout);
+    }
+    #[test]
+    fn aircraft_throttle_keys_are_their_own_and_default_to_move_up_down() {
+        let fly = |b: &Bindings, down: &[u8]| {
+            let keys: Vec<KeyState> = down.iter().map(|&k| ks(k)).collect();
+            eval_pad(b, |k| down.contains(&k), &keys, Seat::AircraftPilot, false, false, UiMode::None,
+                PadState::default(), 0, [0.0; 2], GameplayControls::default())
+        };
+        // Defaults: W / S throttle once pitch has its own keys (0.7.0).
+        let stock = parse(&with_default_keys("")).unwrap();
+        assert!(stock.aircraft_throttle.iter().all(Vec::is_empty));
+        assert_eq!(fly(&stock, &[b'W']).right_trigger, 1.0);
+        assert_eq!(fly(&stock, &[b'S']).left_trigger, 1.0);
+        let b = parse(&with_default_keys("X = R\nAircraftAccelerate = R, Num8\nAircraftDecelerate = F\n")).unwrap();
+        assert_eq!(b.aircraft_throttle, [vec![b'R', 0x68], vec![b'F']]);
+        let r = fly(&b, &[b'R']);
+        assert_eq!(r.right_trigger, 1.0);
+        assert_eq!(r.buttons & X, 0, "R only throttles while piloting");
+        assert_eq!(fly(&b, &[b'F']).left_trigger, 1.0);
+        // With their own keys, W / S no longer throttle.
+        assert_eq!(fly(&b, &[b'W']).right_trigger, 0.0);
+        assert_eq!(fly(&b, &[b'S']).left_trigger, 0.0);
+        // On foot the keys keep their buttons.
+        let foot = eval_pad(&b, |k| k == b'R', &[ks(b'R')], Seat::None, false, false, UiMode::None,
+            PadState::default(), 0, [0.0; 2], GameplayControls::default());
+        assert_ne!(foot.buttons & X, 0);
     }
     #[test]
     fn bracket_steps_round_trip_at_low_sensitivity() {
