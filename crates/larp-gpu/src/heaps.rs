@@ -224,6 +224,11 @@ const UPLOAD_LIMIT: usize = 8;
 const UPLOAD_IDLE_MS: u64 = 10_000;
 static PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn needs_room(pool: &Pool) -> bool {
+    pool.growth == Growth::Ready && !PRESSURE.load(Ordering::Relaxed)
+        && upload_heaps_low(pool.heaps.iter().flatten().map(|h| (h.free_bytes, move || h.free.values().copied())))
+}
+
 /// Count whole maximum-size uploads in each contiguous run. Once two fit,
 /// the refill decision no longer depends on the rest of the pool.
 #[inline]
@@ -247,11 +252,6 @@ where
     I: Iterator<Item = u64>,
 {
     upload_room_low(heaps.filter(|(free, _)| *free >= MOST).flat_map(|(_, runs)| runs()))
-}
-
-fn needs_room(pool: &Pool) -> bool {
-    pool.growth == Growth::Ready && !PRESSURE.load(Ordering::Relaxed)
-        && upload_heaps_low(pool.heaps.iter().flatten().map(|h| (h.free_bytes, move || h.free.values().copied())))
 }
 
 fn request_growth(device: &ID3D12Device) {
