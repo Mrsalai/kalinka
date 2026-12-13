@@ -38,6 +38,7 @@
 //! build; contributed under this tree's licence.
 
 mod apply;
+mod guard;
 mod hooks;
 mod image;
 mod plan;
@@ -82,9 +83,10 @@ pub fn install(blake3_hex: &str, base: usize) {
         return;
     }
     // The tab list last: without it nothing of ours shows, so a detour that
-    // cannot be placed before it leaves the menu without our tab (the ones
-    // placed before it stay, as pass-throughs: with no tab of ours they
-    // call the title's function and change nothing).
+    // cannot be placed before it leaves the menu without our tab. The ones
+    // placed before it stay, as pass-throughs: our parts run only once all
+    // are placed (`guard::GUARD.activate` below), so they call the title's
+    // function alone.
     let placed = [
         (
             "the sections finish",
@@ -128,6 +130,9 @@ pub fn install(blake3_hex: &str, base: usize) {
     if !placed {
         return;
     }
+    // Our parts run from now on (`guard`): until here every entry placed
+    // calls the title's function alone.
+    guard::GUARD.activate();
     larp_hle::settings::adopt_title_changes();
     println!(
         "native menu    on: a VODKA tab in the game's settings menu, up to {rows} rows ({left_out} options F10 does not list left out; a build of the tab also leaves out options a variable fixes), {texts} texts"

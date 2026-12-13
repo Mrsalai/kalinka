@@ -894,6 +894,13 @@ pub fn adopt_title_changes() {
     ADOPT.store(true, Ordering::Release);
 }
 
+/// The native menu stopped (a panic in it): the title menu's changes are
+/// put back again as before [`adopt_title_changes`], since nothing keeps
+/// the menu's copies in step any more.
+pub fn stop_adopting() {
+    ADOPT.store(false, Ordering::Release);
+}
+
 /// The title's settings menu opened; `copy` is the copy of the block it
 /// made at its open (the one it puts back when the player discards the
 /// menu's changes; its working copy is made from it). What the menu's copies
