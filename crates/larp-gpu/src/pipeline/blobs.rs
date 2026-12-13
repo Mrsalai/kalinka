@@ -540,6 +540,17 @@ fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
     false
 }
 
+/// A manifest hit in the existing index needs neither a text name nor
+/// the writer queue's lock. A miss must still go through [`on_disk`]:
+/// a writer may have moved the blob from the queue to the index in between.
+pub(super) fn manifest_on_disk(key: &[u8; 16]) -> bool {
+    entries_dir().is_some() && manifest_candidate(DISK_INDEX.get(), key, on_disk)
+}
+
+fn manifest_candidate(index: Option<&DiskIndex>, key: &[u8; 16], fallback: impl FnOnce(&str) -> bool) -> bool {
+    index.is_some_and(|index| index.contains(key)) || fallback(&super::manifest::to_hex(key))
+}
+
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
 pub(crate) fn on_disk(name: &str) -> bool {
@@ -553,10 +564,31 @@ pub(crate) fn on_disk(name: &str) -> bool {
     std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
 }
 
+/// The synchronous creation call borrows the payload. Only the writer's
+/// queue shares it. Keep a validated file in its original allocation.
+enum Blob {
+    Queued(Arc<[u8]>),
+    File(Vec<u8>),
+}
+
+impl Blob {
+    fn from_file(bytes: Vec<u8>) -> Option<Self> {
+        validated_payload(&bytes)?;
+        Some(Self::File(bytes))
+    }
+
+    fn payload(&self) -> &[u8] {
+        match self {
+            Self::Queued(bytes) => bytes,
+            Self::File(bytes) => &bytes[HEADER..],
+        }
+    }
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>),
+    Blob(Blob),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -566,7 +598,7 @@ enum Found {
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(blob.clone());
+        return Found::Blob(Blob::Queued(Arc::clone(blob)));
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -575,8 +607,7 @@ fn read(name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => validated_payload(&bytes)
-            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload))),
+        Ok(bytes) => Blob::from_file(bytes).map_or(Found::Damaged, Found::Blob),
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -729,15 +760,16 @@ pub(super) fn pipeline(
     let began = Instant::now();
     let (found, replace) = match read(name) {
         Found::Blob(blob) => {
+            let payload = blob.payload();
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Attempt { name, cached: Some(&blob) })
+                create(Attempt { name, cached: Some(payload) })
             };
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
-                    COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
+                    COUNTS.blob_bytes[kind].fetch_add(payload.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
                         format!(
@@ -1342,6 +1374,52 @@ mod tests {
     }
 
     #[test]
+    fn cached_payload_borrows_the_validated_file_or_shared_writer_bytes() {
+        let payload = b"compiled pipeline";
+        let file = [header(payload).as_slice(), payload.as_slice()].concat();
+        let ptr = file[HEADER..].as_ptr();
+        let blob = Blob::from_file(file).unwrap();
+        assert_eq!(blob.payload(), payload);
+        assert_eq!(blob.payload().as_ptr(), ptr);
+
+        let shared: Arc<[u8]> = Arc::from(payload.as_slice());
+        let queued = Blob::Queued(Arc::clone(&shared));
+        assert_eq!(queued.payload().as_ptr(), shared.as_ptr());
+        drop(shared);
+        assert_eq!(queued.payload(), payload);
+
+        let mut damaged = [header(payload).as_slice(), payload.as_slice()].concat();
+        for at in [0, TAG.len(), HEADER - 1, HEADER] {
+            damaged[at] ^= 1;
+            assert!(Blob::from_file(damaged.clone()).is_none());
+            damaged[at] ^= 1;
+        }
+        damaged.truncate(damaged.len() - 1);
+        assert!(Blob::from_file(damaged).is_none());
+        assert!(Blob::from_file(header(b"").to_vec()).is_none());
+    }
+
+    #[test]
+    fn manifest_hits_use_the_binary_index_and_misses_recheck_the_queue_and_disk() {
+        let name = "01ef23456789abcdef0123456789abcf";
+        let key = parse_hex(name).unwrap();
+        let index = DiskIndex(std::array::from_fn(|_| RwLock::new(HashSet::new())));
+        // Before the scan, or with a queued blob only, use the normal lookup.
+        assert!(manifest_candidate(None, &key, |candidate| candidate == name));
+        assert!(manifest_candidate(Some(&index), &key, |candidate| candidate == name));
+        assert!(!manifest_candidate(Some(&index), &key, |_| false));
+
+        // The writer finished after our first probe and left the queue.
+        assert!(manifest_candidate(Some(&index), &key, |candidate| {
+            index.insert(key);
+            index.contains(&parse_hex(candidate).unwrap())
+        }));
+        assert!(manifest_candidate(Some(&index), &key, |_| panic!("unnecessary queue lookup")));
+        index.remove(&key);
+        assert!(!manifest_candidate(Some(&index), &key, |_| false));
+    }
+
+    #[test]
     fn scan_uses_metadata_and_load_validates_payload() -> std::io::Result<()> {
         let root = std::env::temp_dir().join(format!("larp-blob-scan-{}", std::process::id()));
         std::fs::create_dir(&root)?;
@@ -1410,7 +1488,10 @@ mod tests {
                 name.as_bytes()
             };
             assert_eq!(validated_payload(&bytes), Some(expected));
+            let Found::Blob(blob) = read(name) else { panic!("missing completed blob") };
+            assert_eq!(blob.payload(), expected);
             assert!(on_disk(name));
+            assert!(manifest_on_disk(&parse_hex(name).unwrap()));
             assert!(valid_payload(name));
             if name == last {
                 // A stale index entry or a file with the right length is not enough.
@@ -1418,9 +1499,11 @@ mod tests {
                 damaged[HEADER] ^= 1;
                 std::fs::write(&path, damaged)?;
                 assert!(!valid_payload(name));
+                assert!(matches!(read(name), Found::Damaged));
             }
             std::fs::remove_file(path)?;
             assert!(!valid_payload(name));
+            assert!(matches!(read(name), Found::Absent));
         }
         std::fs::remove_dir(dir.join("00"))?;
         std::fs::remove_dir(dir)?;
