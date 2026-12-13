@@ -712,8 +712,7 @@ impl Scheduler {
     }
 }
 
-/// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
-/// across runs ([`store`]).
+/// Keeps decoded BCPack and optional archive entries in `dir` across runs.
 pub fn use_cache(dir: std::path::PathBuf) {
     store::open(dir);
 }
@@ -1532,7 +1531,11 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let bytes = if options & MEMORY_SOURCE == 0 {
             let wanted = store::wanted(request, file_id(request));
             let stored = wanted.as_ref().and_then(|w| w.get()).filter(|s| s.bytes().len() == size);
-            if let Some(stored) = stored {
+            if let (Some(wanted), Some(stored)) = (&wanted, stored) {
+                if store::check() {
+                    let source = read_file_bytes(request).ok();
+                    wanted.checked(request, stored.bytes(), source.as_deref());
+                }
                 return stats::timed(Phase::Write, || {
                     into_destination(request, into, size, |out| {
                         out.copy_from_slice(stored.bytes());
@@ -1857,10 +1860,15 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    // SAFETY: a file object we created; the title keeps it open.
+    read_archive(request, out).map_err(|(done, hr)| fail_with_read(request, hr, "reading the source", Some(done)))
+}
+
+/// A speculative archive read can fail outside the requested range. Let
+/// the caller retry the exact range before reporting a title read failure.
+fn read_archive(request: &Request, out: &mut [u8]) -> Result<(), (usize, HRESULT)> {
+    // SAFETY: callers have checked the file source and the queued read owns a reference.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let result = read_exact_at(entry.reader(), out, request.offset);
-    result.map_err(|(done, hr)| fail_with_read(request, hr, "reading the source", Some(done)))
+    read_exact_at(entry.reader(), out, request.offset)
 }
 
 /// The range has already been checked against the file length. Report the
