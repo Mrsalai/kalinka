@@ -31,17 +31,45 @@ fn bc7_dictionary_indices_line_up() {
 }
 
 #[test]
-fn decode_reuses_thread_local_scratch() {
-    let tables = Tables::parse_with(BUILTIN, false).unwrap();
-    let src = [0u8; 4096];
-    let mut dst = vec![0u8; 16 * 16];
-    // Valid-sized empty/short calls or error recovery both exercise scratch resize/reuse cleanly.
-    let _ = decode(7, &src, &mut dst, &tables);
-    let cap_first = RECORDS.with(|s| s.borrow().capacity());
-    assert!(cap_first >= 16 * 32);
-    let _ = decode(1, &src, &mut dst[..8 * 8], &tables);
-    let cap_second = RECORDS.with(|s| s.borrow().capacity());
-    assert_eq!(cap_second, cap_first);
+fn streaming_keeps_history_across_full_and_partial_chunks() {
+    let t = Tables::builtin().unwrap();
+    let blocks = 2 * CHUNK_BLOCKS + 1;
+    for bc in [1, 3, 4, 5, 6, 7] {
+        let (block, _, _) = bc_params(bc);
+        let (src, _) = build_stream(&t, bc, blocks, 0x4411 + u64::from(bc), 37, false);
+        let mut whole = vec![0; blocks * block];
+        let mut records = vec![[0; MAX_STRIDE]; blocks];
+        decode_buffered(bc, &src, &mut whole, &t, false, &mut records).unwrap();
+        for capacity in [1, 7, CHUNK_BLOCKS - 1, CHUNK_BLOCKS, CHUNK_BLOCKS + 1] {
+            for simd in [false, true] {
+                let mut out = vec![0x55; whole.len()];
+                decode_buffered(bc, &src, &mut out, &t, simd, &mut records[..capacity]).unwrap();
+                assert_eq!(out, whole, "BC{bc} chunk={capacity} simd={simd}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_late_lane_error_still_precedes_an_invalid_early_block() {
+    let mut t = Tables::builtin().unwrap();
+    let blocks = 2 * CHUNK_BLOCKS + 1;
+    let (src, _) = build_stream(&t, 7, blocks, 0x5EED, 29, false);
+    let short = &src[..src.len() * 3 / 4];
+    let mut out = vec![0; blocks * 16];
+    // At least the first chunk reaches reconstruction before the read fails.
+    decode(7, short, &mut out[..CHUNK_BLOCKS * 16], &t).unwrap();
+    t.ctrl7.fill(0);
+    for simd in [false, true] {
+        assert_eq!(
+            decode_impl(7, &src, &mut out, &t, simd),
+            Err(Error("unused BC7 control code"))
+        );
+        assert_eq!(
+            decode_impl(7, short, &mut out, &t, simd),
+            Err(Error("the stream ends early or is corrupt"))
+        );
+    }
 }
 
 struct Rng(u64);
@@ -171,6 +199,7 @@ fn interleave_lanes(
             Some(b)
         },
         &mut check,
+        &mut |_| {},
     )
     .expect("synthetic stream must schedule cleanly");
     if let Some(expected) = expected {
@@ -322,10 +351,10 @@ fn verify_all_backends_lanes(
     let stride = widths.len() * per;
     let mut rec_scalar = vec![0xAAu8; blocks * stride];
     let mut next = src.iter().copied();
-    let res_scalar = lanes(t, widths, per, blocks, |_| next.next(), &mut rec_scalar);
+    let res_scalar = lanes(t, widths, per, blocks, |_| next.next(), &mut rec_scalar, &mut |_| {});
 
     let mut rec_dispatch = vec![0x77u8; blocks * stride];
-    let res_dispatch = lanes_decode(t, widths, per, blocks, src, &mut rec_dispatch);
+    let res_dispatch = lanes_decode(t, widths, per, blocks, src, &mut rec_dispatch, &mut |_| {});
     assert_eq!(
         res_dispatch, res_scalar,
         "{label}: lanes_decode result mismatch vs scalar"
@@ -340,7 +369,9 @@ fn verify_all_backends_lanes(
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         let mut rec_avx2 = vec![0x55u8; blocks * stride];
-        let res_avx2 = unsafe { simd::lanes_avx2(t, widths, per, blocks, src, &mut rec_avx2) };
+        let res_avx2 = unsafe {
+            simd::lanes_avx2(t, widths, per, blocks, src, &mut rec_avx2, &mut |_| {})
+        };
         assert_eq!(
             res_avx2, res_scalar,
             "{label}: AVX2 result mismatch vs scalar"
@@ -663,7 +694,7 @@ fn bcpack_throughput_compare() {
             let sc_lanes_mbs = median_mbs(out_mb, 5, || {
                 for _ in 0..iters {
                     let mut next = src.iter().copied();
-                    lanes(&t, widths, per, blocks, |_| next.next(), &mut rec).unwrap();
+                    lanes(&t, widths, per, blocks, |_| next.next(), &mut rec, &mut |_| {}).unwrap();
                     std::hint::black_box(&rec);
                 }
             });
@@ -673,8 +704,10 @@ fn bcpack_throughput_compare() {
                 {
                     median_mbs(out_mb, 5, || {
                         for _ in 0..iters {
-                            unsafe { simd::lanes_avx2(&t, widths, per, blocks, &src, &mut rec) }
-                                .unwrap();
+                            unsafe {
+                                simd::lanes_avx2(&t, widths, per, blocks, &src, &mut rec, &mut |_| {})
+                            }
+                            .unwrap();
                             std::hint::black_box(&rec);
                         }
                     })
@@ -875,6 +908,42 @@ fn index_sums_wrap_at_their_width_and_rescale_the_reference() {
     assert_eq!(add_index(-3, 4, 5, 0), -3);
     assert_eq!(add_index(2, 4, 5, 17), 2);
     assert_eq!(add_index(5, 0, 5, 4), 0);
+}
+
+#[test]
+fn interleaved_bytes_keep_each_bit() {
+    for a in 0..=u8::MAX {
+        for b in 0..=u8::MAX {
+            let expected = (0..8).fold(0u16, |acc, k| {
+                acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
+            });
+            assert_eq!(wide(a, b), expected);
+        }
+    }
+}
+
+#[test]
+fn packed_indices_match_individual_writes() {
+    let values = [-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7];
+    for bits in 2u8..=4 {
+        for anchors in [1u16, 0x8001, 0x4101, 0x0021] {
+            for bias in [0u16, 1 << (bits - 1)] {
+                let mut expected = Bits::default();
+                let mut actual = Bits::default();
+                expected.put(0x55, 55);
+                actual.put(0x55, 55);
+                for (p, &v) in values.iter().enumerate() {
+                    let short = anchors & (1 << p) != 0;
+                    expected.put(
+                        u64::from((v as u16).wrapping_add(bias)),
+                        u32::from(bits) - u32::from(short),
+                    );
+                }
+                actual.indices(&values, bits, anchors, bias);
+                assert_eq!((actual.v, actual.at), (expected.v, expected.at));
+            }
+        }
+    }
 }
 
 #[test]
