@@ -1763,7 +1763,12 @@ impl Queue {
 
     // Called under QUEUE immediately before claiming work, including
     // after a wakeup. No sleeping or driver work while holding this lock.
-    fn pause_for_memory(&mut self, worker: usize, sample: impl FnOnce() -> Option<(u64, u64)>) -> bool {
+    fn pause_for_memory(
+        &mut self,
+        worker: usize,
+        initial: usize,
+        sample: impl FnOnce() -> Option<(u64, u64)>,
+    ) -> bool {
         if worker == 0 || (self.requested.is_empty() && self.compute_queued.is_empty()
             && self.preload_drawn.is_empty() && self.preload_shadows.is_empty()
             && self.preload_other.is_empty() && self.queued.is_empty())
@@ -1771,7 +1776,8 @@ impl Queue {
             return false;
         }
         let available = sample();
-        let next = self.bulk_limit.update(available.map(|(commit, phys)| commit.min(phys)));
+        let headroom = available.map(|(commit, phys)| commit.min(phys));
+        let next = self.bulk_limit.update(headroom);
         if next != self.bulk_limit {
             self.bulk_limit = next;
             if let Some((commit, phys)) = available
@@ -1788,7 +1794,12 @@ impl Queue {
                 }
             }
         }
+        // Keep the original admission policy for the initially fitted workers.
+        // A reserve worker must justify its slot on every claim, even after
+        // waking for a request. Missing telemetry cannot enable an extra slot.
         worker >= next.slots(usize::MAX)
+            || (worker >= initial
+                && headroom.is_none_or(|bytes| bytes / PHYS_PER_WORKER <= worker as u64))
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -2002,7 +2013,7 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
 }
 
-fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
+fn next(worker: usize, steady: usize, initial: usize) -> Option<Arc<Pending>> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let cap = in_world_worker_cap();
     let req_cap = in_world_requested_cap();
@@ -2012,7 +2023,7 @@ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
             return None;
         }
         let bulk = bulk_building();
-        if bulk && queue.pause_for_memory(worker, avail_memory_headroom) {
+        if bulk && queue.pause_for_memory(worker, initial, avail_memory_headroom) {
             queue.done(worker);
             // Hand the wake to another eligible worker before parking. Worker
             // zero always drains, even if this was the only job enqueued.
@@ -2173,10 +2184,18 @@ fn fit_to_free_ram(counts: (usize, usize), avail_phys: Option<u64>) -> (usize, u
     (steady.min(cap), while_held.min(cap))
 }
 
-/// How many workers make pipelines: returns `(steady, while_held)`.
+/// How many workers make pipelines. Reserve workers can become eligible
+/// during startup if the initial free-memory reading was transient.
+#[derive(Clone, Copy)]
+struct WorkerCounts {
+    steady: usize,
+    initial: usize,
+    ceiling: usize,
+}
+
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
-/// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
-fn worker_count() -> (usize, usize) {
+/// `low`, `medium`, `high`, `max`, or a number) also sets the ceiling.
+fn worker_count() -> WorkerCounts {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
     let env_val = std::env::var("LARP_PIPELINE_WORKERS")
@@ -2198,10 +2217,11 @@ fn worker_count() -> (usize, usize) {
         .ok().and_then(|n| n.trim().parse::<usize>().ok())
         .map_or(steady, |n| n.clamp(1, while_held.max(1)));
     tracing::info!(
-        workers, while_held, logical, ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
+        workers, while_held, startup_ceiling = limits.1, logical,
+        ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
         "host pipeline workers: started"
     );
-    (workers, while_held)
+    WorkerCounts { steady: workers, initial: while_held, ceiling: limits.1 }
 }
 
 /// Tightest of Windows virtual commit headroom (`ullAvailPageFile`) and
@@ -2502,9 +2522,9 @@ fn workers() -> bool {
         // A cold, lazy run can queue its first pipeline before translation
         // or manifest loading has probed the adapter.
         let _ = crate::host::host();
-        let (steady, while_held) = worker_count();
+        let WorkerCounts { steady, initial, ceiling } = worker_count();
         let prebind_on_worker = prebind::enabled();
-        for _ in 0..while_held {
+        for _ in 0..ceiling {
             // Failed spawns must not leave a hole at worker zero, the only
             // worker guaranteed to drain under critical memory pressure.
             let i = started;
@@ -2530,7 +2550,7 @@ fn workers() -> bool {
                             sync_driver_compiler_priority(false);
                         }
                         let asked = Instant::now();
-                        let Some(p) = next(i, steady) else {
+                        let Some(p) = next(i, steady, initial) else {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         };
@@ -2912,14 +2932,44 @@ mod tests {
         for (commit, phys) in [(8 * GIB, 842 << 20), (296 << 20, 8 * GIB)] {
             let mut queue = Queue::new();
             let p = Arc::new(Pending::new(Vec::new(), None));
-            assert!(!queue.pause_for_memory(2, || panic!("empty queue")));
+            assert!(!queue.pause_for_memory(2, 2, || panic!("empty queue")));
             assert_eq!(queue.push(&p, QUEUED), Some(true));
-            assert!(queue.pause_for_memory(1, || Some((commit, phys))));
+            assert!(queue.pause_for_memory(1, 2, || Some((commit, phys))));
             assert_eq!(p.queue_state.load(Ordering::Relaxed), QUEUED);
-            assert!(queue.pause_for_memory(2, || Some((8 * GIB, COMMIT_LOW_BYTES))));
-            assert!(!queue.pause_for_memory(0, || panic!("last worker cannot pause")));
+            assert!(queue.pause_for_memory(2, 2, || Some((8 * GIB, COMMIT_LOW_BYTES))));
+            assert!(!queue.pause_for_memory(0, 2, || panic!("last worker cannot pause")));
             assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
         }
+    }
+
+    #[test]
+    fn reserve_workers_only_claim_while_their_memory_budget_is_available() {
+        let mut queue = Queue::new();
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(queue.push(&p, QUEUED), Some(true));
+        let limits = worker_limits(12, Some(31), None, false);
+        let (steady, initial) = fit_to_free_ram(limits, Some(7734 << 20));
+        assert_eq!((steady, initial, limits.1), (5, 5, 8));
+        for (commit, phys, expected) in [
+            (24 * GIB, 7734 << 20, 5),
+            (24 * GIB, 9 * GIB, 6),
+            (12 * GIB - 1, 16 * GIB, 7),
+            (12 * GIB, 12 * GIB, 8),
+            (24 * GIB, 4 * GIB, 5),
+            (24 * GIB, GIB, 2),
+            (GIB - 1, 16 * GIB, 1),
+            (24 * GIB, 12 * GIB, 8),
+        ] {
+            let count = (0..limits.1)
+                .filter(|&i| !queue.pause_for_memory(i, initial, || Some((commit, phys))))
+                .count();
+            assert_eq!(count, expected);
+        }
+        assert!(queue.pause_for_memory(initial, initial, || None));
+        assert!(leaves(initial, steady, false));
+        assert_eq!(queue.push(&p, REQUESTED), Some(false));
+        assert!(queue.pause_for_memory(initial, initial, || Some((16 * GIB, 8 * GIB))));
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
     }
 
     #[test]
