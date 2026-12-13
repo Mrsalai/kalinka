@@ -65,6 +65,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DATA_DIR",
     // Frame pacing only times the title's frame waits.
     "LARP_EVEN_PACING",
+    "LARP_KEEP_SRV_LAYOUT",
     "LARP_UPLOAD_ARENA_SHARED",
     "LARP_UPLOAD_ARENA_AHEAD",
     "LARP_HEAP_GROW_ONE",
