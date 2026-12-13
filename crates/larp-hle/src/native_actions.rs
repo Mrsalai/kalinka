@@ -1777,8 +1777,8 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
         in_world && vk_down(cfg.switch_shoulder),     // SLOT_SWITCH_SHOULDER
         in_world && vk_down(cfg.dive),                // SLOT_DIVE
         vehicle_aim,                                 // SLOT_VEHICLE_AIM
-        in_world && aircraft_yaw_bound() && vk_down(cfg.aircraft_yaw_left),
-        in_world && aircraft_yaw_bound() && vk_down(cfg.aircraft_yaw_right),
+        in_world && aircraft_yaw_bound() && vk_down(cfg.aircraft_yaw_left), // SLOT_AIRCRAFT_YAW_LEFT
+        in_world && aircraft_yaw_bound() && vk_down(cfg.aircraft_yaw_right), // SLOT_AIRCRAFT_YAW_RIGHT
     ];
 
     // SAFETY: verified `KBM_SET_SOURCE` prologue and `KBM_DEVICE` address.
