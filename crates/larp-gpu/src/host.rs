@@ -5931,8 +5931,8 @@ thread_local! {
     /// and ahead of the submission's lists ([`Host::card_before`]).
     static CARD_COPIES: std::cell::RefCell<Vec<CardCopy>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The submitting thread's plan for the submission it prepares.
-    static PLANNED: std::cell::RefCell<std::collections::HashMap<usize, Planned>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static PLANNED: std::cell::RefCell<FastMap<usize, Planned>> =
+        std::cell::RefCell::new(FastMap::default());
 }
 
 /// Whether the submission's plan takes `step` to the card.
@@ -5976,8 +5976,8 @@ fn clone_step_shadow(runs: &[&HostList], list: usize, step_idx: usize) -> Option
 fn plan_card_order(runs: &[&HostList]) {
     let _zone = larp_tracy::zone!("plan_card_order");
     use std::sync::Arc;
-    PLANNED.with(|p| p.borrow_mut().clear());
-    CARD_COPIES.with(|c| c.borrow_mut().clear());
+    PLANNED.with(|p| p.borrow_mut().reuse());
+    CARD_COPIES.with(|c| c.borrow_mut().reuse());
     if !(copy_late() || refresh_late() || fill_late()) {
         return;
     }
@@ -6006,7 +6006,7 @@ fn plan_card_order(runs: &[&HostList]) {
     // The steps, one list after another: (list, step index, step address, kind,
     // the title bytes it touches, the copy pointer it names). Kinds: 0 copy
     // (and its source second), 1 fill, 2 refresh, 3 other reads, 4 shader
-    // writes, 5 a step that may write title memory anywhere.
+    // writes. An unrestricted write forces a settle instead of a plan.
     struct Item {
         list: usize,
         step_idx: usize,
@@ -6038,7 +6038,9 @@ fn plan_card_order(runs: &[&HostList]) {
                 Step::Exact(shadow, address, len, _) => item(3, *address, *len, 0, Arc::as_ptr(shadow) as usize),
                 &Step::HostRead(src, len, _) => item(3, src, len, 0, 0),
                 Step::GpuWrite(shadow, address, len) => item(4, *address, *len, 0, Arc::as_ptr(shadow) as usize),
-                Step::Run(_) => item(5, 0, 0, 0, 0),
+                // Nothing has been published and the previous plan is
+                // already clear. Skip the remaining steps and write index.
+                Step::Run(_) => return,
                 Step::Host(_) => continue,
             });
         }
@@ -6054,15 +6056,7 @@ fn plan_card_order(runs: &[&HostList]) {
     let shaders_write = |copy: usize, before_list: usize, from: usize, to: usize| {
         gpu_writes.get(&copy).is_some_and(|w| w.iter().any(|&(l, a, b)| l < before_list && a < to && from < b))
     };
-    // A step that may write title memory anywhere settles the submission
-    // whatever is planned.
-    if items.iter().any(|t| t.kind == 5) {
-        return;
-    }
-    if fill_late() {
-        let met = items.iter().filter(|t| t.kind == 1 && any_written(t.from, t.to)).count();
-        FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
-    }
+    let mut met = 0u64;
     let one_owner = |from: usize, to: usize| -> Option<usize> {
         let mut owners = by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).map(|&(o, _, _)| o);
         let first = owners.next()?;
@@ -6073,7 +6067,9 @@ fn plan_card_order(runs: &[&HostList]) {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
     };
     let key = |c: &Arc<crate::shadow::Shadow>| Arc::as_ptr(c) as usize;
-    let mut plan: std::collections::HashMap<usize, Planned> = std::collections::HashMap::new();
+    // Reuse the cleared table without holding a thread-local borrow while
+    // looking up shadows. Publish it only after every step has been planned.
+    let mut plan = PLANNED.with(|p| p.take());
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
     let mut reads: Vec<usize> = Vec::new();
@@ -6093,6 +6089,7 @@ fn plan_card_order(runs: &[&HostList]) {
                 if !any_written(src, src + len) {
                     continue;
                 }
+                met += 1;
                 if let Some(owner) = one_owner(src, src + len)
                     && let Some(shadow) = crate::shadow::find(src as u64, len as u64)
                     && key(&shadow) == owner
@@ -6257,6 +6254,9 @@ fn plan_card_order(runs: &[&HostList]) {
             _ => {}
         }
     }
+    if met != 0 {
+        FILL_LATE[3].fetch_add(met, Ordering::Relaxed);
+    }
     PLANNED.with(|p| *p.borrow_mut() = plan);
 }
 
@@ -6282,14 +6282,15 @@ fn recheck_plan() -> bool {
     PLANNED.with(|p| {
         let mut p = p.borrow_mut();
         let before = p.len();
-        let mut waits = Vec::new();
-        p.retain(|at, planned| match planned {
+        let mut converted = 0;
+        p.retain(|_, planned| match planned {
             Planned::Copy(source, _, src, len, _) => !stale(source, *src, *len, 0),
             &mut Planned::Fill(ref shadow, _, _, _, list, from, to) => {
                 if stale(shadow, from, to - from, 2) {
-                    // On the CPU after all, once its flights have landed.
-                    waits.push((*at, Planned::Wait(list, from, to)));
-                    return false;
+                    // Same step and lookup key. Keep it as a per-list wait
+                    // without removing and reinserting it after the scan.
+                    *planned = Planned::Wait(list, from, to);
+                    converted += 1;
                 }
                 true
             }
@@ -6298,9 +6299,8 @@ fn recheck_plan() -> bool {
             Planned::Refresh(pieces) => !pieces.iter().fold(false, |any, (w, a, b)| stale(w, *a, b - a, 1) || any),
             Planned::Wait(..) => true,
         });
-        let dropped = before - p.len();
+        let dropped = before - p.len() + converted;
         CARD_ORDER[6].fetch_add(dropped as u64, Ordering::Relaxed);
-        p.extend(waits);
         before > p.len()
     })
 }
@@ -10923,7 +10923,7 @@ impl Host {
         if late {
             plan_card_order(runs);
         } else {
-            PLANNED.with(|p| p.borrow_mut().clear());
+            PLANNED.with(|p| p.borrow_mut().reuse());
         }
         crate::submitzones::to(crate::submitzones::Place::Blocked);
         if !late {
@@ -11162,16 +11162,13 @@ impl Host {
         ends.clear();
         let fill_waits = PLANNED.with(|p| {
             let planned = p.borrow();
-            if !planned.values().any(|plan| matches!(plan, Planned::Wait(..))) {
-                return None;
-            }
             let mut waits = FastMap::<usize, Vec<_>>::default();
             for plan in planned.values() {
                 if let &Planned::Wait(list, a, b) = plan {
                     waits.entry(list).or_default().push((a, b));
                 }
             }
-            Some(waits)
+            (!waits.is_empty()).then_some(waits)
         });
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
