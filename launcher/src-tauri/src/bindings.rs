@@ -148,8 +148,8 @@ impl Default for Bindings {
             ("Handbrake", &["Space"][..]),
             ("AircraftYawLeft", &["Q"][..]),
             ("AircraftYawRight", &["E"][..]),
-            ("AircraftPitchForward", &["Shift"][..]),
-            ("AircraftPitchBack", &["Ctrl"][..]),
+            ("AircraftPitchForward", &[][..]),
+            ("AircraftPitchBack", &[][..]),
             ("AircraftGear", &["G"][..]),
             ("Focus", &["CapsLock", "Mouse4"][..]),
             ("RightStickMouse", &["Alt"][..]),
@@ -867,8 +867,8 @@ mod tests {
     fn aircraft_defaults_match_legacy_files_and_custom_bindings_roundtrip() {
         let defaults = Bindings::default();
         for b in [defaults, parse("MoveUp = Z\nMoveDown = S").unwrap()] {
-            assert_eq!(b.keys["AircraftPitchForward"], ["Shift"]);
-            assert_eq!(b.keys["AircraftPitchBack"], ["Ctrl"]);
+            assert!(b.keys["AircraftPitchForward"].is_empty(), "WASD flies by default");
+            assert!(b.keys["AircraftPitchBack"].is_empty());
             assert_eq!(b.keys["AircraftGear"], ["G"]);
             assert_eq!(parse(&format_ini(&b)).unwrap().keys, b.keys);
         }
