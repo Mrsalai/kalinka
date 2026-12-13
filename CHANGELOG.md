@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0
+## 0.8.0
 
 Built on 0.7.0 with the open community fixes below merged and reviewed. None of it has been checked in the running game.
 
