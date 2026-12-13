@@ -24,6 +24,7 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod hitch_detail;
 mod sweepfree;
 pub(crate) mod sendprep;
 
@@ -10909,8 +10910,13 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
+        let detail = hitch_detail::enabled();
+        let waiting = (detail.is_some() && submitted.is_none()).then(std::time::Instant::now);
         let mut submitted = submitted.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
         let locked = std::time::Instant::now();
+        if let (Some(t), Some(begin)) = (detail, waiting) {
+            t.locked(locked - begin);
+        }
         crate::cardmem::placeline::mover();
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
@@ -11152,6 +11158,7 @@ impl Host {
             }
             SUBMIT_RANGES.set(ranges);
         }
+        let setup_done = detail.map(|_| (std::time::Instant::now(), settled));
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]).
@@ -11298,6 +11305,7 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
+        let refreshed = detail.map(|_| (std::time::Instant::now(), settled));
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission.
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
@@ -11396,6 +11404,9 @@ impl Host {
             false
         };
         let prepared = std::time::Instant::now();
+        if let (Some(t), Some(initial), Some(refreshed)) = (detail, setup_done, refreshed) {
+            t.preparation(started, initial, refreshed, prepared, late);
+        }
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -11466,6 +11477,9 @@ impl Host {
                 self.behind_copies(queue);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
+            if let Some(t) = detail {
+                t.sent(prepared.elapsed());
+            }
             cut_executed.fire();
             self.card_sent(queue);
             lists.clear();
@@ -15127,6 +15141,7 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        let detail = hitch_detail::enabled().map(|t| t.take());
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
         let thresh = hitch_threshold_us();
@@ -15164,6 +15179,17 @@ impl Meter {
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
                 );
+                if let Some([lock, setup, refresh, send, queue]) = detail {
+                    tracing::warn!(
+                        dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
+                        submit_lock_ms = format_args!("{lock:.2}"),
+                        prep_setup_ms = format_args!("{setup:.2}"),
+                        prep_refresh_ms = format_args!("{refresh:.2}"),
+                        prep_send_ms = format_args!("{send:.2}"),
+                        async_submit_ms = format_args!("{queue:.2}"),
+                        "submission detail for long frame"
+                    );
+                }
             }
         }
         #[cfg(feature = "diagnostics")]

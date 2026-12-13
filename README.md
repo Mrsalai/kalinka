@@ -220,6 +220,8 @@ To change the FPS limit in F10, use **Picture → Frame-rate cap** (`frame_rate`
 
 Keep the shader cache when updating. The first launch can take longer while VODKA refreshes the pipeline manifest. It loads previously used pipelines and shadow casters while there is enough free RAM and Windows commit space.
 
+To leave more CPU time for other applications, set **Settings → Advanced → Shader and pipeline threads** to a value from 1 to 8. Leave it blank for Auto. The launcher passes the count to shader preparation and caps the automatic worker count at game startup. Low memory can reduce concurrency further. A lower limit can extend preparation time.
+
 If the game is on a hard drive and you have some free SSD space, leave the game folder in place. In **Settings → Game & Paths → Shader Cache Directory**, select a dedicated folder on the SSD. This also puts the decoded texture store in its `dstorage` subfolder. Command-line users can set `LARP_CACHE_DIR` to the same folder.
 
 Use **Settings → Advanced → DirectStorage Cache Cap** to limit new texture data on disk. The default is 256 GiB. Choose a cap that leaves room for shaders, pipelines and other files. Lowering it does not shrink existing files. **Texture cache** sets a separate limit in video memory.
@@ -237,13 +239,16 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | Variable | Effect |
 | --- | --- |
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
+| `LARP_LOG_HITCH_DETAIL=1` | Add a `submission detail for long frame` line to each hitch report. The three parts of `prep_ms` cover initial uploads and write tracking (`prep_setup_ms`), list refreshes and snapshots (`prep_refresh_ms`), then remaining uploads and finalization (`prep_send_ms`). `submit_lock_ms` measures acquiring the submission lock. `async_submit_ms` covers CPU work after preparation through the asynchronous queue call. Samples can cross frame boundaries. |
+| `LARP_FOG_TILE_BOUNDS=0` | Revert the fog tile bounds check for comparison. Look for stale sky patches while panning past a bright sky. The check is on by default. |
+| `LARP_WATER_RESOLVE=1` | Test full-resolution water reflections with Ultra global illumination. Compare the same shoreline with and without the option. Look for `water reflections: using the full-resolution record` in the log to confirm the alternate dispatch ran. Off by default. |
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
 | `LARP_CLASSIFIER_UINT=1` | Try typed tile flags in three shadow and raster classifiers when comparing rectangular shading artifacts on Radeon. Off by default. This option has caused missing shadows on RTX 5060. Unset or set to `0` and restart to disable it. |
 | `LARP_SHADOW_LANE_PAIRS=1` | Experiment with paired lanes in two tiled cascade shadow shaders on native Windows with fixed Wave32 NVIDIA hardware. Compare frame times and shadows on foliage and fences at the same camera position. On translation, look for `tiled cascade shadow translation` and `paired=true`. Unset or set to `0` and restart to restore the default. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
-| `LARP_PIPELINE_WORKERS=8` | Request eight pipeline workers at startup and in play. Leave unset for automatic sizing. Memory limits still apply. |
+| `LARP_PIPELINE_WORKERS=limit:4` | Cap automatic startup and gameplay pipeline workers at four, keeping the RAM and adapter limits. A bare number such as `8` requests a fixed count instead. Leave unset for automatic sizing. |
 | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
 | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |
 | `LARP_KEEP_GRAPHICS_PIPELINES=base` | Keep extra base pipelines in RAM. `all` adds quad variants. Both can increase startup time and memory use. Extra retention stops below 4 GiB of physical or commit headroom. Leave unset for selective preloading. |
