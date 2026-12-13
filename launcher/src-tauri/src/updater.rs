@@ -526,6 +526,12 @@ pub fn begin_close() -> bool {
     CLOSE_GATE.begin_close()
 }
 
+/// A cache import also has a short publish/rollback phase. Its CLI owns
+/// the file transaction, so keep the launcher open until that CLI exits.
+pub fn protect_file_transaction() -> Result<std::sync::MutexGuard<'static, bool>> {
+    CLOSE_GATE.begin_install()
+}
+
 /// Resolve the selected tag again. Only the official release hosts determine what to install.
 pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
     let mut info = match version {
@@ -579,7 +585,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         Err(error) => return Err(error),
     };
 
-    let transaction = CLOSE_GATE.begin_install()?;
+    let transaction = protect_file_transaction()?;
     emit_progress(
         app,
         "installing",

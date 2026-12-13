@@ -7,6 +7,26 @@ use std::sync::OnceLock;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
+/// Archive payload order, also used for the per-file counts and byte limits.
+pub const TRANSFER_FILES: [&str; 3] = super::created::lists::FILES;
+pub const TRANSFER_LIMITS: [u64; 3] = [512 << 20, 512 << 20, 16 << 20];
+
+/// Keep the exclusive handle alive for the entire snapshot or publication.
+pub fn transfer_lock(dir: &Path) -> io::Result<File> {
+    super::created::lists::transfer::check_paths(dir)?;
+    lock(dir, "activity.lock", false)
+}
+
+/// Validate a complete, privately staged archive without starting D3D12.
+pub fn validate_transfer(dir: &Path) -> io::Result<[usize; 3]> {
+    super::created::lists::transfer::validate(dir)
+}
+
+/// The caller holds transfer_lock(dir); incoming is a private staging directory.
+pub fn import_transfer(dir: &Path, incoming: &Path) -> io::Result<[usize; 3]> {
+    super::created::lists::transfer::merge(dir, incoming)
+}
+
 const STAMP: &str = "last-driver.txt";
 static SESSION: OnceLock<(PathBuf, bool)> = OnceLock::new();
 

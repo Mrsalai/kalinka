@@ -339,6 +339,7 @@ export const launchFields: LaunchFieldMeta[] = [
 export const settingsTabs: { id: SettingsTab; label: string }[] = [
   { id: 'graphics', label: 'Graphics' },
   { id: 'upscaling', label: 'Upscaling & Frame Gen' },
+  { id: 'shaders', label: 'Shaders' },
   { id: 'keybinds', label: 'Controls' },
   { id: 'game', label: 'Game & Paths' },
   { id: 'advanced', label: 'Advanced' },
@@ -466,7 +467,6 @@ export const graphicsTabFields: string[] = [
   'first_person_fov',
   'perfOverlay',
   'panel_scale',
-  'hidePipelineBanner',
 ]
 
 /** DualSense options shown on the Controls page. */
@@ -501,14 +501,15 @@ export const upscalingTabFields: string[] = [
 export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
+export const shaderTabFields = ['prepareMode', 'lazyPipelines', 'hidePipelineBanner']
+export const shaderTabPathKeys: (keyof Paths)[] = ['cacheDir', 'shaderReplace']
+
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
   'dlssPreset',
   'dlssInt8',
   'upscaler_sharpener',
   'asyncCompute',
-  'prepareMode',
-  'lazyPipelines',
   'gpuCrashDiagnostics',
   'subrenderWorkers',
   'mipBias',

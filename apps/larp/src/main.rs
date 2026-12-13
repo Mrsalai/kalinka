@@ -1,7 +1,7 @@
 //! `larp`: the command-line front end.
 //!
-//! Every command reads the user's own files and writes only to stdout or to
-//! the user's cache directory (outside the repository).
+//! Derived data belongs outside the source tree. An explicit cache export
+//! writes a new ZIP at the requested destination.
 
 mod agility;
 mod census;
@@ -16,6 +16,7 @@ mod pieces;
 mod run;
 mod shader;
 mod subrender;
+mod transfer;
 mod translate;
 mod weather;
 mod warm;
@@ -89,7 +90,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Inspect or repair the pipeline cache without starting the game.
+    /// Inspect, transfer or repair the pipeline cache without starting the game.
     Cache {
         #[command(subcommand)]
         action: CacheAction,
@@ -235,6 +236,18 @@ enum Command {
 
 #[derive(Subcommand)]
 enum CacheAction {
+    /// Write a new portable ZIP of recorded shader containers and pipeline lists.
+    Export {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a VODKA ZIP for this game build and merge new records.
+    Import {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Import personal lists and migrate legacy blobs without compiling.
     Prepare,
     /// Verify lists and blob hashes, then back up and remove damaged records.
@@ -362,6 +375,8 @@ fn main() -> Result<()> {
         Command::Cache { action } => {
             let cfg = larp_core::Config::load()?;
             match action {
+                CacheAction::Export { path, json } => transfer::run(&cfg, &path, true, json)?,
+                CacheAction::Import { path, json } => transfer::run(&cfg, &path, false, json)?,
                 CacheAction::Prepare => {
                     let dir = cfg.cache_dir.join("pipelines");
                     larp_gpu::pipeline::cache::prepare(&dir)?;

@@ -8,7 +8,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open, save } from '@tauri-apps/plugin-dialog'
 import {
   advancedEngineFields,
   allowsNative,
@@ -37,6 +37,8 @@ import {
   runtimeHighlights,
   segmentedTitleControls,
   settingsTabs,
+  shaderTabFields,
+  shaderTabPathKeys,
   sprintModeOptions,
   upscalingTabFields,
   type LaunchFieldMeta,
@@ -163,6 +165,7 @@ let cacheRequest = 0
 let cacheStatus: CacheStatus | undefined
 let cacheError = ''
 let cacheLoading = false
+let transferringCache = false
 let settingsRequest = 0
 type CacheEdit = { value: string; saved?: Promise<boolean> }
 let cacheEdit: CacheEdit | undefined
@@ -366,7 +369,7 @@ async function chooseModFolder(clear: boolean): Promise<void> {
 }
 
 function isBusyProcess(): boolean {
-  return starting || !!process?.active
+  return transferringCache || starting || !!process?.active
 }
 
 function settingValue(key: string): string {
@@ -887,6 +890,8 @@ function updateChrome(): void {
     }
   }
 
+  const settingsActions = el('settings-actions')
+  if (settingsActions) settingsActions.hidden = tab !== 'Settings'
   const titleEl = el('topbar-title')
   const metaEl = el('topbar-meta')
   titleEl?.closest('.page-head')?.classList.toggle('with-cover', tab === 'Play' && ready)
@@ -907,7 +912,7 @@ function updateChrome(): void {
         : t('Play')
     quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${esc(label)}</span>`
     quickLaunch.classList.toggle('is-running', isRunning)
-    quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
+    quickLaunch.disabled = transferringCache || stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
     quickLaunch.title = !isRunning && !ready ? t('Finish setup on the Play page first') : ''
   }
 
@@ -1112,6 +1117,107 @@ async function refreshCacheStatus(automatic = true): Promise<void> {
   }
 }
 
+type CacheTransfer = { shaders: number; pipelines: number; quads: number; bytes: number }
+
+function transferAvailable(): boolean {
+  return pathsReady('warm', pathStates) && !isBusyProcess() && !stopping && !runtimeBusy &&
+    !modsBusy && !setupBusy && !updateInstalling
+}
+
+// Explicit approval after choosing the file. Cancel and Escape are safe on
+// either side of the native write, never while a merge is in progress.
+function transferChoice(dialog: HTMLDialogElement, cancel: string, accept?: string): Promise<boolean> {
+  const actions = dialog.querySelector<HTMLElement>('.version-actions')!
+  actions.innerHTML = `<button type="button" class="btn${accept ? '' : ' primary'}">${esc(cancel)}</button>` +
+    (accept ? `<button type="button" class="btn primary">${esc(accept)}</button>` : '')
+  const [back, next] = actions.querySelectorAll('button')
+  back.focus()
+  return new Promise(resolve => {
+    dialog.oncancel = event => { event.preventDefault(); resolve(false) }
+    back.onclick = () => resolve(false)
+    if (next) next.onclick = () => resolve(true)
+  })
+}
+
+async function transferCache(action: 'export' | 'import'): Promise<void> {
+  if (!transferAvailable()) return
+  const importing = action === 'import'
+  const title = importing ? t('Import ZIP') : t('Export ZIP')
+  const filters = [{ name: 'ZIP', extensions: ['zip'] }]
+  const revision = updateRevision
+  const dialog = document.createElement('dialog')
+  let imported = false
+  let warm = false
+  transferringCache = true
+  updateChrome()
+  try {
+    // A path edit can still be waiting for validation when Play gets focus.
+    if (cacheEdit && !cacheEdit.saved) void changePath('cacheDir', cacheEdit.value.trim())
+    const edit = cacheEdit
+    if (edit && !await edit.saved) {
+      if (cacheEdit === edit) cacheEdit = undefined
+      return
+    }
+    await flushPendingWrites()
+    if (edit !== cacheEdit || revision !== updateRevision || !pathsReady('warm', pathStates)) return
+    const cacheDir = config.paths.cacheDir
+    const suggested = 'vodka-cache-' + new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-') + '.zip'
+    const path = importing
+      ? await open({ title, filters, directory: false, multiple: false })
+      : await save({ title, filters, defaultPath: suggested })
+    if (typeof path !== 'string' || !path) return
+    dialog.className = 'version-picker cache-transfer'
+    dialog.setAttribute('aria-labelledby', 'transfer-title')
+    dialog.setAttribute('aria-describedby', 'transfer-detail')
+    dialog.innerHTML = `
+      <h2 id="transfer-title">${esc(title)}</h2>
+      <p class="transfer-path"><bdi>${esc(path)}</bdi></p>
+      <div id="transfer-detail">${importing
+        ? tx('Only import a trusted ZIP from the same game build. New shaders and pipelines will be added. Existing entries stay in place.')
+        : tx('This ZIP contains game shader bytecode and pipeline descriptions for the same game build. Share it only if permitted. Your driver cache and saves stay on this PC.')}</div>
+      <div class="version-actions"></div>`
+    dialog.onkeydown = event => {
+      if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault()
+    }
+    app.append(dialog)
+    dialog.showModal()
+    if (!await transferChoice(dialog, t('Cancel'), title)) return
+    if (edit !== cacheEdit || cacheDir !== config.paths.cacheDir || revision !== updateRevision ||
+        updateInstalling || process?.active || !pathsReady('warm', pathStates)) return
+    dialog.oncancel = event => event.preventDefault()
+    const detail = dialog.querySelector<HTMLElement>('#transfer-detail')!
+    detail.setAttribute('role', 'status')
+    detail.textContent = importing ? t('Importing ZIP…') : t('Exporting ZIP…')
+    dialog.querySelector('.version-actions')!.innerHTML =
+      '<div class="progress-track indeterminate"><div class="progress-fill"></div></div>'
+    dialog.focus()
+    const result = await invoke<CacheTransfer>('transfer_cache', { config, action, path })
+    imported = importing
+    const count = (n: number) => n.toLocaleString(getLanguage())
+    detail.innerHTML = `<strong>${importing ? tx('New entries') : tx('Export complete')} · ${esc(formatBytes(result.bytes))}</strong>
+      <dl class="transfer-stats">
+        <div><dt>${tx('Shaders')}</dt><dd>${count(result.shaders)}</dd></div>
+        <div><dt>${tx('Pipelines')}</dt><dd>${count(result.pipelines)}</dd></div>
+        <div><dt>${tx('Quad variants')}</dt><dd>${count(result.quads)}</dd></div>
+      </dl>`
+    if (importing) {
+      detail.append(t('Warm the cache on this PC to prepare the pipelines for your GPU.'))
+      warm = await transferChoice(dialog, t('Close'), t('Warm cache'))
+    } else {
+      await transferChoice(dialog, t('Close'))
+    }
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    if (dialog.open) dialog.close()
+    dialog.remove()
+    transferringCache = false
+    updateChrome()
+    if (imported && !warm) void refreshCacheStatus(false)
+  }
+  if (warm) await launchProcess('warm')
+}
+
 function updateCachePanel(): void {
   const label = el('cache-count')
   const bar = el<HTMLProgressElement>('cache-progress')
@@ -1152,7 +1258,11 @@ function updateCachePanel(): void {
   if (done != null && total) bar.value = done
   else bar.removeAttribute('value')
   reload.disabled = cacheLoading || isBusyProcess() || updateInstalling || runtimeBusy
+  for (const button of document.querySelectorAll<HTMLButtonElement>('.cache-transfers button')) {
+    button.disabled = !transferAvailable()
+  }
   const messages: string[] = []
+  if (!ready && tab === 'Settings') messages.push(tx('Finish setup on the Play page first'))
   if (status && !job) {
     if (status.driverChanged) {
       messages.push(tx('Graphics driver changed. Warm the cache again?'))
@@ -1168,6 +1278,8 @@ function updateCachePanel(): void {
   hints.innerHTML = messages.map(text => '<p>' + text + '</p>').join('') +
     (status?.seekPenalty && !job ? `<button class="link-btn" type="button" data-jump-settings="game">${tx('Game & Paths')}${icons.arrowRight}</button>` : '')
   hints.hidden = !messages.length
+  const compact = label.closest<HTMLElement>('.cache-panel.compact')
+  if (compact) compact.hidden = !job && messages.length === 0
 }
 
 function updateHeroButtons(): void {
@@ -1486,6 +1598,96 @@ function updateFactsBar(): void {
   if (bar) replaceContent(bar, renderFactsBarInner())
 }
 
+function renderShaderProgress(): string {
+  return `
+    <div class="callout" id="shader-result" hidden>
+      <p class="callout-text" id="shader-result-text" role="status"></p>
+      <button type="button" class="btn sm ghost" data-action="dismiss-shader-result">${tx('Dismiss')}</button>
+    </div>
+    <div class="shader-drawer" id="shader-drawer" aria-label="${tx('Shader preparation')}" hidden>
+      <div class="shader-drawer-top">
+        <div class="shader-drawer-title">
+          <span class="dot live"></span>
+          <span>${tx('Preparing Shaders')}</span>
+          <span class="shader-drawer-msg" id="shader-msg">${tx('Starting…')}</span>
+        </div>
+        <div class="shader-drawer-right">
+          <span class="shader-pct" id="shader-pct">…</span>
+          <button type="button" class="btn sm" id="shader-cancel" data-action="stop-process">${tx('Cancel')}</button>
+        </div>
+      </div>
+      <div class="progress-track indeterminate" id="shader-track" role="progressbar" aria-label="${tx('Shader preparation progress')}">
+        <div class="progress-fill" id="shader-fill"></div>
+      </div>
+      <dl class="shader-counters">
+        <div class="shader-counter"><dt id="shader-counter-label">${tx('Processed')}</dt><dd id="shader-c-translated">—</dd></div>
+        <div class="shader-counter"><dt>${tx('Cached')}</dt><dd id="shader-c-cached">—</dd></div>
+        <div class="shader-counter"><dt>${tx('Pipelines')}</dt><dd id="shader-c-pipelines">—</dd></div>
+        <div class="shader-counter"><dt>${tx('Elapsed')}</dt><dd id="shader-c-elapsed">00:00</dd></div>
+      </dl>
+    </div>`
+}
+
+// Keep live progress and driver warnings on Play without duplicating the controls.
+function renderCachePanel(tools: boolean): string {
+  return `
+    <section class="cache-panel${tools ? '' : ' compact'}" aria-label="${tx('Pipeline cache')}"${tools ? '' : ' hidden'}>
+      <div class="cache-summary">
+        <div class="cache-heading">
+          ${icons.shaders}<h2 class="section-title">${tx('Pipeline cache')}</h2>
+          <button type="button" class="cache-reload" id="cache-reload" data-action="reload-cache" aria-label="${tx('Reload')}" title="${tx('Reload')}">${icons.refresh}</button>
+        </div>
+        <div id="cache-count" role="status"></div>
+        <progress id="cache-progress" aria-labelledby="cache-count" hidden></progress>
+      </div>
+      <dl id="warm-stats" hidden></dl>
+      <div id="cache-hints" hidden></div>
+      ${tools ? `
+        <div class="cache-actions">
+          <button type="button" class="btn sm primary" data-process="shaders">${icons.shaders}${tx('Prepare Shaders')}</button>
+          <button type="button" class="btn sm" data-process="warm">${icons.spark}${tx('Warm cache')}</button>
+          <button type="button" class="btn sm" data-process="cacheCheck">${icons.shieldCheck}${tx('Check and repair')}</button>
+        </div>` : `
+        <button type="button" class="link-btn" data-jump-settings="shaders">${tx('Shaders')}${icons.arrowRight}</button>`}
+    </section>`
+}
+
+function renderShaderSettings(): string {
+  return `
+    ${renderCachePanel(true)}
+    ${renderShaderProgress()}
+    <div class="cache-share">
+      <div class="setting-info">
+        <h3 class="setting-label">${tx('Cache transfer')}</h3>
+        <p class="setting-desc">${tx('Share shaders and pipeline lists. Warm the cache on the receiving PC.')}</p>
+      </div>
+      <div class="cache-transfers">
+        <button type="button" class="btn sm" data-action="export-cache" aria-haspopup="dialog">${icons.upload}${tx('Export ZIP')}</button>
+        <button type="button" class="btn sm" data-action="import-cache" aria-haspopup="dialog">${icons.download}${tx('Import ZIP')}</button>
+      </div>
+    </div>
+    <div class="flat-rows shader-options">
+      ${shaderTabFields.map(renderFieldByKey).join('')}
+    </div>
+    <section class="adv-section">
+      <h3 class="adv-section-title">${tx('Paths & Driver Profile')}</h3>
+      <div class="flat-rows">
+        ${shaderTabPathKeys.map(renderPathSettingRow).join('')}
+        ${isNvidiaGpu() ? `<div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <span class="setting-label">${tx('NVIDIA Driver Shader Profile')}</span>
+            </div>
+            <p class="setting-desc">${tx('Changes NVIDIA driver settings. May ask for administrator approval.')}</p>
+          </div>
+          <div class="setting-control-cell">
+            <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>${tx('Apply NV Profile')}</span></button>
+          </div>
+        </div>` : ''}
+      </div>
+    </section>`
+}
+
 function renderPlay(): string {
   if (!ready) {
     return `
@@ -1497,21 +1699,7 @@ function renderPlay(): string {
 
   return `
     <div class="play-stack">
-      <section class="cache-panel" aria-label="${tx('Pipeline cache')}">
-        <div class="cache-summary">
-          <div class="cache-label">
-            <span id="cache-count" role="status"></span>
-            <button type="button" class="cache-reload" id="cache-reload" data-action="reload-cache" aria-label="${tx('Reload')}" title="${tx('Reload')}">${icons.refresh}</button>
-          </div>
-          <progress id="cache-progress" aria-labelledby="cache-count" hidden></progress>
-        </div>
-        <div class="cache-actions">
-          <button type="button" class="btn sm" data-process="warm">${tx('Warm cache')}</button>
-          <button type="button" class="btn sm" data-process="cacheCheck">${tx('Check and repair')}</button>
-        </div>
-        <dl id="warm-stats" hidden></dl>
-        <div id="cache-hints" hidden></div>
-      </section>
+      ${renderCachePanel(false)}
       <section class="live-panel" id="hero-telemetry" aria-label="${tx('Live game stats')}" hidden>
         <div class="live-stat">
           <span class="live-stat-label">${tx('Frame rate')}</span>
@@ -1526,32 +1714,7 @@ function renderPlay(): string {
           <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
         </div>
       </section>
-        <div class="callout" id="shader-result" hidden>
-          <p class="callout-text" id="shader-result-text" role="status"></p>
-          <button type="button" class="btn sm ghost" data-action="dismiss-shader-result">${tx('Dismiss')}</button>
-        </div>
-        <div class="shader-drawer" id="shader-drawer" aria-label="${tx('Shader preparation')}" hidden>
-          <div class="shader-drawer-top">
-            <div class="shader-drawer-title">
-              <span class="dot live"></span>
-              <span>${tx('Preparing Shaders')}</span>
-              <span class="shader-drawer-msg" id="shader-msg">${tx('Starting…')}</span>
-            </div>
-            <div class="shader-drawer-right">
-              <span class="shader-pct" id="shader-pct">…</span>
-              <button type="button" class="btn sm" id="shader-cancel" data-action="stop-process">${tx('Cancel')}</button>
-            </div>
-          </div>
-          <div class="progress-track indeterminate" id="shader-track" role="progressbar" aria-label="${tx('Shader preparation progress')}">
-            <div class="progress-fill" id="shader-fill"></div>
-          </div>
-          <dl class="shader-counters">
-            <div class="shader-counter"><dt id="shader-counter-label">${tx('Processed')}</dt><dd id="shader-c-translated">—</dd></div>
-            <div class="shader-counter"><dt>${tx('Cached')}</dt><dd id="shader-c-cached">—</dd></div>
-            <div class="shader-counter"><dt>${tx('Pipelines')}</dt><dd id="shader-c-pipelines">—</dd></div>
-            <div class="shader-counter"><dt>${tx('Elapsed')}</dt><dd id="shader-c-elapsed">00:00</dd></div>
-          </dl>
-        </div>
+      ${renderShaderProgress()}
 
       <section class="quick-card" aria-label="${tx('Quick graphics settings')}">
         <div class="section-head">
@@ -2445,6 +2608,12 @@ function drawSettingsTabContent(): void {
     resetBtn.hidden = settingsTab === 'game'
   }
 
+  if (settingsTab === 'shaders') {
+    replaceContent(host, renderShaderSettings())
+    updateChrome()
+    return
+  }
+
   if (settingsTab === 'graphics') {
     replaceContent(host, `
       <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
@@ -2493,7 +2662,7 @@ function drawSettingsTabContent(): void {
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
       </div>
       <div class="adv-section">
-        <h3 class="adv-section-title">${esc(t('Paths & Driver Profile'))}</h3>
+        <h3 class="adv-section-title">${tx('Folders')}</h3>
         <div class="flat-rows">
           ${gameTabPathKeys.map(renderPathSettingRow).join('')}
           <div class="setting-row">
@@ -2507,17 +2676,6 @@ function drawSettingsTabContent(): void {
               </button>
             </div>
           </div>
-          ${isNvidiaGpu() ? `<div class="setting-row">
-            <div class="setting-info">
-              <div class="setting-label-row">
-                <span class="setting-label">${tx('NVIDIA Driver Shader Profile')}</span>
-              </div>
-              <p class="setting-desc">${tx('Changes NVIDIA driver settings. May ask for administrator approval.')}</p>
-            </div>
-            <div class="setting-control-cell">
-              <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>${tx('Apply NV Profile')}</span></button>
-            </div>
-          </div>` : ''}
         </div>
       </div>`)
     updateChrome()
@@ -2549,9 +2707,7 @@ function drawSettingsTabContent(): void {
       .join('')
 
   const engineHtml = filterKeys(advancedEngineFields, 'Engine & Performance Tuning', 'engine performance tuning')
-  const overridesHtml =
-    filterKeys(advancedOverrideFields, 'Overrides & Entitlements', 'overrides entitlements mfg unlocker') +
-    (matches('shader replacements folder override', 'shaderReplace', t('Shader Replacements Folder')) ? renderPathSettingRow('shaderReplace') : '')
+  const overridesHtml = filterKeys(advancedOverrideFields, 'Overrides & Entitlements', 'overrides entitlements mfg unlocker')
 
   const advancedDefs = [...definitions.values()].filter(def => def.advanced)
   let untestedCount = 0
@@ -2633,12 +2789,6 @@ function renderSettings(): string {
               item => `<button type="button" class="underline-tab" role="tab" id="category-${item.id}" aria-controls="settings-content" data-settings-tab="${item.id}" aria-selected="${settingsTab === item.id}">${esc(t(item.label))}</button>`,
             )
             .join('')}
-        </div>
-        <div class="settings-header-right">
-          <span class="sync-pill" id="settings-sync-pill" role="status"><span class="dot ok"></span><span>${esc(t('Auto-saved'))}</span></span>
-          <button type="button" class="link-btn quiet" id="reset-tab-btn" data-action="reset-tab">
-            ${icons.revert}<span>${esc(t('Reset tab'))}</span>
-          </button>
         </div>
       </div>
       <div class="settings-content" id="settings-content" role="tabpanel"></div>
@@ -3210,10 +3360,10 @@ async function refreshReady(): Promise<void> {
     updateChrome()
   } else {
     if (tab === 'Settings' && settingsTab === 'advanced') drawSettingsTabContent()
-    if (tab === 'Settings' && settingsTab === 'game') {
+    if (tab === 'Settings' && (settingsTab === 'game' || settingsTab === 'shaders')) {
       // A blur can finish validation between mousedown and click. Leave the
       // controls mounted and refresh only the path indicators.
-      for (const key of gameTabPathKeys) {
+      for (const key of settingsTab === 'game' ? gameTabPathKeys : shaderTabPathKeys) {
         const status = pathIndicator(key)
         const dot = el('path-dot-' + key)
         const label = el('path-state-' + key)
@@ -3239,7 +3389,7 @@ async function refreshSettings(report = false): Promise<void> {
     values = snapshot
     if (changed) {
       if (tab === 'Play') updateQuickGraphics()
-      else if (tab === 'Settings' && settingsTab !== 'keybinds' && settingsTab !== 'game') refreshSettingsViewPreservingFocus()
+      else if (tab === 'Settings' && settingsTab !== 'keybinds' && settingsTab !== 'game' && settingsTab !== 'shaders') refreshSettingsViewPreservingFocus()
     }
     if (report) setNotice(t('Reloaded settings.ini from disk.'))
   } catch (error) {
@@ -3669,6 +3819,9 @@ async function resetActiveSettingsTab(): Promise<void> {
   } else if (settingsTab === 'upscaling') {
     tabLabel = 'Upscaling & Frame Gen'
     launchChanged = resetKeys(upscalingTabFields)
+  } else if (settingsTab === 'shaders') {
+    tabLabel = 'Shaders'
+    launchChanged = resetKeys(shaderTabFields)
   } else if (settingsTab === 'advanced') {
     tabLabel = 'Advanced'
     const allAdv = [
@@ -4011,6 +4164,10 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'stop-process':
       await stopProcess()
       break
+    case 'export-cache':
+    case 'import-cache':
+      await transferCache(name === 'import-cache' ? 'import' : 'export')
+      break
     case 'reload-cache':
       await refreshCacheStatus(false)
       break
@@ -4235,7 +4392,7 @@ function setUpdateEditingLocked(locked: boolean): void {
 }
 
 function updateLocksClose(): boolean {
-  return updateInstalling && (updateProgress?.stage === 'installing' || updateProgress?.stage === 'restarting')
+  return transferringCache || updateInstalling && (updateProgress?.stage === 'installing' || updateProgress?.stage === 'restarting')
 }
 
 function drawUpdateUi(): void {
@@ -4494,7 +4651,10 @@ function wireEvents(): void {
       } else if (button.dataset.jumpSettings) {
         capturingBind = null
         settingsTab = button.dataset.jumpSettings as SettingsTab
-        selectTab('Settings')
+        if (tab === 'Settings') {
+          drawSettingsTabContent()
+          el('canvas')?.scrollTo(0, 0)
+        } else selectTab('Settings')
         if (button.dataset.focusPath) focusPath(button.dataset.focusPath)
         else el('category-' + settingsTab)?.focus()
       } else if (button.dataset.tab) {
@@ -4953,6 +5113,12 @@ function mountShell(): void {
                 ${skyline}
                 <h1 class="page-title" id="topbar-title">${tx('Play')}</h1>
                 <p class="page-meta" id="topbar-meta"></p>
+                <div class="settings-header-right" id="settings-actions" hidden>
+                  <span class="sync-pill" id="settings-sync-pill" role="status"><span class="dot ok"></span><span>${esc(t('Auto-saved'))}</span></span>
+                  <button type="button" class="link-btn quiet" id="reset-tab-btn" data-action="reset-tab">
+                    ${icons.revert}<span>${esc(t('Reset tab'))}</span>
+                  </button>
+                </div>
               </header>
               <div class="update-banner" id="update-banner" role="region" aria-label="${tx('VODKA update')}" hidden></div>
               <div class="notice" id="notice" role="status" hidden></div>
@@ -4971,8 +5137,8 @@ function mountShell(): void {
             <span class="live-chip-label" id="topbar-live-label"></span>
           </span>
         </button>
-        <button type="button" class="btn text" data-process="shaders" disabled>
-          ${icons.shaders}<span>${tx('Prepare Shaders')}</span>
+        <button type="button" class="btn text" data-jump-settings="shaders" aria-label="${tx('Shaders')}" title="${tx('Shaders')}">
+          ${icons.shaders}<span>${tx('Shaders')}</span>
         </button>
         <button type="button" class="btn primary btn-launch" id="topbar-launch" data-action="topbar-launch">
           ${icons.play}<span>${tx('Play')}</span>

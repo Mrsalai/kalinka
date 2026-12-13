@@ -5,7 +5,7 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import {
-  launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, renderDimensions, segmentedTitleControls,
+  launchFields, dualsenseFields, advancedEngineFields, settingsTabs, shaderTabFields, graphicsTabFields, friendlyDescriptions, allowsNative, renderDimensions, segmentedTitleControls,
   advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions,
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
@@ -151,11 +151,15 @@ test('Graphics groups the F9 size with its switch and translates both the label 
   }
 })
 
-test('shader preparation modes are available in Advanced and use translated labels', async () => {
+test('shader preparation modes are available in Shaders and use translated labels', async () => {
   const field = launchFields.find(field => field.key === 'prepareMode')
   assert.equal(field.control, 'select')
   assert.deepEqual(field.choices.map(([value]) => value), ['full', 'balanced', 'fast'])
-  assert.equal(advancedEngineFields.filter(key => key === field.key).length, 1)
+  assert.equal(settingsTabs.filter(tab => tab.id === 'shaders').length, 1)
+  assert.deepEqual(shaderTabFields, [field.key, 'lazyPipelines', 'hidePipelineBanner'])
+  for (const key of shaderTabFields) {
+    assert.ok(!advancedEngineFields.includes(key) && !graphicsTabFields.includes(key))
+  }
   for (const code of languages) {
     const catalog = (await import('../src/locales/' + code + '.ts')).default
     const labels = field.choices.map(([, label]) => catalog[label])

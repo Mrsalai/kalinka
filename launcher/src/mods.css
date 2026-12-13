@@ -1,10 +1,38 @@
 .mods-page {
   display: grid;
-  gap: 22px;
+  align-content: start;
+  gap: 14px;
   min-width: 0;
   grid-template-columns: minmax(0, 1fr);
 }
-.mods-page .card { min-width: 0; }
+.mods-page .card {
+  min-width: 0;
+  border-radius: var(--radius-md);
+  background: var(--raise);
+}
+.mods-page .card > .setting-desc { padding: 12px 16px; }
+.mods-page .card .btn { background: var(--bg); }
+.mods-page .card .btn:hover:not(:disabled) { background: var(--raise-hi); }
+.mod-guide p, .mod-empty {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.mod-guide svg, .mod-empty svg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+.mod-guide svg { color: var(--accent); }
+.mod-empty {
+  justify-content: center;
+  color: var(--fg-muted);
+  background: var(--bg);
+  border-radius: var(--r);
+  padding: 20px 12px;
+  margin: 0 16px 12px;
+  font-size: 13px;
+}
 .mod-head, .mod-row, .mod-folder, .mod-buttons {
   display: flex;
   align-items: center;
@@ -13,18 +41,16 @@
 }
 .mod-head, .mod-folder { flex-wrap: wrap; }
 .mod-head > :first-child, .mod-folder > div { flex: 1 1 200px; min-width: 0; }
-.mod-head { padding-block: 12px; }
-.mod-head:first-child { padding-block-start: 0; }
+.mod-extra { padding: 14px 16px; border-top: 1px solid var(--line); }
 .mod-head p, .mod-folder p { margin: 0; line-height: 1.5; }
 .mod-folder, .mod-row {
   min-height: 48px;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--line);
+  padding: 12px 16px;
 }
-.mod-folder { background: var(--surface); border-radius: var(--r); }
+.mod-folder, .mod-row:not(:first-child) { border-top: 1px solid var(--line); }
 .mod-row { cursor: pointer; }
 .mod-row:has(input:disabled) { cursor: default; }
-.mod-row:has(input:enabled):hover, .mod-row:focus-within { background: var(--surface-hover); }
+.mod-row:has(input:enabled):hover, .mod-row:focus-within { background: var(--raise-hi); border-radius: var(--r); }
 .mod-row > span:first-child, .mod-path, .mod-warning { overflow-wrap: anywhere; min-width: 0; }
 .mod-row > .switch, .mod-buttons, .mods-page .btn { flex-shrink: 0; }
 .mod-path, .mod-row small { display: block; margin-block-start: 4px; font-size: 12px; color: var(--fg-muted); }
@@ -34,5 +60,5 @@
 .mod-buttons { flex-wrap: wrap; }
 @media (max-width: 580px) {
   .mod-head, .mod-folder { align-items: flex-start; gap: 8px; }
-  .mod-row, .mod-folder { padding-inline: 6px; }
+  .mod-row, .mod-folder, .mod-extra { padding-inline: 10px; }
 }

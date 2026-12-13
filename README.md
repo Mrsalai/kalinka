@@ -52,7 +52,7 @@ First-person FOV requires the supported 1.0.2.1 game executable. Open **Settings
 
 Use a portable ZIP that includes the `linux` directory. Follow the [Linux guide](linux/README.md) to set up Proton with umu or a configured Wine prefix with vkd3d-proton. If you need the verified compiler, run `bash linux/setup.sh --install-compiler`. Then run `bash linux/setup.sh --check` and `bash linux/run.sh --config`. This launches the command-line runtime. Full gameplay testing is still needed.
 
-On **Play**, **Warm cache** replays the pipeline lists from your earlier runs. **Check and repair** verifies the lists and the compiled blobs. Close the game before using either action. The launcher shows separate counts because one game pipeline can produce several host variants and different game pipelines can share a blob. After a driver change, warm the cache again. If the drive reports a seek penalty, you can choose an SSD under **Settings → Game & Paths**.
+Open **Settings → Shaders** or use **Shaders** next to **Play** in the bottom bar. **Warm cache** replays the pipeline lists from your earlier runs. **Check and repair** verifies the lists and the compiled blobs. Close the game before using either action. The launcher shows separate counts because one game pipeline can produce several host variants and different game pipelines can share a blob. After a driver change, warm the cache again. If the drive reports a seek penalty, you can choose an SSD under **Settings → Game & Paths**.
 
 Use **F10 → Discord** to switch Rich Presence on or off. The activity shows the game and elapsed time. **View + Menu** or **LB + RB + View** toggles F10 on a controller. **F12** or **View + right stick click** saves a PNG in the screenshots folder. HDR10 frames are tone-mapped to sRGB.
 
@@ -202,7 +202,7 @@ To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before l
 .\vodka.exe prepare-shaders 'F:\Games\Xbox Series Title' --pipelines
 ```
 
-Choose **Settings → Advanced → Shader preparation**. **Full** is the launcher default. **Balanced** prepares compute shaders and graphics shaders used in previous draws. **Fast** translates shaders without preparing pipelines. On the command line, use `--prepare-mode full`, `--prepare-mode balanced` or `--prepare-mode fast`. The CLI defaults to Fast. The existing `--pipelines` flag selects Full and cannot be combined with `--prepare-mode`.
+Choose **Settings → Shaders → Shader preparation**. **Full** is the launcher default. **Balanced** prepares compute shaders and graphics shaders used in previous draws. **Fast** translates shaders without preparing pipelines. On the command line, use `--prepare-mode full`, `--prepare-mode balanced` or `--prepare-mode fast`. The CLI defaults to Fast. The existing `--pipelines` flag selects Full and cannot be combined with `--prepare-mode`.
 
 ### Pipeline cache
 
@@ -228,6 +228,22 @@ On startup, a matching mapping and a blob on disk let the game skip speculative 
 The progress line shows total jobs per second, `compiled/s` and `skipped/s` over the last ten seconds. Skips include cached entries and intentionally excluded pipelines. The ETA uses recent overall throughput, so it can change as the mix of jobs changes. It stays blank until there is a full window of data and during a stall.
 
 With **Lazy Pipeline Compilation**, a low-priority worker uses idle menu time for deferred graphics pipelines. Set `LARP_MENU_WARM=0` to opt out.
+
+#### Move shader and pipeline lists between PCs
+
+Both launchers need the ZIP transfer feature and the same installed game build. Close the game and let any active cache operation finish. In **Settings → Shaders**, choose **Export ZIP**, select a new filename and confirm. On the other PC choose **Import ZIP**, select the archive without extracting it and confirm. The result shows how many records were added. Choose **Warm cache** to prepare the imported pipelines for that PC's graphics driver. A first warm can take time.
+
+The ZIP contains a versioned `vodka-cache.json` manifest, `created-shaders.bin`, `created-pipelines.bin` and `quad-pipelines.txt`. It includes game shader bytecode. Only share it where permitted, and only import archives from a trusted source. Keep personal exports out of source control and public releases. Saves, settings, usage history, translated shaders, driver packs and startup mappings stay local.
+
+The CLI uses the same transfer format. Set `LARP_GAME_DIR` and `LARP_CACHE_DIR` to the same folders as the launcher. Pick a new ZIP filename for each export. Run the import and warm commands on the receiving PC.
+
+```powershell
+.\vodka.exe cache export "D:\Transfers\vodka-cache.zip"
+.\vodka.exe cache import "D:\Transfers\vodka-cache.zip"
+.\vodka.exe warm
+```
+
+The importer checks the title ID and executable hash, verifies file sizes and checksums, and checks that the shader references resolve within the archive before merging. Existing records keep their order. Reimporting the same archive adds nothing. A checksum can detect damage but cannot establish who made the archive.
 
 For personal builds, `scripts/build-release.ps1 -PipelineListsDir <path>` accepts your own `created-pipelines.bin`, `created-shaders.bin` and `quad-pipelines.txt`. The result stays under `dist/personal`. The shader list contains game bytecode. Keep these files and personal packages private. Ordinary releases include no lists.
 

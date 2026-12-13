@@ -181,7 +181,7 @@ fn start_process(
     let _operation = state
         .operations
         .try_lock()
-        .map_err(|_| "Runtime installation is in progress".to_owned())?;
+        .map_err(|_| "Another launcher operation is in progress".to_owned())?;
     let _settings = state.settings_io.lock().unwrap();
     reply(state.runner.start(app, &state.base, config, kind, changes))
 }
@@ -196,6 +196,26 @@ async fn cache_status(config: Config, automatic: bool) -> Reply<process::CacheSt
     async_runtime::spawn_blocking(move || reply(process::cache_status(&config, automatic)))
         .await
         .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn transfer_cache(
+    state: State<'_, Launcher>,
+    config: Config,
+    action: process::transfer::Action,
+    path: PathBuf,
+) -> Reply<process::transfer::Report> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let _operation = state
+            .operations
+            .try_lock()
+            .map_err(|_| "Another launcher operation is in progress".to_owned())?;
+        let _transaction = reply(updater::protect_file_transaction())?;
+        reply(process::transfer::run(&state.runner, &config, action, &path))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -327,9 +347,16 @@ async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, 
 #[tauri::command]
 async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply<String> {
     let root = runtime_root(&state, &config);
-    let result = async_runtime::spawn_blocking(move || pcsetup::apply(&id, &config, &root))
-        .await
-        .map_err(|error| error.to_string())?;
+    let state = state.inner().clone();
+    let result = async_runtime::spawn_blocking(move || {
+        let _operation = state
+            .operations
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("Another launcher operation is in progress"))?;
+        pcsetup::apply(&id, &config, &root)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
     reply(result)
 }
 
@@ -551,6 +578,7 @@ fn main() {
             start_process,
             stop_process,
             cache_status,
+            transfer_cache,
             runtime_status,
             install_runtimes,
             import_runtime,

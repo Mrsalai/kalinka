@@ -4,7 +4,7 @@ import test from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 import { Script } from 'node:vm'
 import ts from 'typescript'
-import { pathFields, gameTabPathKeys } from '../src/controls.ts'
+import { pathFields, gameTabPathKeys, shaderTabPathKeys } from '../src/controls.ts'
 
 // Run delegated handlers and readiness redraws against deferred IPC, without Tauri.
 const main = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
@@ -28,7 +28,7 @@ function fixture() {
   const button = Object.assign(new HTMLElement({ action: 'open-cache' }), { id: 'open-cache', isConnected: true })
   const label = {}, dot = {}
   const state = {
-    pathFields, gameTabPathKeys, pathStates: { cacheDir: { state: 'missing', detail: 'Not set' } },
+    pathFields, gameTabPathKeys, shaderTabPathKeys, pathStates: { cacheDir: { state: 'missing', detail: 'Not set' } },
     config: { paths: { cacheDir: input.value } }, ready: false, pathsReady: () => true,
     refreshCacheStatus() {}, resolveEffectiveTokens: () => ({}),
     updateInstalling: false, updateRevision: 0, cacheEdit: undefined, capturingBind: null, capturedButton: null,
@@ -76,9 +76,10 @@ function fixture() {
   return Object.assign(state, { type, press, click, input, button, checks, saves, opened, dot, label })
 }
 
-test('Open waits for validation, saving and readiness even when blur finishes before click', async () => {
+for (const tab of ['game', 'shaders']) test(tab + ' waits for cache validation and saving even if blur finishes before Open', async () => {
   for (const earlyClick of [true, false]) {
     const s = fixture(), write = Promise.withResolvers()
+    s.settingsTab = tab
     s.write = write.promise
     s.press(' F:/new ')
     const opening = earlyClick && s.click()

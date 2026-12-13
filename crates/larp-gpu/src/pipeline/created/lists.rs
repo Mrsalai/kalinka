@@ -3,7 +3,9 @@
 use super::*;
 use std::fs;
 
-const FILES: [&str; 3] = [SHADERS_FILE, FILE, QUADS_FILE];
+pub(in crate::pipeline) mod transfer;
+
+pub(in crate::pipeline) const FILES: [&str; 3] = [SHADERS_FILE, FILE, QUADS_FILE];
 const MARKER: &str = "seed-v1.txt";
 
 pub(in crate::pipeline) fn present(dir: &Path) -> bool {
@@ -173,19 +175,23 @@ fn merge_one(dir: &Path, seed: &Path, name: &str) -> io::Result<usize> {
         return Err(invalid());
     }
     if !new.is_empty() || !path.try_exists()? {
-        replace(&path, |out| {
-            if old.is_empty() {
-                out.write_all(tag(name))?;
-            } else {
-                out.write_all(&old)?;
-                if tag(name).is_empty() && !old.ends_with(b"\n") {
-                    out.write_all(b"\n")?;
-                }
-            }
-            write_records(out, name, &new)
-        })?;
+        write_merged(&path, name, &old, &new)?;
     }
     Ok(new.len())
+}
+
+fn write_merged(path: &Path, name: &str, old: &[u8], new: &[&[u8]]) -> io::Result<()> {
+    replace(path, |out| {
+        if old.is_empty() {
+            out.write_all(tag(name))?;
+        } else {
+            out.write_all(old)?;
+            if tag(name).is_empty() && !old.ends_with(b"\n") {
+                out.write_all(b"\n")?;
+            }
+        }
+        write_records(out, name, new)
+    })
 }
 
 pub(in crate::pipeline) fn merge(dir: &Path, seed: &Path) -> io::Result<()> {

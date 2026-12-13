@@ -17,6 +17,8 @@ use crate::{
     settings::{self, DEFAULT, SETTINGS, Values},
 };
 
+pub mod transfer;
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Kind {

@@ -897,7 +897,8 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 
 .cache-panel,
 .cache-actions,
-.cache-label,
+.cache-heading,
+.cache-share,
 #cache-hints {
   display: flex;
   align-items: center;
@@ -905,16 +906,105 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   gap: 8px;
 }
 
+.cache-transfers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cache-transfers svg {
+  width: 14px;
+  height: 14px;
+}
+
+.version-picker.cache-transfer {
+  width: min(460px, 90vw);
+  max-height: 90vh;
+  overflow: auto;
+}
+
+.cache-transfer .transfer-path {
+  padding: 8px 12px;
+  background: var(--raise);
+  border-radius: var(--r-in);
+  overflow-wrap: anywhere;
+  color: var(--fg);
+  font-size: 13px;
+}
+
+#transfer-detail {
+  line-height: 1.5;
+  color: var(--fg-muted);
+}
+
+.transfer-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 110px), 1fr));
+  gap: 12px;
+  margin: 14px 0;
+  font-size: 12px;
+}
+
+.transfer-stats dd {
+  margin: 2px 0 0;
+  font-weight: 600;
+  font-size: 16px;
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+}
+
 .cache-panel {
-  gap: 8px 20px;
+  gap: 12px;
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  background: var(--raise);
+}
+
+.cache-panel:not(.compact) {
+  margin-top: 12px;
 }
 
 .cache-summary {
-  flex: 1 1 235px;
+  flex: 1 1 100%;
   min-width: 0;
 }
 
-.cache-label {
+.compact .cache-summary {
+  flex-basis: 230px;
+}
+
+.cache-heading > svg {
+  color: var(--accent);
+  width: 18px;
+  height: 18px;
+}
+
+.cache-actions .btn:not(.primary),
+.cache-panel .cache-reload:hover:not(:disabled) {
+  background: var(--bg);
+}
+
+.cache-actions .btn:not(.primary):hover:not(:disabled) {
+  background: var(--raise-hi);
+}
+
+.cache-share {
+  gap: 12px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 14px;
+}
+
+.cache-share .setting-info {
+  flex: 1 1 220px;
+}
+
+.shader-options {
+  margin-top: -12px;
+}
+
+#cache-count {
+  margin-top: 3px;
+  font-variant-numeric: tabular-nums;
   color: var(--fg-muted);
   font-size: 13px;
   font-weight: 500;
@@ -1276,6 +1366,18 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
  * Settings
  * ------------------------------------------------------------------------ */
 
+.page-head:has(#settings-actions:not([hidden])) {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  column-gap: 12px;
+}
+
+.page-head:has(#settings-actions:not([hidden])) .page-meta {
+  grid-row: 2;
+  grid-column: 1 / -1;
+}
+
 .tabs-row {
   display: flex;
   flex-wrap: wrap;
@@ -1296,7 +1398,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 
 .underline-tab {
   max-width: 100%;
-  padding: 10px 12px;
+  padding: 10px clamp(6px, 1vw, 12px);
   white-space: normal;
   overflow-wrap: anywhere;
   font-size: 14px;
@@ -1316,7 +1418,12 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 .settings-header-right {
   max-width: 100%;
   margin-inline-start: auto;
-  padding-bottom: 6px;
+  flex-wrap: wrap;
+}
+
+.settings-header-right .link-btn {
+  margin-inline-end: 0;
+  padding-inline-end: 0;
 }
 
 .sync-pill > span:not(.dot) {
@@ -1326,7 +1433,8 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
 
 .sync-pill {
   /* A save notification must not move the selected tab or the row being edited. */
-  width: clamp(104px, 11vw, 148px);
+  width: clamp(140px, 22vw, 200px);
+  justify-content: flex-end;
   min-width: 0;
   height: 28px;
   padding: 0 6px;
@@ -1700,8 +1808,7 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   /* Keep an accessible name when only the icon fits. */
   .nav-label,
   .rail-link-text,
-  .rail-update-label,
-  .actionbar .btn.text span {
+  .rail-update-label {
     position: absolute;
     width: 1px;
     height: 1px;

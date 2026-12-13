@@ -25,7 +25,7 @@ export type ModChange =
 
 export function renderMods(list: ModList | undefined, extra: string, nativeOff: boolean, busy: boolean) {
   const refresh = `<button class="btn sm" id="mods-refresh" data-action="mods-refresh">${icons.refresh}${esc(t('Refresh'))}</button>`
-  if (!list) return `<div class="mod-head">${refresh}</div>`
+  if (!list) return `<div class="mods-page"><div class="mod-head">${refresh}</div></div>`
   function folder(kind: string, path: string, title: string) {
     return `<div class="mod-folder">
       <div><strong>${esc(title)}</strong><bdi class="mod-path" dir="ltr">${esc(path)}</bdi></div>
@@ -66,27 +66,27 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
       ${vise.scripts.length ? `<p class="setting-desc">${esc(t('Scripts require vise-luau.asi.'))} ${vise.watch ? '' : esc(t('Live reload is off.'))}</p>` : ''}
     </section>` : ''
   return `<div class="mods-page">
-    <div class="mod-head"><p class="setting-desc">${esc(t('Only add mods you trust. Copy .dll or .asi files directly into the mods folder.'))}</p>${refresh}</div>
+    <div class="mod-head mod-guide"><p class="setting-desc">${icons.shieldCheck}${esc(t('Only add mods you trust. Copy .dll or .asi files directly into the mods folder.'))}</p>${refresh}</div>
     ${busy ? `<p class="callout" role="status">${esc(t('Stop the current operation before changing mods.'))}</p>` : ''}
     ${list.warnings.length ? `<details class="mod-warning"><summary>${esc(t('Check your mod folders.'))}</summary>
       ${list.warnings.map(warning => `<bdi class="mod-path">${esc(warning)}</bdi>`).join('')}</details>` : ''}
     <section class="card">
       ${row(t('Native mods'), { kind: 'native' }, !disabled, list.noMods ? 'LARP_NO_MODS=1' : '', list.noMods)}
       ${native || `<p class="setting-desc">${esc(t('Select the game folder and vodka.exe.'))}</p>`}
-      ${list.mods.length === 0 ? `<p class="setting-desc">${esc(t('No native mods found.'))}</p>` : ''}
-      <div class="mod-head">
+      ${native && list.mods.length === 0 ? `<p class="mod-empty">${icons.mods}${esc(t('No native mods found.'))}</p>` : ''}
+      <div class="mod-head mod-extra">
         <div><strong>${esc(t('Extra mods folder'))}</strong>
           <p class="setting-desc">${esc(t('Optional. Mods here load first.'))}</p>
           ${extra && !list.folders.some(f => f.path === extra) ? `<bdi class="mod-path" dir="ltr">${esc(extra)}</bdi>` : ''}
         </div>
         <div class="mod-buttons">
           ${extra ? `<button id="mods-clear" class="btn sm" data-action="mods-clear" ${busy ? 'disabled' : ''}>${esc(t('Clear'))}</button>` : ''}
-          <button id="mods-browse" class="btn sm" data-action="mods-browse" ${busy ? 'disabled' : ''}>${esc(t('Browse'))}</button>
+          <button id="mods-browse" class="btn sm" data-action="mods-browse" ${busy ? 'disabled' : ''}>${icons.folder}${esc(t('Browse'))}</button>
         </div>
       </div>
     </section>
     ${visePanel}
     <div class="mod-head"><p class="setting-desc">${esc(t('Check the console for mods that failed to load.'))}</p>
-      <button class="btn sm" data-tab="Console">${esc(t('Console'))}</button></div>
+      <button class="btn sm" data-tab="Console">${icons.console}${esc(t('Console'))}</button></div>
   </div>`
 }
