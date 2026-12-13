@@ -805,7 +805,7 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                 cfg
             };
             // SAFETY: verified `KBM_SET_SOURCE` & `KBM_DEVICE` on input-update thread.
-            unsafe { feed_slots(base, cfg, in_world, vehicle_aim_seat.is_some()) };
+            unsafe { feed_slots(base, cfg, in_world, seat, vehicle_aim_seat.is_some()) };
         }
     });
 }
@@ -1710,7 +1710,7 @@ unsafe fn sync_created_mappings(base: usize, st: &EngineState) {
 // Per-frame source feeder (sends KBM events ONLY on state changes)
 // ---------------------------------------------------------------------------
 
-fn our_window_in_front() -> bool {
+pub(crate) fn our_window_in_front() -> bool {
     // SAFETY: plain Win32 queries.
     unsafe {
         let hwnd = GetForegroundWindow();
@@ -1735,7 +1735,9 @@ fn vk_down(vk: u8) -> bool {
     }
 }
 
-unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool, vehicle_seated: bool) {
+unsafe fn feed_slots(
+    base: usize, cfg: mnk::NativeActionSettings, in_world: bool, seat: Seat, vehicle_seated: bool,
+) {
     let in_world = in_world
         && cfg.enabled
         && our_window_in_front()
@@ -1767,6 +1769,14 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
         } else {
             vk_down(cfg.vehicle_aim)
         };
+    let pad_yaw = if cfg.aircraft_bumper_yaw && in_world && seat == Seat::AircraftPilot
+        && !radial && !cinematic && right_stick_context(|| seat) != StickContext::Minigame
+    {
+        crate::modules::gameinput::aircraft_bumper_yaw()
+    } else {
+        [false; 2]
+    };
+    let yaw_enabled = in_world && aircraft_yaw_bound();
     let desired: [bool; SLOT_COUNT] = [
         wheel_dir == Some(WheelDir::Down) && !radial, // SLOT_WHEEL_NEXT_FOOT
         wheel_dir == Some(WheelDir::Up) && !radial,   // SLOT_WHEEL_PREV_FOOT
@@ -1777,8 +1787,8 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
         in_world && vk_down(cfg.switch_shoulder),     // SLOT_SWITCH_SHOULDER
         in_world && vk_down(cfg.dive),                // SLOT_DIVE
         vehicle_aim,                                 // SLOT_VEHICLE_AIM
-        in_world && aircraft_yaw_bound() && vk_down(cfg.aircraft_yaw_left), // SLOT_AIRCRAFT_YAW_LEFT
-        in_world && aircraft_yaw_bound() && vk_down(cfg.aircraft_yaw_right), // SLOT_AIRCRAFT_YAW_RIGHT
+        yaw_enabled && (pad_yaw[0] || vk_down(cfg.aircraft_yaw_left)), // SLOT_AIRCRAFT_YAW_LEFT
+        yaw_enabled && (pad_yaw[1] || vk_down(cfg.aircraft_yaw_right)), // SLOT_AIRCRAFT_YAW_RIGHT
     ];
 
     // SAFETY: verified `KBM_SET_SOURCE` prologue and `KBM_DEVICE` address.
