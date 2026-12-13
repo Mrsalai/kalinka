@@ -252,8 +252,13 @@ pub(crate) fn load() {
         tracing::info!("pipeline warm manifest: off (LARP_WARM_MANIFEST)");
         return;
     }
+    // Select the adapter before choosing both the blob folder and the
+    // replacement identity used by the pipeline workers.
+    if super::blobs::dir().is_none() || crate::host::host().is_none() {
+        return;
+    }
     let Some(dir) = super::blobs::entries_dir() else {
-        tracing::debug!("pipeline warm manifest: off, the pipelines' blobs are not kept on disk");
+        tracing::debug!("pipeline warm manifest: off, no reusable pipeline blob folder");
         return;
     };
     let began = std::time::Instant::now();
@@ -527,9 +532,6 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
             return None;
         }
     };
-    // Key the same active shadow variant as the pipeline workers. Without a
-    // selected adapter there is no reliable replacement identity to reuse.
-    crate::host::host()?;
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         exe,
