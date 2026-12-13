@@ -38,7 +38,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
@@ -570,9 +570,56 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     // SAFETY: Streamline's terminated message, for the call.
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
+    // A present Streamline says it does not make (`dlfgPresent.cpp`: "Couldn't
+    // lock the mutex on sync present - will skip the present", "Out of order
+    // frame - will skip the present", "... Skipping the present", "...
+    // Skipping present"): the one sign of a picture that stands still while
+    // every Present call still returns success ([`presents_skipped`]).
+    if text.contains("skip the present") || text.contains("Skipping the present") || text.contains("Skipping present") {
+        PRESENTS_SKIPPED.fetch_add(1, Relaxed);
+    }
+    // sl.dlss_g's pacer asks the driver for dynamic multi frame generation
+    // at every present, whatever the options (ours ask for a fixed count), and
+    // says so as an error each time where the driver has none: every card
+    // under Proton, where no NVIDIA kernel driver answers. Nothing of ours
+    // calls it and nothing depends on it: said once, then counted.
+    if text.contains("setDynamicMFGParams failed") {
+        if DYNAMIC_MFG_REFUSED.fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                "Streamline: {text} (said once; Streamline's own pacer asks for dynamic multi frame generation at \
+                 every present and this driver has none: harmless with a fixed count, counted from here on)"
+            );
+        }
+        return;
+    }
+    // Streamline's own call when DLSS-G comes on. Status -3 is NVAPI's "no
+    // implementation": dxvk-nvapi under Proton. Reflex's sleep and markers
+    // still go through; only the driver-side pacing of generated frames
+    // against Reflex is not there.
+    if text.contains("NvAPI_D3D_SetReflexSync") {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                "Streamline: {text} (said once; Streamline's own call, -3: this NVAPI has no Reflex Sync, as under \
+                 Proton; frame generation runs without it)"
+            );
+        }
+        return;
+    }
     match kind {
-        2 => tracing::error!("Streamline: {text}"),
-        1 => tracing::warn!("Streamline: {text}"),
+        1 | 2 => {
+            // A bound: Streamline repeats itself every frame when unhappy.
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let n = SAID.fetch_add(1, Relaxed);
+            if n >= 400 && n % 1000 != 0 {
+                return;
+            }
+            if kind == 2 {
+                tracing::error!("Streamline: {text}");
+            } else {
+                tracing::warn!("Streamline: {text}");
+            }
+        }
         _ => tracing::debug!("Streamline: {text}"),
     }
 }
@@ -596,6 +643,40 @@ fn check_ngx_path(
         }
     }
     Ok(())
+}
+
+/// Presents Streamline said it skipped, and presents of its own thread that
+/// failed ([`present_error`]), since the start.
+static PRESENTS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// "setDynamicMFGParams failed" lines since the start (one a present).
+static DYNAMIC_MFG_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// How many presents Streamline has said it did not make (or that failed on
+/// its presenting thread) since the start: `crate::dlssfg` watches it for a
+/// picture that stands still.
+pub(crate) fn presents_skipped() -> u64 {
+    PRESENTS_SKIPPED.load(Relaxed)
+}
+
+/// "setDynamicMFGParams failed" lines since the start, for the log.
+pub(crate) fn dynamic_mfg_refused() -> u64 {
+    DYNAMIC_MFG_REFUSED.load(Relaxed)
+}
+
+/// `DLSSGOptions::onErrorCallback` (the signature upstream larp's `slfg.rs`
+/// gives its `present_error`): a present DLSS-G made on its own thread
+/// failed; the title's Present call does not see it.
+unsafe extern "C" fn present_error(error: *const i32) {
+    // SAFETY: the error for the call, or null.
+    let code = unsafe { error.as_ref() }.copied().unwrap_or(0);
+    PRESENTS_SKIPPED.fetch_add(1, Relaxed);
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::error!(
+            hresult = format_args!("{:#010x}", code as u32),
+            "Streamline: a present DLSS-G made on its own thread failed (said once; counted as a skipped present)"
+        );
+    }
 }
 
 fn load(device: &ID3D12Device) -> Result<Api, String> {
@@ -1055,7 +1136,7 @@ pub(crate) fn dlssg(on: bool, count: u32, recompose: bool) -> Option<u32> {
             depth_buffer_format: 0,
             hudless_buffer_format: 0,
             ui_buffer_format: 0,
-            on_error_callback: std::ptr::null(),
+            on_error_callback: present_error as unsafe extern "C" fn(*const i32) as *const c_void,
             reserved15: 2,
             queue_parallelism_mode: 0,
             enable_user_interface_recomposition: u8::from(recompose),
