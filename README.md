@@ -216,7 +216,9 @@ If black squares appear around local lights at night, try **Settings → Advance
 
 For a repeatable GPU crash, enable **Settings → Advanced → GPU crash details** before launching again. This adds diagnostic overhead. Turn it off after collecting the log. Command-line users can set `LARP_D3D12_DRED=hw` for hardware breadcrumbs on supported devices.
 
-To change the FPS limit in F10, use **Picture → Frame-rate cap** (`frame_rate`). **Untested → Desired frame rate** (`desired_fps`) is a separate game setting. If controls stop responding after a change, include the `settings menu:` lines from `launcher.log` in your report. They show whether the menu closed and released input.
+In F10, **Picture → Frame-rate cap** (`frame_rate`) limits rendered frames before frame generation. F9 shows the rendered rate first and the estimated output rate in parentheses when frame generation is active. At 2×, 30 rendered FPS gives about 60 output FPS and 60 gives about 120. For an unexpected reading, include the F9 figures and, for DLSS, the `presented_each` value from the `DLSS frame generation: running` line in `launcher.log`.
+
+**Untested → Desired frame rate** (`desired_fps`) is a separate game setting. If controls stop responding after a change, include the `settings menu:` lines from `launcher.log` in your report. They show whether the menu closed and released input.
 
 Keep the shader cache when updating. The first launch can take longer while VODKA refreshes the pipeline manifest. It loads previously used pipelines and shadow casters while there is enough free RAM and Windows commit space.
 

@@ -1364,7 +1364,7 @@ function renderQuickGraphicsInner(): string {
       )}
       ${row(
         t('FPS cap'),
-        t('Highest frame rate the game runs at.'),
+        t(friendlyDescriptions.frame_rate),
         renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
       )}
     </div>
