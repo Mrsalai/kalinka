@@ -1552,6 +1552,89 @@ fn relocated(
     r
 }
 
+struct CpuPart {
+    level: u32,
+    slice: u32,
+    sub: u32,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
+    row_bytes: u64,
+    bytes: u64,
+}
+
+/// Place the CPU pieces in read order, skipping GPU uploads, then group them
+/// for detiling. Each (level, slice) occurs once. Its host subresource number
+/// orders by slice, then level, just as filtering the read once per slice did.
+fn plan_cpu_upload(parts: &mut [CpuPart]) -> u64 {
+    let mut total = 0u64;
+    let mut previous = 0;
+    let mut ordered = true;
+    for p in &mut *parts {
+        total = total.next_multiple_of(PLACEMENT);
+        p.footprint.Offset = total;
+        total += p.bytes;
+        ordered &= previous <= p.sub;
+        previous = p.sub;
+    }
+    // A single slice or a single level is already in subresource order.
+    if !ordered {
+        parts.sort_unstable_by_key(|p| p.sub);
+    }
+    total
+}
+
+#[test]
+fn cpu_upload_groups_full_chains_without_repacking_their_footprints() {
+    for (slices, levels) in [(1, 16), (6, 10), (32, 1)] {
+        let mut parts = Vec::new();
+        for level in 0..levels {
+            for slice in 0..slices {
+                parts.push(CpuPart {
+                    level,
+                    slice,
+                    sub: slice * levels + level,
+                    footprint: Default::default(),
+                    rows: 1,
+                    row_bytes: 256,
+                    bytes: 256,
+                });
+            }
+        }
+        let total = plan_cpu_upload(&mut parts);
+        assert_eq!(total, u64::from(slices * levels - 1) * PLACEMENT + 256);
+        for (sub, p) in parts.iter().enumerate() {
+            assert_eq!(p.sub, sub as u32);
+            assert_eq!(p.footprint.Offset, u64::from(p.level * slices + p.slice) * PLACEMENT);
+        }
+    }
+}
+
+#[test]
+fn cpu_upload_skips_gpu_pieces_before_aligning_a_shifted_chain() {
+    // Every subset of this array can fall back to CPU detiling independently.
+    for mask in 0u32..1 << 9 {
+        let mut parts = Vec::new();
+        let mut read = Vec::new();
+        let mut end = 0u64;
+        for level in 2..5 {
+            for slice in 0..3 {
+                let sub = slice * 3 + (level - 2);
+                if mask & (1 << sub) == 0 {
+                    continue;
+                }
+                let bytes = 1024 >> (level - 2);
+                parts.push(CpuPart { level, slice, sub, footprint: Default::default(), rows: 1, row_bytes: bytes, bytes });
+                let start = end.next_multiple_of(PLACEMENT);
+                read.push((slice, level, start));
+                end = start + bytes;
+            }
+        }
+        assert_eq!(plan_cpu_upload(&mut parts), end);
+        let expected = (0..3).flat_map(|slice| read.iter().copied().filter(move |p| p.0 == slice));
+        assert!(parts.iter().map(|p| (p.slice, p.level, p.footprint.Offset)).eq(expected), "mask {mask:#x}");
+    }
+}
+
 /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
 /// range's image from `offset` (`bytes`) into upload memory, as uploads into
 /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
@@ -1600,7 +1683,7 @@ fn detile(
         return d;
     }
     let slices = if three_d { 1 } else { layout.slices };
-    let mut pieces = Vec::new();
+    let mut pieces = smallvec::SmallVec::<[(u32, u32); 16]>::new();
     for level in new.0.max(shift)..new.1.min(layout.desc.mips + shift) {
         for slice in 0..slices {
             if whole {
@@ -1619,33 +1702,21 @@ fn detile(
         d.misplaced = true;
         return d;
     }
-    // Each piece's footprint in the upload memory, from its start.
-    let mut parts = Vec::with_capacity(pieces.len());
-    let mut total = 0u64;
-    for &(level, slice) in &pieces {
-        let Some(sub) = subresource(shape, hosted, level, slice) else {
-            d.misplaced = true;
-            continue;
-        };
-        let Some((mut f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
-            d.misplaced = true;
-            continue;
-        };
-        total = total.next_multiple_of(PLACEMENT);
-        f.Offset = total;
-        total += n;
-        parts.push((level, slice, sub, f, rows, row_bytes, n));
-    }
-    if parts.is_empty() {
-        return d;
-    }
     // Loaded textures retain CPU pointers into their upload buffer. Streamed
     // changes need those pointers only for CPU reads or kept-texture hashes.
     // Every other eligible piece is detiled by compute instead; a piece whose
     // GPU preparation declines (kill-switch, no pass, no scratch) stays here
     // and is detiled by the CPU as before.
-    let mut cpu_parts = Vec::new();
-    for (level, slice, sub, f, rows, row_bytes, n) in parts {
+    let mut cpu_parts = Vec::with_capacity(pieces.len());
+    for &(level, slice) in &pieces {
+        let Some(sub) = subresource(shape, hosted, level, slice) else {
+            d.misplaced = true;
+            continue;
+        };
+        let Some((f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
+            d.misplaced = true;
+            continue;
+        };
         let source = (|| {
             if !gpu || cpu || hashes { return None; }
             let m = &layout.mips[(level - shift) as usize];
@@ -1665,39 +1736,42 @@ fn detile(
             add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
             d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
         } else {
-            cpu_parts.push((level, slice, sub, f, rows, row_bytes, n));
+            cpu_parts.push(CpuPart { level, slice, sub, footprint: f, rows, row_bytes, bytes: n });
         }
     }
     if cpu_parts.is_empty() {
         return d;
     }
-    total = 0;
-    for p in &mut cpu_parts {
-        total = total.next_multiple_of(PLACEMENT);
-        p.3.Offset = total;
-        total += p.6;
-    }
+    let total = plan_cpu_upload(&mut cpu_parts);
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
         return d;
     };
     let mut copies = Vec::with_capacity(cpu_parts.len());
-    let slices: BTreeSet<u32> = cpu_parts.iter().map(|p| p.1).collect();
-    for slice in slices {
+    let mut detile_parts = smallvec::SmallVec::<[crate::texture::Part; 16]>::new();
+    for these in cpu_parts.chunk_by(|a, b| a.slice == b.slice) {
+        let slice = these[0].slice;
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
-        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
-            cpu_parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        let partial;
+        let (r, in_layout) = if whole {
+            (layout, slice)
+        } else {
+            partial = relocated(layout, slice, offset, len, &pieces, shift);
+            (&partial, 0)
+        };
+        detile_parts.clear();
+        detile_parts.extend(these.iter().map(|p| crate::texture::Part {
+            mip: p.level - shift,
+            slice: in_layout,
+            footprint: p.footprint,
+            rows: p.rows,
+        }));
+        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
+        for &CpuPart { level, slice, sub, footprint: f, rows, row_bytes, .. } in these {
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
@@ -1710,7 +1784,7 @@ fn detile(
             copies.push((sub, f));
         }
         // The title's CPU reads level 0: a plain image of it, tight rows.
-        if cpu && these.iter().any(|p| p.0 == 0) {
+        if cpu && these[0].level == 0 {
             let m = &layout.mips[0];
             let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
             let mut image = vec![0u8; row_bytes * m.height as usize];
