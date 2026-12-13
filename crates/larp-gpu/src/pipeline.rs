@@ -796,6 +796,27 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
+// A title pipeline never becomes unbound for first-use reporting. Keep
+// repeat binds read-only, with one atomic winner even across recording threads.
+fn first_title_bind(bound: &AtomicBool) -> bool {
+    !bound.load(Ordering::Relaxed) && !bound.swap(true, Ordering::Relaxed)
+}
+
+#[test]
+fn concurrent_title_binds_report_once_and_stay_bound() {
+    let bound = AtomicBool::new(false);
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        let threads = std::array::from_fn::<_, 4, _>(|_| scope.spawn(|| {
+            start.wait();
+            first_title_bind(&bound)
+        }));
+        let won = threads.map(|t| t.join().unwrap());
+        assert_eq!(won.into_iter().filter(|v| *v).count(), 1);
+    });
+    assert!(!first_title_bind(&bound));
+}
+
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {
@@ -803,7 +824,7 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if !first_title_bind(&p.bound) {
         return;
     }
     let frame = crate::frame::current();
