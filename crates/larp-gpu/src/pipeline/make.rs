@@ -2360,8 +2360,87 @@ fn worker_count() -> (usize, usize) {
 /// physical free RAM (`ullAvailPhys`): monitoring both prevents high-core
 /// compile bursts from exhausting physical RAM and disk-thrashing a System
 /// Managed pagefile while virtual commit still looks healthy (#239).
+///
+/// A System Managed pagefile only grows once commit presses on its limit, so the
+/// commit side counts the room it can still grow into: compiles throttled before
+/// that point kept Windows from ever growing it, stuck at 1-2 workers (#1657).
 pub(super) fn avail_memory_headroom() -> Option<(u64, u64)> {
-    memory_status().map(|m| (m.ull_avail_page_file, m.ull_avail_phys))
+    memory_status().map(|m| {
+        let commit = growable_commit(
+            m.ull_avail_page_file,
+            m.ull_total_page_file,
+            m.ull_total_phys,
+            system_managed_pagefile(),
+        );
+        (commit, m.ull_avail_phys)
+    })
+}
+
+/// Most commit growth counted for a System Managed pagefile.
+const PAGEFILE_GROWTH_CAP: u64 = 16 << 30;
+
+/// Commit headroom plus what a System Managed pagefile can still grow by: Windows
+/// grows it up to three times the RAM. The pagefile's present size is the commit
+/// limit beyond physical RAM.
+fn growable_commit(avail_commit: u64, commit_limit: u64, total_phys: u64, managed: bool) -> u64 {
+    if !managed {
+        return avail_commit;
+    }
+    let pagefile = commit_limit.saturating_sub(total_phys);
+    let growth = total_phys.saturating_mul(3).saturating_sub(pagefile).min(PAGEFILE_GROWTH_CAP);
+    avail_commit.saturating_add(growth)
+}
+
+/// Whether every pagefile in `PagingFiles` is System Managed (`?:\pagefile.sys`, or a
+/// path with no sizes or `0 0`). Read once.
+fn system_managed_pagefile() -> bool {
+    static MANAGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MANAGED.get_or_init(|| paging_files().is_some_and(|entries| pagefiles_system_managed(&entries)))
+}
+
+fn pagefiles_system_managed(entries: &[String]) -> bool {
+    let mut any = false;
+    for entry in entries.iter().map(|e| e.trim()).filter(|e| !e.is_empty()) {
+        let sizes: Vec<&str> = entry.split_whitespace().skip(1).collect();
+        if !(sizes.is_empty() || sizes == ["0", "0"]) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// The `PagingFiles` multi-string under Memory Management.
+fn paging_files() -> Option<Vec<String>> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let key = wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
+    let value = wide("PagingFiles");
+    let mut buffer = vec![0u16; 2048];
+    let mut bytes = (buffer.len() * 2) as u32;
+    // SAFETY: terminated strings and a buffer of `bytes` bytes.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_MULTI_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let len = (bytes as usize / 2).min(buffer.len());
+    Some(
+        buffer[..len]
+            .split(|&c| c == 0)
+            .filter(|s| !s.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect(),
+    )
 }
 
 const CRITICAL_BYTES: u64 = 1 << 30;
@@ -2771,6 +2850,25 @@ fn say_drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_managed_pagefile_counts_its_growth_room() {
+        const GIB: u64 = 1 << 30;
+        // #1657: 32 GB RAM, a 4 GB System Managed pagefile, 1.6 GB of commit left.
+        let avail = 1_633 << 20;
+        let limit = 32 * GIB + 4 * GIB;
+        assert_eq!(growable_commit(avail, limit, 32 * GIB, false), avail);
+        assert_eq!(growable_commit(avail, limit, 32 * GIB, true), avail + PAGEFILE_GROWTH_CAP);
+        assert_eq!(BulkLimit::Full.update(Some(growable_commit(avail, limit, 32 * GIB, true))), BulkLimit::Full);
+        // Fully grown (three times the RAM): nothing more to count.
+        assert_eq!(growable_commit(avail, 4 * 8 * GIB, 8 * GIB, true), avail);
+        let entries = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(pagefiles_system_managed(&entries(&["?:\\pagefile.sys"])));
+        assert!(pagefiles_system_managed(&entries(&["C:\\pagefile.sys 0 0"])));
+        assert!(!pagefiles_system_managed(&entries(&["C:\\pagefile.sys 4096 8192"])));
+        assert!(!pagefiles_system_managed(&entries(&["?:\\pagefile.sys", "D:\\pagefile.sys 1024 2048"])));
+        assert!(!pagefiles_system_managed(&[]));
+    }
 
     #[test]
     fn amd_pipeline_exceptions_are_narrow_and_overridable() {
