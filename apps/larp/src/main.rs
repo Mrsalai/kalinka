@@ -18,6 +18,7 @@ mod shader;
 mod subrender;
 mod translate;
 mod weather;
+mod warm;
 
 use std::path::PathBuf;
 
@@ -207,6 +208,24 @@ enum Command {
     // VILauncher reports the hyphenated spelling (#668).
     #[command(visible_alias = "nv-profile")]
     Nvprofile,
+    /// Make the pipelines of the title's creations in earlier runs ahead of
+    /// the game, in several processes: the next start loads them from disk.
+    Warm {
+        /// Upper bound on workers (default: logical CPUs capped at 16, subject to available memory).
+        #[arg(long)]
+        processes: Option<usize>,
+        /// Threads in each process (default: 2).
+        #[arg(long)]
+        threads: Option<usize>,
+        /// Skip translating the stored shaders first.
+        #[arg(long)]
+        skip_shaders: bool,
+    },
+    #[command(hide = true)]
+    WarmWorker {
+        #[arg(long, default_value_t = 2)]
+        threads: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -261,11 +280,13 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let _cache_session = match &cli.command {
         Command::Run { execute: true, .. }
+        | Command::Warm { .. }
+        | Command::WarmWorker { .. }
         | Command::PrepareShaders { .. }
         | Command::Translate { pipelines: true, .. }
         | Command::Cache { action: CacheAction::Prepare } => {
             let dir = larp_core::Config::load()?.cache_subdir("pipelines")?;
-            Some(larp_gpu::pipeline::cache::start(&dir, false)?)
+            Some(larp_gpu::pipeline::cache::start(&dir, matches!(cli.command, Command::WarmWorker { .. }))?)
         }
         _ => None,
     };
@@ -347,6 +368,8 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
+        Command::Warm { processes, threads, skip_shaders } => warm::run(processes, threads, skip_shaders),
+        Command::WarmWorker { threads } => warm::run_worker(threads),
     }
 }
 

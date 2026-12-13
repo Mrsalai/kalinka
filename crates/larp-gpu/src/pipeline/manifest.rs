@@ -60,6 +60,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // post-processing settings are hashed separately in identity_now.
     "LARP_DATA_DIR",
     "LARP_GPU_UPLOAD",
+    "LARP_MENU_WARM",
     "LARP_UPLOAD_ARENA_SHARED",
     "LARP_UPLOAD_ARENA_AHEAD",
     "LARP_HEAP_GROW_ONE",
@@ -711,6 +712,7 @@ mod tests {
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
             "LARP_GPU_UPLOAD",
+            "LARP_MENU_WARM",
             "LARP_UPLOAD_ARENA_SHARED", "LARP_UPLOAD_ARENA_AHEAD", "LARP_HEAP_GROW_ONE", "LARP_UPLOAD_HEAP_RETAIN",
             "LARP_ASYNC_RESIDENT", "LARP_MIPS_READ_POOL", "LARP_TEXTURE_ALLOC_INFO_CACHE", "LARP_TEXHEAP_FAST_SEARCH",
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",

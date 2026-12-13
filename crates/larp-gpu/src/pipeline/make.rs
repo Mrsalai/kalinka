@@ -288,6 +288,7 @@ pub(crate) struct Pending {
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
+    requests: AtomicU64,
     /// It was made with nothing asking for it and released
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
@@ -339,6 +340,7 @@ impl Pending {
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
+            requests: AtomicU64::new(0),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -358,6 +360,7 @@ impl Pending {
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
+            requests: AtomicU64::new(0),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -397,6 +400,10 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self, prebind_on_worker: bool) {
+        self.make_with_preload(true, prebind_on_worker);
+    }
+
+    fn make_with_preload(&self, preload: bool, prebind_on_worker: bool) {
         if self.made.get().is_some() {
             return;
         }
@@ -425,7 +432,7 @@ impl Pending {
         // pipelines bypass warming (`keep_preload`) so their host PSOs are
         // loaded from disk blobs into RAM at startup, eliminating multi-second
         // mid-gameplay draw-thread stalls.
-        let keep_preload = self.should_preload_keep();
+        let keep_preload = preload && self.should_preload_keep();
         let is_compute = self.computes();
         let warming = !is_compute && !keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let expected = if warming { super::manifest::expected(&self.key) } else { None };
@@ -781,6 +788,7 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    p.requests.fetch_add(1, Ordering::Relaxed);
     if let Some(made) = p.made.get() {
         if p.asked.load(Ordering::Relaxed) == u64::MAX {
             let frame = crate::frame::current();
@@ -1326,7 +1334,7 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
+pub(super) fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
@@ -1334,6 +1342,24 @@ fn quad_key(key: &str) -> String {
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
 static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+
+/// Snapshot at shutdown, away from the draw path. Quitting from the menu
+/// must not displace the last session's world history.
+pub(super) fn save_usage() {
+    let Some(first_world) = crate::activity::first_world_frame() else { return };
+    let Some(dir) = super::blobs::dir() else { return };
+    let entries: Vec<_> = {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(shared) = shared.as_ref() else { return };
+        shared.values().filter_map(|p| {
+            let count = p.requests.load(Ordering::Relaxed);
+            (count > 0).then(|| (p.key.clone(), count, p.asked.load(Ordering::Relaxed)))
+        }).collect()
+    };
+    if let Err(error) = super::warm::save_usage(dir, first_world, &entries) {
+        tracing::warn!(%error, "warm: cannot save pipeline usage");
+    }
+}
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
@@ -1399,6 +1425,8 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     }
     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
         queue(&p);
+    } else {
+        defer_to_menu(&p);
     }
     if lazy && !p.computes() {
         static QUADS: OnceLock<HashSet<String>> = OnceLock::new();
@@ -1409,6 +1437,81 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         }
     }
     p
+}
+
+/// Eager startup already replays the complete list. In lazy mode keep
+/// references to the title's deferred graphics creations in their original
+/// order, without another copy of the list or the shader containers.
+fn defer_to_menu(p: &Arc<Pending>) {
+    static RUNNING: OnceLock<bool> = OnceLock::new();
+    let running = RUNNING.get_or_init(|| {
+        if super::blobs::dir().is_none()
+            || std::env::var("LARP_MENU_WARM")
+                .is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        {
+            return false;
+        }
+        match super::worker_builder().name("larp-menu-warm".into()).spawn(menu_worker) {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(%error, "menu warm: could not start worker");
+                false
+            }
+        }
+    });
+    if *running && !p.shaders.is_empty() && super::skipped_shader(&p.shaders).is_none() {
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).deferred.push_back(p.clone());
+    }
+}
+
+fn menu_idle(activity: crate::activity::Now) -> bool {
+    activity.shaders.is_none()
+        && activity.since_present.is_some_and(|d| d <= Duration::from_millis(250))
+        && activity.since_world.is_none_or(|d| d >= Duration::from_secs(3))
+}
+
+static MENU_STOP: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn stop_menu_warm() {
+    MENU_STOP.store(true, Ordering::Release);
+}
+
+fn next_menu_pipeline() -> Option<Arc<Pending>> {
+    if bulk_building() || waiting() != 0 || !menu_idle(crate::activity::now()) {
+        return None;
+    }
+    if super::warm::available_memory()? < 4 << 30 {
+        return None;
+    }
+    let mut queue = QUEUE.try_lock().ok()?;
+    if MENU_STOP.load(Ordering::Acquire) || bulk_building() || waiting() != 0 {
+        return None;
+    }
+    queue.claim_deferred()
+}
+
+fn menu_worker() {
+    sync_worker_priority(false, &mut None);
+    super::blobs::waits_for_room();
+    let mut attempted = 0u64;
+    while !MENU_STOP.load(Ordering::Acquire) {
+        let Some(p) = next_menu_pipeline() else {
+            if attempted != 0 {
+                tracing::info!(attempted, "menu warm: idle work paused or complete");
+                attempted = 0;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        };
+        // Do not enqueue a batch or add to the render-phase wait. Only the
+        // current D3D12 call can still be in flight when gameplay resumes.
+        BUSY.fetch_add(1, Ordering::Relaxed);
+        p.make_with(|p| p.make_with_preload(false, false));
+        BUSY.fetch_sub(1, Ordering::Relaxed);
+        attempted += 1;
+        // Stagger driver requests even when the cache is on a fast SSD.
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// Queues every pipeline the list of earlier runs names
@@ -1739,6 +1842,8 @@ struct Queue {
     preload_other: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Lazy graphics candidates, outside the render-phase wait.
+    deferred: VecDeque<Arc<Pending>>,
     /// Shaders whose first pipeline is still being made, and by which
     /// worker, until that worker pops again ([`Queue::done`]).
     compiling: Vec<(usize, usize)>,
@@ -1754,9 +1859,29 @@ impl Queue {
             preload_other: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            deferred: VecDeque::new(),
             compiling: Vec::new(),
             bulk_limit: BulkLimit::Full,
         }
+    }
+
+    /// Share the normal queue lock so a draw racing us will either take
+    /// this pipeline first or observe MAKING and use the usual wait path.
+    fn claim_deferred(&mut self) -> Option<Arc<Pending>> {
+        // Bound time under the lock when a long session has used many of
+        // the deferred pipelines before returning to the menu.
+        for _ in 0..64 {
+            let p = self.deferred.pop_front()?;
+            if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+                && p.asked.load(Ordering::Relaxed) == u64::MAX
+                && !p.warmed.load(Ordering::Relaxed)
+                && p.made.get().is_none()
+            {
+                p.queue_state.store(MAKING, Ordering::Relaxed);
+                return Some(p);
+            }
+        }
+        None
     }
 
     /// Worker `worker` made what it popped last.
@@ -2757,6 +2882,32 @@ mod tests {
                 assert_eq!(notified(REQUESTED), bulk || worker < 3);
             }
         }
+    }
+
+    #[test]
+    fn menu_warm_requires_recent_presents_and_stops_on_the_first_world_frame() {
+        use crate::activity::Now;
+        let menu = Now { since_present: Some(Duration::from_millis(16)), ..Now::default() };
+        assert!(menu_idle(menu));
+        assert!(menu_idle(Now { since_world: Some(Duration::from_secs(3)), ..menu }));
+        assert!(!menu_idle(Now::default()));
+        assert!(!menu_idle(Now { since_world: Some(Duration::ZERO), ..menu }));
+        assert!(!menu_idle(Now { since_present: Some(Duration::from_secs(1)), ..menu }));
+        assert!(!menu_idle(Now { shaders: Some((12, 100)), ..menu }));
+    }
+
+    #[test]
+    fn menu_warm_never_claims_requested_or_warmed_work_twice() {
+        let mut q = Queue::new();
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (requested, warmed, idle) = (new(), new(), new());
+        q.deferred.extend([requested.clone(), warmed.clone(), idle.clone(), idle.clone()]);
+        assert_eq!(q.push(&requested, REQUESTED), Some(true));
+        warmed.warmed.store(true, Ordering::Relaxed);
+        assert!(Arc::ptr_eq(&q.claim_deferred().unwrap(), &idle));
+        assert!(q.claim_deferred().is_none());
+        assert_eq!(q.push(&idle, REQUESTED), None);
+        assert!(Arc::ptr_eq(&q.pop(0).unwrap(), &requested));
     }
 
     #[test]

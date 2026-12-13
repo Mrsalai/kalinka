@@ -175,21 +175,27 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
         Entry::Vacant(entry) => {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            let shader = Arc::new(Shader {
-                stage,
-                hash: full.to_hex()[..16].to_owned(),
-                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
-                container: bytes.into_owned(),
-                builder_spilled: OnceLock::new(),
-                translated: OnceLock::new(),
-                compile_started: Default::default(),
-                unreplaced: OnceLock::new(),
-                quad: OnceLock::new(),
-            });
+            let shader = shader_container(stage, full.to_hex()[..16].to_owned(), bytes);
             entry.insert(Arc::clone(&shader));
             shader
         }
     }
+}
+
+/// Offline workers share a container only for one batch instead of pinning
+/// its translations and binding plans in the game's process-wide registry.
+fn shader_container(stage: &'static str, hash: String, bytes: Cow<'_, [u8]>) -> Arc<Shader> {
+    Arc::new(Shader {
+        stage,
+        hash,
+        cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
+        container: bytes.into_owned(),
+        compile_started: Default::default(),
+        builder_spilled: OnceLock::new(),
+        translated: OnceLock::new(),
+        unreplaced: OnceLock::new(),
+        quad: OnceLock::new(),
+    })
 }
 
 /// A translated shader and the console resources its code reads.
@@ -1167,6 +1173,7 @@ pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
 mod manifest;
+pub mod warm;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1322,8 +1329,10 @@ pub(crate) fn prepare_host() {
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    make::stop_menu_warm();
     blobs::end();
     blobs::save_created();
+    make::save_usage();
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).
