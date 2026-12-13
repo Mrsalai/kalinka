@@ -206,6 +206,8 @@ For a repeatable GPU crash, enable **Settings → Advanced → GPU crash details
 
 Keep the shader cache when updating. The first launch can take longer while VODKA refreshes the pipeline manifest. It loads previously used pipelines and shadow casters while there is enough free RAM and Windows commit space.
 
+Setting `LARP_WATER_RESOLVE=1` selects a second index, `warm-manifest-v1-water.bin`, beside the original `warm-manifest-v1.bin`. Switching between the two variants preserves each index. Both still check the build, driver and shader settings. If warm launches stay slow, compare the `pipeline warm manifest` and `pipeline blobs: startup cache results` lines. They distinguish missing, damaged and driver-rejected cache entries from successful loads. Entries skipped using the index are counted separately as `manifest_skipped`.
+
 The log reports frame intervals of 65 ms or more after startup. Search for `hitch: frame interval` and `DLSS frame generation: paused`. Times are in milliseconds. The preparation, wait and presentation counters can overlap, so adding them can overstate the delay.
 
 Each hitch report shows the time and volume of data copied from the game's memory during preparation (`copies_ms`, `copies_mb`). `copyback_ms` measures time spent comparing and copying results back, and `copyback_mb` counts the data that changed. Both pairs measure activity between consecutive presents. Worker activity can cross frame boundaries, so compare several reports from the same view before attributing a slowdown to copying or streaming.
