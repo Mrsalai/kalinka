@@ -125,6 +125,7 @@ const ROWS: &[(&str, &str, Option<usize>, &[&str])] = &[
     ("Brake right", CHUTE, None, &["INPUT_PARACHUTE_BRAKE_RIGHT"]),
     ("Smoke", CHUTE, None, &["INPUT_PARACHUTE_SMOKE"]),
     ("Use phone", PHONE, None, &["INPUT_PHONE"]),
+    ("Hang up / refuse call", PHONE, None, &["INPUT_PHONE_NOTIFICATION_REJECT"]),
     ("Phone up", PHONE, None, &["DpadUp"]),
     ("Phone down / TV volume down", PHONE, None, &["INPUT_GAME_MENU_DOWN"]),
     ("Phone left", PHONE, None, &["DpadLeft"]),
