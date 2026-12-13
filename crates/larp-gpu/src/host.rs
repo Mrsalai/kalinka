@@ -4738,9 +4738,56 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// has reached `completed` on each queue's fence: everything ahead of the
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
-/// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+/// bottom-of-pipe writes, signals) never before the flight. If the first
+/// flight blocks the line, return its queue and fence to wait on.
+fn landable(
+    line: impl IntoIterator<Item = Option<(usize, u64)>>,
+    completed: [u64; 2],
+) -> Result<usize, (usize, u64)> {
+    let mut n = 0;
+    for fence in line {
+        if let Some((queue, target)) = fence
+            && target > completed[queue]
+        {
+            if n == 0 {
+                return Err((queue, target));
+            }
+            break;
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+mod landable_tests {
+    use super::landable;
+
+    #[test]
+    fn relay_keeps_writes_and_signals_behind_their_flight_across_queues() {
+        let line = [Some((1, 8)), None, None, Some((0, 3)), None, Some((1, 9))];
+        assert_eq!(landable(line, [3, 7]), Err((1, 8)));
+        assert_eq!(landable(line, [2, 9]), Ok(3));
+        assert_eq!(landable(line, [3, 8]), Ok(5));
+        assert_eq!(landable(line, [3, 9]), Ok(line.len()));
+        assert_eq!(landable([None, Some((0, 3))], [2, 9]), Ok(1));
+        assert_eq!(landable([None, None], [0, 0]), Ok(2));
+        assert_eq!(landable([], [0, 0]), Ok(0));
+    }
+
+    #[test]
+    fn relay_stops_reading_at_the_first_unfinished_flight() {
+        for ready in [0, 3, 31] {
+            let mut visited = 0;
+            let line = (1..=32).map(|target| {
+                visited += 1;
+                Some((0, target))
+            });
+            let result = landable(line, [ready, 0]);
+            assert_eq!(result, if ready == 0 { Err((0, 1)) } else { Ok(ready as usize) });
+            assert_eq!(visited, ready + 1);
+        }
+    }
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -6794,21 +6841,18 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
+                // Under the line lock, read only through the first blocked
+                // flight against one completion sample per queue.
+                let fences = line.line.iter().map(|l| match l {
+                    Late::Run(flight) => Some((flight.queue, flight.fence)),
+                    _ => None,
+                });
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
-                if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
-                }
+                let n = match landable(fences, completed) {
+                    Ok(n) => n,
+                    Err(wait) => break Err(wait),
+                };
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.in_hand = items
