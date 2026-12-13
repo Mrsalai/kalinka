@@ -8,7 +8,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { open } from '@tauri-apps/plugin-dialog'
+import { ask, open } from '@tauri-apps/plugin-dialog'
 import {
   advancedEngineFields,
   allowsNative,
@@ -4053,6 +4053,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       const source = triggerBtn?.dataset.source ?? ''
       const dataDir = triggerBtn?.dataset.destination
       if (!dataDir || dataDir !== config.paths.dataDir || setupBusy || !saveSources?.some(src => src.dataDir === source)) break
+      // One click replaced the current saves (#1516): confirm first, and say where they go.
+      const confirmed = await ask(
+        `${t('Bring your story saves over. Your current VODKA saves are backed up first, never deleted.')}\n\n${source}\n→ ${dataDir}`,
+        { title: t('Import saves'), kind: 'warning' },
+      ).catch(() => false)
+      if (!confirmed) break
       const resultKey = 'saves:' + JSON.stringify([dataDir, source])
       setupBusy = 'saves'
       renderPane()

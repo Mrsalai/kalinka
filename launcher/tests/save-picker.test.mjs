@@ -31,6 +31,8 @@ function fixture() {
     refreshSettings() {}, refreshReady() {}, renderPane() { state.html = state.renderSaves() },
     refreshBindings() { state.bindingsReloads++ },
     open: async () => state.pick,
+    confirmImport: true,
+    ask: async () => state.confirmImport,
     invoke(command, args) {
       const request = Promise.withResolvers()
       requests.push({ command, args, ...request })
@@ -115,6 +117,7 @@ test('import success and late errors belong only to the original source and dest
   const s = fixture()
   const button = { dataset: { source: 'source', destination: 'A' } }
   const imported = s.runAction('saves-import', button)
+  await tick()
   const first = s.requests.at(-1)
   assert.equal(first.command, 'import_saves')
   assert.equal(first.args.dataDir, 'A')
@@ -122,6 +125,7 @@ test('import success and late errors belong only to the original source and dest
   await imported
   assert.match(s.html, /imported into A/)
   const late = s.runAction('saves-import', button)
+  await tick()
   const second = s.requests.at(-1)
   const change = s.changePath('dataDir', 'B')
   s.requests.at(-1).resolve()
@@ -139,4 +143,13 @@ test('import success and late errors belong only to the original source and dest
   assert.match(s.renderSaves(), /late failure for A/)
   s.saveSources = [{ ...automatic, dataDir: 'different source' }]
   assert.doesNotMatch(s.renderSaves(), /late failure for A/)
+})
+
+test('declining the import confirmation leaves the saves alone (#1516)', async () => {
+  const s = fixture()
+  s.confirmImport = false
+  const before = s.requests.length
+  await s.runAction('saves-import', { dataset: { source: 'source', destination: 'A' } })
+  assert.equal(s.requests.length, before)
+  assert.equal(s.setupBusy, null)
 })
