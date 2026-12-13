@@ -512,8 +512,13 @@ SoftTriggersAuto = 1
 # workout keeps plain triggers. Unset: 0x296afcea, 0xb2915fe0, 0x597c337f. none: every scripted LT + RT (as 0.7.0).
 # SoftTriggersDrill = 0x296afcea, 0xb2915fe0, 0x597c337f
 # The engine rev minigame (motel): at the wheel with one of these gas controls on and no steering, the gas key
-# ramps RT up while held and down when let go, so the gauge can be held in its zone. none: plain gas.
+# raises the throttle over SoftThrottleRise seconds and it stays there when let go; the brake key lowers it over
+# SoftThrottleFall and each wheel notch moves it a little. SoftThrottleHold = 0: it falls back when the gas is let
+# go. The level resets when the minigame ends. none: plain gas.
 # SoftThrottle = 0x5b9fd4e2
+# SoftThrottleRise = 1.8
+# SoftThrottleFall = 1.8
+# SoftThrottleHold = 1
 # LeanCars = 0 leans on two-wheelers only: in a car or boat the lean keys press their pad buttons
 LeanCars = 1
 # Heavy equipment whose left stick Y is an arm (boom, blade, forks, hook): the lean keys move it there even with
@@ -640,7 +645,7 @@ struct Bindings {
     soft_drill: Vec<u32>,
     /// `SoftThrottle`: the gas controls that, on alone at the wheel with no
     /// steering, are the engine rev minigame (RT ramps there); empty: never.
-    soft_throttle: Vec<u32>,
+    soft_throttle: SoftThrottle,
     /// `LeanCars = 0`: lean on two-wheelers only; in a car or boat the lean
     /// keys keep their pad buttons and the left stick stays level.
     lean_cars: bool,
@@ -988,7 +993,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         soft_triggers: b'T',
         soft_auto: true,
         soft_drill: crate::native_actions::DEFAULT_DRILL_SIGNATURE.to_vec(),
-        soft_throttle: crate::native_actions::DEFAULT_REV_SIGNATURE.to_vec(),
+        soft_throttle: SoftThrottle::default(),
         lean_cars: true,
         arm_vehicles: DEFAULT_ARM_VEHICLES.to_vec(),
         follow_pad_layout: true,
@@ -1220,13 +1225,27 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         }
         let drill_key = out.eq_ignore_ascii_case("SoftTriggersDrill") || out.eq_ignore_ascii_case("soft_triggers_drill");
         if drill_key || out.eq_ignore_ascii_case("SoftThrottle") || out.eq_ignore_ascii_case("soft_throttle") {
-            let list = if drill_key { &mut b.soft_drill } else { &mut b.soft_throttle };
+            let list = if drill_key { &mut b.soft_drill } else { &mut b.soft_throttle.signature };
             list.clear();
             if !is_unbound(input) {
                 for item in input.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     let hex = item.strip_prefix("0x").or_else(|| item.strip_prefix("0X")).unwrap_or(item);
                     list.push(u32::from_str_radix(hex, 16).ok().ok_or_else(err)?);
                 }
+            }
+            continue;
+        }
+        if out.eq_ignore_ascii_case("SoftThrottleHold") || out.eq_ignore_ascii_case("soft_throttle_hold") {
+            b.soft_throttle.hold = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        let rise = out.eq_ignore_ascii_case("SoftThrottleRise") || out.eq_ignore_ascii_case("soft_throttle_rise");
+        if rise || out.eq_ignore_ascii_case("SoftThrottleFall") || out.eq_ignore_ascii_case("soft_throttle_fall") {
+            let secs = input.trim().parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0).ok_or_else(err)?;
+            if rise {
+                b.soft_throttle.rise = secs;
+            } else {
+                b.soft_throttle.fall = secs;
             }
             continue;
         }
@@ -2798,34 +2817,78 @@ impl ArmTap {
     }
 }
 
-/// A lean key also bound to LS is held (`LS = Shift` with `LeanForward = Shift`).
-/// RT in the engine rev minigame (`SoftThrottle`): the gas key moves it
-/// toward full over [`RevRamp::RISE`] and back to zero over [`RevRamp::FALL`].
+/// RT in the engine rev minigame (`SoftThrottle`). The gas key raises it over
+/// `SoftThrottleRise` seconds (0 to full); with `SoftThrottleHold = 1` it stays
+/// where it was let go, the brake key lowers it over `SoftThrottleFall` and a
+/// wheel notch moves it by [`RevRamp::NOTCH`]; with `SoftThrottleHold = 0`
+/// it falls back over `SoftThrottleFall` once the gas is let go.
 #[derive(Default)]
 struct RevRamp {
     value: f32,
     at: Option<Instant>,
+    wheel_was: Option<u8>,
+}
+
+/// What the keys ask of the rev ramp this frame.
+#[derive(Clone, Copy, Default)]
+struct RevInput {
+    /// The gas (RT, 0..1) and the brake (LT) as the keys press them.
+    gas: f32,
+    brake: f32,
+    /// The wheel's press now (`WHEEL_UP` / `WHEEL_DOWN`), one notch per press.
+    wheel: Option<u8>,
 }
 
 impl RevRamp {
-    const RISE: f32 = 0.9;
-    const FALL: f32 = 0.9;
+    const NOTCH: f32 = 0.025;
 
-    /// RT for this frame: `target` (the gas pressed, 0..1) ramped while `on`,
-    /// passed through and forgotten otherwise.
-    fn step(&mut self, on: bool, target: f32, now: Instant) -> f32 {
+    /// `(RT, LT)` for this frame: ramped while `on` (the brake then only
+    /// lowers the gas, never brakes), the keys' own and forgotten otherwise.
+    fn step(&mut self, on: bool, keys: RevInput, cfg: &SoftThrottle, now: Instant) -> (f32, f32) {
         let dt = self.at.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32()).min(0.1);
         self.at = Some(now);
+        let notch = keys.wheel.filter(|_| keys.wheel != self.wheel_was);
+        self.wheel_was = keys.wheel;
         if !on {
             self.value = 0.0;
-            return target;
+            return (keys.gas, keys.brake);
         }
-        self.value = if target > self.value {
-            (self.value + dt / Self::RISE).min(target)
+        let rise = dt / cfg.rise.max(0.01);
+        let fall = dt / cfg.fall.max(0.01);
+        self.value = if !cfg.hold {
+            if keys.gas > self.value { (self.value + rise).min(keys.gas) } else { (self.value - fall).max(keys.gas) }
         } else {
-            (self.value - dt / Self::FALL).max(target)
-        };
-        self.value
+            let mut v = self.value;
+            if keys.gas > 0.0 {
+                v += rise;
+            }
+            if keys.brake > 0.0 {
+                v -= fall;
+            }
+            match notch {
+                Some(WHEEL_UP) => v += Self::NOTCH,
+                Some(WHEEL_DOWN) => v -= Self::NOTCH,
+                _ => {}
+            }
+            v
+        }
+        .clamp(0.0, 1.0);
+        (self.value, 0.0)
+    }
+}
+
+/// `SoftThrottle*` settings: the rev minigame's gas controls and its ramp.
+#[derive(Clone, Debug, PartialEq)]
+struct SoftThrottle {
+    signature: Vec<u32>,
+    rise: f32,
+    fall: f32,
+    hold: bool,
+}
+
+impl Default for SoftThrottle {
+    fn default() -> Self {
+        Self { signature: crate::native_actions::DEFAULT_REV_SIGNATURE.to_vec(), rise: 1.8, fall: 1.8, hold: true }
     }
 }
 
@@ -2833,6 +2896,8 @@ fn rev_ramp() -> &'static Mutex<RevRamp> {
     static R: OnceLock<Mutex<RevRamp>> = OnceLock::new();
     R.get_or_init(Default::default)
 }
+
+/// A lean key also bound to LS is held (`LS = Shift` with `LeanForward = Shift`).
 
 fn arm_tap_key_held(b: &Bindings, held: impl Fn(u8) -> bool) -> bool {
     b.buttons.iter().any(|&(vk, bit)| bit == LEFT_STICK && lean_key(b, vk) && held(vk))
@@ -3246,9 +3311,11 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     {
         // The engine rev minigame (`SoftThrottle`): the gas ramps, so short
         // presses hold the gauge in its zone; plain everywhere else.
-        crate::native_actions::set_rev_signature(&b.soft_throttle);
+        crate::native_actions::set_rev_signature(&b.soft_throttle.signature);
         let rev = driving && ui == UiMode::None && crate::native_actions::rev_throttle_active();
-        pad.right_trigger = rev_ramp().lock().unwrap_or_else(|e| e.into_inner()).step(rev, pad.right_trigger, now);
+        let keys = RevInput { gas: pad.right_trigger, brake: pad.left_trigger, wheel: wheel_key };
+        (pad.right_trigger, pad.left_trigger) =
+            rev_ramp().lock().unwrap_or_else(|e| e.into_inner()).step(rev, keys, &b.soft_throttle, now);
     }
     {
         let key = b.cinematic_camera != 0 && ui == UiMode::None && !unlocked && held(b.cinematic_camera);
@@ -5745,26 +5812,52 @@ mod tests {
         assert_eq!(parse("SoftTriggersDrill = 0x12AB, cd\n").unwrap().soft_drill, vec![0x12ab, 0xcd]);
         assert!(parse("SoftTriggersDrill = none\n").unwrap().soft_drill.is_empty());
         assert!(parse("SoftTriggersDrill = zz\n").is_err());
-        assert_eq!(b.soft_throttle, crate::native_actions::DEFAULT_REV_SIGNATURE);
-        assert_eq!(parse("SoftThrottle = 0x12AB\n").unwrap().soft_throttle, vec![0x12ab]);
-        assert!(parse("SoftThrottle = none\n").unwrap().soft_throttle.is_empty());
-        // The ramp: up over RISE while the gas is held, down over FALL, plain when off.
+        assert_eq!(b.soft_throttle, SoftThrottle::default());
+        assert_eq!(parse("SoftThrottle = 0x12AB\n").unwrap().soft_throttle.signature, vec![0x12ab]);
+        assert!(parse("SoftThrottle = none\n").unwrap().soft_throttle.signature.is_empty());
+        let t = parse("SoftThrottleRise = 1\nSoftThrottleFall = 2.5\nSoftThrottleHold = 0\n").unwrap().soft_throttle;
+        assert_eq!((t.rise, t.fall, t.hold), (1.0, 2.5, false));
+        assert!(parse("SoftThrottleRise = 0\n").is_err());
+
         let t0 = Instant::now();
         let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+        let keys = |gas: f32, brake: f32, wheel: Option<u8>| RevInput { gas, brake, wheel };
+        // Hold (default, 1 s to full here): W raises it, let go it stays, S lowers
+        // it without braking, a wheel notch moves it once per press.
+        let cfg = SoftThrottle { rise: 1.0, fall: 1.0, ..SoftThrottle::default() };
         let mut r = RevRamp::default();
-        assert_eq!(r.step(true, 1.0, t0), 0.0);
-        let mut v = 0.0;
-        for n in 1..=45 {
-            v = r.step(true, 1.0, ms(n * 10));
+        let mut v = (0.0, 0.0);
+        for n in 0..=50 {
+            v = r.step(true, keys(1.0, 0.0, None), &cfg, ms(n * 10));
         }
-        assert!((v - 0.5).abs() < 0.02, "{v}");
-        for n in 46..=70 {
-            v = r.step(true, 0.0, ms(n * 10));
+        assert!((v.0 - 0.5).abs() < 0.02, "{v:?}");
+        for n in 51..=100 {
+            v = r.step(true, keys(0.0, 0.0, None), &cfg, ms(n * 10));
         }
-        assert!((v - 0.222).abs() < 0.02, "{v}");
-        assert_eq!(r.step(false, 1.0, ms(710)), 1.0);
-        // Back on: from zero again.
-        assert!(r.step(true, 1.0, ms(720)) < 0.02);
+        assert!((v.0 - 0.5).abs() < 0.02, "{v:?}");
+        for n in 101..=120 {
+            v = r.step(true, keys(0.0, 1.0, None), &cfg, ms(n * 10));
+        }
+        assert!((v.0 - 0.3).abs() < 0.02 && v.1 == 0.0, "{v:?}");
+        let before = v.0;
+        for n in 121..=125 {
+            v = r.step(true, keys(0.0, 0.0, Some(WHEEL_UP)), &cfg, ms(n * 10));
+        }
+        assert!((v.0 - before - RevRamp::NOTCH).abs() < 0.001, "{v:?}");
+        // The minigame ends: the keys' own gas and brake, the level forgotten.
+        assert_eq!(r.step(false, keys(1.0, 1.0, None), &cfg, ms(1300)), (1.0, 1.0));
+        assert_eq!(r.step(false, keys(0.0, 0.0, None), &cfg, ms(1310)), (0.0, 0.0));
+        assert!(r.step(true, keys(0.0, 0.0, None), &cfg, ms(1320)).0 == 0.0);
+        // SoftThrottleHold = 0: back down once the gas is let go.
+        let fall = SoftThrottle { hold: false, ..cfg };
+        let mut r = RevRamp::default();
+        for n in 0..=50 {
+            v = r.step(true, keys(1.0, 0.0, None), &fall, ms(n * 10));
+        }
+        for n in 51..=70 {
+            v = r.step(true, keys(0.0, 0.0, None), &fall, ms(n * 10));
+        }
+        assert!((v.0 - 0.3).abs() < 0.02, "{v:?}");
         assert!(CONTROLS.iter().any(|m| m.key == "SoftTriggers" && m.default_text == "T"));
     }
 
