@@ -692,7 +692,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             })
             .collect();
         let sizes: Vec<(u64, u64)> = ones.iter().map(|o| (o.size, o.alignment)).collect();
-        let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
+        let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares, alias_tiles_own());
         let mut placed: Vec<(u64, u64, usize)> =
             (0..ones.len()).filter(|&i| whole[i]).map(|i| (offsets[i], offsets[i] + ones[i].size, i)).collect();
         for (i, map) in maps.into_iter().enumerate() {
@@ -842,11 +842,19 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
 /// where every tile takes it; then the tiles a member has past its pages
 /// (the host's copy larger than the title's), each at the first tile that
 /// takes it, new tiles past the end where none does.
+///
+/// With `own` ([`alias_tiles_own`]) a heap tile is shared only by the
+/// members over one page of the title's, each at its own tile for that
+/// page: a tile past a member's pages, a page past a whole one's and a page
+/// no whole one lies on each get a tile of their own. Sharing a page
+/// somewhere is not enough: a member there would write bytes that stand
+/// for another of the title's pages, which it keeps (issue #322).
 fn tile_layout(
     sizes: &[(u64, u64)],
     whole: &[bool],
     pages_of: &[Vec<[usize; 2]>],
     shares: &[Vec<bool>],
+    own: bool,
 ) -> (Vec<u64>, Vec<Option<Vec<u32>>>, u64) {
     let tile = PAGE as u64;
     let n = sizes.len();
@@ -876,6 +884,12 @@ fn tile_layout(
         let takes = |at: usize| {
             (0..count).all(|k| {
                 let there = on.get(at + k).unwrap_or(&empty);
+                if own {
+                    // Its page's own tile, or a tile no one is on (always
+                    // one past the end: the search ends).
+                    return there.is_empty()
+                        || pages.get(k).and_then(|p| index.get(p)).is_some_and(|&t| t as usize == at + k);
+                }
                 let fresh = pages.get(k).filter(|p| !index.contains_key(*p));
                 fits(there, i)
                     && fresh.is_none_or(|p| {
@@ -911,7 +925,9 @@ fn tile_layout(
         let members = &over[&page];
         // (Never a tile a member over it is on already: two of its own
         // tiles would be one.)
-        let at = (0..whole_tiles).find(|&t| members.iter().all(|&m| !on[t].contains(&m) && fits(&on[t], m)));
+        let at = (0..whole_tiles)
+            .filter(|_| !own)
+            .find(|&t| members.iter().all(|&m| !on[t].contains(&m) && fits(&on[t], m)));
         let at = at.unwrap_or_else(|| {
             on.push(Vec::new());
             on.len() - 1
@@ -927,7 +943,7 @@ fn tile_layout(
     let takes = |on: &[Vec<usize>], t: usize, i: usize| on.get(t).is_none_or(|there| fits(there, i));
     for i in 0..n {
         let Some(map) = maps[i].as_mut() else { continue };
-        let mut t = 0;
+        let mut t = if own { on.len() } else { 0 };
         while map.len() < tiles_of(i) {
             if t == on.len() {
                 on.push(Vec::new());
@@ -1046,6 +1062,19 @@ fn alias_tiled() -> bool {
         if !on {
             tracing::info!("alias pool: tiled layout disabled (LARP_ALIAS_TILED=0); using placed heaps");
         }
+        on
+    })
+}
+
+/// Whether a heap tile of the alias pool stands for one page of the title's
+/// only ([`tile_layout`]; `LARP_ALIAS_TILES_OWN`: unset or anything but `0`
+/// is on).
+fn alias_tiles_own() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_ALIAS_TILES_OWN")
+            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
+        tracing::info!(on, "alias pool: a heap tile is shared only for one page of the title's (LARP_ALIAS_TILES_OWN)");
         on
     })
 }
@@ -1270,7 +1299,7 @@ mod overlap_tests {
         // Member 1 detached from shared guest page indices and `shares` cleared.
         let pages_of = vec![vec![[0, 0], [0, 1], [0, 2], [0, 3]], Vec::new()];
         let shares = vec![vec![false; 2]; 2];
-        let (_offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
+        let (_offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares, false);
         let a = maps[0].as_ref().unwrap();
         let b = maps[1].as_ref().unwrap();
         assert_eq!(a.len(), 4);
@@ -1328,7 +1357,7 @@ mod tiled_layout_tests {
         let mut shares = vec![vec![false; 3]; 3];
         shares[0][1] = true;
         shares[1][0] = true;
-        let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
+        let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares, false);
         // The whole one on its own pages; 1 over its page, then on 0's
         // second tile (they share), then a new tile (not 2's).
         assert_eq!(offsets[0], 0);
@@ -1347,6 +1376,95 @@ mod tiled_layout_tests {
             }
         }
         assert!(on.iter().all(|there| there.iter().all(|&i| there.iter().all(|&j| i == j || shares[i][j]))));
+    }
+
+    #[test]
+    fn with_own_tiles_a_member_s_extra_tiles_are_its_own() {
+        const T: u64 = PAGE as u64;
+        let page = |n: usize| [1, n];
+        // As above: 1 shares page 1 with the whole one, which also lies on
+        // page 2. Its two tiles past its page go to new tiles, not to the
+        // whole one's tile for page 2 (bytes the title keeps for page 2).
+        let sizes = [(2 * T, T), (3 * T, T), (T, T)];
+        let whole = [true, false, false];
+        let pages_of = vec![vec![page(1), page(2)], vec![page(1)], vec![page(3)]];
+        let mut shares = vec![vec![false; 3]; 3];
+        shares[0][1] = true;
+        shares[1][0] = true;
+        let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares, true);
+        assert_eq!(offsets[0], 0);
+        assert_eq!(maps[1].as_deref(), Some(&[0, 3, 4][..]));
+        assert_eq!(maps[2].as_deref(), Some(&[2][..]));
+        assert_eq!(top, 5);
+    }
+
+    #[test]
+    fn random_pools_with_own_tiles_share_a_tile_only_for_one_page() {
+        const T: u64 = PAGE as u64;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..300 {
+            let n = 2 + rnd(30) as usize;
+            let pool = 4 + rnd(60) as usize;
+            let mut sizes = Vec::new();
+            let mut whole = Vec::new();
+            let mut pages_of: Vec<Vec<[usize; 2]>> = Vec::new();
+            for _ in 0..n {
+                let count = 1 + rnd(8) as usize;
+                let mut its: Vec<[usize; 2]> = Vec::new();
+                for _ in 0..count {
+                    let page = [0, rnd(pool as u64) as usize];
+                    if !its.contains(&page) {
+                        its.push(page);
+                    }
+                }
+                its.sort_unstable();
+                let tiles = (its.len() as u64 + rnd(4)).saturating_sub(1).max(1);
+                sizes.push((tiles * T, T << rnd(2)));
+                whole.push(rnd(4) == 0);
+                pages_of.push(its);
+            }
+            let mut shares = vec![vec![false; n]; n];
+            for i in 0..n {
+                for j in 0..n {
+                    shares[i][j] = i != j && pages_of[i].iter().any(|p| pages_of[j].contains(p));
+                }
+            }
+            let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares, true);
+            // Each heap tile: the members on it, with the title's page that
+            // tile stands for in each (None past its pages).
+            let mut on: Vec<Vec<(usize, Option<[usize; 2]>)>> = vec![Vec::new(); top as usize];
+            for i in 0..n {
+                let tiles: Vec<u64> = if whole[i] {
+                    assert_eq!(offsets[i] % sizes[i].1, 0, "a whole one keeps its alignment");
+                    (offsets[i] / T..(offsets[i] + sizes[i].0).div_ceil(T)).collect()
+                } else {
+                    let map = maps[i].as_ref().unwrap();
+                    assert_eq!(map.len() as u64, sizes[i].0 / T, "every tile mapped");
+                    map.iter().map(|&t| u64::from(t)).collect()
+                };
+                for (k, t) in tiles.into_iter().enumerate() {
+                    on[t as usize].push((i, pages_of[i].get(k).copied()));
+                }
+            }
+            for there in &on {
+                if there.len() < 2 {
+                    continue;
+                }
+                let page = there[0].1;
+                assert!(page.is_some(), "a tile past a member's pages is shared: {there:?}");
+                assert!(there.iter().all(|&(_, p)| p == page), "one tile for two of the title's pages: {there:?}");
+                let mut members: Vec<usize> = there.iter().map(|&(i, _)| i).collect();
+                members.sort_unstable();
+                members.dedup();
+                assert_eq!(members.len(), there.len(), "two of a member's tiles on one heap tile");
+            }
+        }
     }
 
     #[test]
@@ -1386,7 +1504,7 @@ mod tiled_layout_tests {
                     shares[i][j] = i != j && pages_of[i].iter().any(|p| pages_of[j].contains(p));
                 }
             }
-            let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
+            let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares, false);
             let mut on: Vec<Vec<usize>> = vec![Vec::new(); top as usize];
             for i in 0..n {
                 if whole[i] {
