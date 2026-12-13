@@ -614,6 +614,8 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`].
 fn shape_hash(shape: &Shape) -> u64 {
+    #[cfg(test)]
+    SHAPE_HASHES.set(SHAPE_HASHES.get() + 1);
     let mut h = u64::from(shape.0);
     for &word in shape.1.iter().chain(&shape.2) {
         h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -638,6 +640,8 @@ fn shape_tag(h: u64) -> u32 {
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
 /// place for its number if it has none.
 fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
+    #[cfg(test)]
+    SHAPE_PROBES.set(SHAPE_PROBES.get() + 1);
     const _: () = assert!((SHAPES * 2).is_power_of_two());
     const _: () = assert!(SHAPES <= SHAPE_INDEX_MASK as usize);
     let mask = (SHAPES * 2) - 1;
@@ -690,12 +694,30 @@ thread_local! {
     /// slashes conflict misses and avoids full tuple compares on mismatch.
     static SHAPE_NUMBERS: std::cell::RefCell<Vec<[Option<CachedShape>; 2]>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static SHAPE_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    static SHAPE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The number of `shape` ([`Views::shape`]): from the thread's own list
-/// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
-/// only for a shape that has none yet.
-fn shape_number(shape: Shape) -> Option<u32> {
+/// Compact words for a normalized placed view. A number in the thread's
+/// cache is permanent, so only a miss in both caches needs a temporary
+/// name or the views' lock.
+fn compact_placed_words(view: &View) -> Option<[u32; 2]> {
+    let View::Placed(unordered, resource, desc) = view else { return None };
+    let (shape, address) = shape_of(*unordered, resource, desc);
+    let mip = crate::mips::is_handle(address);
+    if !mip && address >> PLACED_ADDRESS_BITS != 0 {
+        return None;
+    }
+    let record = |number| {
+        if mip {
+            return mip_words(number, address);
+        }
+        #[cfg(feature = "diagnostics")]
+        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        placed_words(number, address)
+    };
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = shape_hash(&shape);
@@ -712,10 +734,10 @@ fn shape_number(shape: Shape) -> Option<u32> {
         }
         None
     });
-    if known.is_some() {
+    if let Some(n) = known {
         #[cfg(feature = "diagnostics")]
         had(0);
-        return known;
+        return Some(record(n));
     }
     let n = match shape_indexed(&shape, h) {
         Ok(n) => {
@@ -724,6 +746,15 @@ fn shape_number(shape: Shape) -> Option<u32> {
             n
         }
         Err(_) => {
+            if !mip && resource[0] == 1 && setnames::enabled() {
+                let len = (u64::from(resource[4]) | u64::from(resource[5]) << 32).max(1);
+                if crate::regions::in_graphics_heap(address as usize, address.saturating_add(len) as usize)
+                    && !setnames::recurring(h)
+                    && let Some(name) = setnames::name(view)
+                {
+                    return Some(placed_words(setnames::FRAMED_SHAPE, name));
+                }
+            }
             #[cfg(feature = "diagnostics")]
             had(2);
             VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
@@ -737,7 +768,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
         ways[1] = ways[0].take();
         ways[0] = Some(CachedShape { hash: h, number: n, shape });
     });
-    Some(n)
+    Some(record(n))
 }
 
 /// Views named whole in their records since the start: constant buffer
@@ -960,32 +991,8 @@ fn words_for(mut view: View) -> [u32; 2] {
         View::Placed(unordered, resource, desc) => {
             *resource = crate::resource::placed_desc_key(resource);
             *desc = normalize_placed_desc(*unordered, desc);
-            let (shape, address) = shape_of(*unordered, resource, desc);
-            if crate::mips::is_handle(address)
-                && let Some(shape) = shape_number(shape)
-            {
-                return mip_words(shape, address);
-            }
-            if address >> PLACED_ADDRESS_BITS == 0 {
-                if !crate::mips::is_handle(address)
-                    && resource[0] == 1
-                    && setnames::enabled()
-                {
-                    let len = (u64::from(resource[4]) | u64::from(resource[5]) << 32).max(1);
-                    let hash = shape_hash(&shape);
-                    if shape_indexed(&shape, hash).is_err()
-                        && crate::regions::in_graphics_heap(address as usize, address.saturating_add(len) as usize)
-                        && !setnames::recurring(hash)
-                        && let Some(name) = setnames::name(&view)
-                    {
-                        return placed_words(setnames::FRAMED_SHAPE, name);
-                    }
-                }
-                if let Some(shape) = shape_number(shape) {
-                    #[cfg(feature = "diagnostics")]
-                    NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return placed_words(shape, address);
-                }
+            if let Some(words) = compact_placed_words(&view) {
+                return words;
             }
         }
         _ => {}
@@ -2079,6 +2086,48 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod placed_view_tests {
     use super::*;
+
+    #[test]
+    fn placed_buffers_hash_once_and_reuse_the_number_across_addresses() {
+        let mut resource = [0; 14];
+        resource[0] = 1;
+        resource[4] = 8192;
+        let mut desc = [0; 16];
+        desc[1] = 1;
+        desc[6] = 2048;
+        // Start with an indexed shape but a cold thread-local cache.
+        let (shape, _) = shape_of(false, &resource, &desc);
+        let number = VIEWS.lock().unwrap().shape(shape, shape_hash(&shape)).unwrap();
+        SHAPE_NUMBERS.with_borrow_mut(Vec::clear);
+        let counts = [0x12_3456_7800u64, 0x23_4567_8900].map(|address| {
+            desc[10] = address as u32;
+            desc[11] = (address >> 32) as u32;
+            let view = View::Placed(false, resource, desc);
+            SHAPE_HASHES.set(0);
+            SHAPE_PROBES.set(0);
+            let [i, generation] = words_for(view.clone());
+            assert_eq!([i, generation], placed_words(number, address));
+            assert_eq!(placed_of(i, generation), Some(view));
+            (SHAPE_HASHES.get(), SHAPE_PROBES.get())
+        });
+        assert_eq!(counts, [(1, 1), (1, 0)]);
+    }
+
+    #[test]
+    fn compact_placed_records_keep_mip_generations_and_reject_wide_addresses() {
+        let mut resource = [0; 14];
+        resource[0] = 3;
+        let mut desc = [0; 16];
+        desc[1] = 4;
+        desc[10] = 0x1234_5678;
+        desc[11] = (crate::mips::HANDLE >> 32) as u32 | 0x56;
+        let view = View::Placed(false, resource, desc);
+        let [i, generation] = words_for(view.clone());
+        assert_eq!(generation >> KIND_SHIFT, MIP);
+        assert_eq!(placed_of(i, generation), Some(view));
+        desc[11] = 1 << (PLACED_ADDRESS_BITS - 32);
+        assert_eq!(compact_placed_words(&View::Placed(false, resource, desc)), None);
+    }
 
     #[test]
     fn heap_offsets_and_old_two_kib_aliases_use_independent_stripes() {
