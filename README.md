@@ -249,9 +249,23 @@ For personal builds, `scripts/build-release.ps1 -PipelineListsDir <path>` accept
 
 The experimental mesh fallback translates direct mesh draws to compute and vertex work when the GPU lacks native mesh support. Indirect mesh dispatches are skipped and counted. To compare on a supported GPU, set `LARP_MESH_EMULATE=1` for one run. This does not establish support for additional GPUs. To investigate an upload regression, compare with `LARP_GPU_UPLOAD=0`. Remove the variable to restore capability and memory-budget checks.
 
+## Memory and frame pacing
+
+The streaming reserve grows with recent demand. When the process approaches its video memory budget, the layer can release unused heaps and idle copies that can be rebuilt from CPU memory. It retains GPU writes, in-flight resources and the mip levels the title needs. These decisions leave your upscaler, frame generation and texture settings alone.
+
+When submissions complete, the relay checks fences in order and polls each required queue at most once per scan. It stops at the first pending submission. A single completed submission can reuse its existing write ranges.
+
+In **Lazy Pipeline Compilation**, the normal Windows policy now queues shadow casters early, subject to the existing memory checks. A first use of an eligible multi-target world mesh may skip one frame while a worker makes its pipeline. Disable Lazy for full startup preparation.
+
 ## Diagnosing long frames
 
 For a local profile, build with `cargo build --profile tracy -p larp --features tracy`, set `LARP_CARD_TIMES=1` and start that binary with the usual runtimes. In another PowerShell window run `./scripts/capture-profile.ps1 -TracyDir <Tracy-0.14.1-folder> -LauncherLog <log-path> -Label city -Seconds 45`. Switch back to the game within five seconds. The report includes CPU and GPU zone timings and ranks shader work when the log contains card timings. Compare the same scene, settings and warmed cache. Timings on overlapping queues cannot be added together.
+
+Set `LARP_RESOURCE_REPORT_FRAMES=300` before starting the profiler. Add `-ResourceReport -Seconds 60` to the capture command to save `resources.json` alongside the trace (Python 3). The read counter covers the last 300 rendered frames. It counts distinct resources seen on instrumented paths. For sparse buffers, the size is the current backing of the whole resource. Reading one page can mark the entire buffer. Compare `tracked` with `allocated` for coverage. A zero can mean an unobserved path. The finest SRV mip is the most detailed level a view could read. It does not measure the samples taken by the GPU.
+
+Compare `writer_waits.us_per_frame` across runs with different frame counts. For older logs, pass the known cadence to `scripts/tech-report.py` with `--report-frames`. The `execute.ms_per_frame` value weights the full ExecuteCommandLists timings by the number of frames in each log window. The exclusive Tracy zone excludes child work.
+
+For an existing log, run `python scripts/tech-report.py launcher.log --from-sec 70 --seconds 60`. If available, supply `--plots plots.psv` from a trace covering exactly that interval. `--compare-png before.png after.png` needs Pillow. Match the camera and world state before attributing a pixel difference to texture changes. Worker times overlap. Resource and wait counters include whole windows ending in the interval.
 
 For a repeatable GPU crash, enable **Settings → Advanced → GPU crash details** before launching again. This adds diagnostic overhead. Turn it off after collecting the log. Command-line users can set `LARP_D3D12_DRED=hw` for hardware breadcrumbs on supported devices.
 
@@ -265,6 +279,13 @@ Optional environment variables for troubleshooting are listed below. Restart the
 
 | Variable | Effect |
 | --- | --- |
+| `LARP_RESOURCE_REPORT_FRAMES=300` | Log pool coverage, 50 largest tracked resources, texture formats, worker times and waits. Unset for normal play. |
+| `LARP_NATIVE_UI=1` | Try an output-sized HUD at 1080p to below 2160p on hosted 16:9 or wider displays. An explicit HUD scale takes precedence. Check the map and menu text. |
+| `LARP_OPT_FEED_UNLOCKED=0` | Compare locked heap copies against the default overlapping writers. |
+| `LARP_FRAME_SPLIT=1` | In fast mode, split at least six eligible physical cores into title and frame groups. SMT siblings stay together. |
+| `LARP_BACKGROUND_IO=1` | Use Windows background mode for dedicated disk cache writers during play. |
+| `LARP_LIST_CHUNK_WORDS=192` | Test smaller translation chunks at render-target changes. The default is 384. |
+| `LARP_TABLE_REUSE=0` | Disable short descriptor table reuse within a command list. |
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |

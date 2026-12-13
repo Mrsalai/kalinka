@@ -9,6 +9,9 @@ console, then return to the game. Keep the same route for comparison runs.
 Use Tracy's matching capture and csvexport tools (tested with 0.14.1).
 Pass -LauncherLog if the game's output is redirected to another log.
 
+Use -ResourceReport with LARP_RESOURCE_REPORT_FRAMES=300 to include the
+working set, stalls and translator counters. The JSON summary uses Python 3.
+
 Each run writes a new folder. For live runs only timing lines appended during
 capture are saved. -TraceFile reprocesses an existing capture, -AnalysisDir
 reads raw cpu.psv, gpu.psv and optional plots.psv files without Tracy.
@@ -36,6 +39,7 @@ param(
     [ValidateRange(1, 50)][int]$Top = 15,
     [string]$TracyDir,
     [string]$LauncherLog,
+    [switch]$ResourceReport,
     [string]$OutputRoot
 )
 
@@ -109,7 +113,8 @@ if (Test-Path -LiteralPath $LauncherLog -PathType Leaf) {
         $writer = [IO.StreamWriter]::new($timings)
         try {
             while (($line = $reader.ReadLine()) -ne $null) {
-                if ($line -match "fps, [\d.]+ ms/frame|the card's time by what ran \(LARP_CARD_TIMES\)") {
+                if ($line -match "fps, [\d.]+ ms/frame|the card's time by what ran \(LARP_CARD_TIMES\)" -or
+                    ($ResourceReport -and $line -match 'resource working set|resource top 50|card memory summary|texture inventory|BC texture mappings|heapfeed writer waits|redundant work skipped|list translation frame=|retiring idle read-only card mirrors|stall on draw/dispatch|times between presents over|the title''s frame in the layer')) {
                     $writer.WriteLine($line)
                 }
             }
@@ -338,4 +343,19 @@ if ($frames) {
 }
 $report | Set-Content -LiteralPath (Join-Path $out 'summary.txt') -Encoding UTF8
 $report | Write-Host
+if ($ResourceReport) {
+    $python = Get-Command 'python.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (!$python -or !(Test-Path -LiteralPath $timings -PathType Leaf)) {
+        Write-Warning 'The JSON report needs Python 3 and a readable launcher log. The trace is still available.'
+    } else {
+        $options = @()
+        if (Test-Path -LiteralPath $plotPath -PathType Leaf) { $options = @('--plots', $plotPath) }
+        $json = & $python.Source -X utf8 (Join-Path $PSScriptRoot 'tech-report.py') $timings @options
+        if ($LASTEXITCODE -eq 0) {
+            $json | Set-Content -LiteralPath (Join-Path $out 'resources.json') -Encoding UTF8
+        } else {
+            Write-Warning 'Resource analysis failed. The original timing log and trace are still available.'
+        }
+    }
+}
 Write-Host "Saved profile to $out"
