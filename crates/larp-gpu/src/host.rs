@@ -1300,9 +1300,10 @@ pub(crate) fn log_removal_context() {
     }
 }
 
-/// Time spent in submissions since the last frame-rate line, in
-/// microseconds: preparing them on the CPU (title memory copies, texture
-/// detiling), then waiting for the GPU.
+/// CPU-side elapsed microseconds since the last short sample, first
+/// preparing submissions (title memory copies, texture detiling), then
+/// submitting synchronously or waiting for completion. GPU timestamps
+/// are collected separately by `crate::cardzones`.
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
@@ -15078,13 +15079,62 @@ fn hitch_copy_samples_straddle_the_second_counter_reset() {
     assert_eq!(copies.sample([5, 6]), [5, 6]);
 }
 
+/// Short samples drive the caption. Counters drained only at a report
+/// cover every short sample since the last one, including the first
+/// present, for which there is no preceding interval.
+#[derive(Default)]
+struct MeterFrames {
+    sample: u32,
+    report: u64,
+}
+
+impl MeterFrames {
+    fn end_sample(&mut self) -> f64 {
+        let frames = std::mem::take(&mut self.sample);
+        self.report += u64::from(frames);
+        f64::from(frames)
+    }
+
+    fn end_report(&mut self) -> f64 {
+        std::mem::take(&mut self.report) as f64
+    }
+}
+
+/// Title presents only. A generated frame does not add a measured interval.
+fn present_window(intervals: &[u32]) -> (u64, f64) {
+    let us = intervals.iter().map(|&us| u64::from(us)).sum::<u64>();
+    let hz = if us == 0 { 0.0 } else { intervals.len() as f64 * 1e6 / us as f64 };
+    (us, hz)
+}
+
+#[test]
+fn report_frames_include_every_short_sample_and_restart_at_each_report() {
+    let mut frames = MeterFrames::default();
+    for n in [26, 22, 24, 21, 27] {
+        frames.sample += n;
+        assert_eq!(frames.end_sample(), f64::from(n));
+    }
+    // The first window has 120 presents but only 119 intervals.
+    assert_eq!(frames.end_report(), 120.0);
+    frames.sample += 13;
+    assert_eq!(frames.end_sample(), 13.0);
+    assert_eq!(frames.end_report(), 13.0);
+}
+
+#[test]
+fn present_window_uses_total_elapsed_microseconds_and_counts_intervals() {
+    assert_eq!(present_window(&[10_000, 30_000]), (40_000, 50.0));
+    assert_eq!(present_window(&[0, 0]), (0, 0.0));
+    let (us, hz) = present_window(&[u32::MAX, 1]);
+    assert_eq!(us, 1u64 << 32);
+    assert_eq!(hz, 2e6 / 4_294_967_296.0);
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
     since: std::time::Instant,
-    frames: u32,
-    #[cfg(feature = "diagnostics")]
-    copy_stats_frames: u64,
+    frames: MeterFrames,
     drawn: u64,
     logged: std::time::Instant,
     /// When the frame before was presented, and the times between
@@ -15104,9 +15154,7 @@ impl Meter {
         let now = std::time::Instant::now();
         Meter {
             since: now,
-            frames: 0,
-            #[cfg(feature = "diagnostics")]
-            copy_stats_frames: 0,
+            frames: MeterFrames::default(),
             drawn: crate::draw::drawn(),
             logged: now,
             presented: None,
@@ -15133,10 +15181,11 @@ impl Meter {
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
+            let (total_us, window_hz) = present_window(&times);
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
                  {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; \
-                 total interval {} us",
+                 total interval {total_us} us, base rate over this window {window_hz:.2} Hz",
                 times.len(),
                 at(&times, 0.0),
                 at(&times, 0.5),
@@ -15146,7 +15195,6 @@ impl Meter {
                 at(&steps, 0.5),
                 at(&steps, 0.95),
                 at(&steps, 1.0),
-                times.iter().map(|&us| u64::from(us)).sum::<u64>(),
             );
         }
         times.clear();
@@ -15212,11 +15260,7 @@ impl Meter {
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
-        self.frames += 1;
-        #[cfg(feature = "diagnostics")]
-        {
-            self.copy_stats_frames += 1;
-        }
+        self.frames.sample += 1;
         self.plots.frame();
         crate::list::thin_frame(now);
         crate::overlay::perf::frame();
@@ -15226,13 +15270,12 @@ impl Meter {
             return;
         }
         let drawn = crate::draw::drawn();
-        let frames = f64::from(self.frames);
+        let frames = self.frames.end_sample();
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
-        (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
-        // Of a frame, ms preparing submissions and ms waiting for the GPU.
-        let [cpu, gpu] = [0, 1].map(|i| {
+        (self.since, self.drawn) = (std::time::Instant::now(), drawn);
+        let [cpu, submit_wait_ms] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
         let prep = PREPARING.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
@@ -15401,8 +15444,11 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            // Only counters drained inside this block use the report's
+            // denominator. Values sampled above still cover one second.
+            let report_frames = self.frames.end_report();
             self.intervals_line();
-            crate::submitahead::line(frames);
+            crate::submitahead::line(report_frames);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
@@ -15415,9 +15461,9 @@ impl Meter {
             );
             {
                 use crate::shadow::SMALL;
-                let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / report_frames);
                 let merge: [f64; 4] =
-                    std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                    std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / report_frames);
                 tracing::debug!(
                     "small title buffers' copies (under the least size of a copy in the card's memory) alive: {} in the \
                      PC's memory; per frame: {:.0} asked for in the card's memory, {:.0} in the PC's memory only; \
@@ -15451,11 +15497,11 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
-            crate::made::log(frames);
-            crate::allocators::log(frames);
+            crate::made::log(report_frames);
+            crate::allocators::log(report_frames);
             {
-                let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
-                let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / report_frames);
+                let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / report_frames);
                 // The sweep is a diagnostics build's (`crate::draw`'s pass).
                 #[cfg(feature = "diagnostics")]
                 let sweep = {
@@ -15504,9 +15550,11 @@ impl Meter {
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
             tracing::info!(
-                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
-                 on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; \
+                 {submit_wait_ms:.1} ms CPU time submitting and waiting for GPU work; {back_ms:.1} ms copying back \
+                 {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: {dropped:.0} without a host pipeline \
+                 ({making} being made), {indirect:.0} indirect executions (sample {frames:.0} frames over {sample_ms:.0} ms)",
+                sample_ms = elapsed.as_secs_f64() * 1e3,
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
@@ -15515,7 +15563,7 @@ impl Meter {
             }
             #[cfg(feature = "diagnostics")]
             {
-                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
+                crate::copystat::log(report_frames);
                 let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 for report in reports {
                     report();
