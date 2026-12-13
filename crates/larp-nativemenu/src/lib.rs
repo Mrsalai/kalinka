@@ -66,11 +66,33 @@ pub fn install(blake3_hex: &str, base: usize) {
         tracing::warn!("native menu: off: no table of the title's settings menu for this build");
         return;
     };
-    if let Err(why) = image::check(t, base, &image::Live { base }) {
+    let live = image::Live { base };
+    if let Err(why) = image::check(t, base, &live) {
         tracing::warn!("native menu: off: {why}");
         return;
     }
-    let menu = match hooks::Menu::new(t, base) {
+    // Each row kind on its own: a difference turns that kind off, with one
+    // line, and the rows it would be are what they were without it.
+    let disabled_rows = image::check_disabled_rows(t, &live)
+        .map_err(|why| tracing::warn!("native menu: every row stays enabled: {why}"))
+        .is_ok();
+    // The radio press first (a pass-through until the tab is there): the
+    // lists are made only when it is placed.
+    let dropdowns = image::check_dropdown(t, &live)
+        .map_err(|why| tracing::warn!("native menu: lists are steppers: {why}"))
+        .is_ok()
+        && place(
+            "the radio press",
+            base,
+            t.dropdown.radio_action,
+            hooks::radio_action as *const () as usize,
+            &hooks::RADIO_ACTION,
+        );
+    let kinds = hooks::Kinds {
+        disabled_rows,
+        dropdowns,
+    };
+    let menu = match hooks::Menu::new(t, base, kinds) {
         Ok(menu) => menu,
         Err(why) => {
             tracing::warn!("native menu: off: {why}");
@@ -78,6 +100,16 @@ pub fn install(blake3_hex: &str, base: usize) {
         }
     };
     let (rows, texts) = (menu.rows.len(), menu.texts.len());
+    let lists = menu
+        .rows
+        .iter()
+        .filter(|r| r.plan.widget == plan::Widget::Dropdown)
+        .count();
+    let children = menu
+        .rows
+        .iter()
+        .filter(|r| !r.plan.needs.is_empty())
+        .count();
     let left_out = plan::plan().left_out.len();
     if hooks::MENU.set(menu).is_err() {
         return;
@@ -136,6 +168,19 @@ pub fn install(blake3_hex: &str, base: usize) {
     larp_hle::settings::adopt_title_changes();
     println!(
         "native menu    on: a VODKA tab in the game's settings menu, up to {rows} rows ({left_out} options F10 does not list left out; a build of the tab also leaves out options a variable fixes), {texts} texts"
+    );
+    println!(
+        "native menu    row kinds: {} lists, {} rows disabled while of no use",
+        if dropdowns {
+            lists.to_string()
+        } else {
+            "no".to_owned()
+        },
+        if disabled_rows {
+            children.to_string()
+        } else {
+            "no".to_owned()
+        }
     );
 }
 

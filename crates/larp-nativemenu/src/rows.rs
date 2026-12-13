@@ -22,7 +22,8 @@ pub enum Class {
 impl Class {
     pub fn of(widget: Widget) -> Class {
         match widget {
-            Widget::Toggle => Class::Switch,
+            // A list's rows are the title's radio rows: a switch each.
+            Widget::Toggle | Widget::Dropdown => Class::Switch,
             Widget::Slider { whole: false, .. } => Class::Float,
             Widget::Slider { whole: true, .. } | Widget::Stepper => Class::Whole,
         }
@@ -80,13 +81,54 @@ fn unit(row: &Row) -> f64 {
     }
 }
 
+/// What sets a row's label in under its parent's (the title keeps leading
+/// spaces: an outside mod's indented rows under this layer, 2026-12-13).
+pub const INDENT: &str = "      ";
+
+fn indent(row: &Row) -> &'static str {
+    if row.child { INDENT } else { "" }
+}
+
 /// The row's label: the option's, with the unit a slider's number is in
-/// (the title's slider shows its number with no unit of its own).
+/// (the title's slider shows its number with no unit of its own), set in
+/// under its parent's.
 pub fn label_text(row: &Row) -> String {
-    match row.widget {
+    let label = match row.widget {
         Widget::Slider { percent: true, .. } => format!("{} (%)", row.def.label),
         _ => row.def.label.to_owned(),
+    };
+    format!("{}{label}", indent(row))
+}
+
+/// A list's first row: the option's label and the entry it holds (the
+/// name as a stepper's value shows it).
+pub fn head_text(row: &Row, l: &Listing, n: usize) -> String {
+    format!("{}{}: {}", indent(row), row.def.label, entry_text(l, n))
+}
+
+/// The most bytes of an entry's name on a list's entry row (a row of its
+/// own: the whole name).
+pub const MOST_LISTED: usize = 64;
+
+/// A list's entry row: the entry's whole name, set in under the first row.
+pub fn listed_text(row: &Row, l: &Listing, n: usize) -> String {
+    format!("{}{INDENT}{}", indent(row), entry_name(l, n, MOST_LISTED))
+}
+
+/// Why a row is disabled while the option is of no use.
+pub fn reason_text(row: &Row) -> String {
+    let words: Vec<&str> = row.needs.iter().map(|n| n.words).collect();
+    format!("No effect now: used only while {}.", words.join(" and "))
+}
+
+/// When the option is of use, as a sentence of its description (empty for
+/// one that needs nothing).
+fn needs_sentence(row: &Row) -> String {
+    if row.needs.is_empty() {
+        return String::new();
     }
+    let words: Vec<&str> = row.needs.iter().map(|n| n.words).collect();
+    format!(" Used only while {}.", words.join(" and "))
 }
 
 /// What row `row` shows for choice `pick` (`None`: `default`, which a
@@ -120,7 +162,7 @@ pub fn shown_pick(row: &Row, pick: Option<usize>, value: Option<f64>) -> Shown {
                 step,
             }
         }
-        Widget::Stepper => {
+        Widget::Stepper | Widget::Dropdown => {
             let base = base(row);
             Shown {
                 value: base + pick.map_or(0.0, |i| (i + 1) as f64),
@@ -178,7 +220,7 @@ pub fn pick(row: &Row, value: f64, before: f64) -> Option<Option<usize>> {
             };
             Some(Some(i))
         }
-        Widget::Stepper => {
+        Widget::Stepper | Widget::Dropdown => {
             let n = (value - base(row)).round();
             (0.0..=row.def.choices.len() as f64)
                 .contains(&n)
@@ -307,6 +349,8 @@ pub fn init(obj: Obj, l: &MenuLayout, k: &MenuKeys, row: &Row, vtables: [usize; 
             Widget::Toggle => k.toggle,
             Widget::Slider { .. } => k.slider,
             Widget::Stepper => k.stepper,
+            // `init_listed` gives a list's rows the radio row's.
+            Widget::Dropdown => k.stepper,
         },
     );
     obj.put8(l.row_state, 0);
@@ -321,6 +365,76 @@ pub fn init(obj: Obj, l: &MenuLayout, k: &MenuKeys, row: &Row, vtables: [usize; 
         },
     );
     obj.put64(l.row_listener, (vtables[0] + l.listener_slots) as u64);
+}
+
+/// A list's row: the title's radio row (`radio_toggle`), switch class,
+/// labelled by `name`, in `state` (0 shown, 2 hidden), with no conversion.
+#[allow(clippy::too_many_arguments)]
+pub fn init_listed(
+    obj: Obj,
+    l: &MenuLayout,
+    k: &MenuKeys,
+    row: &Row,
+    vtables: [usize; 3],
+    radio_toggle: u32,
+    name: u32,
+    priority: u32,
+    state: u8,
+) {
+    init(obj, l, k, row, vtables);
+    obj.put32(l.row_template, radio_toggle);
+    obj.put32(l.row_name, name);
+    obj.put32(l.row_priority, priority);
+    obj.put32(l.row_converter, 0);
+    obj.put8(l.row_state, state);
+    obj.put8(l.row_enabled, u8::from(state != 1));
+}
+
+/// The state of a list's entry row: hidden (2) while the list is closed
+/// or its option is of no use, disabled (1) where the menus leave the
+/// entry out, else shown (0).
+pub fn entry_state(open: bool, disabled: bool, unavailable: bool) -> u8 {
+    if !open || disabled {
+        2
+    } else if unavailable {
+        1
+    } else {
+        0
+    }
+}
+
+/// After the title laid a list of `count` items out again: whether its
+/// window `[first, end)` must be set again, and if so whether the items it
+/// made past the new count are to be dropped too (`Some(true)`). The
+/// title's recount keeps a window that starts at the first item (a list
+/// under 0x12 items always, a longer one while the focus is in its first
+/// page), and moves it, whole, only otherwise; so at the first item the
+/// window must end at `min(count, window)`. `flag` is the layout request,
+/// still set where the update did not lay the list out.
+pub fn window_to_set(first: u32, end: u32, count: u32, flag: u8, window: u32) -> Option<bool> {
+    (flag == 0 && first == 0 && count <= 0x1_0000 && end != count.min(window))
+        .then_some(end > count)
+}
+
+/// A radio row's numbers: on or off.
+pub fn radio(on: bool) -> Shown {
+    Shown {
+        value: if on { 1.0 } else { 0.0 },
+        min: 0.0,
+        max: 1.0,
+        step: 1.0,
+    }
+}
+
+/// The entry (0 `default`, then the choices) a stepper's or list's numbers
+/// stand for.
+pub fn entry_of(row: &Row, s: Shown) -> usize {
+    let n = (s.value - base(row)).round();
+    if (0.0..=row.def.choices.len() as f64).contains(&n) {
+        n as usize
+    } else {
+        0
+    }
 }
 
 /// The bytes of one of a row's numbers, by its class.
@@ -398,9 +512,14 @@ pub fn default_words(l: &Listing) -> String {
 /// as F10 words them; at most [`MOST_ENTRY`] bytes (`Default` alone where
 /// what it stands for does not fit: the description says it).
 pub fn entry_text(l: &Listing, n: usize) -> String {
+    entry_name(l, n, MOST_ENTRY)
+}
+
+/// An entry's name in at most `most` bytes.
+fn entry_name(l: &Listing, n: usize, most: usize) -> String {
     if n == 0 {
         let full = format!("Default ({})", default_words(l));
-        return if full.len() <= MOST_ENTRY {
+        return if full.len() <= most {
             full
         } else {
             "Default".to_owned()
@@ -412,7 +531,7 @@ pub fn entry_text(l: &Listing, n: usize) -> String {
     } else {
         text
     };
-    crate::text::fit(&text, MOST_ENTRY)
+    crate::text::fit(&text, most)
 }
 
 /// The layer's own default of an option, in words; `None` where `default`
@@ -497,6 +616,7 @@ pub fn about_text(row: &Row, l: &Listing) -> String {
     if larp_hle::settings::draw_scale_controls(l.def.key) {
         t.push_str(DRAW_SCALED);
     }
+    t.push_str(&needs_sentence(row));
     if row.section == Section::Untested {
         t.push_str(" Untested: read by the game, its effect on this PC is not known.");
     }
@@ -510,11 +630,11 @@ pub fn about_text(row: &Row, l: &Listing) -> String {
             ));
         }
         // The entry's name says `Default` alone: what it stands for.
-        Widget::Stepper if entry_text(l, 0) == "Default" => {
+        Widget::Stepper | Widget::Dropdown if entry_text(l, 0) == "Default" => {
             t.push(' ');
             t.push_str(&default_sentence(row, l));
         }
-        Widget::Stepper => t.push_str(&named_default(l).unwrap_or_default()),
+        Widget::Stepper | Widget::Dropdown => t.push_str(&named_default(l).unwrap_or_default()),
     }
     crate::text::fit(&t, 400)
 }
@@ -604,6 +724,114 @@ mod tests {
             // The title's setting id and the node stay 0: the row is no setting of its block.
             assert!((0x24..0x34).chain(0x40..0x58).all(|at| obj.get8(at) == 0));
         }
+    }
+
+    #[test]
+    fn a_lists_rows_and_window() {
+        // Entry rows: hidden while closed or of no use, disabled where left out.
+        assert_eq!(entry_state(false, false, false), 2);
+        assert_eq!(entry_state(true, true, false), 2);
+        assert_eq!(entry_state(true, false, true), 1);
+        assert_eq!(entry_state(true, false, false), 0);
+        // A list that grew from a window of 7 past 0x12 items at the first
+        // item: set again (an outside mod's dropdown drew only the 7).
+        assert_eq!(window_to_set(0, 7, 19, 0, 0x11), Some(false));
+        // A long list with a whole window, or a window the recount moved.
+        assert_eq!(window_to_set(0, 0x11, 130, 0, 0x11), None);
+        assert_eq!(window_to_set(4, 9, 130, 0, 0x11), None);
+        // Not laid out in this update.
+        assert_eq!(window_to_set(0, 7, 19, 1, 0x11), None);
+        // A short list that shrank: its items past the count dropped too.
+        assert_eq!(window_to_set(0, 10, 8, 0, 0x11), Some(true));
+        assert_eq!(window_to_set(0, 8, 8, 0, 0x11), None);
+
+        // A list's rows: the radio row's template, the label and priority given,
+        // no conversion; entry rows hidden at a build.
+        let m = table();
+        let (l, k) = (&m.layout, &m.keys);
+        let r = row("upscaler_mode");
+        assert_eq!(r.widget, Widget::Dropdown);
+        assert_eq!(Class::of(r.widget), Class::Switch);
+        let (_mem, obj) = object(l.row_size_number, 0xAA);
+        init_listed(
+            obj,
+            l,
+            k,
+            &r,
+            [0x1000, 0x2000, 0x3000],
+            m.dropdown.radio_toggle,
+            r.values + 2,
+            r.priority - 3,
+            2,
+        );
+        assert_eq!(obj.get32(l.row_template), m.dropdown.radio_toggle);
+        assert_eq!(
+            (obj.get32(l.row_name), obj.get32(l.row_priority)),
+            (r.values + 2, r.priority - 3)
+        );
+        assert_eq!(
+            (
+                obj.get32(l.row_converter),
+                obj.get8(l.row_state),
+                obj.get8(l.row_enabled)
+            ),
+            (0, 2, 1)
+        );
+        write_numbers(obj, l, Class::Switch, radio(true));
+        assert_eq!(read_value(obj, l, Class::Switch), 1.0);
+        // The entry a list's numbers stand for.
+        assert_eq!(entry_of(&r, shown_pick(&r, Some(3), None)), 4);
+        assert_eq!(entry_of(&r, shown_pick(&r, None, None)), 0);
+    }
+
+    #[test]
+    fn the_texts_of_a_list_and_of_a_child() {
+        let r = row("upscaler");
+        assert!(!r.child);
+        let mut l = listing("upscaler", None, None);
+        l.choices[0] = "Game Default (TAAU)".to_owned();
+        // The first row names the entry as a stepper's value does; the entry
+        // rows name it whole, set in.
+        assert_eq!(head_text(&r, &l, 0), "Upscaler: Default");
+        assert_eq!(head_text(&r, &l, 2), "Upscaler: dlss");
+        assert_eq!(
+            listed_text(&r, &l, 0),
+            format!("{INDENT}Default (DLSS where the card has it, else FSR)")
+        );
+        assert_eq!(
+            listed_text(&r, &l, 1),
+            format!("{INDENT}Game Default (TAAU)")
+        );
+        // A child: set in under its parent, its list's entries further.
+        let r = row("upscaler_mode");
+        assert!(r.child);
+        assert_eq!(label_text(&r), format!("{INDENT}Upscaler mode"));
+        let l = listing("upscaler_mode", Some(4), Some(0.5));
+        assert_eq!(
+            head_text(&r, &l, 5),
+            format!("{INDENT}Upscaler mode: performance")
+        );
+        assert_eq!(listed_text(&r, &l, 1), format!("{INDENT}{INDENT}native"));
+        // Why it is disabled, and the description says when it is of use.
+        assert_eq!(
+            reason_text(&r),
+            "No effect now: used only while the upscaler is DLSS, FSR or XeSS."
+        );
+        assert!(about_text(&r, &l).contains(" Used only while the upscaler is DLSS, FSR or XeSS."));
+        let r = row("upscaler_sharpener");
+        assert!(
+            reason_text(&r)
+                .ends_with("the upscaler is DLSS and the upscaler sharpening is above off.")
+        );
+        let r = row("sync_interval");
+        assert!(!r.child && label_text(&r) == "Sync interval");
+        assert!(
+            about_text(&r, &listing("sync_interval", None, Some(1.0)))
+                .contains("Used only while the frame-rate cap is 0.")
+        );
+        // Nothing for an option that needs nothing.
+        let r = row("gamma");
+        assert!(!about_text(&r, &listing("gamma", None, Some(15.0))).contains("Used only"));
     }
 
     #[test]

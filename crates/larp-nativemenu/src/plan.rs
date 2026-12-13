@@ -30,6 +30,177 @@ pub enum Widget {
     /// Every other option: its entries are `default` and then its choices,
     /// as F10 steps through them.
     Stepper,
+    /// A stepper's entries as a list ([`is_dropdown`]): a radio row of the
+    /// title's with the option's label and the entry it holds, and under it
+    /// a radio row per entry, shown while the list is open (the player's
+    /// select on the first opens and closes it, on an entry picks that).
+    Dropdown,
+}
+
+/// The fewest choices that make a stepper a list: more read faster as a
+/// list than one press at a time.
+pub const DROPDOWN_FROM: usize = 5;
+
+/// The most bytes of an entry's name a stepper's value shows on one line
+/// (`rows::MOST_ENTRY`): an option with a longer name is a list, whose rows
+/// show a name whole.
+const STEPPER_NAME: usize = 24;
+
+/// Whether a stepper's entries are a list: [`DROPDOWN_FROM`] choices or
+/// more, or a name too long for a stepper's value (the layer's `default`
+/// of the upscaler: "DLSS where the card has it, else FSR").
+pub fn is_dropdown(def: &Setting) -> bool {
+    def.choices.len() >= DROPDOWN_FROM
+        || def
+            .target
+            .layer_default()
+            .is_some_and(|d| format!("Default ({d})").len() > STEPPER_NAME)
+        || def.choices.iter().any(|c| c.text.len() > STEPPER_NAME)
+}
+
+/// When another option's number makes an option of use: its value is not
+/// one of `Not`'s, or is one of `Is`'s. An option whose number is not known
+/// (an option of the layer's at a `default` that names no choice, a field
+/// of the title's before its first apply) needs nothing: the row is never
+/// disabled for a value not known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Rule {
+    Not(&'static [f64]),
+    Is(&'static [f64]),
+}
+
+impl Rule {
+    pub fn holds(self, value: Option<f64>) -> bool {
+        let Some(v) = value else { return true };
+        let any = |set: &[f64]| set.iter().any(|&x| (x - v).abs() < 1e-6);
+        match self {
+            Rule::Not(set) => !any(set),
+            Rule::Is(set) => any(set),
+        }
+    }
+}
+
+/// An option of use only while option `parent`'s number meets `rule`;
+/// `words` says when, as a clause ("the upscaler is DLSS").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Need {
+    pub parent: &'static str,
+    pub rule: Rule,
+    pub words: &'static str,
+}
+
+/// The options of use only while others have certain values: each read in
+/// the layer's code or said by the option's own description (its source
+/// beside it). The upscaler's numbers: 0 the title's own, 1 DLSS, 2 FSR,
+/// 3 XeSS. Nothing is disabled where that is not established: the title's
+/// render scale (`scaling_mode`, "while DLSS or FSR upscales its size is
+/// used instead") is left alone, since the upscaler chosen need not be
+/// the one that runs (`larp_gpu::dlss`: with neither, the title keeps its
+/// own).
+pub const NEEDS: &[(&str, &[Need])] = &[
+    // larp_gpu::dlss: the render scale asked is the part of the output the
+    // title renders at for DLSS or FSR (XeSS too: the upscaler's own text,
+    // "Select DLSS, FSR or XeSS to change the render scale").
+    (
+        "upscaler_mode",
+        &[Need {
+            parent: "upscaler",
+            rule: Rule::Not(&[0.0]),
+            words: "the upscaler is DLSS, FSR or XeSS",
+        }],
+    ),
+    // larp_gpu::sharpen: the strength is read by the DLSS pass of ours and
+    // FSR's dispatch alone ("With the title's own upscaler nothing is
+    // sharpened"; XeSS's path does not read it).
+    (
+        "upscaler_sharpening",
+        &[Need {
+            parent: "upscaler",
+            rule: Rule::Not(&[0.0, 3.0]),
+            words: "the upscaler is DLSS or FSR",
+        }],
+    ),
+    // larp_gpu::sharpen: the filter is the DLSS pass's alone ("Sharpening
+    // filter used with DLSS"), and it runs only at a strength above off.
+    (
+        "upscaler_sharpener",
+        &[
+            Need {
+                parent: "upscaler",
+                rule: Rule::Not(&[0.0, 2.0, 3.0]),
+                words: "the upscaler is DLSS",
+            },
+            Need {
+                parent: "upscaler_sharpening",
+                rule: Rule::Not(&[0.0]),
+                words: "the upscaler sharpening is above off",
+            },
+        ],
+    ),
+    // larp_gpu::rr: DLSS Ray Reconstruction in place of DLSS Super
+    // Resolution, read at DLSS's evaluation.
+    (
+        "ray_reconstruction",
+        &[Need {
+            parent: "upscaler",
+            rule: Rule::Not(&[0.0, 2.0, 3.0]),
+            words: "the upscaler is DLSS",
+        }],
+    ),
+    // larp_gpu::dlssfg: frame generation is offered only where the layer
+    // answers the title's upscaler ("Needs DLSS, FSR or XeSS upscaling.").
+    (
+        "frame_generation",
+        &[Need {
+            parent: "upscaler",
+            rule: Rule::Not(&[0.0]),
+            words: "the upscaler is DLSS, FSR or XeSS",
+        }],
+    ),
+    // larp_gpu::dlssfg: the generator generates the frames frame
+    // generation asks for (none while it is off).
+    (
+        "frame_generator",
+        &[Need {
+            parent: "frame_generation",
+            rule: Rule::Not(&[0.0]),
+            words: "frame generation is on",
+        }],
+    ),
+    // apps/larp first_person_fov: the base FOV is put in only while the
+    // first-person view is on (`larp_hle::firstperson::on`).
+    (
+        "first_person_fov",
+        &[Need {
+            parent: "first_person",
+            rule: Rule::Not(&[0.0]),
+            words: "the first-person view is on",
+        }],
+    ),
+    // Its own description: "it sets the frame rate only while the
+    // frame-rate cap is 0".
+    (
+        "sync_interval",
+        &[Need {
+            parent: "frame_rate",
+            rule: Rule::Is(&[0.0]),
+            words: "the frame-rate cap is 0",
+        }],
+    ),
+];
+
+/// What option `key` needs of others (nothing for most).
+pub fn needs(key: &str) -> &'static [Need] {
+    NEEDS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map_or(&[], |(_, n)| *n)
+}
+
+/// Whether an option with `needs` is of use, by the numbers of the options
+/// it names (`value_of`).
+pub fn of_use(needs: &[Need], value_of: impl Fn(&str) -> Option<f64>) -> bool {
+    needs.iter().all(|n| n.rule.holds(value_of(n.parent)))
 }
 
 /// A section of the tab: one per page of the F10 menu.
@@ -80,13 +251,23 @@ pub struct Row {
     pub widget: Widget,
     pub section: Section,
     /// Its place in its section: distinct, high first (the title's sort is
-    /// not stable).
+    /// not stable); a list's entry rows take the [`PRIORITY_STEP`] - 1
+    /// below it.
     pub priority: u32,
     pub label: u32,
     pub about: u32,
     /// A stepper's entries' text keys are `values + n` (`n` 0 for
-    /// `default`, then the choices), when its entries are shown by name.
+    /// `default`, then the choices), when its entries are shown by name; a
+    /// list's entry rows are labelled by those, its first row by
+    /// `values + LIST_HEAD + n` (the label and the entry it holds).
     pub values: u32,
+    /// What the option needs of others ([`NEEDS`]), the text key of why
+    /// its row is disabled while it is of no use, and whether its label is
+    /// set in under its parent (the rows above it up to the parent all
+    /// need that parent).
+    pub needs: &'static [Need],
+    pub reason: u32,
+    pub child: bool,
 }
 
 impl Row {
@@ -94,7 +275,19 @@ impl Row {
     pub fn entries(&self) -> usize {
         self.def.choices.len() + 1
     }
+
+    /// A list's first row's label key for entry `n`.
+    pub fn head_key(&self, n: usize) -> u32 {
+        self.values + LIST_HEAD + n as u32
+    }
 }
+
+/// The gap between two options' priorities: room for a list's entry rows.
+pub const PRIORITY_STEP: u32 = 64;
+
+/// A list's first row's label keys follow its entries': the most entries
+/// a list has.
+pub const LIST_HEAD: u32 = 32;
 
 /// Why an option is not a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,9 +388,19 @@ pub fn values_key(def: &Setting) -> u32 {
     (joaat(&format!("vodka_menu_{}_values", def.key)) & 0x3FFF_FFC0) | 0x4000_0000
 }
 
-/// The plan of the whole table.
+pub fn reason_key(def: &Setting) -> u32 {
+    joaat(&format!("vodka_menu_{}_reason", def.key))
+}
+
+/// The plan of the whole table, every kind of row there.
 pub fn plan() -> Plan {
-    let mut rows = Vec::new();
+    plan_with(true)
+}
+
+/// The plan of the whole table; with `dropdowns` false a list is a
+/// stepper (what the dropdowns rest on is not in the image).
+pub fn plan_with(dropdowns: bool) -> Plan {
+    let mut rows: Vec<Row> = Vec::new();
     let mut left_out = Vec::new();
     for def in SETTINGS {
         let why = if def.at_launch() {
@@ -209,24 +412,51 @@ pub fn plan() -> Plan {
         };
         match why {
             Some(why) => left_out.push((def, why)),
-            None => rows.push(Row {
-                def,
-                widget: widget(def),
-                section: Section::of(def.page),
-                priority: 0,
-                label: label_key(def),
-                about: about_key(def),
-                values: values_key(def),
-            }),
+            None => {
+                let needs = needs(def.key);
+                let section = Section::of(def.page);
+                rows.push(Row {
+                    def,
+                    widget: match widget(def) {
+                        Widget::Stepper if dropdowns && is_dropdown(def) => Widget::Dropdown,
+                        w => w,
+                    },
+                    section,
+                    priority: 0,
+                    label: label_key(def),
+                    about: about_key(def),
+                    values: values_key(def),
+                    needs,
+                    reason: reason_key(def),
+                    child: !needs.is_empty() && set_in(&rows, section, needs),
+                });
+            }
         }
     }
     for section in Section::ALL {
         let n = rows.iter().filter(|r| r.section == section).count() as u32;
         for (k, r) in rows.iter_mut().filter(|r| r.section == section).enumerate() {
-            r.priority = n - k as u32;
+            r.priority = (n - k as u32) * PRIORITY_STEP;
         }
     }
     Plan { rows, left_out }
+}
+
+/// Whether a row needing `needs` follows its parents: each parent is in
+/// the run of rows right above it (in its section) that ends at the first
+/// row needing nothing.
+fn set_in(above: &[Row], section: Section, needs: &[Need]) -> bool {
+    let mut run = Vec::new();
+    for r in above.iter().rev() {
+        if r.section != section {
+            break;
+        }
+        run.push(r.def.key);
+        if !r.child {
+            break;
+        }
+    }
+    needs.iter().all(|n| run.contains(&n.parent))
 }
 
 #[cfg(test)]
@@ -277,14 +507,28 @@ mod tests {
         assert!(matches!(r.def.when, When::Start(_)) && r.widget == Widget::Stepper);
         assert_eq!(count(&plan, |r| r.section == Section::Untested), 81);
         // The texts a build of the menu makes: the heading, two sections, a
-        // label and a description per row, a name per stepper entry.
-        let entries: usize = plan
-            .rows
-            .iter()
-            .filter(|r| r.widget == Widget::Stepper)
-            .map(Row::entries)
-            .sum();
-        assert_eq!(3 + 2 * plan.rows.len() + entries, 491);
+        // label and a description per row, a name per stepper entry, two
+        // per list entry (its row, and the list's first row naming it), why
+        // per option that needs another.
+        let entries = |w: Widget| -> usize {
+            plan.rows
+                .iter()
+                .filter(|r| r.widget == w)
+                .map(Row::entries)
+                .sum()
+        };
+        let needing = plan.rows.iter().filter(|r| !r.needs.is_empty()).count();
+        assert_eq!(
+            (entries(Widget::Stepper), entries(Widget::Dropdown), needing),
+            (221, 41, 8)
+        );
+        assert_eq!(
+            3 + 2 * plan.rows.len()
+                + entries(Widget::Stepper)
+                + 2 * entries(Widget::Dropdown)
+                + needing,
+            540
+        );
     }
 
     #[test]
@@ -399,22 +643,55 @@ mod tests {
                 step: 25.0
             }
         );
-        assert_eq!(count(&plan, |r| r.widget == Widget::Stepper), 113 - 23 - 38);
+        // Lists: five choices or more, or a name too long for a stepper.
+        let lists: Vec<&str> = plan
+            .rows
+            .iter()
+            .filter(|r| r.widget == Widget::Dropdown)
+            .map(|r| r.def.key)
+            .collect();
+        assert_eq!(
+            lists,
+            [
+                "upscaler",
+                "upscaler_mode",
+                "frame_generator",
+                "scaling_mode",
+                "vehicle_lod_bias",
+                "manual_mip_bias"
+            ]
+        );
+        assert!(
+            plan.rows
+                .iter()
+                .all(|r| r.entries() as u32 <= LIST_HEAD || r.widget != Widget::Dropdown)
+        );
+        assert_eq!(
+            count(&plan, |r| r.widget == Widget::Stepper),
+            113 - 23 - 38 - 6
+        );
+        // Without what the lists rest on, every one is a stepper again.
+        let steppers = plan_with(false)
+            .rows
+            .iter()
+            .filter(|r| r.widget == Widget::Stepper)
+            .count();
+        assert_eq!(steppers, 52);
         // Not switches although two-valued: their words are not off and on.
         assert_eq!(widget("display_mode"), Widget::Stepper);
-        // Words, fractions as text, or fewer than four: steppers.
+        // Words, fractions as text, or fewer than four: steppers (the long
+        // ones lists, above).
+        for key in ["water_quality", "taa", "desired_fps", "reflex"] {
+            assert_eq!(widget(key), Widget::Stepper, "{key}");
+        }
         for key in [
-            "water_quality",
             "upscaler_mode",
             "scaling_mode",
-            "taa",
-            "desired_fps",
-            "reflex",
             // A scale below zero (the title's meter draws it wrong).
             "vehicle_lod_bias",
             "manual_mip_bias",
         ] {
-            assert_eq!(widget(key), Widget::Stepper, "{key}");
+            assert_eq!(widget(key), Widget::Dropdown, "{key}");
         }
     }
 
@@ -471,10 +748,17 @@ mod tests {
         for r in &plan.rows {
             keys.push(r.label);
             keys.push(r.about);
-            if r.widget == Widget::Stepper {
+            if !r.needs.is_empty() {
+                keys.push(r.reason);
+            }
+            if matches!(r.widget, Widget::Stepper | Widget::Dropdown) {
                 assert!(r.entries() <= 64, "{}", r.def.key);
                 assert!(r.values >= 0x4000_0000 && r.values < 0x8000_0000 - 64);
                 keys.extend((0..r.entries() as u32).map(|n| r.values + n));
+            }
+            if r.widget == Widget::Dropdown {
+                assert!(r.entries() as u32 <= LIST_HEAD);
+                keys.extend((0..r.entries()).map(|n| r.head_key(n)));
             }
         }
         let n = keys.len();
@@ -494,7 +778,96 @@ mod tests {
                 "high first in the table's order"
             );
             p.sort_unstable();
-            assert_eq!(p, (1..=len).collect::<Vec<_>>());
+            assert_eq!(p, (1..=len).map(|k| k * PRIORITY_STEP).collect::<Vec<_>>());
         }
+        // A list's entry rows fit between it and the next row.
+        for r in plan.rows.iter().filter(|r| r.widget == Widget::Dropdown) {
+            assert!((r.entries() as u32) < PRIORITY_STEP);
+        }
+    }
+
+    /// The options that need others: each names options of the table that
+    /// are rows above it, its label is set in where its parents are the
+    /// rows right above it, and a value not known needs nothing.
+    #[test]
+    fn options_that_need_others() {
+        let plan = plan();
+        let at = |key: &str| plan.rows.iter().position(|r| r.def.key == key).unwrap();
+        let needing: Vec<(&str, bool)> = plan
+            .rows
+            .iter()
+            .filter(|r| !r.needs.is_empty())
+            .map(|r| (r.def.key, r.child))
+            .collect();
+        assert_eq!(
+            needing,
+            [
+                ("upscaler_mode", true),
+                ("upscaler_sharpening", true),
+                ("upscaler_sharpener", true),
+                ("ray_reconstruction", true),
+                ("frame_generation", true),
+                ("frame_generator", true),
+                ("first_person_fov", true),
+                // Far below the frame-rate cap: not set in.
+                ("sync_interval", false),
+            ]
+        );
+        for (key, needs) in NEEDS {
+            let child = at(key);
+            for n in *needs {
+                assert!(at(n.parent) < child, "{key} after {}", n.parent);
+                assert_eq!(plan.rows[at(n.parent)].section, plan.rows[child].section);
+                assert!(!n.words.is_empty() && !n.words.ends_with('.'));
+            }
+        }
+        // The upscaler's numbers: 0 the title's own, 1 DLSS, 2 FSR, 3 XeSS.
+        let upscaler = larp_game::settings::SETTINGS
+            .iter()
+            .find(|d| d.key == "upscaler")
+            .unwrap();
+        let number = |text: &str| {
+            upscaler
+                .choices
+                .iter()
+                .find(|c| c.text == text)
+                .unwrap()
+                .value
+        };
+        assert_eq!(
+            [number("off"), number("dlss"), number("fsr"), number("xess")],
+            [0.0, 1.0, 2.0, 3.0]
+        );
+        let of = |key: &str, values: &[(&str, Option<f64>)]| {
+            of_use(needs(key), |k| {
+                values.iter().find(|v| v.0 == k).and_then(|v| v.1)
+            })
+        };
+        assert!(!of("upscaler_mode", &[("upscaler", Some(0.0))]));
+        assert!(of("upscaler_mode", &[("upscaler", Some(3.0))]));
+        // `default` of the upscaler names no choice: not known, needs nothing.
+        assert!(of("upscaler_mode", &[("upscaler", None)]));
+        assert!(!of("upscaler_sharpening", &[("upscaler", Some(3.0))]));
+        assert!(of("upscaler_sharpening", &[("upscaler", Some(2.0))]));
+        assert!(of(
+            "upscaler_sharpener",
+            &[("upscaler", Some(1.0)), ("upscaler_sharpening", Some(0.2))]
+        ));
+        assert!(!of(
+            "upscaler_sharpener",
+            &[("upscaler", Some(1.0)), ("upscaler_sharpening", Some(0.0))]
+        ));
+        assert!(!of(
+            "upscaler_sharpener",
+            &[("upscaler", Some(2.0)), ("upscaler_sharpening", Some(0.5))]
+        ));
+        assert!(!of("ray_reconstruction", &[("upscaler", Some(2.0))]));
+        assert!(!of("frame_generator", &[("frame_generation", Some(0.0))]));
+        assert!(of("frame_generator", &[("frame_generation", Some(2.0))]));
+        assert!(!of("first_person_fov", &[("first_person", Some(0.0))]));
+        assert!(of("sync_interval", &[("frame_rate", Some(0.0))]));
+        assert!(!of("sync_interval", &[("frame_rate", Some(30.0))]));
+        assert!(of("sync_interval", &[]), "the title's value not known yet");
+        assert!(of("gamma", &[]), "most options need nothing");
     }
 }

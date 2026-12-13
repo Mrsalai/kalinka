@@ -48,7 +48,6 @@ use larp_game::settings::BLOCK_SIZE;
 use larp_hle::settings::Listing;
 
 use crate::apply::{self, RowState};
-use crate::guard::GUARD;
 use crate::image::peek;
 use crate::plan::{self, Section, Widget};
 use crate::rows::{self, Class, Obj};
@@ -61,6 +60,7 @@ pub(crate) static SECTIONS_FINISH: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static PRESENTER_UPDATE: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static RESTORE_DEFAULT: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static RESTORE_ALL: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static RADIO_ACTION: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) static MENU: OnceLock<Menu> = OnceLock::new();
 
@@ -72,7 +72,8 @@ const MOST_ROWS: u32 = 1024;
 
 /// One row: the plan's, its object (ours, never freed: the title may hold
 /// it until it releases it), whether the title lists it, the binding path
-/// slot 9 last gave it, and what it shows and was asked.
+/// slot 9 last gave it, and what it shows and was asked. A list's row has
+/// an object per entry too (`entries`), and whether its entries are shown.
 pub(crate) struct Row {
     pub plan: plan::Row,
     pub class: Class,
@@ -81,6 +82,47 @@ pub(crate) struct Row {
     listed: AtomicBool,
     path: Mutex<Option<Vec<u64>>>,
     pub state: RowState,
+    entries: Vec<Entry>,
+    /// The list is open (its entry rows shown); a press on its first row
+    /// asked to open or close it (taken at the open menu's next update).
+    open: AtomicBool,
+    toggle: AtomicBool,
+    /// An entry was picked: the list's rows show it at the next update.
+    dirty: AtomicBool,
+    /// The option is of no use now ([`plan::NEEDS`]): the row is disabled.
+    disabled: AtomicBool,
+    /// A list's entries the menus leave out in this run (bit `n`, entry
+    /// `n`): shown disabled.
+    unavailable: AtomicU64,
+}
+
+/// One of a list's entry rows: its object, whether the title lists it and
+/// the binding path slot 9 last gave it.
+struct Entry {
+    obj: usize,
+    listed: AtomicBool,
+    path: Mutex<Option<Vec<u64>>>,
+}
+
+/// Which object of a row: the row's own, or entry row `n` of a list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Own,
+    Entry(usize),
+}
+
+/// A field's new bytes, by its width.
+#[derive(Debug, Clone, Copy)]
+enum Bits {
+    U8(u8),
+    U32(u32),
+}
+
+/// The row kinds whose table part the image holds (`image::check_*`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Kinds {
+    pub disabled_rows: bool,
+    pub dropdowns: bool,
 }
 
 /// The tab, its rows and texts, and the title's functions they use, for
@@ -89,8 +131,9 @@ pub(crate) struct Menu {
     pub t: &'static SettingsMenu,
     pub base: usize,
     pub rows: Vec<Row>,
-    /// The rows' objects in address order, with their index.
-    by_obj: Vec<(usize, usize)>,
+    pub kinds: Kinds,
+    /// The rows' objects in address order, with their row's index and part.
+    by_obj: Vec<(usize, usize, Part)>,
     pub texts: Texts,
     pub tab: u32,
     pub heading: u32,
@@ -102,7 +145,7 @@ pub(crate) struct Menu {
     /// The values' revision the rows last showed.
     seen: AtomicU64,
     /// The first time of each warning was said.
-    said: [AtomicBool; 6],
+    said: [AtomicBool; 8],
     /// The options the last build of the tab left out, as its line said.
     left_out: Mutex<Vec<&'static str>>,
 }
@@ -146,7 +189,7 @@ unsafe fn poke64(at: usize, v: u64) {
 impl Menu {
     /// The tab for the table `t` of the image at `base`, whose vtables are
     /// copied from the image (compared with the table before, `image::check`).
-    pub fn new(t: &'static SettingsMenu, base: usize) -> Result<Menu, String> {
+    pub fn new(t: &'static SettingsMenu, base: usize, kinds: Kinds) -> Result<Menu, String> {
         let l = &t.layout;
         let copy =
             |vt: larp_game::hooks::Vtable, ours: &[(usize, usize)]| -> Result<usize, String> {
@@ -182,36 +225,68 @@ impl Menu {
             .row_size_switch
             .max(l.row_size_number)
             .next_multiple_of(16);
-        let plan = plan::plan();
+        let plan = plan::plan_with(kinds.dropdowns);
+        // 16-aligned, as the title's row pool hands rows out; never
+        // referenced again but through `rows::Obj`.
+        let alloc = || Box::leak(vec![0u128; size / 16].into_boxed_slice()).as_mut_ptr() as usize;
         let rows: Vec<Row> = plan
             .rows
             .into_iter()
             .enumerate()
-            .map(|(index, p)| {
-                // 16-aligned, as the title's row pool hands rows out; never
-                // referenced again but through `rows::Obj`.
-                let obj = Box::leak(vec![0u128; size / 16].into_boxed_slice()).as_mut_ptr();
-                Row {
-                    class: Class::of(p.widget),
-                    plan: p,
-                    index,
-                    obj: obj as usize,
-                    listed: AtomicBool::new(false),
-                    path: Mutex::new(None),
-                    state: RowState::new(),
-                }
+            .map(|(index, p)| Row {
+                class: Class::of(p.widget),
+                plan: p,
+                index,
+                obj: alloc(),
+                listed: AtomicBool::new(false),
+                path: Mutex::new(None),
+                state: RowState::new(),
+                entries: if p.widget == Widget::Dropdown {
+                    (0..p.entries())
+                        .map(|_| Entry {
+                            obj: alloc(),
+                            listed: AtomicBool::new(false),
+                            path: Mutex::new(None),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                open: AtomicBool::new(false),
+                toggle: AtomicBool::new(false),
+                dirty: AtomicBool::new(false),
+                disabled: AtomicBool::new(false),
+                unavailable: AtomicU64::new(0),
             })
             .collect();
-        let mut by_obj: Vec<(usize, usize)> =
-            rows.iter().enumerate().map(|(i, r)| (r.obj, i)).collect();
-        by_obj.sort_unstable();
+        let mut by_obj: Vec<(usize, usize, Part)> = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            by_obj.push((r.obj, i, Part::Own));
+            by_obj.extend(
+                r.entries
+                    .iter()
+                    .enumerate()
+                    .map(|(n, e)| (e.obj, i, Part::Entry(n))),
+            );
+        }
+        by_obj.sort_unstable_by_key(|&(o, _, _)| o);
         let mut keys = vec![joaat(plan::TAB_HEADING)];
         keys.extend(Section::ALL.map(Section::key));
         for r in &rows {
             keys.push(r.plan.label);
             keys.push(r.plan.about);
-            if r.plan.widget == Widget::Stepper {
-                keys.extend((0..r.plan.entries() as u32).map(|n| r.plan.values + n));
+            if kinds.disabled_rows && !r.plan.needs.is_empty() {
+                keys.push(r.plan.reason);
+            }
+            match r.plan.widget {
+                Widget::Stepper => {
+                    keys.extend((0..r.plan.entries() as u32).map(|n| r.plan.values + n))
+                }
+                Widget::Dropdown => {
+                    keys.extend((0..r.plan.entries() as u32).map(|n| r.plan.values + n));
+                    keys.extend((0..r.plan.entries()).map(|n| r.plan.head_key(n)));
+                }
+                _ => {}
             }
         }
         let texts = Texts::new(keys);
@@ -221,11 +296,15 @@ impl Menu {
         }
         for r in &rows {
             texts.set(r.plan.label, text::intern(&rows::label_text(&r.plan)));
+            if kinds.disabled_rows && !r.plan.needs.is_empty() {
+                texts.set(r.plan.reason, text::intern(&rows::reason_text(&r.plan)));
+            }
         }
         let menu = Menu {
             t,
             base,
             rows,
+            kinds,
             by_obj,
             texts,
             tab: joaat(plan::TAB),
@@ -240,9 +319,69 @@ impl Menu {
         Ok(menu)
     }
 
-    fn row_at(&self, obj: usize) -> Option<&Row> {
-        let i = self.by_obj.binary_search_by_key(&obj, |&(o, _)| o).ok()?;
-        Some(&self.rows[self.by_obj[i].1])
+    /// The row an object of ours is of, and which of its objects it is.
+    fn part_at(&self, obj: usize) -> Option<(&Row, Part)> {
+        let i = self
+            .by_obj
+            .binary_search_by_key(&obj, |&(o, _, _)| o)
+            .ok()?;
+        let (_, row, part) = self.by_obj[i];
+        Some((&self.rows[row], part))
+    }
+
+    /// The object of `part` of row `r`, its address, and whether the
+    /// title lists it.
+    fn part_obj(&self, r: &Row, part: Part) -> Option<(Obj, usize)> {
+        let at = match part {
+            Part::Own => r.obj,
+            Part::Entry(n) => r.entries.get(n)?.obj,
+        };
+        let l = &self.t.layout;
+        // SAFETY: ours, 16-aligned, at least this size, for the process (leaked).
+        Some((
+            unsafe { Obj::new(at, l.row_size_switch.max(l.row_size_number)) },
+            at,
+        ))
+    }
+
+    /// The binding path slot 9 last gave `part` of row `r`.
+    fn part_path(r: &Row, part: Part) -> &Mutex<Option<Vec<u64>>> {
+        match part {
+            Part::Entry(n) if n < r.entries.len() => &r.entries[n].path,
+            _ => &r.path,
+        }
+    }
+
+    /// The state the object `part` of row `r` is in: a row of no use is
+    /// disabled (1); a list's entry is hidden (2) while the list is closed,
+    /// disabled where the menus leave it out.
+    fn state_of(&self, r: &Row, part: Part) -> u8 {
+        match part {
+            Part::Own => u8::from(r.disabled.load(Ordering::Acquire)),
+            Part::Entry(n) => rows::entry_state(
+                r.open.load(Ordering::Acquire),
+                r.disabled.load(Ordering::Acquire),
+                r.unavailable.load(Ordering::Acquire) >> n & 1 == 1,
+            ),
+        }
+    }
+
+    /// Whether row `r` is of use, by the options' numbers in `listings`
+    /// (always, while rows cannot be shown disabled).
+    fn of_use(&self, r: &Row, listings: &[Listing]) -> bool {
+        !self.kinds.disabled_rows
+            || plan::of_use(r.plan.needs, |key| {
+                listings
+                    .iter()
+                    .find(|l| l.def.key == key)
+                    .and_then(|l| l.value)
+            })
+    }
+
+    /// What a list's rows show for option `l`: the entry it holds (its
+    /// first row's label) and its entries' radios.
+    fn list_entry(&self, r: &Row, l: &Listing) -> usize {
+        rows::entry_of(&r.plan, r.state.current(&r.plan, l))
     }
 
     fn is_off(&self) -> bool {
@@ -275,13 +414,35 @@ impl Menu {
             };
             self.texts
                 .set(r.plan.about, text::intern(&rows::about_text(&r.plan, l)));
-            if r.plan.widget == Widget::Stepper {
-                for n in 0..r.plan.entries() {
-                    self.texts.set(
-                        r.plan.values + n as u32,
-                        text::intern(&rows::entry_text(l, n)),
-                    );
+            match r.plan.widget {
+                Widget::Stepper => {
+                    for n in 0..r.plan.entries() {
+                        self.texts.set(
+                            r.plan.values + n as u32,
+                            text::intern(&rows::entry_text(l, n)),
+                        );
+                    }
                 }
+                Widget::Dropdown => {
+                    for n in 0..r.plan.entries() {
+                        self.texts.set(
+                            r.plan.values + n as u32,
+                            text::intern(&rows::listed_text(&r.plan, l, n)),
+                        );
+                        self.texts.set(
+                            r.plan.head_key(n),
+                            text::intern(&rows::head_text(&r.plan, l, n)),
+                        );
+                    }
+                    // Entry 0 is `default`, entry `i + 1` choice `i`.
+                    let mask = l
+                        .hidden
+                        .iter()
+                        .filter(|&&i| i + 1 < 64)
+                        .fold(0u64, |m, &i| m | 1 << (i + 1));
+                    r.unavailable.store(mask, Ordering::Release);
+                }
+                _ => {}
             }
         }
     }
@@ -412,66 +573,146 @@ impl Menu {
                 ));
             }
             for (r, listing) in mine {
-                // Taken by exchange: an object is appended once, whichever
-                // thread finishes a build.
-                if r.listed
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    self.once(3, || {
-                        format!(
-                            "the row of {} is still listed from an earlier build: not listed again",
-                            r.plan.def.key
-                        )
-                    });
-                    continue;
-                }
-                let (Some(mut cap), Some(count)) = (peek::<u32>(s), peek::<u32>(s + 4)) else {
-                    r.listed.store(false, Ordering::Release);
-                    return self.turn_off("a section's rows cannot be read");
-                };
-                if count > cap || cap > MOST_ROWS {
-                    r.listed.store(false, Ordering::Release);
-                    return self.turn_off(&format!("a section's rows read as {count} of {cap}"));
-                }
-                if count == cap {
-                    // The title's own growth: half again, at least one.
-                    let want = cap + (cap / 2).max(1);
-                    // SAFETY: the title's array growth, compared with the
-                    // table, on the section's `{capacity, count, rows}`, as
-                    // the title's row append calls it on this thread.
+                // A list is built closed; whether the option is of use, as
+                // the settings say now.
+                r.open.store(false, Ordering::Release);
+                r.toggle.store(false, Ordering::Release);
+                r.disabled
+                    .store(!self.of_use(r, &listings), Ordering::Release);
+                let parts = std::iter::once(Part::Own).chain((0..r.entries.len()).map(Part::Entry));
+                for part in parts {
+                    let flag = match part {
+                        Part::Own => &r.listed,
+                        Part::Entry(n) => &r.entries[n].listed,
+                    };
+                    // Taken by exchange: an object is appended once,
+                    // whichever thread finishes a build.
+                    if flag
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        self.once(3, || {
+                            format!(
+                                "the row of {} is still listed from an earlier build: not listed again",
+                                r.plan.def.key
+                            )
+                        });
+                        continue;
+                    }
+                    let (Some(mut cap), Some(count)) = (peek::<u32>(s), peek::<u32>(s + 4)) else {
+                        flag.store(false, Ordering::Release);
+                        return self.turn_off("a section's rows cannot be read");
+                    };
+                    if count > cap || cap > MOST_ROWS {
+                        flag.store(false, Ordering::Release);
+                        return self
+                            .turn_off(&format!("a section's rows read as {count} of {cap}"));
+                    }
+                    if count == cap {
+                        // The title's own growth: half again, at least one.
+                        let want = cap + (cap / 2).max(1);
+                        // SAFETY: the title's array growth, compared with
+                        // the table, on the section's `{capacity, count,
+                        // rows}`, as the title's row append calls it on
+                        // this thread.
+                        unsafe {
+                            let grow: extern "system" fn(usize, u32) =
+                                std::mem::transmute(self.base + self.t.array_grow.rva);
+                            grow(s, want);
+                        }
+                        cap = peek::<u32>(s).unwrap_or(0);
+                        if cap < want {
+                            flag.store(false, Ordering::Release);
+                            return self.turn_off("a section's rows did not grow");
+                        }
+                    }
+                    let Some(items) = peek::<usize>(s + 8).filter(|&p| plausible(p)) else {
+                        flag.store(false, Ordering::Release);
+                        return self.turn_off("a section has no rows array");
+                    };
+                    let Some((obj, at)) = self.part_obj(r, part) else {
+                        continue;
+                    };
+                    self.lay_out(r, part, obj, listing);
+                    *Self::part_path(r, part)
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = None;
+                    // SAFETY: the section's rows array was read above with
+                    // room for one more (`count < cap`), 8-aligned
+                    // (`plausible`); its count follows, as the title's own
+                    // append writes them, on this thread.
                     unsafe {
-                        let grow: extern "system" fn(usize, u32) =
-                            std::mem::transmute(self.base + self.t.array_grow.rva);
-                        grow(s, want);
+                        poke64(items + 8 * count as usize, at as u64);
+                        poke32(s + 4, count + 1);
                     }
-                    cap = peek::<u32>(s).unwrap_or(0);
-                    if cap < want {
-                        r.listed.store(false, Ordering::Release);
-                        return self.turn_off("a section's rows did not grow");
+                    if part == Part::Own {
+                        listed += 1;
                     }
                 }
-                let Some(items) = peek::<usize>(s + 8).filter(|&p| plausible(p)) else {
-                    r.listed.store(false, Ordering::Release);
-                    return self.turn_off("a section has no rows array");
-                };
-                let shown = r.state.current(&r.plan, listing);
-                let obj = self.obj(r);
-                rows::init(obj, l, &self.t.keys, &r.plan, self.vtables_of(r.class));
-                rows::write_numbers(obj, l, r.class, shown);
-                *r.path.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                // SAFETY: the section's rows array was read above with room
-                // for one more (`count < cap`), 8-aligned (`plausible`); its
-                // count follows, as the title's own append writes them, on
-                // this thread.
-                unsafe {
-                    poke64(items + 8 * count as usize, r.obj as u64);
-                    poke32(s + 4, count + 1);
-                }
-                listed += 1;
             }
         }
-        println!("native menu    the VODKA tab built: {listed} rows");
+        let lists = self
+            .rows
+            .iter()
+            .filter(|r| !r.entries.is_empty() && r.listed.load(Ordering::Acquire))
+            .count();
+        let disabled = self
+            .rows
+            .iter()
+            .filter(|r| r.listed.load(Ordering::Acquire) && r.disabled.load(Ordering::Acquire))
+            .count();
+        println!(
+            "native menu    the VODKA tab built: {listed} rows ({lists} lists, {disabled} disabled while of no use)"
+        );
+    }
+
+    /// Object `part` of row `r` as a build lists it: its start, state and
+    /// numbers for option `l`.
+    fn lay_out(&self, r: &Row, part: Part, obj: Obj, l: &Listing) {
+        let lay = &self.t.layout;
+        let state = self.state_of(r, part);
+        if r.plan.widget != Widget::Dropdown {
+            rows::init(obj, lay, &self.t.keys, &r.plan, self.vtables_of(r.class));
+            self.set_disabled_fields(obj, &r.plan, state);
+            rows::write_numbers(obj, lay, r.class, r.state.current(&r.plan, l));
+            return;
+        }
+        let d = &self.t.dropdown;
+        let entry = self.list_entry(r, l);
+        let (name, priority, on) = match part {
+            Part::Own => (r.plan.head_key(entry), r.plan.priority, false),
+            Part::Entry(n) => (
+                r.plan.values + n as u32,
+                r.plan.priority - 1 - n as u32,
+                n == entry,
+            ),
+        };
+        rows::init_listed(
+            obj,
+            lay,
+            &self.t.keys,
+            &r.plan,
+            self.vtables_of(Class::Switch),
+            d.radio_toggle,
+            name,
+            priority,
+            state,
+        );
+        if part == Part::Own {
+            self.set_disabled_fields(obj, &r.plan, state);
+        }
+        rows::write_numbers(obj, lay, Class::Switch, rows::radio(on));
+    }
+
+    /// A row's state and `Enabled` bytes, and the key of why it is
+    /// disabled (where rows can be shown disabled).
+    fn set_disabled_fields(&self, obj: Obj, row: &plan::Row, state: u8) {
+        let lay = &self.t.layout;
+        obj.put8(lay.row_state, state);
+        obj.put8(lay.row_enabled, u8::from(state != 1));
+        if self.kinds.disabled_rows && !row.needs.is_empty() {
+            obj.put32(self.t.disabled_rows.row_reason, row.reason);
+        }
     }
 
     /// The rows a build of the tab leaves out (the options a variable fixes
@@ -516,27 +757,57 @@ impl Menu {
     /// into the menu's copies of the block; rows whose value changed
     /// elsewhere (F10, the file, a refused change) show it. A row whose
     /// player's change the apply thread has not given yet keeps showing that
-    /// change (the apply thread's answer moves the revision again).
-    fn update(&self, presenter: usize) {
+    /// change (the apply thread's answer moves the revision again). A row
+    /// whose option became of use or of no use shows it (only its `Enabled`
+    /// changes: the list's items stay). Lists open and close
+    /// ([`Menu::lists`]); true when the list of items is to be laid out
+    /// again (the title's update does that, [`Menu::window_step`] after it).
+    fn update(&self, presenter: usize) -> bool {
         if self.is_off() {
-            return;
+            return false;
         }
         self.keep_copies(presenter);
-        let now = revision();
-        if self.seen.load(Ordering::Acquire) == now || self.presenter() != Some(presenter) {
-            return;
+        if self.presenter() != Some(presenter) {
+            return false;
         }
-        self.seen.store(now, Ordering::Release);
-        let listings = larp_hle::settings::listed();
-        self.refresh_texts(&listings);
+        let now = revision();
+        if self.seen.load(Ordering::Acquire) != now {
+            self.seen.store(now, Ordering::Release);
+            self.show_values(&larp_hle::settings::listed());
+        }
+        self.lists(presenter)
+    }
+
+    fn show_values(&self, listings: &[Listing]) {
+        self.refresh_texts(listings);
         for r in self
             .rows
             .iter()
-            .filter(|r| r.listed.load(Ordering::Acquire) && !r.state.pending())
+            .filter(|r| r.listed.load(Ordering::Acquire))
         {
             let Some(l) = listings.iter().find(|l| l.def.key == r.plan.def.key) else {
                 continue;
             };
+            let disabled = !self.of_use(r, listings);
+            if r.disabled.swap(disabled, Ordering::AcqRel) != disabled {
+                println!(
+                    "native menu    {}: {}",
+                    r.plan.def.key,
+                    if disabled {
+                        "disabled (of no use now)"
+                    } else {
+                        "enabled again"
+                    }
+                );
+                self.show_state(r, Part::Own);
+            }
+            if r.state.pending() {
+                continue;
+            }
+            if r.plan.widget == Widget::Dropdown {
+                self.push_list(r, self.list_entry(r, l));
+                continue;
+            }
             let shown = r.state.current(&r.plan, l);
             // By the row's bytes: a float row's f32 is never the f64 it came from.
             let held = rows::read_value(self.obj(r), &self.t.layout, r.class);
@@ -544,6 +815,201 @@ impl Menu {
                 self.push(r, shown);
             }
         }
+    }
+
+    /// The object `part` of row `r` in the state it is to be in: its state
+    /// byte, and its `Enabled` pushed where it changed.
+    fn show_state(&self, r: &Row, part: Part) {
+        let Some((obj, at)) = self.part_obj(r, part) else {
+            return;
+        };
+        let lay = &self.t.layout;
+        let state = self.state_of(r, part);
+        obj.put8(lay.row_state, state);
+        self.push_field(
+            r,
+            part,
+            at + lay.row_enabled,
+            self.t.keys.enabled,
+            Bits::U8(u8::from(state != 1)),
+        );
+    }
+
+    /// The lists at the open menu's update: a press on a list's first row
+    /// opens or closes it; a list closes when its option became of no use
+    /// or the focus went to a row above it (nothing above the focus moves:
+    /// the title keeps the focus by its place in the list, not by its row).
+    /// An entry picked shows on the list's rows. True when a list opened or
+    /// closed: its entry rows came or went, and the title is asked to lay
+    /// the list out again (its own flag, which its update then reads).
+    fn lists(&self, presenter: usize) -> bool {
+        if !self.kinds.dropdowns {
+            return false;
+        }
+        let lists = || {
+            self.rows
+                .iter()
+                .filter(|r| !r.entries.is_empty() && r.listed.load(Ordering::Acquire))
+        };
+        for r in lists().filter(|r| r.dirty.swap(false, Ordering::AcqRel)) {
+            if let Some(l) = larp_hle::settings::option(r.plan.def.key) {
+                self.push_list(r, self.list_entry(r, &l));
+            }
+        }
+        let focus = if lists().any(|r| r.open.load(Ordering::Acquire)) {
+            self.focused(presenter)
+        } else {
+            None
+        };
+        let mut relayout = false;
+        for r in lists() {
+            let open = r.open.load(Ordering::Acquire);
+            let mut want = open;
+            if r.toggle.swap(false, Ordering::AcqRel) {
+                want = !open;
+            }
+            if r.disabled.load(Ordering::Acquire) {
+                want = false;
+            }
+            if open && focus.is_some_and(|(i, _)| i < r.index) {
+                want = false;
+            }
+            if want == open {
+                continue;
+            }
+            r.open.store(want, Ordering::Release);
+            for n in 0..r.entries.len() {
+                if let Some((obj, _)) = self.part_obj(r, Part::Entry(n)) {
+                    let state = self.state_of(r, Part::Entry(n));
+                    obj.put8(self.t.layout.row_state, state);
+                    obj.put8(self.t.layout.row_enabled, u8::from(state != 1));
+                }
+            }
+            println!(
+                "native menu    {}: the list {}",
+                r.plan.def.key,
+                if want { "opened" } else { "closed" }
+            );
+            relayout = true;
+        }
+        if !relayout {
+            return false;
+        }
+        let at = presenter + self.t.layout.presenter_relayout;
+        if peek::<u8>(at).is_none() {
+            self.turn_off("the menu's layout flag cannot be read");
+            return false;
+        }
+        // SAFETY: a byte of the open menu's presenter (the table's offset,
+        // compared with the code that reads it), just read; the title's own
+        // request for a layout writes the same byte so.
+        unsafe { std::sync::atomic::AtomicU8::from_ptr(at as *mut u8) }.store(1, Ordering::Release);
+        true
+    }
+
+    /// The row of ours the open menu's focus is on, and which of its
+    /// objects (the title's own lookup of the focused item).
+    fn focused(&self, presenter: usize) -> Option<(usize, Part)> {
+        let lay = &self.t.layout;
+        let index = peek::<u32>(presenter + lay.presenter_focus)?;
+        let (mut row, mut section, mut out) = (0usize, 0usize, 0i32);
+        // SAFETY: the title's focused-row lookup (compared with the table),
+        // on the open menu's builder with the menu's own focus, as the
+        // title's recount and radio press call it; the outs are ours.
+        let found = unsafe {
+            let f: extern "system" fn(usize, u32, *mut usize, *mut usize, *mut i32) -> u8 =
+                std::mem::transmute(self.base + self.t.dropdown.focused_row.rva);
+            f(
+                presenter + lay.presenter_builder,
+                index,
+                &mut row,
+                &mut section,
+                &mut out,
+            )
+        };
+        if found == 0 {
+            return None;
+        }
+        let (r, part) = self.part_at(row)?;
+        Some((r.index, part))
+    }
+
+    /// A press on a radio row of our tab: on a list's first row it asks the
+    /// list to open or close; on an entry row it picks that entry (given to
+    /// the settings by the apply thread, shown at the next update). A row
+    /// disabled, or any other row, takes the press and does nothing.
+    fn press(&self, presenter: usize) {
+        if self.is_off() {
+            return;
+        }
+        let Some((i, part)) = self.focused(presenter) else {
+            return;
+        };
+        let r = &self.rows[i];
+        if r.plan.widget != Widget::Dropdown || self.state_of(r, part) != 0 {
+            return;
+        }
+        match part {
+            Part::Own => r.toggle.store(true, Ordering::Release),
+            Part::Entry(n) => {
+                let (_, queue) = r.state.choose(&r.plan, n.checked_sub(1));
+                if queue && !apply::queue(r.index) {
+                    apply::give_up(&r.state);
+                }
+                r.dirty.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// After the title's update laid the list out again for a list of ours:
+    /// where its window starts at the first item and does not end where the
+    /// list's items do, the title kept the window it had (its recount moves
+    /// a window only where the focus needs it), so items that came are not
+    /// made and items that went are still drawn. The window is set again as
+    /// the recount itself sets one that moves: the items freed (as the
+    /// menu's close frees them where the list shrank), the count, the
+    /// window from the first item, the UI told.
+    fn window_step(&self, presenter: usize) {
+        let d = &self.t.dropdown;
+        let list = presenter + self.t.layout.presenter_builder;
+        let (Some(first), Some(end), Some(count), Some(flag)) = (
+            peek::<u32>(list + d.list_first),
+            peek::<u32>(list + d.list_end),
+            peek::<u32>(list + d.list_count),
+            peek::<u8>(presenter + self.t.layout.presenter_relayout),
+        ) else {
+            return;
+        };
+        let Some(reset) = rows::window_to_set(first, end, count, flag, d.window_items) else {
+            return;
+        };
+        // SAFETY: the list functions the title's recount calls in this
+        // order on this list (compared with the table), on the thread of the
+        // open menu's update that just laid it out.
+        unsafe {
+            let free: extern "system" fn(usize) = std::mem::transmute(
+                self.base
+                    + if reset {
+                        d.reset_realized.rva
+                    } else {
+                        d.free_realized.rva
+                    },
+            );
+            let set_count: extern "system" fn(usize, u32) =
+                std::mem::transmute(self.base + d.list_set_count.rva);
+            let window: extern "system" fn(usize, u32, u32, u8, u32) =
+                std::mem::transmute(self.base + d.list_window.rva);
+            let notify: extern "system" fn(usize) =
+                std::mem::transmute(self.base + d.list_notify.rva);
+            free(list);
+            set_count(list, count);
+            window(list, 0, d.window_items, 0, 0);
+            notify(list);
+        }
+        println!(
+            "native menu    the list's window set again: {count} items (it ended at {end}{})",
+            if reset { "; its items freed" } else { "" }
+        );
     }
 
     /// The fields changes of ours made current (on the native rows, in F10,
@@ -609,6 +1075,11 @@ impl Menu {
     /// written straight into it while it has no path or the binding system
     /// is not there (the push would then write nothing).
     fn push(&self, r: &Row, s: rows::Shown) {
+        if r.plan.widget == Widget::Dropdown {
+            // At the next update, from the title's thread that runs it.
+            r.dirty.store(true, Ordering::Release);
+            return;
+        }
         let l = &self.t.layout;
         let path = r.path.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let bindings = peek::<usize>(self.base + self.t.bind_system).unwrap_or(0);
@@ -648,35 +1119,100 @@ impl Menu {
         }
     }
 
-    /// Pushes the row's `Enabled` and `CanRestoreDefault` as the title's
-    /// slot 9 does first (always enabled; `CanRestoreDefault` 0). So on our
-    /// tab the title's RESTORE DEFAULT prompt is dim and its key does
-    /// nothing (live check of 2026-12-13: Space on a VODKA row, no line, the
-    /// row and the file unchanged); the restore detours below are not
-    /// reached there. Lighting the prompt is future work.
-    fn push_flags(&self, r: &Row) {
+    /// Pushes `v` into field `field` of object `part` of row `r` through the
+    /// title's push of its width with the binding path slot 9 gave that
+    /// object, which also tells the bound widgets; written straight into it
+    /// while it has no path or the binding system is not there.
+    fn push_field(&self, r: &Row, part: Part, field: usize, member: u32, v: Bits) {
         let l = &self.t.layout;
-        let path = r.path.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let path = Self::part_path(r, part)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let bindings = peek::<usize>(self.base + self.t.bind_system).unwrap_or(0);
+        let Some((obj, at)) = self.part_obj(r, part) else {
+            return;
+        };
         let (Some(mut path), true) = (path, bindings != 0) else {
-            let obj = self.obj(r);
-            obj.put8(l.row_enabled, 1);
-            obj.put8(l.row_can_restore, 0);
+            match v {
+                Bits::U8(b) => obj.put8(field - at, b),
+                Bits::U32(b) => obj.put32(field - at, b),
+            }
             return;
         };
         path[0] = path.as_ptr() as u64 + l.path_elements as u64;
-        let at = path.as_mut_ptr() as usize;
-        for (off, member, v) in [
-            (l.row_can_restore, self.t.keys.can_restore, 0u8),
-            (l.row_enabled, self.t.keys.enabled, 1),
-        ] {
-            // SAFETY: as in `push`, with the u8 push.
-            unsafe {
-                let f: extern "system" fn(usize, u8, usize, u32) =
-                    std::mem::transmute(self.base + self.t.push_u8.rva);
-                f(r.obj + off, v, at, member);
+        let p = path.as_mut_ptr() as usize;
+        // SAFETY: the title's push of the field's width (compared with the
+        // table), on the UI side where it pushes its own rows' values, with
+        // a field of our row object and a binding path of ours laid out as
+        // the title's (checked in `row_notify`; the push appends the member
+        // to it and takes it off again).
+        unsafe {
+            match v {
+                Bits::U8(b) => {
+                    let f: extern "system" fn(usize, u8, usize, u32) =
+                        std::mem::transmute(self.base + self.t.push_u8.rva);
+                    f(field, b, p, member);
+                }
+                Bits::U32(b) => {
+                    let f: extern "system" fn(usize, u32, usize, u32) =
+                        std::mem::transmute(self.base + self.t.push_u32.rva);
+                    f(field, b, p, member);
+                }
             }
         }
+    }
+
+    /// A list's rows show `entry`: its first row's label names it, the
+    /// entry rows' radios mark it.
+    fn push_list(&self, r: &Row, entry: usize) {
+        let l = &self.t.layout;
+        let k = &self.t.keys;
+        self.push_field(
+            r,
+            Part::Own,
+            r.obj + l.row_name,
+            self.t.dropdown.name,
+            Bits::U32(r.plan.head_key(entry)),
+        );
+        for (n, e) in r.entries.iter().enumerate() {
+            self.push_field(
+                r,
+                Part::Entry(n),
+                e.obj + l.row_value,
+                k.value,
+                Bits::U8(u8::from(n == entry)),
+            );
+        }
+    }
+
+    /// Pushes the `Enabled` and `CanRestoreDefault` of object `part` of row
+    /// `r` as the title's slot 9 does first (`Enabled` while its state is
+    /// not 1; `CanRestoreDefault` 0). So on our tab the title's RESTORE
+    /// DEFAULT prompt is dim and its key does nothing (live check of
+    /// 2026-12-13: Space on a VODKA row, no line, the row and the file
+    /// unchanged); the restore detours below are not reached there.
+    /// Lighting the prompt is future work.
+    fn push_flags(&self, r: &Row, part: Part) {
+        let Some((obj, at)) = self.part_obj(r, part) else {
+            return;
+        };
+        let l = &self.t.layout;
+        let enabled = u8::from(obj.get8(l.row_state) != 1);
+        self.push_field(
+            r,
+            part,
+            at + l.row_can_restore,
+            self.t.keys.can_restore,
+            Bits::U8(0),
+        );
+        self.push_field(
+            r,
+            part,
+            at + l.row_enabled,
+            self.t.keys.enabled,
+            Bits::U8(enabled),
+        );
     }
 
     /// Whether `path` is a binding path laid out as the title's: its data
@@ -730,8 +1266,8 @@ impl Menu {
         let l = &self.t.layout;
         let found = peek::<u32>(presenter + l.presenter_focus)
             .and_then(|focus| focused_row(l, presenter + l.presenter_builder, focus));
-        match found.and_then(|row| self.row_at(row)) {
-            Some(r) if r.listed.load(Ordering::Acquire) => {
+        match found.and_then(|row| self.part_at(row)) {
+            Some((r, Part::Own)) if r.listed.load(Ordering::Acquire) => {
                 let (shown, queue) = r.state.choose(&r.plan, None);
                 self.choose(r, shown, queue);
             }
@@ -796,62 +1332,24 @@ fn focused_row(l: &larp_game::hooks::MenuLayout, builder: usize, focus: u32) -> 
 }
 
 // ---------------------------------------------------------------- detours
-//
-// Each runs our part under `GUARD` (`crate::guard`: a panic gives the
-// answer named at the call and leaves the title's menu to the title for the
-// rest of the run) and calls the title's function itself, outside it,
-// exactly once, before or after our part as before.
-
-/// Who answers a RESTORE prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Route {
-    /// The title's own: no tab of ours, or not ours shown.
-    Theirs,
-    /// Ours: our tab is shown.
-    Ours,
-    /// Neither: the shown tab cannot be read (the title's restore could
-    /// reach rows of ours).
-    Nothing,
-}
-
-/// The route by whether our tab is shown (`None`: no native menu;
-/// `Some(None)`: the shown tab not readable).
-fn route(our_tab: Option<Option<bool>>) -> Route {
-    match our_tab {
-        None | Some(Some(false)) => Route::Theirs,
-        Some(Some(true)) => Route::Ours,
-        Some(None) => Route::Nothing,
-    }
-}
-
-/// The route of a prompt or press at `presenter`, decided also while the
-/// guard is off (our tab may still be shown after a panic); a panic in the
-/// decision gives `Nothing`.
-fn route_at(entry: &str, presenter: usize) -> Route {
-    GUARD.always(entry, Route::Nothing, || {
-        route(MENU.get().map(|m| m.our_tab_shown(presenter)))
-    })
-}
 
 /// In place of the text lookup: the title's, then ours for a key of ours it
-/// has none for (fallback: the title's answer).
+/// has none for.
 pub(crate) extern "system" fn text_resolve(ctx: usize, hash: u32, flag: usize) -> *const u8 {
     // SAFETY: the function as it was, with its own arguments.
     let original: extern "system" fn(usize, u32, usize) -> *const u8 =
         unsafe { std::mem::transmute(TEXT_RESOLVE.load(Ordering::Acquire)) };
     let found = original(ctx, hash, flag);
-    GUARD.run("the text lookup", found, || {
-        let Some(m) = MENU.get() else { return found };
-        let (answer, theirs) = m
-            .texts
-            .answer(found, (m.base + m.t.text_missing) as *const u8, hash);
-        if theirs {
-            tracing::warn!(
-                "native menu: the title has a text of its own for key {hash:#010x}: its text is shown there, not ours"
-            );
-        }
-        answer
-    })
+    let Some(m) = MENU.get() else { return found };
+    let (answer, theirs) = m
+        .texts
+        .answer(found, (m.base + m.t.text_missing) as *const u8, hash);
+    if theirs {
+        tracing::warn!(
+            "native menu: the title has a text of its own for key {hash:#010x}: its text is shown there, not ours"
+        );
+    }
+    answer
 }
 
 /// In place of the tab list build: the title's tabs, then ours; the title's
@@ -861,25 +1359,24 @@ pub(crate) extern "system" fn tab_list_build(presenter: usize) {
     let original: extern "system" fn(usize) =
         unsafe { std::mem::transmute(TAB_LIST_BUILD.load(Ordering::Acquire)) };
     original(presenter);
-    GUARD.run("the tab list build", (), || {
-        let Some(m) = MENU.get() else { return };
-        // The copy the menu made at its open, as it holds it (its working
-        // copy is made from it).
-        let mut copy = vec![0u8; BLOCK_SIZE];
-        let read = m.presenter() == Some(presenter)
-            && crate::image::read_into(presenter + m.t.layout.presenter_at_open, &mut copy);
-        larp_hle::settings::title_menu_opened(read.then_some(copy.as_slice()));
-        m.add_tab(presenter);
-    });
+    let Some(m) = MENU.get() else {
+        larp_hle::settings::title_menu_opened(None);
+        return;
+    };
+    // The copy the menu made at its open, as it holds it (its working copy
+    // is made from it).
+    let mut copy = vec![0u8; BLOCK_SIZE];
+    let read = m.presenter() == Some(presenter)
+        && crate::image::read_into(presenter + m.t.layout.presenter_at_open, &mut copy);
+    larp_hle::settings::title_menu_opened(read.then_some(copy.as_slice()));
+    m.add_tab(presenter);
 }
 
 /// In place of the sections finish: our rows first, if the tab is ours.
 pub(crate) extern "system" fn sections_finish(builder: usize, count: usize) -> u32 {
-    GUARD.run("the sections finish", (), || {
-        if let Some(m) = MENU.get() {
-            m.append(builder);
-        }
-    });
+    if let Some(m) = MENU.get() {
+        m.append(builder);
+    }
     // SAFETY: the function as it was, with its own arguments.
     let original: extern "system" fn(usize, usize) -> u32 =
         unsafe { std::mem::transmute(SECTIONS_FINISH.load(Ordering::Acquire)) };
@@ -888,38 +1385,57 @@ pub(crate) extern "system" fn sections_finish(builder: usize, count: usize) -> u
 
 /// In place of the open menu's update: values changed elsewhere first.
 pub(crate) extern "system" fn presenter_update(presenter: usize) {
-    GUARD.run("the presenter's update", (), || {
-        if let Some(m) = MENU.get() {
-            m.update(presenter);
-        }
-    });
+    let m = MENU.get();
+    let relayout = m.is_some_and(|m| m.update(presenter));
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) =
         unsafe { std::mem::transmute(PRESENTER_UPDATE.load(Ordering::Acquire)) };
+    original(presenter);
+    if let Some(m) = m
+        && relayout
+    {
+        m.window_step(presenter);
+    }
+}
+
+/// In place of the radio press: on our tab a list's (`Menu::press`), and
+/// never the title's, whose visit of the focused row's section would write
+/// into rows of ours (a byte at +0x50 of every row of its category); the
+/// title's own elsewhere; where the shown tab cannot be read, nothing.
+pub(crate) extern "system" fn radio_action(presenter: usize) {
+    if let Some(m) = MENU.get()
+        && m.kinds.dropdowns
+    {
+        match m.our_tab_shown(presenter) {
+            Some(false) => {}
+            Some(true) => return m.press(presenter),
+            None => return,
+        }
+    }
+    // SAFETY: the function as it was, with its argument.
+    let original: extern "system" fn(usize) =
+        unsafe { std::mem::transmute(RADIO_ACTION.load(Ordering::Acquire)) };
     original(presenter);
 }
 
 /// In place of RESTORE DEFAULT: a guard that keeps the title's restore from
 /// ever touching a row of ours (it would restore the row's setting node,
 /// which is zeroed on our rows: a fault). On our tab, its focused row to
-/// `default` (nothing after a panic); the title's own elsewhere; where the
-/// shown tab cannot be read, nothing. Not reached on our tab today: the
-/// prompt is dim there and its key does nothing (`push_flags`).
+/// `default`; the title's own elsewhere; where the shown tab cannot be read,
+/// nothing. Not reached on our tab today: the prompt is dim there and its
+/// key does nothing (`push_flags`).
 pub(crate) extern "system" fn restore_default(presenter: usize) {
-    match route_at("RESTORE DEFAULT", presenter) {
-        Route::Ours => GUARD.run("RESTORE DEFAULT", (), || {
-            if let Some(m) = MENU.get() {
-                m.restore_focused(presenter);
-            }
-        }),
-        Route::Nothing => {}
-        Route::Theirs => {
-            // SAFETY: the function as it was, with its argument.
-            let original: extern "system" fn(usize) =
-                unsafe { std::mem::transmute(RESTORE_DEFAULT.load(Ordering::Acquire)) };
-            original(presenter);
+    if let Some(m) = MENU.get() {
+        match m.our_tab_shown(presenter) {
+            Some(false) => {}
+            Some(true) => return m.restore_focused(presenter),
+            None => return,
         }
     }
+    // SAFETY: the function as it was, with its argument.
+    let original: extern "system" fn(usize) =
+        unsafe { std::mem::transmute(RESTORE_DEFAULT.load(Ordering::Acquire)) };
+    original(presenter);
 }
 
 /// In place of RESTORE ALL: the same guard as [`restore_default`]. On our
@@ -927,38 +1443,38 @@ pub(crate) extern "system" fn restore_default(presenter: usize) {
 /// shown tab cannot be read, nothing. Its prompt is drawn dim on our tab
 /// too; whether its key reaches this there was not checked in the game.
 pub(crate) extern "system" fn restore_all(presenter: usize) {
-    match route_at("RESTORE ALL", presenter) {
-        Route::Ours => GUARD.run("RESTORE ALL", (), || {
-            if let Some(m) = MENU.get() {
-                m.restore_every();
-            }
-        }),
-        Route::Nothing => {}
-        Route::Theirs => {
-            // SAFETY: the function as it was, with its argument.
-            let original: extern "system" fn(usize) =
-                unsafe { std::mem::transmute(RESTORE_ALL.load(Ordering::Acquire)) };
-            original(presenter);
+    if let Some(m) = MENU.get() {
+        match m.our_tab_shown(presenter) {
+            Some(false) => {}
+            Some(true) => return m.restore_every(),
+            None => return,
         }
     }
+    // SAFETY: the function as it was, with its argument.
+    let original: extern "system" fn(usize) =
+        unsafe { std::mem::transmute(RESTORE_ALL.load(Ordering::Acquire)) };
+    original(presenter);
 }
 
 // ---------------------------------------------------------------- row slots
 //
 // The title calls these through the vtable copies of our row objects only:
-// `row` is one of them (looked up, never trusted). Each runs under `GUARD`;
-// what one returns to the title is worked out outside it, as before.
+// `row` is one of them (looked up, never trusted).
 
 /// Slot 0 of the class and of the sub-objects: the title releases the row
 /// (at every build of the tab and at the menu's close). Ours is kept for
 /// the next build: nothing goes to the title's row pool.
 fn release(row: usize) {
-    GUARD.run("a row's release", (), || {
-        if let Some(r) = MENU.get().and_then(|m| m.row_at(row)) {
-            *r.path.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            r.listed.store(false, Ordering::Release);
-        }
-    });
+    let Some((r, part)) = MENU.get().and_then(|m| m.part_at(row)) else {
+        return;
+    };
+    *Menu::part_path(r, part)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    match part {
+        Part::Own => r.listed.store(false, Ordering::Release),
+        Part::Entry(n) => r.entries[n].listed.store(false, Ordering::Release),
+    }
 }
 
 extern "system" fn row_release(row: usize, _flag: u32) -> usize {
@@ -984,89 +1500,128 @@ extern "system" fn listener_release(listener: usize, _flag: u32) -> usize {
 }
 
 /// Slot 7: the row's numbers from the setting, without telling the widgets
-/// (fallback: the numbers stay as they are).
+/// (a list's rows: their radios).
 extern "system" fn row_refresh(row: usize) {
-    GUARD.run("a row's refresh", (), || {
-        let Some(m) = MENU.get() else { return };
-        let Some(r) = m.row_at(row) else { return };
-        let Some(l) = larp_hle::settings::option(r.plan.def.key) else {
-            return;
-        };
-        rows::write_numbers(m.obj(r), &m.t.layout, r.class, r.state.current(&r.plan, &l));
-    });
+    let Some(m) = MENU.get() else { return };
+    let Some((r, part)) = m.part_at(row) else {
+        return;
+    };
+    let Some(l) = larp_hle::settings::option(r.plan.def.key) else {
+        return;
+    };
+    let Some((obj, _)) = m.part_obj(r, part) else {
+        return;
+    };
+    if r.plan.widget == Widget::Dropdown {
+        let on = part == Part::Entry(m.list_entry(r, &l));
+        rows::write_numbers(obj, &m.t.layout, Class::Switch, rows::radio(on));
+    } else {
+        rows::write_numbers(obj, &m.t.layout, r.class, r.state.current(&r.plan, &l));
+    }
 }
 
-/// Slot 8: whether the row is shown. Ours always are (a row not to be shown
-/// is not listed at all); the answer is 1 also when the guard is off.
+/// Slot 8: the row's state, as the title's rows write theirs, and whether
+/// it is shown (state not 2): disabled while the option is of no use, a
+/// list's entry rows hidden while it is closed.
 extern "system" fn row_condition(row: usize) -> u8 {
-    GUARD.run("a row's condition", 1, || {
-        if let Some(m) = MENU.get()
-            && let Some(r) = m.row_at(row)
-        {
-            let obj = m.obj(r);
-            obj.put8(m.t.layout.row_state, 0);
-            obj.put8(m.t.layout.row_enabled, 1);
-        }
-        1
-    })
+    let Some(m) = MENU.get() else { return 1 };
+    let Some((r, part)) = m.part_at(row) else {
+        return 1;
+    };
+    let state = m.state_of(r, part);
+    if let Some((obj, _)) = m.part_obj(r, part) {
+        obj.put8(m.t.layout.row_state, state);
+        obj.put8(m.t.layout.row_enabled, u8::from(state != 1));
+    }
+    u8::from(state != 2)
 }
 
 /// Slot 9: the row is realised with binding path `path`: kept for later
-/// pushes, and the row's values pushed through it (fallback: nothing
-/// pushed; the widgets show the row's fields as they are).
+/// pushes, and the row's values pushed through it.
 extern "system" fn row_notify(row: usize, path: usize) {
-    GUARD.run("a row's notice", (), || {
-        let Some(m) = MENU.get() else { return };
-        let Some(r) = m.row_at(row) else { return };
-        let Some(l) = larp_hle::settings::option(r.plan.def.key) else {
-            return;
-        };
-        let shown = r.state.current(&r.plan, &l);
-        let copy = m.path_ok(path);
-        let have = copy.is_some();
-        *r.path.lock().unwrap_or_else(|e| e.into_inner()) = copy;
-        if !have {
-            rows::write_numbers(m.obj(r), &m.t.layout, r.class, shown);
-            return;
+    let Some(m) = MENU.get() else { return };
+    let Some((r, part)) = m.part_at(row) else {
+        return;
+    };
+    let Some(l) = larp_hle::settings::option(r.plan.def.key) else {
+        return;
+    };
+    let copy = m.path_ok(path);
+    let have = copy.is_some();
+    *Menu::part_path(r, part)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = copy;
+    if r.plan.widget == Widget::Dropdown {
+        let entry = m.list_entry(r, &l);
+        if have {
+            m.push_flags(r, part);
         }
-        m.push_flags(r);
-        m.push(r, shown);
-    });
+        let lay = &m.t.layout;
+        match part {
+            Part::Own => {
+                m.push_field(
+                    r,
+                    part,
+                    r.obj + lay.row_name,
+                    m.t.dropdown.name,
+                    Bits::U32(r.plan.head_key(entry)),
+                );
+                m.push_field(r, part, r.obj + lay.row_value, m.t.keys.value, Bits::U8(0));
+            }
+            Part::Entry(n) => {
+                let at = r.entries[n].obj;
+                m.push_field(
+                    r,
+                    part,
+                    at + lay.row_value,
+                    m.t.keys.value,
+                    Bits::U8(u8::from(n == entry)),
+                );
+            }
+        }
+        return;
+    }
+    let shown = r.state.current(&r.plan, &l);
+    if !have {
+        rows::write_numbers(m.obj(r), &m.t.layout, r.class, shown);
+        return;
+    }
+    m.push_flags(r, Part::Own);
+    m.push(r, shown);
 }
 
 /// The listener's slot 1, after the title wrote the player's change into
 /// the row's `Value`: the option's choice it stands for is recorded on the
-/// row and shown, and the apply thread gives it to the settings (fallback:
-/// the change is not taken).
+/// row and shown, and the apply thread gives it to the settings. A row
+/// disabled takes no change (the title does not give one: its value is
+/// shown again); a list's rows change only by a press.
 extern "system" fn listener_changed(listener: usize, member: *const u32, _kind: u8, _at: usize) {
-    GUARD.run("a row's change", (), || {
-        let Some(m) = MENU.get() else { return };
-        let Some(r) = m.row_at(listener.wrapping_sub(m.t.layout.row_listener)) else {
-            return;
-        };
-        if m.is_off() || peek::<u32>(member as usize) != Some(m.t.keys.value) {
-            return;
+    let Some(m) = MENU.get() else { return };
+    let Some((r, part)) = m.part_at(listener.wrapping_sub(m.t.layout.row_listener)) else {
+        return;
+    };
+    if m.is_off()
+        || part != Part::Own
+        || r.plan.widget == Widget::Dropdown
+        || peek::<u32>(member as usize) != Some(m.t.keys.value)
+    {
+        return;
+    }
+    if r.disabled.load(Ordering::Acquire) {
+        if let Some(l) = larp_hle::settings::option(r.plan.def.key) {
+            m.push(r, r.state.current(&r.plan, &l));
         }
-        let value = rows::read_value(m.obj(r), &m.t.layout, r.class);
-        let (shown, queue) = r.state.player(&r.plan, value);
-        m.choose(r, shown, queue);
-    });
+        return;
+    }
+    let value = rows::read_value(m.obj(r), &m.t.layout, r.class);
+    let (shown, queue) = r.state.player(&r.plan, value);
+    m.choose(r, shown, queue);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::image::tests::table;
-
-    /// A RESTORE prompt: ours on our tab, the title's own elsewhere and
-    /// with no native menu, nobody's where the tab cannot be read.
-    #[test]
-    fn a_restore_prompt_goes_to_its_owner() {
-        assert_eq!(route(None), Route::Theirs);
-        assert_eq!(route(Some(Some(false))), Route::Theirs);
-        assert_eq!(route(Some(Some(true))), Route::Ours);
-        assert_eq!(route(Some(None)), Route::Nothing);
-    }
 
     /// The walk RESTORE DEFAULT's detour makes to the focused row, over
     /// sections and rows laid out as the title's (in this process's memory):
