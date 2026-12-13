@@ -688,7 +688,7 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
 
   const readable = label ?? definitions.get(key)?.label ?? key
   const valLabel = key === 'upscaler' && nextValue === 'off' ? t('Game Default (TAAU)')
-    : nextValue === 'default' ? t('Auto') : formatChoiceLabel(nextValue)
+    : nextValue === 'default' ? defaultSettingLabel(key) : formatChoiceLabel(nextValue)
   const flashMsg = `${t(readable)}: ${t(valLabel)}`
 
   if (debounceMs > 0) {
@@ -944,9 +944,7 @@ function renderSegmentedHtml(
     options = options.filter(option => option.value !== 'dlss')
     if (current === 'dlss') current = 'default'
   }
-  const title = kind === 'setting' ? titleValue(key) : undefined
-  const fallback = autoEquivalent(key, hardware?.gpu ?? null, vendor(hardware))
-  const auto = title ? formatChoiceLabel(title) : fallback && t(fallback)
+  const auto = kind === 'setting' ? segmentedAuto(key) : null
   if (auto) {
     options = options.map(option => option.value === 'default' && option.label === 'Auto'
       ? { ...option, label: t('Auto ({0})', auto) }
@@ -995,6 +993,30 @@ function formatSliderReadout(
 
 function titleValue(key: string): string | undefined {
   return titleValues[config.launch.console]?.[key]
+}
+
+/** What "Auto" is on a segmented control, already readable, where it is known. */
+function segmentedAuto(key: string): string | null {
+  const title = titleValue(key)
+  if (title) return formatChoiceLabel(title)
+  const fallback = autoEquivalent(key, hardware?.gpu ?? null, vendor(hardware))
+  return fallback && t(fallback)
+}
+
+/** The "default" label of a setting's own control, for the save confirmation. */
+function defaultSettingLabel(key: string): string {
+  if (key === 'upscaler_sharpening' || key === 'gamma' || key === 'first_person_fov') {
+    return formatSliderReadout(key, 'default').text
+  }
+  const def = definitions.get(key)
+  let detail: string | null
+  if (key !== 'upscaler_mode' && (segmentedTitleControls[key] || (def && isBinarySwitchDef(def)))) {
+    detail = segmentedAuto(key)
+  } else {
+    const value = def?.defaultDetail ?? titleValue(key)
+    detail = value ? formatChoiceLabel(value) : null
+  }
+  return detail ? t('Auto ({0})', detail) : t('Auto')
 }
 
 function systemDefaultLabel(): string {
