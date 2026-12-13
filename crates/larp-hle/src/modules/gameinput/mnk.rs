@@ -427,7 +427,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "QuickThrow", aliases: &["quick_throw"], label: "Quick Throw / Detonate", about: "Native PC quick-throw while aiming and detonate explosives (requires NativeActions=1).", default_text: "G" },
     ControlMeta { key: "SwitchShoulder", aliases: &["switch_shoulder"], label: "Switch Shoulder (Aiming)", about: "Native PC camera shoulder swap while aiming on foot without jumping (requires NativeActions=1).", default_text: "X" },
     ControlMeta { key: "Dive", aliases: &["dive"], label: "Swim Dive (Native)", about: "Native PC underwater dive key while swimming (requires NativeActions=1).", default_text: "Ctrl" },
-    ControlMeta { key: "VehicleAim", aliases: &["vehicle_aim"], label: "Vehicle Drive-By Aim", about: "Native PC car/bike/boat drive-by aim without braking or opening Weapon Wheel (requires NativeActions=1).", default_text: "Mouse2" },
+    ControlMeta { key: "VehicleAim", aliases: &["vehicle_aim"], label: "Vehicle Drive-By Aim", about: "Native PC car/boat drive-by aim without braking or opening Weapon Wheel (requires NativeActions=1).", default_text: "Mouse2" },
     ControlMeta { key: "RightStickMouse", aliases: &["right_stick_mouse"], label: "Mouse -> Right Stick", about: "Hold under NativeAim=1 for a steady 360-degree Right Stick with mouse (hotwiring/lockpicking/fishing).", default_text: "Alt" },
     ControlMeta { key: "LookUp", aliases: &[], label: "Right Stick Up (Minigame)", about: "Keyboard Right Stick up fallback. Hold the mouse right-stick modifier (default Alt) for full WASD in vehicles.", default_text: "I" },
     ControlMeta { key: "LookDown", aliases: &[], label: "Right Stick Down (Minigame)", about: "Keyboard Right Stick down fallback (hotwiring/lockpicking).", default_text: "K" },
@@ -1751,6 +1751,7 @@ struct AnalogTriggers {
     pressure: [Option<f32>; 2],
     last: Option<Instant>,
     held_over: [bool; 2],
+    paired_hold: bool,
 }
 
 impl AnalogTriggers {
@@ -1759,6 +1760,7 @@ impl AnalogTriggers {
             self.mode = mode;
             self.pressure = [None; 2];
             self.level = [0.0; 2];
+            self.paired_hold = false;
             self.last = None;
         }
         if mode != TriggerMode::Scripted {
@@ -1774,6 +1776,15 @@ impl AnalogTriggers {
             self.held_over = held;
         }
         let dt = self.last.replace(now).map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1));
+        // A two-button hold must reach both thresholds on the same poll.
+        // Release each side immediately, even when the clicks are staggered.
+        // Explicit pressure keys always take precedence over this shortcut.
+        if self.paired_hold {
+            self.level = [0.0; 2];
+        }
+        self.paired_hold = mode == TriggerMode::Scripted
+            && trim == [None; 2]
+            && (held == [true; 2] || (self.paired_hold && held != [false; 2]));
         for i in 0..2 {
             // As in larpcity/larp #1579, a complete sweep takes 800 ms.
             // Always start at half, even if a trim key is already down.
@@ -1784,11 +1795,11 @@ impl AnalogTriggers {
             if self.pressure[i].is_some() {
                 // Never build up a hidden mouse squeeze behind a hold.
                 self.level[i] = 0.0;
-            } else if mode == TriggerMode::Scripted {
-                // Snap immediately on regular mouse trigger presses/releases so
-                // rapid-tap minigames (e.g. gym lifts, #1387) have zero ramp delay.
-                // Analog partial pressure remains available via light_triggers / trigger_trim.
+            } else if self.paired_hold {
                 self.level[i] = if held[i] { 1.0 } else { 0.0 };
+            } else if mode == TriggerMode::Scripted {
+                let rate = if held[i] { 0.8 } else { -0.6 };
+                self.level[i] = (self.level[i] + rate * dt).clamp(0.0, 1.0);
             }
         }
     }
@@ -2802,13 +2813,8 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
             crate::native_actions::clear_wheel();
         }
         wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT && hides_cursor() => {
-            // SAFETY: plain Win32 calls on the window's thread. Avoid redundant
-            // SetCursor(null) calls when already hidden under high-polling-rate mice (#1513).
-            unsafe {
-                if !wm::GetCursor().is_null() {
-                    wm::SetCursor(std::ptr::null_mut());
-                }
-            }
+            // SAFETY: a plain Win32 call on the window's thread.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
             return Some(1);
         }
         _ => {
@@ -3029,18 +3035,22 @@ mod tests {
     }
 
     #[test]
-    fn scripted_triggers_snap_immediately_on_press_and_release() {
+    fn scripted_triggers_ramp_independently_and_limit_hitches() {
         let mut analog = AnalogTriggers::default();
         let at = Instant::now();
         let mut step = |ms, held| {
             analog.step(at + Duration::from_millis(ms), TriggerMode::Scripted, held, [None; 2]);
             analog.level
         };
-        assert_eq!(step(0, [false, true]), [0.0, 1.0]);
-        assert_eq!(step(16, [false, false]), [0.0, 0.0]);
-        assert_eq!(step(32, [true, false]), [1.0, 0.0]);
-        assert_eq!(step(48, [true, true]), [1.0, 1.0]);
-        assert_eq!(step(64, [false, false]), [0.0, 0.0]);
+        assert_eq!(step(0, [false, true]), [0.0; 2]);
+        let [lt, rt] = step(100, [false, true]);
+        assert!(lt == 0.0 && (rt - 0.08).abs() < 1e-6);
+        let [lt, rt] = step(1100, [true, false]);
+        assert!((lt - 0.08).abs() < 1e-6 && (rt - 0.02).abs() < 1e-6);
+        for n in 12..25 {
+            step(n * 100, [true, false]);
+        }
+        assert_eq!(step(2500, [true, false]), [1.0, 0.0]);
     }
 
     #[test]
@@ -3055,7 +3065,7 @@ mod tests {
         assert_eq!(press(5000, &[1, 2]), [1.0; 2]);
         assert_eq!(press(5001, &[2]), [1.0, 0.0]);
         assert_eq!(press(5002, &[]), [0.0; 2]);
-        assert_eq!(press(5010, &[1]), [0.0, 1.0]);
+        assert!(press(5010, &[1])[1] < 0.1);
         assert_eq!(press(5012, &[1, 2]), [1.0; 2]);
         assert_eq!(press(5013, &[1]), [0.0, 1.0]);
         assert_eq!(press(5014, &[]), [0.0; 2]);
@@ -3115,7 +3125,7 @@ mod tests {
         for n in 1..=20 {
             let [lt, rt] = press(60016 + n * 100, &[b'U', 2, 1]);
             assert_eq!(lt, 0.5);
-            assert_eq!(rt, 1.0);
+            assert!((rt - (n as f32 * 0.08).min(1.0)).abs() < 1e-6);
         }
         assert_eq!(press(62116, &[1]), [0.0, 1.0]);
         assert_eq!(press(62216, b"O"), [0.0, 0.5]);

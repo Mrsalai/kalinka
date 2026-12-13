@@ -562,20 +562,18 @@ fn start_raw_input_thread() {
                 use windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS;
                 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
                 use windows_sys::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
                 };
                 use windows_sys::Win32::UI::Input::{
                     RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices,
                 };
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-                    HWND_MESSAGE, KillTimer, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW,
-                    SetTimer, WM_INPUT, WM_TIMER, WNDCLASSEXW,
+                    CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
+                    KillTimer, MSG, RegisterClassExW, SetTimer, WM_TIMER, WNDCLASSEXW,
                 };
-                // SAFETY: keep normal priority so high polling rates (e.g. 8000 Hz)
-                // do not preempt game/render threads and hurt frame pacing (#1513).
+                // SAFETY: raising this lightweight I/O thread avoids mouse jitter under heavy CPU load.
                 unsafe {
-                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 }
                 let class_name: Vec<u16> = "VodkaRawMouseInput\0".encode_utf16().collect();
                 // SAFETY: null requests the current executable's HMODULE.
@@ -657,43 +655,6 @@ fn start_raw_input_thread() {
                     if msg.message == WM_TIMER && msg.wParam == RAW_OWNER_TIMER {
                         if !raw_mouse_still_ours(hwnd) {
                             break;
-                        }
-                        continue;
-                    }
-                    if msg.message == WM_INPUT {
-                        // Drain queued WM_INPUT packets in one batch so high polling rates
-                        // (e.g. 8000 Hz) commit once per wake instead of per packet (#1513).
-                        let captured = CAPTURED.load(Ordering::Relaxed);
-                        let (mut total_dx, mut total_dy) = (0i32, 0i32);
-                        let mut batch_msg = msg;
-                        let mut drained = 0usize;
-                        loop {
-                            if captured
-                                && let Some((dx, dy)) = read_raw_mouse_delta(batch_msg.lParam)
-                            {
-                                total_dx = total_dx.wrapping_add(dx);
-                                total_dy = total_dy.wrapping_add(dy);
-                            }
-                            // SAFETY: Win32 requires DefWindowProcW on WM_INPUT so the system frees the input buffer.
-                            unsafe {
-                                DefWindowProcW(
-                                    batch_msg.hwnd,
-                                    batch_msg.message,
-                                    batch_msg.wParam,
-                                    batch_msg.lParam,
-                                );
-                            }
-                            drained += 1;
-                            if drained >= 256
-                                || unsafe {
-                                    PeekMessageW(&mut batch_msg, hwnd, WM_INPUT, WM_INPUT, PM_REMOVE)
-                                } == 0
-                            {
-                                break;
-                            }
-                        }
-                        if captured && (total_dx != 0 || total_dy != 0) {
-                            commit_raw_mouse_delta(total_dx, total_dy);
                         }
                         continue;
                     }
@@ -843,7 +804,7 @@ fn register_raw(hwnd: *mut std::ffi::c_void) {
     }
 }
 
-fn read_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
+fn raw_input(lparam: isize) {
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
     };
@@ -854,46 +815,34 @@ fn read_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
         GetRawInputData(lparam as HRAWINPUT, RID_INPUT, buf.as_mut_ptr().cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32)
     };
     if read == u32::MAX || (read as usize) < size_of::<RAWINPUTHEADER>() {
-        return None;
+        return;
     }
     // SAFETY: aligned, and at least the header was read.
     let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
     if raw.header.dwType != RIM_TYPEMOUSE {
-        return None;
+        return;
     }
     // SAFETY: a mouse's input.
     let mouse = unsafe { &raw.data.mouse };
     // Relative motion only (a tablet's absolute positions are left out).
-    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 != 0 {
-        return None;
-    }
-    Some((mouse.lLastX, mouse.lLastY))
-}
-
-fn commit_raw_mouse_delta(dx: i32, dy: i32) {
-    if dx == 0 && dy == 0 {
-        return;
-    }
-    crate::vehicle::note_mouse_motion();
-    // Require at least 4 raw counts in a packet/batch so nudging the desk
-    // does not switch live prompts back to keyboard/mouse.
-    if dx.saturating_abs().saturating_add(dy.saturating_abs()) >= 4 {
-        crate::modules::gameinput::note_input(crate::modules::gameinput::LastInput::KeyboardMouse);
-    }
-    if STICK_ROUTED.load(Ordering::Relaxed) {
-        STICK_DELTA.add(dx, dy);
-    } else {
-        // Serialize the pair of writes with the drain in take_delta.
-        let _guard = larp_gpu::framewarp::active()
-            .then(|| LATCH.lock().unwrap_or_else(|e| e.into_inner()));
-        RAW_DELTA.add(dx, dy, now_us());
-        larp_gpu::framewarp::record_mouse_counts(dx, dy);
-    }
-}
-
-fn raw_input(lparam: isize) {
-    if let Some((dx, dy)) = read_raw_mouse_delta(lparam) {
-        commit_raw_mouse_delta(dx, dy);
+    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
+        if mouse.lLastX != 0 || mouse.lLastY != 0 {
+            crate::vehicle::note_mouse_motion();
+        }
+        // Require at least 4 raw counts in a single packet so nudging the desk
+        // does not switch live prompts back to keyboard/mouse.
+        if mouse.lLastX.saturating_abs().saturating_add(mouse.lLastY.saturating_abs()) >= 4 {
+            crate::modules::gameinput::note_input(crate::modules::gameinput::LastInput::KeyboardMouse);
+        }
+        if STICK_ROUTED.load(Ordering::Relaxed) {
+            STICK_DELTA.add(mouse.lLastX, mouse.lLastY);
+        } else {
+            // Serialize the pair of writes with the drain in take_delta.
+            let _guard = larp_gpu::framewarp::active()
+                .then(|| LATCH.lock().unwrap_or_else(|e| e.into_inner()));
+            RAW_DELTA.add(mouse.lLastX, mouse.lLastY, now_us());
+            larp_gpu::framewarp::record_mouse_counts(mouse.lLastX, mouse.lLastY);
+        }
     }
 }
 
