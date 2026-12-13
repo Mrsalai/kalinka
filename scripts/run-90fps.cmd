@@ -31,6 +31,10 @@ if not "%~4"=="" (
     for %%M in (off 2x 3x 4x dynamic) do if /i "%~4"=="%%M" set "fg=%%M"
     if not defined fg goto usage
 )
+if "%only%"=="PRESENT_LIMIT" if not "%fg%"=="off" (
+    echo PRESENT_LIMIT needs standalone Reflex. Select off for frame generation.
+    exit /b 2
+)
 if exist "%~2\" goto usage
 if exist "%~3\" goto usage
 if not exist "%~2" goto usage
@@ -77,16 +81,11 @@ if /i not "%~1"=="baseline" (
         set "LARP_DLSSG_OPTIMIZE=1"
         set "LARP_DLSSG_UI=1"
     )
-    set "LARP_THIN_THREADS=auto"
     set "LARP_SMOOTH_FRAME_PACING=1"
     set "LARP_REFLEX_PACING=1"
     set "LARP_PRESENT_LIMIT=auto"
-    set "LARP_KEEP_GRAPHICS_PIPELINES=hot"
     set "LARP_DSTORAGE_PREFETCH=1"
     set "LARP_KEPT_MIPS_AUTO_GB=2"
-    set "LARP_EARLY_SENDS_SIGNAL=1"
-    set "LARP_SUBMIT_AHEAD=1"
-    set "LARP_SUBMIT_AHEAD_SEND_AS_PREPARED=1"
 )
 if defined compare (
     set "LARP_RESOLUTION=3840x2160"
@@ -106,11 +105,16 @@ if defined compare (
         )
     )
     echo Requesting 3840x2160 output, DLSS Quality, hardware RT and Ray Reconstruction.
+    echo For the optional Ray Reconstruction runtime, run .\scripts\get-runtimes.ps1 -Components DLSSRR in PowerShell.
     echo Verify resolution, render ratio and Ray Reconstruction in the log. Check game speed.
 )
 if "%compare%"=="test" (
     if "%LARP_MIP_BIAS%"=="1" set "LARP_MIP_BIAS=stable"
-    if "%LARP_PRESENT_LIMIT%"=="1" set "LARP_PRESENT_LIMIT=reflex"
+    if "%LARP_PRESENT_LIMIT%"=="1" if "%fg%"=="off" (
+        set "LARP_PRESENT_LIMIT=reflex"
+    ) else (
+        set "LARP_PRESENT_LIMIT=auto"
+    )
 )
 echo Experimental %LARP_FRAME_RATE% rendered FPS %~1, DLSS-G %fg%. Check the active mode and frame interval in the log.
 if "%fg%"=="dynamic" if not defined compare echo Streamline selects the output target automatically.

@@ -17,7 +17,6 @@ pub(super) struct Window {
     sizes: [u32; 4],
     resizes: u64,
     rr_start: (u64, u64),
-    rt_start: (u64, u64),
 }
 
 impl Window {
@@ -39,7 +38,7 @@ impl Window {
 
     #[cfg(test)]
     fn frame(&mut self, token: u64, us: u32) {
-        self.measured_frame(token, us, None, [0; 4], (0, 0), (0, 0));
+        self.measured_frame(token, us, None, [0; 4], (0, 0));
     }
 
     pub(super) fn measured_frame(
@@ -49,14 +48,12 @@ impl Window {
         output: Option<u32>,
         sizes: [u32; 4],
         rr: (u64, u64),
-        rt: (u64, u64),
     ) {
         if self.warmup_us > 0 {
             self.token = token;
             self.warmup_us = self.warmup_us.saturating_sub(u64::from(us));
             if self.warmup_us == 0 {
                 self.rr_start = rr;
-                self.rt_start = rt;
                 self.sizes = sizes;
                 tracing::info!(
                     target_fps = self.target_fps,
@@ -96,16 +93,13 @@ impl Window {
         let single = std::mem::take(&mut self.single);
         let missing = std::mem::take(&mut self.missing);
         let (used, sr) = std::mem::replace(&mut self.rr_start, rr);
-        let (builds, copies) = std::mem::replace(&mut self.rt_start, rt);
         let size_changes = std::mem::take(&mut self.resizes);
         tracing::info!(
             render_and_output = ?self.sizes,
             size_changes,
             rr_successes = rr.0.saturating_sub(used),
             sr_successes = rr.1.saturating_sub(sr),
-            redirected_builds = rt.0.saturating_sub(builds),
-            paired_copies = rt.1.saturating_sub(copies),
-            "frame budget: upscaler and ray tracing activity over this window"
+            "frame budget: upscaler activity over this window"
         );
         if missing < samples || self.track_output {
             tracing::info!(
@@ -189,12 +183,12 @@ fn stats(times: &mut [u32], target_fps: u32) -> Option<Stats> {
 fn report_only_measured_frames_and_flag_gaps() {
     let mut window = Window::start(1, true);
     let sizes = [2560, 1440, 3840, 2160];
-    window.measured_frame(2, 15_000_000, Some(4), sizes, (80, 5), (10, 4));
+    window.measured_frame(2, 15_000_000, Some(4), sizes, (80, 5));
     for (i, n) in [Some(2), Some(1), None, Some(0), Some(4)]
         .into_iter()
         .enumerate()
     {
-        window.measured_frame(3 + i as u64, 11_111, n, sizes, (85, 6), (12, 4));
+        window.measured_frame(3 + i as u64, 11_111, n, sizes, (85, 6));
     }
     assert_eq!(
         (
@@ -206,14 +200,12 @@ fn report_only_measured_frames_and_flag_gaps() {
         (5, 7, 1, 1)
     );
     assert_eq!(window.rr_start, (80, 5));
-    assert_eq!(window.rt_start, (10, 4));
     assert_eq!(window.resizes, 0);
     let smaller = [1920, 1080, 3840, 2160];
-    window.measured_frame(8, 10_000, None, smaller, (86, 6), (15, 7));
+    window.measured_frame(8, 10_000, None, smaller, (86, 6));
     assert_eq!(window.resizes, 1);
-    window.measured_frame(9, 120_000_000, None, sizes, (88, 7), (20, 9));
+    window.measured_frame(9, 120_000_000, None, sizes, (88, 7));
     assert_eq!(window.rr_start, (88, 7));
-    assert_eq!(window.rt_start, (20, 9));
     assert_eq!(window.resizes, 0);
 }
 

@@ -43,7 +43,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, flags: u32, heaps: *mut *mut c_void) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -68,11 +68,35 @@ unsafe extern "C" {
         texture: *mut *mut c_void,
         bytes: *mut u64,
     ) -> HRESULT;
+    #[cfg(test)]
+    fn larp_d3d12ma_info_key_equal(a: *const D3D12_RESOURCE_DESC, b: *const D3D12_RESOURCE_DESC) -> i32;
 }
 
-// Larger blocks amortize driver heap creation across bursts of streaming.
-// The two busiest non-target pools each use half of this size. Keep small
-// blocks for constrained cards and respect the launcher's VRAM limit.
+/// `larp_d3d12ma_create`'s flags (`d3d12ma/shim.cpp`).
+const INFO_CACHE: u32 = 1;
+const NARROW_SEARCH: u32 = 2;
+
+/// Whether the device's answers for a description are kept, and a
+/// texture's bytes taken from its placing.
+fn info_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_TEXTURE_ALLOC_INFO_CACHE", "placed textures' allocation info asked once")
+}
+
+/// Whether the allocator's search of a heap looks only where a texture could fit.
+fn narrow_search() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_TEXHEAP_FAST_SEARCH", "placed textures' heap search narrowed")
+}
+
+fn allocator_flags() -> u32 {
+    u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
+}
+
+// Larger blocks amortize driver heap creation, but each size pool can
+// retain an empty block and compaction waits for three top blocks of slack.
+// The choice lasts for the run. Allow for a 10-12 GiB launch budget falling
+// below 10 GiB while streaming (#871), even with ample room at startup.
 const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
@@ -85,11 +109,11 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         return mb << 20;
     }
     match figures {
-        Some(f) if f.budget >= 6 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => {
-            BLOCK_STREAMING
+        Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
+            BLOCK_COMPACT
         }
-        Some(_) => BLOCK_COMPACT,
-        None => BLOCK,
+        Some(f) if f.budget > 12 << 30 => BLOCK_STREAMING,
+        _ => BLOCK,
     }
 }
 
@@ -130,7 +154,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, allocator_flags(), &mut allocator).ok()?;
                     Ok(Allocator { raw: allocator, block })
                 })()
             };
@@ -161,7 +185,7 @@ pub(crate) fn texture(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, u64)> {
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
@@ -204,7 +228,7 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -318,6 +342,50 @@ pub(crate) fn block_usage() -> Option<[u64; 4]> {
 mod tests {
     use super::*;
 
+    /// The cache's key holds every field of a description: two that differ
+    /// in any one are two keys.
+    #[cfg(windows)]
+    #[test]
+    fn every_field_of_a_description_is_in_its_key() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        let base = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 512,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 10,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let equal = |a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC| {
+            // SAFETY: two whole descriptions.
+            unsafe { larp_d3d12ma_info_key_equal(a, b) == 1 }
+        };
+        assert!(equal(&base, &base.clone()));
+        let changes: [fn(&mut D3D12_RESOURCE_DESC); 11] = [
+            |d| d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            |d| d.Alignment = 4096,
+            |d| d.Width = 1024,
+            |d| d.Height = 512,
+            |d| d.DepthOrArraySize = 6,
+            |d| d.MipLevels = 9,
+            |d| d.Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            |d| d.SampleDesc.Count = 4,
+            |d| d.SampleDesc.Quality = 1,
+            |d| d.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            |d| d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut other = base;
+            change(&mut other);
+            assert!(!equal(&base, &other), "field {i}");
+        }
+    }
+
     // LarpCity PR #5691: heap compaction.
     #[test]
     fn compaction_waits_for_stranded_space() {
@@ -377,7 +445,7 @@ mod tests {
             }
             let device = device.expect("device");
             let mut heaps = std::ptr::null_mut();
-            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, &mut heaps).ok().expect("allocator");
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(), &mut heaps).ok().expect("allocator");
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                 Width: 64,
@@ -426,16 +494,45 @@ mod tests {
 
     #[test]
     fn streaming_blocks_require_budget_and_headroom() {
-        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 8 << 30 });
-        let small = card(5 << 30, 0);
-        let roomy = card(7 << 30, 1 << 30);
+        const GIB: u64 = 1 << 30;
+        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 16 * GIB });
         assert_eq!(select_block_size(None, None), BLOCK);
-        assert_eq!(select_block_size(None, small), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, roomy), BLOCK_STREAMING);
-        assert_eq!(select_block_size(None, card(7 << 30, 3 << 30)), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, card(6 << 30, 8 << 30)), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, card(7 * GIB, GIB)), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, card(10 * GIB - 1, 0)), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, card(10 * GIB, 0)), BLOCK);
+        assert_eq!(select_block_size(None, card(12 * GIB, 0)), BLOCK);
+        assert_eq!(select_block_size(None, card(12 * GIB + 1, 0)), BLOCK_STREAMING);
+        for (budget, expected) in [(11 * GIB, BLOCK), (16 * GIB, BLOCK_STREAMING)] {
+            let used = card(budget, 0).unwrap().target() - 4 * GIB;
+            assert_eq!(select_block_size(None, card(budget, used)), expected);
+            assert_eq!(select_block_size(None, card(budget, used + 1)), BLOCK_COMPACT);
+            assert_eq!(select_block_size(None, card(budget, budget + 1)), BLOCK_COMPACT);
+        }
+    }
+
+    #[test]
+    fn launch_block_allows_compaction_after_a_budget_drop() {
+        // #871: the budget fell to 9864 MiB with 10195 MiB in use. The
+        // original 128 MiB blocks left 375 MiB just below the slack gate.
+        let launch = crate::cardmem::Figures {
+            budget: 11175 << 20,
+            system: 11175 << 20,
+            used: 1295 << 20,
+        };
+        let block = select_block_size(None, Some(launch));
+        assert_eq!(block, BLOCK);
+        assert!(compaction_wanted(1408 << 20, 1033 << 20, block, true));
+        assert!(!compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true));
+    }
+
+    #[test]
+    fn explicit_block_size_takes_precedence_over_budget() {
+        let small = Some(crate::cardmem::Figures { budget: 5 << 30, used: 0, system: 16 << 30 });
+        let roomy = Some(crate::cardmem::Figures { budget: 16 << 30, used: 0, system: 16 << 30 });
         assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);
         assert_eq!(select_block_size(Some("256"), small), 256 << 20);
+        assert_eq!(select_block_size(Some("128"), None), BLOCK_STREAMING);
+        assert_eq!(select_block_size(Some("auto"), None), BLOCK);
         assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
         assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
     }

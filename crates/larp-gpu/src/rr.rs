@@ -19,8 +19,21 @@ use crate::host::HostList;
 pub const BUILT_IN: &str = "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss";
 
 const FFX_HDR: u32 = 1 << 0;
-const FRESH_FRAMES: u64 = 4;
 const GIVE_UP_AFTER: u64 = 30;
+
+// Tequila 94e3ef8 lets fades reuse guides for up to 600 frames. These
+// caches hold title addresses, not resource identities. Allow a tighter
+// window but never extend the existing four-frame lifetime.
+const MAX_FRESH_FRAMES: u64 = 4;
+
+fn guide_age_limit(value: &str) -> u64 {
+    value.trim().parse::<u64>().unwrap_or(MAX_FRESH_FRAMES).clamp(1, MAX_FRESH_FRAMES)
+}
+
+fn fresh_frames() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| guide_age_limit(&std::env::var("LARP_RR_FRESH_FRAMES").unwrap_or_default()))
+}
 
 /// Override from `settings.rs`: 0 = unset (use env), 1 = off, 2 = on.
 static ASKED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
@@ -231,15 +244,15 @@ impl Map {
         Ok(map)
     }
 
-    pub(crate) fn slots(&self) -> Vec<(&'static str, usize)> {
-        let mut slots = vec![("albedo", self.albedo), ("specular", self.specular), ("normals", self.normals)];
-        if let Roughness::Slot(s) | Roughness::Gloss(s) = self.roughness {
-            slots.push(("roughness", s));
-        }
-        if let Some(s) = self.specular_motion {
-            slots.push(("specmv", s));
-        }
-        slots
+    fn slots(&self) -> impl Iterator<Item = (&'static str, usize)> {
+        let roughness = match self.roughness {
+            Roughness::Packed => None,
+            Roughness::Slot(s) | Roughness::Gloss(s) => Some(("roughness", s)),
+        };
+        [("albedo", self.albedo), ("specular", self.specular), ("normals", self.normals)]
+            .into_iter()
+            .chain(roughness)
+            .chain(self.specular_motion.map(|s| ("specmv", s)))
     }
 
     fn roughness_slot(&self) -> usize {
@@ -263,7 +276,7 @@ impl Map {
     }
 }
 
-pub(crate) fn map() -> Option<Result<&'static Map, String>> {
+fn map() -> Option<Result<&'static Map, &'static str>> {
     static MAP: OnceLock<Option<Result<Map, String>>> = OnceLock::new();
     MAP.get_or_init(|| {
         let raw = std::env::var("LARP_RR_GBUFFER")
@@ -277,7 +290,7 @@ pub(crate) fn map() -> Option<Result<&'static Map, String>> {
         }
     })
     .as_ref()
-    .map(|r| r.as_ref().map_err(Clone::clone))
+    .map(|r| r.as_ref().map_err(String::as_str))
 }
 
 fn srgb(format: u32) -> bool {
@@ -373,41 +386,24 @@ fn sync_guides() -> bool {
     *SYNC.get_or_init(|| env_flag("LARP_RR_SYNC").unwrap_or(false))
 }
 
-#[derive(Clone, Copy)]
-struct GuideFrames {
-    now: u64,
-    target: Option<u64>,
-}
-
-impl GuideFrames {
-    fn new(now: u64, bound: u64, sync: bool) -> Option<Self> {
-        if now.saturating_sub(bound) > FRESH_FRAMES || (sync && bound != now) {
-            return None;
-        }
-        Some(Self { now, target: sync.then_some(bound) })
-    }
-
-    fn matches(self, frame: u64) -> bool {
-        self.target.is_none_or(|target| frame == target)
-    }
-
-    fn accepts_hit(self, frame: u64) -> bool {
-        self.matches(frame) && self.now.saturating_sub(frame) <= FRESH_FRAMES
-    }
-}
-
-fn view(frames: GuideFrames) -> Option<View> {
+fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
     if camera_off() {
         return None;
     }
     let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
-    if !frames.matches(frame) {
+    if !fresh.contains(&frame) {
         return None;
     }
     if translation_off() {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
     Some(v)
+}
+
+// Both SR and RR call took() on success. This survives the periodic reset
+// of the DLSS diagnostics counters, including during a G-buffer probe.
+fn has_evaluated() -> bool {
+    LAST_TAKEN.load(Relaxed) != 0
 }
 
 pub(crate) fn switching(by_rr: bool) -> bool {
@@ -439,7 +435,16 @@ pub(crate) fn creation_failed() {
     let _ = fallback("NGX could not create the Ray Reconstruction feature");
 }
 
+// The dispatch reset arrives after this frame's bindings. Keep them on
+// a camera cut, but discard every address before a target rebuild.
+pub(crate) fn reset_guides(keep_frame: Option<u64>) {
+    gbuffer::reset(keep_frame);
+    let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+    let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+}
+
 pub(crate) fn release_guides() {
+    reset_guides(None);
     convert::release_targets();
 }
 
@@ -531,15 +536,17 @@ pub(crate) fn gather(
     } else {
         return fallback(&format!("G-buffer {} not yet seen", gbuffer::pass_key(&map.pass)));
     };
-    let Some(frames) = GuideFrames::new(now, bound.frame, sync_guides()) else {
-        return fallback("G-buffer outside the allowed frame interval");
-    };
+    let limit = if sync_guides() { 0 } else { fresh_frames() };
+    let fresh = now.saturating_sub(limit)..=now;
+    if !fresh.contains(&bound.frame) {
+        return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
+    }
     let mut held = Vec::new();
     let mut hit_tex = None;
     if !hit_off() {
         let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((res, frame)) = noted
-            && frames.accepts_hit(frame)
+            && fresh.contains(&frame)
             && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
             && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
         {
@@ -550,7 +557,7 @@ pub(crate) fn gather(
         let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
     };
-    let view = view(frames);
+    let view = view(&fresh);
     if map.converts() {
         let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
         let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -655,25 +662,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn synced_guides_require_the_current_frame() {
-        let frames = GuideFrames::new(10, 10, true).unwrap();
-        assert!(frames.matches(10) && frames.accepts_hit(10));
-        for frame in [9, 11, 12, 13] {
-            assert!(!frames.matches(frame));
-            assert!(!frames.accepts_hit(frame));
+    fn fade_override_can_only_shorten_the_guide_lifetime() {
+        for value in ["", "invalid", "-1", "4", "30", "600"] {
+            assert_eq!(guide_age_limit(value), 4);
         }
-        assert!(GuideFrames::new(12, 11, true).is_none());
-        assert!(GuideFrames::new(12, 13, true).is_none());
-    }
-
-    #[test]
-    fn sync_disabled_keeps_independent_guides_and_the_gbuffer_age_limit() {
-        assert!(GuideFrames::new(12, 12 - FRESH_FRAMES, false).is_some());
-        assert!(GuideFrames::new(12, 11 - FRESH_FRAMES, false).is_none());
-        let frames = GuideFrames::new(12, 10, false).unwrap();
-        assert!(frames.matches(1));
-        assert!(frames.accepts_hit(12));
-        assert!(!frames.accepts_hit(11 - FRESH_FRAMES));
+        assert_eq!(guide_age_limit(" 2 "), 2);
+        assert_eq!(guide_age_limit("0"), 1);
     }
 
     #[test]
@@ -687,13 +681,29 @@ mod tests {
     }
 
     #[test]
+    fn invalid_mapped_slots_are_rejected_including_optional_inputs() {
+        for (suffix, expected) in [
+            ("roughness:1", "roughness:1: null slot"),
+            ("roughness:3gloss", "roughness:3: slot past pass length 3"),
+            ("roughness:0a,specmv:1", "specmv:1: null slot"),
+            ("roughness:0a,specmv:3", "specmv:3: slot past pass length 3"),
+        ] {
+            let spec = format!("pass:10/_/28,albedo:2,specular:2,normals:0,{suffix}");
+            assert_eq!(Map::parse(&spec).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
     fn switching_triggers_reset_only_when_changing_mode() {
         LAST_TAKEN.store(0, Relaxed);
+        assert!(!has_evaluated());
         assert!(!switching(true) && !switching(false));
         took(false);
+        assert!(has_evaluated());
         assert!(!switching(false));
         assert!(switching(true));
         took(true);
+        assert!(has_evaluated());
         assert!(!switching(true));
         assert!(switching(false));
         LAST_TAKEN.store(0, Relaxed);
