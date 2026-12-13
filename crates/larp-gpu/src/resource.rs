@@ -16,6 +16,8 @@ use crate::object::{
     guid,
 };
 
+mod placedrt;
+
 /// The interfaces every device child also answers for.
 pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [
     guid(
@@ -1560,11 +1562,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     let layout = crate::barriers::made_in(r.host.layout, r.desc.flags & 6 == 6);
     // A title's object at an address may be a member of the alias
     // pool, placed in its heap (`crate::poolheap`).
+    let placed_view = r.host.placed.load(Relaxed);
     let at = match r.backing {
-        Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
+        Backing::Address(at) if !placed_view => at as usize,
         _ => 0,
     };
-    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None) else {
+    let target_object = !placed_view && !matches!(r.backing, Backing::Handle(_));
+    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None, target_object) else {
         r.host.refused.store(true, Relaxed);
         return None;
     };
@@ -2240,7 +2244,8 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// memory is the layer's own, placed in a heap in legacy state `state`.
 /// `at`: the address of a title's object at an address (0: none): one in
 /// the alias pool is placed in the pool's heap where its host copies share
-/// memory (`crate::poolheap`), else and otherwise committed.
+/// memory (`crate::poolheap`). Only ordinary title objects (`target_object`)
+/// outside those placements may try the optional private color-target heap.
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
@@ -2248,6 +2253,7 @@ fn host_texture(
     title: Option<&[u32]>,
     at: usize,
     placed_bytes: Option<&mut u64>,
+    target_object: bool,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
@@ -2330,6 +2336,18 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    // Try once, before the existing committed path and its format retries.
+    // An alias-pool placement, even a refused one, keeps its old fallback.
+    if target_object && in_pool.is_none() && d.flags & TARGET != 0 && placedrt::enabled()
+        && let Some(t) = placedrt::make(
+            device, &plain, &desc1, state,
+            clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()), &casts,
+        )
+    {
+        name(&t, !casts.is_empty());
+        crate::host::note_texture(what, &t);
+        return Some((t, casts.into_boxed_slice()));
+    }
     // A read-only texture (no target, depth or unordered flag) is created
     // not resident and handed to the paging queue, the host queues waiting
     // for it (`crate::residency`, `LARP_ASYNC_RESIDENT`): its creation then
@@ -3133,7 +3151,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::G
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let mut bytes = 0;
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _)| (t, bytes))
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes), false).map(|(t, _)| (t, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a
