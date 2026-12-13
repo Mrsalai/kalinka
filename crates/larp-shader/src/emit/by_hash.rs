@@ -379,10 +379,10 @@ pub(super) struct Lowering {
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
-    lowering_of(hash(c))
+    lowering_of(hash(c), classifier_uint())
 }
 
-fn lowering_of(h: u64) -> Lowering {
+fn lowering_of(h: u64, typed_flags: bool) -> Lowering {
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -396,7 +396,7 @@ fn lowering_of(h: u64) -> Lowering {
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         // Off by default (LARP_CLASSIFIER_UINT=1 turns it back on): with it on the
         // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
-        uint_buffer: (classifier_uint()
+        uint_buffer: (typed_flags
             && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
     }
@@ -406,7 +406,13 @@ fn lowering_of(h: u64) -> Lowering {
 /// (`LARP_CLASSIFIER_UINT`): off unless asked, see [`lowering_of`].
 fn classifier_uint() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_CLASSIFIER_UINT").is_some())
+    *ON.get_or_init(|| classifier_setting(std::env::var("LARP_CLASSIFIER_UINT").ok().as_deref()))
+}
+
+fn classifier_setting(value: Option<&str>) -> bool {
+    // Keep the old presence switch for existing launch scripts, but respect
+    // explicit off values when comparing the two paths.
+    value.is_some_and(|s| !["0", "off", "false", "no"].iter().any(|off| s.trim().eq_ignore_ascii_case(off)))
 }
 
 thread_local! {
@@ -553,13 +559,16 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
-    let h = hash(&c);
+    rule_digest(&c, hash(&c), classifier_uint(), SHADOW_PAIRS.get().is_some())
+}
+
+fn rule_digest(c: &Container, h: u64, typed_flags: bool, shadow_pairs: bool) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
     // Hash the stored code once for both the replacements and their LDS allocation.
-    let mut any = super::translated_program(&c)
+    let mut any = super::translated_program(c)
         .is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
     // [`TABLE`], by the code's key
-    let r = rules(&c);
+    let r = rules(c);
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
         f.u64(2);
@@ -585,7 +594,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // the lowering lists
-    let l = lowering_of(h);
+    let l = lowering_of(h, typed_flags);
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
@@ -626,7 +635,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
-    any |= feed_shadow_pairs(&mut f, h, SHADOW_PAIRS.get().is_some());
+    any |= feed_shadow_pairs(&mut f, h, shadow_pairs);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -783,9 +792,9 @@ mod loops_open_tests {
     fn bounded_scalar_reads_name_the_decoration_blur_only() {
         for h in [0xfd67_a8f1_ed9d_bd52, 0x99c7_7b68_6a2d_332c] {
             let on = Lowering { bounded_scalar_reads: true, ..Lowering::default() };
-            assert_eq!(lowering_of(h), on, "{h:016x}");
+            assert_eq!(lowering_of(h, false), on, "{h:016x}");
         }
-        assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
+        assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53, false).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
     }
 }

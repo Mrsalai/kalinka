@@ -755,6 +755,7 @@ mod tests {
         for key in [
             "LARP_INPUT_SCRIPT_2", "LARP_DS_UNKNOWN", "LARP_MIP_BIAS", "LARP_SHADER_REPLACE", "LARP_DLSS_INT8",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
+            "LARP_CLASSIFIER_UINT", "LARP_SHADOW_LANE_PAIRS",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
         }

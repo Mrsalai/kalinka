@@ -1,5 +1,5 @@
 //! #1172: an explicit experiment on two cascade shaders, without title files.
-use super::{Feed, feed_shadow_pairs, shadow_pair_host, shadow_pair_target};
+use super::{classifier_setting, lowering_of, rule_digest, shadow_pair_host, shadow_pair_target};
 use crate::dxbc::{Container, FourCC, u32_at};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -17,14 +17,43 @@ fn only_fixed_wave32_native_nvidia_can_opt_in() {
     }
 }
 
+// Exercise the real digest with a supplied hash and no title code.
+fn key_for(h: u64, typed: bool, paired: bool) -> [u8; 32] {
+    let c = Container { digest: [0; 16], version: (0, 0), size: 0, parts: vec![], raw: &[] };
+    rule_digest(&c, h, typed, paired)
+}
+
+#[test]
+fn classifier_switch_respects_off_and_preserves_existing_opt_ins() {
+    assert!(!classifier_setting(None));
+    for off in ["0", " Off ", "FALSE", "no"] {
+        assert!(!classifier_setting(Some(off)));
+    }
+    for on in ["1", "on", "yes", "", "enabled"] {
+        assert!(classifier_setting(Some(on)));
+    }
+}
+
+#[test]
+fn typed_flags_rekey_the_three_classifiers_only() {
+    assert!(!crate::SWITCHES.contains(&"LARP_CLASSIFIER_UINT"));
+    for h in [0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272] {
+        assert_eq!(lowering_of(h, false).uint_buffer, None);
+        assert_eq!(lowering_of(h, true).uint_buffer, Some((4, 480)));
+        assert_ne!(key_for(h, false, false), key_for(h, true, false));
+        assert_eq!(key_for(h, true, false), key_for(h, true, true));
+    }
+    for h in [0, 0x9991e29feaa26e3f, 0xbe6ce5d849d51127, 0x922e1d0ee1e19a85] {
+        for paired in [false, true] {
+            assert_eq!(key_for(h, false, paired), key_for(h, true, paired));
+        }
+    }
+}
+
 #[test]
 fn only_the_two_measured_hashes_change_cache_keys() {
-    let key = |h, on| {
-        let mut feed = Feed(blake3::Hasher::new());
-        feed.u64(6); // Existing guarded stripped form.
-        feed_shadow_pairs(&mut feed, h, on);
-        feed.0.finalize()
-    };
+    assert!(!crate::SWITCHES.contains(&"LARP_SHADOW_LANE_PAIRS"));
+    let key = |h, on| key_for(h, false, on);
     for h in [0xbe6ce5d849d51127, 0x922e1d0ee1e19a85] {
         assert!(shadow_pair_target(h) && super::stripped_gone_of(h));
         assert_eq!(super::rule_of(h), None);

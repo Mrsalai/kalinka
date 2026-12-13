@@ -112,15 +112,16 @@ pub fn sources() -> &'static [&'static str] {
     ]
 }
 
-/// The switches the translation of a shader reads (`LARP_...`): part of
-/// what a kept translation was made with. The screen effect options
+/// Switches keyed across all translated shaders. `LARP_CLASSIFIER_UINT`
+/// and `LARP_SHADOW_LANE_PAIRS` affect only the programs named in
+/// [`emit::rules_for`], which already keys their effective settings.
+/// The screen effect options
 /// (`LARP_DEPTH_OF_FIELD`, `LARP_VIGNETTE`, `LARP_DARK_EDGES` and their `F10`
 /// rows) are not among them: the translator reads none of them, `larp-gpu`'s
 /// `shader_cache` takes them from the settings and keys only the programs they change
 /// ([`emit::with_postfx_strips`]).
 pub const SWITCHES: &[&str] = &[
     "LARP_BVH_FENCES",
-    "LARP_CLASSIFIER_UINT",
     "LARP_COHERENT_VIEWS",
     "LARP_F16_NATIVE",
     "LARP_HEAP_FIRST_LANE",
