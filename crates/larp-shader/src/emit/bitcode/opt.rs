@@ -10208,6 +10208,35 @@ mod pr3145_tests {
     }
 
     #[test]
+    fn negated_shadow_branches_keep_both_successors_and_drop_unused_xors() {
+        for negations in 1..=3 {
+            let Diamond { k: Kit { mut m, b, writes, .. }, x, y, c, then, other, .. } = diamond();
+            let yes = m.bool(true);
+            let mut condition = c;
+            for n in 0..negations {
+                condition = if n % 2 == 0 {
+                    m.bin(b, Bin::Xor, condition, yes)
+                } else {
+                    m.bin(b, Bin::Xor, yes, condition)
+                };
+            }
+            m.terminate(b, Term::CondBr(condition, then, other));
+            m.call(then, writes, vec![x, x]);
+            m.call(other, writes, vec![y, y]);
+            m.optimise(DEAD);
+            assert_eq!(body(&m, b), 3 + negations);
+            m.optimise(FOLD | DEAD);
+            let Some(Term::CondBr(test, t, f)) = m.term(b) else { panic!("missing condition") };
+            assert_eq!(test, c);
+            let (on_true, on_false) = if negations % 2 == 0 { (x, y) } else { (y, x) };
+            assert_eq!(stores(&m, t), [[on_true, on_true]]);
+            assert_eq!(stores(&m, f), [[on_false, on_false]]);
+            assert_eq!(body(&m, b), 3, "the two reads and their comparison");
+            m.write();
+        }
+    }
+
+    #[test]
     fn a_value_is_reused_below_its_block_and_not_beside_it() {
         let Diamond {
             k:
