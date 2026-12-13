@@ -5,6 +5,7 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+mod fov;
 mod russian;
 
 use std::borrow::Cow;
@@ -16,7 +17,7 @@ use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone, text as tr};
 use crate::modules::gameinput::mnk;
 use crate::vehicle::AutoCenterMode;
 
-use super::{Pick, QUEUED, State, file, save, state};
+use super::{Pick, QUEUED, State, file, save_choice, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -117,6 +118,8 @@ pub(super) struct Menu {
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default on settings pages).
     edit: Option<usize>,
+    /// Present only while the FOV row is visible in the Picture panel.
+    slider: Option<fov::Slider>,
     /// While listening for a key or Mouse1..Mouse5 click to rebind.
     rebind: Option<Rebind>,
     /// Swallow keys until all keys are released after a rebind finishes.
@@ -298,11 +301,15 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
+    } else if fov::mouse(s) {
+        show(s);
     }
     true
 }
 
 fn close(s: &mut State) {
+    fov::cancel(s);
+    s.menu.slider = None;
     mnk::set_capturing_rebind(false);
     s.menu.open = false;
     s.menu.edit = None;
@@ -547,6 +554,10 @@ fn act_on(s: &mut State, act: u32) {
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
         let def = s.opts[o].def;
+        if def.target == Target::FirstPersonFov {
+            fov::adjust(s, o, e, act);
+            return;
+        }
         let n = def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some(step_choice(def, e, n - 1, n));
@@ -613,14 +624,22 @@ fn change(s: &mut State, o: usize, to: Pick) {
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
-    opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
-    };
-    let opt = &mut s.opts[o];
+    if let Err(e) = save_choice(&s.path, &mut s.file, def, text) {
+        // The FOV slider previews before confirmation. All other choices
+        // remain unapplied until the save succeeds, so retry stays possible.
+        if def.target == Target::FirstPersonFov {
+            super::ours(def.target, opt.written());
+        }
+        s.menu.note = Some(tr(
+            "Could not save settings.ini. Check file access and try again.",
+            "Не удалось сохранить settings.ini. Проверьте права доступа к файлу.",
+        ).into());
+        tracing::warn!(path = %s.path.display(), %e, "settings: menu choice not saved");
+        return;
+    }
+    opt.wanted = to;
+    let saved = format!("written to {}", s.path.display());
     let when = match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
@@ -767,7 +786,7 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             tr("Keyboard driving", "Транспорт с клавиатуры"),
             if mnk::keyboard_driving_setting() { "on" } else { "off" }.to_owned(),
             "now",
-            tr("W/S gas/brake, Shift/Ctrl lean, Space handbrake (boats keep jump), Q/E aircraft yaw. F5 toggles.", "W/S: газ и тормоз, Shift/Ctrl: наклон, пробел: ручник или прыжок лодки, Q/E: рыскание. F5 переключает режим."),
+            tr("W/S gas/brake or throttle, Shift/Ctrl lean or pitch, Space handbrake/boat jump, Q/E yaw, G gear. F5 toggles.", "W/S: газ и тормоз или тяга, Shift/Ctrl: наклон или тангаж, пробел: ручник или прыжок лодки, Q/E: рыскание, G: шасси. F5: переключить."),
         ),
         ControlRow::VehicleAutoCenter => (
             tr("Vehicle auto-center", "Автоцентрирование камеры"),
@@ -915,8 +934,9 @@ fn show_controls(s: &State) {
 }
 
 /// The panel for the menu as it stands, shown from the next present.
-fn show(s: &State) {
+fn show(s: &mut State) {
     let page = s.menu.page;
+    let mut previous = s.menu.slider.take();
     if page == CONTROLS_PAGE {
         show_controls(s);
         return;
@@ -945,6 +965,14 @@ fn show(s: &State) {
         };
         let opt = &s.opts[o];
         let selected = top + slot == at;
+        if opt.def.target == Target::FirstPersonFov {
+            let edit = s.menu.edit.filter(|_| selected);
+            rows.push(fov::row(opt, selected, edit));
+            if selected || s.menu.edit.is_none() {
+                s.menu.slider = Some(previous.take().unwrap_or_else(|| fov::Slider::new(top + slot, o)));
+            }
+            continue;
+        }
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, setting_view(opt.def).0, label_tone)];
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
@@ -1021,7 +1049,7 @@ fn show(s: &State) {
     }
     let line = s.menu.note.clone().unwrap_or(state_line);
     rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
-    if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
+    if s.menu.note.is_none() && s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
         let last = rows.len() - 1;
         rows[last] = row(
             Band::Plain,
@@ -1033,7 +1061,9 @@ fn show(s: &State) {
         );
     }
     rows.push(rule());
-    let hints = if s.menu.edit.is_some() {
+    let hints = if s.menu.edit.is_some() && selected.is_some_and(|o| o.def.target == Target::FirstPersonFov) {
+        tr("Left/Right adjust   Down reset   A/Enter save   B/Esc cancel", "Влево/вправо: угол   Вниз: сброс   A/Enter: сохранить   B/Esc: отмена")
+    } else if s.menu.edit.is_some() {
         tr("Left/Right choose   A/Enter set   B/Esc cancel", "Влево/вправо: выбор   A/Enter: принять   B/Esc: отмена")
     } else {
         tr("Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide", "Стрелки: строка/вкладка   Enter/A: правка   Esc/B/F10: выход")
@@ -1060,8 +1090,94 @@ mod tests {
             assert!(lines.len() <= ABOUT_ROWS, "{key}: {lines:?}");
             assert!(lines.iter().all(|line| line.chars().count() <= usize::from(COLUMNS - 2)), "{key}");
         }
+        assert_eq!(russian::value("Game default"), "Как в игре");
+        assert_eq!(russian::value("120 deg"), "120 град.");
         assert_eq!(wrap("тени и свет", 6), ["тени и", "свет"]);
         assert_eq!(russian::value("default (DLSS where the card has it, else FSR)"), "Авто (DLSS / FSR)");
+    }
+
+    #[test]
+    fn reflection_quality_waits_for_restart_in_both_directions() {
+        use crate::settings::{BLOCK_SIZE, applying, load};
+        use std::sync::atomic::Ordering;
+
+        // load and applying touch process-wide settings shared with other tests.
+        const CHILD: &str = "LARP_TEST_REFLECTION_RESTART";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!("larp-reflections-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("settings.ini");
+        std::fs::write(&path, "[untested]\nreflection_quality = default\n").unwrap();
+        let apply = |title: i32| {
+            let mut block = [0u8; BLOCK_SIZE];
+            block[0x4c4..0x4c8].copy_from_slice(&title.to_le_bytes());
+            // SAFETY: this test owns a complete, writable settings block.
+            unsafe { applying(block.as_mut_ptr()) };
+            i32::from_le_bytes(block[0x4c4..0x4c8].try_into().unwrap())
+        };
+        load(path.clone());
+        assert_eq!(apply(0), 0);
+        for (actions, saved, title, current, next) in [
+            (&[LEFT][..], "ultra", 0, 0, 3),
+            (&[RIGHT, RIGHT][..], "low", 1, 3, 0),
+            (&[LEFT][..], "default", 1, 0, 1),
+        ] {
+            {
+                let mut guard = state();
+                let s = guard.as_mut().unwrap();
+                s.live = true;
+                s.menu.page = 1;
+                let rows = on_page(s, 1);
+                let row = rows.iter()
+                    .position(|&i| s.opts[i].def.key == "reflection_quality")
+                    .unwrap();
+                s.menu.cursor[1] = row;
+                act_on(s, CONFIRM);
+                for &action in actions {
+                    act_on(s, action);
+                }
+                act_on(s, CONFIRM);
+                let opt = &s.opts[rows[row]];
+                assert_eq!(when_text(opt.when(s.live)).0, "next start");
+                assert_ne!(opt.wanted, opt.running);
+                assert_eq!(opt.queued, None);
+                assert!(!QUEUED.load(Ordering::Acquire));
+            }
+            assert_eq!(apply(title), current);
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                format!("[untested]\nreflection_quality = {saved}\n")
+            );
+            load(path.clone());
+            assert_eq!(apply(1), next);
+        }
+
+        let mut guard = state();
+        let s = guard.as_mut().unwrap();
+        s.live = true;
+        for (key, when) in [("mirror_quality", When::Reset), ("particle_quality", When::Now)] {
+            let i = s.opts.iter().position(|o| o.def.key == key).unwrap();
+            assert_eq!(s.opts[i].when(s.live), when);
+            change(s, i, Some(1));
+            assert_eq!(s.opts[i].queued, Some(Some(1)));
+            assert!(QUEUED.swap(false, Ordering::AcqRel));
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     /// The screen effects' help texts carry their warnings: each is shown whole in the
