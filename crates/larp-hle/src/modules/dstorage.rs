@@ -18,7 +18,7 @@
 //!
 //! A BCPack request from a file is served from the decoded-result store
 //! when it holds the same request's bytes, and its decoded bytes are kept
-//! there when not ([`store`]); every other request is decoded.
+//! there when not ([`store`]). Plain zlib reads may reuse decoded bytes in RAM.
 //! Diagnostics builds count the requests and their time ([`stats`]).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -34,6 +34,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
+mod inflate_cache;
 mod stats;
 mod store;
 
@@ -150,10 +151,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     };
     if handle as isize == -1 {
         let error = std::io::Error::last_os_error();
-        tracing::warn!(path = name, %error, "dstorage: opening a file failed");
+        tracing::warn!(archive = basename(&name), %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    tracing::debug!(path = name, iid = iid_text(iid), "dstorage: file opened");
+    tracing::debug!(archive = basename(&name), iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
@@ -270,7 +271,11 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 // Files.
 
 struct File {
+    generation: u64,
     file: std::fs::File,
+    // FILE_SHARE_READ excludes writers for this open. Keep the length off
+    // the workers' hot path along with the store's file identity.
+    length: Option<u64>,
     /// Per-worker reopened handles so concurrent `seek_read` calls don't
     /// serialize on Windows' kernel `FILE_OBJECT` lock (#3951, ~4x faster).
     readers: Mutex<Vec<std::fs::File>>,
@@ -282,7 +287,10 @@ struct File {
 
 impl File {
     fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
+        static NEXT_OPEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            generation: NEXT_OPEN.fetch_add(1, Ordering::Relaxed),
+            length: file.metadata().ok().map(|m| m.len()),
             file,
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
@@ -474,17 +482,9 @@ fn total_ram_gib() -> Option<u64> {
 
 /// Physical-RAM worker tiers matching `larp_gpu::pipeline::make::memory_cap`.
 ///
-/// Unset `LARP_DSTORAGE_WORKERS` shares system RAM with concurrent host
-/// D3D12 pipeline compilation (~400–600 MiB working set per compile worker,
-/// capped by the same tiers) and DirectStorage staging (`STAGING` = 32 MiB
-/// default, plus per-worker decode allocations and thread stacks). Bounding
-/// default decompression workers to `memory_cap(ram_gib)` (4 at <=16 GiB,
-/// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
-/// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
-/// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
-/// on high-core-count, 16–32 GiB PCs while workers run at
-/// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `LARP_DSTORAGE_WORKERS` /
-/// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
+/// RAM shared with pipeline compilation, staging and per-worker decode
+/// buffers limits the default worker pool. Explicit worker overrides
+/// still take precedence. Workers run at normal priority for streaming.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
@@ -498,6 +498,21 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
+}
+
+// On smaller CPUs a burst of ordinary reads can occupy every logical
+// processor alongside title recording and list translation. Keep normal
+// priority for audio and streaming progress, and leave dedicated E-core
+// placement and explicit worker overrides alone. Two workers on a 6C/12T
+// host kept the camera transition smooth even on the initial cache miss.
+fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
+    if ecores >= 4 {
+        base.min(ecores)
+    } else if parallelism <= 12 {
+        base.min(2)
+    } else {
+        base
+    }
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -535,7 +550,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             .map_or_else(
                 || {
                     let base = dstorage_workers_for(total_ram_gib(), parallelism);
-                    if ecores >= 4 { base.min(ecores) } else { base }
+                    streaming_workers(base, parallelism, ecores)
                 },
                 |n| n.clamp(1, 64),
             );
@@ -1135,6 +1150,9 @@ extern "system" fn submit(this: QueueRef) {
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
     lanes.submit(id);
+    // Workers recheck the lane predicate under this lock. Release it first
+    // so a woken worker can start a read without contending with Submit.
+    drop(lanes);
     scheduler.work.notify_all();
 }
 
@@ -1146,16 +1164,31 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+fn basename(path: &str) -> &str {
+    path.rsplit(['/', '\\', ':']).next().unwrap_or_default()
+}
+
 /// Says why a request failed; its result.
+#[cold]
 fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
+    fail_with_read(request, hr, why, None)
+}
+
+#[cold]
+fn fail_with_read(request: &Request, hr: HRESULT, why: &str, read: Option<usize>) -> HRESULT {
     tracing::warn!(
         options = format_args!("{:#x}", request.options),
+        archive = request
+            .file_source()
+            .and_then(|_| file_id(request))
+            .and_then(store::FileId::basename),
         offset = request.offset,
         source_size = request.source_size,
+        read,
         destination_size = request.destination_size,
         intermediate_size = request.intermediate_size,
         tag = request.tag,
-        name = text(request.name),
+        name = basename(&text(request.name)),
         hr = format_args!("{:#010x}", hr as u32),
         "dstorage: request failed: {why}"
     );
@@ -1174,7 +1207,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             tracing::error!(
                 options = format_args!("{options:#x}"),
                 destination_size = request.destination_size,
-                name = text(request.name),
+                name = basename(&text(request.name)),
                 "dstorage: requests that name their destination by physical pages are not supported: they fail \
                  with their destinations unwritten"
             );
@@ -1194,6 +1227,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
+        if matches!(into, None | Some(Destination::Refused)) {
+            return Err(fail(E_INVALIDARG, "copying"));
+        }
         // A file read into a title address is the kernel's write, and the
         // kernel does not fault into the GPU side's guard: a block guarded
         // again between `kernel_write_begins` and the read (the guard over all
@@ -1202,20 +1238,29 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // at the failed request (runs amd-C and amd-C2, seconds after the
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
-        let bounce = options & MEMORY_SOURCE == 0;
+        let bytes = if options & MEMORY_SOURCE == 0 {
+            Some(read_file_bytes(request)?)
+        } else {
+            None
+        };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                if !bounce {
-                    return read_into(request, out).map(|()| size);
+                if let Some(data) = &bytes {
+                    out.copy_from_slice(data);
+                    return Ok(size);
                 }
-                let mut data = vec![0; size];
-                read_into(request, &mut data)?;
-                out.copy_from_slice(&data);
-                Ok(size)
+                read_into(request, out).map(|()| size)
             })
         })
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
+    }
+    if let Some(result) = inflate_cache::serve(request) {
+        let entry = result?;
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| entry.fill(request, out))
+        })?;
+        return Ok(Served::Decoded);
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
@@ -1279,10 +1324,11 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
 fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
+    let source = read_source(request)?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
+        let n = inflate(&source, &mut packed)
+            .map_err(|hr| fail_with_read(request, hr, "zlib before BCPack", Some(source.len())))?;
         packed.truncate(n);
         return Ok(Cow::Owned(packed));
     }
@@ -1296,7 +1342,11 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+        None => inflate(source, out).or_else(|hr| {
+            // A failed recovery must not replace the original decoder HRESULT.
+            inflate_cache::recover(request, source, out)
+                .map_err(|why| fail_with_read(request, hr, &format!("zlib ({why})"), Some(source.len())))
+        }),
     }
 }
 
@@ -1328,7 +1378,7 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     if use_libdeflate() {
         return inflate_libdeflate(source, out);
     }
-    inflate_zlib(source, out)
+    inflate_zlib(source, out).map_err(|_| INVALID_DATA)
 }
 
 fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
@@ -1338,7 +1388,7 @@ fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     }
     DECOMP.with_borrow_mut(|slot| {
         let Some(d) = slot.as_mut() else {
-            return inflate_zlib(source, out);
+            return inflate_zlib(source, out).map_err(|_| INVALID_DATA);
         };
         let out_len = out.len();
         let mut scratch = [0u8; 1];
@@ -1353,7 +1403,7 @@ fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     })
 }
 
-fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1391,7 +1441,12 @@ fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
             other => {
                 tracing::debug!(?other, "dstorage: zlib stream");
-                Err(INVALID_DATA)
+                Err(state.error_message().unwrap_or(match other {
+                    Ok(zlib_rs::Status::BufError) => "incomplete stream or insufficient output space",
+                    Ok(zlib_rs::Status::StreamEnd) => "output exceeds destination",
+                    Err(error) => error.as_str(),
+                    _ => "zlib stream did not end",
+                }))
             }
         }
     })
@@ -1420,6 +1475,42 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+/// Reads `request.source`'s file for `source_size` bytes at `offset`.
+///
+/// The range is checked against the file's length first: a request past the
+/// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
+/// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
+fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+    let size = request.source_size as usize;
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: a file object we created; the title keeps it open.
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let file_len = match state.length {
+        Some(len) => len,
+        None => state
+            .file
+            .metadata()
+            .map_err(|error| fail_with_read(request, from_win32(&error), "querying file length", Some(0)))?
+            .len(),
+    };
+    if request
+        .offset
+        .checked_add(u64::from(request.source_size))
+        .is_none_or(|end| end > file_len)
+    {
+        return Err(fail_with_read(request, END_OF_FILE, "source range past EOF", Some(0)));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|_| fail_with_read(request, E_OUTOFMEMORY, "allocating source", Some(0)))?;
+    bytes.resize(size, 0);
+    read_into(request, &mut bytes)?;
+    Ok(bytes)
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
 fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
@@ -1430,9 +1521,7 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(Cow::Owned(read_file_bytes(request)?))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1451,21 +1540,26 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let owned = entry.reader();
     let file = owned.as_ref().unwrap_or(&entry.file);
-    let mut done = 0;
-    let result = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
-    };
+    let result = read_exact_at(file, out, request.offset);
     if let Some(reader) = owned {
         entry.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
-    result
+    result.map_err(|(done, hr)| fail_with_read(request, hr, "reading the source", Some(done)))
+}
+
+/// The range has already been checked against the file length. Report the
+/// actual prefix read on error, never the size of the allocated buffer.
+#[inline]
+fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
+    let mut done = 0;
+    while done < out.len() {
+        match file.seek_read(&mut out[done..], offset + done as u64) {
+            Ok(0) => return Err((done, END_OF_FILE)),
+            Ok(n) => done += n,
+            Err(error) => return Err((done, from_win32(&error))),
+        }
+    }
+    Ok(())
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -1489,8 +1583,15 @@ fn into_destination(
             // SAFETY: the buffer holds the request's `destination_size`
             // bytes, at least `len`, and the request's hold keeps them until
             // it has run.
-            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-            return fill(out).map(drop);
+            let whole = request.destination_size as usize;
+            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), whole) };
+            let written = fill(&mut out[..len])?;
+            // Every byte of the destination is written: those the request
+            // does not bring are zeros. The buffer's bytes are not zeroed
+            // when it is made (`larp_gpu::mips`, a pooled buffer holds an
+            // earlier read's), and its detiling reads every byte.
+            zero_rest(out, written);
+            return Ok(());
         }
         // (None: a page destination, which `execute` fails before.)
         Some(Destination::Refused) | None => return Err(E_INVALIDARG),
@@ -1508,7 +1609,16 @@ fn into_destination(
     // drain that began meanwhile took the destination half written, with
     // nothing to tell it again. (After a failure too: part may be written.)
     larp_gpu::kernel_wrote(request.destination as usize, len);
+    #[cfg(test)]
+    inflate_cache::tests::NOTIFIED.set(Some((request.destination as usize, len)));
     done.map(drop)
+}
+
+/// Zeroes `out` from `written` on (nothing when the bytes written fill it).
+fn zero_rest(out: &mut [u8], written: usize) {
+    if let Some(rest) = out.get_mut(written..) {
+        rest.fill(0);
+    }
 }
 
 /// Slots by the 2020 order, which the argument shapes at
@@ -1540,8 +1650,29 @@ pub(crate) fn module() -> HleModule {
 mod queue_tests {
     use super::*;
 
+    /// A mip buffer's destination is written whole: what the request does
+    /// not bring is zeros, whatever the buffer held before.
+    #[test]
+    fn the_rest_of_a_buffer_destination_is_zeroed() {
+        let mut out = [0xA5u8; 16];
+        zero_rest(&mut out, 10);
+        assert_eq!(out[..10], [0xA5; 10]);
+        assert_eq!(out[10..], [0; 6]);
+        let mut full = [0xA5u8; 4];
+        zero_rest(&mut full, 4);
+        assert_eq!(full, [0xA5; 4]);
+        zero_rest(&mut full, 9);
+        assert_eq!(full, [0xA5; 4]);
+    }
+
     #[test]
     fn dstorage_workers_are_capped_by_installed_memory() {
+        assert_eq!(streaming_workers(12, 12, 0), 2);
+        assert_eq!(streaming_workers(4, 8, 0), 2);
+        assert_eq!(streaming_workers(1, 1, 0), 1);
+        assert_eq!(streaming_workers(2, 2, 0), 2);
+        assert_eq!(streaming_workers(12, 12, 6), 6);
+        assert_eq!(streaming_workers(12, 16, 0), 12);
         assert_eq!(dstorage_workers_for(Some(15), 16), 4);
         assert_eq!(dstorage_workers_for(Some(16), 16), 4);
         assert_eq!(dstorage_workers_for(Some(17), 16), 6);
@@ -1759,5 +1890,66 @@ mod queue_tests {
             .expect("small stream resumes once oversized finishes");
         assert_eq!(resumed.lane, 2);
         lanes.finish(&resumed, Ok(()));
+    }
+
+    #[test]
+    fn short_reread_counts_only_the_prefix_and_preserves_the_decode_error() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-retry-{}.rpf", std::process::id()));
+        std::fs::write(&path, b"hello").unwrap();
+        let handle = std::fs::File::open(&path).unwrap();
+        let mut bytes = [0xa5; 4];
+        assert_eq!(read_exact_at(&handle, &mut bytes, 2), Err((3, END_OF_FILE)));
+        assert_eq!(&bytes, b"llo\xa5");
+        let name = r"X:\private/folder\TEST.RPF";
+        assert_eq!(basename(name), "TEST.RPF");
+        let id = store::FileId::of(name, &handle).unwrap();
+        assert_eq!(id.basename(), Some("test.rpf"));
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(handle, Some(id)));
+        let request = Request {
+            source: file.cast_const(),
+            offset: 2,
+            destination_size: 65536,
+            ..test_req(4, ZLIB)
+        };
+        let mut out = vec![0xa5; 65536];
+        assert_eq!(unpack(&request, 0, None, b"bad!", &mut out), Err(INVALID_DATA));
+        assert!(out.iter().all(|&b| b == 0xa5));
+        release::<File>(file.cast());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A file read whose range runs past the file's end fails with
+    /// `END_OF_FILE` before the request's size is allocated.
+    #[test]
+    fn a_past_eof_file_read_fails_without_allocating_source_size() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-eof-{}.bin", std::process::id()));
+        std::fs::write(&path, b"hello").unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let mut out = [0xa5u8; 4];
+        let request = Request {
+            destination: out.as_mut_ptr().cast(),
+            source: file.cast_const(),
+            offset: 2,
+            ..test_req(u32::MAX, 0)
+        };
+        assert_eq!(read_file_bytes(&request), Err(END_OF_FILE));
+        assert_eq!(read_source(&request).unwrap_err(), END_OF_FILE);
+        let overflow = Request {
+            offset: u64::MAX,
+            source_size: 4,
+            destination_size: 4,
+            ..request
+        };
+        assert!(matches!(execute(&overflow, Some(&Destination::Title)), Err(END_OF_FILE)));
+        assert_eq!(out, [0xa5; 4]);
+        let empty = Request { source_size: 0, ..overflow };
+        assert!(read_file_bytes(&empty).unwrap().is_empty());
+        // A range that fits is still read, and its bytes still come back.
+        let in_range = Request { offset: 1, ..overflow };
+        assert!(matches!(execute(&in_range, Some(&Destination::Title)), Ok(Served::Plain)));
+        assert_eq!(&out, b"ello");
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
     }
 }

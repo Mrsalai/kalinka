@@ -310,10 +310,15 @@ fn make_ready() -> Option<Ready> {
 /// triangles need of it, and its offsets stay where they are. Where one cannot be made it is
 /// made whole.
 fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
-    let batched = crate::renderopt::enabled("LARP_RT_BATCH_COPIES")
+    let requested = crate::renderopt::enabled("LARP_RT_BATCH_COPIES");
+    let batched = requested
         .then(|| pass(device, "paired triangle positions", &paired_triangles(), &TRIANGLES_ROOT))
         .flatten();
     let batch_copies = batched.is_some();
+    PAIRED_SHADER.store(batch_copies, Ordering::Relaxed);
+    if requested && !batch_copies {
+        tracing::warn!("RT paired position shader unavailable, using individual copies");
+    }
     let triangles = batched.or_else(|| pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT))?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
@@ -1371,7 +1376,8 @@ pub(crate) fn released(at: usize, len: usize) {
 }
 
 /// The host GPU address of the top level a structure view names, for a translated query
-/// (`draw.rs`): the host structure mapped at `title`, else our empty one; kept alive with
+/// (`draw.rs`): the mapped host structure, or our empty one unless an
+/// unbuilt dispatch is skipped ([`drop_unbuilt`]). The structure is kept alive with
 /// what it holds until `list` is reset. `None` before [`Ready`] is made: the dispatch is
 /// dropped. Counted for the program `hash` (as logs name it), whose structure view `view`
 /// (its slot: `sites::view_slot` for a program of the table, the `k` a replacement's
@@ -1422,9 +1428,75 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
+    // A top level in the title's structure memory whose first build has not been recorded
+    // yet: the dispatch is dropped until it has been, not bound to the empty one (SousaTrashBin
+    // 747eec1). With a warm driver cache the title's first builds are recorded before the first
+    // dispatches that trace them. With a cold cache (the driver making pipelines as they are
+    // first used) the builds are recorded seconds later, and a program that traces the empty
+    // top level there never ends: 3592426e3e9142d8 (Primary_GatherVBuffer_WithFar), the first
+    // world frames after a driver cache rebuild, device removed 0x887A0006. A view of an
+    // address outside that memory still gets the empty one. `LARP_DROP_UNBUILT_RT=0` binds the
+    // empty one as before.
+    if drop_unbuilt()
+        && let Some(t) = title.filter(|&t| t != 0 && in_structure_memory(t))
+    {
+        count(hash, P_DROPPED);
+        dropped_unbuilt(hash, t, "a top level in the title's structure memory not built yet");
+        return None;
+    }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
+}
+
+/// Whether `at` lies in a block of the title's structure memory ([`Block`], named by its card
+/// address): a top level the title allocated, built or not.
+fn in_structure_memory(at: u64) -> bool {
+    let b = blocks();
+    b.by_gpu.range(..=at).next_back().is_some_and(|(&gpu, block)| at - gpu < block.width)
+}
+
+/// Radeon can hang while tracing a top level that is still waiting
+/// for its first build (vodka-rdna 48c2cb4, SousaTrashBin 747eec1).
+/// Other adapters retain the existing empty-TLAS fallback by default.
+fn drop_unbuilt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| drop_unbuilt_for(
+        larp_shader::emit::host_is_amd(),
+        std::env::var("LARP_DROP_UNBUILT_RT").ok().as_deref(),
+    ))
+}
+
+fn drop_unbuilt_for(amd: bool, asked: Option<&str>) -> bool {
+    match asked.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => amd,
+    }
+}
+
+#[test]
+fn unbuilt_rt_guard_defaults_to_radeon_only() {
+    assert!(drop_unbuilt_for(true, None));
+    assert!(!drop_unbuilt_for(false, None));
+    assert!(!drop_unbuilt_for(true, Some(" OFF ")));
+    assert!(drop_unbuilt_for(false, Some("1")));
+    assert!(!drop_unbuilt_for(false, Some("invalid")));
+}
+
+/// A dispatch of the program `hash` dropped by [`drop_unbuilt`]'s rule: said once per program.
+fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::warn!(
+            hash,
+            title = format_args!("{title:#x}"),
+            why,
+            "host ray tracing: a dispatch over structures nothing has built is dropped (LARP_DROP_UNBUILT_RT=0 runs it)"
+        );
+    }
 }
 
 // ---- the prebuilt structures' buffers ----
@@ -2164,8 +2236,18 @@ pub(crate) fn walks_bound(hash: &str) {
 /// nor replaced, whose walks read title memory where nothing
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
-pub(crate) fn walks_unbuilt(hash: &str) {
-    {
+///
+/// False: the dispatch is dropped ([`drop_unbuilt`]). Its walks read node memory that no
+/// build ever writes in the console's layout (the host builds its own structures, and under
+/// `LARP_RT=off` nothing builds at all), and on AMD such a walk can run without end: the
+/// device removed 0x887A0006 in 6d7fe7745ab9c6d8 (RaytraceVBuffer_..._WithFar) right after
+/// this program was said (2026-12-12). Its effect is lost either way: what it would have
+/// traced is not there.
+pub(crate) fn walks_unbuilt(hash: &str) -> bool {
+    let run = !drop_unbuilt();
+    if !run {
+        dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
+    } else {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
@@ -2184,6 +2266,7 @@ pub(crate) fn walks_unbuilt(hash: &str) {
             None => u.push((hash.to_owned(), 1)),
         }
     }
+    run
 }
 
 /// [`walks_unbuilt`]'s dispatches since the last report: program, count.
@@ -2977,9 +3060,41 @@ fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -
     flags & ALLOW_COMPACTION != 0 || (updating && prev_compactable)
 }
 
+// Tequila v0.2.0 (vaststudios, VODKA #669). Only a full build can emit a compacted size.
+// Remember allocation failure as well, so one batch attempts it at most once.
+fn compaction_buffer<T>(
+    post: &std::cell::OnceCell<Option<T>>,
+    flags: u32,
+    allocate: impl FnOnce() -> Option<T>,
+) -> Option<&T> {
+    if flags & ALLOW_COMPACTION == 0 {
+        return None;
+    }
+    post.get_or_init(allocate).as_ref()
+}
+
 #[cfg(test)]
 mod compaction_tests {
-    use super::{ALLOW_COMPACTION, compactable_after_build};
+    use super::{ALLOW_COMPACTION, compactable_after_build, compaction_buffer};
+
+    #[test]
+    fn refits_skip_compaction_storage_and_full_builds_share_it() {
+        let post = std::cell::OnceCell::new();
+        let flags = ALLOW_COMPACTION | 0x20;
+        assert_eq!(compaction_buffer(&post, flags & !ALLOW_COMPACTION, || panic!()), None);
+        assert!(post.get().is_none());
+        // Incompatible refit promoted to a full build.
+        assert_eq!(compaction_buffer(&post, flags & !0x20, || Some(42)), Some(&42));
+        assert_eq!(compaction_buffer(&post, 0, || panic!()), None);
+        assert_eq!(compaction_buffer(&post, ALLOW_COMPACTION, || panic!()), Some(&42));
+    }
+
+    #[test]
+    fn compaction_allocation_failure_is_not_retried_per_job() {
+        let post = std::cell::OnceCell::<Option<u32>>::new();
+        assert_eq!(compaction_buffer(&post, ALLOW_COMPACTION, || None), None);
+        assert_eq!(compaction_buffer(&post, ALLOW_COMPACTION, || panic!()), None);
+    }
 
     #[test]
     fn in_place_update_preserves_prior_compactability() {
@@ -3560,12 +3675,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
-    // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
-    // (one taken by a structure skipped below stays unused).
-    let post = {
-        let compactable = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
-        (compactable > 0).then(|| post_build(compactable)).flatten()
-    };
+    // An incompatible refit can revert to a full build, so count the original
+    // flags for capacity but allocate only after resolving the effective flags.
+    let max_slots = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
+    let post = std::cell::OnceCell::new();
     let mut slots = 0u32;
     // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
     // ([`shown_built`]), once the builds are recorded.
@@ -3621,7 +3734,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let instance_descs = instances.map_or(0, |t| t.0);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
-            let compactable = flags & ALLOW_COMPACTION != 0;
+            // Keep the driver allocation outside the structure map's write lock.
+            let post_for_job = compaction_buffer(&post, flags, || post_build(max_slots));
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
@@ -3733,7 +3847,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 range
             };
             // Its compacted size's qword.
-            let slot = post.as_ref().filter(|_| compactable).map(|p| {
+            let slot = post_for_job.map(|p| {
                 slots += 1;
                 (p.clone(), slots - 1)
             });
@@ -3831,6 +3945,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
         }
     }
+    let post = post.into_inner().flatten().filter(|_| slots != 0);
     if descs.is_empty() {
         // A prepared instance array can still be visible to later title work.
         if !instances_prepared.arrays.is_empty() {
@@ -3841,6 +3956,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         return passes;
     }
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
+    if report_activity() {
+        BUILD_BATCHES.fetch_add(1, Ordering::Relaxed);
+        if scratch_len == 0 && descs.len() > 1 {
+            MULTI_TITLE_BATCHES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let scratch = if scratch_len != 0 {
         let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
             // The structures stay mapped but unbuilt this time: they are taken out.
@@ -3861,7 +3982,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             (jobs[*k].top, desc.DestAccelerationStructureData, memory)
         });
         parallel_scratch(builds, |bytes| {
-            buffer(bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing parallel scratch")
+            let result = buffer(bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing parallel scratch");
+            if result.is_none() && report_activity() {
+                ALLOCATION_FAILURES.fetch_add(1, Ordering::Relaxed);
+            }
+            result
         })
     } else {
         None
@@ -3991,6 +4116,35 @@ struct BuildMemory {
     scratch: BuildScratch,
     need: u64,
     size: u64,
+}
+
+static BUILD_BATCHES: AtomicU64 = AtomicU64::new(0);
+static MULTI_TITLE_BATCHES: AtomicU64 = AtomicU64::new(0);
+static ALLOCATION_FAILURES: AtomicU64 = AtomicU64::new(0);
+static COPY_CANDIDATES: AtomicU64 = AtomicU64::new(0);
+static PAIRED_SHADER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn report_activity() -> bool {
+    static REPORT: OnceLock<bool> = OnceLock::new();
+    *REPORT.get_or_init(|| crate::renderopt::enabled("LARP_FRAME_BENCH"))
+}
+
+pub(crate) fn report_build_activity() {
+    if report_activity() {
+        let (redirected_builds, paired_copies) = build_activity();
+        tracing::info!(
+            parallel = parallel_builds(),
+            pairing_requested = crate::renderopt::enabled("LARP_RT_BATCH_COPIES"),
+            paired_shader_ready = PAIRED_SHADER.load(Ordering::Relaxed),
+            build_batches = BUILD_BATCHES.load(Ordering::Relaxed),
+            multi_title_batches = MULTI_TITLE_BATCHES.load(Ordering::Relaxed),
+            scratch_allocation_failures = ALLOCATION_FAILURES.load(Ordering::Relaxed),
+            redirected_builds,
+            adjacent_pairs_checked = COPY_CANDIDATES.load(Ordering::Relaxed),
+            paired_copies,
+            "frame budget: cumulative ray tracing activity since startup"
+        );
+    }
 }
 
 fn parallel_builds() -> bool {
@@ -4468,6 +4622,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
     copies.triangles.bind(l);
     let mut previous_views = None;
     let mut pairs = 0u64;
+    let mut candidates = 0u64;
     for (k, range) in writes {
         let job = &jobs[*k];
         let geometries = job.geometries.len() as u32;
@@ -4478,7 +4633,9 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             // SAFETY: triangle descriptions (`geometry` makes only those).
             let t = unsafe { d.Anonymous.Triangles };
             let pair = if copies.batch_copies {
-                paired_indices(&t, triangles, job.geometries.get(g + 1))
+                let next = job.geometries.get(g + 1);
+                candidates += u64::from(next.is_some());
+                paired_indices(&t, triangles, next)
             } else {
                 None
             };
@@ -4511,6 +4668,9 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
         l.hold(Box::new(range.clone()));
         POS[X_WRITTEN].fetch_add(1, Ordering::Relaxed);
         POS[X_TRIANGLES].fetch_add(u64::from(first), Ordering::Relaxed);
+    }
+    if candidates > 0 && report_activity() {
+        COPY_CANDIDATES.fetch_add(candidates, Ordering::Relaxed);
     }
     if pairs > 0 {
         PAIRED_COPIES.fetch_add(pairs, Ordering::Relaxed);
