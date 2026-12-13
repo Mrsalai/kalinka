@@ -570,6 +570,23 @@ fn upscaler_on() -> bool {
     crate::rr::ready() || crate::dlssfg::generated_each() > 0
 }
 
+/// Skip the texture heap check with `None`. Otherwise report whether the card
+/// is over target, the only case where a smaller fraction of free space
+/// justifies moving textures.
+pub(crate) fn compaction_pressure(always: bool) -> Option<bool> {
+    compaction_pressure_for(figures(), always, upscaler_on())
+}
+
+fn compaction_pressure_for(figures: Option<Figures>, always: bool, upscaler: bool) -> Option<bool> {
+    let Some(f) = figures else { return always.then_some(false) };
+    let target = f.target();
+    // On a tight budget, copies can already spill to PC memory well before
+    // the card gets near its target (#1008). Use this frame's budget, which
+    // can fall during a drive. Larger budgets keep the old gate on GPU copies.
+    let past_cap = f.budget < SHARE_UNDER && f.used > placement_cap(f.budget, upscaler);
+    (always || past_cap || f.used > target.saturating_sub(256 << 20)).then_some(f.used > target)
+}
+
 fn placement_room() -> u64 {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
@@ -745,6 +762,51 @@ mod tests {
         // (LarpCity PR #5691: the margin is a thirty-second now.)
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 32);
+    }
+
+    #[test]
+    fn compaction_checks_fragmentation_past_the_active_copy_cap_on_tight_budgets() {
+        let card = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
+        let scan = |used, upscaler| compaction_pressure_for(Some(Figures { used, ..card }), false, upscaler);
+        for upscaler in [false, true] {
+            let cap = placement_cap(card.budget, upscaler);
+            assert_eq!(scan(cap, upscaler), None);
+            assert_eq!(scan(cap + 1, upscaler), Some(false));
+        }
+        let reserved = placement_cap(card.budget, true) + 1;
+        assert_eq!(scan(reserved, false), None);
+        assert_eq!(scan(reserved, true), Some(false));
+
+        // #1008 reported 6365 MiB used with 539 MiB free in 1696 MiB of
+        // pooled heaps. This missed the previous near-target check.
+        let used = 6365 << 20;
+        assert!(used < card.target() - (256 << 20));
+        let over = scan(used, false).unwrap();
+        assert!(!over);
+        let wanted = |free: u64| crate::texheap::compaction_wanted(1696 << 20, (1696 << 20) - free, 32 << 20, over);
+        assert!(wanted(539 << 20));
+        assert!(!wanted(400 << 20), "under a quarter free and still below target");
+        assert_eq!(scan(card.target(), false), Some(false));
+        assert_eq!(scan(card.target() + 1, false), Some(true));
+    }
+
+    #[test]
+    fn compaction_keeps_the_near_target_gate_and_explicit_override() {
+        assert_eq!(compaction_pressure_for(None, false, false), None);
+        assert_eq!(compaction_pressure_for(None, true, false), Some(false));
+        for budget in [2 * GIB, SHARE_UNDER, 16 * GIB] {
+            let card = Figures { budget, system: 16 * GIB, used: 0 };
+            let near = card.target() - (256 << 20);
+            let scan = |used, always| compaction_pressure_for(Some(Figures { used, ..card }), always, false);
+            assert_eq!(scan(near, false), None);
+            assert_eq!(scan(near + 1, false), Some(false));
+            assert_eq!(scan(0, true), Some(false));
+            assert_eq!(scan(card.target() + 1, true), Some(true));
+        }
+        let card = Figures { budget: SHARE_UNDER, system: 16 * GIB, used: 9 * GIB };
+        assert_eq!(compaction_pressure_for(Some(card), false, true), None);
+        let reduced = Figures { budget: SHARE_UNDER - 1, ..card };
+        assert_eq!(compaction_pressure_for(Some(reduced), false, true), Some(false));
     }
 
     // LarpCity PR #5691: the streaming pressure.

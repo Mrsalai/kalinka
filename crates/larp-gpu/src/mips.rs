@@ -2306,11 +2306,8 @@ fn check_compaction() {
         std::env::var("LARP_COMPACT_TEXTURES")
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
     });
-    let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
-    let Some(card_over) = compaction_pressure(figures, always) else { return };
-    let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
-    let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
-    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
+    let Some(card_over) = crate::cardmem::compaction_pressure(always) else { return };
+    if !crate::texheap::fragmented(card_over) {
         return;
     }
     let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
@@ -2323,14 +2320,6 @@ fn check_compaction() {
         && let Some(m) = guard.as_mut()
     {
         compact(m, &sparse);
-    }
-}
-
-fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool> {
-    match figures {
-        Some((used, target)) if always || used > target.saturating_sub(256 << 20) => Some(used > target),
-        _ if always => Some(false),
-        _ => None,
     }
 }
 
@@ -3700,18 +3689,7 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{compaction_pressure, kept_limit};
-
-    #[test]
-    fn heap_scans_require_pressure_or_an_explicit_override() {
-        let target = 7000 << 20;
-        assert_eq!(compaction_pressure(None, false), None);
-        assert_eq!(compaction_pressure(None, true), Some(false));
-        assert_eq!(compaction_pressure(Some((target - (256 << 20), target)), false), None);
-        assert_eq!(compaction_pressure(Some((target - 1, target)), false), Some(false));
-        assert_eq!(compaction_pressure(Some((target + 1, target)), false), Some(true));
-        assert_eq!(compaction_pressure(Some((0, target)), true), Some(false));
-    }
+    use super::kept_limit;
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
