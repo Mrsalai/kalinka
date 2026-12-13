@@ -730,6 +730,25 @@ fn half(v: f32) -> u16 {
     ((exp as u16) << 10) | ((bits >> 13) & 0x3FF) as u16
 }
 
+/// Exercise a non-PQ upload without a live HDR output or worker snapshot.
+///
+/// # Safety
+/// The destination and row pitch must satisfy `encode_with_white`.
+#[cfg(test)]
+unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
+    // SAFETY: the caller provides the same writable rows.
+    unsafe { encode_with_white(picture, texel, to, pitch, None) };
+}
+
+#[test]
+fn sdr_ten_bit_overlay_uses_display_values_without_a_pq_snapshot() {
+    let picture = Picture { width: 1, height: 1, pixels: vec![[255, 128, 0]] };
+    let mut word = 0u32;
+    // SAFETY: one writable R10G10B10A2 texel.
+    unsafe { encode(&picture, Texel::Rgb10a2, std::ptr::from_mut(&mut word).cast(), 4) };
+    assert_eq!(word, 1023 | (513 << 10) | (3 << 30));
+}
+
 /// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
 /// The colours are display values: stored as they are in the eight- and
 /// ten-bit formats (which the title's frame fills with display values),
@@ -739,7 +758,7 @@ fn half(v: f32) -> u16 {
 /// # Safety
 /// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
 /// at least `picture.width * texel.bytes()`.
-pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize, pq_white: Option<u32>) {
+pub(crate) unsafe fn encode_with_white(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize, pq_white: Option<u32>) {
     let pq = pq_white.map(f32::from_bits);
     let mut pq_cache: std::collections::HashMap<[u8; 3], u32> = std::collections::HashMap::new();
     let linear = |v: u8| {
@@ -804,7 +823,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Picture, Place, SLOTS, Texel, changed_panel, encode, perf, raster, scale, size};
+    use super::{Look, PLACES, Panel, Picture, Place, SLOTS, Texel, changed_panel, encode_with_white, perf, raster, scale, size};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -926,7 +945,7 @@ mod copy {
             },
         };
         // SAFETY: the new mapped buffer holds pitch bytes for each row.
-        unsafe { encode(picture, texel, data, pitch as usize, output.pq_white) };
+        unsafe { encode_with_white(picture, texel, data, pitch as usize, output.pq_white) };
         Some(Prepared { buffer, footprint, inset })
     }
 
@@ -1100,7 +1119,7 @@ mod copy {
             let pixel = |output: Output| {
                 let mut word = 0u32;
                 // SAFETY: the single pixel occupies the entire four-byte destination.
-                unsafe { encode(&picture, Texel::Rgb10a2, std::ptr::from_mut(&mut word).cast(), 4, output.pq_white) };
+                unsafe { encode_with_white(&picture, Texel::Rgb10a2, std::ptr::from_mut(&mut word).cast(), 4, output.pq_white) };
                 word
             };
             assert_eq!(pixel(new), crate::hdr::pq_word([255; 3], 203.0));
