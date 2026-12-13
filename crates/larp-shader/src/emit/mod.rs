@@ -102,7 +102,7 @@ mod bitcode;
 #[cfg(test)]
 mod widen_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, enable_shadow_lane_pairs, rules_for};
 pub mod sites;
 mod container;
 mod counted;
@@ -836,9 +836,30 @@ fn emit_forms(
     lower::take_live_quads();
     // the rules of this one program, for every form of it tried below
     let _rules = by_hash::enter(by_hash::rules(c));
-    let _hash = by_hash::enter_hash(by_hash::hash(c));
+    let hash = by_hash::hash(c);
+    let _hash = by_hash::enter_hash(hash);
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    let mut shader = regular_forms(c, native, p, st, io, res)?;
+    // The stall-guard retry re-enters emit_forms. Compare only once, on
+    // returning to the outer translation with its final guarded result.
+    if let Some(report) = by_hash::shadow_pair_report(hash)
+        && !ir::stall_guard_off()
+    {
+        let paired = try_shadow_pairs(&mut shader, native, p, || lane_pairs(c, native, p));
+        report(hash, paired);
+    }
+    Ok(shader)
+}
+
+fn regular_forms(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
@@ -1346,6 +1367,40 @@ fn corner_index_mask() -> u32 {
     } else {
         0x3FF
     }
+}
+
+// Try the original control flow only for the measured group shape. Pairing
+// itself also rejects group memory, barriers and unsupported lane operations.
+// The host will bind only one shader, using the same interface either way.
+fn try_shadow_pairs(
+    stock: &mut HostShader,
+    native: &NativeProgram,
+    p: &ir::Program,
+    pair: impl FnOnce() -> Result<(HostShader, Option<u32>), ShaderError>,
+) -> bool {
+    let crate::native::StageIo::Cs(cs) = &native.io else { return false };
+    if native.stage != HwStage::Cs || !native.wave64 || cs.threads != [8, 16, 1] || cs.lds_bytes() != 0
+        || p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
+    {
+        return false;
+    }
+    let Ok((paired, Some(32))) = pair() else { return false };
+    if paired.stage != stock.stage
+        || paired.user_data != stock.user_data
+        || paired.samplers != stock.samplers
+        || paired.static_samplers != stock.static_samplers
+        || paired.root_cbvs != stock.root_cbvs
+        || paired.root_srvs != stock.root_srvs
+        || paired.root_uavs != stock.root_uavs
+        || paired.root_indexed_views != stock.root_indexed_views
+        || paired.half_views != stock.half_views
+        || paired.slot_views != stock.slot_views
+        || paired.constant_reads != stock.constant_reads
+    {
+        return false;
+    }
+    *stock = paired;
+    true
 }
 
 /// A console wave64 compute program for a host of 32-lane waves, exact and without a group

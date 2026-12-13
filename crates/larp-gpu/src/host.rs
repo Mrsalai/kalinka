@@ -2189,6 +2189,13 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            if std::env::var("LARP_SHADOW_LANE_PAIRS").is_ok_and(|v| v.trim() == "1") {
+                let enabled = larp_shader::emit::enable_shadow_lane_pairs(
+                    on_wine(), o1.WaveOps.as_bool(), o1.WaveLaneCountMin,
+                    |hash, paired| tracing::info!(hash = format_args!("{hash:016x}"), paired, "tiled cascade shadow translation"),
+                );
+                tracing::info!(enabled, "LARP_SHADOW_LANE_PAIRS: trial requires native NVIDIA with fixed Wave32");
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

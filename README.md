@@ -233,6 +233,7 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
+| `LARP_SHADOW_LANE_PAIRS=1` | Experiment with paired lanes in two tiled cascade shadow shaders on native Windows with fixed Wave32 NVIDIA hardware. Compare frame times and shadows on foliage and fences at the same camera position. On translation, look for `tiled cascade shadow translation` and `paired=true`. Unset or set to `0` and restart to restore the default. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
 | `LARP_PIPELINE_WORKERS=8` | Request eight pipeline workers at startup and in play. Leave unset for automatic sizing. Memory limits still apply. |

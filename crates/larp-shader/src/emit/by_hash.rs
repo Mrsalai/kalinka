@@ -504,6 +504,39 @@ fn rule_of(h: u64) -> Option<Rule> {
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
+// #1172, #1197: only the two measured cascades. The stock stripped form
+// remains the reference, so this is deliberately separate from WHOLE.
+static SHADOW_PAIRS: std::sync::OnceLock<fn(u64, bool)> = std::sync::OnceLock::new();
+
+fn shadow_pair_host(nvidia: bool, wine: bool, wave_ops: bool, min: u32, max: u32) -> bool {
+    nvidia && !wine && wave_ops && (min, max) == (32, 32)
+}
+
+/// Opt in at device creation, before cache lookup. A forced Wave32 retry
+/// on a Wave64 device does not qualify. Proton previously showed dark tiles.
+pub fn enable_shadow_lane_pairs(wine: bool, wave_ops: bool, min: u32, report: fn(u64, bool)) -> bool {
+    shadow_pair_host(super::host_nvidia(), wine, wave_ops, min, super::host_max_wave())
+        && SHADOW_PAIRS.set(report).is_ok()
+}
+
+fn shadow_pair_target(h: u64) -> bool {
+    matches!(h, 0xbe6ce5d849d51127 | 0x922e1d0ee1e19a85)
+}
+
+pub(super) fn shadow_pair_report(h: u64) -> Option<fn(u64, bool)> {
+    SHADOW_PAIRS.get().copied().filter(|_| shadow_pair_target(h))
+}
+
+// Keep ordinary and experimental translations distinct for just these
+// two programs, including when a guarded attempt falls back to stock.
+fn feed_shadow_pairs(f: &mut Feed, h: u64, enabled: bool) -> bool {
+    if enabled && shadow_pair_target(h) {
+        f.u64(11);
+        return true;
+    }
+    false
+}
+
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
@@ -593,6 +626,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    any |= feed_shadow_pairs(&mut f, h, SHADOW_PAIRS.get().is_some());
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -667,6 +701,9 @@ impl Feed {
 
 #[cfg(test)]
 mod reflection_tests;
+
+#[cfg(test)]
+mod shadow_tests;
 
 #[cfg(test)]
 mod loops_open_tests {
