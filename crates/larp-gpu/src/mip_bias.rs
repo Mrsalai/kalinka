@@ -310,6 +310,21 @@ mod tests {
     }
 
     #[test]
+    fn secondary_bias_stacks_with_one_host_offset_and_survives_exclusions() {
+        let sampler = |compare| desc(|w| {
+            w[11] = (-0.25f32).to_bits();
+            w[12] = (-1.5f32).to_bits();
+            w[16] = compare;
+        });
+        for (mode, expected) in [(Mode::Off, -1.75), (Mode::Offset(0.5), -1.25), (Mode::Auto, -3.75)] {
+            let extra = offset(mode, Some(0.5));
+            assert_eq!(apply(sampler(1), extra).0.MipLODBias, expected);
+            let (kept, why) = apply(sampler(4), extra);
+            assert_eq!((kept.MipLODBias, why), (-1.75, Verdict::Comparison));
+        }
+    }
+
+    #[test]
     fn the_kinds_kept_keep_the_titles_bias() {
         let bias = 0.25f32.to_bits();
         let kept = |d: D3D12_SAMPLER_DESC, why: Verdict| {
