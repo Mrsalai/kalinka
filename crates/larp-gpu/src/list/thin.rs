@@ -933,7 +933,7 @@ pub(super) fn priority() -> i32 {
 
 /// [`priority`] for what `LARP_THIN_PRIORITY` holds.
 fn priority_for(asked: Option<&str>) -> i32 {
-    i32::from(!matches!(asked.map(str::trim), Some("0" | "normal" | "off" | "NORMAL" | "OFF")))
+    i32::from(!asked.map(str::trim).is_some_and(|v| ["0", "normal", "off"].iter().any(|w| v.eq_ignore_ascii_case(w))))
 }
 
 fn start() {
@@ -2051,7 +2051,7 @@ mod scheduler_tests {
     fn the_translators_run_above_normal_unless_asked_for_normal() {
         assert_eq!(priority_for(None), 1);
         assert_eq!(priority_for(Some("fast")), 1);
-        for normal in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
+        for normal in ["normal", "NORMAL", "Normal", " normal ", "0", "off", "OFF", "Off"] {
             assert_eq!(priority_for(Some(normal)), 0);
         }
     }

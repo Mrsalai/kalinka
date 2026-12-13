@@ -540,7 +540,7 @@ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
 /// same processor time in the workers.
 fn worker_priority(translators: i32, asked: Option<&str>) -> i32 {
     const NORMAL: i32 = 0;
-    if matches!(asked.map(str::trim), Some("0" | "normal" | "off" | "NORMAL" | "OFF")) {
+    if asked.map(str::trim).is_some_and(|v| ["0", "normal", "off"].iter().any(|w| v.eq_ignore_ascii_case(w))) {
         return NORMAL;
     }
     translators.max(NORMAL)
@@ -1724,7 +1724,7 @@ mod queue_tests {
         // Never under normal, where they were before the translators rose.
         assert_eq!(worker_priority(-1, None), NORMAL);
         // The switch back to normal, and a word that is not one.
-        for normal in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
+        for normal in ["normal", "NORMAL", "Normal", " normal ", "0", "off", "OFF", "Off"] {
             assert_eq!(worker_priority(ABOVE_NORMAL, Some(normal)), NORMAL);
         }
         assert_eq!(worker_priority(ABOVE_NORMAL, Some("high")), ABOVE_NORMAL);
