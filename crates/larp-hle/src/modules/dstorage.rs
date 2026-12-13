@@ -1559,8 +1559,27 @@ fn read_file_bytes(request: &Request) -> Result<Source, HRESULT> {
         return Err(fail_with_read(request, END_OF_FILE, "source range past EOF", Some(0)));
     }
     let mut bytes = file_buffer(size).map_err(|hr| fail_with_read(request, hr, "allocating source", Some(0)))?;
-    read_into(request, &mut bytes)?;
-    Ok(Source(Cow::Owned(bytes)))
+    let read = read_into(request, &mut bytes);
+    finish_file_read(bytes, read)
+}
+
+fn finish_file_read(bytes: Vec<u8>, read: Result<(), HRESULT>) -> Result<Source, HRESULT> {
+    // Drop through Source on a short read too. A later successful read
+    // must overwrite the full slice before it can reach the decoder.
+    let source = Source(Cow::Owned(bytes));
+    read.map(|()| source)
+}
+
+#[test]
+fn failed_archive_read_returns_scratch_without_exposing_partial_bytes() {
+    FILE_SCRATCH.set(Vec::new());
+    let mut bytes = file_buffer(4096).unwrap();
+    let ptr = bytes.as_ptr();
+    bytes[..16].fill(42);
+    assert_eq!(finish_file_read(bytes, Err(END_OF_FILE)), Err(END_OF_FILE));
+    let reused = FILE_SCRATCH.take();
+    assert_eq!(reused.as_ptr(), ptr);
+    assert!(reused.capacity() >= 4096);
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
