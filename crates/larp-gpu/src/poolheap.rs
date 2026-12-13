@@ -578,6 +578,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     struct One {
         address: usize,
         desc: D3D12_RESOURCE_DESC,
+        /// A packed-float target kept whole and disjoint for the shoreline trial.
+        private: bool,
         size: u64,
         alignment: u64,
         heap: usize,
@@ -602,6 +604,11 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     // (Measured on Windows NVIDIA only: AMD and Wine keep the placed layout
     // until they are tried, CONTRIBUTING.md Rule 2.)
     let tiled = alias_tiled() && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !host.is_amd() && !crate::host::on_wine();
+    // #1067 (defaultcero-arch), #1471. Keep sharing for the rest of the
+    // pool. The extra space for these targets can matter on small cards.
+    static ISOLATE_R11: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_ALIAS_ISOLATE_R11").as_deref() == Ok("1"));
+    let isolate_r11 = *ISOLATE_R11;
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     // Each member's pages, in address order, each once.
@@ -617,6 +624,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         if its.is_empty() {
             continue;
         }
+        let private = isolate_r11 && packed_float_target(&m.desc);
         let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
         } else {
@@ -628,7 +636,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             // What it takes made castable, where the host says: no less
             // than that; and laid out in tiles, where tiles are used.
             let castable = castable_info(host, &m.desc, &m.casts);
-            let in_tiles = tiled.then(|| tiled_size(host, &m.desc)).flatten();
+            let in_tiles = (tiled && !private).then(|| tiled_size(host, &m.desc)).flatten();
             (
                 info.SizeInBytes.max(castable.map_or(0, |c| c.0)).max(in_tiles.unwrap_or(0)),
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
@@ -647,6 +655,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         ones.push(One {
             address,
             desc: m.desc,
+            private,
             size,
             alignment,
             heap: if one_heap { 0 } else { kind(&m.desc) },
@@ -661,6 +670,16 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 shares[i][j] = i != j;
             }
         }
+    }
+    if isolate_r11 {
+        let mut targets = 0usize;
+        let mut target_bytes = 0u64;
+        for (i, one) in ones.iter().enumerate().filter(|(_, o)| o.private) {
+            keep_disjoint(i, &mut pages_of, &mut shares);
+            targets += 1;
+            target_bytes += one.size;
+        }
+        tracing::info!(targets, target_bytes, tiled, "LARP_ALIAS_ISOLATE_R11: planning disjoint packed-float targets");
     }
     // Issue #215 / larpcity #1816 (hasmangreg, ivorycrayon): two alias-pool members
     // that share a console physical page usually overlap on only part of their bytes,
@@ -748,7 +767,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         let whole: Vec<bool> = ones
             .iter()
             .map(|o| {
-                (o.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0
+                o.private
+                    || (o.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0
                     || (o.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && tier < D3D12_TILED_RESOURCES_TIER_3.0)
             })
             .collect();
@@ -1135,24 +1155,42 @@ fn alias_overlap_limit() -> bool {
     })
 }
 
+/// Clear both ways a peer can land on this member's memory. The placed
+/// packer and surplus tiles consult the sharing matrix in either order.
+/// Whole members can also inherit peers directly through their guest pages.
+fn keep_disjoint(i: usize, pages_of: &mut [Vec<[usize; 2]>], shares: &mut [Vec<bool>]) {
+    pages_of[i].clear();
+    shares[i].fill(false);
+    for row in shares {
+        row[i] = false;
+    }
+}
+
+fn packed_float_target(d: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Format == DXGI_FORMAT_R11G11B10_FLOAT
+        && d.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
 /// Quick format/dimension/flag check for the shoreline RGBA32F UAV and
 /// R11G11B10_FLOAT RT+UAV pair (PR #443, rison1337; issues #295 / #322).
 fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
-    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT;
     let (storage, target) = match (a.Format, b.Format) {
-        (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) => (a, b),
-        (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
+        (DXGI_FORMAT_R32G32B32A32_FLOAT, _) => (a, b),
+        (_, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
         _ => return false,
     };
     storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-        && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        && packed_float_target(target)
 }
 
 /// The shoreline pass writes an RGBA32F UAV (691c456b95e4519f) and later
@@ -1315,7 +1353,60 @@ mod reset_tests {
 
 #[cfg(test)]
 mod overlap_tests {
-    use super::{allowed_overlap, incompatible_float_alias, incompatible_tiled_2d_pair, tile_layout, PAGE};
+    use super::{
+        allowed_overlap, incompatible_float_alias, incompatible_tiled_2d_pair, keep_disjoint, pack,
+        packed_float_target, tile_layout, Packed, PAGE,
+    };
+
+    #[test]
+    fn shoreline_trial_selects_only_packed_float_2d_targets_with_uav() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let target = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        assert!(packed_float_target(&target));
+        for other in [
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..target },
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..target },
+            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..target },
+            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..target },
+            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..target },
+        ] {
+            assert!(!packed_float_target(&other));
+        }
+    }
+
+    #[test]
+    fn private_target_keeps_its_own_range_in_both_packers_while_peers_still_share() {
+        let p = PAGE as u64;
+        // All three share the same two guest pages. On the host, the two
+        // ordinary members also have a third tile each to pack.
+        let mut pages = vec![vec![[0, 0], [0, 1]]; 3];
+        let mut shares = vec![vec![false, true, true], vec![true, false, true], vec![true, true, false]];
+        keep_disjoint(1, &mut pages, &mut shares);
+        assert!(pages[1].is_empty());
+        assert!(shares[1].iter().all(|&s| !s));
+        assert!(shares.iter().all(|row| !row[1]));
+        let sizes = [(3 * p, p), (2 * p, p), (3 * p, p)];
+        let (offsets, maps, top) = tile_layout(&sizes, &[false, true, false], &pages, &shares);
+        assert_eq!(top, 5);
+        assert!(maps[1].is_none());
+        assert_eq!(maps[0], maps[2]);
+        let start = offsets[1] / p;
+        let shared = maps[0].as_ref().unwrap();
+        assert_eq!(shared.len(), 3);
+        assert!(shared.iter().all(|&t| !(start..start + 2).contains(&(t as u64))));
+
+        let members: Vec<Packed> = sizes.iter().enumerate()
+            .map(|(address, &(size, alignment))| Packed { size, alignment, heap: 0, address })
+            .collect();
+        let (offsets, _) = pack(&members, &shares, 1);
+        assert_eq!(offsets, [0, 3 * p, 0]);
+    }
 
     #[test]
     fn shoreline_float_views_cannot_share_a_partial_allocation() {
