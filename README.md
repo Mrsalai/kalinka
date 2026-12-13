@@ -55,7 +55,7 @@ Turn on HDR in Windows, then turn on **HDR10** in **Settings → Graphics** and 
 - **HDR peak brightness** (`hdr_peak_brightness`, 400 to 4000 nits): the brightest highlights. Set it to your display's peak brightness. The game's default is 1000.
 - **HDR black level** (`hdr_black_level`, 0 to 100): lower values give deeper blacks. The game's default is 50.
 - **HDR brightness** (`hdr_brightness`, 0 to 100): overall picture brightness. Highlights stay under the peak brightness. The game's default is 50.
-- **HDR HUD brightness** (`hdr_paper_white`, 80 to 500 nits, or `LARP_HDR_PAPER_WHITE`): the HUD, the game's menus and the F9 and F10 overlays. The default is 150.
+- **HDR HUD brightness** (`hdr_paper_white`, 80 to 500 nits, or `LARP_HDR_PAPER_WHITE`): the HUD, the game's menus and the F9 and F10 overlays. The default is 150. Cached overlays refresh when this value changes.
 
 ### Linux preview
 
