@@ -450,8 +450,10 @@ fn lowering_of(h: u64, typed_flags: bool, nvidia: bool) -> Lowering {
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         rounded_points: nvidia && ROUNDED_POINT_SAMPLES.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        // Off by default (LARP_CLASSIFIER_UINT=1 turns it back on): with it on the
-        // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
+        // On for AMD hosts, off for others (LARP_CLASSIFIER_UINT=1 / =0 decides): with it
+        // on the tiled shadows broke on the RTX 5060 (the scene lost most of its shadows),
+        // while AMD builds need it on to render shaded areas and tiles cleanly
+        // (larpcity/larp AMD build, iceboerg00/larp-amd 526e909, MiniXS).
         uint_buffer: (typed_flags
             && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
@@ -459,10 +461,27 @@ fn lowering_of(h: u64, typed_flags: bool, nvidia: bool) -> Lowering {
 }
 
 /// Whether the classifiers' packed tile flags are typed R32_UINT
-/// (`LARP_CLASSIFIER_UINT`): off unless asked, see [`lowering_of`].
+/// (`LARP_CLASSIFIER_UINT`, `1` on, `0` off): unset, on for an AMD host (read at each
+/// call, after the host device says its vendor), see [`lowering_of`].
 fn classifier_uint() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| classifier_setting(std::env::var("LARP_CLASSIFIER_UINT").ok().as_deref()))
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("LARP_CLASSIFIER_UINT").ok().map(|value| classifier_setting(Some(&value)))
+    });
+    // The adapter may only become known after the first shader query.
+    classifier_for_host(asked, super::host_is_amd)
+}
+
+fn classifier_for_host(asked: Option<bool>, is_amd: impl FnOnce() -> bool) -> bool {
+    asked.unwrap_or_else(is_amd)
+}
+
+#[test]
+fn classifier_follows_the_current_adapter_unless_overridden() {
+    assert!(!classifier_for_host(None, || false));
+    assert!(classifier_for_host(None, || true));
+    assert!(!classifier_for_host(Some(false), || true));
+    assert!(classifier_for_host(Some(true), || false));
 }
 
 fn classifier_setting(value: Option<&str>) -> bool {
