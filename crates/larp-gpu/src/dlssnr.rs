@@ -21,7 +21,7 @@
 //! - `apps/larp/src/run.rs` -> [`prepare`]
 //! - `crates/larp-gpu/src/dlssfg.rs` -> [`active`], [`apply`], [`before_resize`]
 //! - `crates/larp-gpu/src/host.rs` -> [`poll`], [`active`]
-//! - `crates/larp-gpu/src/overlay/perf.rs` -> [`perf_line`]
+//! - `crates/larp-gpu/src/overlay/perf.rs` -> [`perf_rows`]
 
 // The Rust copy of the bridge's shader math is only run by the tests.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -269,32 +269,56 @@ pub fn status() -> String {
 }
 
 /// Concise 1-line string for the `F9` performance overlay (`None` when inactive).
-pub(crate) fn perf_line() -> Option<String> {
+/// The `F9` panel's DLSS 5 rows while it runs ([`hud_rows`]).
+pub(crate) fn perf_rows() -> Vec<(&'static str, String)> {
     if !active() {
-        return None;
+        return Vec::new();
     }
     let cfg = config::store().snapshot();
+    hud_rows(
+        &cfg,
+        timing::eval_ms(),
+        timing::total_ms(),
+        timing::delta_pct(),
+    )
+}
+
+/// Label and value of each `F9` row: the settings, NR's GPU time (its
+/// evaluation / its whole list) and how much it changed the picture (mean
+/// per pixel). Separate rows, so each fits beside its label in the panel.
+pub(crate) fn hud_rows(
+    cfg: &Config,
+    eval_ms: Option<f32>,
+    total_ms: Option<f32>,
+    delta_pct: Option<f32>,
+) -> Vec<(&'static str, String)> {
     let pct = (cfg.intensity * 100.0).round() as u32;
-    let ms = match (timing::eval_ms(), timing::total_ms()) {
-        (Some(e), Some(t)) => format!("{e:.1}/{t:.1} ms"),
-        (Some(e), None) => format!("{e:.1} ms"),
-        _ => "warming".to_owned(),
-    };
-    let delta = timing::delta_pct()
-        .map(|d| format!("  d={d:.2}%"))
-        .unwrap_or_default();
     // Reduced size: the part of the output NR runs at.
     let scale = if cfg.scale < 0.999 {
         format!(" x{:.2}", cfg.scale)
     } else {
         String::new()
     };
-    Some(format!(
-        "{}/{} {}%{scale}  {ms}{delta}",
-        cfg.preset.short_name(),
-        cfg.style.short_name(),
-        pct
-    ))
+    let ms = match (eval_ms, total_ms) {
+        (Some(e), Some(t)) => format!("{e:.1}/{t:.1} ms"),
+        (Some(e), None) => format!("{e:.1} ms"),
+        _ => "warming".to_owned(),
+    };
+    let mut rows = vec![
+        (
+            "DLSS 5",
+            format!(
+                "{}/{} {pct}%{scale}",
+                cfg.preset.short_name(),
+                cfg.style.short_name()
+            ),
+        ),
+        ("DLSS 5 GPU", ms),
+    ];
+    if let Some(d) = delta_pct {
+        rows.push(("DLSS 5 change", format!("{d:.2}%")));
+    }
+    rows
 }
 
 // ---------- GPU Feature, Surface Pool, and Per-Frame Orchestration ----------

@@ -793,8 +793,8 @@ mod sampler {
             if !busy.is_nan() {
                 rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
             }
-            if let Some(nr) = crate::dlssnr::perf_line() {
-                rows.push(line("DLSS 5", nr, Tone::Value));
+            for (label, value) in crate::dlssnr::perf_rows() {
+                rows.push(line(label, value, Tone::Value));
             }
             // The processors: this process's share of all of them, and the
             // whole PC's (near 100% the PC is the limit, not the card).
@@ -949,6 +949,28 @@ mod sampler {
                         "row too wide: '{label}' + '{value}' > {COLUMNS}"
                     );
                 }
+            }
+        }
+
+        #[test]
+        fn dlss5_rows_fit_columns() {
+            use crate::dlssnr::config::{Config, Preset, Style};
+            // The longest names, the strongest setting, a reduced size and
+            // three-digit times.
+            let cfg = Config {
+                preset: Preset::Default,
+                style: Style::Default,
+                intensity: 2.0,
+                scale: 0.67,
+                ..Config::default()
+            };
+            let rows = crate::dlssnr::hud_rows(&cfg, Some(123.4), Some(123.4), Some(100.0));
+            assert_eq!(rows.len(), 3);
+            for (label, value) in rows {
+                assert!(
+                    label.len() + 1 + value.len() <= COLUMNS as usize,
+                    "row too wide: '{label}' + '{value}' > {COLUMNS}"
+                );
             }
         }
     }
