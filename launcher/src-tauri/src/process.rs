@@ -456,7 +456,12 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     let streamline_dir =
         resolve_runtime_dir(root, &paths.game_dir, "streamline", "sl.interposer.dll");
     let launch = &config.launch;
-    let saved_settings = crate::settings::load(&paths.data_dir).unwrap_or_default();
+    let saved_settings = match settings::load(&paths.data_dir) {
+        Ok(values) => values,
+        Err(error) if kind == Kind::Play => return Err(error),
+        // Offline preparation can proceed without a readable player profile.
+        Err(_) => Values::new(),
+    };
     let xess_fg_mult = if saved_settings
         .get("frame_generator")
         .map(String::as_str)
@@ -985,6 +990,16 @@ impl Output {
     }
 }
 
+fn prepare_start(config: &Config, root: &Path, kind: Kind, changes: &Values) -> Result<Command> {
+    let first = prepare_command(config, root, kind)?;
+    // The UI flushes edits before Play. Without new changes the command has
+    // already read the INI, and rewriting it would strip explicit defaults.
+    if kind == Kind::Play && !changes.is_empty() {
+        settings::save(&config.paths.data_dir, changes)?;
+    }
+    Ok(first)
+}
+
 impl Runner {
     pub fn busy(&self) -> bool {
         self.active.lock().unwrap().kind.is_some()
@@ -1025,10 +1040,7 @@ impl Runner {
             config.launch.dlss_int8 = "off".into();
             config.launch.dlss_preset = DEFAULT.into();
         }
-        let first = prepare_command(&config, &root, kind)?;
-        if kind == Kind::Play {
-            settings::save(&config.paths.data_dir, &changes)?;
-        }
+        let first = prepare_start(&config, &root, kind, &changes)?;
         let logs = base.join("logs");
         fs::create_dir_all(&logs)?;
         let log = OpenOptions::new()
@@ -2119,6 +2131,39 @@ mod tests {
         assert_eq!(vars[std::ffi::OsStr::new("LARP_GAME_DIR")], Some(cfg.paths.game_dir.as_os_str()));
         assert_eq!(vars[std::ffi::OsStr::new("LARP_SHADER_REPLACE")], Some(cfg.paths.shader_replace.as_os_str()));
         assert!(!cfg.paths.game_dir.join("bindings.ini").exists());
+    }
+
+    #[test]
+    fn play_only_writes_settings_for_explicit_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut cfg = Config::initial(root);
+        cfg.paths.larp_exe = root.join("vodka.exe");
+        cfg.paths.game_dir = root.join("game");
+        cfg.paths.cache_dir = root.join("cache");
+        cfg.paths.data_dir = root.join("data");
+        fs::create_dir_all(&cfg.paths.game_dir).unwrap();
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::write(cfg.paths.game_dir.join(GAME_EXE), b"stub").unwrap();
+        let ini = settings::path(&cfg.paths.data_dir);
+        let play = |changes: &Values| prepare_start(&cfg, root, Kind::Play, changes);
+
+        play(&Values::new()).unwrap();
+        assert!(!ini.exists());
+        let original = b"[picture]\nupscaler_mode = quality\nframe_generation = 2x\nhdr = default ; keep";
+        settings::atomic_write(&ini, original).unwrap();
+        play(&Values::new()).unwrap();
+        assert_eq!(fs::read(&ini).unwrap(), original.as_slice());
+
+        play(&Values::from([("frame_rate".into(), "60".into())])).unwrap();
+        let saved = settings::load(&cfg.paths.data_dir).unwrap();
+        assert_eq!(saved["frame_rate"], "60");
+        assert_eq!(saved["upscaler_mode"], "quality");
+        assert_eq!(saved["frame_generation"], "2x");
+
+        fs::write(&ini, [0xff]).unwrap();
+        assert!(play(&Values::new()).is_err());
+        assert_eq!(fs::read(&ini).unwrap(), [0xff]);
     }
 
     #[test]
