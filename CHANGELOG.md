@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Performance overlay
+- The launcher's on/off **Performance Overlay** switch is now a **Performance overlay type** choice: Off, Simple (compact figure) or Full (the whole panel). The same choice is in F10 → Picture. It is saved in `settings.ini`, so it survives restarts; F9 still cycles it during play, and `LARP_PERF_OVERLAY` overrides it for one run.
+
 ## 0.7.7 - Shareable profiles, Photo Mode PNGs and GPU-specific shader caching
 
 **Upgrade from v0.7.6.** Keep the cache and allow one shader translation pass, pipeline preparation and a startup manifest refresh. VSH5 translations use new keys. Compatible driver PSO blobs remain reusable. With matching verified GPU profiles, future releases can keep unchanged shader outputs warm. Water replacements, pixel discard cleanup and Radeon translation changes can require new pipelines.

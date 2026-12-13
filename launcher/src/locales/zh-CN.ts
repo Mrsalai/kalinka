@@ -614,6 +614,8 @@ export default {
   "Perf Alerts": "性能提醒",
   "Always": "始终显示",
   "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.": "“自动”仅在显存、系统内存或着色器编译导致帧率下降时提醒你，按 F11 可隐藏提醒。“始终显示”会在屏幕顶部显示限制帧率的因素。“关闭”则不显示提醒。",
+  "Performance overlay type": "性能监控面板类型",
+  "Simple": "简洁",
   "PlayStation input": "PlayStation 输入",
   "Native input": "原生",
   "Auto keeps your input overrides. Try SDL if your controller does not respond.": "自动模式会保留自定义输入设置。如果控制器没有响应，请尝试 SDL。",

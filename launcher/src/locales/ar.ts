@@ -585,6 +585,8 @@ export default {
   "Perf Alerts": "تنبيهات الأداء",
   "Always": "دائمًا",
   "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.": "ينبّهك وضع «تلقائي» فقط عند انخفاض معدل الإطارات بسبب ذاكرة الفيديو أو ذاكرة النظام أو تجميع المظللات. اضغط F11 لإخفاء التنبيه. يعرض وضع «دائمًا» أعلى الشاشة ما يحدّ من معدل الإطارات. يوقف وضع «معطّل» التنبيهات.",
+  "Performance overlay type": "نوع عرض مؤشرات الأداء",
+  "Simple": "بسيط",
   "PlayStation input": "إدخال PlayStation",
   "Native input": "مباشر",
   "Auto keeps your input overrides. Try SDL if your controller does not respond.": "يحتفظ الوضع التلقائي بإعدادات الإدخال المخصّصة. جرّب SDL إذا لم تستجب وحدة التحكم.",
