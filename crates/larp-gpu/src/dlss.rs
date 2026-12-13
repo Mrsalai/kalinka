@@ -1511,15 +1511,18 @@ fn ensure_feature(
     if slot.refused == Some(request) {
         return (None, false);
     }
+    // Release the outgoing feature before making its replacement, so a mode change
+    // does not hold both in VRAM at once (#1656). It was replaced either way, even
+    // when the new one is refused. Dropping the last share calls NGX and takes its
+    // lock, the same slot-then-NGX order as the creation below.
+    drop(slot.feature.take());
     let feature = {
         let _held = lock();
         make_feature(ngx, ctx, raw, request).map(Arc::new)
     };
     slot.refused = feature.is_none().then_some(request);
-    let old = std::mem::replace(&mut slot.feature, feature.clone());
-    // Dropping the last share calls NGX and takes its lock.
+    slot.feature.clone_from(&feature);
     drop(slot);
-    drop(old);
     (feature, true)
 }
 
