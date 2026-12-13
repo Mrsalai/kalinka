@@ -469,7 +469,7 @@ function setNotice(text?: unknown, error = false, actions?: NoticeAction[]): voi
   if (recovery) el('notice')?.scrollIntoView({ block: 'nearest' })
 }
 
-function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { text: string; actions: NoticeAction[] } {
+function refineFailureNotice({ message: raw, startupError, gpuDeviceReason }: ProcessStatus): { text: string; actions: NoticeAction[] } {
   // Keep native crash details in the console. Only the current child's diagnosis
   // can offer a startup action, never an HRESULT quoted in another message.
   const logs = { label: 'Open Logs Folder', action: 'open-logs' }
@@ -506,10 +506,14 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
   const missingFixes = setupChecks.filter(isBulkSetupFix)
   const warnings = setupChecks.filter(c => (c.status === 'bad' || c.status === 'warn') && !c.fix)
 
+  const reason = gpuCode?.toUpperCase() === '887A0005' && gpuDeviceReason
+    ? ' · ' + t('Direct3D reported {0}.', gpuDeviceReason)
+    : ''
   if (raw.startsWith('GPU failure (0x887A0005). GPU crash details were off.')) {
     const actions: NoticeAction[] = [{ label: 'GPU crash details', action: 'notice-open-gpu-diagnostics', primary: true }]
     if (missingFixes.length) actions.push({ label: 'Open PC Setup', action: 'notice-open-setup' })
-    return { text: raw, actions: [...actions, logs] }
+    const text = reason ? backendText(raw) + reason : raw
+    return { text, actions: [...actions, logs] }
   }
 
   const actions: NoticeAction[] = []
@@ -548,7 +552,7 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
     if (missingFixes.length > 0) {
       const names = missingFixes.map(c => t(c.title)).join(', ')
       return {
-        text: t('{0}. Review these items in PC Setup and try again: {1}.', prefix, names),
+        text: t('{0}. Review these items in PC Setup and try again: {1}.', prefix, names) + reason,
         actions: [...actions, { label: t('Open Logs Folder'), action: 'open-logs' }],
       }
     }
@@ -573,7 +577,7 @@ function refineFailureNotice({ message: raw, startupError }: ProcessStatus): { t
 
     const nextStep = tips.length > 0 ? t('To reduce GPU memory pressure: {0}.', tips.join('; ')) : ''
     return {
-      text: t('{0}. {1} If this continues, share your logs.', prefix, nextStep),
+      text: t('{0}. {1} If this continues, share your logs.', prefix, nextStep) + reason,
       actions: [
         { label: t('Open Graphics Settings'), action: 'notice-open-graphics', primary: true },
         { label: t('Open Logs Folder'), action: 'open-logs' },

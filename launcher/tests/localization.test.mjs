@@ -681,7 +681,7 @@ test('a GPU removal without diagnostics links to the existing switch without ena
   let focused = 0
   const option = { checked: false, focus() { focused++ }, closest() {} }
   const state = {
-    t, tab: 'Play', settingsTab: 'game', search: filter.value, capturingBind: null, notice: undefined,
+    t, backendText, tab: 'Play', settingsTab: 'game', search: filter.value, capturingBind: null, notice: undefined,
     setupChecks: [{ title: 'GPU', fix: true }], isBulkSetupFix: () => true,
     drawSettingsTabContent() {}, renderPane() {}, refreshSettings() {},
     el(id) {
@@ -693,7 +693,7 @@ test('a GPU removal without diagnostics links to the existing switch without ena
   runInNewContext(ts.transpileModule(functions.map(node => node.getText()).join('\n'), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText, state)
-  const notice = message => state.refineFailureNotice({ message, startupError: null })
+  const notice = (message, gpuDeviceReason = null) => state.refineFailureNotice({ message, gpuDeviceReason, startupError: null })
   for (const code of languages) {
     await setLanguage(code, null)
     const { text, actions } = notice(gpuDetailsOff)
@@ -701,6 +701,16 @@ test('a GPU removal without diagnostics links to the existing switch without ena
     assert.notEqual(backendText(text), gpuDetailsOff)
     assert.match(backendText(text), /0x887A0005/)
     assert.match(backendText(text), /launcher\.log/)
+    for (const reason of ['DXGI_ERROR_DEVICE_HUNG (0x887A0006)', 'DXGI_ERROR_DEVICE_RESET (0x887A0007)']) {
+      const specific = notice('GPU failure (0x887A0005). Check the driver.', reason)
+      assert.ok(specific.text.includes(t('GPU failure (0x{0})', '887A0005')))
+      assert.ok(specific.text.includes(reason))
+      assert.ok(specific.text.includes(t('Direct3D reported {0}.', reason)))
+      assert.deepEqual(Array.from(specific.actions, a => a.action), ['setup-apply-all', 'notice-open-setup', 'open-logs'])
+      const off = notice(gpuDetailsOff, reason)
+      assert.ok(off.text.includes(reason) && off.text.includes(backendText(gpuDetailsOff)))
+      assert.equal(off.actions[0].action, 'notice-open-gpu-diagnostics')
+    }
   }
   for (const raw of ['GPU failure (0x887A0005). Check the driver.', 'internal VODKA error: ' + gpuDetailsOff]) {
     assert.ok(notice(raw).actions.every(a => a.action !== 'notice-open-gpu-diagnostics'))

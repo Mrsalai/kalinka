@@ -19,6 +19,7 @@ export default {
   "Network request failed.": "Ağ isteği başarısız oldu.",
   "GPU failure (0x887A0005). GPU crash details were off. Enable them to collect more information in launcher.log if the crash repeats. This may reduce performance.": "GPU hatası (0x887A0005). “GPU çökme ayrıntıları” kapalıydı. Sorun tekrarlanırsa launcher.log dosyasına daha fazla bilgi kaydedilmesi için bu seçeneği açın. Bu, performansı düşürebilir.",
   "GPU crash details": "GPU çökme ayrıntıları",
+  "Direct3D reported {0}.": "Direct3D, {0} hatasını bildirdi.",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "GPU çökerse launcher.log dosyasına ek bilgi kaydeder. Performansı düşürebilir.",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "Bu sürüm için x86-64-v3 işlemci gerekir. Kullanılamayan özellikler: {0}.",
   "The cache folder does not exist yet. Prepare shaders first.": "Önbellek klasörü henüz yok. Önce gölgelendiricileri hazırlayın.",

@@ -21,6 +21,7 @@ export default {
   "Network request failed.": "Échec de la requête réseau.",
   "GPU failure (0x887A0005). GPU crash details were off. Enable them to collect more information in launcher.log if the crash repeats. This may reduce performance.": "Erreur du GPU (0x887A0005). L’option « Détails des plantages du GPU » était désactivée. Activez-la pour enregistrer plus d’informations dans launcher.log si le problème se reproduit. Cela peut réduire les performances.",
   "GPU crash details": "Détails des plantages du GPU",
+  "Direct3D reported {0}.": "Direct3D a signalé l’erreur {0}.",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "Enregistre plus de détails dans launcher.log en cas de plantage du GPU. Peut réduire les performances.",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "Cette version nécessite un processeur x86-64-v3. Fonctions indisponibles : {0}.",
   "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.": "Le dossier shader-replace est introuvable à côté de vodka.exe. Extrayez toute l’archive vodka-win64.zip, y compris shader-replace, dans un seul dossier.",

@@ -46,6 +46,7 @@ struct Status {
     failed: bool,
     cancelled: bool,
     startup_error: Option<StartupError>,
+    gpu_device_reason: Option<&'static str>,
 }
 
 #[derive(Serialize, Clone)]
@@ -777,6 +778,24 @@ fn game_image_load_failed(line: &str) -> bool {
             .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+// host::fail appends GetDeviceRemovedReason before any debug-layer text.
+// The error text itself is localized by Windows. Only trust its final HRESULT.
+fn before_debug_layer(text: &str) -> &str {
+    text.split_once("; debug layer: ")
+        .or_else(|| text.split_once("; no debug layer messages ("))
+        .map_or(text, |(message, _)| message)
+}
+
+fn device_reason(message: &str) -> Option<&'static str> {
+    if message.ends_with("(0x887a0006)") {
+        Some("DXGI_ERROR_DEVICE_HUNG (0x887A0006)")
+    } else if message.ends_with("(0x887a0007)") {
+        Some("DXGI_ERROR_DEVICE_RESET (0x887A0007)")
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 struct Diagnostics {
     /// The most recent Rust panic. Earlier panics may have been caught.
@@ -789,6 +808,8 @@ struct Diagnostics {
     ultrawide_requested: bool,
     ultrawide_patched: bool,
     gpu_diagnostics_off: bool,
+    gpu_reason: Option<&'static str>,
+    pending_gpu_reset: bool,
     /// #927: receipt time, stderr line number and archive offset of the last two failures.
     packs: [Option<(Instant, u64, u64)>; 2],
     stderr_lines: u64,
@@ -801,6 +822,12 @@ impl Diagnostics {
             self.panic = Some(line.text[at..].trim().to_owned());
         }
         let trimmed = lower.trim();
+        // #1457: Windows splits the reset message across two stderr lines.
+        if line.source == "stderr" && std::mem::take(&mut self.pending_gpu_reset)
+            && before_debug_layer(trimmed) == "the calling application should re-create the device and continue. (0x887a0007)"
+        {
+            self.gpu_reason = device_reason(before_debug_layer(trimmed));
+        }
         if trimmed.starts_with("larp: unhandled exception ")
             || trimmed.starts_with("larp: host gpu failure:")
             || trimmed.starts_with("larp: windows commit limit reached")
@@ -827,6 +854,16 @@ impl Diagnostics {
             self.gpu_diagnostics_off = line.source == "stderr"
                 && trimmed.starts_with("larp: host gpu failure: host gpu device removed after ")
                 && trimmed.contains("; no gpu diagnostics requested.");
+            // #1437: keep the removal reason distinct from the fixed process
+            // exit code. Ignore copies in tracing, title output or stdout.
+            let removal = trimmed.strip_prefix("larp: host gpu failure: ")
+                .filter(|_| line.source == "stderr")
+                .and_then(|report| before_debug_layer(report).rsplit_once("; device removed: "))
+                .map(|(_, reason)| reason);
+            self.gpu_reason = removal.and_then(device_reason);
+            self.pending_gpu_reset = removal == Some(
+                "the gpu will not respond to more commands, most likely because some other application submitted invalid commands.",
+            );
             self.fault.clear();
             self.fault
                 .push(line.text.trim().trim_start_matches("larp: ").to_owned());
@@ -946,6 +983,14 @@ impl Diagnostics {
         let lower = self.fault.join("\n").to_ascii_lowercase();
         (!commit_failure(&lower) && !lower.contains("llvm error: out of memory"))
             .then_some("The game could not read packs.rpf. Verify your game files and try again.")
+    }
+
+    fn gpu_device_reason(&self, kind: Kind, code: Option<i32>) -> Option<&'static str> {
+        if kind == Kind::Play && code == Some(0x887A_0005_u32 as i32) {
+            self.gpu_reason
+        } else {
+            None
+        }
     }
 
     fn exit_message(&self, kind: Kind, code: Option<i32>, tail: &str) -> String {
@@ -1077,6 +1122,7 @@ impl Runner {
                 failed: false,
                 cancelled: false,
                 startup_error: None,
+                gpu_device_reason: None,
             },
         };
         *active = Active {
@@ -1126,6 +1172,10 @@ impl Runner {
                             let (message, startup_error) =
                                 diagnose_exit(kind, &report, &root, &config.paths.data_dir);
                             output.status.startup_error = startup_error;
+                            if let Some(reason) = report.diagnostics.gpu_device_reason(kind, report.exit.code()) {
+                                output.status.gpu_device_reason = Some(reason);
+                                output.note(format!("Direct3D reported {reason}."));
+                            }
                             if let Some(hint) = report.diagnostics.packs_hint(kind, report.exit.code())
                             {
                                 output.note(message);
@@ -1736,10 +1786,12 @@ mod tests {
                 done: None,
                 total: None,
                 startup_error: error,
+                gpu_device_reason: None,
             })
             .unwrap();
             assert_eq!(status["message"], THROW);
             assert_eq!(status["startupError"], key);
+            assert!(status["gpuDeviceReason"].is_null());
         }
     }
 
@@ -2046,6 +2098,37 @@ mod tests {
             let text = diagnose_run(Kind::Shaders, code, None, &invalid);
             assert!(text.starts_with("Prepare Shaders stopped on an illegal instruction (0xC000001D)."));
         }
+    }
+
+    #[test]
+    fn device_removal_preserves_the_specific_driver_reason_alongside_the_process_exit() {
+        const HUNG: &str = "larp: host GPU failure: host GPU device removed after a submission of 2 lists; device removed: GPU reagiert nicht. (0x887A0006); no debug layer messages (LARP_D3D12_DEBUG=1)";
+        const RESET: &str = "larp: host GPU failure: no list for the copy queue; device removed: The GPU will not respond to more commands, most likely because some other application submitted invalid commands.";
+        const CONTINUED: &str = "The calling application should re-create the device and continue. (0x887A0007); no debug layer messages (LARP_D3D12_DEBUG=1)";
+        let exit = Some(0x887A_0005_u32 as i32);
+        let reason = |lines: &[&str]| diagnostics(lines).gpu_device_reason(Kind::Play, exit);
+        let hung = Some("DXGI_ERROR_DEVICE_HUNG (0x887A0006)");
+        let reset = Some("DXGI_ERROR_DEVICE_RESET (0x887A0007)");
+        assert_eq!(reason(&[HUNG]), hung);
+        assert_eq!(reason(&[RESET, CONTINUED]), reset);
+        assert_eq!(reason(&[&format!("{RESET} {CONTINUED}")]), reset);
+        assert_eq!(reason(&[HUNG, RESET, CONTINUED]), reset);
+        assert_eq!(reason(&[RESET, "another line", CONTINUED]), None);
+        assert_eq!(reason(&[RESET, "title said: (0x887A0007)"]), None);
+        assert_eq!(reason(&[HUNG, "larp: host GPU failure: no list"]), None);
+        assert_eq!(reason(&[HUNG, THROW]), None);
+        assert_eq!(reason(&[&format!("title said: {HUNG}")]), None);
+        assert_eq!(reason(&[&format!("ERROR larp_gpu::host: {HUNG}")]), None);
+        assert_eq!(reason(&["larp: host GPU failure: bad; debug layer: x; device removed: (0x887A0006)"]), None);
+        assert_eq!(reason(&["larp: host GPU failure: x; device removed: (0x887A0005); debug layer: (0x887A0006)"]), None);
+        let mut stdout = Diagnostics::default();
+        stdout.observe(&Line { source: "stdout", text: HUNG.into() }, &HUNG.to_ascii_lowercase());
+        assert_eq!(stdout.gpu_device_reason(Kind::Play, exit), None);
+        let d = diagnostics(&[HUNG]);
+        assert!(d.exit_message(Kind::Play, exit, "").starts_with("GPU failure (0x887A0005)"));
+        assert_eq!(d.gpu_device_reason(Kind::Shaders, exit), None);
+        assert_eq!(d.gpu_device_reason(Kind::Profile, exit), None);
+        assert_eq!(d.gpu_device_reason(Kind::Play, Some(0x887A_0007_u32 as i32)), None);
     }
 
     #[test]

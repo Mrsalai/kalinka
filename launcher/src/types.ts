@@ -146,6 +146,7 @@ export interface ProcessStatus {
   failed: boolean
   cancelled: boolean
   startupError: 'agility' | 'gameBuild' | 'gameImage' | null
+  gpuDeviceReason: string | null
 }
 
 export interface LogLine {

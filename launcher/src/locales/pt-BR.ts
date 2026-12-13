@@ -19,6 +19,7 @@ export default {
   "Network request failed.": "Falha na solicitação de rede.",
   "GPU failure (0x887A0005). GPU crash details were off. Enable them to collect more information in launcher.log if the crash repeats. This may reduce performance.": "Falha na GPU (0x887A0005). A opção “Detalhes de falhas da GPU” estava desativada. Ative-a para registrar mais informações em launcher.log caso a falha se repita. Isso pode reduzir o desempenho.",
   "GPU crash details": "Detalhes de falhas da GPU",
+  "Direct3D reported {0}.": "O Direct3D relatou o erro {0}.",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "Salva mais detalhes em launcher.log se a GPU falhar. Pode reduzir o desempenho.",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "Esta versão requer uma CPU x86-64-v3. Recursos indisponíveis: {0}.",
   "The cache folder does not exist yet. Prepare shaders first.": "A pasta de cache ainda não existe. Prepare os shaders primeiro.",
