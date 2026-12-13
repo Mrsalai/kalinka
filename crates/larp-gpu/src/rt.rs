@@ -168,7 +168,7 @@ struct Ready {
     empty: ID3D12Resource,
     empty_gpu: u64,
     /// The sites' counters (`larp_shader::emit::sites::RT_COUNTS` dwords), then the
-    /// instance misses: written by shaders, read here, plus its cached GPU address.
+    /// instance misses: written by shaders, read back only in diagnostics.
     counts: ID3D12Resource,
     counts_gpu: u64,
     #[cfg(feature = "diagnostics")]
@@ -270,11 +270,22 @@ fn make_ready() -> Option<Ready> {
     if !off() {
         tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
     }
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    let bytes = u64::from(COUNTS_DWORDS) * 4;
+    let pool = crate::hostmem::Pool::RayTracing;
+    let shared_counts = || {
+        let (buffer, data) = host.shared_buffer(pool, bytes)?;
+        // SAFETY: the CPU owns the entire mapping until the first dispatch.
+        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+        Some((buffer, data))
+    };
+    // Keep shader atomics on a committed, zero-initialized DEFAULT heap
+    // when the CPU does not sample the counters. Retain the old allocation
+    // as a fallback so lack of room for this buffer alone cannot disable RT.
+    #[cfg(not(feature = "diagnostics"))]
+    let counts = host.uav_buffer(pool, bytes).or_else(|| shared_counts().map(|(buffer, _)| buffer))?;
+    #[cfg(feature = "diagnostics")]
+    let (counts, data) = shared_counts()?;
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
