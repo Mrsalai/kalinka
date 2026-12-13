@@ -484,7 +484,7 @@ fn total_ram_gib() -> Option<u64> {
 ///
 /// RAM shared with pipeline compilation, staging and per-worker decode
 /// buffers limits the default worker pool. Explicit worker overrides
-/// still take precedence. Workers run at normal priority for streaming.
+/// still take precedence. Workers run at normal priority by default.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
@@ -502,7 +502,7 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
 
 // On smaller CPUs a burst of ordinary reads can occupy every logical
 // processor alongside title recording and list translation. Keep normal
-// priority for audio and streaming progress, and leave dedicated E-core
+// priority by default for audio and streaming progress, and leave dedicated E-core
 // placement and explicit worker overrides alone. Two workers on a 6C/12T
 // host kept the camera transition smooth even on the initial cache miss.
 fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
@@ -513,6 +513,13 @@ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
     } else {
         base
     }
+}
+
+/// #1276. A busy host can preempt decompression while the title waits
+/// for a batch. Let the player match translator scheduling independently
+/// of how many workers are running. Unknown settings stay at normal.
+fn storage_boost(asked: Option<&str>, translators_boosted: bool) -> bool {
+    translators_boosted && asked.is_some_and(|s| s.trim().eq_ignore_ascii_case("translator"))
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -554,15 +561,23 @@ fn scheduler() -> Option<&'static Scheduler> {
                 },
                 |n| n.clamp(1, 64),
             );
+        let boost = storage_boost(
+            std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref(),
+            larp_gpu::list::translator_boosted(),
+        );
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, boost))
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        if boost {
+            tracing::info!(workers = started, "dstorage: requesting above-normal worker priority to match translators");
+        } else {
+            tracing::debug!(workers = started, "dstorage: workers");
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -595,17 +610,20 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, boost: bool) {
     crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
-    // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),
-    // while audio workers stay protected at HIGHEST / TIME_CRITICAL.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
-        );
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        let priority = if boost { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        // SAFETY: only this worker's pseudo-handle. Even the opt-in stays
+        // below the audio workers' highest or time-critical priority.
+        if unsafe { SetThreadPriority(GetCurrentThread(), priority) } == 0 && boost {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(%error, "dstorage: could not raise worker priority");
+        }
     }
     let mut lanes = scheduler.lock();
     loop {
@@ -1649,6 +1667,15 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn storage_priority_matches_translators_only_when_explicitly_requested() {
+        for asked in [None, Some(""), Some("normal"), Some("0"), Some("highest"), Some("typo")] {
+            assert!(!storage_boost(asked, true));
+        }
+        assert!(!storage_boost(Some("translator"), false));
+        assert!(storage_boost(Some(" Translator "), true));
+    }
 
     /// A mip buffer's destination is written whole: what the request does
     /// not bring is zeros, whatever the buffer held before.

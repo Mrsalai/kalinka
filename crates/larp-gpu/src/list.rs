@@ -2934,6 +2934,25 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
 
+/// Whether command list translators request above-normal scheduling.
+/// A storage worker can opt in to matching the same launch setting.
+pub fn translator_boosted() -> bool {
+    static BOOST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BOOST.get_or_init(|| translator_boost_for(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
+}
+
+fn translator_boost_for(asked: Option<&str>) -> bool {
+    !matches!(asked.map(str::trim), Some("0" | "normal" | "off" | "NORMAL" | "OFF"))
+}
+
+#[test]
+fn translator_priority_keeps_the_existing_launch_policy() {
+    assert!(translator_boost_for(None));
+    for normal in ["normal", " NORMAL ", "off", "OFF", "0"] {
+        assert!(!translator_boost_for(Some(normal)));
+    }
+}
+
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`/`auto`).
 pub(crate) fn thin_on() -> bool {
