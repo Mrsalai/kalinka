@@ -514,6 +514,13 @@ fn ui_scale(w: u32, h: u32) -> f64 {
 /// K = UI size multiplier (UI drawn 1/K the size); None = leave the UI alone.
 fn hud_k(o: &Options) -> Option<f64> {
     let (rx, ry) = o.res?;
+    // Keep the off-aspect map hooks active even when the UI fills
+    // exactly the output. An explicit HUD size always wins.
+    if o.hosted && o.native_ui && o.hud_scale.is_none()
+        && (1920..=16384).contains(&rx) && (1080..2160).contains(&ry) && rx * 9 >= ry * 16
+    {
+        return (rx * 9 != ry * 16).then_some(1.0);
+    }
     // 4K proportions (ui_scale), then hud_scale on top: 0.8 = 20% smaller. The UI target
     // can't be wider or taller than 16384 (the largest 2D texture), so very wide screens get a slightly larger UI.
     let k = (ui_scale(rx, ry) / o.hud_scale.unwrap_or(1.0)).min(16384.0 / rx.max(ry) as f64);
@@ -522,6 +529,18 @@ fn hud_k(o: &Options) -> Option<f64> {
     }
     // VI-Ultrawide b97f616: the scaled UI path also aligns the pause map ring off 16:9.
     (rx * 9 != ry * 16).then_some(1.01)
+}
+
+#[test]
+fn native_ui_respects_the_host_and_explicit_hud_scale() {
+    let mut o = Options { res: Some((3440, 1440)), hosted: true, native_ui: true, ..Default::default() };
+    assert_eq!(ui_size(&o), o.res);
+    assert_eq!(hud_k(&o), Some(1.0));
+    o.hosted = false;
+    assert_eq!(ui_size(&o), Some((5160, 2160)));
+    o.hosted = true;
+    o.hud_scale = Some(1.0);
+    assert_eq!(ui_size(&o), Some((5160, 2160)));
 }
 
 /// Tiny assembler: bytes at RVA `at`, rel32 to RVAs or to labels resolved by `done`.

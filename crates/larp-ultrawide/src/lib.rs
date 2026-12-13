@@ -70,7 +70,8 @@ pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u3
         set_env("VICTORY_GAME_DIR", &game.to_string_lossy());
     }
     patches::restore_exe();
-    let o = resolve_options(custom, options::options);
+    let mut o = resolve_options(custom, options::options);
+    o.native_ui = std::env::var("LARP_NATIVE_UI").as_deref() == Ok("1");
     let ui = patches::ui_size(&o);
     if o.disable_upscaling != options::DisableUpscaling::Off {
         set_env("VICTORY_RENDER_SCALE", "1");
@@ -109,6 +110,8 @@ pub fn settle() -> bool {
 pub fn ui_size(res: (u32, u32)) -> (u32, u32) {
     let o = options::Options {
         res: Some(res),
+        hosted: true,
+        native_ui: std::env::var("LARP_NATIVE_UI").as_deref() == Ok("1"),
         ..Default::default()
     };
     patches::ui_size(&o).unwrap_or(res)

@@ -432,10 +432,21 @@ fn pad_chords(buttons: u32) -> u32 {
     held
 }
 
+// The screenshot chord belongs to the overlay, including a staggered
+// release. Sending View to the game as well opens the pause map in a capture.
+fn consume_screenshot(buttons: u32, swallowed: &mut u32) -> u32 {
+    *swallowed &= buttons;
+    let chord = VIEW | RIGHT_STICK;
+    if buttons & chord == chord {
+        *swallowed |= chord;
+    }
+    buttons & !*swallowed
+}
+
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads (joined) and keyboard. While the menu takes the
 /// input the title gets a pad at rest and no keys.
-fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
+fn menu_input(mut pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 12] = [
@@ -468,6 +479,11 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
         .fold(0, |all, (_, action)| all | action);
     held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
     held |= pad_chords(pad.buttons);
+    // All controller reads are delivered by the same input poll thread.
+    thread_local! { static SWALLOWED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+    let mut swallowed = SWALLOWED.get();
+    pad.buttons = consume_screenshot(pad.buttons, &mut swallowed);
+    SWALLOWED.set(swallowed);
     // The left stick as a d-pad.
     for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
         if on {
@@ -2642,6 +2658,17 @@ mod extended_scan_tests {
 mod pad_chord_tests {
     use super::*;
     use crate::settings as menu;
+
+    #[test]
+    fn screenshots_do_not_also_open_the_map() {
+        for tail in [VIEW, RIGHT_STICK] {
+            let mut mask = 0;
+            assert_eq!(consume_screenshot(VIEW | RIGHT_STICK | A, &mut mask), A);
+            assert_eq!(consume_screenshot(tail, &mut mask), 0);
+            assert_eq!(consume_screenshot(0, &mut mask), 0);
+            assert_eq!(consume_screenshot(tail, &mut mask), tail);
+        }
+    }
 
     #[test]
     fn view_and_menu_or_bumpers_and_view_toggle_the_menu_and_view_r3_takes_a_screenshot() {
