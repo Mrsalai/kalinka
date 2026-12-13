@@ -1056,5 +1056,9 @@ export default {
   "{0}/{1} Verified": "Zweryfikowano {0}/{1}",
   "{0}/{1} runtimes verified": "Zweryfikowane komponenty: {0}/{1}",
   "−1 Level": "−1 poziom",
-  "−2 Levels": "−2 poziomy"
+  "−2 Levels": "−2 poziomy",
+  "5×": "5×",
+  "6×": "6×",
+  "Ready · unlocks DLSS Frame Gen (2×–6×) on RTX 20/30/40": "Gotowe · odblokowuje generowanie klatek DLSS (2×–6×) na RTX 20/30/40",
+  "5×/6× need an RTX 50 card or MFG-Unlocker 1.7.3+ on RTX 20/30/40.": "5×/6× wymagają karty RTX 50 lub MFG-Unlocker 1.7.3+ na RTX 20/30/40."
 } satisfies Record<string, string>

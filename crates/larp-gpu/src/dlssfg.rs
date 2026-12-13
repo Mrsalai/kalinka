@@ -2,10 +2,10 @@
 //! generators: NVIDIA's DLSS frame generation, through NVIDIA Streamline
 //! ([`crate::streamline`]), or AMD's FSR frame generation
 //! ([`crate::fsrfg`]). How many frames are generated to each of
-//! the title's (none, or one, two or three: 2x to 4x) and by which
+//! the title's (none, or one to five: 2x to 6x) and by which
 //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
 //! layer's settings: at the start and from its menu), within what the
-//! generator offers ([`offered`]: DLSS up to three, FSR one); off until
+//! generator offers ([`offered`]: DLSS up to five, FSR one); off until
 //! asked. Unless one is named, DLSS generates where Streamline is loaded
 //! and offers it, else FSR where AMD's runtime does. Either generator works
 //! with either of the layer's upscalers: both answer the title's upscaler
@@ -94,8 +94,8 @@ use windows::core::Interface;
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
 
-/// The most frames generated to one of the title's (a 4x rate).
-const MOST_GENERATED: u32 = 3;
+/// The most frames generated to one of the title's (a 6x rate).
+const MOST_GENERATED: u32 = 5;
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -197,7 +197,7 @@ static DLSS_MOST: AtomicU32 = AtomicU32::new(0);
 
 /// Takes `most`, a count Streamline just said, into `known` only where it
 /// is more: a transient 1 (or 0) on resume or on a first poll never lowers
-/// a 4x it said before.
+/// a 6x it said before.
 fn raise_most(known: &AtomicU32, most: u32) {
     known.fetch_max(most, Relaxed);
 }
@@ -234,7 +234,7 @@ fn chosen() -> Generator {
 }
 
 /// The generator that generates when frames are asked for, and the most
-/// frames it can generate to one of the title's (DLSS 1 to 3, FSR 1); or
+/// frames it can generate to one of the title's (DLSS 1 to 5, FSR 1); or
 /// why there is no frame generation in this run (no upscaler of the
 /// layer's, no camera hook, no Streamline, no AMD runtime, given up after
 /// failures, ...).
@@ -272,13 +272,14 @@ pub fn ask_generator(which: Option<u32>) {
 }
 
 /// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
-/// (`3`) and `frame_generation` is non-zero (`1..=3` generated frames), else `0`.
+/// (`3`) and `frame_generation` is non-zero (`1..=5` generated frames), else `0`.
+/// XeSS frame generation stops at 4x, so 5x and 6x are held to it.
 pub(crate) fn asked_xess_multiplier() -> u32 {
     if ASKED_GENERATOR.load(Relaxed) != 3 {
         return 0;
     }
     let generated = ASKED.load(Relaxed);
-    if (1..=3).contains(&generated) { generated + 1 } else { 0 }
+    if (1..=5).contains(&generated) { (generated + 1).min(4) } else { 0 }
 }
 
 /// For the settings menu: how frame generation stands against what was
@@ -456,7 +457,8 @@ fn available_dlss() -> Result<u32, String> {
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
-    // The MFG Unlocker generates up to 4x whatever Streamline reports (#198).
+    // The MFG Unlocker generates up to 6x whatever Streamline reports (#198);
+    // its wrapper clamps to the modes the card and title allow.
     if crate::streamline::mfg_unlocker_loaded() {
         return Ok(MOST_GENERATED);
     }
@@ -2171,7 +2173,10 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+    use super::{
+        Arc, AtomicBool, COPY_SLOTS, CopySlot, Generator, continuous_interval, copy_slot,
+        dlss_status, most_for, recent_presents,
+    };
 
     #[test]
     fn dlss_status_separates_configured_and_reported_frames() {
@@ -2205,6 +2210,14 @@ mod tests {
             history = recent_presents(history, continuous_interval(&skip, reset), Some((0, count, 3)));
             assert_eq!(history, expected);
         }
+    }
+
+    #[test]
+    fn dlss_offers_five_generated_frames_and_fsr_one() {
+        assert_eq!(most_for(Generator::Dlss, 5, 0), 5);
+        assert_eq!(most_for(Generator::Dlss, 0, 5), 5);
+        assert_eq!(most_for(Generator::Dlss, 5, 2), 5);
+        assert_eq!(most_for(Generator::Fsr, 1, 0), 1);
     }
 
     #[test]

@@ -30,6 +30,13 @@ test('Play, shader preparation and driver profile require only their own validat
   }
 })
 
+test('frame generation offers 2x through 6x', () => {
+  assert.deepEqual(
+    segmentedTitleControls.frame_generation.map(opt => opt.value),
+    ['default', '2x', '3x', '4x', '5x', '6x'],
+  )
+})
+
 test('binary switches preserve the exact Off writes and never absorb an Auto position', () => {
   assert.equal(titleSwitchOff.hdr, 'default')
   assert.equal(titleSwitchOff.ray_reconstruction, 'off')

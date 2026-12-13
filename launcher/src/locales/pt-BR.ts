@@ -1056,5 +1056,9 @@ export default {
   "{0}/{1} Verified": "{0}/{1} verificados",
   "{0}/{1} runtimes verified": "{0}/{1} runtimes verificados",
   "−1 Level": "−1 nível",
-  "−2 Levels": "−2 níveis"
+  "−2 Levels": "−2 níveis",
+  "5×": "5×",
+  "6×": "6×",
+  "Ready · unlocks DLSS Frame Gen (2×–6×) on RTX 20/30/40": "Pronto · Desbloqueia o DLSS Frame Gen (2×–6×) nas RTX 20/30/40",
+  "5×/6× need an RTX 50 card or MFG-Unlocker 1.7.3+ on RTX 20/30/40.": "5×/6× exigem uma RTX 50 ou MFG-Unlocker 1.7.3+ nas RTX 20/30/40."
 } satisfies Record<string, string>

@@ -124,6 +124,8 @@ const TITLE_CASE: Values = {
   '2x': '2×',
   '3x': '3×',
   '4x': '4×',
+  '5x': '5×',
+  '6x': '6×',
   low: 'Low',
   medium: 'Medium',
   high: 'High',
@@ -276,12 +278,29 @@ function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
   const xessNonIntel = gen === 'xess' && !isIntelGpu()
   const fsrOnly2x = gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')
-  if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
-  const reason = fsrOnly2x
-    ? 'FSR Frame Generation supports 2× only.'
-    : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
-  return segmentedTitleControls.frame_generation.map(opt =>
-    opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
+  const xessIntel = gen === 'xess' && isIntelGpu()
+  let reason = ''
+  let disabled: string[] = []
+  if (xessNonIntel) {
+    reason = 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc; 5×/6× are DLSS-only).'
+    disabled = ['3x', '4x', '5x', '6x']
+  } else if (fsrOnly2x) {
+    reason = 'FSR Frame Generation supports 2× only.'
+    disabled = ['3x', '4x', '5x', '6x']
+  } else if (xessIntel) {
+    reason = 'Intel XeSS Frame Generation supports up to 4× on Intel Arc.'
+    disabled = ['5x', '6x']
+  }
+  const options = disabled.length
+    ? segmentedTitleControls.frame_generation.map(opt =>
+        disabled.includes(opt.value) ? { ...opt, disabled: true, title: reason } : opt,
+      )
+    : segmentedTitleControls.frame_generation
+  const dlss = gen === 'dlss' || (gen === 'default' && isNvidiaGpu())
+  if (!dlss || config.launch.useMfgUnlocker) return options
+  const hint = '5×/6× need an RTX 50 card or MFG-Unlocker 1.7.3+ on RTX 20/30/40.'
+  return options.map(opt =>
+    opt.value === '5x' || opt.value === '6x' ? { ...opt, title: hint } : opt,
   )
 }
 
@@ -675,12 +694,20 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   else values[key] = nextValue
   pendingSettingWrites[key] = nextValue
 
-  // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
-  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()))) {
+  // Clamp unsupported rates when switching generator: FSR and XeSS on
+  // NVIDIA/AMD stop at 2x; XeSS on Intel Arc stops at 4x.
+  if (key === 'frame_generator') {
     const fg = settingValue('frame_generation')
-    if (fg === '3x' || fg === '4x') {
-      values.frame_generation = '2x'
-      pendingSettingWrites.frame_generation = '2x'
+    const twoOnly = nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu())
+    const fourOnly = nextValue === 'xess' && isIntelGpu()
+    const clampTo = twoOnly && ['3x', '4x', '5x', '6x'].includes(fg)
+      ? '2x'
+      : fourOnly && ['5x', '6x'].includes(fg)
+        ? '4x'
+        : null
+    if (clampTo) {
+      values.frame_generation = clampTo
+      pendingSettingWrites.frame_generation = clampTo
     }
   }
 
@@ -1210,7 +1237,7 @@ function renderMfgBannerOnPlay(): string {
               enabled
                 ? usingDlssFg
                   ? t('Active · DLSS Frame Gen unlocked for RTX 20/30/40')
-                  : t('Ready · unlocks DLSS Frame Gen (2×–4×) on RTX 20/30/40')
+                  : t('Ready · unlocks DLSS Frame Gen (2×–6×) on RTX 20/30/40')
                 : t('Installed but turned off')
             }</span>
           </span>
@@ -1312,7 +1339,9 @@ function renderQuickGraphicsInner(): string {
           ? t('Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).')
           : !fgOff && gen === 'fsr'
             ? t('AMD FSR inserts 1 generated frame (2×) on any GPU.')
-            : t('Adds extra frames for smoother motion.'),
+            : !fgOff && (fg === '5x' || fg === '6x') && (gen === 'dlss' || gen === 'default')
+              ? t('5×/6× need an RTX 50 card or MFG-Unlocker 1.7.3+ on RTX 20/30/40.')
+              : t('Adds extra frames for smoother motion.'),
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
           renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
       )}

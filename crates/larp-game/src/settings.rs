@@ -48,7 +48,7 @@ pub enum Target {
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
     /// The pictures frame generation makes to each of the title's frames
-    /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
+    /// (`larp_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
@@ -513,9 +513,16 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR is 2x; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc). Needs DLSS, FSR or XeSS upscaling.",
+        about: "Pictures generated between the title's frames: 2x to 6x (FSR 2x; XeSS up to 4x on Intel Arc). 5x and 6x need DLSS with a provider that offers them (RTX 50 or MFG-Unlocker 1.7.3+).",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
+        choices: &[
+            c("off", 0.0),
+            c("2x", 1.0),
+            c("3x", 2.0),
+            c("4x", 3.0),
+            c("5x", 4.0),
+            c("6x", 5.0),
+        ],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
     },
@@ -943,6 +950,25 @@ mod tests {
             assert_eq!(choice.text, format!("{percent}%"));
             assert_eq!(choice.value, f64::from(percent) / 100.0);
         }
+    }
+
+    #[test]
+    fn frame_generation_offers_2x_to_6x() {
+        let def = SETTINGS.iter().find(|s| s.key == "frame_generation").unwrap();
+        assert_eq!(def.env, Some("LARP_FRAME_GENERATION"));
+        assert_eq!(def.when, When::Now);
+        let choices: Vec<(&str, f64)> = def.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(
+            choices,
+            vec![
+                ("off", 0.0),
+                ("2x", 1.0),
+                ("3x", 2.0),
+                ("4x", 3.0),
+                ("5x", 4.0),
+                ("6x", 5.0),
+            ]
+        );
     }
 
     #[test]

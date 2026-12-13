@@ -71,7 +71,7 @@ Run `.\vodka.exe config` to see the active data and cache paths. On Windows they
 
 ### Native DLSS Frame Generation on RTX 20/30/40/50 (Built-in MFG-Unlocker)
 
-On NVIDIA RTX GPUs (including RTX 20/30/40 series), the launcher integrates [Universal MFG-Unlocker v1.7.3](https://github.com/dashdogy/MFG-Unlocker) directly alongside NVIDIA Streamline so you get **native DLSS Frame Generation (2×–4×) + NVIDIA Reflex** with much higher visual quality than FSR Frame Generation:
+On NVIDIA RTX GPUs (including RTX 20/30/40 series), the launcher integrates [Universal MFG-Unlocker v1.7.3](https://github.com/dashdogy/MFG-Unlocker) directly alongside NVIDIA Streamline so you get **native DLSS Frame Generation (2×–6×) + NVIDIA Reflex** with much higher visual quality than FSR Frame Generation:
 
 ```ini
 upscaler = dlss
@@ -80,6 +80,8 @@ frame_generator = dlss
 frame_generation = 2x
 reflex = on
 ```
+
+`frame_generation` accepts `2x` through `6x` when the DLSS-G provider offers them. RTX 50 cards do this natively; RTX 20/30/40 cards need MFG-Unlocker 1.7.3 or newer. The request is capped by what the provider reports, so an unsupported rate falls back to the highest one it offers.
 
 Game Default (TAAU) uses the game’s own upscaler. At 1920×1080 it renders at 1280×720. Existing `upscaler = off` settings keep this behavior.
 

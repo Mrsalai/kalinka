@@ -1301,5 +1301,9 @@ export default {
   "{0}: {1} PC Setup fixes are not applied yet ({2}). Apply them below and try again.": "{0}：還有 {1} 項電腦檢查修復尚未應用（{2}）。請在下方應用後重試。",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0}：「電腦設定」中還有 {1} 項修復{2}尚未套用（{3}）。請在下方套用後再試一次。",
   "−1 Level": "降低 1 級",
-  "−2 Levels": "降低 2 級"
+  "−2 Levels": "降低 2 級",
+  "5×": "5×",
+  "6×": "6×",
+  "Ready · unlocks DLSS Frame Gen (2×–6×) on RTX 20/30/40": "就緒 · 可為 RTX 20/30/40 解鎖 DLSS 2×–6× 影格生成",
+  "5×/6× need an RTX 50 card or MFG-Unlocker 1.7.3+ on RTX 20/30/40.": "5×/6× 需要 RTX 50 顯示卡或 RTX 20/30/40 上的 MFG-Unlocker 1.7.3+。"
 } satisfies Record<string, string>

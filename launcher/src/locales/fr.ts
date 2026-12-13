@@ -1304,5 +1304,9 @@ export default {
   "{0}/{1} runtimes verified": "{0}/{1} composants vérifiés",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0} : {1} correctif(s) de Configuration PC {2} pas encore appliqué(s) ({3}). Appliquez-les ci-dessous puis réessayez.",
   "−1 Level": "−1 niveau",
-  "−2 Levels": "−2 niveaux"
+  "−2 Levels": "−2 niveaux",
+  "5×": "5×",
+  "6×": "6×",
+  "Ready · unlocks DLSS Frame Gen (2×–6×) on RTX 20/30/40": "Prêt · débloque la génération d’images DLSS (2×–6×) sur RTX 20/30/40",
+  "5×/6× need an RTX 50 card or MFG-Unlocker 1.7.3+ on RTX 20/30/40.": "5×/6× nécessitent une RTX 50 ou MFG-Unlocker 1.7.3+ sur RTX 20/30/40."
 } satisfies Record<string, string>

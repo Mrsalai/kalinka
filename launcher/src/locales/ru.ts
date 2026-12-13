@@ -1316,5 +1316,9 @@ export default {
   "{0}/{1} Verified": "Проверено {0}/{1}",
   "{0}/{1} runtimes verified": "Проверено компонентов: {0}/{1}",
   "−1 Level": "−1 уровень",
-  "−2 Levels": "−2 уровня"
+  "−2 Levels": "−2 уровня",
+  "5×": "5×",
+  "6×": "6×",
+  "Ready · unlocks DLSS Frame Gen (2×–6×) on RTX 20/30/40": "Готово · Разблокирует генерацию кадров DLSS (2×–6×) на RTX 20/30/40",
+  "5×/6× need an RTX 50 card or MFG-Unlocker 1.7.3+ on RTX 20/30/40.": "5×/6× требуют RTX 50 или MFG-Unlocker 1.7.3+ на RTX 20/30/40."
 } satisfies Record<string, string>

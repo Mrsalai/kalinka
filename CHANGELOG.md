@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Frame Generation
+- DLSS Frame Generation can use 5× and 6× where the provider supports them: RTX 50 natively, or RTX 20/30/40 through MFG-Unlocker 1.7.3 or newer. Choose them in the launcher or the F10 menu; the request is capped by what the provider reports.
+
 ## 0.7.0 - Camera controls, background saves and experimental Radeon support
 
 ### Camera and launcher

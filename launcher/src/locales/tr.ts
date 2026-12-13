@@ -1056,5 +1056,9 @@ export default {
   "{0}/{1} Verified": "{0}/{1} doğrulandı",
   "{0}/{1} runtimes verified": "{0}/{1} bileşen doğrulandı",
   "−1 Level": "−1 seviye",
-  "−2 Levels": "−2 seviye"
+  "−2 Levels": "−2 seviye",
+  "5×": "5×",
+  "6×": "6×",
+  "Ready · unlocks DLSS Frame Gen (2×–6×) on RTX 20/30/40": "Hazır · RTX 20/30/40 kartlarda DLSS Kare Oluşturma (2×–6×) kilidini açar",
+  "5×/6× need an RTX 50 card or MFG-Unlocker 1.7.3+ on RTX 20/30/40.": "5×/6× için RTX 50 veya RTX 20/30/40 üzerinde MFG-Unlocker 1.7.3+ gerekir."
 } satisfies Record<string, string>

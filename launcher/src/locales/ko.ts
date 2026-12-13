@@ -1272,5 +1272,9 @@ export default {
   "{0}/{1} Verified": "{0}/{1} 검증됨",
   "{0}/{1} runtimes verified": "런타임 {0}/{1} 검증됨",
   "−1 Level": "−1단계",
-  "−2 Levels": "−2단계"
+  "−2 Levels": "−2단계",
+  "5×": "5×",
+  "6×": "6×",
+  "Ready · unlocks DLSS Frame Gen (2×–6×) on RTX 20/30/40": "준비됨 · RTX 20/30/40에서 DLSS 프레임 생성 (2×–6×) 해제",
+  "5×/6× need an RTX 50 card or MFG-Unlocker 1.7.3+ on RTX 20/30/40.": "5×/6×에는 RTX 50 또는 RTX 20/30/40의 MFG-Unlocker 1.7.3+가 필요합니다."
 } satisfies Record<string, string>
