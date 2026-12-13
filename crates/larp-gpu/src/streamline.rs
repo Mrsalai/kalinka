@@ -381,8 +381,8 @@ pub(crate) fn init(device: &ID3D12Device) {
 }
 
 /// Loads the DLL requested by the user for the life of the process. Title
-/// startup calls this before creating the host device; `init` also calls it
-/// before `slInit` for callers that create the host directly.
+/// startup calls this before creating an NVIDIA device. `init` also calls
+/// it before `slInit`.
 pub(crate) fn load_mfg_unlocker() {
     static LOAD: std::sync::Once = std::sync::Once::new();
     LOAD.call_once(|| {
@@ -1016,14 +1016,16 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
 ///
 /// This frame calls `slDLSSGSetOptions(Off)` once and leaves `GIVEN` in the off
 /// state; the next present's `dlssg(true, count)` call sees `GIVEN != on` and
-/// re-enables DLSS-G cleanly on frame N+1.
+/// re-enables DLSS-G cleanly on frame N+1. Returns the count for that next
+/// request, or `None` if Streamline is unavailable or refused the off call.
 pub(crate) fn dlssg_rearm(count: u32) -> Option<u32> {
+    // A failed off call must also invalidate the cached on state so the
+    // next present retries instead of reporting a cache hit.
+    GIVEN.store(0, Relaxed);
+    dlssg(false, 1)?;
     let requested = count.clamp(1, 3);
     let cap = STEPPED_DOWN_MAX.load(Relaxed);
-    let effective = if cap > 0 { requested.min(cap) } else { requested };
-    GIVEN.store(0, Relaxed);
-    let _ = dlssg(false, 1);
-    Some(effective)
+    Some(if cap > 0 { requested.min(cap) } else { requested })
 }
 
 /// Turns DLSS-G off cleanly before `IDXGISwapChain::ResizeBuffers` so
@@ -1150,5 +1152,11 @@ mod tests {
         assert!(dlssg_result_ok(RESULT_WARN_OUT_OF_VRAM));
         assert!(!dlssg_result_ok(24)); // eErrorExceptionHandler
         assert!(!dlssg_result_ok(1));
+    }
+
+    #[test]
+    fn dlssg_rearm_fails_without_streamline() {
+        assert!(super::api().is_none());
+        assert_eq!(super::dlssg_rearm(2), None);
     }
 }
