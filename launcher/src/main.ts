@@ -2,6 +2,7 @@ import { runtimePlan, vendor } from './runtimePlan'
 import { updateFrameMetrics } from './frameMetrics'
 import { renderMods, type ModChange, type ModList } from './mods'
 import { ShaderStats } from './shaderStats'
+import { parseWarmStats } from './warmStats'
 import './mods.css'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -1118,6 +1119,22 @@ function updateCachePanel(): void {
   const reload = el<HTMLButtonElement>('cache-reload')
   if (!label || !bar || !hints || !reload) return
   const job = process?.active && isCacheJob(process.kind) ? process : undefined
+  const stats = el('warm-stats')
+  if (stats) {
+    const warm = job?.kind === 'warm' ? parseWarmStats(job.message) : null
+    stats.hidden = !warm
+    if (warm) {
+      const rate = (value: number) => tx('{0}/s', value.toLocaleString(getLanguage(), { minimumFractionDigits: 1, maximumFractionDigits: 1 }))
+      const count = (value: number, speed: number | null) =>
+        value.toLocaleString(getLanguage()) + (speed === null ? '' : ' · ' + rate(speed))
+      const eta = warm.etaSeconds === null ? '—' : '≈ ' + formatDuration(warm.etaSeconds * 1000)
+      stats.innerHTML = `
+        <div><dt>${warm.compileRate === null ? tx('Average rate') : tx('Throughput (10 s)')}</dt><dd>${rate(warm.throughput)}</dd></div>
+        <div><dt>${tx('Compiled')}</dt><dd>${count(warm.compiled, warm.compileRate)}</dd></div>
+        <div><dt>${tx('Skipped')}</dt><dd>${count(warm.skipped, warm.skipRate)}</dd></div>
+        <div><dt>${tx('Time left')}</dt><dd>${eta}</dd></div>`
+    }
+  }
   const status = cacheStatus
   // A single pipeline can produce multiple host blobs. Only a running
   // command has a comparable work count and target for the progress bar.
@@ -1492,6 +1509,7 @@ function renderPlay(): string {
           <button type="button" class="btn sm" data-process="warm">${tx('Warm cache')}</button>
           <button type="button" class="btn sm" data-process="cacheCheck">${tx('Check and repair')}</button>
         </div>
+        <dl id="warm-stats" hidden></dl>
         <div id="cache-hints" hidden></div>
       </section>
       <section class="live-panel" id="hero-telemetry" aria-label="${tx('Live game stats')}" hidden>

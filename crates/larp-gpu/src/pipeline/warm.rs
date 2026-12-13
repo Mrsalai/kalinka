@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,7 +24,6 @@ struct WorkItem(usize, Option<(Vec<Arc<Shader>>, Option<Arc<GraphicsState>>)>);
 // SAFETY: `GraphicsState` input elements point only into its own `names` and
 // are only read after construction, as `super::make::Pending`'s are.
 unsafe impl Send for WorkItem {}
-unsafe impl Sync for WorkItem {}
 
 pub struct WarmPlan {
     pub compute: Vec<usize>,
@@ -62,6 +61,7 @@ pub fn translate_all_shaders(threads: usize) -> std::io::Result<(usize, usize, u
     std::thread::scope(|scope| -> std::io::Result<()> {
         for _ in 0..workers {
             super::worker_builder().spawn_scoped(scope, || {
+                crate::host::disable_thread_power_throttling();
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&container) = containers.get(index) else {
@@ -189,99 +189,155 @@ pub fn build_warm_plan() -> WarmPlan {
     plan_for(&super::created::list())
 }
 
-/// A worker process: reads comma-separated batches of plan indices from
-/// stdin, makes those whose blob is not on disk on `threads` threads,
-/// answers `R <idx> <S|C|E> <ms>` for each and `DONE` for each batch on
-/// stdout, and lets the blobs' writer finish at the end of its input.
+/// Resolve the list on one thread: `Listed` shares decoded streams via Rc.
+/// Only the resolved work crosses into the pool. Adjacent entries frequently
+/// use the same shaders, but a whole run's translations would not fit in RAM.
 pub fn run_worker(threads: usize) -> std::io::Result<()> {
     init_gpu_for_warm()?;
     let list = super::created::list();
     let containers = super::created::containers();
-    let worker_threads = threads.clamp(1, 8);
-    let stdin = std::io::stdin();
-    let out_lock = Mutex::new(());
-    println!("READY");
-    let _ = std::io::stdout().flush();
-
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        // HostPipeline loads translations via the same content-addressed
-        // cache populated by phase 1. Keep only this batch's live objects,
-        // including translated DXIL, parsed metadata and replacement plans.
-        let mut batch = HashMap::new();
-        let mut resolved: Vec<WorkItem> = Vec::new();
-        for tok in trimmed.split(',') {
-            let Ok(idx) = tok.trim().parse::<usize>() else { continue };
-            let item = list.get(idx & !QUAD).and_then(|listed| {
-                let shaders: Vec<Arc<Shader>> = listed
-                    .shaders
-                    .iter()
-                    .map(|&(stage, ref hash)| {
-                        let bytes = containers.get(hash)?.bytes();
-                        let shader = batch
-                            .entry((stage, hash))
-                            .or_insert_with(|| super::shader_container(stage, hash.clone(), Cow::Borrowed(bytes)));
-                        Some(Arc::clone(shader))
-                    })
-                    .collect::<Option<_>>()?;
-                Some((shaders, listed.graphics()))
-            });
-            resolved.push(WorkItem(idx, item));
-        }
-        let next = AtomicUsize::new(0);
-        let active = super::compile_slots(worker_threads).min(resolved.len());
-        std::thread::scope(|scope| -> std::io::Result<()> {
-            for _ in 0..active {
-                super::worker_builder().spawn_scoped(scope, || {
-                    super::blobs::waits_for_room();
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(WorkItem(idx, item)) = resolved.get(i) else {
-                            break;
-                        };
-                        let quad = idx & QUAD != 0;
-                        let (code, ms) = match item {
-                            Some((shaders, _)) if shaders.iter().any(|s| super::left_out_on_amd(&s.hash)) => ('S', 0),
-                            Some((shaders, graphics))
-                                if !shaders.is_empty() && super::skipped_shader(shaders).is_none() =>
-                            {
-                                let began = Instant::now();
-                                let (made, passed) = super::blobs::unless_on_disk_any(|| {
-                                    HostPipeline::new(shaders, graphics.as_deref(), quad)
-                                });
-                                let ok = made.is_some();
-                                drop(made);
-                                let ms = began.elapsed().as_millis() as u64;
-                                if passed {
-                                    ('S', ms)
-                                } else if ok {
-                                    ('C', ms)
-                                } else {
-                                    ('E', ms)
-                                }
-                            }
-                            _ => ('E', 0),
-                        };
-                        let _g = out_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut w = std::io::stdout().lock();
-                        let _ = writeln!(w, "R {idx} {code} {ms}");
-                        let _ = w.flush();
+    let mut recent = HashMap::new();
+    let mut states = VecDeque::with_capacity(32);
+    let resolve = |idx: usize| {
+        let item = list.get(idx & !QUAD).and_then(|listed| {
+            let shaders = listed
+                .shaders
+                .iter()
+                .map(|&(stage, ref hash)| {
+                    let key = (stage, hash);
+                    if let Some(shader) = recent.get(&key) {
+                        return Some(Arc::clone(shader));
                     }
-                })?;
+                    let bytes = containers.get(hash)?.bytes();
+                    let shader = super::shader_container(stage, hash.clone(), Cow::Borrowed(bytes));
+                    if recent.len() >= 64 {
+                        recent.clear();
+                    }
+                    recent.insert(key, Arc::clone(&shader));
+                    Some(shader)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            // Listed stores only a weak reference to a decoded stream.
+            // Keep a short history so adjacent jobs share it across lines.
+            let graphics = listed.graphics();
+            if let Some(state) = &graphics {
+                if states.len() == 32 {
+                    states.pop_front();
+                }
+                states.push_back(Arc::clone(state));
             }
-            Ok(())
-        })?;
-        let _g = out_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut w = std::io::stdout().lock();
-        let _ = writeln!(w, "DONE");
-        let _ = w.flush();
-    }
+            Some((shaders, graphics))
+        });
+        WorkItem(idx, item)
+    };
+    let threads = threads.clamp(1, 8);
+    let result = serve(
+        std::io::stdin().lock(),
+        std::io::stdout(),
+        threads,
+        || super::compile_slots(threads),
+        resolve,
+        compile,
+    );
     super::blobs::flush_writer(Duration::from_secs(120));
-    Ok(())
+    result
+}
+
+fn compile(WorkItem(idx, item): WorkItem) -> char {
+    let Some((shaders, graphics)) = item else { return 'E' };
+    if shaders.iter().any(|s| super::left_out_on_amd(&s.hash)) {
+        return 'S';
+    }
+    if shaders.is_empty() || super::skipped_shader(&shaders).is_some() {
+        return 'E';
+    }
+    let (made, passed) =
+        super::blobs::unless_on_disk_any(|| HostPipeline::new(&shaders, graphics.as_deref(), idx & QUAD != 0));
+    if passed {
+        'S'
+    } else if made.is_some() {
+        'C'
+    } else {
+        'E'
+    }
+}
+
+/// Each line supplies more indices to the same pool. The coordinator can
+/// replenish a single slot as soon as it reads its result. No line barrier.
+/// Dropping the input sender on EOF releases all waiting threads.
+fn serve(
+    input: impl BufRead,
+    output: impl Write + Send,
+    threads: usize,
+    slots: impl Fn() -> usize,
+    mut resolve: impl FnMut(usize) -> WorkItem,
+    build: impl Fn(WorkItem) -> char + Sync,
+) -> std::io::Result<()> {
+    use std::sync::mpsc;
+    let output = Mutex::new(output);
+    let (submit, work) = mpsc::sync_channel::<WorkItem>(threads);
+    let work = Arc::new(Mutex::new(work));
+    let (report, finished) = mpsc::channel::<std::io::Result<()>>();
+    let receive = || finished.recv().map_err(std::io::Error::other)?;
+    std::thread::scope(|scope| {
+        for slot in 0..threads {
+            let work = Arc::clone(&work);
+            let report = report.clone();
+            let output = &output;
+            let build = &build;
+            super::worker_builder().spawn_scoped(scope, move || {
+                crate::host::disable_thread_power_throttling();
+                super::blobs::waits_for_room();
+                loop {
+                    // Hold the receiver only while taking a job. Both the
+                    // compilation and writing its reply run outside the lock.
+                    let job = work.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(job) = job else { break };
+                    let idx = job.0;
+                    let started = Instant::now();
+                    // A lost reply would leave the parent waiting forever.
+                    let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(job))).unwrap_or('E');
+                    let micros = started.elapsed().as_micros();
+                    let written = {
+                        let mut out = output.lock().unwrap_or_else(|e| e.into_inner());
+                        writeln!(out, "R {idx} {code} {micros} {slot}").and_then(|()| out.flush())
+                    };
+                    if report.send(written).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        }
+        drop(work);
+        drop(report);
+        {
+            let mut out = output.lock().unwrap_or_else(|e| e.into_inner());
+            writeln!(out, "READY")?;
+            out.flush()?;
+        }
+        let mut pending = 0;
+        for line in input.lines() {
+            for field in line?.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let idx = field.parse::<usize>().map_err(std::io::Error::other)?;
+                let job = resolve(idx);
+                // Finish jobs already admitted if memory falls. Poll again
+                // before admitting each new job, even on a long input line.
+                while pending >= slots() {
+                    receive()?;
+                    pending -= 1;
+                }
+                submit
+                    .send(job)
+                    .map_err(|_| std::io::Error::other("warm pool closed"))?;
+                pending += 1;
+            }
+        }
+        drop(submit);
+        for _ in 0..pending {
+            receive()?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -306,5 +362,99 @@ mod tests {
         let hints = priorities(&format!("15\n{key} 22\ninvalid 100 20\n"), drawn.clone());
         assert_eq!(hints, priorities("", drawn));
         assert_eq!(hints[&key], (true, Reverse(1), u64::MAX));
+    }
+
+    fn dummy(index: usize) -> WorkItem {
+        WorkItem(index, None)
+    }
+
+    #[test]
+    fn a_free_slot_can_begin_the_next_line_before_a_slow_job_returns() {
+        let mut output = Vec::new();
+        let (release, resume) = std::sync::mpsc::channel();
+        let resume = Mutex::new(resume);
+        serve(
+            &b"0,1\n2\n"[..],
+            &mut output,
+            2,
+            || 2,
+            dummy,
+            |job| {
+                match job.0 {
+                    0 => {
+                        if resume.lock().unwrap().recv_timeout(Duration::from_secs(3)).is_err() {
+                            return 'E';
+                        }
+                    }
+                    2 => release.send(()).unwrap(),
+                    _ => {}
+                }
+                'C'
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("READY"));
+        let mut indices = Vec::new();
+        for line in lines {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            assert_eq!(fields.len(), 5);
+            assert_eq!(fields[0], "R");
+            assert_eq!(fields[2], "C");
+            assert!(fields[3].parse::<u64>().is_ok());
+            assert!(fields[4].parse::<usize>().unwrap() < 2);
+            indices.push(fields[1]);
+        }
+        indices.sort_unstable();
+        assert_eq!(indices, ["0", "1", "2"]);
+    }
+
+    #[test]
+    fn memory_limits_can_drop_mid_line_and_eof_drains_all_work() {
+        let mut output = Vec::new();
+        let calls = std::cell::Cell::new(0);
+        let done = AtomicUsize::new(0);
+        let limit = || {
+            calls.set(calls.get() + 1);
+            if calls.get() <= 2 { 2 } else { 1 }
+        };
+        serve(&b"0,1,2,3,4"[..], &mut output, 2, limit, dummy, |job| {
+            let previous = done.fetch_add(1, Ordering::SeqCst);
+            if job.0 >= 2 && previous != job.0 { 'E' } else { 'S' }
+        })
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(calls.get() >= 5);
+        assert_eq!(text.matches(" S ").count(), 5);
+    }
+
+    #[test]
+    fn a_panicking_compile_still_replies_and_the_pool_can_drain() {
+        let mut output = Vec::new();
+        serve(
+            &b"17\n18\n"[..],
+            &mut output,
+            1,
+            || 1,
+            dummy,
+            |job| {
+                assert_ne!(job.0, 17);
+                'C'
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("R 17 E "));
+        assert!(text.contains("R 18 C "));
+    }
+
+    #[test]
+    fn worker_propagates_a_broken_output_and_invalid_input() {
+        let mut ready_only = [0u8; 6];
+        let result = serve(&b"1\n"[..], &mut ready_only[..], 2, || 2, dummy, |_| 'C');
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WriteZero);
+        let result = serve(&b"1,bad\n"[..], std::io::sink(), 2, || 2, dummy, |_| 'C');
+        assert!(result.is_err());
     }
 }

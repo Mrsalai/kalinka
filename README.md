@@ -217,7 +217,13 @@ Run these commands from the folder containing `vodka.exe`. Use the same `LARP_CA
 
 On native Windows, the first launch or warm imports the old blobs into an append-only pack per adapter and driver. Allow enough free space for a second copy during migration. Only verified entries are retired. The preparation command runs the import without compiling pipelines. Wine and PIX keep the loose-file backend. Cache check backs up damaged lists and packs under `pipelines/repair-backups` before replacing them. A badly damaged directory may leave some entries unrecoverable. Run warm again to replace missing blobs.
 
-Warm starts with compute pipelines, then favors early and frequently used graphics pipelines from the previous session. The process count is an upper bound. Each worker needs roughly 4 GiB of available memory and commit headroom at startup. With **Lazy Pipeline Compilation**, a low-priority worker uses idle menu time for deferred graphics pipelines. Set `LARP_MENU_WARM=0` to opt out.
+Warm starts with compute pipelines, then favors early and frequently used graphics pipelines from the previous session. The process count is an upper bound. Each worker needs roughly 4 GiB of available memory and commit headroom at startup. By default, warm divides CPU time among the processes that fit, with up to four threads per process. Use `--threads 2` to pin the previous thread count. Cache hits do not count toward the 2,500-attempt worker recycling limit.
+
+Workers keep a small queue of up to two outstanding jobs per thread. A free thread can take another job while a slower pipeline is still compiling. If a worker exits unexpectedly, its unanswered jobs are retried individually. A thread’s activity percentage measures time spent on completed jobs since the worker started, including waits inside the driver. It can temporarily look low while a long job is still in progress.
+
+The progress line shows total jobs per second, `compiled/s` and `skipped/s` over the last ten seconds. Skips include cached entries and intentionally excluded pipelines. The ETA uses recent overall throughput, so it can change as the mix of jobs changes. It stays blank until there is a full window of data and during a stall.
+
+With **Lazy Pipeline Compilation**, a low-priority worker uses idle menu time for deferred graphics pipelines. Set `LARP_MENU_WARM=0` to opt out.
 
 For personal builds, `scripts/build-release.ps1 -PipelineListsDir <path>` accepts your own `created-pipelines.bin`, `created-shaders.bin` and `quad-pipelines.txt`. The result stays under `dist/personal`. The shader list contains game bytecode. Keep these files and personal packages private. Ordinary releases include no lists.
 

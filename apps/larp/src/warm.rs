@@ -1,12 +1,15 @@
-use std::collections::{HashSet, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use larp_gpu::pipeline::warm::available_memory;
+
+mod progress;
+mod stream;
+use progress::Outcome;
 
 const RECYCLE_AFTER: usize = 2500;
 const GIB: u64 = 1 << 30;
@@ -19,10 +22,29 @@ fn worker_limit(requested: Option<usize>, cores: usize, free: Option<u64>) -> us
     requested.unwrap_or(cores).clamp(1, 16).min(cores).min(by_memory)
 }
 
-fn pipeline_processes(limit: usize, threads: usize, amd: bool) -> usize {
+/// Limit the number of full copies of the shader lists by free memory.
+/// Share the CPU budget among those processes instead of leaving cores
+/// idle on machines with many CPUs but room for only a few workers.
+/// Each child also checks memory pressure before admitting new work.
+fn pipeline_layout(limit: usize, cores: usize, requested: Option<usize>, amd: bool) -> (usize, usize) {
+    let cores = cores.max(1);
     // The AMD compiler can crash above eight simultaneous PSO jobs (#208).
-    // Each child has its own pool, so cap their combined concurrency here.
-    if amd { limit.min(8 / threads) } else { limit }
+    let max_jobs = if amd { cores.min(8) } else { cores };
+    if let Some(requested) = requested {
+        let threads = requested.clamp(1, 4).min(max_jobs);
+        return (limit.min(max_jobs / threads), threads);
+    }
+    // Leave some room for the driver, the blob writers and desktop apps.
+    let jobs = (cores - cores / 4).min(max_jobs);
+    let processes = limit.min((jobs / 2).max(1));
+    let threads = (jobs / processes.max(1)).clamp(1, 4);
+    (processes, threads)
+}
+
+// Only attempted creations can accumulate new driver state. Cache hits
+// must not trigger a restart and a full reload of the pipeline lists.
+fn charge_job(outcome: Outcome) -> usize {
+    usize::from(!matches!(outcome, Outcome::Skipped))
 }
 
 /// The same caches as `vodka run` and `prepare-shaders`: translations in
@@ -37,7 +59,7 @@ fn configure_caches() -> Result<()> {
 
 fn spawn_worker(exe: &std::path::Path, threads: usize) -> Result<Child> {
     // Recheck at *every* start, including driver crash recovery and
-    // recycling. A worker that cannot restart leaves its batch in the queue.
+    // recycling. A worker that cannot restart leaves the queue intact.
     ensure!(
         available_memory().is_none_or(|n| n >= PER_PROCESS),
         "less than 4 GiB of physical RAM or commit headroom available"
@@ -58,7 +80,7 @@ fn spawn_worker(exe: &std::path::Path, threads: usize) -> Result<Child> {
         .spawn()
         .with_context(|| format!("spawning warm-worker from {}", exe.display()))?;
     // A driver that cannot initialize would otherwise be retried once for
-    // every pipeline. Never consume a batch before the worker is ready.
+    // every pipeline. Only give jobs to workers that have finished initialization.
     if let Some(stdout) = child.stdout.as_mut() {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if line.trim() == "READY" {
@@ -105,23 +127,16 @@ pub fn run(processes: Option<usize>, threads_per_process: Option<usize>, skip_sh
     let graphics_len = plan.graphics.len();
     let total = compute_len + graphics_len;
     if total == 0 {
-        println!("No pipelines listed in created-pipelines.bin yet: start the game once so it lists them.");
+        println!(
+            "No pipelines listed in created-pipelines.bin yet: start the game once so it lists them."
+        );
         return Ok(());
     }
 
-    let mut chunks = VecDeque::new();
-    for chunk in plan.compute.chunks(8) {
-        chunks.push_back(chunk.to_vec());
-    }
-    for chunk in plan.graphics.chunks(64) {
-        chunks.push_back(chunk.to_vec());
-    }
-    drop(plan);
-
     let free = available_memory();
-    let threads = threads_per_process.unwrap_or(2).clamp(1, 4).min(cores);
-    let limit = worker_limit(processes, cores, free).min(chunks.len());
-    let active_procs = pipeline_processes(limit, threads, larp_shader::emit::host_is_amd());
+    let limit = worker_limit(processes, cores, free).min(total.div_ceil(8));
+    let (active_procs, threads) =
+        pipeline_layout(limit, cores, threads_per_process, larp_shader::emit::host_is_amd());
     if let Some(n) = free {
         println!(
             "Memory: {:.1} GiB available (RAM/commit minimum), 4 GiB per worker.",
@@ -139,168 +154,34 @@ pub fn run(processes: Option<usize>, threads_per_process: Option<usize>, skip_sh
     );
 
     let exe = std::env::current_exe().context("resolving current vodka.exe path")?;
-    let queue = Mutex::new(chunks);
-    let done = AtomicUsize::new(0);
-    let skipped = AtomicUsize::new(0);
-    let compiled = AtomicUsize::new(0);
-    let errors = AtomicUsize::new(0);
-    let last_report_ms = AtomicU64::new(0);
-    let report_lock = Mutex::new(());
+    let queue = Mutex::new(stream::Queue::new(plan));
+    let (updates, receiver) = mpsc::channel();
     let began = Instant::now();
-
-    let maybe_report = |force: bool| {
-        let now_ms = began.elapsed().as_millis() as u64;
-        let d = done.load(Ordering::Relaxed);
-        let prev = last_report_ms.load(Ordering::Relaxed);
-        let should = force || now_ms.saturating_sub(prev) >= 2000 || d.is_multiple_of(500);
-        if should && let Ok(_guard) = report_lock.try_lock() {
-            let prev2 = last_report_ms.load(Ordering::Relaxed);
-            if force || now_ms.saturating_sub(prev2) >= 2000 || d.is_multiple_of(500) {
-                last_report_ms.store(now_ms, Ordering::Relaxed);
-                let elapsed = began.elapsed().as_secs_f64();
-                let rate = if elapsed > 0.1 { d as f64 / elapsed } else { 0.0 };
-                let s = skipped.load(Ordering::Relaxed);
-                let c = compiled.load(Ordering::Relaxed);
-                let e = errors.load(Ordering::Relaxed);
-                println!("[{d}/{total} | skipped={s} | compiled={c} | err={e} | {rate:.1}/s | {elapsed:.1}s]");
-            }
-        }
-    };
 
     let exe = &exe;
     let queue = &queue;
-    let done = &done;
-    let skipped = &skipped;
-    let compiled = &compiled;
-    let errors = &errors;
-    let maybe_report = &maybe_report;
-
-    std::thread::scope(|scope| {
+    let counts = std::thread::scope(|scope| {
         for worker_id in 0..active_procs {
-            scope.spawn(move || {
-                let mut child = match spawn_worker(exe, threads) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        eprintln!("worker {worker_id}: failed to start: {e:#}");
-                        return;
-                    }
-                };
-                let mut child_count = 0usize;
-
-                loop {
-                    if worker_id != 0 && available_memory().is_some_and(|n| n < RETIRE_BELOW) {
-                        eprintln!("worker {worker_id}: retiring under memory pressure");
-                        break;
-                    }
-                    let batch = {
-                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                        q.pop_front()
-                    };
-                    let Some(batch) = batch else { break };
-
-                    if child_count >= RECYCLE_AFTER {
-                        close_worker(child);
-                        child = match spawn_worker(exe, threads) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                eprintln!("worker {worker_id}: failed to respawn: {e:#}");
-                                queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(batch);
-                                return;
-                            }
-                        };
-                        child_count = 0;
-                    }
-
-                    let line = batch.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
-                    let wrote = child
-                        .stdin
-                        .as_mut()
-                        .is_some_and(|stdin| writeln!(stdin, "{line}").is_ok() && stdin.flush().is_ok());
-
-                    let mut answered = HashSet::with_capacity(batch.len());
-                    let mut saw_done = false;
-                    if wrote && let Some(stdout) = child.stdout.as_mut() {
-                        let mut reader = BufReader::new(stdout);
-                        let mut resp = String::new();
-                        loop {
-                            resp.clear();
-                            match reader.read_line(&mut resp) {
-                                Ok(0) | Err(_) => break,
-                                Ok(_) => {
-                                    let t = resp.trim();
-                                    if t == "DONE" {
-                                        saw_done = true;
-                                        break;
-                                    }
-                                    if let Some(rest) = t.strip_prefix("R ") {
-                                        let mut parts = rest.split_whitespace();
-                                        if let (Some(idx_s), Some(code_s)) = (parts.next(), parts.next())
-                                            && let Ok(idx) = idx_s.parse::<usize>()
-                                            && batch.contains(&idx)
-                                            && answered.insert(idx)
-                                        {
-                                            child_count += 1;
-                                            match code_s {
-                                                "S" => {
-                                                    skipped.fetch_add(1, Ordering::Relaxed);
-                                                }
-                                                "C" => {
-                                                    compiled.fetch_add(1, Ordering::Relaxed);
-                                                }
-                                                _ => {
-                                                    errors.fetch_add(1, Ordering::Relaxed);
-                                                }
-                                            }
-                                            done.fetch_add(1, Ordering::Relaxed);
-                                            maybe_report(false);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if !saw_done || answered.len() != batch.len() {
-                        close_worker(child);
-                        let remaining: Vec<usize> = batch.into_iter().filter(|idx| !answered.contains(idx)).collect();
-                        if let Some((&bad, rest)) = remaining.split_first() {
-                            let _ = bad;
-                            errors.fetch_add(1, Ordering::Relaxed);
-                            done.fetch_add(1, Ordering::Relaxed);
-                            if !rest.is_empty() {
-                                queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(rest.to_vec());
-                            }
-                        }
-                        child = match spawn_worker(exe, threads) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                eprintln!("worker {worker_id}: failed to recover: {e:#}");
-                                return;
-                            }
-                        };
-                        child_count = 0;
-                    }
-                }
-
-                close_worker(child);
-            });
+            let updates = updates.clone();
+            scope.spawn(move || stream::run(exe, worker_id, threads, queue, updates));
         }
+        drop(updates);
+        progress::report(receiver, began, total)
     });
 
-    maybe_report(true);
-    let completed = done.load(Ordering::Relaxed);
+    let completed = counts.done();
     ensure!(
         completed == total,
         "warm stopped at {completed}/{total}: no workers left; restart warm to resume"
     );
     println!(
         "Warm complete: total={total}, skipped={}, compiled={}, errors={}, total_elapsed={:.1}s",
-        skipped.load(Ordering::Relaxed),
-        compiled.load(Ordering::Relaxed),
-        errors.load(Ordering::Relaxed),
+        counts.skipped,
+        counts.compiled,
+        counts.errors,
         total_began.elapsed().as_secs_f64()
     );
-    ensure!(errors.load(Ordering::Relaxed) == 0, "some pipelines failed to compile");
+    ensure!(counts.errors == 0, "some pipelines failed to compile");
     Ok(())
 }
 
@@ -332,11 +213,34 @@ mod tests {
 
     #[test]
     fn amd_pipeline_jobs_share_one_limit_across_processes() {
-        assert_eq!(pipeline_processes(16, 4, true), 2);
-        assert_eq!(pipeline_processes(16, 3, true), 2);
-        assert_eq!(pipeline_processes(16, 2, true), 4);
-        assert_eq!(pipeline_processes(1, 2, true), 1);
-        assert_eq!(pipeline_processes(0, 2, true), 0);
-        assert_eq!(pipeline_processes(16, 4, false), 16);
+        for cores in [1, 4, 6, 8, 12, 16, 24, 32] {
+            for limit in 0..=16 {
+                for requested in [None, Some(1), Some(2), Some(4), Some(20)] {
+                    let (workers, threads) = pipeline_layout(limit, cores, requested, true);
+                    assert!(workers <= limit);
+                    assert!((1..=4).contains(&threads));
+                    assert!(workers * threads <= cores.min(8));
+                    assert_eq!(workers == 0, limit == 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spread_cpu_budget_across_memory_limited_processes() {
+        assert_eq!(pipeline_layout(3, 16, None, false), (3, 4));
+        assert_eq!(pipeline_layout(3, 16, Some(2), false), (3, 2));
+        assert_eq!(pipeline_layout(16, 16, None, false), (6, 2));
+        assert_eq!(pipeline_layout(4, 4, None, false), (1, 3));
+        assert_eq!(pipeline_layout(1, 1, None, false), (1, 1));
+        assert_eq!(pipeline_layout(0, 16, None, false).0, 0);
+    }
+
+    #[test]
+    fn cached_jobs_do_not_force_driver_restarts() {
+        let cost: usize = (0..100_000).map(|_| charge_job(Outcome::Skipped)).sum();
+        assert_eq!(cost, 0);
+        assert_eq!(charge_job(Outcome::Compiled), 1);
+        assert_eq!(charge_job(Outcome::Failed), 1);
     }
 }

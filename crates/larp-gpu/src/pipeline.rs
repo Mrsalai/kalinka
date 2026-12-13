@@ -182,8 +182,8 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
     }
 }
 
-/// Offline workers share a container only for one batch instead of pinning
-/// its translations and binding plans in the game's process-wide registry.
+/// Offline workers keep a bounded set of recent containers so their
+/// translations and binding plans can be released during a long warm.
 fn shader_container(stage: &'static str, hash: String, bytes: Cow<'_, [u8]>) -> Arc<Shader> {
     Arc::new(Shader {
         stage,

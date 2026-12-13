@@ -214,7 +214,7 @@ enum Command {
         /// Upper bound on workers (default: logical CPUs capped at 16, subject to available memory).
         #[arg(long)]
         processes: Option<usize>,
-        /// Threads in each process (default: 2).
+        /// Threads per process (1 to 4, default: share the available CPU budget).
         #[arg(long)]
         threads: Option<usize>,
         /// Skip translating the stored shaders first.

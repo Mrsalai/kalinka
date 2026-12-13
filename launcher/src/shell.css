@@ -959,6 +959,30 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   border-radius: var(--radius-pill);
 }
 
+#warm-stats {
+  flex-basis: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1.2fr 1.2fr 1fr;
+  gap: 6px 14px;
+  margin: 0;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+#warm-stats dd {
+  margin: 2px 0 0;
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 760px) {
+  #warm-stats {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
 #cache-hints {
   flex-basis: 100%;
   font-size: 13px;

@@ -703,9 +703,16 @@ fn unsupported_preparation(lower: &str) -> bool {
 
 fn progress(text: &str) -> Option<(u64, u64)> {
     let text = text.trim();
-    if let Some(rest) = text.strip_prefix("PROGRESS ").or_else(|| text.strip_prefix('[')) {
-        let (done, total) = rest.split_whitespace().next()?.split_once('/')?;
-        let (done, total): (u64, u64) = (done.parse().ok()?, total.parse().ok()?);
+    // Warm reports may have spaces around the slash or none before the pipe.
+    // Preserve the whole line in Status.message for the live rates and ETA.
+    let counts = if let Some(rest) = text.strip_prefix('[') {
+        rest.split_once('|').map(|(counts, _)| counts)
+    } else {
+        text.strip_prefix("PROGRESS ").and_then(|rest| rest.split_whitespace().next())
+    };
+    if let Some(counts) = counts {
+        let (done, total) = counts.split_once('/')?;
+        let (done, total): (u64, u64) = (done.trim().parse().ok()?, total.trim().parse().ok()?);
         return (total > 0).then_some((done.min(total), total));
     }
     if let Some(rest) = text.strip_prefix("programs ") {
@@ -1990,6 +1997,11 @@ mod tests {
     fn shader_progress_accepts_both_cli_formats() {
         assert_eq!(progress("PROGRESS 4/12 compiling"), Some((4, 12)));
         assert_eq!(progress("[26/130 | skipped=19 | compiled=7 | err=0 | 14.2/s | 1.8s]"), Some((26, 130)));
+        assert_eq!(
+            progress("[ 5340 / 138181|skipped=4417|compiled=923|err=0|23.1/s|55.2s|compiled/s=15.2|skipped/s=7.9|ETA=5750s]"),
+            Some((5340, 138181))
+        );
+        assert_eq!(progress("[0/130|skipped=0|compiled=0|err=0|0.0/s|0.1s|compiled/s=0.0|skipped/s=0.0|ETA=--]"), Some((0, 130)));
         assert_eq!(progress("[0/0 | skipped=0]"), None);
         assert_eq!(progress("[INFO] compiling"), None);
         assert_eq!(
