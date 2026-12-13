@@ -1310,6 +1310,26 @@ impl Module {
         V::Inst(i)
     }
 
+    /// No consumer needed a packed shift. Forward the original table
+    /// words before optimizing, without changing any shared constants.
+    pub(super) fn undo_table_masks(&mut self, masks: &[V]) {
+        let mut forward = FxHashMap::default();
+        for &v in masks {
+            let V::Inst(i) = v else { unreachable!() };
+            let Op::Bin(Bin::And, word, _) = self.insts[i as usize].op else { unreachable!() };
+            forward.insert(v, word);
+        }
+        let resolve = |v| forward.get(&v).copied().unwrap_or(v);
+        for inst in &mut self.insts {
+            opt::map_operands(&mut inst.op, resolve);
+        }
+        for b in &mut self.blocks {
+            if let Some(Term::CondBr(v, _, _)) = &mut b.term {
+                *v = resolve(*v);
+            }
+            b.body.retain(|&id| !forward.contains_key(&V::Inst(id)));
+        }
+    }
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))

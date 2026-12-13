@@ -260,6 +260,10 @@ pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {
 ///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
 ///   16384 remove dead lanes and merge matching reads after mask narrowing.
 ///   32768 fuse repeated raw SRV reads on identical branches (opt in).
+///   65536 allow slot bounds and tag tests to execute independently.
+///   262144 reuse exact subsets of dominating raw reads.
+///   524288 pass raw byte shifts in table entries.
+///   131072 schedule metadata reads early in bounded windows (experimental).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

@@ -3100,7 +3100,7 @@ struct Job {
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
     /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
     /// and the layer's own is used.
-    scratch: Option<(u64, u64)>,
+    scratch: Option<(u64, u64, Option<ID3D12Resource>)>,
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
@@ -5005,6 +5005,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // Whether any build's scratch is the title's (its resource is not
         // known here, so an inter-build barrier then stays global).
         let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
+        // Keep the global dependency for TLAS, updates and all ambiguous scratch aliases.
+        // Narrow only inter-build barriers. The external before/after barriers are unchanged.
+        let mut scoped = Vec::new();
+        let scoped_ok = title_scratch && descs.len() > 1 && descs.iter().all(|(desc, k, _)| {
+            let job = &jobs[*k];
+            if job.top || job.span.is_some() || desc.Inputs.Flags.0 & 0x20 != 0 { return false; }
+            match job.scratch.as_ref() {
+                Some((_, _, Some(buffer))) => { collect_build_resource(&mut scoped, buffer); true },
+                _ => false,
+            }
+        }) && scoped.len() + build_resources.len() <= 4;
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
         for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
             desc.ScratchAccelerationStructureData = match at {
@@ -5020,7 +5031,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     scratch_size,
                 )
             }) {
-                l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref(), title_scratch));
+                if scoped_ok {
+                    static FIRST: std::sync::Once = std::sync::Once::new();
+                    FIRST.call_once(|| tracing::info!("wide: scoped dedicated BLAS scratch"));
+                    l4.ResourceBarrier(&uav_barriers_or_global(build_resources.iter().chain(scoped.iter())));
+                } else {
+                    l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref(), title_scratch));
+                }
             }
             let info = slot.filter(|s| s.query).map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s.index),

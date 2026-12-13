@@ -1236,7 +1236,7 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 
 
 /// Exact translated pairs from the local offline probe. No filename alone
-/// authorizes changing a binding contract. Only the two pixel programs have
+/// authorizes changing a binding contract. Selected pixel programs have
 /// a second variant whose table stores the shift in bits 28 and 29.
 const PACKED_19ACD330DACC8F32: &[u8] = include_bytes!("../../../profiles/boost/packed/19acd330dacc8f32.dxil");
 const PACKED_FB93CB23CBE58DC0: &[u8] = include_bytes!("../../../profiles/boost/packed/fb93cb23cbe58dc0.dxil");
@@ -1247,7 +1247,7 @@ const PACKED_FB93CB23CBE58DC0: &[u8] = include_bytes!("../../../profiles/boost/p
 const LOCAL_PAIRS: &[(&str, &str, &str, &[u8])] = &[
     ("11f05e25425baf60",
      "184c41ed51c40b40b5109263e1283925b875d60b374abaccf740dd2f82065472",
-     "bac3be0001dbc0e9428dc5127a733bffd92da540dd1fb685d6d0c5eaa73683fb", &[]),
+     "bac3be0001dbc0e9428dc5127a733bffd92da540dd1fb685d6d0c5eaa73683fb", include_bytes!("../../../profiles/boost/packed/11f05e25425baf60.dxil")),
     ("19acd330dacc8f32",
      "5b6fe3a7df5e15f7dd8bfe6c8727ac814d79558506d38b90e510beed70563eb9",
      "d338ceddf05da79445586c33a5f9ea9a518ca303fdaaeac437ea7cfae2ce2fd5", PACKED_19ACD330DACC8F32),
@@ -1256,40 +1256,40 @@ const LOCAL_PAIRS: &[(&str, &str, &str, &[u8])] = &[
      "c173623930cd1b06a2f647ba5f5d96419aa8b99aee48fa228aeb611debea8795", &[]),
     ("271a87c54ac648a5",
      "870f7abcd22ab247bd98788b22a05d552c4cbc59bea9be72c276325c487cfbf3",
-     "1ca7e1f9f0f51a4960c1085ca8ce5031a5a99a4582a17a1511658b6ab8f218b7", &[]),
+     "1ca7e1f9f0f51a4960c1085ca8ce5031a5a99a4582a17a1511658b6ab8f218b7", include_bytes!("../../../profiles/boost/packed/271a87c54ac648a5.dxil")),
     ("2af15279e972b948",
      "9df0c198c6869f8a5f2191275074977bc91c086a426ca1e88a52f366830a8721",
-     "8552aa224cf43939cbcfb06284d8be1911a7edb109ac8d4f030666cbfb7fbb1d", &[]),
+     "8552aa224cf43939cbcfb06284d8be1911a7edb109ac8d4f030666cbfb7fbb1d", include_bytes!("../../../profiles/boost/packed/2af15279e972b948.dxil")),
     ("2fdaf6ae28f14b0a",
      "e34ab60b07c36c4596f4c93dbc5289eb24924e912f95a7d179a3af1d4ebc4199",
-     "3055c67e528f23e0cceab0847e082e97d8b308d3184c1584a542377bd7d42113", &[]),
+     "3055c67e528f23e0cceab0847e082e97d8b308d3184c1584a542377bd7d42113", include_bytes!("../../../profiles/boost/packed/2fdaf6ae28f14b0a.dxil")),
     ("2fe078146e7045ff",
      "b67776f47c6fb308a0f03188ccc4a7825b314451849bdd2e703c6d84809c2c2c",
      "8474099505fbc2437ebb6aed5f7063a8f4593ea81445626b6ee960eae778da46", &[]),
     ("3711fdad456538a1",
      "ab33bcc136a870841dbbc794d1aa62df2ba97dfc33214cae6b509a7356c03c1b",
-     "63a4ba03f3b8a6d41f83e5dbeb1900520c7714cb4bb5ddf88b17621c0c10574b", &[]),
+     "63a4ba03f3b8a6d41f83e5dbeb1900520c7714cb4bb5ddf88b17621c0c10574b", include_bytes!("../../../profiles/boost/packed/3711fdad456538a1.dxil")),
     ("3b8e20bfbc47af72",
      "f41db6fb9cf5a30dcf544014dab55397ee73c01a3e2bff029d76448a05202e3b",
-     "169ab3fed077ad68905374f99f77e677d6623f031d36757bae5f73cacaeb26b5", &[]),
+     "169ab3fed077ad68905374f99f77e677d6623f031d36757bae5f73cacaeb26b5", include_bytes!("../../../profiles/boost/packed/3b8e20bfbc47af72.dxil")),
     ("3f1c61d954b46f31",
      "1ad336eed053e6e68a3ee8ccaaec96ff68133c38e8b614d87ae5c0d92a5b8cf2",
      "85682d0ecccabfdc3e65a7c13b39aaecc18df1351d1961278b8b20b77c48d395", &[]),
     ("4479187af47f2660",
      "25de22d474553fd8dfd323a0b5bdf8bbbabd09d4f2d92bf5c0f6d744fd5e528c",
-     "0f22be784cc2eda31b0af67fe0cf7d973b2e2c0c69e9f5411016650e0a17082d", &[]),
+     "0f22be784cc2eda31b0af67fe0cf7d973b2e2c0c69e9f5411016650e0a17082d", include_bytes!("../../../profiles/boost/packed/4479187af47f2660.dxil")),
     ("47ec43235084505f",
      "f7035b2ec3411eafc860cb18b25d0ad61426f4761684f95f025d258f4c0fdddf",
      "83718e0421bbc64ab05e1d7d47770fdb4b6e999e4f6d2ec789769dafb78c91d4", &[]),
     ("4b3d2c8f7a15e7a1",
      "0db5d7231f8ec5e779d70ef1f9d0f0b0fb10ca0852326b9cd17e2f4c6f0f18cf",
-     "e5a6e3de9a344c763d6556c3eb5b045a55a0fc008ffda9cf8658316dcb8de79f", &[]),
+     "e5a6e3de9a344c763d6556c3eb5b045a55a0fc008ffda9cf8658316dcb8de79f", include_bytes!("../../../profiles/boost/packed/4b3d2c8f7a15e7a1.dxil")),
     ("4cde906781d9b043",
      "5c523729af97f3204b2428c6b374f26025b74fbadb31acb639225c04d5411b20",
      "4a18f096c288d4e1975769506cc70f1af03071bde5454592e1bd4f035ab2b4a8", &[]),
     ("573d1857e903fab5",
      "e1f73dceca4375bd44616680724467fb31bc5ff243026db163cc15edf8af47bf",
-     "c415e7562981e6f41a28760caf8c50a6d3824b81157dc8729451fb6b81123fbf", &[]),
+     "c415e7562981e6f41a28760caf8c50a6d3824b81157dc8729451fb6b81123fbf", include_bytes!("../../../profiles/boost/packed/573d1857e903fab5.dxil")),
     ("5a51983c7d66607b",
      "6e8594cf33d982164502c97669efd345b60df6468e42e682f82bbd0c147c0505",
      "988e4ce18cbc1ca9ce5175a1b124d0d40d36e6a3f62565d01b68ddfe691d3d1f", &[]),
@@ -1301,22 +1301,22 @@ const LOCAL_PAIRS: &[(&str, &str, &str, &[u8])] = &[
      "b9e22136029fc390fb55ad998f741093a6a7a0559002a300be3898cce2a6db4f", &[]),
     ("6578e6455aa7bedc",
      "8c04f997c87d43b5bf30b61182bf9ce733b404179df4c73e3011073e52384256",
-     "af91273a46f857979809ca389084bceb2d51c2761d50d5495902088d3d9a5a5e", &[]),
+     "af91273a46f857979809ca389084bceb2d51c2761d50d5495902088d3d9a5a5e", include_bytes!("../../../profiles/boost/packed/6578e6455aa7bedc.dxil")),
     ("6590393ed93ff071",
      "cad5627cd376b75cc88dc846b1a4edac33e915208081caa4c885e4d9512c9a08",
-     "1a55d35bb26814e0b998bf5d0f5370682dbcaa6711a4de09699199b97fc3be35", &[]),
+     "1a55d35bb26814e0b998bf5d0f5370682dbcaa6711a4de09699199b97fc3be35", include_bytes!("../../../profiles/boost/packed/6590393ed93ff071.dxil")),
     ("71883e40620a567a",
      "3f4bf1409529a294f02860b8808a8c2446eb6e3b13b61bdce2bd8e7caf6112ac",
      "712891975d3ffd5b3ec6953127c1021a1b5c80e37ebc327f0a1a908115953d72", &[]),
     ("7bdefdfde461f6e3",
      "7382f929d7835b48cf6a8b78047e5a10e4a52b6c896c34f0709a1cf0db292ff6",
-     "dae721e4af7e907c4a7408efa09fc33b912d991897c413c8b2157f0726c18eac", &[]),
+     "dae721e4af7e907c4a7408efa09fc33b912d991897c413c8b2157f0726c18eac", include_bytes!("../../../profiles/boost/packed/7bdefdfde461f6e3.dxil")),
     ("7bdefdfde461f6e3",
      "36c0c46a84f1fcfb884a3f01f96e5625ed35b3f65a2eba7517faa7f99952caed",
-     "dae721e4af7e907c4a7408efa09fc33b912d991897c413c8b2157f0726c18eac", &[]),
+     "dae721e4af7e907c4a7408efa09fc33b912d991897c413c8b2157f0726c18eac", include_bytes!("../../../profiles/boost/packed/7bdefdfde461f6e3.dxil")),
     ("8866d7d19733564c",
      "a6c24dc2406597ab7c072df1f517d9128c0003edbeb465bcd003a331aba33746",
-     "7d042639ae302ee59c1d94b06cf233d9d535af7e7beafae21cb9a8de76a26fd8", &[]),
+     "7d042639ae302ee59c1d94b06cf233d9d535af7e7beafae21cb9a8de76a26fd8", include_bytes!("../../../profiles/boost/packed/8866d7d19733564c.dxil")),
     ("8bbcbda6008eaa37",
      "804622250cd5b7888242874e69f3d00356a79521ad587e00d374cec4a4e529f9",
      "72dcc8d35e283928430527d64717e078588769b93e0863809a0e846fd9d6f512", &[]),
@@ -1340,7 +1340,7 @@ const LOCAL_PAIRS: &[(&str, &str, &str, &[u8])] = &[
      "08433a1d83db990996043dd55b44f4a2cf7393a2980662dc2bbdf167feab05b6", &[]),
     ("a6e15c9b7799fbf5",
      "e34ab60b07c36c4596f4c93dbc5289eb24924e912f95a7d179a3af1d4ebc4199",
-     "3055c67e528f23e0cceab0847e082e97d8b308d3184c1584a542377bd7d42113", &[]),
+     "3055c67e528f23e0cceab0847e082e97d8b308d3184c1584a542377bd7d42113", include_bytes!("../../../profiles/boost/packed/a6e15c9b7799fbf5.dxil")),
     ("a9a0b814cd938ec0",
      "4fe5d7d20567813be26aded929fac6d916ca8a86a14bb2ad92a0532b5dbab0b2",
      "a48d5b06346a162ca5a81d38df98f0eb323a3fd3539fc921886cd27a84b70365", &[]),
@@ -1355,16 +1355,16 @@ const LOCAL_PAIRS: &[(&str, &str, &str, &[u8])] = &[
      "a66a5c2506b908fa77c6604ec56ad36e5fb2fc91c29db8b178af0028dbd3e34c", &[]),
     ("c9443dc523f51e29",
      "67d777e0941c07f443d29f2120bd7a593fd9b774928e942427a73199b8794104",
-     "3bd9e363d31a726398ed9855f284d5eb251cca2a88fd604dcaadaffe58fffc7e", &[]),
+     "3bd9e363d31a726398ed9855f284d5eb251cca2a88fd604dcaadaffe58fffc7e", include_bytes!("../../../profiles/boost/packed/c9443dc523f51e29.dxil")),
     ("d20282109da0cc14",
      "25de22d474553fd8dfd323a0b5bdf8bbbabd09d4f2d92bf5c0f6d744fd5e528c",
-     "0f22be784cc2eda31b0af67fe0cf7d973b2e2c0c69e9f5411016650e0a17082d", &[]),
+     "0f22be784cc2eda31b0af67fe0cf7d973b2e2c0c69e9f5411016650e0a17082d", include_bytes!("../../../profiles/boost/packed/d20282109da0cc14.dxil")),
     ("d4f7cbbbf181e452",
      "8a0133c3180dd87da2bf397e4ccf4d5afe0c5d7787ebdf3dde1b67928b73bf23",
      "4808ae5276468c927271d3fcf36288e14ccb59911aea77a2662b76adde5faa5a", &[]),
     ("e5e9af2bbd2c006a",
      "65305af4d7c5ff061e21e770d4e07a7f25c9ea261eb7a8bf13562811eea7802c",
-     "25bc85fba93d1636e2b3fd335fa6f1bac8286413697af7ee68eef5cb55bb4926", &[]),
+     "25bc85fba93d1636e2b3fd335fa6f1bac8286413697af7ee68eef5cb55bb4926", include_bytes!("../../../profiles/boost/packed/e5e9af2bbd2c006a.dxil")),
     ("fb93cb23cbe58dc0",
      "972f47ba19055f53f378328067e3980ae7b48101c126e66f7b30f2231fb837d4",
      "754a45798a1ff494c839cb4873d5368795931e6798b767766df8ca99d2435647", PACKED_FB93CB23CBE58DC0),
@@ -1379,11 +1379,98 @@ fn local_pair(hash: &str, before: &[u8], after: &[u8]) -> Option<&'static [u8]> 
     let output = blake3::hash(after).to_hex();
     LOCAL_PAIRS[first..].iter().take_while(|entry| entry.0 == hash)
         .find(|entry| entry.1 == input.as_str() && entry.2 == output.as_str())
-        .map(|entry| entry.3)
+        .map(|entry| {
+            if entry.3.is_empty() || matches!(hash, "19acd330dacc8f32" | "fb93cb23cbe58dc0")
+                || std::env::var("LARP_NEXT_PACKED").as_deref() == Ok("1")
+            {
+                entry.3
+            } else {
+                &[]
+            }
+        })
+}
+
+// Only byte-identical Next inputs can opt into a variant. Keep the existing layout.
+#[rustfmt::skip]
+const ITER_VARIANTS: &[(&str, &str, bool, &[u8], &[u8])] = &[
+    ("2dc364df5d3278b8", "LARP_ITER_GI", false, include_bytes!("../../../profiles/iteration/2dc364df5d3278b8.before.dxil"), include_bytes!("../../../profiles/iteration/2dc364df5d3278b8.dxil")),
+    ("940c2635dc1312f4", "LARP_ITER_GI", false, include_bytes!("../../../profiles/iteration/940c2635dc1312f4.before.dxil"), include_bytes!("../../../profiles/iteration/940c2635dc1312f4.dxil")),
+    ("34fb51b8a0312e82", "LARP_ITER_TEMPORAL", false, include_bytes!("../../../profiles/iteration/34fb51b8a0312e82.before.dxil"), include_bytes!("../../../profiles/iteration/34fb51b8a0312e82.dxil")),
+    ("dbbc6ccc56963935", "LARP_ITER_MESH", true, include_bytes!("../../../profiles/iteration/dbbc6ccc56963935.before.dxil"), include_bytes!("../../../profiles/iteration/dbbc6ccc56963935.dxil")),
+    ("11f05e25425baf60", "LARP_ITER_PIXEL", true, include_bytes!("../../../profiles/iteration/11f05e25425baf60.before.dxil"), include_bytes!("../../../profiles/iteration/11f05e25425baf60.dxil")),
+    ("19acd330dacc8f32", "LARP_ITER_PIXEL", true, include_bytes!("../../../profiles/iteration/19acd330dacc8f32.before.dxil"), include_bytes!("../../../profiles/iteration/19acd330dacc8f32.dxil")),
+    ("3b8e20bfbc47af72", "LARP_ITER_PIXEL", true, include_bytes!("../../../profiles/iteration/3b8e20bfbc47af72.before.dxil"), include_bytes!("../../../profiles/iteration/3b8e20bfbc47af72.dxil")),
+    ("fb93cb23cbe58dc0", "LARP_ITER_PIXEL", true, include_bytes!("../../../profiles/iteration/fb93cb23cbe58dc0.before.dxil"), include_bytes!("../../../profiles/iteration/fb93cb23cbe58dc0.dxil")),
+];
+
+const WIDE_VARIANTS: &[(&str, &str, bool, &[u8], &[u8])] = &[
+    ("0a2ea81ca59d6510", "LARP_WIDE_MESH", true, include_bytes!("../../../profiles/wide/0a2ea81ca59d6510.before.dxil"), include_bytes!("../../../profiles/wide/0a2ea81ca59d6510.dxil")),
+    ("29f7805ffefc2e63", "LARP_WIDE_MESH", true, include_bytes!("../../../profiles/wide/29f7805ffefc2e63.before.dxil"), include_bytes!("../../../profiles/wide/29f7805ffefc2e63.dxil")),
+    ("18bbb989c875c8fb", "LARP_WIDE_MESH", true, include_bytes!("../../../profiles/wide/18bbb989c875c8fb.before.dxil"), include_bytes!("../../../profiles/wide/18bbb989c875c8fb.dxil")),
+    ("11f05e25425baf60", "LARP_WIDE_HELPER", true, include_bytes!("../../../profiles/wide/11f05e25425baf60.before.dxil"), include_bytes!("../../../profiles/wide/11f05e25425baf60.dxil")),
+    ("19acd330dacc8f32", "LARP_WIDE_HELPER", true, include_bytes!("../../../profiles/wide/19acd330dacc8f32.before.dxil"), include_bytes!("../../../profiles/wide/19acd330dacc8f32.dxil")),
+    ("3b8e20bfbc47af72", "LARP_WIDE_HELPER", true, include_bytes!("../../../profiles/wide/3b8e20bfbc47af72.before.dxil"), include_bytes!("../../../profiles/wide/3b8e20bfbc47af72.dxil")),
+    ("fb93cb23cbe58dc0", "LARP_WIDE_HELPER", true, include_bytes!("../../../profiles/wide/fb93cb23cbe58dc0.before.dxil"), include_bytes!("../../../profiles/wide/fb93cb23cbe58dc0.dxil")),
+    ("191ecaed66eea3b1", "LARP_WIDE_SHADOW", false, include_bytes!("../../../profiles/wide/191ecaed66eea3b1.before.dxil"), include_bytes!("../../../profiles/wide/191ecaed66eea3b1.dxil")),
+];
+
+pub(crate) fn paired_mesh(ms: &[u8], ps: &[u8]) -> Option<&'static [u8]> {
+    if ms != include_bytes!("../../../profiles/wide/0a2ea81ca59d6510.dxil")
+        || ps != include_bytes!("../../../profiles/wide/19acd330dacc8f32.before.dxil")
+        || std::env::var("LARP_WIDE_PAIR").as_deref() != Ok("1") {
+        return None;
+    }
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| tracing::info!("wide mesh pair 0a2e + 19ac active"));
+    Some(include_bytes!("../../../profiles/wide/0a2ea81ca59d6510.pair.dxil"))
+}
+
+#[test]
+fn wide_contract() {
+    for &(id, _, packed, before, next) in WIDE_VARIANTS {
+        assert_ne!(before, next);
+        assert_eq!(packed_tables(next), packed);
+        let mut wrong = vec![1u8];
+        iteration_variant(id, &mut wrong);
+        assert_eq!(wrong, [1]);
+        assert!(paired_mesh(next, &wrong).is_none());
+    }
+}
+
+fn iteration_variant(hash: &str, code: &mut Vec<u8>) {
+    if let Some(&(_, flag, packed, _, next)) = ITER_VARIANTS.iter()
+        .find(|&&(id, _, _, before, _)| id == hash && before == code.as_slice())
+        && std::env::var(flag).as_deref() == Ok("1")
+    {
+        *code = next.to_vec();
+        tracing::info!(hash, flag, packed, bytes=next.len(), "iteration DXIL active");
+    }
+    if let Some(&(_, flag, packed, _, next)) = WIDE_VARIANTS.iter()
+        .find(|&&(id, _, _, before, _)| id == hash && before == code.as_slice())
+        && std::env::var(flag).as_deref() == Ok("1")
+    {
+        *code = next.to_vec();
+        tracing::info!(hash, flag, packed, "wide DXIL active");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn iteration_variant_contract() {
+    for &(id, _, packed, before, next) in ITER_VARIANTS {
+        assert_eq!(ITER_VARIANTS.iter().filter(|v| v.0 == id).count(), 1);
+        assert_ne!(before, next);
+        assert_eq!(packed_tables(next), packed);
+        let mut wrong = vec![1u8];
+        iteration_variant(id, &mut wrong);
+        assert_eq!(wrong, [1]);
+    }
 }
 
 pub(crate) fn packed_tables(code: &[u8]) -> bool {
-    code == PACKED_19ACD330DACC8F32 || code == PACKED_FB93CB23CBE58DC0
+    !code.is_empty() && (LOCAL_PAIRS.iter().any(|entry| entry.3 == code)
+        || WIDE_VARIANTS.iter().any(|v| v.2 && v.4 == code)
+        || ITER_VARIANTS.iter().any(|v| v.2 && v.4 == code))
 }
 
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
@@ -1525,6 +1612,7 @@ pub(crate) fn apply_with_layout(hash: &str, stage: &str, host: &mut HostShader, 
         host.dxil = if packed.is_empty() { file.bytes.clone() } else { packed.to_vec() };
         REPLACED.fetch_add(1, Relaxed);
         tracing::info!(hash, packed = !packed.is_empty(), "local DXIL: retained translated view layout");
+        iteration_variant(hash, &mut host.dxil);
         return Some(&file.path);
     }
     *host = with;
@@ -1568,6 +1656,7 @@ pub(crate) fn apply_with_layout(hash: &str, stage: &str, host: &mut HostShader, 
         interface = %interface(host),
         "shader replaced"
     );
+    iteration_variant(hash, &mut host.dxil);
     Some(&file.path)
 }
 
@@ -1746,6 +1835,9 @@ pub(crate) fn report() {
 mod tests {
     #[test]
     fn boost_pairs_are_sorted_and_fail_closed() {
+        for &(id, _, _, _) in super::LOCAL_PAIRS {
+            assert!(larp_shader::emit::preserve_profile_dxil(u64::from_str_radix(id, 16).unwrap()));
+        }
         assert!(super::LOCAL_PAIRS.windows(2).all(|p| p[0].0 <= p[1].0));
         for &(id, input, output, packed) in super::LOCAL_PAIRS {
             assert_eq!(id.len(), 16);

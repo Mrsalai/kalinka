@@ -98,6 +98,9 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
+pub(crate) mod ridge_time;
+pub(crate) use ridge_time::report as ridge_report;
+
 /// The mark at the start of a list ([`own`]): what the title records before
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
@@ -128,13 +131,13 @@ fn on() -> bool {
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    times() || crate::ridge::enabled()
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if times() { 4095 } else if crate::ridge::enabled() { 1023 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -245,6 +248,8 @@ struct Mark {
 #[derive(Default)]
 struct Marks {
     stamps: Option<Stamps>,
+    ridge: Option<(u64, u64)>,
+    truncated: bool,
     /// Mark `i` is at timestamp `i`.
     marks: Vec<Mark>,
     /// Whether this recording takes timestamps: a profiler was connected
@@ -264,6 +269,9 @@ unsafe impl Send for Marks {}
 /// A host list's marks.
 #[derive(Default)]
 pub(crate) struct OnList {
+    // Sample exactly once per recording, including when a frame ends mid-list.
+    // 0 undecided, 1 skipped, 2 sampled. Normal card timing uses 0.
+    ridge_state: AtomicU8,
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
     marks: Mutex<Marks>,
@@ -276,12 +284,15 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
-        if !on() {
+        let sampled = crate::ridge::enabled() && self.ridge_state.swap(0, Ordering::Relaxed) == 2;
+        if !on() && !sampled {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
+        m.ridge = None;
+        m.truncated = false;
         (m.on, m.closed, m.probed) = (false, 0, false);
     }
 }
@@ -327,7 +338,24 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    if !on() {
+    let mut sample = None;
+    if crate::ridge::enabled() && !times() {
+        let state = &list.zones.ridge_state;
+        match state.load(Ordering::Relaxed) {
+            1 => return,
+            2 => {}
+            _ if !larp_tracy::connected() => {
+                let id = (crate::ridge::seq(), crate::ridge::frame_id());
+                if !crate::ridge::sample_gpu() || id != (crate::ridge::seq(), crate::ridge::frame_id()) {
+                    state.store(1, Ordering::Relaxed);
+                    return;
+                }
+                sample = Some(id);
+                state.store(2, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    } else if !on() {
         return;
     }
     let scope = SCOPE.get();
@@ -348,7 +376,7 @@ static REPORT_HZ: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 pub(crate) fn rt_batch(list: &HostList, name: String) {
     // Zero cannot collide with mark's odd keys. Separate successive batches.
-    marked(&list.list, &list.zones, 0, SCOPE.get(), Cow::Owned(name));
+    marked(&list.list, &list.zones, 0, SCOPE.get(), Cow::Owned(name), None);
 }
 
 /// A mark of `zones`, the marks of `list`, open.
@@ -358,20 +386,29 @@ fn marked(
     key: u64,
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    sample: Option<(u64, u64)>,
 ) {
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        m.ridge = sample;
+        m.on = m.ridge.is_some() || times() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
+            if !m.on && sample.is_some() {
+                ridge_time::missed();
+                zones.ridge_state.store(1, Ordering::Relaxed);
+                zones.key.store(0, Ordering::Relaxed);
+                m.ridge = None;
+            }
         }
     }
     if !m.on {
         return;
     }
     if m.marks.len() == limit() {
+        m.truncated = true;
         FULL.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -386,7 +423,7 @@ fn marked(
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
-    if !on() {
+    if !on() && list.zones.ridge_state.load(Ordering::Relaxed) != 2 {
         return;
     }
     close_on(&list.list, &list.zones);
@@ -490,7 +527,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     (layer.list, layer.queue, layer.ahead, layer.prepended, layer.at) =
         (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, false, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
+    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name), None);
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
@@ -721,7 +758,7 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
 /// ran them: the list's zones, to the profiler. `sent`: how the list's
 /// submission was sent ([`sent_at`]).
 pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
-    if !on() {
+    if !on() && list.zones.ridge_state.load(Ordering::Relaxed) != 2 {
         return;
     }
     landed_on(queue, &list.zones, sent);
@@ -729,13 +766,17 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
 
 /// [`landed`] for a list whose marks are `zones`.
 fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
-    let m = zones.marks();
+    let mut m = zones.marks();
+    let ridge = m.ridge.take();
     let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {
         return;
     };
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    if let Some((seq, frame)) = ridge {
+        ridge_time::landed(queue, seq, frame, &m.marks, t, m.truncated);
+    }
     if times() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
@@ -1105,7 +1146,7 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
             .collect()
     });
     match names.get(hash) {
-        Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
+        Some(name) if times() || crate::ridge::enabled() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
     }

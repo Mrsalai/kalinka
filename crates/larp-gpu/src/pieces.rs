@@ -1642,3 +1642,11 @@ pub(crate) fn report(frames: f64) {
         }
     }
 }
+
+// Unlike the backing buffer, the actual title allocation may end inside a tile.
+pub(crate) fn raw_piece_range(at: u64, len: u64) -> bool {
+    if len == 0 || !holds(at, len) { return false; }
+    let g = state();
+    let Some((&start, p)) = g.as_ref().and_then(|s| s.at(at)) else { return false };
+    !p.written && (at - start).checked_add(len).is_some_and(|end| end <= p.used as u64)
+}

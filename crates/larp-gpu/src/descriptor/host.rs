@@ -8,6 +8,8 @@
 //! in the title's order, made again when a draw reads one through a table
 //! and finds the slot changed.
 
+mod ridge;
+
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1470,6 +1472,13 @@ impl HostHeap {
                 }
             }
         }
+    }
+
+    /// The original standing table remains usable if all its shifts are zero.
+    pub(crate) fn copy_shifted_words(&self, words: &[u32], out: &mut Vec<u32>) -> bool {
+        self.shifts.as_ref().is_some_and(|(_, shifts)| {
+            ridge::copy_on_shift(words, &shifts.held, out)
+        })
     }
 
     /// The GPU address of the table of raw view shifts by host slot (view

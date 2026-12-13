@@ -24,6 +24,12 @@ use crate::host::host;
 #[path = "compiler_guard.rs"]
 pub(crate) mod compiler_guard;
 
+#[path = "ridge_final.rs"]
+mod ridge_final;
+#[path = "ridge_bind.rs"]
+mod ridge_bind;
+pub(crate) use ridge_bind::CompactPlan;
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
@@ -568,6 +574,7 @@ fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dx
 
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
+    pub(crate) compact: Option<CompactPlan>,
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
@@ -780,7 +787,7 @@ impl Plan {
             })
             .collect();
         Plan {
-            packed_tables: t.replaced && t.dxil.lock().unwrap_or_else(|e| e.into_inner())
+            packed_tables: (!t.replaced && host.packed_view_shifts) || t.replaced && t.dxil.lock().unwrap_or_else(|e| e.into_inner())
                 .as_deref().is_some_and(crate::shader_replace::packed_tables),
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
@@ -870,6 +877,7 @@ impl BindTrace {
 }
 
 pub(crate) struct HostPipeline {
+    pub(crate) compact_fallback: Option<Box<HostPipeline>>,
     pub(crate) bind_trace: Option<Box<BindTrace>>,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -926,6 +934,47 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
         tracing::warn!(?shaders, "host pipeline: none for this pipeline, {reason}");
     }
     None
+}
+
+/// These three GPU addresses are properties of the current list/heap,
+/// independent of the shader. In particular SLOT_TABLES is *not* shared:
+/// two stages using it can have entirely different scratch lists.
+fn system_srv_bit(slot: u8) -> u8 {
+    match slot {
+        larp_shader::emit::SLOT_SHIFTS => 1,
+        larp_shader::emit::SLOT_STRIDES => 2,
+        larp_shader::emit::SLOT_MEMORY => 4,
+        _ => 0,
+    }
+}
+
+#[derive(Default)]
+struct SharedSystemSrvs {
+    common: u8,
+    bound: u8,
+}
+
+impl SharedSystemSrvs {
+    fn new<'a>(stages: impl Iterator<Item = &'a [u8]>) -> Self {
+        let mut masks = stages.map(|slots| slots.iter().fold(0, |mask, &s| mask | system_srv_bit(s)));
+        let common = match (masks.next(), masks.next()) {
+            (Some(a), Some(b)) => masks.fold(a & b, |mask, stage| mask & stage),
+            _ => 0,
+        };
+        Self { common, bound: 0 }
+    }
+
+    /// None for a per-stage view, Some(true) for a shared root parameter
+    /// on its first encounter, Some(false) for a subsequent declaration.
+    fn claim(&mut self, slot: u8) -> Option<bool> {
+        let bit = self.common & system_srv_bit(slot);
+        if bit == 0 {
+            return None;
+        }
+        let first = self.bound & bit == 0;
+        self.bound |= bit;
+        Some(first)
+    }
 }
 
 impl HostPipeline {
@@ -1059,10 +1108,12 @@ impl HostPipeline {
         // stages of a graphics pipeline declare one, share a single root
         // parameter (`SHADER_VISIBILITY_ALL`, bounded by the `DENY_*` flags) to
         // shrink the root signature and skip duplicate root-view binds.
-        let is_shared_sys_srv = |slot: u8| {
-            slot == larp_shader::emit::SLOT_SHIFTS
-                || slot == larp_shader::emit::SLOT_STRIDES
-                || slot == larp_shader::emit::SLOT_MEMORY
+        let mut shared_sys_srvs = if stages.len() > 1 && compute.is_none() {
+            SharedSystemSrvs::new(stages.iter().map(|&(s, _, q)| {
+                translation(s, q, fallback).map_or(&[][..], |t| t.host.root_srvs.as_slice())
+            }))
+        } else {
+            SharedSystemSrvs::default()
         };
         let both_use_sys_srv = |slot: u8| -> bool {
             compute.is_none()
@@ -1089,6 +1140,7 @@ impl HostPipeline {
             let stage_fallback =
                 fallback && !quad && !lean && shader.translated().is_some_and(|t| t.replaced);
             let mut stage = Stage {
+                compact: None,
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
@@ -1201,13 +1253,16 @@ impl HostPipeline {
                         });
                         continue;
                     }
-                    if kind == D3D12_ROOT_PARAMETER_TYPE_SRV && both_use_sys_srv(slot) {
-                        if let Some(&(_, param)) = shared_sys_srvs.iter().find(|&&(s, _)| s == slot) {
-                            out.push((slot, param));
+                    if kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                        && let Some(first) = shared_sys_srvs.claim(slot)
+                    {
+                        if !first {
+                            // The ALL parameter is already in the first stage's
+                            // bind plan. Do not fetch the heap VA again per draw.
+                            // Per-stage memory_ready still runs via plan.memory.
                             continue;
                         }
                         let param = params.len() as u32;
-                        shared_sys_srvs.push((slot, param));
                         out.push((slot, param));
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: kind,
@@ -1225,7 +1280,7 @@ impl HostPipeline {
                     let desc_flags = if kind == D3D12_ROOT_PARAMETER_TYPE_CBV {
                         D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                     } else if kind == D3D12_ROOT_PARAMETER_TYPE_SRV {
-                        if is_shared_sys_srv(slot) {
+                        if system_srv_bit(slot) != 0 {
                             // CPU-written asynchronously while GPU executes.
                             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
                         } else if larp_shader::emit::sites::is_rtas_slot(slot) || !any_stage_stores {
@@ -1611,6 +1666,7 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                compact_fallback: None,
                 bind_trace: BindTrace::new(name),
                 compute: true,
                 mesh: false,
@@ -1678,6 +1734,7 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                compact_fallback: None,
                 bind_trace: BindTrace::new(name),
                 compute: false,
                 mesh: true,
@@ -1797,6 +1854,12 @@ impl HostPipeline {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             return None;
         }
+        // Retry before considering a different rectangle expansion policy.
+        if ridge_changed && let Err(e) = &made {
+            tracing::warn!(error = %e, ?shaders, "ridge_final graphics PSO refused, retrying original DXIL");
+            host.log_messages();
+            return Self::build(shaders, Some(g), quad, fallback, true, false);
+        }
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
@@ -1826,6 +1889,7 @@ impl HostPipeline {
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
+                compact_fallback: None,
             bind_trace: BindTrace::new(blob),
             compute: false,
             mesh: false,

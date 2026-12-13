@@ -783,6 +783,7 @@ fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    word(&mut out, u32::from(s.packed_view_shifts));
     word(&mut out, s.slot_views.len() as u32);
     for &(slot, entry) in &s.slot_views {
         word(&mut out, u32::from(slot));
@@ -909,6 +910,8 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         constant_reads.push((u8::try_from(r.word()?).ok()?, r.word()?, r.word()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let packed_view_shifts = match n { 0 => false, 1 => true, _ => return None };
     let n = r.word()? as usize;
     let mut slot_views = Vec::with_capacity(n.min(256));
     for _ in 0..n {
@@ -1387,4 +1390,14 @@ mod tests {
         assert_eq!(decode(&key, &encode(&key, &plain)).as_ref(), Some(&plain));
         assert!(!plain.has_promotions());
     }
+}
+
+#[cfg(test)]
+pub(crate) fn ridge_roundtrip(s: &HostShader) -> HostShader {
+    let bytes = encode(s);
+    let mut previous = bytes.clone();
+    previous[..4].copy_from_slice(b"VSH1");
+    assert!(decode(&previous).is_none());
+    assert!(decode(&bytes[..bytes.len()-1]).is_none());
+    decode(&bytes).unwrap()
 }

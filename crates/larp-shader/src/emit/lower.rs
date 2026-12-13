@@ -1288,6 +1288,10 @@ struct Lower<'a> {
     /// View shifts read from the host's table by heap slot
     /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
     shifts: HashMap<(usize, Site, u8), V>,
+    pack_eligible: bool,
+    packed_view_shifts: bool,
+    last_table_word: Option<(V, V)>,
+    table_masks: Vec<V>,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
@@ -4073,6 +4077,11 @@ impl<'a> Lower<'a> {
             handles: HashMap::new(),
             strides: HashMap::new(),
             shifts: HashMap::new(),
+            pack_eligible: super::shader_opt() & super::PACK_VIEW_SHIFT != 0
+                && !super::preserve_profile_dxil(super::by_hash::current_hash()),
+            packed_view_shifts: false,
+            last_table_word: None,
+            table_masks: Vec::new(),
             constants: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -4954,6 +4963,9 @@ impl<'a> Lower<'a> {
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
+        if !self.packed_view_shifts && !self.table_masks.is_empty() {
+            self.s.m.undo_table_masks(&self.table_masks);
+        }
         let mesh_shape = self.mesh_shape_now();
         if let Some(stride) = self.exchange_bank_stride {
             if self.exchange_bank_pairs >= 2 && self.exchange_sites.len() >= 2 {
@@ -5094,6 +5106,7 @@ impl<'a> Lower<'a> {
             half_accesses: self.half_accesses,
             lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
+            packed_view_shifts: self.packed_view_shifts,
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             promoted_cbvs,
             promoted_srvs,
@@ -12863,7 +12876,25 @@ impl<'a> Lower<'a> {
                     return Ok(Some(v));
                 }
                 let index = self.heap_index(*load, *first, false)?;
-                let v = self.listed_shift(src, index);
+                // Only consume the packed bias for a direct table load. A phi,
+                // lane transfer or heap index can mix address spaces and must
+                // keep its ordinary lookup through t253.
+                let v = if let Some((clean, raw)) = self.last_table_word
+                    && clean == index
+                {
+                    self.packed_view_shifts = true;
+                    // Retain the original root binding for external replacements.
+                    self.s.root_srv_handle(super::shader::SLOT_SHIFTS);
+                    let c = self.cur;
+                    let shift = self.s.m.i32(26);
+                    let mask = self.s.m.i32(12);
+                    let bits = self.s.m.bin(c, Bin::LShr, raw, shift);
+                    let bias = self.s.m.bin(c, Bin::And, bits, mask);
+                    let (tagged, _, offset) = self.in_heap(clean);
+                    self.s.m.select(c, tagged, offset, bias)
+                } else {
+                    self.listed_shift(src, index)
+                };
                 self.shifts.insert(key, v);
                 return Ok(Some(v));
             }
@@ -12937,7 +12968,18 @@ impl<'a> Lower<'a> {
             139,
             &[h, byte, iu, mask, align],
         );
-        self.s.m.extract(c, r, 0)
+        let raw = self.s.m.extract(c, r, 0);
+        if self.pack_eligible && slot == super::shader::SLOT_TABLES {
+            // Preserve the tag and all 28 offset bits. This also sanitizes
+            // entries used as direct heap indices or passed through a phi.
+            let keep = self.s.m.i32(0xcfff_ffff);
+            let clean = self.s.m.bin(c, Bin::And, raw, keep);
+            self.table_masks.push(clean);
+            self.last_table_word = Some((clean, raw));
+            clean
+        } else {
+            raw
+        }
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes

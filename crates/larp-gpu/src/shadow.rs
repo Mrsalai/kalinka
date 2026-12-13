@@ -168,6 +168,7 @@ pub(crate) struct Shadow {
     /// (`crate::finals`).
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
+    pub(crate) dedicated_owned: bool,
     slab: Option<crate::ownedslab::Placed>,
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
@@ -2430,6 +2431,7 @@ impl Shadow {
             object_direct: None,
             readback: None,
             held: Default::default(),
+            dedicated_owned: false,
             slab: None,
             place: crate::cardmem::placeline::Mark::new(),
         }
@@ -2497,6 +2499,7 @@ impl Shadow {
             slab = Some(placed);
             Some(buffer)
         });
+        let dedicated_owned = pooled.is_none();
         let buffer = match pooled {
             Some(buffer) => buffer,
             None => host()?.owned_title_buffer(size, None)?,
@@ -2508,6 +2511,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        shadow.dedicated_owned = dedicated_owned;
         shadow.slab = slab;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -4031,7 +4035,6 @@ impl Shadow {
 }
 
 /// Diagnostics. Nothing here changes a copy or counts as a use of it.
-#[cfg(feature = "diagnostics")]
 impl Shadow {
     /// Where shaders find the copy: "card" (a card side), "mapped" (the
     /// card's memory the CPU maps), "fed" (the graphics heap fed in the

@@ -100,9 +100,12 @@ pub const LATE_READS: u32 = 16384;
 /// Fuse repeated raw SRV lookups on matching branches.
 pub const FUSE_READS: u32 = 32768;
 mod fusion;
+pub const RIDGE_CLAMP: u32 = 1 << 16;
+pub const RIDGE_TABLES: u32 = 1 << 17;
+pub const RIDGE_SUBREADS: u32 = 1 << 18;
 /// The passes over the module.
 pub const MODULE: u32 =
-    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS | LATE_READS | FUSE_READS;
+    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS | LATE_READS | FUSE_READS | RIDGE_CLAMP | RIDGE_TABLES | RIDGE_SUBREADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -6293,6 +6296,13 @@ impl Module {
     }
 
     fn is_table_entry(&self, v: V, depth: u32) -> bool {
+        // A packed table entry still has the same heap tag and offset.
+        if let Some(&Op::Bin(Bin::And, word, mask)) = self.op_of(v)
+            && self.int_k(mask) == Some((32, 0xcfff_ffff))
+            && self.host_table_dword(word) == Some(SLOT_TABLES)
+        {
+            return true;
+        }
         if self.host_table_dword(v) == Some(SLOT_TABLES)
             || self
                 .int_k(v)
@@ -14334,6 +14344,84 @@ mod tests {
         }
         assert!(matches!(instruction(&m, rejected), Op::Bin(Bin::And, ..)));
     }
+
+    #[test]
+    fn ridge_keeps_tagged_and_out_of_range_entries_exact() {
+        for (slot, shared) in [(606783, false), (1000000, false), (606783, true)] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let ptr = s.m.global("entries", s.t.i32, 3);
+            let word = s.m.load(b, ptr);
+            let zero = s.m.i32(0);
+            let tagged = s.m.cmp(b, pred::SLT, word, zero);
+            let fixed = s.m.i32(slot);
+            let index = s.m.select(b, tagged, fixed, word);
+            let last = s.m.i32(999999);
+            let clamped = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[index, last]);
+            if shared { s.m.store(b, ptr, index); }
+            s.m.ridge_clamps();
+            if shared || slot > 999999 {
+                assert_eq!(s.m.umin_limit(instruction(&s.m, clamped)), Some((index, 999999)));
+            } else {
+                assert_eq!(s.m.umin_limit(instruction(&s.m, index)), Some((word, 999999)));
+                assert!(matches!(instruction(&s.m, clamped), Op::Select(c,t,f) if (*c,*t,*f)==(tagged,fixed,index)));
+            }
+        }
+    }
+
+    #[test]
+    fn ridge_tables_respect_writes_and_address_producers() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let table = s.root_srv_handle(SLOT_TABLES);
+        let zero = s.m.i32(0);
+        let ptr = s.m.global("data", s.t.i32, 3);
+        let x = s.m.load(b, ptr);
+        let before = s.m.bin(b, Bin::Add, x, x);
+        s.m.store(b, ptr, before);
+        let independent = s.m.bin(b, Bin::Xor, x, x);
+        let addr = s.m.bin(b, Bin::Add, x, zero);
+        let read = raw(&mut s, b, table, addr, false);
+        let use_read = s.m.extract(b, read, 0);
+        s.m.ridge_tables();
+        let pos = |v| s.m.blocks[b].body.iter().position(|&id| V::Inst(id)==v).unwrap();
+        assert!(pos(before) + 1 < pos(addr) && pos(addr)<pos(read));
+        assert!(pos(read)<pos(independent) && pos(read)<pos(use_read));
+    }
+
+    #[test]
+    fn ridge_subreads_require_dominance_bounds_and_preserved_memory() {
+        for (off, write, sibling, reuse) in [(0, false, false, true), (12, false, false, true),
+            (16, false, false, false), (4, true, false, false), (4, false, true, false)] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let a = s.m.new_block();
+            let c = s.m.new_block();
+            let handle = s.root_srv_handle(3);
+            let ptr = s.m.global("offset", s.t.i32, 3);
+            let x = s.m.load(b, ptr);
+            let start = s.m.i32(32);
+            let at = s.m.i32(32 + off);
+            let condition = s.m.cmp(b, pred::IULT, x, at);
+            let first = raw(&mut s, if sibling { a } else { b }, handle, start, false);
+            let mask = s.m.i8(15);
+            let V::Inst(id) = first else { unreachable!() };
+            let Op::Call(_, args) = &mut s.m.insts[id as usize].op else { unreachable!() };
+            args[4] = mask;
+            s.m.terminate(b, Term::CondBr(condition, a, c));
+            s.m.terminate(a, Term::Ret);
+            if write { s.m.store(c, ptr, x); }
+            let second = raw(&mut s, c, handle, at, false);
+            let value = s.m.extract(c, second, 0);
+            let status = s.m.extract(c, second, 4);
+            s.m.terminate(c, Term::Ret);
+            assert_eq!(s.m.ridge_subreads(), reuse);
+            let want = if reuse { (first, off / 4) } else { (second, 0) };
+            assert!(matches!(instruction(&s.m, value), Op::Extract(r, n) if (*r, *n) == want));
+            assert!(matches!(instruction(&s.m, status), Op::Extract(r, 4) if *r == second));
+        }
+    }
+
 
     fn raw(s: &mut Shader, b: usize, handle: V, address: V, float: bool) -> V {
         let unused = s.m.undef(s.t.i32);

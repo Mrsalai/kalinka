@@ -45,11 +45,13 @@ use crate::host::{HostList, host};
 // draw.rs executes, with the same group bases and scratch stride.
 fn clamp_source(parts: u32) -> String {
     format!(
-        "static const uint SPLIT = {parts}u;\n\
+        "#define CLAMP_STATS {}\n\
+         static const uint SPLIT = {parts}u;\n\
          static const uint BUDGET = {BUDGET}u;\n\
          static const uint FINAL_GATHER = {FINAL_GATHER}u;\n\
          static const uint PART = {PART}u;\n\
          static const uint PART_WORDS = {}u;\n{SOURCE}",
+        u32::from(cfg!(any(feature = "diagnostics", test))),
         PART_BYTES / 4
     )
 }
@@ -92,9 +94,11 @@ static const uint GROUPS = 1u << 20;
 groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint group_all_fit;
+#if CLAMP_STATS
 groupshared uint largest_asked;
 groupshared uint all_asked;
 groupshared uint changed_count;
+#endif
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
@@ -103,6 +107,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // 65,535 groups in a dimension, word 8 takes the largest x, word 9 the
     // tag of a program whose record did. No record is active then: nothing
     // else is charged or written.
+#if CLAMP_STATS
     if ((has_count & 8u) != 0) {
         if (id.x == 0) {
             uint at = args_offset / 4u;
@@ -116,6 +121,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         eff_count = 0;
     }
+#endif
     // Bits 4 and 5 (uniform across the dispatch): zero-GS TOPO(19)
     // rectangle-list indirect argument expansion (3 vertices/rect -> 6
     // triangle-list vertices/rect). No budget atomics or group sync.
@@ -165,9 +171,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint3 groups = uint3(0, 0, 0);
     uint3 orig = uint3(0, 0, 0);
     if (gi == 0) {
+#if CLAMP_STATS
         largest_asked = 0;
         all_asked = 0;
         changed_count = 0;
+#endif
         group_all_fit = 0;
     }
     if (active && rkind <= 1) {
@@ -190,6 +198,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         orig = given;
         // Diagnostics only. Take the GPU writer's request before the clamp
         // or budget can change it. Words 3 and 4 already travel with the list.
+#if CLAMP_STATS
         if ((has_count & FINAL_GATHER) != 0 && given.y == 1u && given.z == 1u) {
             uint was;
             InterlockedMax(budget[3], given.x, was);
@@ -197,6 +206,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 InterlockedAdd(budget[4], 1u, was);
             }
         }
+#endif
         uint3 g = min(given, uint3(PART, PART, PART));
         // In parts: one dimension, and not the garbage of an argument
         // nothing wrote.
@@ -227,6 +237,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
+#if CLAMP_STATS
     if (active && rkind > 2 && asked != 0) {
         // Diagnostics, in the budget buffer's next words (below): the
         // largest group count a mesh record asked for, and the groups
@@ -235,6 +246,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
+#endif
     // The group's own records: none for a group past a count buffer's
     // count (an execution may ask for thousands and count a few), which
     // touches the budget not at all, as its threads did not before.
@@ -296,6 +308,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
     bool over = active && group_all_fit == 0u && fits[gi] == 0u;
+#if CLAMP_STATS
     if (active) {
         // Aggregate changed records in groupshared memory instead of per-thread global atomics (#1477).
         bool changed;
@@ -323,6 +336,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             InterlockedAdd(budget[5], changed_count, was);
         }
     }
+#endif
     if (!active) {
         return;
     }
@@ -637,9 +651,14 @@ pub(crate) fn expand_rect_draw(
     if records == 0 {
         return Some((src.0.clone(), src.1, dst_stride));
     }
-    let (c, budget) = (clamp()?, list.budget()?);
+    let c = clamp()?;
     let dst_bytes = u64::from(dst_stride).checked_mul(u64::from(records))?;
     let (dst, at) = list.indirect_slot(dst_bytes)?;
+    // The uniform RECT branch never touches u1. Bind a live UAV, as the
+    // diagnostic record_check path does for its unused u0. Avoid setting
+    // up the per-list budget for a list containing only rectangle draws.
+    // SAFETY: dst is a live scratch UAV returned by indirect_slot.
+    let budget = unsafe { dst.GetGPUVirtualAddress() };
     clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how).then_some((dst, at, dst_stride))
 }
 

@@ -2462,6 +2462,19 @@ fn table_constants(
             // no copy on the card where no program writes the piece
             // ([`piece_constants`]).
             if shadow.pieces_buffer() {
+                static RAW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *RAW.get_or_init(|| std::env::var("LARP_WIDE_RAW").as_deref() == Ok("1"))
+                    && size != 0 && size.is_multiple_of(256)
+                    && gpu.is_multiple_of(16)
+                    && shadow.room(address) >= u64::from(size)
+                    && let Some(offset) = shadow.offset_in(address).filter(|o| o.is_multiple_of(16))
+                    && crate::pieces::raw_piece_range(address, u64::from(size))
+                {
+                    // Constants::At here is only consumed by raw_at. Root CBVs stay aligned to 256.
+                    static FIRST: std::sync::Once = std::sync::Once::new();
+                    FIRST.call_once(|| tracing::info!("wide: direct piece RAW table view"));
+                    return Some(Constants::At(shadow.buffer.clone(), offset));
+                }
                 inc_card_constants(8);
                 if let Some(at) = piece_constants(list, address, size) {
                     inc_card_constants(9);
@@ -4994,6 +5007,7 @@ impl State {
         } else {
             None
         };
+        let mut compact_payload = ridge_cbv::Payload::default();
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -5027,7 +5041,8 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                self.table_lists(list, t, plan, compute, list_ctx, &mut made)
+                self.table_lists(list, t, plan, compute, list_ctx, &mut made, &stage.shader.hash,
+                    stage.compact.as_ref().map(|c| (c, &mut compact_payload)))
             } else {
                 #[cfg(feature = "diagnostics")]
                 if !plan.table_used.is_empty() {
@@ -5039,6 +5054,12 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
             STORES.set(true);
+            if let Some(c) = &stage.compact
+                && (list_view.is_none() || compact_payload.send(self, list, compute, c).is_none())
+            {
+                self.scratch.made = made;
+                return ridge_cbv::fallback(self, list, p, compute);
+            }
             if plan.lists && list_view.is_none() {
                 self.scratch.made = made;
                 once!(
@@ -5449,6 +5470,12 @@ impl State {
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
         }
+        if p.compact_fallback.is_some() {
+            if !compact_payload.complete() {
+                return ridge_cbv::fallback(self, list, p, compute);
+            }
+            compact_payload.success(p);
+        }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
@@ -5555,6 +5582,13 @@ impl State {
                 null(buffer_null::NO_COPY);
                 return Ok(None);
             };
+            if let Some(i) = probe {
+                if let Some((resource, _, _)) = self.upload_blocks.iter()
+                    .find(|b| b.start <= address && address - b.start < b.len)
+                    .and_then(|b| b.copy.as_ref()) {
+                    mesh_t3::record(i, "scratch", resource, size, offset);
+                }
+            }
             (gpu, offset)
         } else {
             let Some(s) = self.memo.find_ref(address, 1, Asker::RootSrv)? else {
@@ -5562,6 +5596,9 @@ impl State {
                 null(buffer_null::NO_COPY);
                 return Ok(None);
             };
+            if let Some(i) = probe {
+                mesh_t3::record(i, s.placement(), &s.buffer, size, s.offset(address));
+            }
             refresh_root_srv(list, s, address, size, s.left(address));
             (s.gpu(address), s.offset(address))
         };
@@ -6100,6 +6137,8 @@ impl State {
         self.observe_rr_dispatch(p);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        ridge_fusion::cut();
+        ridge_trace::direct(self, "cs", x, y, z);
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -6962,6 +7001,8 @@ impl State {
             list.bump_indirect_epoch();
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            ridge_fusion::cut();
+            ridge_trace::direct(self, "mesh", x, 1, 1);
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -8096,14 +8137,23 @@ impl State {
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
         made: &mut Vec<(u8, u32)>,
+        hash: &str,
+        compact: Option<(&crate::pipeline::host::CompactPlan, &mut ridge_cbv::Payload)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
+        let mut sample = ridge_trace::pick().then(|| (
+            crate::ridge::seq(), std::time::Instant::now(), ridge_trace::Tables::default()
+        ));
         let handle = self.with_table_scratch(|state, scratch| {
-            state.stage_lists(list, t, plan, compute, list_ctx, made, scratch)
+            state.stage_lists(list, t, plan, compute, list_ctx, made, scratch, compact,
+                sample.as_mut().map(|(_, _, counts)| counts))
         });
+        if let Some((seq, start, counts)) = sample {
+            ridge_trace::table(seq, start, hash, counts, plan.packed_tables, handle.is_none());
+        }
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
@@ -8149,6 +8199,8 @@ impl State {
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
         made: &mut Vec<(u8, u32)>,
         scratch: &mut TableScratch,
+        compact: Option<(&crate::pipeline::host::CompactPlan, &mut ridge_cbv::Payload)>,
+        mut trace: Option<&mut ridge_trace::Tables>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -8255,7 +8307,7 @@ impl State {
                 self.own_cache_list = list_id;
                 self.own_table_cache.clear();
             }
-            let single_table_stage = !plan.packed_tables && plan.tables.len() == 1;
+            let single_table_stage = compact.is_none() && !plan.packed_tables && plan.tables.len() == 1;
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
             let persistent = matches!(described, Described::Persistent(_));
             // The diagnostic check reads constant records as well. Use the
@@ -8308,6 +8360,10 @@ impl State {
                         if built.owed == 0 {
                             built.found.clear();
                             crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                        }
+                        if let Some(c) = trace.as_deref_mut() {
+                            c.fast += 1;
+                            c.own_hits += usize::from(cached_own.is_some());
                         }
                         if let Some((own_chunk, own_offset, own_len)) = cached_own {
                             starts.push(Placed {
@@ -8502,6 +8558,30 @@ impl State {
                 }
             }
         }
+        if let Some((c, payload)) = compact {
+            // The verified compact program has no remaining t252 accesses.
+            // Read only its named words from the final CPU lists (including
+            // substitutions), never from the mapped upload. The own-list
+            // GPU cache is disabled above because it cannot supply those words.
+            let n = payload.gather(c, plan.packed_tables, |slot, k| {
+                let p = starts.iter().find(|p| p.slot == slot)?;
+                if k >= p.len { return None; }
+                match p.source {
+                    Source::Table(at) => self.built_ref(compute, at).words.get(k).copied(),
+                    Source::Own(start) => words.get(start.checked_add(k)?).copied(),
+                }
+            }, |selected| host.pack_view_words(selected))?;
+            if let Some(t) = trace {
+                t.tables = starts.len();
+                t.words = starts.iter().map(|p| p.len).sum();
+                t.private = n;
+                t.small = starts.iter().filter(|p| p.len <= 16).count();
+            }
+            // Only list offsets are dead in b0. The rest of user data,
+            // samplers and non-list root descriptors retain normal bindings.
+            made.extend(starts.iter().map(|p| (p.slot, 0)));
+            return Some(host.gpu_handle(host.title_null()));
+        }
         // A stage that reads no view table here still reads its view.
         let lone = starts.is_empty();
         if lone {
@@ -8512,16 +8592,37 @@ impl State {
         // slots have been acquired for this live list. Snapshot their biases
         // into a private span, including any per-stage substitutions above.
         if plan.packed_tables {
-            for p in starts.iter_mut() {
-                if let Source::Table(at) = p.source {
-                    let start = words.len();
-                    words.extend_from_slice(&self.built_ref(compute, at).words[..p.len]);
-                    p.source = Source::Own(start);
+            // Small single standing list: stand() already uploaded the ordinary
+            // words. Reuse that span when packed and ordinary bytes coincide.
+            // Never use the own-table cache here (single_table_stage excludes
+            // packed plans). Substitutions and mixed chunks stay private.
+            if starts.len() == 1 && starts[0].len <= 16 && words.is_empty()
+                && let Source::Table(at) = starts[0].source
+            {
+                let src = &self.built_ref(compute, at).words[..starts[0].len];
+                if host.copy_shifted_words(src, words) {
+                    starts[0].source = Source::Own(0);
                 }
+            } else {
+                for p in starts.iter_mut() {
+                    if let Source::Table(at) = p.source {
+                        let start = words.len();
+                        words.extend_from_slice(&self.built_ref(compute, at).words[..p.len]);
+                        p.source = Source::Own(start);
+                    }
+                }
+                host.pack_view_words(words);
             }
-            host.pack_view_words(words);
             static REPORTED: std::sync::Once = std::sync::Once::new();
             REPORTED.call_once(|| tracing::info!("packed view table bound at draw"));
+        }
+        if let Some(c) = trace {
+            if !lone {
+                c.tables = starts.len();
+                c.words = starts.iter().map(|p| p.len).sum();
+                c.private = words.len();
+                c.small = starts.iter().filter(|p| p.len <= 16).count();
+            }
         }
         // The stage's own lists, together.
         if !words.is_empty() {
@@ -8592,7 +8693,7 @@ impl State {
                     Source::Table(table) => &self.built_ref(compute, table).words,
                     Source::Own(start) => &words[start..start + p.len],
                 };
-                crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
+                crate::shows::listed(list_words, |slot| host.cpu(if plan.packed_tables { slot & !0x3000_0000 } else { slot }).ptr, || program_of(self.pipeline, t));
             }
         }
         let view = if all_in_target && target != 0 && self.last_list_view.0 == heap_key && self.last_list_view.1 == target {
@@ -10104,6 +10205,7 @@ impl State {
             .filter(|_| !water.is_some_and(|r| r.needs_split));
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let prep = ridge_trace::pick().then(|| (crate::ridge::seq(), std::time::Instant::now()));
         let (clamped, at, exec_kind, exec_stride) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -10200,6 +10302,7 @@ impl State {
             }
             (clamped, at, exec_kind, exec_stride)
         };
+        let prep = prep.map(|(seq, start)| (seq, start.elapsed().as_nanos() as u64));
         let bounded = clamped.as_ref().unwrap_or(&args.buffer);
         if !matches!(exec_kind, DRAW | INDEXED | DISPATCH | MESH) {
             setup_failed("no host signature");
@@ -10237,6 +10340,12 @@ impl State {
         if exec_kind == DISPATCH {
             self.observe_rr_dispatch(p);
         }
+        if let Some((seq, ns)) = prep {
+            ridge_trace::indirect(seq, self, p, kind, max, count.is_some(), parts.is_some(),
+                kind == DISPATCH && clamped.is_some() && parts.is_none(),
+                expand_rects, exempt.is_some(), ns);
+        }
+        ridge_fusion::observe(self, list, p, kind, stride, max, count.is_some(), args.id() as u64, offset);
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
         if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
             list.bump_indirect_epoch();
@@ -12540,5 +12649,36 @@ mod lasts_tests {
         built.lasts_mask = mask;
         assert_matches_owe(&built);
         assert!(built.owes(5));
+    }
+}
+
+// These counters describe successfully resolved root views, not GPU read bytes.
+pub(crate) mod mesh_t3 {
+    use std::sync::{OnceLock, Once, atomic::{AtomicU64, Ordering::Relaxed}};
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+    const PROGRAMS: [&str; 2] = ["674e860f9713b8ce", "dbbc6ccc56963935"];
+    const PATHS: [&str; 9] = ["pieces","uploaded","fed","owned","card","mapped","pcw","pcb","scratch"];
+    static ENABLE: OnceLock<bool> = OnceLock::new();
+    static HITS: [[AtomicU64; 9]; 2] = [const { [const { AtomicU64::new(0) }; 9] }; 2];
+    static FIRST: [[Once; 9]; 2] = [const { [const { Once::new() }; 9] }; 2];
+    pub(super) fn target(hash: &str) -> Option<usize> {
+        if !*ENABLE.get_or_init(|| std::env::var("LARP_MESH_T3").as_deref() == Ok("1")) {return None;}
+        PROGRAMS.iter().position(|&s| s == hash)
+    }
+    pub(super) fn record(i: usize, path: &str, resource: &ID3D12Resource, size: u64, offset: u64) {
+        let Some(j) = PATHS.iter().position(|&s| s == path) else {return};
+        HITS[i][j].fetch_add(1,Relaxed);
+        FIRST[i][j].call_once(|| {
+            tracing::info!(hash=PROGRAMS[i], path, size, offset, heap=%crate::host::heap_kind(resource), "mesh_t3 first view");
+        });
+    }
+    pub(crate) fn report() {
+        if ENABLE.get() != Some(&true) {return;}
+        for (i, counts) in HITS.iter().enumerate() {
+            for (j, c) in counts.iter().enumerate() {
+                let views = c.swap(0,Relaxed);
+                if views != 0 { tracing::info!(hash=PROGRAMS[i], path=PATHS[j], views, "mesh_t3 bindings"); }
+            }
+        }
     }
 }
