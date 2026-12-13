@@ -318,6 +318,50 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
+/// The shared placement check charges the frame on success. Check support
+/// and claim the local pool first, undoing that claim if the card is full.
+fn reserve_mirror(
+    supported: bool,
+    used: &AtomicU64,
+    limit: u64,
+    bytes: u64,
+    may_place: impl FnOnce(u64) -> bool,
+) -> bool {
+    if !supported
+        || used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(bytes).filter(|&next| next <= limit)
+            })
+            .is_err()
+    {
+        return false;
+    }
+    if !may_place(bytes) {
+        used.fetch_sub(bytes, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+#[test]
+fn mirror_reservations_only_charge_the_frame_after_local_admission() {
+    let used = AtomicU64::new(3);
+    let unexpected = |_: u64| -> bool { panic!("unexpected placement charge") };
+    assert!(!reserve_mirror(false, &used, 8, 1, unexpected));
+    assert!(!reserve_mirror(true, &used, 8, 6, unexpected));
+    assert!(!reserve_mirror(true, &used, 8, u64::MAX, unexpected));
+    assert_eq!(used.load(Ordering::Relaxed), 3);
+
+    // Other threads see our claim while the shared budget is checked.
+    assert!(!reserve_mirror(true, &used, 8, 5, |_| {
+        assert!(!reserve_mirror(true, &used, 8, 1, unexpected));
+        false
+    }));
+    assert_eq!(used.load(Ordering::Relaxed), 3);
+    assert!(reserve_mirror(true, &used, 8, 5, |bytes| bytes == 5));
+    assert_eq!(used.load(Ordering::Relaxed), 8);
+}
+
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
@@ -328,18 +372,9 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
         return None;
     }
     let host = host()?;
-    if !host.card_ready() {
-        return None;
-    }
-    // Only while the card has room by the layer's budget
-    // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
-    if !crate::cardmem::may_place(size) {
-        *spilled = true;
-        return None;
-    }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        *spilled = true;
+    let ready = host.card_ready();
+    if !reserve_mirror(ready, &CARD_BYTES[0], most, size, crate::cardmem::may_place) {
+        *spilled = ready;
         return None;
     }
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
@@ -434,18 +469,19 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
-        if room {
-            MAPPED[0].fetch_sub(size, Ordering::Relaxed);
+    let supported = host.card_mapped_supported();
+    // Clipping a window to a gap can leave a partial placement unit.
+    let bytes = size.checked_next_multiple_of(1 << 16)?;
+    if !reserve_mirror(supported, &MAPPED[0], WINDOW_MAPPED_MOST, bytes, crate::cardmem::may_place) {
+        if supported {
+            MAPPED[2].fetch_add(1, Ordering::Relaxed);
+            *spilled = size >= CARD_LEAST && crate::cardmem::placeline::enabled();
         }
-        MAPPED[2].fetch_add(1, Ordering::Relaxed);
-        *spilled = size >= CARD_LEAST && crate::cardmem::placeline::enabled() && host.card_mapped_supported();
         return None;
     }
     let made = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true);
     if made.is_none() {
-        MAPPED[0].fetch_sub(size, Ordering::Relaxed);
+        MAPPED[0].fetch_sub(bytes, Ordering::Relaxed);
     } else {
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
     }
@@ -1933,7 +1969,7 @@ impl Drop for Shadow {
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         let window = self.window;
         if self.mapped {
-            MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
+            MAPPED[0].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -2079,6 +2115,14 @@ fn trim_card_mirrors(idle_ms: u64) {
     }
 }
 
+/// The fast path in `card_dirty` can skip the registry for an entire run.
+/// Even a dead Weak keeps the Arc's backing allocation until it is dropped.
+fn reap_carded<T>(registry: &Mutex<Vec<std::sync::Weak<T>>>) {
+    if let Ok(mut carded) = registry.try_lock() {
+        carded.retain(|weak| weak.strong_count() > 0);
+    }
+}
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -2104,9 +2148,6 @@ pub(crate) fn let_go_idle() {
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         let available = crate::host::sample_shadow_ram(!map.is_empty());
-        if map.is_empty() {
-            return;
-        }
         let normal = crate::host::ram_idle_ms(available);
         let idle_ms = if tight { normal.min(5_000) } else { normal };
         let idle: Vec<(u64, u64)> = map
@@ -2136,11 +2177,8 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
-    // Periodically reap dropped Weak<Shadow> entries from CARDED even when
-    // card_dirty takes its lock-free O(1) fast path (LarpCity #5646).
-    if let Ok(mut carded) = CARDED.try_lock() {
-        carded.retain(|weak| weak.strong_count() > 0);
-    }
+    // Registered mirrors age out independently of loose windows.
+    reap_carded(&CARDED);
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -6012,6 +6050,24 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod card_dirty_tests {
     use super::*;
+
+    #[test]
+    fn idle_sweep_reaps_clean_mirrors_without_disturbing_live_ones() {
+        let live = Arc::new(1);
+        let registry = Mutex::new(vec![Arc::downgrade(&live)]);
+        for _ in 0..32 {
+            let mut entries = registry.lock().unwrap();
+            entries.extend((0..128).map(|i| Arc::downgrade(&Arc::new(i))));
+            drop(entries);
+            reap_carded(&registry);
+            let entries = registry.lock().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert!(Arc::ptr_eq(&entries[0].upgrade().unwrap(), &live));
+        }
+        drop(live);
+        reap_carded(&registry);
+        assert!(registry.lock().unwrap().is_empty());
+    }
 
     fn note_carded_in<T>(carded: &Mutex<Vec<std::sync::Weak<T>>>, shadow: &Arc<T>) {
         let mut carded = carded.lock().unwrap_or_else(|e| e.into_inner());
