@@ -42,9 +42,8 @@
 //! ours or the title's own translate them is tried and chosen while the
 //! title runs ([`adapt`]).
 //!
-//! Translating threads: the logical processors less two, at most 8 (the
-//! best of 4, 8, 16 and 32 at a heavy spot; more contend inside
-//! translation).
+//! Translating threads: half the logical processors, at most 8 by
+//! default. See [`threads`] for overrides and single-threaded cores.
 
 use super::*;
 use std::collections::VecDeque;
@@ -914,28 +913,40 @@ thread_local! {
 }
 
 fn threads() -> usize {
-    if let Ok(raw) = std::env::var("LARP_THIN_THREADS")
-        && let Ok(n) = raw.trim().parse::<usize>()
-        && n >= 1
-    {
+    let setting = std::env::var("LARP_THIN_THREADS").ok();
+    let logical = std::thread::available_parallelism().ok().map(|n| n.get());
+    translator_count(setting.as_deref(), logical, |n| !fast_cores() && crate::cpucores::tune(n))
+}
+
+fn translator_count(setting: Option<&str>, logical: Option<usize>, tune: impl FnOnce(usize) -> bool) -> usize {
+    if let Some(n) = setting.and_then(|s| s.trim().parse::<usize>().ok()).filter(|&n| n >= 1) {
         return n.min(MOST_THREADS);
     }
-    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+    if let Some(cpus) = logical && tune(cpus) {
+        // #1367: leave two cores' worth of capacity for other threads.
+        return cpus.saturating_sub(2).clamp(2, 8);
+    }
     // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
     // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
     // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
     // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
     // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+    (logical.unwrap_or(8) / 2).clamp(2, 8)
+}
+
+fn fast_cores() -> bool {
+    matches!(
+        std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
+        Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
+    )
 }
 
 fn start() {
-    let n = threads();
+    // Share the sizing decision with the table locks even if the threads
+    // that initialize the two have different affinity masks.
+    let n = lanes() - 1;
     let boost_prio = super::translator_boosted();
-    let fast_cores = matches!(
-        std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
-        Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
-    );
+    let fast_cores = fast_cores();
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
@@ -2056,6 +2067,19 @@ const MINE: [(usize, *const ()); 56] = [
 #[cfg(test)]
 mod scheduler_tests {
     use super::*;
+
+    #[test]
+    fn translator_sizing_keeps_overrides_and_unknown_cpu_fallback() {
+        let never = |_: usize| -> bool { panic!("explicit or unknown counts must skip topology detection") };
+        assert_eq!(translator_count(Some(" 3 "), Some(8), never), 3);
+        assert_eq!(translator_count(Some("999"), Some(8), never), MOST_THREADS);
+        assert_eq!(translator_count(None, None, never), 4);
+        for (n, original, tuned) in [(6, 3, 4), (8, 4, 6), (10, 5, 8), (16, 8, 8)] {
+            assert_eq!(translator_count(None, Some(n), |_| false), original);
+            assert_eq!(translator_count(None, Some(n), |_| true), tuned);
+        }
+        assert_eq!(translator_count(Some("0"), Some(4), |_| false), 2);
+    }
 
     fn job(required: bool) -> Arc<Recording> {
         let r = Arc::new(Recording::new(0));
