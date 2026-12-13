@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-use super::{A, B, DOWN, LEFT_SHOULDER, PadState, RIGHT_SHOULDER, UP, X};
+use super::{A, B, DOWN, LEFT_SHOULDER, PadState, RIGHT_SHOULDER, RIGHT_STICK, UP, X};
 
 /// Whether the cursor is on a menu item: not known yet, on one, on none.
 const OVER_UNKNOWN: u8 = 0;
@@ -425,7 +425,13 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
                 ui.pulse(X);
             }
         }
-        wm::WM_MBUTTONDOWN | wm::WM_MBUTTONUP => {}
+        // Menus: the middle button is RS (its prompt shows the middle mouse),
+        // e.g. a shop's stats pages.
+        wm::WM_MBUTTONDOWN => {
+            ui.mmb.press(at, norm);
+            ui.pulse(RIGHT_STICK);
+        }
+        wm::WM_MBUTTONUP => ui.mmb = Held::default(),
         wm::WM_RBUTTONDOWN => {
             if map {
                 set_map_cursor_active(true);
@@ -542,6 +548,16 @@ mod tests {
         for other in [wm::WM_LBUTTONUP, wm::WM_RBUTTONUP, wm::WM_MBUTTONUP, wm::WM_XBUTTONUP, wm::WM_MOUSEMOVE] {
             assert!(!ignored_while_held(other));
         }
+    }
+
+    #[test]
+    fn the_middle_button_is_rs_on_the_menus() {
+        let null = std::ptr::null_mut();
+        assert!(window_message(UiMode::Menu, null, wm::WM_MBUTTONDOWN, 0, 0));
+        assert_ne!(pad(UiMode::Menu, 1 << 4).buttons & RIGHT_STICK, 0);
+        assert!(window_message(UiMode::Menu, null, wm::WM_MBUTTONUP, 0, 0));
+        // Off the menus the mouse is the bindings' again (RS = Mouse3 there).
+        assert_eq!(pad(UiMode::None, 0).buttons, 0);
     }
 
     #[test]
