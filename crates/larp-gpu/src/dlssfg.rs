@@ -983,6 +983,8 @@ struct Presenting {
     pictures: Option<Arc<Pictures>>,
     ui_alpha: Option<([u32; 2], ID3D12Resource)>,
     feature: Option<Arc<Feature>>,
+    /// The wire meshes' passes (`crate::fgwires`), once a frame of Streamline's wanted them.
+    wires: Option<Arc<crate::fgwires::Context>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
@@ -1024,6 +1026,7 @@ impl Presenting {
             pictures: None,
             ui_alpha: None,
             feature: None,
+            wires: None,
             refused: None,
             retiring: Vec::new(),
             waiting: VecDeque::new(),
@@ -1101,6 +1104,32 @@ impl Presenting {
     /// Keeps `thing` until the list of ours run last has finished.
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
         self.retiring.push((self.sent, thing));
+    }
+
+    /// The wire meshes' passes (`crate::fgwires`) for a depth texture like `depth`; none where they are switched
+    /// off or could not be made (said once, and not tried again).
+    fn wires_for(&mut self, host: &Host, depth: &ID3D12Resource) -> Option<Arc<crate::fgwires::Context>> {
+        static REFUSED: AtomicBool = AtomicBool::new(false);
+        if !crate::fgwires::enabled() || REFUSED.load(Relaxed) {
+            return None;
+        }
+        if let Some(fits) = self.wires.as_ref().filter(|w| w.fits(depth)) {
+            return Some(fits.clone());
+        }
+        match crate::fgwires::Context::make(&host.device, depth) {
+            Ok(made) => {
+                let made = Arc::new(made);
+                if let Some(old) = self.wires.replace(made.clone()) {
+                    self.retire(Box::new(old));
+                }
+                Some(made)
+            }
+            Err(why) => {
+                REFUSED.store(true, Relaxed);
+                crate::fgwires::said_failed(&why);
+                None
+            }
+        }
     }
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
@@ -2055,6 +2084,9 @@ fn streamline_frame(
         None
     };
     let mut masked = false;
+    // Streamline is given a depth without the wires of the frame's meshes (`crate::fgwires`), written on the list
+    // that tags it.
+    let wires = p.wires_for(host, &inputs.copies.depth);
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
     let ran = p.run(host, |list| {
@@ -2120,12 +2152,21 @@ fn streamline_frame(
                 crate::barriers::record_textures(list, &unread);
             }
         }
+        let guides = crate::fgwires::Guides {
+            depth: &inputs.copies.depth,
+            render: inputs.render,
+            planes: inputs.planes,
+            depth_inverted: inputs.depth_inverted,
+        };
+        let bare = wires.as_deref().filter(|w| {
+            w.prepare(&host.device, list, &guides).map_err(|why| crate::fgwires::said_failed(&why)).is_ok()
+        });
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
         tagged = crate::streamline::tag(
             frame,
             list,
             crate::streamline::Tag {
-                texture: &inputs.copies.depth,
+                texture: bare.map_or(&inputs.copies.depth, |w| w.depth()),
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.render[0], inputs.render[1]),
             },
@@ -2146,7 +2187,7 @@ fn streamline_frame(
             }),
         );
     });
-    p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
+    p.retire(Box::new((hudless.clone(), inputs.copies.clone(), wires)));
     if !ran || !tagged {
         *held(&SL_WARPED) = None;
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
