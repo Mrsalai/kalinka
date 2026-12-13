@@ -610,18 +610,39 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
         }
         i = k;
     }
-    merge_page_intervals(&mut covered);
     if allow_singletons {
         // A failed batch can leave uncovered ranges when it splits down
         // to individual pieces. Ask about those once for the submission.
-        for (first, last) in pieces {
-            if !ahead_contains(&covered, first, last) && ask_kernel(first, last) {
-                covered.push((first, last));
-                merge_page_intervals(&mut covered);
-            }
+        ask_singletons(&pieces, &mut covered, ask_kernel);
+    }
+    merge_page_intervals(&mut covered);
+    covered
+}
+
+/// Append successful asks for uncovered pieces. Both inputs are ordered
+/// by first page: `ask_run` visits the left half before the right. Only the
+/// original runs need a cursor, as successful pieces extend `through`
+/// immediately. Merge the combined ranges once after the scan.
+fn ask_singletons(
+    pieces: &[(usize, usize)],
+    covered: &mut Vec<(usize, usize)>,
+    mut ask: impl FnMut(usize, usize) -> bool,
+) {
+    let runs = covered.len();
+    let mut next = 0;
+    let mut through = 0;
+    for &(first, last) in pieces {
+        // A piece and a run can cover the next piece together. Include
+        // adjacent runs too, so no page is reset by an extra kernel ask.
+        while next < runs && covered[next].0 <= first.max(through) {
+            through = through.max(covered[next].1);
+            next += 1;
+        }
+        if last > through && ask(first, last) {
+            through = last;
+            covered.push((first, last));
         }
     }
-    covered
 }
 
 /// Since the last frame line: the kernel askings that took a millisecond
@@ -3317,7 +3338,7 @@ mod watch_tests {
         CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
     };
 
-    /// Serializes tests that touch `AHEAD` state or install/exercise `MEM_MAPPED` views.
+    /// Serializes tests that share `AHEAD`, epoch buckets or `MEM_MAPPED` views.
     static WATCH_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     struct MappedView {
@@ -3387,6 +3408,8 @@ mod watch_tests {
 
     #[test]
     fn subpages_accumulate_and_conservatively_promote_on_whole_page_write() {
+        // Pages 0x30_0000 and 0x40_0000 (the ahead test) share epoch bucket 0.
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let first = 0x30_0000usize;
         let last = first + 2;
         journal_clear_range(first, last);
@@ -3417,6 +3440,45 @@ mod watch_tests {
             vec![(first, 12, 11, u16::MAX), (first + 1, 14, 13, u16::MAX)]
         );
         journal_clear_range(first, last);
+    }
+
+    #[test]
+    fn singleton_asks_span_grouped_and_individual_coverage() {
+        let pieces = [(1, 4), (2, 6), (3, 8), (3, 11), (4, 5), (5, 6), (8, 10), (10, 11)];
+        let mut covered = vec![(4, 6), (8, 11)];
+        let mut asked = Vec::new();
+        ask_singletons(&pieces, &mut covered, |first, last| {
+            asked.push((first, last));
+            true
+        });
+        merge_page_intervals(&mut covered);
+        assert_eq!(covered, [(1, 11)]);
+        assert_eq!(asked, [(1, 4), (3, 8)]);
+    }
+
+    #[test]
+    fn singleton_asks_respect_gaps_between_unmerged_runs() {
+        let mut covered = vec![(1, 5), (2, 3), (5, 7), (8, 12)];
+        let mut asked = Vec::new();
+        ask_singletons(&[(1, 7), (2, 12), (8, 12)], &mut covered, |first, last| {
+            asked.push((first, last));
+            false
+        });
+        assert_eq!(asked, [(2, 12)]);
+    }
+
+    #[test]
+    fn singleton_asks_only_advance_after_success() {
+        let pieces = [(0, 3), (0, 3), (1, 3), (6, 8), (7, 9), (8, 10)];
+        let mut covered = Vec::new();
+        let mut asked = Vec::new();
+        ask_singletons(&pieces, &mut covered, |first, last| {
+            asked.push((first, last));
+            asked.len() != 1 && first != 7
+        });
+        merge_page_intervals(&mut covered);
+        assert_eq!(covered, [(0, 3), (6, 10)]);
+        assert_eq!(asked, [(0, 3), (0, 3), (6, 8), (7, 9), (8, 10)]);
     }
 
     #[test]
