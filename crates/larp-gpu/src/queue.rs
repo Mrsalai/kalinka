@@ -487,6 +487,14 @@ fn release_held_flagged(all: bool, by: Releaser) {
     }
 }
 
+/// Each queue's fence is monotonic. Keep wait dependencies separate by
+/// producer and apply their maxima to exactly the next Run.
+fn merge_after(dst: &mut [u64; 2], after: [u64; 2]) {
+    for (d, a) in dst.iter_mut().zip(after) {
+        *d = (*d).max(a);
+    }
+}
+
 /// One pass over the waiting queues, [`RELEASING`] held by the caller.
 fn drain_held(all: bool) {
     // Whether a queue is left standing at a memory value: the last pass
@@ -502,6 +510,8 @@ fn drain_held(all: bool) {
             // ([`release`]).
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
+            // Avoid rescanning the entire wait prefix once per met value.
+            let mut pending = [0; 2];
             loop {
                 let met = match held.front() {
                     None => break,
@@ -524,12 +534,8 @@ fn drain_held(all: bool) {
                     Held::Value(wait) => {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
-                        if let Some(after) = met
-                            && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
-                        {
-                            for (b, a) in behind.iter_mut().zip(after) {
-                                *b = (*b).max(a);
-                            }
+                        if let Some(after) = met {
+                            merge_after(&mut pending, after);
                         }
                         // Passed at a present without being met: what the
                         // queue stood at.
@@ -544,7 +550,8 @@ fn drain_held(all: bool) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(lists, order, mut after) => {
+                        merge_after(&mut after, std::mem::take(&mut pending));
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -616,6 +623,13 @@ fn drain_held(all: bool) {
                     }
                 }
                 moved = true;
+            }
+            // A later wait may still be blocked. Persist the earlier met
+            // dependencies before releasing the queue's lock.
+            if pending != [0; 2]
+                && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
+            {
+                merge_after(behind, pending);
             }
             if held.is_empty() {
                 let mut waiting = lock(&WAITING);
@@ -790,10 +804,38 @@ extern "system" fn release(this: This) -> u32 {
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
+static LAST_EXEC_END: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EXEC_GAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EXEC_TIME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static THIN_TIME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn exec_us() -> u64 {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+struct ExecSample(u64);
+impl Drop for ExecSample {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let end = exec_us();
+        EXEC_TIME.fetch_max(end - self.0, Relaxed);
+        LAST_EXEC_END.fetch_max(end, Relaxed);
+    }
+}
+pub(crate) fn exec_samples() -> [u64; 3] {
+    [&EXEC_GAP, &EXEC_TIME, &THIN_TIME].map(|v| v.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    let _flow = crate::host::flow_call(false);
+    let sample = crate::host::prep_trace_enabled().then(|| {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = exec_us();
+        let last = LAST_EXEC_END.load(Relaxed);
+        if last != 0 { EXEC_GAP.fetch_max(now.saturating_sub(last), Relaxed); }
+        ExecSample(now)
+    });
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
@@ -801,7 +843,12 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on() {
+            let start = sample.as_ref().map(|_| exec_us());
             made = crate::list::thin_submitted(lists);
+            if let Some(flow) = &_flow { flow.thin_done(); }
+            if let Some(t) = start {
+                THIN_TIME.fetch_max(exec_us() - t, std::sync::atomic::Ordering::Relaxed);
+            }
             &made[..]
         } else {
             lists
@@ -1108,6 +1155,7 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    let _flow = crate::host::flow_call(true);
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
@@ -1318,6 +1366,18 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn met_waits_cover_each_producer_only_until_next_run() {
+        let mut pending = [0; 2];
+        merge_after(&mut pending, [12, 0]);
+        merge_after(&mut pending, [0, 7]);
+        merge_after(&mut pending, [4, 0]);
+        let mut after = [0, 9];
+        merge_after(&mut after, std::mem::take(&mut pending));
+        assert_eq!(after, [12, 9]);
+        assert_eq!(pending, [0; 2]);
+    }
 
     /// A held wait and a held signal keep a reference of their own to their
     /// fence (#3033): the title may release its last one first. Draining

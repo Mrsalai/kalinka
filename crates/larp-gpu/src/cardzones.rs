@@ -145,6 +145,63 @@ static FULL: AtomicU64 = AtomicU64::new(0);
 /// and the report come every five.)
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+// One allocation for the run. Only dispatch policy changes. Pending copies,
+// stripe ownership and in-flight submission numbers survive every switch.
+static WINDOW: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+fn trial() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_GPU_TRIAL").as_deref() == Ok("1"))
+}
+
+fn mode(window: u64) -> u8 {
+    // All four combinations twice in reverse order, then rotate the order.
+    let index = (window % 8) as usize;
+    [0, 1, 3, 2, 2, 3, 1, 0][index] ^ ((window / 8) & 3) as u8
+}
+
+pub(crate) fn allow_direct() -> bool {
+    !trial() || mode(WINDOW.load(Ordering::Relaxed)) & 1 != 0
+}
+
+pub(crate) fn skip_echo() -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    if trial() {
+        mode(WINDOW.load(Ordering::Relaxed)) & 2 != 0
+    } else {
+        *SKIP.get_or_init(|| std::env::var("LARP_PASS_ECHO").as_deref() == Ok("0"))
+    }
+}
+
+pub(crate) fn sample(frames: f64, ms: f64, draws: f64, pass_ms: f64, views: f64, copies: f64) {
+    if trial() {
+        let window = WINDOW.load(Ordering::Relaxed);
+        let skipped = SKIPPED.swap(0, Ordering::Relaxed) as f64 / frames;
+        tracing::info!(
+            "GPU trial window={window} mode={} mapped={} frames={frames:.0} ms={ms:.3} draws={draws:.0} pass_ms={pass_ms:.3} views={views:.1} copies={copies:.1} skips={skipped:.1}",
+            mode(window), crate::heapfeed::mapped_feed()
+        );
+    }
+}
+
+pub(crate) fn advance() {
+    if trial() {
+        WINDOW.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn trial_balances_both_factors_and_time() {
+    for base in [0, 8, 16, 24] {
+        for variant in 0..4 {
+            let at: Vec<_> = (0..8).filter(|i| mode(base + i) == variant).collect();
+            assert_eq!(at.len(), 2);
+            assert_eq!(at[0] + at[1], 7);
+        }
+    }
+}
+
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
@@ -285,6 +342,13 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {
     mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
+}
+
+static REPORT_HZ: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn rt_batch(list: &HostList, name: String) {
+    // Zero cannot collide with mark's odd keys. Separate successive batches.
+    marked(&list.list, &list.zones, 0, SCOPE.get(), Cow::Owned(name));
 }
 
 /// A mark of `zones`, the marks of `list`, open.
@@ -732,9 +796,19 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
     let sums = sums.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
-        let s = match sums.get_mut(mark.name.as_ref()) {
+        let name = if let Some((kind, detail)) = mark.name.split_once(" |rt| ") {
+            let hz = REPORT_HZ[queue].load(Ordering::Relaxed);
+            if hz != 0 && ticks >= hz / 250 {
+                tracing::info!("GPU long RT queue={queue} start={} end={} ms={:.3} {kind} {detail}",
+                    t[k], t[k + 1], ticks as f64 * 1000.0 / hz as f64);
+            }
+            kind
+        } else {
+            mark.name.as_ref()
+        };
+        let s = match sums.get_mut(name) {
             Some(s) => s,
-            None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
+            None => sums.entry(name.to_owned()).or_default(),
         };
         s.stretches += 1;
         s.ticks += ticks;
@@ -875,6 +949,10 @@ pub(crate) fn report() {
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    let (hits, queries) = crate::rt::size_counts();
+    crate::aniso::report();
+    let skips = if trial() { 0 } else { SKIPPED.swap(0, Ordering::Relaxed) };
+    tracing::info!("RT sizes cached={hits} queried={queries} descriptor_skips={skips} frames={frames:.0}");
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
     // The draws again by the program of their last stage: one pixel
@@ -892,8 +970,12 @@ pub(crate) fn report() {
             continue;
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+        REPORT_HZ[queue].store(hz, Ordering::Relaxed);
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
+        // Partition the original marks before adding overlapping gap summaries
+        // and before the top-40 cutoff. Keep layer operations individually.
+        let mut work = std::collections::BTreeMap::<&str, (u64, u64)>::new();
         for (name, s) in &sums {
             #[cfg(feature = "replay")]
             if matches!(name.as_str(), "aa-A" | "aa-B" | "ab-A" | "ab-B") {
@@ -904,6 +986,11 @@ pub(crate) fn report() {
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
             }
         }
+        let breakdown = work.iter().map(|(key, &(ticks, count))| {
+            format!("{key} {:.4} ({:.2})", ms(ticks) / frames, count as f64 / frames)
+        }).collect::<Vec<_>>().join("; ");
+        tracing::info!("GPU work on {} over {frames:.0} frames, ms/frame (marks/frame): {breakdown}",
+            ["graphics", "compute"][queue]);
         all.extend(
             sums.into_iter()
                 .map(|(name, s)| (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))),

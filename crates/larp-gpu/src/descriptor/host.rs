@@ -1458,6 +1458,20 @@ impl HostHeap {
         self.strides.as_ref().map(|s| s.1)
     }
 
+    /// Keep heap offsets intact. Only real, aligned raw-view shifts are
+    /// eligible. A structure tag or a null/invalid slot carries no bias.
+    pub(crate) fn pack_view_words(&self, words: &mut [u32]) {
+        let Some((_, shifts)) = self.shifts.as_ref() else { return };
+        for word in words {
+            if let Some(value) = shifts.held.get(*word as usize) {
+                let d = value.load(std::sync::atomic::Ordering::Relaxed);
+                if matches!(d, 4 | 8 | 12) {
+                    *word |= u32::from(d) << 26;
+                }
+            }
+        }
+    }
+
     /// The GPU address of the table of raw view shifts by host slot (view
     /// heaps; see the field).
     pub(crate) fn shifts_gpu(&self) -> Option<u64> {
@@ -2319,7 +2333,7 @@ impl HostHeap {
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, true);
+        let _ = self.make_from(index, handle, by, true, false);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -4447,12 +4461,13 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             });
+            let desc = crate::aniso::dynamic(desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0, 0, None))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::mip_bias::adjust_console(words);
+            let desc = crate::aniso::dynamic(crate::mip_bias::adjust_console(words));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0, 0, None))

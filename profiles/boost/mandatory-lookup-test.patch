@@ -1,0 +1,88 @@
+diff --git a/crates/larp-shader/src/emit/bitcode/opt/fusion.rs b/crates/larp-shader/src/emit/bitcode/opt/fusion.rs
+index 26a95b0..65bb349 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt/fusion.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt/fusion.rs
+@@ -345,4 +345,83 @@ mod tests {
+             }
+         }
+     }
++
++    #[test]
++    fn mandatory_lookup_only() {
++        for mode in ["ok", "address", "store", "input", "join_only", "barrier"] {
++            let mut s = Shader::new(false);
++            let e = s.entry;
++            let h = s.root_srv_handle(3);
++            let (a, b, j) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
++            let p = s.m.global("out", s.t.i32, 3);
++            let z = s.m.i32(0);
++            let x = s.m.load(e, p);
++            let test = s.m.cmp(e, pred::NE, x, z);
++            s.m.terminate(e, Term::CondBr(test, a, b));
++            let joined = s.m.phi(j, s.t.i32);
++            s.m.set_phi(joined, vec![(x, a), (z, b)]);
++            let mut outputs = Vec::new();
++            for block in [a, j] {
++                let mut at = if block == j && mode == "input" {
++                    joined
++                } else {
++                    x
++                };
++                for k in 0..2 {
++                    if k == 1 && block == j && mode == "address" {
++                        at = z;
++                    }
++                    if k == 1 && block == a && mode == "join_only" {
++                        break;
++                    }
++                    let undef = s.m.undef(s.t.i32);
++                    let mask = s.m.i8(1);
++                    let align = s.m.i32(4);
++                    let val = s.op(
++                        block,
++                        "rawBufferLoad.f32",
++                        Attr::ReadOnly,
++                        s.t.res_ret,
++                        139,
++                        &[h, at, undef, mask, align],
++                    );
++                    let v = s.m.extract(block, val, 0);
++                    at = s.m.cast(block, Cast::Bitcast, v, s.t.i32);
++                }
++                outputs.push(at);
++            }
++            if mode == "store" {
++                s.m.store(b, p, x);
++            }
++            if mode == "barrier" {
++                s.op(b, "barrier", Attr::NoDuplicate, s.t.void, 80, &[x]);
++            }
++            s.m.terminate(a, Term::Br(j));
++            s.m.terminate(b, Term::Br(j));
++            let phi = s.m.phi(j, s.t.i32);
++            s.m.set_phi(phi, vec![(outputs[0], a), (z, b)]);
++            s.m.store(j, p, phi);
++            s.m.store(j, p, outputs[1]);
++            s.m.terminate(j, Term::Ret);
++            assert_eq!(s.m.share_join_reads(), mode == "ok", "{mode}");
++            if mode == "ok" {
++                assert_eq!(
++                    s.m.blocks[e]
++                        .body
++                        .iter()
++                        .filter(|&&i| s.m.raw_srv_load(i).is_some())
++                        .count(),
++                    2
++                );
++                for i in [a, b, j] {
++                    assert!(
++                        s.m.blocks[i]
++                            .body
++                            .iter()
++                            .all(|&id| s.m.raw_srv_load(id).is_none())
++                    );
++                }
++            }
++        }
++    }
+ }

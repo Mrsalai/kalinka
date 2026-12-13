@@ -123,6 +123,12 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     true
 }
 
+fn retire(p: &mut Paging, i: usize) -> ID3D12Resource {
+    let done = p.pending.swap_remove(i);
+    p.free.push(PagingFence { fence: done.fence, value: done.value });
+    done.resource
+}
+
 /// Takes the entries whose fence came out of the table, their fences back
 /// for the next enqueues.
 fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
@@ -130,12 +136,7 @@ fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
     while i < p.pending.len() {
         // SAFETY: a plain query (`u64::MAX` once the device is removed).
         if unsafe { p.pending[i].fence.GetCompletedValue() } >= p.pending[i].value {
-            let done = p.pending.swap_remove(i);
-            retired.push(done.resource);
-            p.free.push(PagingFence {
-                fence: done.fence,
-                value: done.value,
-            });
+            retired.push(retire(p, i));
         } else {
             i += 1;
         }
@@ -196,21 +197,28 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut retired = Vec::new();
     let key = resource.as_raw() as usize;
-    let wait = {
+    let (fence, value) = {
         let mut p = paging();
-        prune(&mut p, &mut retired);
-        p.pending
-            .iter()
-            .find(|e| e.resource.as_raw() as usize == key)
-            .map(|e| (e.fence.clone(), e.value))
+        // A descriptor publishes one resource. Leave unrelated fence polls
+        // to gate(), which must visit the entire set before submitting.
+        let Some(i) = p.pending.iter().position(|e| e.resource.as_raw() as usize == key) else {
+            return;
+        };
+        let entry = &p.pending[i];
+        // SAFETY: the paging lock keeps the entry and its fence alive.
+        if unsafe { entry.fence.GetCompletedValue() } >= entry.value {
+            let retired = retire(&mut p, i);
+            PENDING.store(p.pending.len() as u64, Ordering::Release);
+            drop(p);
+            drop(retired);
+            return;
+        }
+        (entry.fence.clone(), entry.value)
     };
-    if let Some((fence, value)) = wait {
-        ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
-        let _zone = larp_tracy::zone!("residency: a view waits for its texture");
-        wait_for(&fence, value);
-    }
+    ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+    let _zone = larp_tracy::zone!("residency: a view waits for its texture");
+    wait_for(&fence, value);
 }
 
 fn wait_for(fence: &ID3D12Fence, value: u64) {

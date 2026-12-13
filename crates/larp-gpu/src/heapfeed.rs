@@ -63,6 +63,10 @@ use crate::staging::{Made, Piece, Staging, Want};
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): announcements written in place.
 mod direct;
 
+pub(crate) fn mapped_feed() -> bool {
+    direct::in_use()
+}
+
 /// `LARP_HEAP_DIRECT`: whether the fed heap is asked for in card memory the
 /// CPU maps ([`direct`]).
 pub(crate) fn direct_wanted() -> bool {
@@ -976,7 +980,13 @@ impl Feed {
         // Keep gap bridging disabled while `cards_own` is empty (before the first
         // frame-heap flip registers GPU-written heaps 4 & 5) or when LARP_HEAP_CHECK=1
         // is active, so CPU-side gap reads can never overwrite GPU-owned ranges.
-        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { coalesce_gap() };
+        let max_gap = if self.cards_own.is_empty() || check_active {
+            0
+        } else if self.direct != 0 {
+            direct::bounded_gap(coalesce_gap())
+        } else {
+            coalesce_gap()
+        };
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
         coalesce_spans_into(
@@ -1086,6 +1096,11 @@ impl Feed {
                 false
             }
         });
+        // A merged suffix may enter a stripe untouched by the prefix.
+        // Mark every extension before another write can choose the direct path.
+        if self.direct != 0 {
+            direct::queued(at as usize, (at + len) as usize);
+        }
         if merged {
             return;
         }
@@ -1122,6 +1137,11 @@ impl Feed {
                 scratch_off: scratch_off as u32,
                 len: byte_len as u32,
             });
+            // Reserve the stripes at capture, before dropping the feed lock.
+            // Adjacent announcements can now share one staging allocation.
+            if self.direct != 0 {
+                direct::queued(from - start, to - start);
+            }
             if self.pending_small.len() == 1 {
                 QUEUED.store(true, Ordering::Release);
             }
@@ -1151,6 +1171,9 @@ impl Feed {
             Some((last.data + offset as usize) as *mut u8)
         });
         let data = if let Some(data) = extend {
+            if self.direct != 0 {
+                direct::queued(at as usize, (at + len) as usize);
+            }
             data
         } else {
             let piece = self.staging.cut_from(len, made)?;
@@ -1187,17 +1210,15 @@ impl Feed {
         start: usize,
         from: usize,
         to: usize,
-        made: &mut Option<Made>,
         later: &mut Vec<(usize, *mut u8, usize)>,
-    ) -> Result<bool, Want> {
-        if self.direct == 0 {
-            return Ok(false);
+    ) -> bool {
+        if self.direct == 0 || !crate::cardzones::allow_direct() {
+            return false;
         }
-        // Buffered small writes hold older bytes: queue them first (marked
-        // pending, so `may` below holds the stripe if they overlap).
-        self.flush_pending(made)?;
+        // Buffered snapshots already own their stripes. No staging flush
+        // is needed to test an in-place candidate.
         if !direct::may(from - start, to - start) {
-            return Ok(false);
+            return false;
         }
         let dst = (self.direct + (from - start)) as *mut u8;
         direct::wrote(from - start, to - start);
@@ -1210,10 +1231,10 @@ impl Feed {
             // SAFETY: `dst` maps `to - from` bytes of the card buffer (the
             // heap's range lies in it), apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
-            return Ok(true);
+            return true;
         }
         later.push((from, dst, to - from));
-        Ok(true)
+        true
     }
 }
 
@@ -2340,14 +2361,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                let direct = match feed.put_direct(start, a, b, &mut made, &mut in_place) {
-                    Ok(direct) => direct,
-                    Err(want) => {
-                        wanted = Some((want, a));
-                        break;
-                    }
-                };
-                if !direct {
+                if !feed.put_direct(start, a, b, &mut in_place) {
                     match feed.queue(start, a, b, &mut made) {
                         Ok(()) => {}
                         Err(want) => {
@@ -3532,6 +3546,13 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
     let (generation, small_min, small_max) = take_all(number, &mut queued, &mut sc);
     direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
+    // A failed staging allocation can leave captured bytes on a stripe
+    // also touched by the submitted prefix. Keep that stripe pending.
+    if guard.direct != 0 {
+        for w in &guard.pending_small {
+            direct::queued(w.at as usize, w.at as usize + w.len as usize);
+        }
+    }
     let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {
         let heap = guard.heap.as_ref().expect("queued copies have a fed heap");
         (heap.start, heap.shadow.buffer.clone())

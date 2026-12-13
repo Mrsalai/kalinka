@@ -249,7 +249,7 @@ struct Buffer {
     /// The slots it takes.
     slots: u32,
     /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    free: Option<FreeRuns>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -284,9 +284,6 @@ struct State {
     /// A buffer object's piece.
     by_object: HashMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
-    copies: Vec<crate::host::CopyUp>,
-    bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
@@ -297,8 +294,47 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+#[derive(Default)]
+struct CopyQueue {
+    copies: Vec<crate::host::CopyUp>,
+    // bytes includes reservations still being filled. Only ready bytes
+    // may be released by a drain concurrent with a producer.
+    bytes: u64,
+    ready: u64,
+}
+static COPY_QUEUE: Mutex<CopyQueue> = Mutex::new(CopyQueue { copies: Vec::new(), bytes: 0, ready: 0 });
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
+
+static TAKE_COUNT: AtomicU64 = AtomicU64::new(0);
+static TAKE_TOTAL_US: AtomicU64 = AtomicU64::new(0);
+static TAKE_MAX_US: AtomicU64 = AtomicU64::new(0);
+static TAKE_BUCKETS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// Cumulative histogram, reported identically in baseline and fast runs.
+struct TakeSample(Option<std::time::Instant>);
+impl TakeSample {
+    fn new() -> Self {
+        Self(crate::host::prep_trace_enabled().then(std::time::Instant::now))
+    }
+}
+impl Drop for TakeSample {
+    fn drop(&mut self) {
+        let Some(started) = self.0 else { return };
+        let us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        let bucket = [1, 5, 10, 50, 100, 1_000, 5_000].partition_point(|&limit| us >= limit);
+        TAKE_BUCKETS[bucket].fetch_add(1, Relaxed);
+        TAKE_TOTAL_US.fetch_add(us, Relaxed);
+        TAKE_MAX_US.fetch_max(us, Relaxed);
+        let count = TAKE_COUNT.fetch_add(1, Relaxed) + 1;
+        if count.is_multiple_of(8192) {
+            let buckets = std::array::from_fn::<_, 8, _>(|i| TAKE_BUCKETS[i].load(Relaxed));
+            tracing::info!(count, total_us = TAKE_TOTAL_US.load(Relaxed), max_us = TAKE_MAX_US.load(Relaxed),
+                buckets = ?buckets, split_queue = true,
+                "pieces take latency histogram (us: <1,<5,<10,<50,<100,<1000,<5000,>=5000)");
+        }
+    }
+}
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -435,7 +471,7 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(FreeRuns::new);
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -458,6 +494,7 @@ impl State {
         }
         let n = (len / UNIT) as u32;
         let mut found = None;
+        let search = crate::host::prep_trace_enabled().then(std::time::Instant::now);
         for (&slot, b) in &mut self.buffers {
             let Some(free) = b.free.as_mut() else { continue };
             if let Some(first) = take_units(free, n) {
@@ -465,6 +502,7 @@ impl State {
                 break;
             }
         }
+        let searched = search.map(|t| t.elapsed());
         let (slot, first) = match found {
             Some(found) => found,
             None => {
@@ -475,6 +513,7 @@ impl State {
         };
         let offset = u64::from(first) * UNIT;
         let b = self.buffers.get_mut(&slot)?;
+        let before_span = search.map(|t| t.elapsed());
         let span = match &b.sparse {
             Some(sparse) => match sparse.span(offset, len) {
                 Some(span) => Some(span),
@@ -488,6 +527,13 @@ impl State {
             },
             None => None,
         };
+        if let (Some(t), Some(scan), Some(before)) = (search, searched, before_span) {
+            let total = t.elapsed();
+            if total.as_millis() >= 5 {
+                // Emit after releasing STATE in make().
+                ROOM_SAMPLE.set(Some((scan, before - scan, total - before)));
+            }
+        }
         Some((slot, offset, span))
     }
 
@@ -496,9 +542,15 @@ impl State {
     /// of the views the title made of it end
     /// (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
+        self.release_excluding(address, 0..0);
+    }
+
+    // A batch has already removed these buckets' matching entries.
+    fn release_excluding(&mut self, address: u64, cleaned: std::ops::Range<usize>) {
         let Some(p) = self.pieces.remove(&address) else { return };
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
+            if cleaned.contains(&part) { continue; }
             if let Some(there) = self.by_system.get_mut(&part) {
                 there.retain(|&a| a != address);
                 if there.is_empty() {
@@ -603,9 +655,34 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
+/// Free runs ordered by address, with a conservative upper bound on length.
+struct FreeRuns {
+    address: BTreeMap<u32, u32>,
+    // A failed first-fit scan proves all remaining runs are smaller.
+    // Removing space cannot increase this bound. Merging may increase it.
+    upper: u32,
+}
+impl FreeRuns {
+    fn new() -> Self {
+        Self { address: BTreeMap::from([(0, UNITS)]), upper: UNITS }
+    }
+    fn insert(&mut self, first: u32, len: u32) {
+        self.upper = self.upper.max(len);
+        self.address.insert(first, len);
+    }
+    fn remove(&mut self, first: &u32) {
+        self.address.remove(first);
+    }
+}
+thread_local! {
+    static ROOM_SAMPLE: std::cell::Cell<Option<(std::time::Duration, std::time::Duration, std::time::Duration)>> = const { std::cell::Cell::new(None) };
+}
+fn take_units(free: &mut FreeRuns, n: u32) -> Option<u32> {
+    if n > free.upper { return None; }
+    let Some((&first, &len)) = free.address.iter().find(|&(_, &len)| len >= n) else {
+        free.upper = n.saturating_sub(1);
+        return None;
+    };
     free.remove(&first);
     if len > n {
         free.insert(first + n, len - n);
@@ -614,15 +691,15 @@ fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
+fn give(free: &mut FreeRuns, mut first: u32, mut n: u32) {
+    if let Some((&a, &len)) = free.address.range(..first).next_back()
         && a + len == first
     {
         free.remove(&a);
         first = a;
         n += len;
     }
-    if let Some(&len) = free.get(&(first + n)) {
+    if let Some(&len) = free.address.get(&(first + n)) {
         free.remove(&(first + n));
         n += len;
     }
@@ -665,30 +742,37 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let (address, id) = {
+        let trace = crate::host::prep_trace_enabled().then(std::time::Instant::now);
         let mut g = state();
+        let locked = trace.map(|t| t.elapsed());
         let s = g.get_or_insert_with(State::default);
         s.settle();
+        let settled = trace.map(|t| t.elapsed());
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
             s.release(old);
             add(REMADE, 1);
         }
-        let meeting = s.meeting(system, system + len.max(1));
-        let over = !meeting.is_empty();
-        if over {
-            add(OVER_LIVE, 1);
-            let twice: usize = meeting
-                .iter()
-                .filter_map(|a| s.pieces.get(a))
-                .map(|p| (system + len).min(p.system + p.used).saturating_sub(system.max(p.system)))
-                .max()
-                .unwrap_or(0);
-            add(OVER_BYTES, twice as u64);
-            #[cfg(feature = "diagnostics")]
-            for old in &meeting {
-                if let Some(p) = s.pieces.get(old) {
-                    made_over(*old, p, s.next_id, object, vtable, system, len, bind);
+        // Overlap information is used only by diagnostic counters and
+        // reports. Avoid traversing and sorting the system-range index while
+        // holding STATE in normal builds; submission drains need this lock.
+        #[cfg(feature = "diagnostics")]
+        {
+            let meeting = s.meeting(system, system + len.max(1));
+            if !meeting.is_empty() {
+                add(OVER_LIVE, 1);
+                let twice: usize = meeting
+                    .iter()
+                    .filter_map(|a| s.pieces.get(a))
+                    .map(|p| (system + len).min(p.system + p.used).saturating_sub(system.max(p.system)))
+                    .max()
+                    .unwrap_or(0);
+                add(OVER_BYTES, twice as u64);
+                for old in &meeting {
+                    if let Some(p) = s.pieces.get(old) {
+                        made_over(*old, p, s.next_id, object, vtable, system, len, bind);
+                    }
                 }
             }
         }
@@ -696,6 +780,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             add(REFUSED, 1);
             return None;
         };
+        let room_done = trace.map(|t| t.elapsed());
         let address = slot_address(slot) + offset;
         s.next_id += 1;
         let id = s.next_id;
@@ -721,6 +806,19 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             s.by_system.entry(part).or_default().push(address);
         }
         s.by_object.insert(object, address);
+        drop(g);
+        if let (Some(t), Some(wait), Some(after_settle), Some(after_room)) = (trace, locked, settled, room_done) {
+            let total = t.elapsed();
+            if total.as_millis() >= 5 {
+                let (scan, create, span) = ROOM_SAMPLE.take().unwrap_or_default();
+                tracing::info!(len, wait_us = wait.as_micros() as u64,
+                    scan_us = scan.as_micros() as u64, create_us = create.as_micros() as u64,
+                    span_us = span.as_micros() as u64,
+                    settle_us = (after_settle - wait).as_micros() as u64,
+                    release_and_room_us = (after_room - after_settle).as_micros() as u64,
+                    total_us = total.as_micros() as u64, "slow pieces make");
+            }
+        }
         (address, id)
     };
     add(MADE + kind as usize, 1);
@@ -769,6 +867,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if len == 0 {
         return;
     }
+
     wait_for_room(len as u64);
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
@@ -786,11 +885,13 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        drop(g);
+        release_room(len as u64);
         return;
     };
     let (to, offset_in) = to;
-    s.copies.push(crate::host::CopyUp {
+    let mut queue = COPY_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    queue.copies.push(crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to,
         from: buffer,
@@ -798,13 +899,14 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         at: offset_in + at,
         len: len as u64,
     });
+    queue.ready += len as u64;
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
 /// took them (at most a second, counted); then counts `len` with them.
 fn wait_for_room(len: u64) {
-    let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
+    let mut g = COPY_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let busy = |g: &CopyQueue| g.bytes > 0 && g.bytes + len > MOST;
     if busy(&g) {
         add(WAITS, 1);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
@@ -817,24 +919,26 @@ fn wait_for_room(len: u64) {
             g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
+    g.bytes += len;
 }
 
 fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
-    }
+    let mut g = COPY_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    g.bytes = g.bytes.saturating_sub(len);
+    drop(g);
+    DRAINED.notify_all();
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
-    s.settle();
-    let copies = std::mem::take(&mut s.copies);
-    let had = s.bytes;
-    s.bytes = 0;
+    let _sample = TakeSample::new();
+    // Reclamation happens in make(), away from the submission thread.
+    let mut g = COPY_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let copies = std::mem::take(&mut g.copies);
+
+    let had = std::mem::take(&mut g.ready);
+    g.bytes -= had;
     drop(g);
     if had != 0 {
         DRAINED.notify_all();
@@ -879,6 +983,24 @@ pub(crate) fn filled(system: usize, len: usize) {
     }
 }
 
+fn clean_buckets(by_system: &mut HashMap<usize, Vec<u64>>, addresses: &[u64], system: usize, end: usize) -> std::ops::Range<usize> {
+    if addresses.len() >= 8 {
+        let parts = system / REACH..((end - 1) / REACH + 1);
+        for part in parts.clone() {
+            if let Some(bucket) = by_system.get_mut(&part) {
+                // Every entry in a fully covered bucket intersects the free.
+                if part > parts.start && part < parts.end - 1 {
+                    bucket.clear();
+                } else {
+                    bucket.retain(|a| addresses.binary_search(a).is_err());
+                }
+                if bucket.is_empty() { by_system.remove(&part); }
+            }
+        }
+        parts
+    } else { 0..0 }
+}
+
 /// The streaming allocator takes the memory `[system, system + len)` back
 /// (`crate::pager`): the pieces whose system copies meet it are released.
 pub(crate) fn released(system: usize, len: usize) {
@@ -887,8 +1009,11 @@ pub(crate) fn released(system: usize, len: usize) {
     }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    for address in s.meeting(system, system + len.max(1)) {
-        s.release(address);
+    let end = system + len.max(1);
+    let addresses = s.meeting(system, end);
+    let cleaned = clean_buckets(&mut s.by_system, &addresses, system, end);
+    for address in addresses {
+        s.release_excluding(address, cleaned.clone());
         add(RELEASED, 1);
     }
 }
@@ -1124,6 +1249,7 @@ mod at {
     pub(super) const MADE_BYTES: usize = 3;
     #[cfg(feature = "diagnostics")]
     pub(super) const MADE_US: usize = 4;
+    #[cfg(feature = "diagnostics")]
     pub(super) const OVER_LIVE: usize = 5;
     pub(super) const REFUSED: usize = 6;
     pub(super) const NO_SLOT: usize = 7;
@@ -1160,6 +1286,7 @@ mod at {
     pub(super) const UPLOADED: usize = 48;
     pub(super) const UPLOADED_BYTES: usize = 49;
     pub(super) const REMADE: usize = 50;
+    #[cfg(feature = "diagnostics")]
     pub(super) const OVER_BYTES: usize = 51;
     pub(super) const ENDED: usize = 52;
     pub(super) const ENDED_NO_PIECE: usize = 53;
@@ -1358,7 +1485,7 @@ pub(crate) fn report(frames: f64) {
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
             s.resting.len(),
-            s.bytes,
+            COPY_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).bytes,
         )
     });
     tracing::debug!(

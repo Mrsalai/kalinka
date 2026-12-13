@@ -59,6 +59,12 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
+/// A bridged gap must not contain a whole stripe unmarked by its endpoints.
+/// Otherwise an in-place write could race a later upload of that stripe.
+pub(super) fn bounded_gap(gap: u64) -> u64 {
+    gap.min(SPAN as u64 - 1)
+}
+
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
 /// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
 /// upload heaps fall back to the copy queue regardless. Read once.
@@ -426,6 +432,26 @@ mod tests {
     fn untouched_stripes_are_written_in_place() {
         assert!(may_write(0, 0, 0, 0));
         assert!(may_write(3, 2, 5, 8));
+    }
+
+    #[test]
+    fn pending_snapshots_cover_bridges_and_survive_a_partial_drain() {
+        let m = Marks::new(4 * SPAN);
+        m.sent([(0, 4 * SPAN as u64)].into_iter(), 1);
+        let gap = super::bounded_gap(u64::MAX) as usize;
+        assert_eq!(gap, SPAN - 1);
+        m.queued(SPAN - 1, SPAN);
+        m.queued(SPAN + gap, SPAN + gap + 2);
+        for i in 0..3 {
+            assert_eq!(m.check(i * SPAN, i * SPAN + 1, 1, 1), Verdict::CopyPending);
+        }
+        assert_eq!(m.check(3 * SPAN, 4 * SPAN, 1, 1), Verdict::InPlace);
+        // Only the prefix fits in staging. Re-pin the outstanding suffix.
+        m.sent([((SPAN - 1) as u64, (gap + 2) as u64)].into_iter(), 2);
+        m.queued(2 * SPAN, 2 * SPAN + 1);
+        assert_eq!(m.check(2 * SPAN, 2 * SPAN + 1, 2, 2), Verdict::CopyPending);
+        m.sent([((2 * SPAN) as u64, 1)].into_iter(), 3);
+        assert_eq!(m.check(0, 4 * SPAN, 3, 3), Verdict::InPlace);
     }
 
     #[test]

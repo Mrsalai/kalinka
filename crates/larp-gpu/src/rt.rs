@@ -1910,6 +1910,43 @@ unsafe impl Sync for Live {}
 /// [`Live`]s made, for the report.
 static TABLES: AtomicU64 = AtomicU64::new(0);
 
+// Keep the sorted table intact for fallbacks. Append a bounded open-addressed
+// index to t2, so typical instances need only one index and one table lookup.
+// Zero means empty; occupied slots store the sorted row plus one.
+fn blas_hash(address: u64) -> u32 {
+    let mut x = address as u32 ^ ((address >> 32) as u32).wrapping_mul(0x9e3779b9);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846ca68b);
+    x ^ (x >> 16)
+}
+
+fn index_blas(table: &[u64], offsets: &mut Vec<u32>) -> u32 {
+    let n = offsets.len();
+    if !(64..=262144).contains(&n) || table.len() != 2 * n {
+        return 0;
+    }
+    let size = (n + n / 2).next_power_of_two();
+    if offsets.try_reserve_exact(size).is_err() {
+        return 0;
+    }
+    offsets.resize(n + size, 0);
+    let index = &mut offsets[n..];
+    for (row, pair) in table.chunks_exact(2).enumerate() {
+        let start = blas_hash(pair[0]) as usize;
+        for probe in 0..8 {
+            let slot = &mut index[(start + probe) & (size - 1)];
+            if *slot == 0 {
+                *slot = row as u32 + 1;
+                break;
+            }
+        }
+        // Eight occupied slots: the shader will do the sorted lookup.
+    }
+    (size - 1) as u32
+}
+
 /// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
 static LIVE: std::sync::RwLock<Option<(u64, Arc<Live>)>> = std::sync::RwLock::new(None);
 
@@ -1970,6 +2007,13 @@ fn live(list: u64) -> Arc<Live> {
         (at, scoped, table, offsets, buffers, ranges, leases, spans)
     };
     let entries = (table.len() / 2) as u32;
+    let mut offsets = offsets;
+    static INDEX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let index_mask = if *INDEX.get_or_init(|| std::env::var("LARP_RT_INDEX").as_deref() == Ok("1")) {
+        index_blas(&table, &mut offsets)
+    } else {
+        0
+    };
     let gpu = upload_live_tables(&table, &offsets);
     #[cfg(not(feature = "diagnostics"))]
     let (table, offsets) = if gpu.is_some() { (Vec::new(), Vec::new()) } else { (table, offsets) };
@@ -3632,15 +3676,15 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
     let stand_in = ready.empty_gpu;
-    let mut geometries = job.geometries.clone();
+    let mut geometries = std::borrow::Cow::Borrowed(job.geometries.as_slice());
     for g in job.transforms.iter().map(|t| t.0) {
-        geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
+        geometries.to_mut()[g].Anonymous.Triangles.Transform3x4 = stand_in;
     }
     for g in job.decodes.iter().map(|d| d.0) {
-        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
+        geometries.to_mut()[g].Anonymous.Triangles.IndexBuffer = stand_in;
     }
     for g in job.positions.iter().map(|p| p.0) {
-        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
+        geometries.to_mut()[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
     // Recording fills in GPU addresses but preserves the presence of each
@@ -4112,9 +4156,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let info = query_sizes(ready, &inputs, &geometries);
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -4590,13 +4632,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         tables.push((k, InstanceTable { out, gpu, addresses, live }));
     }
     // The builds.
-    let mut descs = Vec::new();
+    let mut descs = Vec::with_capacity(jobs.len());
     // The distinct destination resources of `descs`, for scoped UAV barriers
     // around the builds (several builds may share one block resource).
     let mut build_resources: Vec<ID3D12Resource> = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
-    let mut build_memory = Vec::new();
+    let mut build_memory = Vec::with_capacity(jobs.len());
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
@@ -5831,7 +5873,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
 const INSTANCES: &str = r"
-cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
+cbuffer C : register(b0) { uint count; uint entries; uint bias; uint indexMask; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
@@ -5839,6 +5881,42 @@ RWByteAddressBuffer misses : register(u1);
 ByteAddressBuffer copies : register(t2);
 RWByteAddressBuffer arrayb : register(u2);
 bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
+uint lookupBLAS(uint2 key, out uint4 entry) {
+    uint row = entries;
+    entry = uint4(0u, 0u, 0u, 0u);
+    bool fallback = true;
+    if (indexMask != 0u) {
+        uint x = key.x ^ (key.y * 0x9e3779b9u);
+        x = (x ^ (x >> 16u)) * 0x7feb352du;
+        x = (x ^ (x >> 15u)) * 0x846ca68bu;
+        x ^= x >> 16u;
+        [loop] for (uint p = 0u; p < 8u; ++p) {
+            uint slot = copies.Load(4u * (entries + ((x + p) & indexMask)));
+            [branch] if (slot == 0u) {
+                fallback = false;
+                break;
+            }
+            uint4 candidate = table.Load4(16u * (slot - 1u));
+            if (all(candidate.xy == key)) {
+                entry = candidate;
+                row = slot - 1u;
+                fallback = false;
+                break;
+            }
+        }
+    }
+    [branch] if (fallback) {
+        uint lo = 0u;
+        uint hi = entries;
+        while (lo < hi) {
+            uint mid = (lo + hi) / 2u;
+            if (before(table.Load2(16u * mid), key)) lo = mid + 1u; else hi = mid;
+        }
+        row = lo;
+        [branch] if (row < entries) entry = table.Load4(16u * row);
+    }
+    return row;
+}
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint i = id.x;
@@ -5853,21 +5931,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint2 blas = d3.zw;
     uint copy = 4294967295u;
     if (blas.x != 0u || blas.y != 0u) {
-        uint lo = 0u;
-        uint hi = entries;
-        while (lo < hi) {
-            uint mid = (lo + hi) / 2u;
-            if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
-        }
-        bool found = false;
-        uint2 found_gpu = uint2(0u, 0u);
-        if (lo < entries) {
-            uint4 entry = table.Load4(16u * lo);
-            found = entry.x == blas.x && entry.y == blas.y;
-            found_gpu = entry.zw;
-        }
+        uint4 entry;
+        uint lo = lookupBLAS(blas, entry);
+        bool found = lo < entries && all(entry.xy == blas);
         if (found) {
-            d3.zw = found_gpu;
+            d3.zw = entry.zw;
             copy = copies.Load(4u * lo);
         } else {
             d3.x &= 0x00FFFFFFu;
@@ -7475,6 +7543,26 @@ mod triangles_shader_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn multi_size_keys_preserve_order_addresses_flags_and_limits() {
+        let mut a = D3D12_RAYTRACING_GEOMETRY_DESC::default();
+        a.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+        a.Anonymous.Triangles.VertexBuffer.StartAddress = 64;
+        let mut b = a;
+        b.Anonymous.Triangles.VertexBuffer.StartAddress = 128;
+        let pair = [a, b];
+        let mut inputs = host_inputs(false, 0, 2, &pair, 0);
+        let key = multi_size_key(1, &inputs, &pair).unwrap();
+        assert_ne!(key, multi_size_key(1, &inputs, &[b, a]).unwrap());
+        assert_ne!(key, multi_size_key(2, &inputs, &pair).unwrap());
+        b.Anonymous.Triangles.VertexBuffer.StrideInBytes = 12;
+        assert_ne!(key, multi_size_key(1, &inputs, &[a, b]).unwrap());
+        inputs.Flags.0 ^= 1;
+        assert_ne!(key, multi_size_key(1, &inputs, &pair).unwrap());
+        let large = [a; MULTI_GEOMETRIES + 1];
+        assert!(multi_size_key(1, &host_inputs(false, 0, 0, &large, 0), &large).is_none());
     }
 
     #[test]

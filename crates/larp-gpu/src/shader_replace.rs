@@ -1234,10 +1234,167 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+
+/// Exact translated pairs from the local offline probe. No filename alone
+/// authorizes changing a binding contract. Only the two pixel programs have
+/// a second variant whose table stores the shift in bits 28 and 29.
+const PACKED_19ACD330DACC8F32: &[u8] = include_bytes!("../../../profiles/boost/packed/19acd330dacc8f32.dxil");
+const PACKED_FB93CB23CBE58DC0: &[u8] = include_bytes!("../../../profiles/boost/packed/fb93cb23cbe58dc0.dxil");
+
+// Program hash, translated DXIL BLAKE3, replacement DXIL BLAKE3, optional packed variant.
+// Keep full digests so changing either side disables the fast path.
+#[rustfmt::skip]
+const LOCAL_PAIRS: &[(&str, &str, &str, &[u8])] = &[
+    ("11f05e25425baf60",
+     "184c41ed51c40b40b5109263e1283925b875d60b374abaccf740dd2f82065472",
+     "bac3be0001dbc0e9428dc5127a733bffd92da540dd1fb685d6d0c5eaa73683fb", &[]),
+    ("19acd330dacc8f32",
+     "5b6fe3a7df5e15f7dd8bfe6c8727ac814d79558506d38b90e510beed70563eb9",
+     "d338ceddf05da79445586c33a5f9ea9a518ca303fdaaeac437ea7cfae2ce2fd5", PACKED_19ACD330DACC8F32),
+    ("1cd9bc634417a981",
+     "217cfb799309f6e2970b738741b1a9cbaabfda8d53158c64e5f92b368d2d9795",
+     "c173623930cd1b06a2f647ba5f5d96419aa8b99aee48fa228aeb611debea8795", &[]),
+    ("271a87c54ac648a5",
+     "870f7abcd22ab247bd98788b22a05d552c4cbc59bea9be72c276325c487cfbf3",
+     "1ca7e1f9f0f51a4960c1085ca8ce5031a5a99a4582a17a1511658b6ab8f218b7", &[]),
+    ("2af15279e972b948",
+     "9df0c198c6869f8a5f2191275074977bc91c086a426ca1e88a52f366830a8721",
+     "8552aa224cf43939cbcfb06284d8be1911a7edb109ac8d4f030666cbfb7fbb1d", &[]),
+    ("2fdaf6ae28f14b0a",
+     "e34ab60b07c36c4596f4c93dbc5289eb24924e912f95a7d179a3af1d4ebc4199",
+     "3055c67e528f23e0cceab0847e082e97d8b308d3184c1584a542377bd7d42113", &[]),
+    ("2fe078146e7045ff",
+     "b67776f47c6fb308a0f03188ccc4a7825b314451849bdd2e703c6d84809c2c2c",
+     "8474099505fbc2437ebb6aed5f7063a8f4593ea81445626b6ee960eae778da46", &[]),
+    ("3711fdad456538a1",
+     "ab33bcc136a870841dbbc794d1aa62df2ba97dfc33214cae6b509a7356c03c1b",
+     "63a4ba03f3b8a6d41f83e5dbeb1900520c7714cb4bb5ddf88b17621c0c10574b", &[]),
+    ("3b8e20bfbc47af72",
+     "f41db6fb9cf5a30dcf544014dab55397ee73c01a3e2bff029d76448a05202e3b",
+     "169ab3fed077ad68905374f99f77e677d6623f031d36757bae5f73cacaeb26b5", &[]),
+    ("3f1c61d954b46f31",
+     "1ad336eed053e6e68a3ee8ccaaec96ff68133c38e8b614d87ae5c0d92a5b8cf2",
+     "85682d0ecccabfdc3e65a7c13b39aaecc18df1351d1961278b8b20b77c48d395", &[]),
+    ("4479187af47f2660",
+     "25de22d474553fd8dfd323a0b5bdf8bbbabd09d4f2d92bf5c0f6d744fd5e528c",
+     "0f22be784cc2eda31b0af67fe0cf7d973b2e2c0c69e9f5411016650e0a17082d", &[]),
+    ("47ec43235084505f",
+     "f7035b2ec3411eafc860cb18b25d0ad61426f4761684f95f025d258f4c0fdddf",
+     "83718e0421bbc64ab05e1d7d47770fdb4b6e999e4f6d2ec789769dafb78c91d4", &[]),
+    ("4b3d2c8f7a15e7a1",
+     "0db5d7231f8ec5e779d70ef1f9d0f0b0fb10ca0852326b9cd17e2f4c6f0f18cf",
+     "e5a6e3de9a344c763d6556c3eb5b045a55a0fc008ffda9cf8658316dcb8de79f", &[]),
+    ("4cde906781d9b043",
+     "5c523729af97f3204b2428c6b374f26025b74fbadb31acb639225c04d5411b20",
+     "4a18f096c288d4e1975769506cc70f1af03071bde5454592e1bd4f035ab2b4a8", &[]),
+    ("573d1857e903fab5",
+     "e1f73dceca4375bd44616680724467fb31bc5ff243026db163cc15edf8af47bf",
+     "c415e7562981e6f41a28760caf8c50a6d3824b81157dc8729451fb6b81123fbf", &[]),
+    ("5a51983c7d66607b",
+     "6e8594cf33d982164502c97669efd345b60df6468e42e682f82bbd0c147c0505",
+     "988e4ce18cbc1ca9ce5175a1b124d0d40d36e6a3f62565d01b68ddfe691d3d1f", &[]),
+    ("60aa3af524b8e3d4",
+     "69f60100a3e221897de454ffd3af97a277057a021bbbb089ee5dcd35b3984250",
+     "25983d404082ef866f0f948f3b37417047ad144eee0aa60e82cfe6eccd4421da", &[]),
+    ("6318f669e4f17d65",
+     "7c547bb7e40692a470835f4e661dde94f78160d46aa977eee97c153adb835e66",
+     "b9e22136029fc390fb55ad998f741093a6a7a0559002a300be3898cce2a6db4f", &[]),
+    ("6578e6455aa7bedc",
+     "8c04f997c87d43b5bf30b61182bf9ce733b404179df4c73e3011073e52384256",
+     "af91273a46f857979809ca389084bceb2d51c2761d50d5495902088d3d9a5a5e", &[]),
+    ("6590393ed93ff071",
+     "cad5627cd376b75cc88dc846b1a4edac33e915208081caa4c885e4d9512c9a08",
+     "1a55d35bb26814e0b998bf5d0f5370682dbcaa6711a4de09699199b97fc3be35", &[]),
+    ("71883e40620a567a",
+     "3f4bf1409529a294f02860b8808a8c2446eb6e3b13b61bdce2bd8e7caf6112ac",
+     "712891975d3ffd5b3ec6953127c1021a1b5c80e37ebc327f0a1a908115953d72", &[]),
+    ("7bdefdfde461f6e3",
+     "7382f929d7835b48cf6a8b78047e5a10e4a52b6c896c34f0709a1cf0db292ff6",
+     "dae721e4af7e907c4a7408efa09fc33b912d991897c413c8b2157f0726c18eac", &[]),
+    ("7bdefdfde461f6e3",
+     "36c0c46a84f1fcfb884a3f01f96e5625ed35b3f65a2eba7517faa7f99952caed",
+     "dae721e4af7e907c4a7408efa09fc33b912d991897c413c8b2157f0726c18eac", &[]),
+    ("8866d7d19733564c",
+     "a6c24dc2406597ab7c072df1f517d9128c0003edbeb465bcd003a331aba33746",
+     "7d042639ae302ee59c1d94b06cf233d9d535af7e7beafae21cb9a8de76a26fd8", &[]),
+    ("8bbcbda6008eaa37",
+     "804622250cd5b7888242874e69f3d00356a79521ad587e00d374cec4a4e529f9",
+     "72dcc8d35e283928430527d64717e078588769b93e0863809a0e846fd9d6f512", &[]),
+    ("915ed81ea580a276",
+     "dcc0895dbce792bbcd6bc606a9c315dcdca68c405cacb291286c1034ed318686",
+     "8d5e741d801cf565f0ea2028496100ea378a92d203b09cd4d4e43ed15ef8ceea", &[]),
+    ("939cfeb940ab3530",
+     "247cfd6237e87e7b12d21a19d3fcfdb4fe8e91be9b406e238c613411d627df46",
+     "923e5f0ffd8a7c4bbf5013c83579990a125aa3f30041b4791b5fb40dc075d06b", &[]),
+    ("9a326171ff144fc9",
+     "36d63d78f4280acfffcf2f17b84f236b0c2ffa9b7fe906b425c1a14a1dd319d7",
+     "0b4c1e1177a35a482a9e895432a819f0963a691559b0ce18c7a20812b8356067", &[]),
+    ("a0f0a3c97bd2074d",
+     "bac9aba125b4a3e429a5e2df33193693dcaecc31d6b39346ee8117601c5e57f9",
+     "dc3086e88512cb03c8e137e76c92b11ea384be312d869c6e4441a432ca090c2a", &[]),
+    ("a53a7977fe762268",
+     "5b462cf1b3617b9e9188ad15ed2d8d05b585ad090170a1bfcc74530fc967e3ae",
+     "3b5120b0932723d57878f983010bc28e968bdb5d0686fc87b96859407e26cd3b", &[]),
+    ("a53a7977fe762268",
+     "5b462cf1b3617b9e9188ad15ed2d8d05b585ad090170a1bfcc74530fc967e3ae",
+     "08433a1d83db990996043dd55b44f4a2cf7393a2980662dc2bbdf167feab05b6", &[]),
+    ("a6e15c9b7799fbf5",
+     "e34ab60b07c36c4596f4c93dbc5289eb24924e912f95a7d179a3af1d4ebc4199",
+     "3055c67e528f23e0cceab0847e082e97d8b308d3184c1584a542377bd7d42113", &[]),
+    ("a9a0b814cd938ec0",
+     "4fe5d7d20567813be26aded929fac6d916ca8a86a14bb2ad92a0532b5dbab0b2",
+     "a48d5b06346a162ca5a81d38df98f0eb323a3fd3539fc921886cd27a84b70365", &[]),
+    ("b0e293b1b8fa5a77",
+     "c1fbcf6aa784f9d50a9e659e23c4b290a790b69fbf5fbe60d6366ae26b4dd291",
+     "69d89ae5c3eb1f8bf30e849ec16b1c100ff545b5a172beb2363d7b229b240ca0", &[]),
+    ("b37565055f2f7d3b",
+     "15d1cdbb1cbe99a0b07793e9acfa35589d8b727c415be20a5eb4802774f02872",
+     "f6c6b375d3e0176d2343feb112c81c1a181cfe637df7dda041627df64bbd67cb", &[]),
+    ("c5d4ff74b695d1f2",
+     "2eb6120e4970476a1f4ffc6dd6727666dc8c8e77026dbf9aa163ba72ed95e60f",
+     "a66a5c2506b908fa77c6604ec56ad36e5fb2fc91c29db8b178af0028dbd3e34c", &[]),
+    ("c9443dc523f51e29",
+     "67d777e0941c07f443d29f2120bd7a593fd9b774928e942427a73199b8794104",
+     "3bd9e363d31a726398ed9855f284d5eb251cca2a88fd604dcaadaffe58fffc7e", &[]),
+    ("d20282109da0cc14",
+     "25de22d474553fd8dfd323a0b5bdf8bbbabd09d4f2d92bf5c0f6d744fd5e528c",
+     "0f22be784cc2eda31b0af67fe0cf7d973b2e2c0c69e9f5411016650e0a17082d", &[]),
+    ("d4f7cbbbf181e452",
+     "8a0133c3180dd87da2bf397e4ccf4d5afe0c5d7787ebdf3dde1b67928b73bf23",
+     "4808ae5276468c927271d3fcf36288e14ccb59911aea77a2662b76adde5faa5a", &[]),
+    ("e5e9af2bbd2c006a",
+     "65305af4d7c5ff061e21e770d4e07a7f25c9ea261eb7a8bf13562811eea7802c",
+     "25bc85fba93d1636e2b3fd335fa6f1bac8286413697af7ee68eef5cb55bb4926", &[]),
+    ("fb93cb23cbe58dc0",
+     "972f47ba19055f53f378328067e3980ae7b48101c126e66f7b30f2231fb837d4",
+     "754a45798a1ff494c839cb4873d5368795931e6798b767766df8ca99d2435647", PACKED_FB93CB23CBE58DC0),
+];
+
+fn local_pair(hash: &str, before: &[u8], after: &[u8]) -> Option<&'static [u8]> {
+    let first = LOCAL_PAIRS.partition_point(|entry| entry.0 < hash);
+    if LOCAL_PAIRS.get(first)?.0 != hash {
+        return None;
+    }
+    let input = blake3::hash(before).to_hex();
+    let output = blake3::hash(after).to_hex();
+    LOCAL_PAIRS[first..].iter().take_while(|entry| entry.0 == hash)
+        .find(|entry| entry.1 == input.as_str() && entry.2 == output.as_str())
+        .map(|entry| entry.3)
+}
+
+pub(crate) fn packed_tables(code: &[u8]) -> bool {
+    code == PACKED_19ACD330DACC8F32 || code == PACKED_FB93CB23CBE58DC0
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    apply_with_layout(hash, stage, host, &mut false)
+}
+
+pub(crate) fn apply_with_layout(hash: &str, stage: &str, host: &mut HostShader, retained: &mut bool) -> Option<&'static Path> {
+    *retained = false;
     let file = file(hash, stage)?;
     let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
@@ -1360,6 +1517,15 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             interface(&with)
         );
         return None;
+    }
+    if file.views.is_empty() && !file.heap && file.interface.is_none()
+        && let Some(packed) = local_pair(hash, &host.dxil, &file.bytes)
+    {
+        *retained = true;
+        host.dxil = if packed.is_empty() { file.bytes.clone() } else { packed.to_vec() };
+        REPLACED.fetch_add(1, Relaxed);
+        tracing::info!(hash, packed = !packed.is_empty(), "local DXIL: retained translated view layout");
+        return Some(&file.path);
     }
     *host = with;
     host.dxil = file.bytes.clone();
@@ -1578,6 +1744,21 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn boost_pairs_are_sorted_and_fail_closed() {
+        assert!(super::LOCAL_PAIRS.windows(2).all(|p| p[0].0 <= p[1].0));
+        for &(id, input, output, packed) in super::LOCAL_PAIRS {
+            assert_eq!(id.len(), 16);
+            assert!(blake3::Hash::from_hex(input).is_ok());
+            assert!(blake3::Hash::from_hex(output).is_ok());
+            assert!(super::local_pair(id, b"wrong translation", b"wrong replacement").is_none());
+            if !packed.is_empty() {
+                assert!(super::packed_tables(packed));
+            }
+        }
+        assert!(!super::packed_tables(b""));
+    }
+
     use super::{File, ReplacementHash, Replacements, SHADOW, key, needs_shadow_od, retired};
     use std::sync::OnceLock;
 

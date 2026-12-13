@@ -561,6 +561,17 @@ fn settle_resting(
     }
 }
 
+// Split a page interval at word boundaries. Never shift a u64 by 64.
+fn page_masks(page: u32, pages: u32) -> impl Iterator<Item = (usize, u64)> {
+    let start = page as usize;
+    let end = start + pages as usize;
+    (start / 64..end.div_ceil(64)).map(move |w| {
+        let lo = start.saturating_sub(w * 64);
+        let hi = (end - w * 64).min(64);
+        (w, (u64::MAX << lo) & (u64::MAX >> (64 - hi)))
+    })
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -602,13 +613,18 @@ impl State {
     ) {
         let limit = if crate::heaps::low_ram() { 0 } else { keep_pages() };
         if limit > 0 && *kept + pages <= limit {
-            for p in page..page + pages {
-                let (w, b) = ((p / 64) as usize, p % 64);
-                if let Some(word) = kept_bits.get_mut(w)
-                    && *word & (1 << b) == 0
-                {
-                    *word |= 1 << b;
-                    *kept += 1;
+            if pages == 1 {
+                if let Some(word) = kept_bits.get_mut((page / 64) as usize) {
+                    let mask = 1u64 << (page % 64);
+                    *kept += u32::from(*word & mask == 0);
+                    *word |= mask;
+                }
+                return;
+            }
+            for (w, mask) in page_masks(page, pages) {
+                if let Some(word) = kept_bits.get_mut(w) {
+                    *kept += (mask & !*word).count_ones();
+                    *word |= mask;
                 }
             }
             return;
@@ -645,12 +661,14 @@ impl State {
     }
 
     fn all_kept(&self, page: u32, pages: u32) -> bool {
+        if pages == 1 {
+            return self.kept_bits.get((page / 64) as usize).is_some_and(|word| word & (1u64 << (page % 64)) != 0);
+        }
         if self.kept < pages {
             return false;
         }
-        for p in page..page + pages {
-            let (w, b) = ((p / 64) as usize, p % 64);
-            if self.kept_bits.get(w).is_none_or(|word| *word & (1 << b) == 0) {
+        for (w, mask) in page_masks(page, pages) {
+            if self.kept_bits.get(w).is_none_or(|word| *word & mask != mask) {
                 return false;
             }
         }
@@ -661,17 +679,22 @@ impl State {
         if self.kept == 0 {
             return 0;
         }
+        if pages == 1 {
+            let Some(word) = self.kept_bits.get_mut((page / 64) as usize) else { return 0 };
+            let mask = 1u64 << (page % 64);
+            let taken = u32::from(*word & mask != 0);
+            self.kept -= taken;
+            *word &= !mask;
+            return taken;
+        }
         let mut taken = 0u32;
-        for p in page..page + pages {
-            let (w, b) = ((p / 64) as usize, p % 64);
-            if let Some(word) = self.kept_bits.get_mut(w)
-                && *word & (1 << b) != 0
-            {
-                *word &= !(1 << b);
-                self.kept -= 1;
-                taken += 1;
+        for (w, mask) in page_masks(page, pages) {
+            if let Some(word) = self.kept_bits.get_mut(w) {
+                taken += (*word & mask).count_ones();
+                *word &= !mask;
             }
         }
+        self.kept -= taken;
         taken
     }
 

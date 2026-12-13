@@ -68,6 +68,40 @@ const TITLE: [Words; 27] = [
 /// own shader cache.
 const GENERATION: u32 = 1;
 
+// Keep the original NVIDIA slots stable. Pre-create each additional AF
+// variant once, in title order, before any worker assembles a root signature.
+fn catalog_for(level: u32) -> Vec<Words> {
+    let mut list = TITLE.to_vec();
+    for mut w in TITLE {
+        (w[0], w[5]) = crate::aniso::policy(level, w[0], w[5], f32::from_bits(w[8]), f32::from_bits(w[9]));
+        if !list.contains(&w) {
+            list.push(w);
+        }
+    }
+    list
+}
+
+fn catalog() -> &'static [Words] {
+    static LIST: OnceLock<Vec<Words>> = OnceLock::new();
+    LIST.get_or_init(|| catalog_for(crate::aniso::level()))
+}
+
+pub(crate) fn effective(input: &[StaticSampler]) -> std::borrow::Cow<'_, [StaticSampler]> {
+    let mut out = std::borrow::Cow::Borrowed(input);
+    if input.is_empty() || crate::aniso::level() == 0 {
+        return out;
+    }
+    for (i, s) in input.iter().enumerate() {
+        let pair = crate::aniso::policy(crate::aniso::level(), s.filter, s.max_anisotropy, s.min_lod, s.max_lod);
+        if pair != (s.filter, s.max_anisotropy) {
+            let d = &mut out.to_mut()[i];
+            (d.filter, d.max_anisotropy) = pair;
+            crate::aniso::adjusted_static();
+        }
+    }
+    out
+}
+
 /// The samplers made, by place, and their root signatures: kept, so that the
 /// driver keeps the places.
 struct Made {
@@ -87,8 +121,8 @@ pub(crate) fn prime(device: &ID3D12Device) {
     if crate::host::on_wine() || !nvidia(device) {
         return;
     }
-    let mut roots = Vec::with_capacity(TITLE.len());
-    for w in &TITLE {
+    let mut roots = Vec::with_capacity(catalog().len());
+    for w in catalog() {
         match root_with(device, w) {
             Ok(root) => roots.push(root),
             Err(e) => {
@@ -99,7 +133,7 @@ pub(crate) fn prime(device: &ID3D12Device) {
         }
     }
     tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+    let _ = MADE.set(Mutex::new(Made { samplers: catalog().to_vec(), _roots: roots }));
 }
 
 /// What the name of a blob takes besides its root signature: the places of
@@ -149,7 +183,7 @@ pub(crate) fn identity() -> &'static [u8] {
         return b"unordered";
     };
     let made = made.lock().unwrap_or_else(|e| e.into_inner());
-    if made.samplers.starts_with(&TITLE) {
+    if made.samplers.starts_with(catalog()) {
         b"title places"
     } else {
         b"this run's places"
@@ -171,7 +205,7 @@ fn places_in(
             made.push(w);
             made.len() - 1
         });
-        places.push((place as u32, (TITLE.get(place) != Some(&w)).then(&run)));
+        places.push((place as u32, (catalog().get(place) != Some(&w)).then(&run)));
     }
     encode(&places)
 }
@@ -182,6 +216,10 @@ fn encode(places: &[(u32, Option<u128>)]) -> Vec<u8> {
     }
     let mut name = b"sampler places".to_vec();
     name.extend(GENERATION.to_le_bytes());
+    if crate::aniso::level() != 0 {
+        name.extend(b"AF");
+        name.extend(crate::aniso::level().to_le_bytes());
+    }
     for &(place, run) in places {
         name.extend(place.to_le_bytes());
         if let Some(run) = run {
@@ -268,6 +306,27 @@ mod tests {
     }
 
     #[test]
+    fn aniso_catalog_preserves_slots_and_covers_effective_descriptors() {
+        assert_eq!(catalog_for(0), TITLE);
+        for n in [4, 8, 16] {
+            let list = catalog_for(n);
+            assert!(list.starts_with(&TITLE));
+            assert_eq!(list.iter().collect::<std::collections::HashSet<_>>().len(), list.len());
+        }
+        let input = TITLE.map(|w| sampler(&w));
+        let result = effective(&input);
+        for (src, dst) in input.iter().zip(result.iter()) {
+            assert!(catalog().contains(&words(dst)));
+            let mut expected = *src;
+            if crate::aniso::level() != 0 && matches!(src.filter, 0x15 | 0x55) {
+                expected.filter = 0x55;
+                expected.max_anisotropy = crate::aniso::level();
+            }
+            assert_eq!(*dst, expected);
+        }
+    }
+
+    #[test]
     fn the_titles_samplers_are_distinct() {
         let distinct: std::collections::HashSet<_> = TITLE.iter().collect();
         assert_eq!(distinct.len(), TITLE.len());
@@ -281,6 +340,10 @@ mod tests {
         let tag = |places: &[u32]| {
             let mut bytes = b"sampler places".to_vec();
             bytes.extend(GENERATION.to_le_bytes());
+            if crate::aniso::level() != 0 {
+                bytes.extend(b"AF");
+                bytes.extend(crate::aniso::level().to_le_bytes());
+            }
             places.iter().for_each(|p| bytes.extend(p.to_le_bytes()));
             bytes
         };

@@ -34,6 +34,14 @@ struct Shard {
     data: HashMap<Key, (Arc<Vec<u8>>, bool)>,
 }
 
+// Keep the usual single eviction allocation-free. A large record can
+// displace several smaller records in the same shard.
+#[derive(Default)]
+struct Evicted {
+    first: Option<Arc<Vec<u8>>>,
+    more: Vec<Arc<Vec<u8>>>,
+}
+
 impl Shard {
     fn get(&mut self, key: &Key) -> Option<Arc<Vec<u8>>> {
         let (value, used) = self.data.get_mut(key)?;
@@ -43,28 +51,32 @@ impl Shard {
 
     // Second chance for frequently zoomed assets. A scan of unrelated world
     // data should evict cold entries first. One order entry per live key.
-    fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize) {
+    fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize) -> Evicted {
+        let mut retired = Evicted::default();
         let cost = value.capacity();
         if cost > budget || self.data.contains_key(&key) {
-            return;
+            return retired;
         }
         while self.used + cost > budget || self.order.len() >= MAX_ENTRIES {
             let Some(old) = self.order.pop_front() else {
-                return;
+                return retired;
             };
-            if let Some((_, referenced)) = self.data.get_mut(&old)
-                && std::mem::take(referenced)
-            {
-                self.order.push_back(old);
-                continue;
-            }
-            if let Some((old, _)) = self.data.remove(&old) {
-                self.used -= old.capacity();
+            if let std::collections::hash_map::Entry::Occupied(mut entry) = self.data.entry(old) {
+                if std::mem::take(&mut entry.get_mut().1) {
+                    self.order.push_back(old);
+                    continue;
+                }
+                let (bytes, _) = entry.remove();
+                self.used -= bytes.capacity();
+                if let Some(previous) = retired.first.replace(bytes) {
+                    retired.more.push(previous);
+                }
             }
         }
         self.order.push_back(key);
         self.used += cost;
         self.data.insert(key, (value, false));
+        retired
     }
 }
 
@@ -229,10 +241,12 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>,
         data.truncate(n);
 
         let decoded = Arc::new(data);
-        bucket
+        let retired = bucket
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, decoded.clone(), limit);
+        // Release potentially multi-MiB allocations after unlocking the shard.
+        drop(retired);
         Ok(Entry::Decoded(decoded))
     })())
 }
@@ -594,6 +608,22 @@ pub(super) mod tests {
             size: 8,
         }
     }
+    #[test]
+    fn evicted_storage_outlives_the_shard_lock() {
+        let cache = Mutex::new(Shard::default());
+        let mut weak = Vec::new();
+        for i in 0..3 {
+            let bytes = Arc::new(vec![i as u8; 8]);
+            weak.push(Arc::downgrade(&bytes));
+            cache.lock().unwrap().insert(key(i), bytes, 24);
+        }
+        let retired = cache.lock().unwrap().insert(key(4), Arc::new(vec![4; 24]), 24);
+        assert_eq!(cache.try_lock().unwrap().data.len(), 1);
+        assert!(weak.iter().all(|w| w.upgrade().is_some()));
+        drop(retired);
+        assert!(weak.iter().all(|w| w.upgrade().is_none()));
+    }
+
     #[test]
     fn clock_keeps_hot_entries_and_active_copies_survive_eviction() {
         let mut cache = Shard::default();

@@ -1589,11 +1589,30 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 /// actual prefix read on error, never the size of the allocated buffer.
 #[inline]
 fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
+    read_with_retry(out, offset, |buf, at| file.seek_read(buf, at), || {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    })
+}
+
+#[inline]
+fn read_with_retry(
+    out: &mut [u8],
+    offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    mut pause: impl FnMut(),
+) -> Result<(), (usize, HRESULT)> {
     let mut done = 0;
+    let mut retried = false;
     while done < out.len() {
-        match file.seek_read(&mut out[done..], offset + done as u64) {
+        match read(&mut out[done..], offset + done as u64) {
             Ok(0) => return Err((done, END_OF_FILE)),
             Ok(n) => done += n,
+            // ERROR_NO_SYSTEM_RESOURCES and ERROR_NOT_ENOUGH_QUOTA can be
+            // transient during concurrent reads. Bound the wait per request.
+            Err(error) if !retried && matches!(error.raw_os_error(), Some(1450 | 1816)) => {
+                retried = true;
+                pause();
+            }
             Err(error) => return Err((done, from_win32(&error))),
         }
     }
@@ -1717,6 +1736,32 @@ mod queue_tests {
         assert_eq!(full, [0xA5; 4]);
         zero_rest(&mut full, 9);
         assert_eq!(full, [0xA5; 4]);
+    }
+
+    #[test]
+    fn resource_retry_resumes_at_the_first_unread_byte_and_is_bounded() {
+        let mut bytes = [0; 4];
+        let mut calls = 0;
+        let mut sleeps = 0;
+        let result = read_with_retry(&mut bytes, 42, |buf, at| {
+            calls += 1;
+            assert_eq!(at, if calls == 1 { 42 } else { 44 });
+            if calls == 2 {
+                return Err(std::io::Error::from_raw_os_error(1450));
+            }
+            buf[..2].fill(calls);
+            Ok(2)
+        }, || sleeps += 1);
+        assert_eq!(result, Ok(()));
+        assert_eq!(bytes, [1, 1, 3, 3]);
+        assert_eq!(sleeps, 1);
+        for (code, expected) in [(1816, 1), (1450, 1), (5, 0)] {
+            let mut pauses = 0;
+            let error = || std::io::Error::from_raw_os_error(code);
+            let result = read_with_retry(&mut bytes, 0, |_, _| Err(error()), || pauses += 1);
+            assert_eq!(result, Err((0, from_win32(&error()))));
+            assert_eq!(pauses, expected);
+        }
     }
 
     #[test]

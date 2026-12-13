@@ -422,11 +422,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                         risIdx = (int)probeIdx;
                     }
 
-                    uint  minSlot = 0u;
-                    float minW    = topWeight.x;
-                    if (topWeight.y < minW) { minSlot = 1u; minW = topWeight.y; }
-                    if (topWeight.z < minW) { minSlot = 2u; minW = topWeight.z; }
-                    if (topWeight.w < minW) { minSlot = 3u; minW = topWeight.w; }
+                    // Independent pair minima. Ties must keep the lowest slot.
+                    float leftMin = min(topWeight.x, topWeight.y);
+                    float rightMin = min(topWeight.z, topWeight.w);
+                    float minW = min(leftMin, rightMin);
+                    uint minSlot = select(rightMin < leftMin,
+                        select(topWeight.w < topWeight.z, 3u, 2u),
+                        select(topWeight.y < topWeight.x, 1u, 0u));
 
                     float key = exp2(log2(u) / w);
                     if (key > minW)
@@ -509,33 +511,30 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float  shWSum     = 0.0f;
     float3 fallbackSh = 0.0f;
 
+    // Each positive insertion fills the first empty slot before replacing
+    // a live entry. Rotate instead of dynamically selecting eight scalars.
+    int4 shIds = topIdx;
+    float4 shWeights = topWeight;
     [loop]
     for (uint k = 0u; k < 5u; ++k)
     {
-        bool isFallback = (k == 4u);
-        int pid = select(k == 0u, topIdx.x,
-                  select(k == 1u, topIdx.y,
-                  select(k == 2u, topIdx.z,
-                  select(k == 3u, topIdx.w, selectedProbe))));
-        float pw = select(k == 0u, topWeight.x,
-                   select(k == 1u, topWeight.y,
-                   select(k == 2u, topWeight.z,
-                   select(k == 3u, topWeight.w, 0.0f))));
-        bool active = select(isFallback, shWSum == 0.0f, (pw > 0.0f) & (pid != -1));
-        if (active)
+        bool isFallback = (k == 4u) || (shWeights.x == 0.0f);
+        if (isFallback && shWSum > 0.0f) break;
+        int pid = select(isFallback, selectedProbe, shIds.x);
+        if (isFallback || pid != -1)
         {
             float3 rgb = eval_probe_sh(shBase, pid, shB);
             if (isFallback)
             {
                 fallbackSh = rgb;
+                break;
             }
-            else
-            {
-                float3 comp = select(rgb > 1.0f, sqrt(rgb), rgb);
-                shAcc  = mad(comp, pw, shAcc);
-                shWSum += pw;
-            }
+            float3 comp = select(rgb > 1.0f, sqrt(rgb), rgb);
+            shAcc = mad(comp, shWeights.x, shAcc);
+            shWSum += shWeights.x;
         }
+        shIds = shIds.yzwx;
+        shWeights = shWeights.yzwx;
     }
 
     float2 expCur = asfloat(expBuf.Load2(srv_bias(3u)));
@@ -701,11 +700,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float2 uv0 = mad(8.0f * clamp(octUV * res0, 0.5f, res0 - 0.5f), 1.0f / res0, tileXY) * invAtlasSize;
             float3 s0rgb = probeAtlasTex.SampleLevel(s0, uv0, mip0).xyz;
 
-            float res1 = (float)(8u >> ((uint)mip1 & 31u));
-            float2 uv1 = mad(8.0f * clamp(octUV * res1, 0.5f, res1 - 0.5f), 1.0f / res1, tileXY) * invAtlasSize;
-            float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
-
-            float3 specRGB = lerp(s0rgb, s1rgb, mipFrac);
+            // The clamped ends of the mip range need only one atlas sample.
+            float3 specRGB = s0rgb;
+            [branch] if (mipFrac != 0.0f)
+            {
+                float res1 = res0 * 0.5f;
+                float2 uv1 = mad(8.0f * clamp(octUV * res1, 0.5f, res1 - 0.5f), 1.0f / res1, tileXY) * invAtlasSize;
+                float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
+                specRGB = lerp(s0rgb, s1rgb, mipFrac);
+            }
             if (sp == 0u)
             {
                 float x     = min(10.0f, 0.0199999996f * linearZ);

@@ -716,9 +716,9 @@ pub(crate) struct State {
     fed_held: (u64, usize),
     /// `HostList::id` for which `kept_ptrs`, `noted_pipelines`, and `kept_unk` apply (`larpcity/larp#4234`).
     kept_list: u64,
-    /// Raw COM pointers already kept on `kept_list`.
+    /// Root signatures already kept on `kept_list`.
     kept_ptrs: crate::host::FastSet<usize>,
-    /// PSO raw pointers whose name has already been recorded on `kept_list`.
+    /// PSOs whose name and COM hold were recorded together on `kept_list`.
     noted_pipelines: crate::host::FastSet<usize>,
     /// Buffered free-threaded `IUnknown` holds flushed via `HostList::keep_batch`.
     kept_unk: Vec<KeptUnk>,
@@ -3860,11 +3860,22 @@ impl State {
         }
     }
 
+    // Both sets live until the list changes, including across flush_kept.
+    // A PSO's first name and first hold share a single membership test.
+    #[inline]
+    fn first_binding(&mut self, list_id: u64, id: usize, pipeline: bool) -> bool {
+        if self.kept_list != list_id {
+            self.kept_list = list_id;
+            self.kept_ptrs.clear();
+            self.noted_pipelines.clear();
+            self.kept_unk.clear();
+        }
+        if pipeline { self.noted_pipelines.insert(id) } else { self.kept_ptrs.insert(id) }
+    }
+
     #[inline]
     fn keep_unk(&mut self, list: &HostList, id: usize, unk: Option<&windows::core::IUnknown>) {
-        if self.kept_ptrs.insert(id)
-            && let Some(unk) = unk
-        {
+        if let Some(unk) = unk {
             if self.kept_list == list.id() {
                 self.kept_unk.push(KeptUnk(id, unk.clone()));
             } else {
@@ -4912,26 +4923,15 @@ impl State {
             }
             self.host_roots[usize::from(compute)] = root;
             self.sent.begin(compute);
-            let list_id = list.id();
-            if self.kept_list != list_id {
-                self.kept_list = list_id;
-                self.kept_ptrs.clear();
-                self.noted_pipelines.clear();
-                self.kept_unk.clear();
-            }
             // Root signatures shared by consecutive PSOs are already held.
-            self.keep_unk(list, root, p.root_unk.as_ref());
+            if self.first_binding(list.id(), root, false) {
+                self.keep_unk(list, root, p.root_unk.as_ref());
+            }
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
             let list_id = list.id();
-            if self.kept_list != list_id {
-                self.kept_list = list_id;
-                self.kept_ptrs.clear();
-                self.noted_pipelines.clear();
-                self.kept_unk.clear();
-            }
             // SAFETY: an open list and a live pipeline.
             let set_pipeline = || unsafe { l.SetPipelineState(&p.pso) };
             if let Some(trace) = &p.bind_trace {
@@ -4957,11 +4957,11 @@ impl State {
                 set_pipeline();
             }
             self.host_pipeline = p.pso.as_raw() as usize;
-            if self.noted_pipelines.insert(self.host_pipeline) {
+            if self.first_binding(list_id, self.host_pipeline, true) {
                 list.used_pipeline(&p.name);
+                // The title may release the pipeline before it submits the list.
+                self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
             }
-            // The title may release the pipeline before it submits the list.
-            self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
         }
         // Hoist per-draw invariant view-heap and live-serial setup once across
         // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
@@ -5759,6 +5759,7 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        let skip_echo = crate::cardzones::skip_echo();
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -8254,7 +8255,7 @@ impl State {
                 self.own_cache_list = list_id;
                 self.own_table_cache.clear();
             }
-            let single_table_stage = plan.tables.len() == 1;
+            let single_table_stage = !plan.packed_tables && plan.tables.len() == 1;
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
             let persistent = matches!(described, Described::Persistent(_));
             // The diagnostic check reads constant records as well. Use the
@@ -8506,6 +8507,21 @@ impl State {
         if lone {
             words.push(host.title_null());
             starts.push(Placed { slot: 0, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
+        }
+        // Never mutate a standing list or its cached offsets. The descriptor
+        // slots have been acquired for this live list. Snapshot their biases
+        // into a private span, including any per-stage substitutions above.
+        if plan.packed_tables {
+            for p in starts.iter_mut() {
+                if let Source::Table(at) = p.source {
+                    let start = words.len();
+                    words.extend_from_slice(&self.built_ref(compute, at).words[..p.len]);
+                    p.source = Source::Own(start);
+                }
+            }
+            host.pack_view_words(words);
+            static REPORTED: std::sync::Once = std::sync::Once::new();
+            REPORTED.call_once(|| tracing::info!("packed view table bound at draw"));
         }
         // The stage's own lists, together.
         if !words.is_empty() {

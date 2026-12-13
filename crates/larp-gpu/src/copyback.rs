@@ -261,7 +261,15 @@ pub(crate) fn behind<'a>(
         to.extend(there);
         from.extend(back);
     }
-    tail.mark("layer: copies back behind the lists");
+    // Standalone tails have room for one timed region. Keep mixed batches
+    // distinct without adding timestamps or splitting the command list.
+    tail.mark(if kept.is_empty() {
+        "layer: buffer readback"
+    } else if buffer_copies.is_empty() {
+        "layer: texture readback"
+    } else {
+        "layer: mixed readback"
+    });
     let list = tail.list();
     // The textures are live (the runs and the work hold them).
     crate::barriers::record_textures(list, &to);

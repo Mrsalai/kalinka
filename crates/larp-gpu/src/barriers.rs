@@ -945,27 +945,29 @@ fn dedup_globals(kept: &mut Vec<Global>) {
 /// either step. When it is off, only the exact-duplicate removal and
 /// `FULL` collapse below run.
 fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
-    if merge_enabled && kept.len() > 1 {
-        if kept.contains(&FULL) {
-            // `FULL` covers every non-split entry; split halves keep
-            // their pairing beside it.
-            let splits: Vec<Global> = kept.iter().copied().filter(|&g| has_split(g)).collect();
-            kept.clear();
-            kept.push(FULL);
-            kept.extend(splits);
-            return;
-        }
+    if kept.len() <= 1 {
+        return;
+    }
+    if kept.contains(&FULL) {
+        // Keep every split half, even with merging disabled.
+        let mut seen = false;
+        kept.retain(|&g| has_split(g) || (g == FULL && !std::mem::replace(&mut seen, true)));
+        return;
+    }
+    if merge_enabled {
         // 1. Merge entries with identical sync masks when neither uses
         //    `NO_ACCESS` and the combined access pair still satisfies
         //    `Global::global_takes()`.
-        let mut merged: Vec<Global> = Vec::with_capacity(kept.len());
-        for &g in kept.iter() {
+        let mut write = 0;
+        for read in 0..kept.len() {
+            let g = kept[read];
             if has_split(g) {
-                merged.push(g);
+                kept[write] = g;
+                write += 1;
                 continue;
             }
             let mut combined = false;
-            for prev in &mut merged {
+            for prev in &mut kept[..write] {
                 if has_split(*prev) {
                     continue;
                 }
@@ -982,9 +984,11 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
                 }
             }
             if !combined {
-                merged.push(g);
+                kept[write] = g;
+                write += 1;
             }
         }
+        kept.truncate(write);
         // 2. Drop entries covered on both sync and both access slots by
         //    another entry in the same call (mutually equivalent entries keep
         //    the earliest). Split entries are neither dropped nor coverers.
@@ -997,30 +1001,22 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
         kept.clear();
         for (i, &g) in merged.iter().enumerate() {
             let covered = !has_split(g)
-                && merged.iter().enumerate().any(|(j, &other)| {
+                && kept.iter().enumerate().any(|(j, &other)| {
                     i != j
                         && !has_split(other)
                         && covers(other, g)
                         && !(i < j && covers(g, other))
                 });
-            if !covered {
-                kept.push(g);
+            if covered {
+                kept.remove(i);
             }
         }
-        return;
-    }
-    if kept.len() <= 1 {
-        return;
-    }
-    if kept.contains(&FULL) {
-        kept.clear();
-        kept.push(FULL);
         return;
     }
     let mut write = 0;
     for read in 0..kept.len() {
         let g = kept[read];
-        if !kept[..write].contains(&g) {
+        if has_split(g) || !kept[..write].contains(&g) {
             kept[write] = g;
             write += 1;
         }
@@ -2471,6 +2467,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn coverage_preserves_common_and_equivalent_scopes() {
+        assert!(!access_covers(ACCESS_SHADER_RESOURCE, ACCESS_COMMON));
+        let g = Global { sync: [SYNC_DRAW; 2], access: [ACCESS_SHADER_RESOURCE; 2] };
+        let mut v = vec![g, Global { sync: [SYNC_DRAW | SYNC_PIXEL_SHADING; 2], ..g }];
+        dedup_globals_with(&mut v, true);
+        assert_eq!(v, vec![g]);
+        let split = Global { sync: [SYNC_SPLIT, SYNC_COPY], ..g };
+        for merge in [false, true] {
+            let mut v = vec![FULL, split, split, FULL];
+            dedup_globals_with(&mut v, merge);
+            assert_eq!(v, vec![FULL, split, split]);
+        }
+    }
+
+    #[test]
+    fn compute_dedup_only_removes_identical_or_empty_dependencies() {
+        let g = Global { sync: [SYNC_PIXEL_SHADING; 2], access: [ACCESS_SHADER_RESOURCE; 2] };
+        let c = Global { sync: [SYNC_COMPUTE_SHADING; 2], ..g };
+        let empty = Global { sync: [SYNC_DEPTH_STENCIL; 2], access: [ACCESS_DEPTH_STENCIL_WRITE; 2] };
+        let half = Global { sync: [SYNC_NONE, SYNC_COPY], access: [ACCESS_NO_ACCESS, ACCESS_COPY_SOURCE] };
+        let split = Global { sync: [SYNC_SPLIT, SYNC_COPY], access: [ACCESS_NO_ACCESS, ACCESS_COPY_SOURCE] };
+        let src = [g, c, empty, half, split, split];
+        assert_eq!(compute_globals(&src, true), vec![c, half, split, split]);
+        assert_eq!(compute_globals(&src, false).len(), src.len());
     }
 
     #[test]

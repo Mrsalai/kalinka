@@ -1164,6 +1164,14 @@ pub fn destination(at: usize, len: usize) -> Destination {
 /// start to end), joined with those it meets or touches: the bytes it adds
 /// to those covered, and whether it meets bytes already landed.
 fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
+    // Sequential arrivals extend the final range in place, without a
+    // temporary Vec or removing and reinserting a tree node.
+    if let Some(mut tail) = landed.last_entry()
+        && *tail.key() <= from && from <= *tail.get() {
+        let old_end = *tail.get();
+        *tail.get_mut() = old_end.max(to);
+        return (to.saturating_sub(old_end), from < old_end && *tail.key() < to);
+    }
     let joined: Vec<(usize, usize)> =
         landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
     let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);

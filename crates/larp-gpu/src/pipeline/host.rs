@@ -652,6 +652,7 @@ pub(crate) fn table_srv_range_flags(
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
+    pub(crate) packed_tables: bool,
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
@@ -779,6 +780,8 @@ impl Plan {
             })
             .collect();
         Plan {
+            packed_tables: t.replaced && t.dxil.lock().unwrap_or_else(|e| e.into_inner())
+                .as_deref().is_some_and(crate::shader_replace::packed_tables),
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),

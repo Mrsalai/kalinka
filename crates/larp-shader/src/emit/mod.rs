@@ -258,6 +258,8 @@ pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {
 ///   4096 coalescing contiguous raw SRV loads (`WIDE`) and Wave32 cooperative
 ///   interval scan loop rewriting.
 ///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
+///   16384 remove dead lanes and merge matching reads after mask narrowing.
+///   32768 fuse repeated raw SRV reads on identical branches (opt in).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

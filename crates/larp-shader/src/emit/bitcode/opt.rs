@@ -95,9 +95,14 @@ pub const WIDE: u32 = 4096;
 /// Reuse raw SRV loads across blocks dominated by the original load, while
 /// every path preserves its memory.
 pub const DOM_LOADS: u32 = 8192;
+/// Reuse raw loads which become identical after dropping unused lanes.
+pub const LATE_READS: u32 = 16384;
+/// Fuse repeated raw SRV lookups on matching branches.
+pub const FUSE_READS: u32 = 32768;
+mod fusion;
 /// The passes over the module.
 pub const MODULE: u32 =
-    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS;
+    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS | LATE_READS | FUSE_READS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -10791,7 +10796,8 @@ impl Module {
     /// floor came back wrong on RTX 50 cards (drivers 610.x), and the
     /// auto-exposure ran away to white in 21:9 cutscenes, where the black
     /// bars leave the floor as the only lower bound (PR #142 by @nuntax).
-    fn narrow_raw_loads(&mut self) {
+    fn narrow_raw_loads(&mut self) -> bool {
+        let mut changed = false;
         let reached = self.reached();
         // Bitmask of extracted lanes 0..=3; `0xFF` means a non-extract or status (lane 4) use.
         let mut used_lanes = vec![0u8; self.insts.len()];
@@ -10845,10 +10851,12 @@ impl Module {
                     let new_mask = self.i8(((1u32 << (max_lane + 1)) - 1) as u8);
                     if let Op::Call(_, ref mut mut_args) = self.insts[id as usize].op {
                         mut_args[4] = new_mask;
+                        changed = true;
                     }
                 }
             }
         }
+        changed
     }
 
     fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
@@ -19060,6 +19068,35 @@ mod pr3145_tests {
         // Original had 7 selects; collapsing + factoring leaves only 2 selects:
         // `select(c3 & c2 & c1, false, select(d, x, y))`!
         assert_eq!(select_count, 2, "7 nested duplicated selects should collapse to 2");
+    }
+
+    #[test]
+    fn late_reads_only_reuses_live_matching_loads_without_intervening_writes() {
+        for (late, write, expected) in [(0, false, 2), (LATE_READS, false, 1), (LATE_READS, true, 2)] {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(3);
+            let undef = s.m.undef(s.t.i32);
+            let align = s.m.i32(4);
+            let at = s.m.i32(32);
+            let wide = s.m.i8(15);
+            let single = s.m.i8(1);
+            let ptr = s.m.global("out", s.t.f32, 3);
+            let a = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, at, undef, wide, align]);
+            let x = s.m.extract(b, a, 0);
+            s.m.extract(b, a, 3);
+            if write {
+                s.m.store(b, ptr, x);
+            }
+            let c = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, at, undef, single, align]);
+            let y = s.m.extract(b, c, 0);
+            s.m.store(b, ptr, x);
+            s.m.store(b, ptr, y);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(DEAD | LOADS | REUSE | late);
+            let count = s.m.blocks[b].body.iter().filter(|&&id| s.m.raw_read_args(V::Inst(id)).is_some()).count();
+            assert_eq!(count, expected, "late={late}, write={write}");
+        }
     }
 
     #[test]
