@@ -30,6 +30,7 @@ pub struct Definition {
 pub fn definitions() -> Vec<Definition> {
     SETTINGS
         .iter()
+        .filter(|def| !def.ini_only())
         .map(|def| Definition {
             key: def.key,
             label: def.label,
@@ -76,7 +77,7 @@ fn parse(text: &str) -> Values {
     {
         if let Some(def) = SETTINGS
             .iter()
-            .find(|def| !def.at_launch() && def.key == key)
+            .find(|def| !def.at_launch() && !def.ini_only() && def.key == key)
             && let Some(value) = parse_value(def, value)
         {
             if value == DEFAULT {
@@ -127,7 +128,7 @@ fn comment_only(line: &str) -> Option<String> {
 }
 
 fn rewrite(text: &str, changes: &Values) -> Result<String> {
-    let defs: HashMap<_, _> = SETTINGS.iter().map(|def| (def.key, def)).collect();
+    let defs: HashMap<_, _> = SETTINGS.iter().filter(|def| !def.ini_only()).map(|def| (def.key, def)).collect();
     for (key, value) in changes {
         let def = defs
             .get(key.as_str())
@@ -263,6 +264,34 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_person_fov_has_a_distinct_default_and_preserves_camera_mode() {
+        let key = "first_person_fov";
+        let def = definitions().into_iter().find(|d| d.key == key).unwrap();
+        assert_eq!(def.choices, (70..=120).map(|v| v.to_string()).collect::<Vec<_>>());
+        let change = |value: &str| Values::from([(key.into(), value.into())]);
+        let text = "[picture]\nfirst_person = off\n";
+        for value in ["70", "91", "120"] {
+            let saved = rewrite(text, &change(value)).unwrap();
+            assert_eq!(parse(&saved)[key], value);
+            assert_eq!(parse(&saved)["first_person"], "off");
+            assert!(!parse(&rewrite(&saved, &change("default")).unwrap()).contains_key(key));
+        }
+        for invalid in ["69", "121", "90.5", "NaN"] {
+            assert!(rewrite(text, &change(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn ini_only_warp_is_preserved_but_unavailable_to_the_launcher() {
+        let text = "[picture]\nframe_warp = on ; local experiment\n";
+        assert!(definitions().iter().all(|d| d.key != "frame_warp"));
+        assert!(!parse(text).contains_key("frame_warp"));
+        let changes = Values::from([("reflex".into(), "on".into())]);
+        assert!(rewrite(text, &changes).unwrap().contains("frame_warp = on ; local experiment"));
+        assert!(rewrite(text, &Values::from([("frame_warp".into(), "on".into())])).is_err());
+    }
 
     #[test]
     fn upscaler_mode_native_loads_by_text_and_number() {

@@ -30,10 +30,26 @@ $api = "https://git.gtahub.st/api/v1/repos/$Owner/$Repo"
 $root = Split-Path -Parent $PSScriptRoot
 
 $zip = Join-Path $Dist 'vodka-win64.zip'
+$setup = Join-Path $Dist 'VODKA-Setup.exe'
 $sums = Join-Path $Dist 'SHA256SUMS.txt'
 foreach ($f in $zip, $sums) { if (-not (Test-Path -LiteralPath $f)) { throw "Missing $f" } }
+$sumsText = Get-Content -LiteralPath $sums -Raw
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
-if ((Get-Content -LiteralPath $sums -Raw) -notmatch [regex]::Escape($hash)) { throw "SHA256SUMS.txt does not list $hash" }
+if ($sumsText -notmatch [regex]::Escape($hash)) { throw "SHA256SUMS.txt does not list $hash" }
+$assets = @($zip, $sums)
+if (Test-Path -LiteralPath $setup) {
+    $setupHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLower()
+    if ($sumsText -notmatch [regex]::Escape($setupHash)) { throw "SHA256SUMS.txt does not list $setupHash for VODKA-Setup.exe" }
+    $assets = @($zip, $setup, $sums)
+}
+
+# Validate the source release before making any change on the mirror.
+$ghJson = gh release view $Tag -R skuza-oss/vodka --json tagName,name,body
+if ($LASTEXITCODE -ne 0 -or -not $ghJson) {
+    throw "Could not read the GitHub release $Tag (gh exit $LASTEXITCODE)."
+}
+$gh = ($ghJson -join [Environment]::NewLine) | ConvertFrom-Json
+if ($gh.tagName -cne $Tag) { throw "Expected GitHub release $Tag." }
 
 # Code and tags. The token goes in a header for this one command only.
 # git reports progress on stderr, which Windows PowerShell 5.1 would turn into an error.
@@ -43,17 +59,20 @@ $pushed = $LASTEXITCODE
 $ErrorActionPreference = 'Stop'
 if ($pushed -ne 0) { throw "git push failed ($pushed)" }
 
-# Title and notes from the GitHub release.
-$gh = gh release view $Tag -R skuza-oss/vodka --json name,body | ConvertFrom-Json
-
 $release = $null
 try { $release = Invoke-RestMethod -Headers $headers "$api/releases/tags/$Tag" } catch { }
 if (-not $release) {
-    $payload = @{ tag_name = $Tag; name = $gh.name; body = $gh.body; draft = $false; prerelease = $false } | ConvertTo-Json
+    $payload = @{
+        tag_name = $Tag
+        name = if ($gh.name) { $gh.name } else { $Tag }
+        body = [string]$gh.body
+        draft = $false
+        prerelease = $false
+    } | ConvertTo-Json
     $release = Invoke-RestMethod -Method Post -Headers $headers -ContentType 'application/json; charset=utf-8' `
         -Body ([Text.Encoding]::UTF8.GetBytes($payload)) "$api/releases"
 }
-foreach ($f in $zip, $sums) {
+foreach ($f in $assets) {
     $name = Split-Path -Leaf $f
     $old = $release.assets | Where-Object name -EQ $name
     if ($old) { Invoke-RestMethod -Method Delete -Headers $headers "$api/releases/$($release.id)/assets/$($old.id)" | Out-Null }

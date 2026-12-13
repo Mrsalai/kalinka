@@ -469,3 +469,29 @@ Yaw right in aircraft when KeyboardDriving=1 (default E; Delete disables).	گر�
 {0}%  PC {1}%	{0}٪ · کل سیستم {1}٪
 {0}%  {1} MB/frame	{0}٪ · {1} مگابایت/فریم
 {0}: taken at the title's next present.	{0} از فریم بعدی اعمال می‌شود.
+First-person FOV	میدان دید اول‌شخص
+Base horizontal field of view at 16:9. Zoom still works.	میدان دید افقی پایه در نسبت 16:9. بزرگ‌نمایی همچنان کار می‌کند.
+Performance overlay size	اندازهٔ نمایش عملکرد
+Resize the F9 performance overlay and its text. Large sizes shrink to fit the screen.	اندازهٔ نمایش عملکرد F9 و متن آن را تغییر می‌دهد. اندازه‌های بزرگ برای جا شدن در صفحه کوچک می‌شوند.
+Game default	پیش‌فرض بازی
+Game Default (TAAU)	پیش‌فرض بازی (TAAU)
+{0} deg	{0} درجه
+[Reset]	[بازنشانی]
+Left/Right adjust   Down reset   A/Enter save   B/Esc cancel	چپ/راست تنظیم   پایین بازنشانی   A/Enter ذخیره   B/Esc لغو
+Could not save settings.ini. Check file access and try again.	ذخیرهٔ settings.ini ممکن نشد. دسترسی فایل را بررسی و دوباره تلاش کنید.
+written to {0}	نوشته شد در {0}
+frame warp	تغییر فریم
+no latewarp DLL	فایل latewarp DLL موجود نیست
+calibrating	در حال تنظیم
+Reflex 2 ready	Reflex 2 آماده
+input age	عمر ورودی
+warp gpu	پردازش تغییر فریم
+DXGI budget	سهم DXGI
+XeSS frame generation is unavailable. Enable it at startup with libxess_fg.dll and libxell.dll installed.	تولید فریم XeSS در دسترس نیست. فایل‌های libxess_fg.dll و libxell.dll را نصب کنید و هنگام شروع آن را فعال کنید.
+DLSS: taken at the title's next present.	DLSS: در نمایش فریم بعدی بازی اعمال می‌شود.
+DLSS {0}x configured, waiting for samples.	DLSS روی {0} برابر تنظیم شده و در انتظار نمونه‌هاست.
+DLSS {0}x configured, recent average {1}x.	DLSS روی {0} برابر تنظیم شده؛ میانگین اخیر {1} برابر است.
+ {0}x requested, cap {1}x.	 درخواست {0} برابر، سقف {1} برابر.
+used {0}  target {1} GB	مصرف {0}  هدف {1} GB
+used {0} GB	مصرف {0} GB
+W/S gas/brake or throttle, Shift/Ctrl lean or pitch, Space handbrake/boat jump, Q/E yaw, G gear. F5 toggles.	W/S گاز و ترمز، Shift/Ctrl خم‌شدن یا شیب، Space ترمز دستی یا پرش قایق، Q/E چرخش و G چرخ فرود. تغییر با F5.
