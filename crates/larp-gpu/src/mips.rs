@@ -1093,11 +1093,15 @@ pub fn destination(at: usize, len: usize) -> Destination {
     })
 }
 
-/// Adds `[from, to)` to `landed` (a buffer's pieces landed: disjoint ranges,
-/// start to end), joined with those it meets or touches: the bytes it adds
-/// to those covered, and whether it meets bytes already landed.
-fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
-    let joined: Vec<(usize, usize)> =
+/// Counts the new bytes of `[from, to)` and whether any had already landed.
+/// Track partial requests as disjoint ranges, joining those that touch.
+/// A first request covering the buffer retires it immediately, so it needs
+/// no tree node. A full request after a partial one still checks overlap.
+fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize, size: usize) -> (usize, bool) {
+    if from == 0 && to == size && landed.is_empty() {
+        return (size, false);
+    }
+    let joined: smallvec::SmallVec<[(usize, usize); 2]> =
         landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
     let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
     for (s, e) in joined {
@@ -1151,7 +1155,7 @@ pub fn landed(into: Destination, ok: bool) {
             });
             return None;
         }
-        let (added, twice) = cover(&mut b.landed, from, from + len);
+        let (added, twice) = cover(&mut b.landed, from, from + len, size);
         b.covered += added;
         b.failed |= !ok;
         if twice {
@@ -1830,6 +1834,17 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
     }
 }
 
+/// Only diagnostics report the byte count of the retained subresources.
+/// The GPU copies themselves need just the two indices. Avoid a D3D12
+/// GetCopyableFootprints call per destination while completing a change.
+fn card_copy_bytes(copies: &[(u32, u32)], mut bytes_at: impl FnMut(u32) -> u64) -> u64 {
+    if cfg!(feature = "diagnostics") {
+        copies.iter().map(|&(_, to)| bytes_at(to)).sum()
+    } else {
+        0
+    }
+}
+
 /// The change `c` of `handle` is complete: the levels it keeps are copied on
 /// the card from the texture the handle shows into its own, which the
 /// handle shows from now on, and the drain makes the slots showing the
@@ -1877,20 +1892,19 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     let mut whole = missing == 0;
     let mut hashes = c.hashes;
     let mut ops = Vec::new();
-    let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
+    let kept: smallvec::SmallVec<[u32; 16]> =
+        (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
     if !kept.is_empty() {
         match &r.shown {
             Some((_, old_shape, old)) => {
                 whole &= r.shown_whole;
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
-                let mut bytes = 0;
                 for &level in &kept {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
                                 subresources.push((from, to));
-                                bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
                                 if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
                                     hashes.insert((level, slice), h);
                                 }
@@ -1904,6 +1918,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                     premise(PLACE, || format!("handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"));
                 }
                 add(CARD_COPIES, subresources.len() as u64);
+                let bytes = card_copy_bytes(&subresources, |to| footprint(hosted.desc(), to).map_or(0, |f| f.3));
                 add(CARD_BYTES, bytes);
                 if !subresources.is_empty() {
                     ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
@@ -3688,6 +3703,49 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod row_tests {
     use super::*;
+
+    #[test]
+    fn a_single_whole_request_completes_without_tracking_a_range() {
+        let mut landed = BTreeMap::new();
+        assert_eq!(cover(&mut landed, 0, 64, 64), (64, false));
+        assert!(landed.is_empty());
+
+        // A later full request must count an existing partial read once.
+        assert_eq!(cover(&mut landed, 16, 48, 64), (32, false));
+        assert_eq!(cover(&mut landed, 0, 64, 64), (32, true));
+        assert_eq!(landed, BTreeMap::from([(0, 64)]));
+    }
+
+    #[test]
+    fn out_of_order_requests_count_only_new_bytes_across_many_ranges() {
+        let mut landed = BTreeMap::new();
+        for from in [32, 0, 16, 48] {
+            assert_eq!(cover(&mut landed, from, from + 8, 64), (8, false));
+        }
+        // Touch the first and last ranges and overlap both middle ones.
+        assert_eq!(cover(&mut landed, 8, 48, 64), (24, true));
+        assert_eq!(landed, BTreeMap::from([(0, 56)]));
+        assert_eq!(cover(&mut landed, 16, 32, 64), (0, true));
+        assert_eq!(cover(&mut landed, 56, 64, 64), (8, false));
+        assert_eq!(landed, BTreeMap::from([(0, 64)]));
+    }
+
+    #[test]
+    fn retained_mips_query_only_destination_footprints_in_diagnostics() {
+        let copies = [(0, 2), (6, 8), (1, 3), (7, 9)];
+        let mut queried = Vec::new();
+        let bytes = card_copy_bytes(&copies, |to| {
+            queried.push(to);
+            u64::from(to) * 256
+        });
+        if cfg!(feature = "diagnostics") {
+            assert_eq!(queried, [2, 8, 3, 9]);
+            assert_eq!(bytes, 22 * 256);
+        } else {
+            assert!(queried.is_empty());
+            assert_eq!(bytes, 0);
+        }
+    }
 
     #[test]
     fn an_object_invalidates_saved_bytes_even_after_release() {
