@@ -94,7 +94,7 @@ fn fog_tile_bounds() -> bool {
 
 /// The water resolve's code and its indirect dispatch must agree throughout
 /// the process, including when rebuilding a pipeline from a saved container.
-fn water_resolve_enabled() -> bool {
+pub fn water_resolve_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_WATER_RESOLVE").as_deref() == Ok("1"))
 }

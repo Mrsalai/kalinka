@@ -21,7 +21,7 @@
 //! checked on disk (`super::blobs::on_disk`), so a missing or deleted blob is
 //! made as before.
 //!
-//! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
+//! Both [`manifest_path`] variants use the same format beside the blobs: [`MAGIC`], the
 //! identity (32 bytes), then records of 32 bytes: the title pipeline's key
 //! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
 //! record is ignored; of two records of one key the later wins. It is written
@@ -44,6 +44,15 @@ use std::sync::{Mutex, OnceLock};
 use larp_shader::emit::Strips;
 
 const FILE: &str = "warm-manifest-v1.bin";
+const WATER_FILE: &str = "warm-manifest-v1-water.bin";
+
+/// Keep the default path and one alternate for the water shader. This lets
+/// a player compare the two without replacing the other variant's index on
+/// every launch. The full identity and blob checks still apply to both.
+fn manifest_path(dir: &Path, water: bool) -> PathBuf {
+    dir.join(if water { WATER_FILE } else { FILE })
+}
+
 const MAGIC: &[u8; 8] = b"VICMAN01";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
@@ -267,7 +276,8 @@ pub(crate) fn load() {
     };
     let began = std::time::Instant::now();
     let Some(identity) = identity_now(dir) else { return };
-    let path = dir.join(FILE);
+    let water = larp_shader::emit::water_resolve_enabled();
+    let path = manifest_path(dir, water);
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
@@ -288,12 +298,13 @@ pub(crate) fn load() {
     if count > 0 {
         tracing::info!(
             entries = count,
+            water,
             ?mode,
             ms,
             "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
         );
     } else {
-        tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+        tracing::info!(file = found, water, ?mode, ms, "pipeline warm manifest: no entries");
     }
 }
 
@@ -369,6 +380,12 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
     false
 }
 
+/// An existing blob can acquire a new title mapping without another blob
+/// write. Let the periodic writer checkpoint that case as well.
+pub(super) fn waiting() -> bool {
+    MANIFEST.get().is_some_and(|loaded| state(loaded).dirty)
+}
+
 /// Writes the manifest if it changed (`blobs::save_created`): the number of
 /// entries written, `None` without a manifest or a change. A failed write
 /// is tried again at the next save.
@@ -437,7 +454,7 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -821,11 +838,23 @@ mod tests {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
         let dir = std::env::temp_dir().join(format!("larp-manifest-test-{}-{nonce}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(FILE);
+        let path = manifest_path(&dir, false);
+        assert_eq!(path, dir.join(FILE));
         write_whole(&path, &bytes).unwrap();
         write_whole(&path, &twice).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), twice);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
+        let alternate = manifest_path(&dir, true);
+        let other = [8; IDENTITY];
+        let water = encode(&other, vec![(name(3), name(6))]);
+        write_whole(&alternate, &water).unwrap();
+        let read = |water| std::fs::read(manifest_path(&dir, water)).unwrap();
+        assert_eq!(decode(&read(true), &other).unwrap().get(&name(3)), Some(&name(6)));
+        assert_eq!(decode(&read(true), &identity), None);
+        assert_eq!(decode(&read(false), &identity).unwrap().get(&name(3)), Some(&name(9)));
+        write_whole(&path, &bytes).unwrap();
+        assert_eq!(read(true), water);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

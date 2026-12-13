@@ -102,7 +102,7 @@ mod bitcode;
 #[cfg(test)]
 mod widen_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, enable_shadow_lane_pairs, rules_for, water_resolve_for};
+pub use by_hash::{code_key, enable_shadow_lane_pairs, rules_for, water_resolve_enabled, water_resolve_for};
 pub mod sites;
 mod container;
 mod counted;
