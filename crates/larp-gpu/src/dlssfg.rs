@@ -342,6 +342,11 @@ fn asked() -> u32 {
     ASKED.load(Relaxed)
 }
 
+/// Startup buffer sizing precedes device capability probing.
+pub fn requested() -> bool {
+    asked() != 0 || crate::xefg::on()
+}
+
 /// The generator asked for, and the count asked for within what it offers.
 /// For XeSS, 0 (FSR's, which turns the layer's generation off): that is
 /// Intel's swap chain (`crate::xefg`), taken at startup, and the layer's
