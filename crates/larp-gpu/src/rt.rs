@@ -3035,13 +3035,41 @@ fn fast_trace_flags(top: bool, flags: u32) -> u32 {
     }
 }
 
-/// Whether a structure stays eligible for `COMPACT` copies after a build or in-place update.
-/// An in-place update's D3D12 call has `ALLOW_COMPACTION` stripped (no post-build query on an
-/// update, avoiding NVIDIA hangs), but the structure keeps the compactability and compacted
-/// size record of the full build it stands on: else the title's later compaction copy is
-/// refused as unflagged and, made as a full-size copy, larger than its range (#66).
+const PERFORM_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+
+/// A refit must use the source's compaction flag, even if the request changed it (#1160).
+/// Only opt in on identified AMD hardware. Keep the NVIDIA Xid 109 / CardWait workaround
+/// and the existing behavior on unrecognized adapters.
+fn build_flags(amd: bool, requested: u32, source: Option<(bool, bool, u32, u64)>, top: bool, geom_sig: u64) -> u32 {
+    if requested & PERFORM_UPDATE == 0 {
+        return requested;
+    }
+    match source.filter(|s| update_compatible(*s, top, requested, geom_sig)) {
+        Some((_, _, original, _)) if amd => original | PERFORM_UPDATE,
+        Some(_) => requested & !ALLOW_COMPACTION,
+        None => requested & !PERFORM_UPDATE,
+    }
+}
+
+/// As in size_job, query the full build to get UpdateScratchDataSizeInBytes.
+/// Only a refit that restored a different AMD build flag needs a new size.
+fn refit_prebuild(
+    amd: bool,
+    requested: u32,
+    mut inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+) -> Option<D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS> {
+    let flags = inputs.Flags.0 as u32;
+    if !amd || flags & PERFORM_UPDATE == 0 || (flags ^ requested) & ALLOW_COMPACTION == 0 {
+        return None;
+    }
+    inputs.Flags.0 &= !(PERFORM_UPDATE as i32);
+    Some(inputs)
+}
+
+/// Refits keep the full build's compacted size and eligibility (#66). A compacted
+/// copy retains its source flags for updates but cannot be compacted a second time.
 fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -> bool {
-    flags & ALLOW_COMPACTION != 0 || (updating && prev_compactable)
+    if updating { prev_compactable } else { flags & ALLOW_COMPACTION != 0 }
 }
 
 // Tequila v0.2.0 (vaststudios, VODKA #669). Only a full build can emit a compacted size.
@@ -3051,7 +3079,7 @@ fn compaction_buffer<T>(
     flags: u32,
     allocate: impl FnOnce() -> Option<T>,
 ) -> Option<&T> {
-    if flags & ALLOW_COMPACTION == 0 {
+    if flags & (ALLOW_COMPACTION | PERFORM_UPDATE) != ALLOW_COMPACTION {
         return None;
     }
     post.get_or_init(allocate).as_ref()
@@ -3059,17 +3087,59 @@ fn compaction_buffer<T>(
 
 #[cfg(test)]
 mod compaction_tests {
-    use super::{ALLOW_COMPACTION, compactable_after_build, compaction_buffer};
+    use super::{
+        ALLOW_COMPACTION, PERFORM_UPDATE, build_flags, compactable_after_build, compaction_buffer,
+        host_inputs, refit_prebuild,
+    };
+
+    #[test]
+    fn amd_refits_keep_the_original_flag_and_resize_only_when_it_changed() {
+        for top in [false, true] {
+            for original in [0x05, 0x05 | ALLOW_COMPACTION] {
+                let source = Some((top, true, original, 42));
+                for requested in [0x05, 0x05 | ALLOW_COMPACTION] {
+                    let request = requested | PERFORM_UPDATE;
+                    let flags = build_flags(true, request, source, top, 42);
+                    assert_eq!(flags, original | PERFORM_UPDATE);
+                    let inputs = host_inputs(top, flags, 0, &[], 0);
+                    let sizing = refit_prebuild(true, request, inputs).map(|i| i.Flags);
+                    let full = host_inputs(top, original, 0, &[], 0);
+                    assert_eq!(sizing, (original != requested).then_some(full.Flags));
+
+                    // NVIDIA and unknown adapters still strip the bit without a new query.
+                    let legacy = build_flags(false, request, source, top, 42);
+                    assert_eq!(legacy, request & !ALLOW_COMPACTION);
+                    assert!(refit_prebuild(false, request, host_inputs(top, legacy, 0, &[], 0)).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incompatible_refits_rebuild_with_the_requested_flags() {
+        let full = 0x05 | ALLOW_COMPACTION;
+        for source in [None, Some((false, true, 0x09, 42)), Some((false, true, 0x05, 43))] {
+            for amd in [false, true] {
+                let flags = build_flags(amd, full | PERFORM_UPDATE, source, false, 42);
+                assert_eq!(flags, full);
+                assert_eq!(build_flags(amd, full, source, false, 42), full);
+                let post = std::cell::OnceCell::new();
+                assert_eq!(compaction_buffer(&post, flags, || Some(1)), Some(&1));
+            }
+        }
+    }
 
     #[test]
     fn refits_skip_compaction_storage_and_full_builds_share_it() {
         let post = std::cell::OnceCell::new();
-        let flags = ALLOW_COMPACTION | 0x20;
+        let flags = ALLOW_COMPACTION | PERFORM_UPDATE;
         assert_eq!(compaction_buffer(&post, flags & !ALLOW_COMPACTION, || panic!()), None);
+        assert_eq!(compaction_buffer(&post, flags, || panic!()), None);
         assert!(post.get().is_none());
         // Incompatible refit promoted to a full build.
-        assert_eq!(compaction_buffer(&post, flags & !0x20, || Some(42)), Some(&42));
+        assert_eq!(compaction_buffer(&post, flags & !PERFORM_UPDATE, || Some(42)), Some(&42));
         assert_eq!(compaction_buffer(&post, 0, || panic!()), None);
+        assert_eq!(compaction_buffer(&post, flags, || panic!()), None);
         assert_eq!(compaction_buffer(&post, ALLOW_COMPACTION, || panic!()), Some(&42));
     }
 
@@ -3087,6 +3157,9 @@ mod compaction_tests {
         // An in-place update's D3D12 flags have ALLOW_COMPACTION stripped, but the structure
         // stays as compactable as the full build it stands on (#66: C_COMPACT_UNFLAGGED).
         assert!(compactable_after_build(0, true, true));
+        // A compacted copy still carries the original build flags through
+        // updates, but must never become eligible for a second compaction.
+        assert!(!compactable_after_build(ALLOW_COMPACTION, true, false));
         // An update of a structure that was never compactable stays not compactable.
         assert!(!compactable_after_build(0, true, false));
         // A fresh full build without the flag is not compactable, whatever stood there before.
@@ -3664,6 +3737,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // An incompatible refit can revert to a full build, so count the original
     // flags for capacity but allocate only after resolving the effective flags.
     let max_slots = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
+    let amd = larp_shader::emit::host_is_amd();
     let post = std::cell::OnceCell::new();
     let mut slots = 0u32;
     // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
@@ -3699,27 +3773,25 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     s.geom_sig,
                 )
             });
-            let mut flags = job.flags;
             let geom_sig = geom_signature(job.top, job.count, &job.geometries);
-            let update = flags & 0x20 != 0;
-            if update
-                && !mapped
-                    .as_ref()
-                    .is_some_and(|s| update_compatible((s.0, s.1, s.6, s.7), job.top, flags, geom_sig))
-            {
+            let source = mapped.as_ref().map(|s| (s.0, s.1, s.6, s.7));
+            let flags = build_flags(amd, job.flags, source, job.top, geom_sig);
+            let updating = flags & PERFORM_UPDATE != 0;
+            if !updating && job.flags & PERFORM_UPDATE != 0 {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
-                flags &= !0x20;
-            }
-            let updating = flags & 0x20 != 0;
-            if updating {
-                // In-place AS updates must not re-flag ALLOW_COMPACTION or emit post-build
-                // compacted-size queries on NVIDIA, avoiding Xid 109 / CardWait hangs on
-                // updated/compacted BLASes.
-                flags &= !ALLOW_COMPACTION;
             }
             let instance_descs = instances.map_or(0, |t| t.0);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
-            let info = job.info;
+            let mut info = job.info;
+            if let Some(full) = refit_prebuild(amd, job.flags, inputs) {
+                // SAFETY: the same live geometry descriptions as the build below.
+                // D3D12 checks address presence but does not read GPU memory.
+                unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&full, &mut info) };
+                if info.ResultDataMaxSizeInBytes == 0 {
+                    map().as_mut().and_then(|m| gone(m, job.dest));
+                    continue;
+                }
+            }
             // Keep the driver allocation outside the structure map's write lock.
             let post_for_job = compaction_buffer(&post, flags, || post_build(max_slots));
             // (buffer, address, the structure's range of a slab) it is built into. One the
@@ -3747,7 +3819,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 gone(m, job.dest);
                 continue;
             };
-            if updating && !m.get(&job.dest).is_some_and(|s| s.gpu == gpu && s.top == job.top && s.updatable) {
+            // The AMD flags came from an earlier map snapshot, before the driver calls.
+            if updating && !m.get(&job.dest).is_some_and(|s| {
+                s.gpu == gpu && s.top == job.top && s.updatable
+                    && (!amd || (s.build_flags == flags & !PERFORM_UPDATE && s.geom_sig == geom_sig))
+            }) {
                 gone(m, job.dest);
                 continue;
             }
@@ -3864,7 +3940,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     span,
                     top: job.top,
                     updatable: flags & 0x1 != 0,
-                    build_flags: flags & !0x20,
+                    build_flags: flags & !PERFORM_UPDATE,
                     geom_sig,
                     holds,
                     range,
@@ -5978,8 +6054,8 @@ pub(crate) fn report(frames: f64) {
 /// updated in place with `PERFORM_UPDATE` (`flags` and `geom_sig`; larp #5464).
 #[inline]
 fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, geom_sig: u64) -> bool {
-    // Preserve compatibility with the in-place ALLOW_COMPACTION strip below (`flags &= !ALLOW_COMPACTION`).
-    let mask = !(0x20 | ALLOW_COMPACTION);
+    // build_flags resolves the compaction bit from the source and adapter.
+    let mask = !(PERFORM_UPDATE | ALLOW_COMPACTION);
     existing.0 == top && existing.1 && (existing.2 & mask) == (flags & mask) && existing.3 == geom_sig
 }
 
