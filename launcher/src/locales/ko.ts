@@ -1,6 +1,8 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Aircraft Bumper Yaw": "항공기 범퍼 요 조작",
+  "Use LB/RB for yaw while piloting with an Xbox-compatible pad. Hold A first for normal bumper actions. Requires Native PC Actions.": "Xbox 호환 패드로 조종할 때 LB/RB로 기수를 돌립니다. 기존 범퍼 동작을 쓰려면 A를 먼저 누른 채 범퍼를 누르세요. 네이티브 PC 동작이 필요합니다.",
   "Aircraft Roll Left": "항공기 왼쪽 롤",
   "Aircraft Roll Right": "항공기 오른쪽 롤",
   "Aircraft Fire Override": "항공기 발사 별도 지정",

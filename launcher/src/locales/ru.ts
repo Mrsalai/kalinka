@@ -1,5 +1,7 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Aircraft Bumper Yaw": "Рыскание бамперами",
+  "Use LB/RB for yaw while piloting with an Xbox-compatible pad. Hold A first for normal bumper actions. Requires Native PC Actions.": "Используйте LB/RB для рыскания при пилотировании с Xbox-совместимого геймпада. Чтобы вызвать обычные действия бамперов, сначала удерживайте A. Требуются нативные действия ПК.",
   "Aircraft Roll Left": "Крен влево",
   "Aircraft Roll Right": "Крен вправо",
   "Aircraft Fire Override": "Отдельная стрельба в полёте",

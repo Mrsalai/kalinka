@@ -1,4 +1,6 @@
 export default {
+  "Aircraft Bumper Yaw": "Imbardata con i dorsali",
+  "Use LB/RB for yaw while piloting with an Xbox-compatible pad. Hold A first for normal bumper actions. Requires Native PC Actions.": "Usa LB/RB per l’imbardata con un controller compatibile con Xbox mentre piloti. Tieni prima premuto A per usare le funzioni normali dei dorsali. Richiede le azioni PC native.",
   "Aircraft Roll Left": "Rollio a sinistra",
   "Aircraft Roll Right": "Rollio a destra",
   "Aircraft Fire Override": "Fuoco aereo separato",

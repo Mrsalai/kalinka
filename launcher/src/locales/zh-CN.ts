@@ -1,5 +1,7 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Aircraft Bumper Yaw": "肩键控制飞行器偏航",
+  "Use LB/RB for yaw while piloting with an Xbox-compatible pad. Hold A first for normal bumper actions. Requires Native PC Actions.": "使用兼容 Xbox 的手柄驾驶飞行器时，按 LB/RB 控制偏航。先按住 A 再按肩键可使用原有功能。需要启用原生 PC 动作。",
   "Aircraft Roll Left": "飞行器向左滚转",
   "Aircraft Roll Right": "飞行器向右滚转",
   "Aircraft Fire Override": "飞行器独立开火",

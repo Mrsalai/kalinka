@@ -1,4 +1,6 @@
 export default {
+  "Aircraft Bumper Yaw": "Omuz düğmeleriyle sapma",
+  "Use LB/RB for yaw while piloting with an Xbox-compatible pad. Hold A first for normal bumper actions. Requires Native PC Actions.": "Xbox uyumlu kumandayla pilotluk yaparken sapma için LB/RB kullanın. Omuz düğmelerinin normal işlevi için önce A tuşunu basılı tutun. Yerel PC eylemleri gerekir.",
   "Aircraft Roll Left": "Hava aracını sola yatır",
   "Aircraft Roll Right": "Hava aracını sağa yatır",
   "Aircraft Fire Override": "Ayrı hava aracı ateşi",

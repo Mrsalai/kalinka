@@ -1,6 +1,8 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Aircraft Bumper Yaw": "Lacet avec les gâchettes supérieures",
+  "Use LB/RB for yaw while piloting with an Xbox-compatible pad. Hold A first for normal bumper actions. Requires Native PC Actions.": "Utilisez LB/RB pour le lacet en pilotant avec une manette compatible Xbox. Maintenez d’abord A pour retrouver les fonctions habituelles de ces boutons. Nécessite les actions PC natives.",
   "Aircraft Roll Left": "Roulis à gauche",
   "Aircraft Roll Right": "Roulis à droite",
   "Aircraft Fire Override": "Tir aérien indépendant",
