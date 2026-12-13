@@ -350,6 +350,7 @@ impl Default for VehicleSettings {
 pub(crate) struct NativeActionSettings {
     pub enabled: bool,
     pub wheel_weapon_switch: bool,
+    pub aircraft_bumper_yaw: bool,
     // Per-poll pilot overrides. The saved wheel setting applies to both directions.
     pub reserve_wheel_up: bool,
     pub reserve_wheel_down: bool,
@@ -368,6 +369,7 @@ impl Default for NativeActionSettings {
         Self {
             enabled: true,
             wheel_weapon_switch: true,
+            aircraft_bumper_yaw: false,
             reserve_wheel_up: false,
             reserve_wheel_down: false,
             headlights: b'H',
@@ -452,6 +454,7 @@ Prompts = auto
 KeyboardDriving = 1
 VehicleAutoCenter = auto
 NativeActions = 1
+AircraftBumperYaw = 0
 WheelWeaponSwitch = 1
 Headlights = H
 QuickThrow = G
@@ -992,6 +995,10 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         }
         if out.eq_ignore_ascii_case("NativeActions") || out.eq_ignore_ascii_case("native_actions") {
             b.native_actions.enabled = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("AircraftBumperYaw") {
+            b.native_actions.aircraft_bumper_yaw = flag(input).ok_or_else(err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("WheelWeaponSwitch") || out.eq_ignore_ascii_case("wheel_weapon_switch") {
@@ -1655,6 +1662,22 @@ pub(crate) fn native_actions_enabled() -> bool {
 
 pub(crate) fn set_native_actions_enabled(on: bool) -> Result<PathBuf, String> {
     mutate_key("NativeActions", &["native_actions"], if on { "1" } else { "0" })
+}
+
+pub(crate) fn aircraft_bumper_yaw_enabled() -> bool {
+    load_bindings().is_some_and(|b| b.native_actions.aircraft_bumper_yaw)
+}
+
+pub(crate) fn set_aircraft_bumper_yaw_enabled(on: bool) -> Result<PathBuf, String> {
+    mutate_key("AircraftBumperYaw", &[], if on { "1" } else { "0" })
+}
+
+/// The physical-pad option also yields to Quick Navigation opened from the keyboard.
+pub(super) fn aircraft_bumper_yaw_requested(keys: &[KeyState]) -> bool {
+    load_bindings().is_some_and(|b| {
+        b.native_actions.enabled && b.native_actions.aircraft_bumper_yaw
+            && !b.buttons.iter().any(|&(vk, bit)| bit == DOWN && key_held(keys, vk))
+    })
 }
 
 pub(crate) fn wheel_weapon_switch_enabled() -> bool {
@@ -4034,6 +4057,17 @@ mod tests {
             b, |vk| key_held(&keys, vk), &keys, seat, false, false, ui, PadState::default(),
             0, [0.0; 2], GameplayControls::default(),
         )
+    }
+
+    #[test]
+    fn aircraft_bumper_yaw_is_off_unless_explicitly_enabled() {
+        assert!(!parse(DEFAULT_BINDINGS_INI).unwrap().native_actions.aircraft_bumper_yaw);
+        let old = parse("AircraftYawRight = D\n").unwrap();
+        assert!(!old.native_actions.aircraft_bumper_yaw);
+        let enabled = parse("AircraftBumperYaw = 1\nAircraftYawRight = D\n").unwrap();
+        assert!(enabled.native_actions.aircraft_bumper_yaw);
+        assert_eq!(enabled.aircraft_yaw_right, old.aircraft_yaw_right);
+        assert!(parse("AircraftBumperYaw = invalid\n").is_err());
     }
 
     #[test]
