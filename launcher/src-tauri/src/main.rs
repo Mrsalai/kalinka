@@ -134,7 +134,7 @@ fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values>
 fn load_title_values(
     state: State<'_, Launcher>,
     data_dir: PathBuf,
-) -> Reply<std::collections::HashMap<&'static str, Values>> {
+) -> Reply<std::collections::BTreeMap<&'static str, Values>> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::title_values(&dir)))
 }

@@ -122,7 +122,7 @@ pub fn load(data_dir: &Path) -> Result<Values> {
 
 /// The title's own values as the game last saw them, by console: what
 /// "default" means for the options the layer does not answer itself.
-pub fn title_values(data_dir: &Path) -> Result<HashMap<&'static str, Values>> {
+pub fn title_values(data_dir: &Path) -> Result<BTreeMap<&'static str, Values>> {
     ["series-s", "series-x"]
         .into_iter()
         .map(|console| {
