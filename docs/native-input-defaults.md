@@ -235,7 +235,7 @@ Actions that read the right stick in a minigame get the mouse through a built-in
 
 Any of the seven `INPUT_MINIGAME_POOL_*` actions in the table marks the table's game. While it runs and the aim button (right mouse) is held:
 
-- **Aim:** the mouse's X turns the aim by rate (the right stick, per-frame counts, `AIM_SCALE` in `native_pool.rs`); it stops when the mouse stops.
+- **Aim:** the mouse's X turns the aim, as far as the mouse goes (`AIM_PER_COUNT` in `native_pool.rs`), and up to `AIM_FAST_GAIN` times as far when it goes quickly. The title turns it by rate, so the right stick is held until the turn is made; it stops with the mouse, and a move the other way drops what is left.
 - **Cue tip:** hold Space (or the spin key, Y, F by default) and the mouse sets the tip, a held position in the unit disc, on the left stick the placement actions read. Space places the ball outside the aim and sets the tip inside it (only one hears a press).
 - **Table camera (from above):** the RS key (C by default, the `RS` line) at the table and for a few seconds after, not right mouse: the camera is the focus action (`INPUT_FOCUS_CAM`), which is on right mouse elsewhere, and right mouse is the aim at the table.
 - **Placing the ball:** WASD (the `Move*` keys) move it in straight lines (they do not walk while the ball is placed: the place action's key, Space by default, goes in and out of it); `INPUT_MINIGAME_POOL_REPOSITION_CUE_BALL_LR` / `_UD` and `INPUT_MINIGAME_POOL_SHOOT_UD` each have an axis source of their own (an `Axis` line overrides the keys; the stroke defaults to S back, W forward).

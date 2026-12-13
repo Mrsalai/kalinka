@@ -24,14 +24,29 @@
 use std::time::{Duration, Instant};
 
 /// The aim is a RATE (a held right stick keeps turning it), and the title ignores a stick near its
-/// centre: a frame's few mouse counts times a small scale never got past that. So while the mouse
-/// moves the stick is at least [`AIM_MIN`] (clear of the dead zone) and grows with the mouse's speed
-/// up to 1 at [`AIM_FULL_RATE`] counts a second; it falls back to 0 [`AIM_HOLD`] after the last count.
-pub const AIM_MIN: f32 = 0.4;
-pub const AIM_FULL_RATE: f32 = 1500.0;
-pub const AIM_HOLD: Duration = Duration::from_millis(60);
-/// How much of a frame's own speed enters the smoothed one (the rest is the history).
+/// centre, up to about this much: a frame's few mouse counts as the stick never got past that.
+///
+/// So the mouse's counts are a turn still to make ([`AIM_PER_COUNT`]), and the stick is held past the dead zone
+/// until it is made: how far the mouse goes is how far the aim turns. (A least push held for a fixed time after
+/// every count turned the aim as far for one count as for ten: each small correction went past the ball.)
+pub const AIM_DEAD: f32 = 0.24;
+/// The turn one count of a slow mouse is, in seconds of a full stick (the fine aim).
+pub const AIM_PER_COUNT: f32 = 0.00036;
+/// Up to the first speed (counts a second) a count is just that; from there it grows to [`AIM_FAST_GAIN`] times as
+/// much at the second, so a quick move still gets across the table.
+pub const AIM_FAST_FROM: f32 = 400.0;
+pub const AIM_FAST_FULL: f32 = 1200.0;
+pub const AIM_FAST_GAIN: f32 = 2.0;
+/// How much of a frame's own speed enters the smoothed one.
 pub const AIM_SMOOTH: f32 = 0.5;
+/// The slowest and the fastest the aim is turned, as parts of a full stick past the dead zone. The slowest is
+/// clear of the dead zone (a stick of 0.3); less than a frame of it is kept until there is more.
+pub const AIM_MIN: f32 = 0.08;
+pub const AIM_MAX: f32 = 0.75;
+/// The turn still to make is spread over about this many seconds (evens out the mouse's uneven frames).
+pub const AIM_SPREAD: f32 = 0.025;
+/// At most this many seconds of the fastest turn are kept: the aim stops soon after a fast mouse does.
+pub const AIM_LAG: f32 = 0.06;
 /// Net mouse counts up or down (to and fro cancel out, sideways never counts) with the fire button held before the
 /// automatic charge gives way to the manual stroke.
 pub const MANUAL_BACK: f32 = 40.0;
@@ -121,16 +136,18 @@ pub struct Pool {
     tip_was: bool,
     tip_released: Option<Instant>,
     tip_pressed: Option<Instant>,
-    /// The aim's smoothed horizontal speed (counts a second, signed), the last frame's time, and
-    /// when the mouse last moved sideways.
-    aim_rate: f32,
+    /// The turn the aim has still to make (seconds of a full stick, signed), the part of a full stick the
+    /// last frame fed for it, and that frame's time.
+    aim_owed: f32,
+    aim_fed: f32,
+    /// The mouse's smoothed sideways speed (counts a second), from 0 at each change of direction.
+    aim_speed: f32,
     last_step: Option<Instant>,
-    last_moved: Option<Instant>,
 }
 
 impl Pool {
     pub const fn new() -> Self {
-        Pool { fired_at: None, net: 0.0, manual: None, swing: 0.0, release_shot: None, stroke: 0.0, armed: false, fwd_rate: 0.0, shot_at: None, tip: [0.0; 2], tip_at: [0.0; 2], tip_was: false, tip_released: None, tip_pressed: None, aim_rate: 0.0, last_step: None, last_moved: None }
+        Pool { fired_at: None, net: 0.0, manual: None, swing: 0.0, release_shot: None, stroke: 0.0, armed: false, fwd_rate: 0.0, shot_at: None, tip: [0.0; 2], tip_at: [0.0; 2], tip_was: false, tip_released: None, tip_pressed: None, aim_owed: 0.0, aim_fed: 0.0, aim_speed: 0.0, last_step: None }
     }
 
     /// The aim button was let go: the tip returns to the centre.
@@ -151,21 +168,24 @@ impl Pool {
 
     /// The right stick's X for this frame's sideways counts.
     fn aim(&mut self, dx: i32, now: Instant) -> f32 {
-        let dt = self.last_step.map_or(0.016, |t| now.saturating_duration_since(t).as_secs_f32()).clamp(0.004, 0.1);
-        if dx != 0 {
-            self.last_moved = Some(now);
+        let dt = self.last_step.map_or(0.016, |t| now.saturating_duration_since(t).as_secs_f32()).min(0.1);
+        // What the last frame's stick has turned since.
+        self.aim_owed = self.aim_owed.signum() * (self.aim_owed.abs() - self.aim_fed * dt).max(0.0);
+        // The other way drops what is left of the turn: the aim follows the mouse at once.
+        if dx as f32 * self.aim_owed < 0.0 {
+            (self.aim_owed, self.aim_speed) = (0.0, 0.0);
         }
-        let inst = dx as f32 / dt;
-        // A turn the other way drops the history: it follows the mouse at once.
-        let hist = if inst * self.aim_rate < 0.0 { 0.0 } else { self.aim_rate };
-        self.aim_rate = hist + (inst - hist) * AIM_SMOOTH;
-        let moving = self.last_moved.is_some_and(|t| now.saturating_duration_since(t) <= AIM_HOLD);
-        if !moving || self.aim_rate == 0.0 {
-            self.aim_rate = 0.0;
+        self.aim_speed += (dx.unsigned_abs() as f32 / dt.max(0.004) - self.aim_speed) * AIM_SMOOTH;
+        let fast = ((self.aim_speed - AIM_FAST_FROM) / (AIM_FAST_FULL - AIM_FAST_FROM)).clamp(0.0, 1.0);
+        let turn = dx as f32 * AIM_PER_COUNT * (1.0 + (AIM_FAST_GAIN - 1.0) * fast);
+        self.aim_owed = (self.aim_owed + turn).clamp(-AIM_MAX * AIM_LAG, AIM_MAX * AIM_LAG);
+        let owed = self.aim_owed.abs();
+        if owed == 0.0 || owed < AIM_MIN * dt {
+            self.aim_fed = 0.0;
             return 0.0;
         }
-        let speed = (self.aim_rate.abs() / AIM_FULL_RATE).min(1.0);
-        self.aim_rate.signum() * (AIM_MIN + (1.0 - AIM_MIN) * speed)
+        self.aim_fed = (owed / AIM_SPREAD.max(dt)).clamp(AIM_MIN, AIM_MAX);
+        self.aim_owed.signum() * (AIM_DEAD + (1.0 - AIM_DEAD) * self.aim_fed)
     }
 
     /// The manual stroke for this frame's vertical counts: the stick follows the mouse (a held position, pulled back
@@ -216,6 +236,7 @@ impl Pool {
         }
         if f.tip && self.manual.is_none() {
             // The mouse sets the tip: a position in the unit disc, fed as the stick while the button is held.
+            (self.aim_owed, self.aim_fed, self.aim_speed) = (0.0, 0.0, 0.0);
             self.tip[0] += f.dx as f32 / TIP_RANGE;
             self.tip[1] += f.dy as f32 / TIP_RANGE;
             let len = self.tip[0].hypot(self.tip[1]);
@@ -251,7 +272,7 @@ impl Pool {
             self.net = 0.0;
         } else if f.fire {
             // The aim is locked while the fire button is held (sideways counts never turn it).
-            (self.aim_rate, self.last_moved) = (0.0, None);
+            (self.aim_owed, self.aim_fed, self.aim_speed) = (0.0, 0.0, 0.0);
             match self.manual {
                 None => {
                     // Jitter to and fro adds up to nothing: only a net move up or down switches.
@@ -453,36 +474,68 @@ mod tests {
         }
     }
 
+    /// The stick's X for each frame's `dx`, `ms` apart from `t`, and the turn it makes in all (seconds of a full stick).
+    fn aimed(p: &mut Pool, t: Instant, ms: u64, dx: &[i32]) -> (Vec<f32>, f32) {
+        let seen: Vec<f32> = (0u64..).zip(dx).map(|(i, &dx)| p.step(Frame { dx, ..Frame::default() }, t + Duration::from_millis(ms * i)).aim_x).collect();
+        let turn = seen.iter().map(|x| x.signum() * (x.abs() - AIM_DEAD).max(0.0) / (1.0 - AIM_DEAD) * ms as f32 / 1000.0).sum();
+        (seen, turn)
+    }
+
     #[test]
-    fn a_few_counts_a_frame_still_clear_the_dead_zone_and_it_stops_with_the_mouse() {
-        let (mut p, t0) = (Pool::default(), Instant::now());
-        let ms = Duration::from_millis;
-        // 2 counts a frame at 50 Hz: the right sign, past the minimum, below full.
-        let mut x = 0.0;
-        for i in 0..10 {
-            x = p.step(Frame { dx: 2, ..Frame::default() }, t0 + ms(20 * i)).aim_x;
-            assert!(x >= AIM_MIN, "{i}: {x}");
+    fn the_fine_aim_turns_as_far_as_the_mouse_goes_and_stops_with_it() {
+        for ms in [8, 16, 33] {
+            for (frames, dx) in [(10, 2), (20, 3), (4, -3), (1, 3)] {
+                let mut counts = vec![dx; frames];
+                counts.resize(frames + 200 / ms as usize, 0);
+                let (seen, turn) = aimed(&mut Pool::default(), Instant::now(), ms, &counts);
+                let want = (frames as i32 * dx) as f32 * AIM_PER_COUNT;
+                // Within a frame of the slowest turn.
+                assert!((turn - want).abs() <= AIM_MIN * ms as f32 / 1000.0 + 1e-5, "{ms} {dx}: {turn} {want}");
+                // Every push is clear of the dead zone, and it is over soon after the mouse.
+                assert!(seen.iter().all(|x| *x == 0.0 || x.abs() >= 0.3), "{seen:?}");
+                assert_eq!(seen.last(), Some(&0.0), "{ms} {dx}: {seen:?}");
+            }
         }
-        assert!(x < 1.0, "{x}");
-        // A faster mouse turns faster.
-        let mut fast = Pool::default();
-        let f = (0..10).map(|i| fast.step(Frame { dx: 10, ..Frame::default() }, t0 + ms(20 * i)).aim_x).last().unwrap();
-        assert!(f > x, "{f} {x}");
-        // A frame or two with no counts: held (no flicker); then 0 once the mouse is still.
-        assert!(p.step(Frame::default(), t0 + ms(20 * 10)).aim_x >= AIM_MIN);
-        assert_eq!(p.step(Frame::default(), t0 + ms(20 * 10 + 100)).aim_x, 0.0);
-        // The other way: negative at once.
-        assert!(p.step(Frame { dx: -3, ..Frame::default() }, t0 + ms(400)).aim_x <= -AIM_MIN);
+    }
+
+    #[test]
+    fn a_quick_mouse_turns_further_for_the_same_distance() {
+        let turn = |dx: i32, frames: usize| {
+            let mut counts = vec![dx; frames];
+            counts.resize(frames + 20, 0);
+            let (seen, turn) = aimed(&mut Pool::default(), Instant::now(), 16, &counts);
+            assert_eq!(seen.last(), Some(&0.0), "{seen:?}");
+            (seen.into_iter().fold(0.0, f32::max), turn)
+        };
+        // 400 counts each: slowly, quickly (about 1250 a second).
+        let ((_, slow), (top, quick)) = (turn(5, 80), turn(20, 20));
+        assert!((slow - 400.0 * AIM_PER_COUNT).abs() < 0.002, "{slow}");
+        assert!(quick > slow * 1.6, "{quick} {slow}");
+        assert!((top - (AIM_DEAD + (1.0 - AIM_DEAD) * AIM_MAX)).abs() < 1e-5, "{top}");
+    }
+
+    #[test]
+    fn a_small_correction_back_is_a_small_turn_and_follows_at_once() {
+        let (mut p, t0) = (Pool::default(), Instant::now());
+        let (seen, _) = aimed(&mut p, t0, 16, &[12; 10]);
+        assert!(seen[9] > 0.3);
+        // Back 5 counts: never the old way again, and no further than the mouse went.
+        let (seen, turn) = aimed(&mut p, t0 + Duration::from_millis(160), 16, &[-5, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(seen[0] < 0.0 && seen.iter().all(|x| *x <= 0.0), "{seen:?}");
+        assert!(turn.abs() <= 5.0 * AIM_PER_COUNT, "{turn}");
+        // A single count to and fro turns nothing.
+        let (seen, _) = aimed(&mut Pool::default(), t0, 16, &[1, -1, 1, -1, 1, -1]);
+        assert!(seen.iter().all(|x| *x == 0.0), "{seen:?}");
     }
 
     #[test]
     fn the_mouse_aims_by_rate_and_the_tip_is_held() {
         let (mut p, t0) = (Pool::default(), Instant::now());
         let aim = p.step(Frame { dx: 10, ..Frame::default() }, t0);
-        assert!(aim.aim_x >= AIM_MIN, "{}", aim.aim_x);
+        assert!(aim.aim_x >= 0.3, "{}", aim.aim_x);
         assert_eq!(aim.left, None);
         // Far past the limit: clamped.
-        assert_eq!(p.step(Frame { dx: 5000, ..Frame::default() }, t0 + Duration::from_millis(16)).aim_x, 1.0);
+        assert_eq!(p.step(Frame { dx: 5000, ..Frame::default() }, t0 + Duration::from_millis(16)).aim_x, AIM_DEAD + (1.0 - AIM_DEAD) * AIM_MAX);
         // The tip: a position that stays where the mouse stops, in the unit disc, fed while the button is held.
         let mut p = Pool::default();
         let ms = |n: u64| t0 + Duration::from_millis(n);
