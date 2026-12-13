@@ -1084,6 +1084,31 @@ fn promote_pending(
     first
 }
 
+/// A submission keeps direct lists and deferred recordings in one ordered
+/// sequence. The output allocation is only needed after the wait.
+enum SubmissionSlot {
+    Direct(This),
+    Deferred(Arc<Recording>),
+}
+
+type SubmissionSlots = smallvec::SmallVec<[SubmissionSlot; 8]>;
+
+fn resolve_slots(slots: SubmissionSlots) -> Vec<This> {
+    let mut out = Vec::with_capacity(slots.len());
+    for slot in slots {
+        match slot {
+            SubmissionSlot::Direct(list) => out.push(list),
+            SubmissionSlot::Deferred(recording) => {
+                let back = recording.back();
+                if !back.is_null() {
+                    out.push(back);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
@@ -1100,13 +1125,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut sleep_us = 0u64;
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
-    let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let mut slots = SubmissionSlots::with_capacity(lists.len());
+    let mut pending = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     for &l in lists {
         if !is_front(l) {
-            out.push(l);
-            slots.push(None);
+            slots.push(SubmissionSlot::Direct(l));
             continue;
         }
         let front = front(l);
@@ -1121,8 +1144,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             if !recording.done() {
                 pending.push(recording.clone());
             }
-            out.push(std::ptr::null());
-            slots.push(Some(recording));
+            slots.push(SubmissionSlot::Deferred(recording));
         }
     }
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
@@ -1178,7 +1200,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     }
     drop(priority);
     let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
-        slots.iter().flatten().filter_map(|r| {
+        slots.iter().filter_map(|slot| {
+            let SubmissionSlot::Deferred(r) = slot else { return None };
             let t = *held(&r.inner).trace.as_deref()?;
             let finished = t.finished?;
             (finished >= thin_t0).then_some((finished, t, r.translated.load(Acquire)))
@@ -1186,18 +1209,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     } else {
         None
     };
-    let mut final_out = Vec::with_capacity(out.len());
-    for (i, slot) in slots.into_iter().enumerate() {
-        match slot {
-            None => final_out.push(out[i]),
-            Some(recording) => {
-                let back = recording.back();
-                if !back.is_null() {
-                    final_out.push(back);
-                }
-            }
-        }
-    }
+    let final_out = resolve_slots(slots);
     let total_us = thin_t0.elapsed().as_micros() as u64;
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     if threshold != 0 && total_us >= threshold {
@@ -2085,6 +2097,29 @@ mod scheduler_tests {
         let r = Arc::new(Recording::new(0));
         r.required.store(required, Release);
         r
+    }
+
+    #[test]
+    fn resolving_mixed_submissions_preserves_order_duplicates_and_null_rules() {
+        let direct = std::ptr::without_provenance::<u8>(1) as This;
+        let back = std::ptr::without_provenance::<u8>(2) as This;
+        let ready = job(false);
+        ready.back_ptr.store(back as usize, Release);
+        for repeats in [0, 1, 2, 20] {
+            let mut slots = SubmissionSlots::new();
+            let mut expected = Vec::new();
+            for _ in 0..repeats {
+                slots.push(SubmissionSlot::Direct(direct));
+                slots.push(SubmissionSlot::Deferred(job(false)));
+                slots.push(SubmissionSlot::Deferred(ready.clone()));
+                slots.push(SubmissionSlot::Direct(std::ptr::null()));
+                expected.extend([direct, back, std::ptr::null()]);
+            }
+            assert_eq!(slots.spilled(), repeats > 2);
+            assert_eq!(resolve_slots(slots), expected);
+            assert_eq!(Arc::strong_count(&ready), 1);
+        }
+        ready.back_ptr.store(0, Release);
     }
 
     #[test]
