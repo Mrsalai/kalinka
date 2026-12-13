@@ -296,8 +296,10 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_LOG",
     "LARP_GAME_DIR",
     "LARP_CACHE_DIR",
+    "LARP_LINUX_CACHE",
     "LARP_SHADER_REPLACE",
     "LARP_DATA_DIR",
+    "LARP_LINUX_DATA",
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
     "LARP_XESS_PATH",
@@ -353,6 +355,20 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if let Some(reason) = crate::cpu::incompatibility(&paths.larp_exe) {
         anyhow::bail!(reason);
     }
+    #[cfg(target_os = "linux")]
+    let mut child = {
+        ensure!(
+            kind != Kind::Profile,
+            "NVIDIA shader profile is only used on Windows."
+        );
+        let run_sh = config::find_linux_run_script(root).context(
+            "Missing linux/run.sh script. Run the launcher from a VODKA checkout or portable folder containing linux/run.sh.",
+        )?;
+        let mut c = command("bash");
+        c.arg(&run_sh);
+        c
+    };
+    #[cfg(not(target_os = "linux"))]
     let mut child = command(&paths.larp_exe);
     child.current_dir(root);
     child
@@ -381,7 +397,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
         .env("LARP_CACHE_DIR", &paths.cache_dir);
+    #[cfg(target_os = "linux")]
+    child.env("LARP_LINUX_CACHE", &paths.cache_dir);
     let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let built_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
     let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
         if !paths.shader_replace.is_dir() {
             anyhow::bail!(
@@ -391,7 +410,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         }
         Some(paths.shader_replace.clone())
     } else {
-        [root.join("shader-replace"), source_shaders]
+        [root.join("shader-replace"), built_shaders, source_shaders]
             .into_iter()
             .find(|path| path.is_dir())
     };
@@ -418,6 +437,8 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             .context("Key bindings file (Settings -> Keybinds)")?;
     }
     let data = config::data_dir(&paths.data_dir)?;
+    #[cfg(target_os = "linux")]
+    child.env("LARP_LINUX_DATA", &data);
     child.env("LARP_DATA_DIR", data);
     let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
         .unwrap_or_else(|| root.join("dlss"));
@@ -611,11 +632,21 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
     }
 
-    child
-        .arg("run")
-        .arg(paths.game_dir.join(GAME_EXE))
-        .arg("--execute")
-        .args(["--console", &launch.console]);
+    #[cfg(target_os = "linux")]
+    {
+        child
+            .arg(paths.game_dir.join(GAME_EXE))
+            .arg("--")
+            .args(["--console", &launch.console]);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        child
+            .arg("run")
+            .arg(paths.game_dir.join(GAME_EXE))
+            .arg("--execute")
+            .args(["--console", &launch.console]);
+    }
     for (flag, value) in [
         ("--stream-budget", launch.stream_budget),
         ("--card-budget", launch.card_budget),
@@ -926,6 +957,21 @@ impl Runner {
             if let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
+                #[cfg(unix)]
+                {
+                    let pgid = format!("-{}", child.id());
+                    let _ = Command::new("kill").args(["-TERM", "--", &pgid]).status();
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    while Instant::now() < deadline {
+                        if child.try_wait()?.is_some() {
+                            return Ok(());
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    let _ = Command::new("kill").args(["-KILL", "--", &pgid]).status();
+                    let _ = child.kill();
+                }
+                #[cfg(not(unix))]
                 child.kill().context("Stopping vodka.exe")?;
             }
         }
@@ -1076,12 +1122,20 @@ impl Runner {
                     ));
                 }
                 warn_foreign_shaders(config, root, output);
+                #[cfg(windows)]
                 if nvidia {
                     ensure_nvprofile(&config.paths.larp_exe, root, output);
                 }
             }
             Kind::Shaders => {
                 warn_foreign_shaders(config, root, output);
+                #[cfg(target_os = "linux")]
+                first
+                    .arg("--prepare-shaders")
+                    .arg(&config.paths.game_dir)
+                    .arg("--")
+                    .args(prepare_args(&config.launch.prepare_mode));
+                #[cfg(not(target_os = "linux"))]
                 first
                     .arg("prepare-shaders")
                     .arg(&config.paths.game_dir)
@@ -1117,6 +1171,13 @@ impl Runner {
             output.message("Translating shaders in compatibility mode");
             output.note("This runtime uses translate. Compatibility mode may leave the gameplay cache unchanged.");
             let mut fallback = prepare_command(config, root, kind)?;
+            #[cfg(target_os = "linux")]
+            fallback
+                .arg("--translate")
+                .arg(&config.paths.game_dir)
+                .arg("--")
+                .args(prepare_args(&config.launch.prepare_mode));
+            #[cfg(not(target_os = "linux"))]
             fallback
                 .arg("translate")
                 .arg(&config.paths.game_dir)
@@ -1135,6 +1196,11 @@ impl Runner {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
         let mut child = command.spawn().context("Starting vodka.exe")?;
         let pid = child.id();
         let stdout = child.stdout.take().unwrap();
@@ -2039,6 +2105,44 @@ mod tests {
         config.paths.bindings = game.join(GAME_EXE);
         let err = prepare_command(&config, root, Kind::Play).unwrap_err();
         assert!(format!("{err:#}").contains("Key bindings file"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_play_invokes_bash_run_sh_with_linux_data_and_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vodka");
+        let game = temp.path().join("game");
+        let shaders = root.join("shader-replace");
+        fs::create_dir_all(&shaders).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let config = Config {
+            paths: config::Paths {
+                game_dir: game.clone(),
+                larp_exe: root.join("vodka.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(child.get_program(), std::ffi::OsStr::new("bash"));
+        let args: Vec<_> = child.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args[0].ends_with("linux/run.sh"), "expected linux/run.sh, got {:?}", args);
+        assert_eq!(args[1], game.join(GAME_EXE).to_string_lossy());
+        assert_eq!(args[2], "--");
+        assert!(args.iter().any(|a| a == "--console"));
+        let env: std::collections::HashMap<_, _> = child.get_envs().collect();
+        assert_eq!(
+            env[std::ffi::OsStr::new("LARP_LINUX_CACHE")],
+            Some(config.paths.cache_dir.as_os_str())
+        );
+        assert_eq!(
+            env[std::ffi::OsStr::new("LARP_LINUX_DATA")],
+            Some(config.paths.data_dir.as_os_str())
+        );
     }
 
     #[test]
