@@ -698,12 +698,22 @@ impl Wanted<'_> {
         let need = loc.record_len() as usize;
         let (mut record, read) = READER.with(|cell| {
             let mut reader = cell.borrow_mut();
-            let mut record = std::mem::take(&mut reader.scratch);
+            // An oversized mip must not consume the reusable allocation.
+            let mut record = if need > SCRATCH_RETAIN_CAP {
+                Vec::new()
+            } else {
+                std::mem::take(&mut reader.scratch)
+            };
             let Some(file) = reader.file_for(&store.data) else {
                 reader.return_scratch(record);
                 return (Vec::new(), None);
             };
             if record.len() < need {
+                // Geometric growth can cross the retention limit even when
+                // the requested record fits, discarding the buffer on drop.
+                if need > record.capacity() && record.capacity() > SCRATCH_RETAIN_CAP / 2 {
+                    record.reserve_exact(need - record.len());
+                }
                 record.resize(need, 0);
             }
             let ok = read_all_at(file, &mut record[..need], loc.offset).is_ok();
@@ -994,6 +1004,10 @@ mod tests {
             assert!(s.record.capacity() > SCRATCH_RETAIN_CAP);
         }
         let retained_cap = READER.with(|c| c.borrow().scratch.capacity());
+        assert_eq!(READER.with(|c| c.borrow().scratch.as_ptr() as usize), first_ptr);
+        let again = w_normal.get_from(&store).expect("normal read after outlier");
+        assert_eq!(again.record.as_ptr() as usize, first_ptr);
+        assert_eq!(again.bytes(), normal.as_slice());
         assert!(
             retained_cap <= SCRATCH_RETAIN_CAP,
             "oversized buffer ({retained_cap}) must not be retained in TLS"
