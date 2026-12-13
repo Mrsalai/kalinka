@@ -131,6 +131,15 @@ fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values>
 }
 
 #[tauri::command]
+fn load_title_values(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+) -> Reply<std::collections::HashMap<&'static str, Values>> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::title_values(&dir)))
+}
+
+#[tauri::command]
 fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
     let _lock = settings_write(&state.settings_io)?;
     reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
@@ -537,6 +546,7 @@ fn main() {
             check_path,
             save_config,
             load_settings,
+            load_title_values,
             save_settings,
             load_bindings,
             save_bindings,

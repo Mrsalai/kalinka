@@ -141,6 +141,7 @@ let config: Config
 let tab: Tab = 'Play'
 let hardware: Hardware | undefined
 let values: Values = {}
+let titleValues: Record<string, Values> = {}
 let definitions = new Map<string, Definition>()
 let process: ProcessStatus | undefined
 let starting = false
@@ -943,10 +944,12 @@ function renderSegmentedHtml(
     options = options.filter(option => option.value !== 'dlss')
     if (current === 'dlss') current = 'default'
   }
-  const auto = autoEquivalent(key, hardware?.gpu ?? null, vendor(hardware))
+  const title = kind === 'setting' ? titleValue(key) : undefined
+  const fallback = autoEquivalent(key, hardware?.gpu ?? null, vendor(hardware))
+  const auto = title ? formatChoiceLabel(title) : fallback && t(fallback)
   if (auto) {
     options = options.map(option => option.value === 'default' && option.label === 'Auto'
-      ? { ...option, label: t('Auto ({0})', t(auto)) }
+      ? { ...option, label: t('Auto ({0})', auto) }
       : option)
   }
   return renderChoices(kind, key, label ?? key, current, options, disabled)
@@ -988,6 +991,10 @@ function formatSliderReadout(
     max: 30,
     pct: (clamped / 30) * 100,
   }
+}
+
+function titleValue(key: string): string | undefined {
+  return titleValues[config.launch.console]?.[key]
 }
 
 function systemDefaultLabel(): string {
@@ -1484,10 +1491,11 @@ function renderTitleSettingRow(def: Definition): string {
     controlHtml = renderSegmentedHtml('setting', def.key, current, automaticSwitchOptions, dim.disabled)
   } else {
     cellClass += ' wide'
+    const detail = def.defaultDetail ?? titleValue(def.key)
     const defaultLabel = isRes
       ? defaultResolutionLabel()
-      : def.defaultDetail
-        ? t('Auto ({0})', formatChoiceLabel(def.defaultDetail))
+      : detail
+        ? t('Auto ({0})', formatChoiceLabel(detail))
         : t('Auto')
     const opts: [string, string][] = [
       ['default', defaultLabel],
@@ -3112,8 +3120,12 @@ async function refreshSettings(report = false): Promise<void> {
   try {
     const snapshot = await invoke<Values>('load_settings', { dataDir: config.paths.dataDir })
     if (request !== settingsRequest) return
-    const changed = JSON.stringify(snapshot) !== JSON.stringify(values)
+    // Written by the game, so a failure only loses the "(X)" after Auto.
+    const titles = await invoke<Record<string, Values>>('load_title_values', { dataDir: config.paths.dataDir }).catch(() => titleValues)
+    if (request !== settingsRequest) return
+    const changed = JSON.stringify([snapshot, titles]) !== JSON.stringify([values, titleValues])
     values = snapshot
+    titleValues = titles
     if (changed) {
       if (tab === 'Play') updateQuickGraphics()
       else if (tab === 'Settings' && settingsTab !== 'keybinds' && settingsTab !== 'game') refreshSettingsViewPreservingFocus()
