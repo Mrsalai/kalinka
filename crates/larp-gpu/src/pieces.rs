@@ -248,8 +248,8 @@ struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
-    /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    /// A large buffer's free units.
+    free: Option<Free>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -343,7 +343,7 @@ impl State {
             match rest {
                 Rest::Units(slot, first, n, span) => {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     drop(span);
                 }
@@ -435,7 +435,7 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(|| Free::whole(UNITS));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -460,7 +460,7 @@ impl State {
         let mut found = None;
         for (&slot, b) in &mut self.buffers {
             let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
+            if let Some(first) = free.take(n) {
                 found = Some((slot, first));
                 break;
             }
@@ -470,7 +470,7 @@ impl State {
             None => {
                 let slot = self.new_buffer(1, LARGE, true)?;
                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, take_units(free, n)?)
+                (slot, free.take(n)?)
             }
         };
         let offset = u64::from(first) * UNIT;
@@ -480,7 +480,7 @@ impl State {
                 Some(span) => Some(span),
                 None => {
                     if let Some(free) = b.free.as_mut() {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     add(NO_BUFFER, 1);
                     return None;
@@ -603,30 +603,81 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
-    if len > n {
-        free.insert(first + n, len - n);
-    }
-    Some(first)
+/// Units a block of [`Free::longest`] covers.
+const BLOCK: u32 = 4096;
+
+/// A large buffer's free units: runs by their first unit (first unit →
+/// units, apart), and of each [`BLOCK`] of units the longest run that
+/// starts in it.
+///
+/// A piece takes the first run that has its units, and the runs before
+/// that one are what is left between older pieces: too short for most.
+/// Walking them all, under the pieces' lock, was most of what the thread
+/// that makes a piece did while a submission stood at that lock
+/// ([`take`]): sampled on a 6C/12T host driving through the city, the
+/// title's submit thread stood there in 5% of the samples, and the thread
+/// holding the lock was in this walk in 21 of 52 of them. With the longest
+/// run of each block known, the blocks with none long enough are skipped
+/// and the first run found is the same one.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Free {
+    runs: BTreeMap<u32, u32>,
+    longest: Vec<u32>,
 }
 
-/// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
-        && a + len == first
-    {
-        free.remove(&a);
-        first = a;
-        n += len;
+impl Free {
+    /// `units` units, all free.
+    fn whole(units: u32) -> Free {
+        let mut free = Free { runs: BTreeMap::new(), longest: vec![0; units.div_ceil(BLOCK) as usize] };
+        free.insert(0, units);
+        free
     }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
-        n += len;
+
+    fn insert(&mut self, first: u32, len: u32) {
+        self.runs.insert(first, len);
+        let block = (first / BLOCK) as usize;
+        if block >= self.longest.len() {
+            self.longest.resize(block + 1, 0);
+        }
+        self.longest[block] = self.longest[block].max(len);
     }
-    free.insert(first, n);
+
+    fn remove(&mut self, first: u32) -> Option<u32> {
+        let len = self.runs.remove(&first)?;
+        let block = first / BLOCK;
+        if self.longest[block as usize] == len {
+            let from = block * BLOCK;
+            self.longest[block as usize] =
+                self.runs.range(from..).take_while(|&(&at, _)| at - from < BLOCK).map(|(_, &len)| len).max().unwrap_or(0);
+        }
+        Some(len)
+    }
+
+    /// `n` units from the first free run that has them.
+    fn take(&mut self, n: u32) -> Option<u32> {
+        let block = self.longest.iter().position(|&len| len >= n)? as u32;
+        let (&first, &len) = self.runs.range(block * BLOCK..).find(|&(_, &len)| len >= n)?;
+        self.remove(first);
+        if len > n {
+            self.insert(first + n, len - n);
+        }
+        Some(first)
+    }
+
+    /// Units `[first, first + n)` free again, joined with their neighbours.
+    fn give(&mut self, mut first: u32, mut n: u32) {
+        if let Some((&a, &len)) = self.runs.range(..first).next_back()
+            && a + len == first
+        {
+            self.remove(a);
+            first = a;
+            n += len;
+        }
+        if let Some(len) = self.remove(first + n) {
+            n += len;
+        }
+        self.insert(first, n);
+    }
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -1513,5 +1564,151 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod free_tests {
+    use std::collections::BTreeMap;
+
+    use super::{BLOCK, Free, UNITS};
+
+    /// The search as it was: every run walked from the first.
+    fn take_walking(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
+        let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
+        free.remove(&first);
+        if len > n {
+            free.insert(first + n, len - n);
+        }
+        Some(first)
+    }
+
+    fn give_walking(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
+        if let Some((&a, &len)) = free.range(..first).next_back()
+            && a + len == first
+        {
+            free.remove(&a);
+            first = a;
+            n += len;
+        }
+        if let Some(&len) = free.get(&(first + n)) {
+            free.remove(&(first + n));
+            n += len;
+        }
+        free.insert(first, n);
+    }
+
+    fn check(free: &Free) {
+        for (block, &longest) in free.longest.iter().enumerate() {
+            let from = block as u32 * BLOCK;
+            let real = free.runs.range(from..).take_while(|&(&at, _)| at - from < BLOCK).map(|(_, &len)| len).max().unwrap_or(0);
+            assert_eq!(longest, real, "block {block}");
+        }
+    }
+
+    /// Pieces made and released in a long random order take the same units
+    /// as the walk took, and leave the same runs free.
+    #[test]
+    fn the_first_run_found_by_blocks_is_the_one_the_walk_found() {
+        for seed in 1..=6u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let mut walked = BTreeMap::from([(0, UNITS)]);
+            let mut free = Free::whole(UNITS);
+            let mut held: Vec<(u32, u32)> = Vec::new();
+            for step in 0..60_000 {
+                let r = next();
+                // Mostly small pieces, some large, a few huge; releases keep about as many held as made.
+                let n = match r % 100 {
+                    0 => 100_000 + (r >> 8) as u32 % 300_000,
+                    1..=9 => 2_000 + (r >> 8) as u32 % 20_000,
+                    _ => 1 + (r >> 8) as u32 % 400,
+                };
+                if held.len() < 200 || (r >> 40) % 2 == 0 {
+                    let (a, b) = (take_walking(&mut walked, n), free.take(n));
+                    assert_eq!(a, b, "seed {seed} step {step}: {n} units");
+                    if let Some(first) = a {
+                        held.push((first, n));
+                    }
+                } else {
+                    let (first, n) = held.swap_remove((r >> 20) as usize % held.len());
+                    give_walking(&mut walked, first, n);
+                    free.give(first, n);
+                }
+                if step % 997 == 0 {
+                    assert_eq!(free.runs, walked, "seed {seed} step {step}");
+                    check(&free);
+                }
+            }
+            for (first, n) in held.drain(..) {
+                give_walking(&mut walked, first, n);
+                free.give(first, n);
+            }
+            assert_eq!(free.runs, BTreeMap::from([(0, UNITS)]), "seed {seed}: everything given back is one run again");
+            assert_eq!(free, Free::whole(UNITS));
+        }
+    }
+
+    #[test]
+    fn a_run_is_found_whatever_lies_before_it() {
+        let mut free = Free::whole(10 * BLOCK);
+        // Slivers at the start of every block but the last, then one run that fits.
+        let mut held = Vec::new();
+        while let Some(first) = free.take(3) {
+            held.push(first);
+            if first >= 9 * BLOCK {
+                break;
+            }
+        }
+        // Every other one given back, the last kept: slivers of three with a held piece between.
+        for &first in held[..held.len() - 1].iter().step_by(2) {
+            free.give(first, 3);
+        }
+        check(&free);
+        // Nothing of four units before the last block's rest.
+        let rest = *held.last().unwrap() + 3;
+        assert_eq!(free.take(4), Some(rest));
+        assert_eq!(free.take(3), Some(0));
+        assert_eq!(free.take(10 * BLOCK), None);
+        assert_eq!(Free::whole(0).take(1), None);
+        assert_eq!(Free::default().take(1), None);
+    }
+
+    /// How long the two searches take with the free units in slivers: said, not asserted on.
+    #[test]
+    fn the_search_does_not_walk_the_slivers() {
+        let mut walked = BTreeMap::from([(0, UNITS)]);
+        let mut free = Free::whole(UNITS);
+        // Every other three-unit piece of the first 90% given back: 150,000 runs too short for a piece of four.
+        let mut first = 0;
+        while first + 3 <= UNITS / 10 * 9 {
+            assert_eq!(take_walking(&mut walked, 3), free.take(3));
+            first += 3;
+        }
+        let mut at = 0;
+        while at + 3 <= UNITS / 10 * 9 {
+            give_walking(&mut walked, at, 3);
+            free.give(at, 3);
+            at += 6;
+        }
+        let began = std::time::Instant::now();
+        let mut a = Vec::new();
+        for _ in 0..200 {
+            a.push(take_walking(&mut walked, 4));
+        }
+        let walking = began.elapsed();
+        let began = std::time::Instant::now();
+        let mut b = Vec::new();
+        for _ in 0..200 {
+            b.push(free.take(4));
+        }
+        let by_blocks = began.elapsed();
+        assert_eq!(a, b);
+        println!("200 pieces of four units behind {} slivers: walking {walking:?}, by blocks {by_blocks:?}", free.runs.len());
     }
 }
