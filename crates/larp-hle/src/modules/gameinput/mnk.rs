@@ -2028,7 +2028,7 @@ fn eval_pad(
         .buttons
         .iter()
         .filter(|&&(vk, bit)| {
-            !(driving && lean_key(vk))
+            !(driving && !radial_wheel && lean_key(vk))
                 && !(horn_active && vk == b.horn)
                 && !(handbrake_active && vk == b.handbrake)
                 && !(yaw_left_vk != 0 && vk == yaw_left_vk)
@@ -3891,6 +3891,16 @@ mod tests {
             GameplayControls::default(),
         );
         assert_eq!(lit_x.buttons, X);
+    }
+
+    #[test]
+    fn shift_and_ctrl_press_their_buttons_in_the_radio_wheel_while_driving() {
+        let b = stock_bindings();
+        for (vk, bit) in [(0xA0, A), (0xA2, LEFT_STICK)] {
+            let keys = [ks(vk)];
+            let pad = eval_pad(&b, |k| key_held(&keys, k), &keys, Seat::Driver, false, true, UiMode::None, PadState::default(), 0, [0.0; 2], GameplayControls::default());
+            assert_eq!(pad.buttons & bit, bit, "{vk:#x} in the radio wheel");
+        }
     }
 
     #[test]
