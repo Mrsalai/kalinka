@@ -58,6 +58,7 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
+const WATER_CODE: (usize, u64) = (78528, 0x50dd_1599_dd20_8467);
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
@@ -69,6 +70,31 @@ fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     CODE.iter()
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
+        .filter(|r| (r.len, r.fnv) != WATER_CODE || water_resolve_enabled())
+}
+
+/// The water resolve's code and its indirect dispatch must agree throughout
+/// the process, including when rebuilding a pipeline from a saved container.
+fn water_resolve_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_WATER_RESOLVE").as_deref() == Ok("1"))
+}
+
+/// Whether the original compute program receives both halves of the water
+/// resolve change. The dispatch checks this once for the known container.
+pub fn water_resolve_for(container: &[u8]) -> bool {
+    if !water_resolve_enabled() {
+        return false;
+    }
+    let Ok(c) = Container::parse(container) else { return false };
+    super::translated_program(&c).is_ok_and(|p| {
+        p.stage == super::HwStage::Cs
+            && p.code.len() == WATER_CODE.0
+            && code_key(&p.code) == WATER_CODE.1
+            && code_rules_for(WATER_CODE.0, WATER_CODE.1)
+                .map(|r| (r.from, r.to))
+                .eq([(0x88, 0xe0), (0x1d0, 0x1d8)])
+    })
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
@@ -664,6 +690,9 @@ impl Feed {
         }
     }
 }
+
+#[cfg(test)]
+mod code_tests;
 
 #[cfg(test)]
 mod reflection_tests;

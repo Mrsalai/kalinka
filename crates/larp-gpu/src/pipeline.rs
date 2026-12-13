@@ -231,6 +231,20 @@ impl Translated {
 }
 
 impl Shader {
+    /// Only this compute container can use the full-size water dispatch.
+    /// Check its actual code once, including on replay. The shared table
+    /// above interns by full hash, so a short hash alone cannot reuse a hit.
+    pub(crate) fn water_resolve(self: &Arc<Self>) -> bool {
+        if self.hash != "9a33a94e28209a2f" || self.stage != "compute" {
+            return false;
+        }
+        static VERIFIED: OnceLock<Option<Arc<Shader>>> = OnceLock::new();
+        VERIFIED
+            .get_or_init(|| larp_shader::emit::water_resolve_for(&self.container).then(|| Arc::clone(self)))
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(s, self))
+    }
+
     /// Returns whether this compute shader has a spilled user-data table
     /// (console ray-tracing structure builder), caching the result (#1700).
     pub(crate) fn is_builder_spilled(&self) -> bool {

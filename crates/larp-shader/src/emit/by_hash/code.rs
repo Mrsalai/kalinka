@@ -385,6 +385,40 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x1B00_001B,
         ],
     },
+    // sr_denoising:CS_TemporalResolve2_Water (9a33a94e28209a2f), adapted from
+    // aqu1nex's VODKA #533 (3e1abea, crediting Nerr/larp-nerr f73e22b).
+    // Opt-in with the matching indirect record selection in larp-gpu's draw/water_resolve.
+    // As in the tile lists below, s75 is 1 at half resolution and 2 at full. Split
+    // group s10 into a tile and a group in the tile by s16 = s75 * s75. The shifts
+    // and mask free space for the coordinate shift in s96 without moving the code
+    // that follows. Half resolution keeps one group per tile and doubles each
+    // coordinate. Full resolution uses all four groups and the texel's own pixel.
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x88,
+        to: 0xe0,
+        every_host: true,
+        words: &[
+            0x9007_814B, // 88 s_lshr_b32 s7, s75, 1
+            0x8F08_8107, // 8c s_lshl_b32 s8, s7, 1
+            0x9006_080A, // 90 s_lshr_b32 s6, s10, s8
+            0x8111_C110, // 94 s_add_i32 s17, s16, -1
+            0x8711_110A, // 98 s_and_b32 s17, s10, s17
+            0x81E0_0781, // 9c s_sub_i32 s96, 1, s7
+        ],
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x1d0,
+        to: 0x1d8,
+        every_host: true,
+        words: &[
+            0x3402_1660, // 1d0 v_lshlrev_b32 v1, s96, v11
+            0x3400_1460, // 1d4 v_lshlrev_b32 v0, s96, v10
+        ],
+    },
     // The reflections' spatial filters, SpatialFilter_Std (63381c3250b287fa) and SpatialFilter
     // (ff6fdf23ce0b9048): where they store a texel's filtered colour when the reflections are
     // traced at the screen's resolution (`global_illumination_quality` ultra), which the console

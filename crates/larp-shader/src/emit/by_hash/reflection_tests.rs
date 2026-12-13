@@ -473,7 +473,9 @@ impl Lane {
             "s_mov_b32" => a.unwrap(),
             "s_mul_i32" => a.unwrap().wrapping_mul(b.unwrap()),
             "s_add_i32" | "v_add_nc_u32" => a.unwrap().wrapping_add(b.unwrap()),
+            "s_sub_i32" => a.unwrap().wrapping_sub(b.unwrap()),
             "s_lshl_b32" => a.unwrap() << b.unwrap(),
+            "s_lshr_b32" => a.unwrap() >> b.unwrap(),
             "s_and_b32" | "v_and_b32" => a.unwrap() & b.unwrap(),
             // dst = b << a, dst = b >> a
             "v_lshlrev_b32" => b.unwrap() << a.unwrap(),
@@ -485,6 +487,41 @@ impl Lane {
             _ => panic!("instruction {text}"),
         };
         self.r.insert(ops[0].to_owned(), value);
+    }
+}
+
+#[test]
+fn water_resolve_splits_groups_and_doubles_only_at_half_resolution() {
+    // Decode the actual words independently of the process's opt-in setting.
+    let rules: Vec<_> = super::CODE
+        .iter()
+        .filter(|r| (r.len, r.fnv) == (78528, 0x50dd_1599_dd20_8467))
+        .collect();
+    assert_eq!(rules.len(), 2);
+    for (r, (from, to, count)) in rules.iter().zip([(0x88, 0xe0, 6), (0x1d0, 0x1d8, 2)]) {
+        assert!(r.every_host);
+        assert_eq!((r.from, r.to, r.words.len()), (from, to, count));
+    }
+    let split = text(rules[0].words);
+    let coords = text(rules[1].words);
+    for scale in [1, 2] {
+        let groups = scale * scale;
+        for group in [0, 1, 2, 3, 4, 17, 11453, 65535, 129599] {
+            let mut lane = Lane::default();
+            for (reg, value) in [("s75", scale), ("s16", groups), ("s10", group)] {
+                lane.r.insert(reg.to_owned(), value);
+            }
+            split.iter().for_each(|t| lane.run(t));
+            assert_eq!(lane.get("s6"), group / groups);
+            assert_eq!(lane.get("s17"), group % groups);
+            for (x, y) in [(0, 0), (1, 2), (7, 9), (959, 539), (1919, 1079)] {
+                lane.r.insert("v10".to_owned(), x);
+                lane.r.insert("v11".to_owned(), y);
+                coords.iter().for_each(|t| lane.run(t));
+                let expected = if scale == 1 { (2 * x, 2 * y) } else { (x, y) };
+                assert_eq!((lane.get("v0"), lane.get("v1")), expected);
+            }
+        }
     }
 }
 
