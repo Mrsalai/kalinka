@@ -366,6 +366,39 @@ mod tests {
         assert!(!state.pending());
     }
 
+    /// A list's pick goes the way of every row's change; when the settings
+    /// refuse it (the file cannot be written), the list shows the entry the
+    /// settings hold again.
+    #[test]
+    fn a_list_pick_that_is_not_written_shows_the_old_entry() {
+        let r = row("upscaler");
+        assert_eq!(r.widget, plan::Widget::Dropdown);
+        let dlss = choice("upscaler", "dlss");
+        let state = RowState::new();
+        let held = listing("upscaler", Some(dlss), Some(1.0));
+        assert_eq!(rows::entry_of(&r, state.current(&r, &held)), dlss + 1);
+        // The player picks Game Default (TAAU), the option's `off` (entry 1).
+        let (shown, queue) = state.choose(&r, Some(0));
+        assert!(queue);
+        assert_eq!(rows::entry_of(&r, shown), 1);
+        assert_eq!(
+            rows::entry_of(&r, state.current(&r, &held)),
+            1,
+            "pending: the pick shows"
+        );
+        let answer = apply_one(&state, "upscaler", |_, pick| {
+            assert_eq!(pick, Some(0));
+            Err(SetError::NotWritten)
+        });
+        assert_eq!(answer, Some(Err(SetError::NotWritten)));
+        assert!(!state.pending());
+        assert_eq!(
+            rows::entry_of(&r, state.current(&r, &held)),
+            dlss + 1,
+            "the settings' entry again"
+        );
+    }
+
     /// A restore asks for `default` the same way.
     #[test]
     fn a_restore_asks_for_default() {

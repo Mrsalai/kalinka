@@ -221,6 +221,18 @@ impl Menu {
             copy(c.sub_08, &[(0, row_release_08 as *const () as usize)])?,
             copy(c.sub_10, &[(0, row_release_10 as *const () as usize)])?,
         ];
+        Ok(Menu::with_vtables(t, base, kinds, vtables))
+    }
+
+    /// The tab for the table `t` of the image at `base`, with these copies
+    /// of the row classes' vtables (`new`; stand-ins in a test).
+    fn with_vtables(
+        t: &'static SettingsMenu,
+        base: usize,
+        kinds: Kinds,
+        vtables: [usize; 5],
+    ) -> Menu {
+        let l = &t.layout;
         let size = l
             .row_size_switch
             .max(l.row_size_number)
@@ -316,7 +328,7 @@ impl Menu {
             left_out: Mutex::new(Vec::new()),
         };
         menu.refresh_texts(&larp_hle::settings::listed());
-        Ok(menu)
+        menu
     }
 
     /// The row an object of ours is of, and which of its objects it is.
@@ -836,62 +848,32 @@ impl Menu {
     }
 
     /// The lists at the open menu's update: a press on a list's first row
-    /// opens or closes it; a list closes when its option became of no use
-    /// or the focus went to a row above it (nothing above the focus moves:
-    /// the title keeps the focus by its place in the list, not by its row).
-    /// An entry picked shows on the list's rows. True when a list opened or
-    /// closed: its entry rows came or went, and the title is asked to lay
-    /// the list out again (its own flag, which its update then reads).
+    /// opens or closes it, and an entry picked shows on the list's rows
+    /// ([`Menu::open_close`] for which). True when a list opened or closed:
+    /// its entry rows came or went, and the title is asked to lay the list
+    /// out again (its own flag, which its update then reads).
     fn lists(&self, presenter: usize) -> bool {
         if !self.kinds.dropdowns {
             return false;
         }
-        let lists = || {
-            self.rows
-                .iter()
-                .filter(|r| !r.entries.is_empty() && r.listed.load(Ordering::Acquire))
-        };
-        for r in lists().filter(|r| r.dirty.swap(false, Ordering::AcqRel)) {
+        for r in self
+            .listed_lists()
+            .filter(|r| r.dirty.swap(false, Ordering::AcqRel))
+        {
             if let Some(l) = larp_hle::settings::option(r.plan.def.key) {
                 self.push_list(r, self.list_entry(r, &l));
             }
         }
-        let focus = if lists().any(|r| r.open.load(Ordering::Acquire)) {
+        let open = self.listed_lists().any(|r| r.open.load(Ordering::Acquire));
+        let toggled = self
+            .listed_lists()
+            .any(|r| r.toggle.load(Ordering::Acquire));
+        let focus = if open || toggled {
             self.focused(presenter)
         } else {
             None
         };
-        let mut relayout = false;
-        for r in lists() {
-            let open = r.open.load(Ordering::Acquire);
-            let mut want = open;
-            if r.toggle.swap(false, Ordering::AcqRel) {
-                want = !open;
-            }
-            if r.disabled.load(Ordering::Acquire) {
-                want = false;
-            }
-            if open && focus.is_some_and(|(i, _)| i < r.index) {
-                want = false;
-            }
-            if want == open {
-                continue;
-            }
-            r.open.store(want, Ordering::Release);
-            for n in 0..r.entries.len() {
-                if let Some((obj, _)) = self.part_obj(r, Part::Entry(n)) {
-                    let state = self.state_of(r, Part::Entry(n));
-                    obj.put8(self.t.layout.row_state, state);
-                    obj.put8(self.t.layout.row_enabled, u8::from(state != 1));
-                }
-            }
-            println!(
-                "native menu    {}: the list {}",
-                r.plan.def.key,
-                if want { "opened" } else { "closed" }
-            );
-            relayout = true;
-        }
+        let relayout = self.open_close(focus);
         if !relayout {
             return false;
         }
@@ -904,6 +886,93 @@ impl Menu {
         // compared with the code that reads it), just read; the title's own
         // request for a layout writes the same byte so.
         unsafe { std::sync::atomic::AtomicU8::from_ptr(at as *mut u8) }.store(1, Ordering::Release);
+        true
+    }
+
+    /// The lists listed in the tab now.
+    fn listed_lists(&self) -> impl Iterator<Item = &Row> {
+        self.rows
+            .iter()
+            .filter(|r| !r.entries.is_empty() && r.listed.load(Ordering::Acquire))
+    }
+
+    /// Which lists are open after this update (`rows::lists_open`): a press
+    /// on a list's first row opens or closes it, and opening one closes the
+    /// others; a list closes when its option became of no use or the focus
+    /// is on no row of it (`focus`: the row of ours and its object the
+    /// focus is on). The title keeps the focus on the row it is on when
+    /// items before it come or go: its refresh at a focus change keeps that
+    /// row's path, its realise of the window finds the row by it again and
+    /// its recount focuses it there. Only the state bytes are written here
+    /// (the rows' slot 8 reads them so); a list's entry rows are made anew
+    /// when they are shown, and push their `Enabled` then (slot 9). True
+    /// when one opened or closed.
+    fn open_close(&self, focus: Option<(usize, Part)>) -> bool {
+        let lists: Vec<&Row> = self.listed_lists().collect();
+        let now: Vec<rows::ListNow> = lists
+            .iter()
+            .map(|r| rows::ListNow {
+                open: r.open.load(Ordering::Acquire),
+                toggled: r.toggle.swap(false, Ordering::AcqRel),
+                disabled: r.disabled.load(Ordering::Acquire),
+            })
+            .collect();
+        let at = focus.and_then(|(i, _)| lists.iter().position(|r| r.index == i));
+        let mut changed = false;
+        for ((r, was), want) in lists.iter().zip(&now).zip(rows::lists_open(&now, at)) {
+            if want == was.open {
+                continue;
+            }
+            r.open.store(want, Ordering::Release);
+            for n in 0..r.entries.len() {
+                if let Some((obj, _)) = self.part_obj(r, Part::Entry(n)) {
+                    obj.put8(self.t.layout.row_state, self.state_of(r, Part::Entry(n)));
+                }
+            }
+            println!(
+                "native menu    {}: the list {}",
+                r.plan.def.key,
+                if want { "opened" } else { "closed" }
+            );
+            changed = true;
+        }
+        changed
+    }
+
+    /// Slot 8 of object `row`: its state byte as the title's rows write
+    /// theirs, and whether it is shown (state not 2). Only the state: its
+    /// `Enabled` changes only through the title's push (`show_state`,
+    /// `push_flags`), whose notice goes out only when the byte it finds
+    /// differs, so a byte written here first would keep the widget as it
+    /// was.
+    fn condition(&self, row: usize) -> u8 {
+        let Some((r, part)) = self.part_at(row) else {
+            return 1;
+        };
+        let state = self.state_of(r, part);
+        if let Some((obj, _)) = self.part_obj(r, part) {
+            obj.put8(self.t.layout.row_state, state);
+        }
+        u8::from(state != 2)
+    }
+
+    /// The player gave object `part` of row `r` the value `value` (the
+    /// title wrote it): the option's choice it stands for is recorded and
+    /// shown, and the apply thread gives it to the settings. A row disabled
+    /// takes no change (its value is shown again); a list's rows change
+    /// only by a press. Whether the change was taken.
+    fn player(&self, r: &Row, part: Part, value: f64) -> bool {
+        if self.is_off() || part != Part::Own || r.plan.widget == Widget::Dropdown {
+            return false;
+        }
+        if r.disabled.load(Ordering::Acquire) {
+            if let Some(l) = larp_hle::settings::option(r.plan.def.key) {
+                self.push(r, r.state.current(&r.plan, &l));
+            }
+            return false;
+        }
+        let (shown, queue) = r.state.player(&r.plan, value);
+        self.choose(r, shown, queue);
         true
     }
 
@@ -942,12 +1011,19 @@ impl Menu {
         if self.is_off() {
             return;
         }
-        let Some((i, part)) = self.focused(presenter) else {
-            return;
+        if let Some((i, part)) = self.focused(presenter) {
+            self.press_at(i, part);
+        }
+    }
+
+    /// A press on object `part` of row `i`; whether it was taken (a list's
+    /// row, shown and not disabled).
+    fn press_at(&self, i: usize, part: Part) -> bool {
+        let Some(r) = self.rows.get(i) else {
+            return false;
         };
-        let r = &self.rows[i];
         if r.plan.widget != Widget::Dropdown || self.state_of(r, part) != 0 {
-            return;
+            return false;
         }
         match part {
             Part::Own => r.toggle.store(true, Ordering::Release),
@@ -959,6 +1035,7 @@ impl Menu {
                 r.dirty.store(true, Ordering::Release);
             }
         }
+        true
     }
 
     /// After the title's update laid the list out again for a list of ours:
@@ -1403,19 +1480,46 @@ pub(crate) extern "system" fn presenter_update(presenter: usize) {
 /// into rows of ours (a byte at +0x50 of every row of its category); the
 /// title's own elsewhere; where the shown tab cannot be read, nothing.
 pub(crate) extern "system" fn radio_action(presenter: usize) {
-    if let Some(m) = MENU.get()
-        && m.kinds.dropdowns
-    {
-        match m.our_tab_shown(presenter) {
-            Some(false) => {}
-            Some(true) => return m.press(presenter),
-            None => return,
+    let m = MENU.get();
+    let shown = m
+        .filter(|m| m.kinds.dropdowns)
+        .map(|m| m.our_tab_shown(presenter));
+    match radio_route(shown) {
+        Route::Ours => {
+            if let Some(m) = m {
+                m.press(presenter);
+            }
+        }
+        Route::Nothing => {}
+        Route::Theirs => {
+            // SAFETY: the function as it was, with its argument.
+            let original: extern "system" fn(usize) =
+                unsafe { std::mem::transmute(RADIO_ACTION.load(Ordering::Acquire)) };
+            original(presenter);
         }
     }
-    // SAFETY: the function as it was, with its argument.
-    let original: extern "system" fn(usize) =
-        unsafe { std::mem::transmute(RADIO_ACTION.load(Ordering::Acquire)) };
-    original(presenter);
+}
+
+/// Who answers a radio press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// The title's own radio action: no tab of ours, or not ours shown.
+    Theirs,
+    /// Ours: our tab is shown.
+    Ours,
+    /// Neither: the shown tab cannot be read (the title's visit could
+    /// reach rows of ours).
+    Nothing,
+}
+
+/// The route of a radio press, by whether our tab is shown (`None`: no
+/// lists of ours in this run; `Some(None)`: the shown tab not readable).
+fn radio_route(our_tab: Option<Option<bool>>) -> Route {
+    match our_tab {
+        None | Some(Some(false)) => Route::Theirs,
+        Some(Some(true)) => Route::Ours,
+        Some(None) => Route::Nothing,
+    }
 }
 
 /// In place of RESTORE DEFAULT: a guard that keeps the title's restore from
@@ -1524,16 +1628,7 @@ extern "system" fn row_refresh(row: usize) {
 /// it is shown (state not 2): disabled while the option is of no use, a
 /// list's entry rows hidden while it is closed.
 extern "system" fn row_condition(row: usize) -> u8 {
-    let Some(m) = MENU.get() else { return 1 };
-    let Some((r, part)) = m.part_at(row) else {
-        return 1;
-    };
-    let state = m.state_of(r, part);
-    if let Some((obj, _)) = m.part_obj(r, part) {
-        obj.put8(m.t.layout.row_state, state);
-        obj.put8(m.t.layout.row_enabled, u8::from(state != 1));
-    }
-    u8::from(state != 2)
+    MENU.get().map_or(1, |m| m.condition(row))
 }
 
 /// Slot 9: the row is realised with binding path `path`: kept for later
@@ -1600,28 +1695,188 @@ extern "system" fn listener_changed(listener: usize, member: *const u32, _kind: 
     let Some((r, part)) = m.part_at(listener.wrapping_sub(m.t.layout.row_listener)) else {
         return;
     };
-    if m.is_off()
-        || part != Part::Own
-        || r.plan.widget == Widget::Dropdown
-        || peek::<u32>(member as usize) != Some(m.t.keys.value)
-    {
-        return;
-    }
-    if r.disabled.load(Ordering::Acquire) {
-        if let Some(l) = larp_hle::settings::option(r.plan.def.key) {
-            m.push(r, r.state.current(&r.plan, &l));
-        }
+    if peek::<u32>(member as usize) != Some(m.t.keys.value) {
         return;
     }
     let value = rows::read_value(m.obj(r), &m.t.layout, r.class);
-    let (shown, queue) = r.state.player(&r.plan, value);
-    m.choose(r, shown, queue);
+    m.player(r, part, value);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::image::tests::table;
+
+    /// A menu over the table with stand-in vtables, at a base no game is
+    /// mapped at: no title memory is read or called (no row has a binding
+    /// path, so a push writes the row's byte itself).
+    fn menu() -> Menu {
+        Menu::with_vtables(
+            table(),
+            0x7F00_0000_0000,
+            Kinds {
+                disabled_rows: true,
+                dropdowns: true,
+            },
+            [0x1000, 0x2000, 0x3000, 0x4000, 0x5000],
+        )
+    }
+
+    fn row<'a>(m: &'a Menu, key: &str) -> &'a Row {
+        m.rows.iter().find(|r| r.plan.def.key == key).unwrap()
+    }
+
+    fn listing(key: &str) -> Listing {
+        let def = larp_game::settings::SETTINGS
+            .iter()
+            .find(|d| d.key == key)
+            .unwrap();
+        Listing {
+            def,
+            when: def.when,
+            fixed_by: None,
+            wanted: None,
+            value: None,
+            text: String::new(),
+            default_text: String::new(),
+            choices: def.choices.iter().map(|c| c.text.to_owned()).collect(),
+            hidden: Vec::new(),
+        }
+    }
+
+    /// Review finding 1: the title's condition call (slot 8) between the
+    /// change of a row's use and its push must leave `Enabled` alone, so the
+    /// push still finds the old byte and tells the widget.
+    #[test]
+    fn a_condition_between_the_change_and_its_push_keeps_the_notice() {
+        let m = menu();
+        let lay = m.t.layout;
+        let r = row(&m, "upscaler_sharpener");
+        let (obj, at) = m.part_obj(r, Part::Own).unwrap();
+        r.disabled.store(true, Ordering::Release);
+        m.lay_out(r, Part::Own, obj, &listing("upscaler_sharpener"));
+        assert_eq!((obj.get8(lay.row_state), obj.get8(lay.row_enabled)), (1, 0));
+        assert_eq!(obj.get32(m.t.disabled_rows.row_reason), r.plan.reason);
+        // Its parent made it of use (another thread) ...
+        r.disabled.store(false, Ordering::Release);
+        // ... and the title evaluates its condition before the push.
+        assert_eq!(m.condition(at), 1);
+        assert_eq!(obj.get8(lay.row_state), 0);
+        assert_eq!(
+            obj.get8(lay.row_enabled),
+            0,
+            "the byte the title's push compares with is still the old one: the push tells the widget"
+        );
+        m.show_state(r, Part::Own);
+        assert_eq!(obj.get8(lay.row_enabled), 1);
+        // And back: disabled, the same way.
+        r.disabled.store(true, Ordering::Release);
+        assert_eq!(m.condition(at), 1);
+        assert_eq!((obj.get8(lay.row_state), obj.get8(lay.row_enabled)), (1, 1));
+        m.show_state(r, Part::Own);
+        assert_eq!(obj.get8(lay.row_enabled), 0);
+        // A list's entry rows: hidden while closed, the state byte only.
+        let up = row(&m, "upscaler");
+        let (entry, entry_at) = m.part_obj(up, Part::Entry(1)).unwrap();
+        entry.put8(lay.row_enabled, 1);
+        assert_eq!(m.condition(entry_at), 0, "hidden");
+        assert_eq!(
+            (entry.get8(lay.row_state), entry.get8(lay.row_enabled)),
+            (2, 1)
+        );
+    }
+
+    fn list_up(r: &Row) {
+        r.listed.store(true, Ordering::Release);
+        for e in &r.entries {
+            e.listed.store(true, Ordering::Release);
+        }
+    }
+
+    /// Review finding 2: a list closes when the focus leaves it downward
+    /// too, or is not known; opening one closes the other.
+    #[test]
+    fn a_list_is_open_only_while_the_focus_is_on_it() {
+        let m = menu();
+        let state = m.t.layout.row_state;
+        let (up, mode) = (row(&m, "upscaler"), row(&m, "upscaler_mode"));
+        list_up(up);
+        list_up(mode);
+        let entry_states = |r: &Row| -> Vec<u8> {
+            (0..r.entries.len())
+                .map(|n| m.part_obj(r, Part::Entry(n)).unwrap().0.get8(state))
+                .collect()
+        };
+        // Pressed: open, its entries shown.
+        assert!(m.press_at(up.index, Part::Own));
+        assert!(m.open_close(Some((up.index, Part::Own))));
+        assert!(up.open.load(Ordering::Acquire));
+        assert_eq!(entry_states(up), [0; 5]);
+        // The focus walks its entries: stays open.
+        assert!(!m.open_close(Some((up.index, Part::Entry(4)))));
+        // Down past its last entry onto the next row: closed.
+        assert!(m.open_close(Some((mode.index, Part::Own))));
+        assert!(!up.open.load(Ordering::Acquire));
+        assert_eq!(entry_states(up), [2; 5]);
+        // Open again, then the next list pressed: only that one is open.
+        m.press_at(up.index, Part::Own);
+        m.open_close(Some((up.index, Part::Own)));
+        assert!(m.press_at(mode.index, Part::Own));
+        assert!(m.open_close(Some((mode.index, Part::Own))));
+        assert!(!up.open.load(Ordering::Acquire) && mode.open.load(Ordering::Acquire));
+        // A focus not known, or on a row of no list: closed.
+        assert!(m.open_close(None));
+        assert!(!mode.open.load(Ordering::Acquire));
+        m.press_at(mode.index, Part::Own);
+        m.open_close(Some((mode.index, Part::Own)));
+        let gamma = row(&m, "gamma").index;
+        assert!(m.open_close(Some((gamma, Part::Own))));
+        assert!(!mode.open.load(Ordering::Acquire));
+    }
+
+    /// A disabled row takes no change: no press opens its list or picks an
+    /// entry, and a value the player gave it is not asked for.
+    #[test]
+    fn a_disabled_row_takes_no_change() {
+        let m = menu();
+        let mode = row(&m, "upscaler_mode");
+        list_up(mode);
+        mode.disabled.store(true, Ordering::Release);
+        assert!(
+            !m.press_at(mode.index, Part::Own),
+            "Accept on its first row"
+        );
+        assert!(!mode.toggle.load(Ordering::Acquire));
+        assert!(
+            !m.press_at(mode.index, Part::Entry(2)),
+            "an entry of a closed list"
+        );
+        assert!(!mode.state.pending());
+        // Left / Right on a disabled switch, slider or stepper.
+        for key in [
+            "ray_reconstruction",
+            "upscaler_sharpening",
+            "upscaler_sharpener",
+        ] {
+            let r = row(&m, key);
+            r.listed.store(true, Ordering::Release);
+            r.disabled.store(true, Ordering::Release);
+            assert!(!m.player(r, Part::Own, 1.0), "{key}");
+            assert!(!r.state.pending(), "{key}");
+        }
+        // Not a list: a press on it does nothing either way.
+        assert!(!m.press_at(row(&m, "gamma").index, Part::Own));
+    }
+
+    /// The radio press: ours on our tab, the title's own elsewhere (and in
+    /// a run without lists), nobody's where the tab cannot be read.
+    #[test]
+    fn the_radio_press_goes_to_its_owner() {
+        assert_eq!(radio_route(None), Route::Theirs);
+        assert_eq!(radio_route(Some(Some(false))), Route::Theirs);
+        assert_eq!(radio_route(Some(Some(true))), Route::Ours);
+        assert_eq!(radio_route(Some(None)), Route::Nothing);
+    }
 
     /// The walk RESTORE DEFAULT's detour makes to the focused row, over
     /// sections and rows laid out as the title's (in this process's memory):

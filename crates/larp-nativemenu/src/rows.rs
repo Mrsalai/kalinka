@@ -416,6 +416,39 @@ pub fn window_to_set(first: u32, end: u32, count: u32, flag: u8, window: u32) ->
         .then_some(end > count)
 }
 
+/// A list as the open menu's update finds it: open, its first row pressed
+/// since the last update, its option of no use.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ListNow {
+    pub open: bool,
+    pub toggled: bool,
+    pub disabled: bool,
+}
+
+/// Which lists are open after the update: a list pressed while closed
+/// opens and every other one closes (one list is open at a time); a list
+/// pressed while open closes; a list of an option of no use is closed; an
+/// open list stays open only while the focus is on one of its rows
+/// (`focus`: the list the focused row is of; `None` for any other row, or
+/// where the focus is not known).
+pub fn lists_open(now: &[ListNow], focus: Option<usize>) -> Vec<bool> {
+    let opening = now
+        .iter()
+        .rposition(|l| l.toggled && !l.open && !l.disabled);
+    now.iter()
+        .enumerate()
+        .map(|(i, l)| {
+            if l.disabled {
+                false
+            } else if opening.is_some() {
+                opening == Some(i)
+            } else {
+                l.open && !l.toggled && focus == Some(i)
+            }
+        })
+        .collect()
+}
+
 /// A radio row's numbers: on or off.
 pub fn radio(on: bool) -> Shown {
     Shown {
@@ -724,6 +757,41 @@ mod tests {
             // The title's setting id and the node stay 0: the row is no setting of its block.
             assert!((0x24..0x34).chain(0x40..0x58).all(|at| obj.get8(at) == 0));
         }
+    }
+
+    /// One list open at a time, and only while the focus is on it.
+    #[test]
+    fn which_lists_are_open() {
+        let l = |open, toggled, disabled| ListNow {
+            open,
+            toggled,
+            disabled,
+        };
+        // Pressed while closed: it opens.
+        assert_eq!(
+            lists_open(&[l(false, true, false), l(false, false, false)], Some(0)),
+            [true, false]
+        );
+        // The focus stays on it: open; it moved down past its entries onto
+        // the next row (another list, or no list at all): closed.
+        assert_eq!(
+            lists_open(&[l(true, false, false), l(false, false, false)], Some(0)),
+            [true, false]
+        );
+        assert_eq!(
+            lists_open(&[l(true, false, false), l(false, false, false)], Some(1)),
+            [false, false]
+        );
+        assert_eq!(lists_open(&[l(true, false, false)], None), [false]);
+        // Another one pressed while one is open: only the new one.
+        assert_eq!(
+            lists_open(&[l(true, false, false), l(false, true, false)], Some(1)),
+            [false, true]
+        );
+        // Pressed while open: closed; of no use: closed, also when pressed.
+        assert_eq!(lists_open(&[l(true, true, false)], Some(0)), [false]);
+        assert_eq!(lists_open(&[l(true, false, true)], Some(0)), [false]);
+        assert_eq!(lists_open(&[l(false, true, true)], Some(0)), [false]);
     }
 
     #[test]
