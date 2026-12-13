@@ -14002,7 +14002,7 @@ struct Batch {
     /// the heap's buffers ready adds some 4,100 copies, and searching them
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
-    index: std::collections::HashMap<usize, usize>,
+    index: FastMap<usize, usize>,
 }
 
 /// What a batch has gathered for one copy.
@@ -14022,28 +14022,42 @@ struct Gathered {
     exact_members: Vec<(usize, usize, Ask)>,
 }
 
+// The pointer only indexes the vector. The vector still determines refresh
+// order, and owns the shadow for as long as its pointer is in the index.
+fn gather_refresh<'a, T>(
+    refreshes: &'a mut Vec<T>,
+    index: &mut FastMap<usize, usize>,
+    key: usize,
+    make: impl FnOnce() -> T,
+) -> &'a mut T {
+    let at = *index.entry(key).or_insert_with(|| {
+        let next = refreshes.len();
+        refreshes.push(make());
+        next
+    });
+    &mut refreshes[at]
+}
+
+// Under the submission lock, ask_once covers the batch until ask_once_end
+// (e.g. after Step::Run). Recheck on each flush before collecting any ranges.
+fn needs_refresh_lookahead(count: usize, kept: impl FnOnce() -> bool) -> bool {
+    count > 1 && !kept()
+}
+
 impl Batch {
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let at = match self.index.get(&key) {
-            Some(&at) => at,
-            None => {
-                self.index.insert(key, self.refreshes.len());
-                self.refreshes.push(Gathered {
-                    shadow: shadow.clone(),
-                    from: usize::MAX,
-                    to: 0,
-                    exact: Vec::new(),
-                    #[cfg(feature = "diagnostics")]
-                    members: Vec::new(),
-                    #[cfg(feature = "diagnostics")]
-                    exact_members: Vec::new(),
-                });
-                self.refreshes.len() - 1
-            }
-        };
-        &mut self.refreshes[at]
+        gather_refresh(&mut self.refreshes, &mut self.index, key, || Gathered {
+            shadow: shadow.clone(),
+            from: usize::MAX,
+            to: 0,
+            exact: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            members: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            exact_members: Vec::new(),
+        })
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize, ask: Ask) {
@@ -14156,7 +14170,7 @@ impl Batch {
         });
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        let ahead = needs_refresh_lookahead(self.refreshes.len(), crate::watch::kept);
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
@@ -17977,6 +17991,41 @@ mod target_views_and_card_before_tests {
 mod lazy_touch_and_submit_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn refresh_index_keeps_first_seen_order_and_merges_duplicates() {
+        let mut refreshes = Vec::new();
+        let mut index = FastMap::default();
+        // Distinct, aligned pointer keys, including one with identical low bits.
+        let (a, b, c) = (0x3000usize, 0x1000, 0x1_0000_3000);
+        for (i, key) in [a, b, a, c, b, c, a].into_iter().enumerate() {
+            let entry = gather_refresh(&mut refreshes, &mut index, key, || (key, Vec::new()));
+            entry.1.push(i);
+        }
+        assert_eq!(refreshes, [(a, vec![0, 2, 6]), (b, vec![1, 4]), (c, vec![3, 5])]);
+        assert_eq!(index.len(), 3);
+        // A flush_one moves the final entry into the vacated slot.
+        let at = index.remove(&a).unwrap();
+        refreshes.swap_remove(at);
+        index.insert(refreshes[at].0, at);
+        gather_refresh(&mut refreshes, &mut index, c, || panic!("duplicate")).1.push(7);
+        gather_refresh(&mut refreshes, &mut index, a, || (a, vec![8]));
+        assert_eq!(refreshes, [(c, vec![3, 5, 7]), (b, vec![1, 4]), (a, vec![8])]);
+    }
+
+    #[test]
+    fn refresh_lookahead_resumes_when_the_submission_asking_ends() {
+        for count in [0, 1] {
+            assert!(!needs_refresh_lookahead(count, || panic!("nothing to batch")));
+        }
+        let kept = std::cell::Cell::new(true);
+        for count in [2, 4100] {
+            assert!(!needs_refresh_lookahead(count, || kept.get()));
+        }
+        // Step::Run ends ask_once. The next flush must check again.
+        kept.set(false);
+        assert!(needs_refresh_lookahead(2, || kept.get()));
+    }
 
     #[test]
     fn touch_ranges_match_sorting_all_ranges_and_release_bridged_storage() {
