@@ -774,6 +774,16 @@ mod tests {
     }
 
     #[test]
+    fn manifest_reserves_for_complete_records_before_deduplication() {
+        let identity = [7; IDENTITY];
+        // Repeated entries would leave a growing map at its initial size.
+        let bytes = encode(&identity, vec![(name(1), name(2)); 64]);
+        let entries = decode(&bytes, &identity).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries.capacity() >= 64);
+    }
+
+    #[test]
     fn a_large_manifest_keeps_the_tail_and_last_duplicate() {
         let identity = [7; IDENTITY];
         let count = 128 * 1024 + 1;
