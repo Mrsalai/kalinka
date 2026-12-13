@@ -716,6 +716,20 @@ fn packs_breakpoint(header: &str) -> bool {
         .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// The loader emits this exact stderr line only for a trapping import.
+fn trapped_import(line: &str) -> Option<&str> {
+    let import = line
+        .strip_prefix("larp: unimplemented import ")?
+        .strip_suffix(" called")?;
+    let (dll, symbol) = import.split_once('!')?;
+    (!dll.is_empty()
+        && !symbol.is_empty()
+        && import.len() <= 240
+        && import.bytes().all(|b| b.is_ascii_graphic())
+        && !symbol.contains('!'))
+    .then_some(import)
+}
+
 #[derive(Default)]
 struct Diagnostics {
     /// The most recent Rust panic. Earlier panics may have been caught.
@@ -736,7 +750,10 @@ impl Diagnostics {
             self.panic = Some(line.text[at..].trim().to_owned());
         }
         let trimmed = lower.trim();
-        if trimmed.starts_with("larp: unhandled exception ")
+        if line.source == "stderr" && trapped_import(line.text.trim()).is_some() {
+            self.fault.clear();
+            self.fault.push(line.text.trim().to_owned());
+        } else if trimmed.starts_with("larp: unhandled exception ")
             || trimmed.starts_with("larp: host gpu failure:")
             || trimmed.starts_with("larp: windows commit limit reached")
             || trimmed.starts_with("llvm error: out of memory")
@@ -1346,6 +1363,17 @@ fn diagnose_run(kind: Kind, code: Option<i32>, panic: Option<&str>, crash_tail: 
         {
             return format!("{} stopped after a reported GPU failure (exit 0x{hex:08X}). Check launcher.log for the device error.", kind.label());
         }
+        if kind == Kind::Play && hex == 0xC000_0409 {
+            if let Some(import) = crash_tail
+                .lines()
+                .rev()
+                .find_map(|line| trapped_import(line.trim()))
+            {
+                return format!(
+                    "Play stopped after calling an unresolved import (0xC0000409): {import}. Check launcher.log for details (Console → Open Logs Folder)."
+                );
+            }
+        }
         if let Some(panic) = panic {
             return diagnose_panic(kind, code, panic);
         }
@@ -1868,6 +1896,43 @@ mod tests {
         ] {
             assert!(!text.contains("internal VODKA error") && !text.contains("VRAM"), "{text}");
         }
+    }
+
+    #[test]
+    fn fast_fail_reports_the_trapping_import_from_this_run() {
+        let code = Some(0xC000_0409_u32 as i32);
+        let trap = "larp: unimplemented import libHttpClient.GDK.dll!HCInitialize called";
+        let d = diagnostics(&["panicked at mips.rs:42", trap]);
+        let message = diagnose_run(Kind::Play, code, d.panic.as_deref(), &d.fault.join("\n"));
+        assert!(message.contains("unresolved import (0xC0000409): libHttpClient.GDK.dll!HCInitialize"));
+        assert!(!message.contains("internal VODKA error"));
+
+        // stdout, a non-trapping warning, and malformed or quoted lines
+        // cannot turn a generic fast-fail into an import diagnosis.
+        let mut stdout = Diagnostics::default();
+        stdout.observe(
+            &Line {
+                source: "stdout",
+                text: trap.into(),
+            },
+            &trap.to_ascii_lowercase(),
+        );
+        assert!(stdout.fault.is_empty());
+        for line in [
+            "WARN larp_loader::thunks: unimplemented import: called, returning 0 dll=x.dll symbol=f",
+            "title said: larp: unimplemented import x.dll!f called",
+            "larp: unimplemented import x.dll! called",
+        ] {
+            let d = diagnostics(&[line]);
+            assert!(d.fault.is_empty(), "{line}");
+            assert!(diagnose_run(Kind::Play, code, None, line).contains("This code alone"));
+        }
+
+        let later_fault = "larp: unhandled exception 0xc0000409 at other.dll+0x1234";
+        let d = diagnostics(&[trap, later_fault]);
+        assert!(diagnose_run(Kind::Play, code, None, &d.fault.join("\n")).contains("This code alone"));
+        assert!(!diagnose_run(Kind::Shaders, code, None, trap).contains("HCInitialize"));
+        assert!(!diagnose_run(Kind::Play, Some(101), None, trap).contains("HCInitialize"));
     }
 
     #[test]
