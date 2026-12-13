@@ -200,6 +200,11 @@ pub fn display_width(text: &str) -> usize {
     font::display_width(text)
 }
 
+/// Pre-rasterizes non-ASCII characters in `text` into the overlay glyph cache.
+pub fn prewarm_text(text: &str) {
+    font::prewarm_text(text);
+}
+
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
 /// pixel of space on either side and below it.
 const CELL_W: u32 = 12;

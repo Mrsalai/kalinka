@@ -15,7 +15,7 @@ use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 use crate::modules::gameinput::mnk;
 use crate::vehicle::AutoCenterMode;
 
-use super::{Pick, QUEUED, State, file, save_choice, state, zh};
+use super::{Pick, QUEUED, State, file, save_choice, state, i18n};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -283,8 +283,8 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             // The captured key cannot navigate or repeat until pressed again.
             s.menu.rebind = None;
             s.menu.repeat = None;
-            let label = if zh::enabled() {
-                zh::control_bind(meta.key).map_or(meta.label, |(l, _)| l)
+            let label = if i18n::enabled() {
+                i18n::pair(meta.key, (meta.label, meta.about)).0
             } else {
                 meta.label
             };
@@ -292,24 +292,24 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
                 p.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")
             }
             if vk == 0x1B /* Esc */ {
-                s.menu.note = Some(if zh::enabled() {
-                    zh::rebind_cancelled().to_owned()
+                s.menu.note = Some(if i18n::enabled() {
+                    i18n::rebind_cancelled().to_owned()
                 } else {
                     "Rebind cancelled.".to_owned()
                 });
             } else if vk == 0x2E /* Delete */ {
                 s.menu.note = Some(match mnk::set_binding(meta.key, None) {
-                    Ok(path) if zh::enabled() => zh::cleared_binding(label, ini_name(&path)),
+                    Ok(path) if i18n::enabled() => i18n::cleared_binding(label, ini_name(&path)),
                     Ok(path) => format!("Cleared {} (saved {}).", meta.label, ini_name(&path)),
-                    Err(e) if zh::enabled() => zh::clear_failed(label, &e.to_string()),
+                    Err(e) if i18n::enabled() => i18n::clear_failed(label, &e.to_string()),
                     Err(e) => format!("Cleared {}, could not save ({e}).", meta.label),
                 });
             } else {
                 let name = mnk::vk_name(vk);
                 s.menu.note = Some(match mnk::set_binding(meta.key, Some(vk)) {
-                    Ok(path) if zh::enabled() => zh::bound_ok(label, &name, ini_name(&path)),
+                    Ok(path) if i18n::enabled() => i18n::bound_ok(label, &name, ini_name(&path)),
                     Ok(path) => format!("Bound {} -> {name} ({}).", meta.label, ini_name(&path)),
-                    Err(e) if zh::enabled() => zh::bind_failed(label, &name, &e.to_string()),
+                    Err(e) if i18n::enabled() => i18n::bind_failed(label, &name, &e.to_string()),
                     Err(e) => format!("Could not bind {} -> {name} ({e}).", meta.label),
                 });
             }
@@ -462,15 +462,15 @@ fn control_choice_text(row: ControlRow, idx: usize) -> String {
             .to_owned(),
         ControlRow::Bind(_) | ControlRow::ResetDefaults => String::new(),
     };
-    if zh::enabled() && !raw.is_empty() {
-        zh::choice_text(&raw)
+    if i18n::enabled() && !raw.is_empty() {
+        i18n::choice_text(&raw)
     } else {
         raw
     }
 }
 
 fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
-    let use_zh = zh::enabled();
+    let localized = i18n::enabled();
     let file_label = |p: &std::path::Path| {
         p.file_name()
             .and_then(|n| n.to_str())
@@ -478,20 +478,15 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
             .to_owned()
     };
     let on_off = |on: bool| {
-        if use_zh {
-            if on { "开" } else { "关" }
-        } else if on {
-            "on"
-        } else {
-            "off"
-        }
+        let label = if on { "on" } else { "off" };
+        i18n::text(label, label)
     };
     let res = match row {
         ControlRow::AimSensitivity => {
             let v = AIM_SENS_STEPS[idx.min(AIM_SENS_STEPS.len() - 1)];
             mnk::set_aim_sensitivity(v).map(|p| {
-                if use_zh {
-                    zh::saved_setting("瞄准灵敏度", &format!("{v:.4}"), &file_label(&p))
+                if localized {
+                    i18n::saved_setting(control_row_view(row).0, &format!("{v:.4}"), &file_label(&p))
                 } else {
                     format!("AimSensitivity -> {v:.4} ({})", file_label(&p))
                 }
@@ -500,8 +495,8 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
         ControlRow::StickSensitivity => {
             let v = STICK_SENS_STEPS[idx.min(STICK_SENS_STEPS.len() - 1)];
             mnk::set_stick_sensitivity(v).map(|p| {
-                if use_zh {
-                    zh::saved_setting("右摇杆速度", &format!("{v:.3}"), &file_label(&p))
+                if localized {
+                    i18n::saved_setting(control_row_view(row).0, &format!("{v:.3}"), &file_label(&p))
                 } else {
                     format!("Sensitivity -> {v:.3} ({})", file_label(&p))
                 }
@@ -510,8 +505,8 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
         ControlRow::InvertY => {
             let on = idx != 0;
             mnk::set_invert_y(on).map(|p| {
-                if use_zh {
-                    zh::saved_setting("Y 轴反转", on_off(on), &file_label(&p))
+                if localized {
+                    i18n::saved_setting(control_row_view(row).0, on_off(on), &file_label(&p))
                 } else {
                     format!("InvertY -> {} ({})", on_off(on), file_label(&p))
                 }
@@ -520,8 +515,8 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
         ControlRow::SprintMode => {
             let mode = mnk::SprintMode::ALL.get(idx).copied().unwrap_or_default();
             mnk::set_sprint_mode(mode).map(|p| {
-                if use_zh {
-                    zh::saved_setting("冲刺模式", &zh::choice_text(mode.as_str()), &file_label(&p))
+                if localized {
+                    i18n::saved_setting(control_row_view(row).0, &i18n::choice_text(mode.as_str()), &file_label(&p))
                 } else {
                     format!("SprintMode -> {} ({})", mode.as_str(), file_label(&p))
                 }
@@ -530,8 +525,8 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
         ControlRow::KeyboardDriving => {
             let on = idx != 0;
             mnk::set_keyboard_driving(on).map(|p| {
-                if use_zh {
-                    zh::saved_setting("键盘驾驶", on_off(on), &file_label(&p))
+                if localized {
+                    i18n::saved_setting(control_row_view(row).0, on_off(on), &file_label(&p))
                 } else {
                     format!("KeyboardDriving -> {} ({})", on_off(on), file_label(&p))
                 }
@@ -544,8 +539,8 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
                 _ => AutoCenterMode::On,
             };
             mnk::set_vehicle_auto_center_mode(mode).map(|p| {
-                if use_zh {
-                    zh::saved_setting("载具回正", &zh::choice_text(mode.as_str()), &file_label(&p))
+                if localized {
+                    i18n::saved_setting(control_row_view(row).0, &i18n::choice_text(mode.as_str()), &file_label(&p))
                 } else {
                     format!("VehicleAutoCenter -> {} ({})", mode.as_str(), file_label(&p))
                 }
@@ -554,8 +549,8 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
         ControlRow::NativeActions => {
             let on = idx != 0;
             mnk::set_native_actions_enabled(on).map(|p| {
-                if use_zh {
-                    zh::saved_setting("PC 原生直控", on_off(on), &file_label(&p))
+                if localized {
+                    i18n::saved_setting(control_row_view(row).0, on_off(on), &file_label(&p))
                 } else {
                     format!("NativeActions -> {} ({})", on_off(on), file_label(&p))
                 }
@@ -564,8 +559,8 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
         ControlRow::WheelWeaponSwitch => {
             let on = idx != 0;
             mnk::set_wheel_weapon_switch_enabled(on).map(|p| {
-                if use_zh {
-                    zh::saved_setting("滚轮切枪", on_off(on), &file_label(&p))
+                if localized {
+                    i18n::saved_setting(control_row_view(row).0, on_off(on), &file_label(&p))
                 } else {
                     format!("WheelWeaponSwitch -> {} ({})", on_off(on), file_label(&p))
                 }
@@ -574,14 +569,18 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
         ControlRow::AutoPadLayout => {
             let on = idx != 0;
             mnk::set_auto_pad_layout(on).map(|p| {
-                format!("AutoPadLayout -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
+                if localized {
+                    i18n::saved_setting(control_row_view(row).0, on_off(on), &file_label(&p))
+                } else {
+                    format!("AutoPadLayout -> {} ({})", on_off(on), file_label(&p))
+                }
             })
         }
         ControlRow::PromptStyle => {
             let mode = mnk::PromptMode::ALL.get(idx).copied().unwrap_or_default();
             mnk::set_prompt_mode(mode).map(|p| {
-                if use_zh {
-                    zh::saved_prompt(&zh::choice_text(mode.as_str()), &file_label(&p))
+                if localized {
+                    i18n::saved_prompt(&i18n::choice_text(mode.as_str()), &file_label(&p))
                 } else {
                     format!("Prompts -> {} (next start, {})", mode.as_str(), file_label(&p))
                 }
@@ -591,7 +590,7 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
     };
     s.menu.note = Some(match res {
         Ok(msg) => msg,
-        Err(e) if use_zh => zh::save_failed(&e.to_string()),
+        Err(e) if localized => i18n::save_failed(&e.to_string()),
         Err(e) => format!("Could not save bindings.ini ({e})."),
     });
 }
@@ -627,8 +626,8 @@ fn act_on_controls(s: &mut State, act: u32) {
         s.menu.page = (s.menu.page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
         if !mnk::enabled() {
-            s.menu.note = Some(if zh::enabled() {
-                zh::mnk_inactive_note().to_owned()
+            s.menu.note = Some(if i18n::enabled() {
+                i18n::mnk_inactive_note().to_owned()
             } else {
                 "Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).".to_owned()
             });
@@ -643,13 +642,13 @@ fn act_on_controls(s: &mut State, act: u32) {
                 s.menu.note = Some(match mnk::reset_defaults() {
                     Ok(p) => {
                         let f = p.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini");
-                        if zh::enabled() {
-                            zh::reset_ok(f)
+                        if i18n::enabled() {
+                            i18n::reset_ok(f)
                         } else {
                             format!("Reset controls to defaults ({f}).")
                         }
                     }
-                    Err(e) if zh::enabled() => zh::reset_failed(&e.to_string()),
+                    Err(e) if i18n::enabled() => i18n::reset_failed(&e.to_string()),
                     Err(e) => format!("Could not reset bindings.ini ({e})."),
                 });
             }
@@ -712,8 +711,8 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & CONFIRM != 0 {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
-                s.menu.note = Some(if zh::enabled() {
-                    zh::env_locked_note(var)
+                s.menu.note = Some(if i18n::enabled() {
+                    i18n::env_locked_note(var)
                 } else {
                     format!("Fixed by {var} in the environment: not changed here.")
                 })
@@ -848,7 +847,7 @@ fn rule() -> Row {
     row(Band::Rule, Vec::new())
 }
 
-fn when_text(when: When) -> (&'static str, Tone) {
+pub(super) fn when_text(when: When) -> (&'static str, Tone) {
     match when {
         When::Now => ("now", Tone::Now),
         When::Reset => ("now, resets", Tone::Now),
@@ -857,10 +856,10 @@ fn when_text(when: When) -> (&'static str, Tone) {
 }
 
 fn title_bar(page: usize) -> Row {
-    let use_zh = zh::enabled();
-    let heading = if use_zh { zh::title_heading() } else { "Settings" };
-    let names = if use_zh {
-        zh::page_names()
+    let localized = i18n::enabled();
+    let heading = if localized { i18n::title_heading() } else { "Settings" };
+    let names = if localized {
+        i18n::page_names()
     } else {
         ["Picture", "Untested", "Controls"]
     };
@@ -879,7 +878,7 @@ fn title_bar(page: usize) -> Row {
             (text, tone, width)
         })
         .collect();
-    let mut column = if use_zh {
+    let mut column = if localized {
         let total: u16 = tabs.iter().map(|(_, _, w)| *w).sum();
         COLUMNS.saturating_sub(total)
     } else {
@@ -893,80 +892,7 @@ fn title_bar(page: usize) -> Row {
 }
 
 fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'static str) {
-    if zh::enabled() {
-        return match r {
-            ControlRow::AimSensitivity => {
-                let (l, a) = zh::control_static_row("aim_sens");
-                (l, format!("{:.4}", mnk::aim_sensitivity()), "立即生效", a)
-            }
-            ControlRow::StickSensitivity => {
-                let (l, a) = zh::control_static_row("stick_sens");
-                (l, format!("{:.3}", mnk::stick_sensitivity()), "立即生效", a)
-            }
-            ControlRow::InvertY => {
-                let (l, a) = zh::control_static_row("invert_y");
-                (l, if mnk::invert_y() { "开" } else { "关" }.to_owned(), "立即生效", a)
-            }
-            ControlRow::SprintMode => {
-                let (l, a) = zh::control_static_row("sprint_mode");
-                (l, zh::choice_text(mnk::sprint_mode().as_str()), "立即生效", a)
-            }
-            ControlRow::KeyboardDriving => {
-                let (l, a) = zh::control_static_row("kbd_driving");
-                (
-                    l,
-                    if mnk::keyboard_driving_setting() { "开" } else { "关" }.to_owned(),
-                    "立即生效",
-                    a,
-                )
-            }
-            ControlRow::VehicleAutoCenter => {
-                let (l, a) = zh::control_static_row("veh_auto_center");
-                (
-                    l,
-                    zh::choice_text(match mnk::vehicle_auto_center_mode() {
-                        AutoCenterMode::Off => "off",
-                        AutoCenterMode::Auto => "auto (1.5s)",
-                        AutoCenterMode::On => "on",
-                    }),
-                    if crate::vehicle::auto_center_hook_active() { "立即生效" } else { "重启生效" },
-                    a,
-                )
-            }
-            ControlRow::NativeActions => {
-                let (l, a) = zh::control_static_row("native_actions");
-                (
-                    l,
-                    if mnk::native_actions_enabled() { "开" } else { "关" }.to_owned(),
-                    "立即生效",
-                    a,
-                )
-            }
-            ControlRow::WheelWeaponSwitch => {
-                let (l, a) = zh::control_static_row("wheel_switch");
-                (
-                    l,
-                    if mnk::wheel_weapon_switch_enabled() { "开" } else { "关" }.to_owned(),
-                    "立即生效",
-                    a,
-                )
-            }
-            ControlRow::PromptStyle => {
-                let (l, a) = zh::control_static_row("prompt_style");
-                (l, zh::choice_text(mnk::prompt_mode().as_str()), "重启生效", a)
-            }
-            ControlRow::Bind(i) => {
-                let m = mnk::CONTROLS[i];
-                let (l, a) = zh::control_bind(m.key).unwrap_or((m.label, m.about));
-                (l, zh::binding_value(&mnk::format_binding(m.key)), zh::rebind_badge(), a)
-            }
-            ControlRow::ResetDefaults => {
-                let (l, a) = zh::control_static_row("reset_defaults");
-                (l, "按 Enter".to_owned(), "立即生效", a)
-            }
-        };
-    }
-    match r {
+    let (label, value, badge, about) = match r {
         ControlRow::AimSensitivity => (
             "Aim sensitivity",
             format!("{:.4}", mnk::aim_sensitivity()),
@@ -1042,18 +968,44 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             "now",
             "Restore all default Mouse & Keyboard settings and bindings in bindings.ini.",
         ),
+    };
+    if !i18n::enabled() {
+        return (label, value, badge, about);
+    }
+    let (label, about) = i18n::pair(control_key(r), (label, about));
+    let value = match r {
+        ControlRow::Bind(_) => i18n::binding_value(&value),
+        _ => i18n::choice_text(&value),
+    };
+    (label, value, badge, about)
+}
+
+fn control_key(row: ControlRow) -> &'static str {
+    match row {
+        ControlRow::AimSensitivity => "aim_sens",
+        ControlRow::StickSensitivity => "stick_sens",
+        ControlRow::InvertY => "invert_y",
+        ControlRow::SprintMode => "sprint_mode",
+        ControlRow::KeyboardDriving => "kbd_driving",
+        ControlRow::VehicleAutoCenter => "veh_auto_center",
+        ControlRow::NativeActions => "native_actions",
+        ControlRow::WheelWeaponSwitch => "wheel_switch",
+        ControlRow::AutoPadLayout => "auto_pad_layout",
+        ControlRow::PromptStyle => "prompt_style",
+        ControlRow::Bind(index) => mnk::CONTROLS[index].key,
+        ControlRow::ResetDefaults => "reset_defaults",
     }
 }
 
 fn show_controls(s: &State) {
-    let use_zh = zh::enabled();
+    let localized = i18n::enabled();
     let list = control_rows();
     let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
     let top = s.menu.top[CONTROLS_PAGE];
     let mut rows = Vec::new();
     rows.push(title_bar(CONTROLS_PAGE));
-    let subtitle = if use_zh {
-        zh::page_subtitle(CONTROLS_PAGE)
+    let subtitle = if localized {
+        i18n::page_subtitle(CONTROLS_PAGE)
     } else {
         "Live Mouse & Keyboard (set in-game Controls preset to Classic)."
     };
@@ -1075,14 +1027,15 @@ fn show_controls(s: &State) {
         let (label, value, when, _) = control_row_view(item);
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let when_tone = match when {
-            "next start" | "重启生效" => Tone::Later,
-            "rebind" | "改键" => Tone::Dim,
+            "next start" => Tone::Later,
+            "rebind" => Tone::Dim,
             _ => Tone::Now,
         };
+        let when = if when == "rebind" { i18n::rebind_badge() } else { i18n::text(when, when) };
         let mut spans = vec![span(LABEL_AT, label, label_tone)];
         if selected && s.menu.rebind.is_some() {
-            let placeholder = if use_zh { zh::listening_placeholder() } else { "[ Press key... ]" };
-            let badge = if use_zh { zh::listening_badge() } else { "listening" };
+            let placeholder = if localized { i18n::listening_placeholder() } else { "[ Press key... ]" };
+            let badge = if localized { i18n::listening_badge() } else { "listening" };
             spans.push(span(VALUE_AT, placeholder, Tone::Later));
             spans.push(span(WHEN_AT, badge, Tone::Later));
         } else if let Some(e) = s.menu.edit.filter(|_| selected) {
@@ -1104,19 +1057,19 @@ fn show_controls(s: &State) {
     }
 
     let effect_text = if s.menu.rebind.is_some() {
-        if use_zh {
-            zh::rebind_effect_prompt().to_owned()
+        if localized {
+            i18n::rebind_effect_prompt().to_owned()
         } else {
             "Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears.".to_owned()
         }
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
-        if use_zh {
-            zh::bind_effect_detail(mnk::CONTROLS[i].default_text)
+        if localized {
+            i18n::bind_effect_detail(mnk::CONTROLS[i].default_text)
         } else {
             format!("Default: {}. Applies immediately and saves to bindings.ini.", mnk::CONTROLS[i].default_text)
         }
-    } else if use_zh {
-        zh::controls_effect_detail().to_owned()
+    } else if localized {
+        i18n::controls_effect_detail().to_owned()
     } else {
         "Applies immediately and saves to bindings.ini. Hotkeys: F5 on-foot, F6 cursor, F8 auto-center, [/] sens.".to_owned()
     };
@@ -1130,9 +1083,9 @@ fn show_controls(s: &State) {
     }
 
     let status = s.menu.note.clone().unwrap_or_else(|| match mnk::bindings_path() {
-        Some(p) if use_zh => zh::bindings_file_status(&p.display().to_string()),
+        Some(p) if localized => i18n::bindings_file_status(&p.display().to_string()),
         Some(p) => format!("File: {}", p.display()),
-        None if use_zh => zh::bindings_inactive_status().to_owned(),
+        None if localized => i18n::bindings_inactive_status().to_owned(),
         None => "Inactive: Mouse & Keyboard disabled (LARP_MNK=0, Enabled=0, or invalid bindings.ini).".to_owned(),
     });
     let max_status = (COLUMNS - 2) as usize;
@@ -1154,8 +1107,8 @@ fn show_controls(s: &State) {
     };
     rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
     rows.push(rule());
-    let hints = if use_zh {
-        zh::footer_hints(s.menu.rebind.is_some(), s.menu.edit.is_some(), true)
+    let hints = if localized {
+        i18n::footer_hints(s.menu.rebind.is_some(), s.menu.edit.is_some(), true)
     } else if s.menu.rebind.is_some() {
         "Press key or Mouse1-5   Esc cancel   Delete clear"
     } else if s.menu.edit.is_some() {
@@ -1169,8 +1122,8 @@ fn show_controls(s: &State) {
 
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &mut State) {
-    let use_zh = zh::enabled();
-    let badge = if use_zh { zh::when_badge } else { when_text };
+    let localized = i18n::enabled();
+    let badge = if localized { i18n::when_badge } else { when_text };
     let page = s.menu.page;
     let mut previous = s.menu.slider.take();
     if page == CONTROLS_PAGE {
@@ -1182,8 +1135,8 @@ fn show(s: &mut State) {
     let top = s.menu.top[page];
     let mut rows = Vec::new();
     rows.push(title_bar(page));
-    let about_page = if use_zh {
-        zh::page_subtitle(page)
+    let about_page = if localized {
+        i18n::page_subtitle(page)
     } else {
         match PAGES[page] {
             Page::Picture => "Read in the title's code.",
@@ -1208,9 +1161,9 @@ fn show(s: &mut State) {
         if opt.def.target == Target::FirstPersonFov {
             let edit = s.menu.edit.filter(|_| selected);
             let mut slider = fov::row(opt, selected, edit);
-            if use_zh {
+            if localized {
                 for part in &mut slider.spans {
-                    part.text = zh::fov_text(&part.text);
+                    part.text = i18n::fov_text(&part.text);
                 }
             }
             rows.push(slider);
@@ -1220,29 +1173,29 @@ fn show(s: &mut State) {
             continue;
         }
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let label = if use_zh {
-            zh::setting(opt.def.key).map_or(opt.def.label, |(l, _)| l)
+        let label = if localized {
+            i18n::pair(opt.def.key, (opt.def.label, opt.def.about)).0
         } else {
             opt.def.label
         };
         let mut spans = vec![span(LABEL_AT, label, label_tone)];
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
             (Some((text, _)), _) => {
-                let shown = if use_zh { zh::choice_text(text) } else { text.clone() };
-                let badge = if use_zh { zh::env_badge() } else { "environment" };
+                let shown = if localized { i18n::choice_text(text) } else { text.clone() };
+                let badge = if localized { i18n::env_badge() } else { "environment" };
                 spans.push(span(VALUE_AT, shown, Tone::Fixed));
                 spans.push(span(WHEN_AT, badge, Tone::Fixed));
             }
             (None, Some(e)) => {
                 let raw = opt.text(pick(e));
-                let val = if use_zh { zh::choice_text(&raw) } else { raw };
+                let val = if localized { i18n::choice_text(&raw) } else { raw };
                 spans.push(span(VALUE_AT, format!("< {val} >"), Tone::Value));
                 let (w, t) = badge(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
             }
             (None, None) => {
                 let raw = opt.text(opt.wanted);
-                let val = if use_zh { zh::choice_text(&raw) } else { raw };
+                let val = if localized { i18n::choice_text(&raw) } else { raw };
                 spans.push(span(VALUE_AT, val, Tone::Value));
                 let (w, t) = badge(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
@@ -1260,8 +1213,8 @@ fn show(s: &mut State) {
     rows.push(rule());
     let selected = list.get(at).map(|&o| &s.opts[o]);
     let mut about = selected.map_or_else(Vec::new, |o| {
-        let text = if use_zh {
-            zh::setting(o.def.key).map_or(o.def.about, |(_, a)| a)
+        let text = if localized {
+            i18n::pair(o.def.key, (o.def.label, o.def.about)).1
         } else {
             o.def.about
         };
@@ -1274,8 +1227,8 @@ fn show(s: &mut State) {
     let (effect, effect_tone, state_line) = match selected {
         Some(o) => match (&o.env, o.def.env) {
             (Some((text, _)), Some(var)) => (
-                if use_zh {
-                    zh::env_locked_detail(var, text)
+                if localized {
+                    i18n::env_locked_detail(var, text)
                 } else {
                     format!("Fixed by {var}={text} in the environment; the file's value is not used.")
                 },
@@ -1294,15 +1247,15 @@ fn show(s: &mut State) {
                     Tone::Later
                 };
                 let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
-                    if use_zh {
-                        zh::this_run_note(&zh::choice_text(&o.text(o.running)))
+                    if localized {
+                        i18n::this_run_note(&i18n::choice_text(&o.text(o.running)))
                     } else {
                         format!("This run: {}.", o.text(o.running))
                     }
                 } else {
                     super::ours_status(o.def.target)
                 };
-                let when_line = if use_zh { zh::when_detail(when) } else { file::when(when) };
+                let when_line = if localized { i18n::when_detail(when) } else { file::when(when) };
                 (when_line, tone, running)
             }
         },
@@ -1314,7 +1267,7 @@ fn show(s: &mut State) {
         rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
     }
     let line = match s.menu.note.as_deref() {
-        Some(SAVE_ERROR) if use_zh => zh::SAVE_ERROR.to_owned(),
+        Some(SAVE_ERROR) if localized => i18n::save_error().to_owned(),
         Some(note) => note.to_owned(),
         None => state_line,
     };
@@ -1325,8 +1278,8 @@ fn show(s: &mut State) {
             Band::Plain,
             vec![span(
                 1,
-                if use_zh {
-                    zh::no_hooks_status()
+                if localized {
+                    i18n::no_hooks_status()
                 } else {
                     "No hooks for this build: the title's settings are not changed."
                 },
@@ -1336,13 +1289,13 @@ fn show(s: &mut State) {
     }
     rows.push(rule());
     let hints = if s.menu.edit.is_some() && selected.is_some_and(|o| o.def.target == Target::FirstPersonFov) {
-        if use_zh {
-            zh::fov_hints()
+        if localized {
+            i18n::fov_hints()
         } else {
             "Left/Right adjust   Down reset   A/Enter save   B/Esc cancel"
         }
-    } else if use_zh {
-        zh::footer_hints(false, s.menu.edit.is_some(), false)
+    } else if localized {
+        i18n::footer_hints(false, s.menu.edit.is_some(), false)
     } else if s.menu.edit.is_some() {
         "Left/Right choose   A/Enter set   B/Esc cancel"
     } else {
@@ -1759,12 +1712,11 @@ mod tests {
     }
 
     #[test]
-    fn zh_translations_cover_all_settings_and_controls_and_fit_panel() {
+    fn simplified_chinese_covers_all_settings_and_controls_and_fits_panel() {
         let max_label = usize::from(VALUE_AT - LABEL_AT);
         let max_about_width = usize::from(COLUMNS - 2);
         for def in larp_game::settings::SETTINGS {
-            let (label, about) = zh::setting(def.key)
-                .unwrap_or_else(|| panic!("missing zh translation for setting '{}'", def.key));
+            let (label, about) = i18n::simplified_chinese_pair(def.key);
             assert!(
                 overlay::display_width(label) < max_label,
                 "setting label '{}' too wide: {}",
@@ -1788,7 +1740,7 @@ mod tests {
                 );
             }
             for choice in def.choices {
-                let translated = zh::choice_text(choice.text);
+                let translated = i18n::simplified_chinese_text(choice.text);
                 assert!(
                     overlay::display_width(&translated) + 4 <= usize::from(WHEN_AT - VALUE_AT),
                     "choice '{}' for '{}' too wide: {}",
@@ -1799,8 +1751,7 @@ mod tests {
             }
         }
         for meta in mnk::CONTROLS {
-            let (label, about) = zh::control_bind(meta.key)
-                .unwrap_or_else(|| panic!("missing zh translation for control '{}'", meta.key));
+            let (label, about) = i18n::simplified_chinese_pair(meta.key);
             assert!(
                 overlay::display_width(label) < max_label,
                 "control label '{}' too wide: {}",
@@ -1816,8 +1767,25 @@ mod tests {
                 wrapped
             );
         }
-        assert!(overlay::display_width(zh::page_subtitle(0)) < usize::from(WHEN_AT + 6));
-        assert!(overlay::display_width(zh::page_subtitle(1)) < usize::from(WHEN_AT + 6));
-        assert!(overlay::display_width(zh::page_subtitle(2)) < usize::from(WHEN_AT + 6));
+        for key in ["native_actions", "wheel_switch", "auto_pad_layout", "prompt_style", "reset_defaults"] {
+            let (label, about) = i18n::simplified_chinese_pair(key);
+            assert!(
+                overlay::display_width(label) < max_label,
+                "control row label '{}' too wide: {}",
+                key,
+                label
+            );
+            let wrapped = wrap(about, max_about_width);
+            assert!(
+                wrapped.len() <= ABOUT_ROWS,
+                "control row about '{}' wrapped to {} lines: {:?}",
+                key,
+                wrapped.len(),
+                wrapped
+            );
+        }
+        assert!(overlay::display_width(i18n::simplified_chinese_text("subtitle_0")) < usize::from(WHEN_AT + 6));
+        assert!(overlay::display_width(i18n::simplified_chinese_text("subtitle_1")) < usize::from(WHEN_AT + 6));
+        assert!(overlay::display_width(i18n::simplified_chinese_text("subtitle_2")) < usize::from(WHEN_AT + 6));
     }
 }

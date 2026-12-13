@@ -232,6 +232,7 @@ fn fallback_box(wide: bool) -> Glyph {
     }
 }
 
+#[cfg(windows)]
 fn rasterize_gdi(c: char, wide: bool) -> Option<Glyph> {
     use windows::Win32::Foundation::{COLORREF, RECT};
     use windows::Win32::Graphics::Gdi::{
@@ -243,7 +244,7 @@ fn rasterize_gdi(c: char, wide: bool) -> Option<Glyph> {
     };
     use windows::core::w;
 
-    let w = if wide { WIDE_WIDTH } else { 2 * WIDTH };
+    let w = WIDE_WIDTH;
     let h = 2 * HEIGHT;
 
     // SAFETY: owns temporary GDI DC/bitmap/font handles for this call and frees them before returning.
@@ -277,6 +278,13 @@ fn rasterize_gdi(c: char, wide: bool) -> Option<Glyph> {
         std::ptr::write_bytes(bits.cast::<u8>(), 0, w * h * 4);
         let old_bmp = SelectObject(hdc, hbmp.into());
 
+        let face = if ('\u{ac00}'..='\u{d7a3}').contains(&c) {
+            w!("Malgun Gothic")
+        } else if wide {
+            w!("Microsoft YaHei UI")
+        } else {
+            w!("Segoe UI")
+        };
         let hfont = CreateFontW(
             -16,
             0,
@@ -291,7 +299,7 @@ fn rasterize_gdi(c: char, wide: bool) -> Option<Glyph> {
             CLIP_DEFAULT_PRECIS,
             ANTIALIASED_QUALITY,
             FF_DONTCARE.0 as u32,
-            w!("Microsoft YaHei UI"),
+            face,
         );
         let old_font = if !hfont.is_invalid() { SelectObject(hdc, hfont.into()) } else { Default::default() };
 
@@ -314,11 +322,23 @@ fn rasterize_gdi(c: char, wide: bool) -> Option<Glyph> {
             }
             Glyph::Wide(rows)
         } else {
+            let narrow_width = 2 * WIDTH;
+            let ink = |x: usize, y: usize| {
+                let pixel = &pixels[(y * w + x) * 4..];
+                pixel[0].max(pixel[1]).max(pixel[2])
+            };
+            let center = (w - narrow_width) / 2;
+            let has_ink = |x| (0..h).any(|y| ink(x, y) != 0);
+            let left = (0..center).find(|&x| has_ink(x)).unwrap_or(center);
+            let right = (center + narrow_width..w)
+                .rfind(|&x| has_ink(x))
+                .map_or(center + narrow_width, |x| x + 1);
             let mut rows = [[0u8; 2 * WIDTH]; 2 * HEIGHT];
-            for y in 0..h {
-                for x in 0..w {
-                    let p = &pixels[(y * w + x) * 4..];
-                    rows[y][x] = p[0].max(p[1]).max(p[2]);
+            for (y, row) in rows.iter_mut().enumerate() {
+                for (x, alpha) in row.iter_mut().enumerate() {
+                    let from = left + x * (right - left) / narrow_width;
+                    let to = left + (x + 1) * (right - left) / narrow_width;
+                    *alpha = (from..to).map(|sample| ink(sample, y)).max().unwrap_or(0);
                 }
             }
             Glyph::Narrow(rows)
@@ -337,30 +357,86 @@ fn rasterize_gdi(c: char, wide: bool) -> Option<Glyph> {
     }
 }
 
+#[cfg(not(windows))]
+fn rasterize_gdi(_c: char, _wide: bool) -> Option<Glyph> {
+    None
+}
+
+const MAX_CACHED_GLYPHS: usize = 4096;
+
+fn glyph_cache() -> &'static Mutex<HashMap<char, Glyph>> {
+    static CACHE: OnceLock<Mutex<HashMap<char, Glyph>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn insert_bounded(map: &mut HashMap<char, Glyph>, c: char, g: Glyph, cap: usize) {
+    if !map.contains_key(&c) && map.len() >= cap {
+        map.clear();
+    }
+    map.insert(c, g);
+}
+
 /// The glyph of `c` as alpha coverage rows (`0..=255`): Scale2x for ASCII, cached Windows GDI
-/// rasterization (`Microsoft YaHei UI`) for non-ASCII characters.
+/// rasterization for non-ASCII characters.
 pub(crate) fn glyph(c: char) -> Glyph {
     if (0x20..0x7F).contains(&(c as u32)) {
         return ascii_glyph(c);
     }
-    static CACHE: OnceLock<Mutex<HashMap<char, Glyph>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(&g) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&c) {
+    if let Some(&g) = glyph_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&c) {
         return g;
     }
     let wide = is_wide(c);
     let g = rasterize_gdi(c, wide).unwrap_or_else(|| fallback_box(wide));
-    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(c, g);
+    let mut map = glyph_cache().lock().unwrap_or_else(|e| e.into_inner());
+    insert_bounded(&mut map, c, g, MAX_CACHED_GLYPHS);
     g
+}
+
+/// Rasterizes and caches unique non-ASCII characters in `text` ahead of overlay
+/// rendering so GDI rasterization happens off the frame draw path.
+pub(crate) fn prewarm_text(text: &str) {
+    for c in text.chars() {
+        if !c.is_ascii() {
+            let _ = glyph(c);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Glyph, WIDE_WIDTH, display_width, glyph};
+    use super::{Glyph, MAX_CACHED_GLYPHS, WIDE_WIDTH, display_width, glyph, insert_bounded};
 
     #[test]
-    fn wide_glyphs_measure_two_columns_and_rasterize_via_gdi() {
+    fn display_width_counts_wide_and_narrow_characters() {
         assert_eq!(display_width("画面 A"), 6);
+        assert_eq!(display_width("ЖЩŁąğİ 한글"), 11);
+    }
+
+    #[test]
+    fn glyph_cache_stays_within_max_capacity() {
+        let mut cache = super::HashMap::new();
+        let dummy = super::fallback_box(false);
+        for code in 0..=MAX_CACHED_GLYPHS {
+            let c = char::from_u32(0x4E00 + code as u32).unwrap();
+            insert_bounded(&mut cache, c, dummy, MAX_CACHED_GLYPHS);
+        }
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launcher_scripts_fit_their_grid_cells() {
+        for character in ['Ж', 'Щ', 'Ł', 'ą', 'ğ', 'İ', '한', '글'] {
+            let rasterized = super::rasterize_gdi(character, super::is_wide(character)).unwrap();
+            assert_eq!(rasterized.width(), if super::is_wide(character) { WIDE_WIDTH } else { 2 * super::WIDTH });
+            assert!((0..2 * super::HEIGHT).any(|y| (0..rasterized.width()).any(|x| rasterized.alpha(y, x) > 0)), "{character}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wide_glyphs_measure_two_columns_and_rasterize_via_gdi() {
+        super::prewarm_text("画");
         let g = glyph('画');
         assert_eq!(g.width(), WIDE_WIDTH);
         assert!(matches!(g, Glyph::Wide(_)));

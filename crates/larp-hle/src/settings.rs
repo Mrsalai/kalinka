@@ -24,7 +24,7 @@
 
 mod file;
 mod menu;
-mod zh;
+mod i18n;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -568,6 +568,7 @@ fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
         live: false,
         applied: false,
     });
+    i18n::prewarm_current_locale();
 }
 
 /// The output size this run asks for (the environment's); `None` where the
