@@ -15641,8 +15641,8 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let shot = crate::screenshot::wanted();
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || shot;
+        let shot = crate::screenshot::begin();
+        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || shot.is_some();
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
@@ -15656,6 +15656,9 @@ impl Host {
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                if shot.is_some() {
+                    crate::screenshot::readback_failed();
+                }
                 return None;
             };
             // Sent ahead ([`late`]) unless the frame is to be
@@ -15742,7 +15745,7 @@ impl Host {
                 }
             }
             let saved = crate::capture::wanted(frame);
-            let capture = (saved || shot)
+            let capture = (saved || shot.is_some())
                 .then(|| {
                     if drawn && !crate::capture::scene_only() {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -15792,12 +15795,14 @@ impl Host {
                 retire(panel);
             }
             if let Some((buffer, footprint)) = capture {
-                if shot {
-                    crate::screenshot::save(&buffer, &footprint);
+                if let Some(shot) = shot {
+                    crate::screenshot::save(shot, &buffer, &footprint);
                 }
                 if saved {
                     crate::capture::save_read_back(frame, &buffer, &footprint);
                 }
+            } else if shot.is_some() {
+                crate::screenshot::readback_failed();
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");

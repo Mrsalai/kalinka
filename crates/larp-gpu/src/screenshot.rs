@@ -1,30 +1,69 @@
 //! Screenshots at the player's request (F12, or the pad's chord: see
-//! `larp_hle`'s input): the next presented frame, at full size and without
+//! `larp_hle`'s input): the next available frame, at full size and without
 //! the layer's own panels (they are drawn after the picture is read), saved
 //! as a PNG in the screenshots folder: `LARP_SCREENSHOTS`, else
 //! `screenshots` beside the folder of `larp.exe`. A short note at the top
 //! of the screen says where it went.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-/// A screenshot is asked for and not yet taken.
-static ASKED: AtomicBool = AtomicBool::new(false);
+/// Keep at most one full-sized screenshot in memory. Further button
+/// presses during encoding or disk I/O request one more frame.
+struct Requests(AtomicU8);
+
+const PENDING: u8 = 1;
+const BUSY: u8 = 2;
+static REQUESTS: Requests = Requests(AtomicU8::new(0));
+
+/// Held from the decision to read back a frame until the PNG writer
+/// finishes. A failed readback or worker launch also releases the slot.
+pub(crate) struct Shot<'a>(&'a AtomicU8);
+
+impl Requests {
+    fn request(&self) {
+        self.0.fetch_or(PENDING, Ordering::Release);
+    }
+
+    fn begin(&self) -> Option<Shot<'_>> {
+        // An ordinary present only needs a load. Claim the request before
+        // allocation so a failure cannot force synchronous copies forever.
+        if self.0.load(Ordering::Relaxed) != PENDING {
+            return None;
+        }
+        self.0
+            .compare_exchange(PENDING, BUSY, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        Some(Shot(&self.0))
+    }
+}
+
+impl Drop for Shot<'_> {
+    fn drop(&mut self) {
+        // Preserve any request that arrived after this capture started.
+        self.0.fetch_and(!BUSY, Ordering::Release);
+    }
+}
+
 /// The note's number, so that an older note's timer does not hide a newer one.
 static NOTE: AtomicU64 = AtomicU64::new(0);
 
-/// Asks for a screenshot of the next presented frame.
+/// Asks for a screenshot of the next available frame.
 pub fn take() {
-    ASKED.store(true, Ordering::Release);
+    REQUESTS.request();
     tracing::info!(folder = %folder().display(), "screenshot: asked for");
 }
 
-/// Whether the next present is to be read back for a screenshot.
-pub(crate) fn wanted() -> bool {
-    ASKED.load(Ordering::Acquire)
+pub(crate) fn begin() -> Option<Shot<'static>> {
+    REQUESTS.begin()
+}
+
+pub(crate) fn readback_failed() {
+    tracing::warn!("screenshot: frame readback failed");
+    note("Screenshot not saved: readback failed".into());
 }
 
 /// The folder screenshots go to.
@@ -146,8 +185,11 @@ fn rgb_rows(width: u32, height: u32, pitch: usize, kind: Pixels, rows: &[u8]) ->
 /// Saves the frame read back into `buffer` (the copy has finished) as a
 /// screenshot. Hold the readback until the worker has finished converting
 /// the pixels so tone mapping never runs on the present thread.
-pub(crate) fn save(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
-    ASKED.store(false, Ordering::Release);
+pub(crate) fn save(
+    shot: Shot<'static>,
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
     let f = footprint.Footprint;
     let Some(kind) = pixels(f.Format, crate::hdr::hdr_active()) else {
         tracing::warn!(format = f.Format.0, "screenshot: unsupported pixel format");
@@ -159,25 +201,16 @@ pub(crate) fn save(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE
     let folder = folder();
     let path = folder.join(name());
     let write = move || {
-        let mut data = std::ptr::null_mut();
-        // SAFETY: this resource is dedicated to one completed copy. The
-        // footprint starts at zero and the last row may have no padding.
-        let raw = unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
-                tracing::warn!("screenshot: could not map the readback buffer");
-                note("Screenshot not saved: readback failed".into());
-                return;
-            }
-            let pitch = f.RowPitch as usize;
-            let len = pitch * (h as usize - 1) + w as usize * 4;
-            let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-            let raw = rgb_rows(w, h, pitch, kind, rows);
-            let written = D3D12_RANGE::default();
-            buffer.Unmap(0, Some(&raw const written));
-            raw
+        let _shot = shot;
+        let Some(raw) = crate::capture::with_color_rows(&buffer, &f, |rows| {
+            rgb_rows(w, h, f.RowPitch as usize, kind, rows)
+        }) else {
+            readback_failed();
+            return;
         };
         drop(buffer);
         let png = crate::capture::png(w, h, &raw, 1);
+        drop(raw);
         let written = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&path, png));
         match written {
             Ok(()) => {
@@ -193,6 +226,7 @@ pub(crate) fn save(buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE
     };
     if let Err(e) = std::thread::Builder::new().name("screenshot".into()).spawn(write) {
         tracing::warn!(error = %e, "screenshot: not saved; no thread for it");
+        note("Screenshot not saved: could not start the writer".into());
     }
 }
 
@@ -221,6 +255,43 @@ pub fn note_for(text: String, long: std::time::Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_writer_keeps_one_follow_up_without_more_readbacks() {
+        let requests = Requests(AtomicU8::new(0));
+        assert!(requests.begin().is_none());
+        requests.request();
+        requests.request();
+        let first = requests.begin().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..1000 {
+                    requests.request();
+                    assert!(requests.begin().is_none());
+                }
+            });
+        });
+        drop(first);
+        let follow_up = requests.begin().unwrap();
+        assert!(requests.begin().is_none());
+        drop(follow_up);
+        assert!(requests.begin().is_none());
+    }
+
+    #[test]
+    fn failed_readback_and_unstarted_writer_release_the_slot_without_retrying() {
+        let requests = Requests(AtomicU8::new(0));
+        requests.request();
+        drop(requests.begin().unwrap());
+        assert!(requests.begin().is_none());
+        requests.request();
+        let shot = requests.begin().unwrap();
+        let writer = move || drop(shot);
+        drop(writer);
+        assert!(requests.begin().is_none());
+        requests.request();
+        assert!(requests.begin().is_some());
+    }
 
     #[test]
     fn rows_of_each_format() {

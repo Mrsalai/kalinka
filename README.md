@@ -54,7 +54,9 @@ Use a portable ZIP that includes the `linux` directory. Follow the [Linux guide]
 
 Open **Settings → Shaders** or use **Shaders** next to **Play** in the bottom bar. **Warm cache** replays the pipeline lists from your earlier runs. **Check and repair** verifies the lists and the compiled blobs. Close the game before using either action. The launcher shows separate counts because one game pipeline can produce several host variants and different game pipelines can share a blob. After a driver change, warm the cache again. If the drive reports a seek penalty, you can choose an SSD under **Settings → Game & Paths**.
 
-Use **F10 → Discord** to switch Rich Presence on or off. The activity shows the game and elapsed time. **View + Menu** or **LB + RB + View** toggles F10 on a controller. **F12** or **View + right stick click** saves a PNG in the screenshots folder. HDR10 frames are tone-mapped to sRGB.
+Use **F10 → Discord** to switch Rich Presence on or off. The activity shows the game and elapsed time. **View + Menu** or **LB + RB + View** toggles F10 on a controller.
+
+**F12** or **View + right stick click** saves a PNG in the screenshots folder. HDR10 frames are tone-mapped to sRGB. While a screenshot is saving, further presses queue one more shot. If capture fails, press the shortcut again to retry.
 
 ### Command line
 

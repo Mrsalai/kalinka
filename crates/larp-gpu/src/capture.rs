@@ -299,29 +299,66 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
     let path = folder.join(format!("{name}.png"));
     let write = move || {
         let png = png(w, h, &raw, 3);
+        drop(raw);
         match std::fs::write(&path, png) {
             Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
             Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
         }
     };
-    if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
+    // A diagnostic dump can contain hundreds of targets. Apply backpressure
+    // on the dumping thread instead of starting a writer for every target.
+    static WRITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(slot) = WriterSlot::claim(&WRITERS) else {
+        return write();
+    };
+    if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(move || {
+        let _slot = slot;
+        write();
+    }) {
         tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
+    }
+}
+
+struct WriterSlot<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> WriterSlot<'a> {
+    fn claim(count: &'a std::sync::atomic::AtomicUsize) -> Option<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        count.fetch_update(Relaxed, Relaxed, |n| (n < 2).then(|| n + 1)).ok()?;
+        Some(Self(count))
+    }
+}
+
+impl Drop for WriterSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 /// A PNG file of 8-bit RGB filter rows (`raw`: each row's filter byte,
 /// then its pixels), compressed at `level`.
 pub(crate) fn png(w: u32, h: u32, raw: &[u8], level: i32) -> Vec<u8> {
-    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    // Compress straight into IDAT. The signature, IHDR, three chunk
+    // headers and CRCs account for the other 57 bytes in the file.
+    let bound = zlib_rs::compress_bound(raw.len());
+    let mut png = Vec::with_capacity(57 + bound);
+    png.extend(b"\x89PNG\r\n\x1a\n");
     let mut header = Vec::new();
     header.extend(w.to_be_bytes());
     header.extend(h.to_be_bytes());
     header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
     chunk(&mut png, b"IHDR", &header);
-    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, raw, zlib_rs::DeflateConfig::new(level));
+    let start = png.len();
+    png.extend(b"\0\0\0\0IDAT");
+    let body = png.len();
+    png.resize(body + bound, 0);
+    let (idat, rc) = zlib_rs::compress_slice(&mut png[body..], raw, zlib_rs::DeflateConfig::new(level));
     debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-    chunk(&mut png, b"IDAT", idat);
+    let len = idat.len();
+    png.truncate(body + len);
+    png[start..start + 4].copy_from_slice(&(len as u32).to_be_bytes());
+    let crc = crc32(&png[start + 4..]);
+    png.extend(crc.to_be_bytes());
     chunk(&mut png, b"IEND", &[]);
     png
 }
@@ -431,6 +468,54 @@ fn read_back_of(
     }
 }
 
+/// The copy's buffer can end at the last pixel, before the final row's padding.
+fn color_span(f: &D3D12_SUBRESOURCE_FOOTPRINT, available: usize) -> Option<usize> {
+    let row = (f.Width as usize).checked_mul(4)?;
+    let pitch = f.RowPitch as usize;
+    if row == 0 || row > pitch || f.Depth != 1 {
+        return None;
+    }
+    let last = (f.Height as usize).checked_sub(1)?.checked_mul(pitch)?;
+    last.checked_add(row).filter(|&end| end <= available)
+}
+
+/// Only called with a completed, dedicated readback copy starting at offset zero.
+/// Keep the mapping scoped to the callback, including on early returns.
+fn with_readback<T>(buffer: &ID3D12Resource, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
+    struct Mapping<'a>(&'a ID3D12Resource);
+    impl Drop for Mapping<'_> {
+        fn drop(&mut self) {
+            let written = D3D12_RANGE::default();
+            // SAFETY: this guard owns one successful read-only map.
+            unsafe { self.0.Unmap(0, Some(&raw const written)) };
+        }
+    }
+    // SAFETY: each copy made by read_back_of uses a buffer of exactly
+    // GetCopyableFootprints' total size. No reference can outlive the map.
+    unsafe {
+        let desc = buffer.GetDesc();
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || desc.Width > isize::MAX as u64 {
+            return None;
+        }
+        let mut data = std::ptr::null_mut();
+        buffer.Map(0, None, Some(&mut data)).ok()?;
+        let _mapping = Mapping(buffer);
+        let data = std::ptr::NonNull::new(data.cast::<u8>())?;
+        Some(read(std::slice::from_raw_parts(data.as_ptr(), desc.Width as usize)))
+    }
+}
+
+pub(crate) fn with_color_rows<T>(
+    buffer: &ID3D12Resource,
+    f: &D3D12_SUBRESOURCE_FOOTPRINT,
+    read: impl FnOnce(&[u8]) -> T,
+) -> Option<T> {
+    with_readback(buffer, |bytes| {
+        let len = color_span(f, bytes.len())?;
+        Some(read(&bytes[..len]))
+    })?
+}
+
 /// Saves a frame read back by [`read_back`] (8-bit color only).
 pub(crate) fn save_read_back(
     frame: u64,
@@ -446,17 +531,10 @@ pub(crate) fn save_read_back(
             return;
         }
     };
-    let mut data = std::ptr::null_mut();
-    // SAFETY: the copy finished (every submission is waited for); the
-    // mapping spans the footprint's rows.
-    unsafe {
-        if buffer.Map(0, None, Some(&mut data)).is_err() {
-            return;
-        }
-        let len = f.RowPitch as usize * f.Height as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
-        buffer.Unmap(0, None);
+    if with_color_rows(buffer, &f, |rows| {
+        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows)
+    }).is_none() {
+        tracing::warn!(frame, "capture: could not read the frame");
     }
 }
 
@@ -1191,14 +1269,8 @@ fn dump_one(
     }
     let Some((buffer, footprint)) = read else { return };
     let f = footprint.Footprint;
-    let mut data = std::ptr::null_mut();
-    // SAFETY: the copy finished; the mapping spans the footprint's rows.
-    unsafe {
-        if buffer.Map(0, None, Some(&mut data)).is_err() {
-            return;
-        }
+    let _ = with_readback(&buffer, |rows| {
         let pitch = f.RowPitch as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
         // A 24-bit depth plane comes back as 32-bit words: which depth values
         // (low 24 bits) and which top bytes it holds, the most common first.
         if matches!(d.Format.0, 44..=47) {
@@ -1228,8 +1300,7 @@ fn dump_one(
         } else {
             tracing::debug!(format = f.Format.0, ?resource, "capture: a target not dumped, for its format");
         }
-        buffer.Unmap(0, None);
-    }
+    });
 }
 
 #[cfg(feature = "diagnostics")]
@@ -1651,6 +1722,81 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+#[cfg(test)]
+mod readback_tests {
+    use super::*;
+
+    #[test]
+    fn target_dumps_bound_background_writers_and_reuse_slots() {
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let a = WriterSlot::claim(&count).unwrap();
+        let b = WriterSlot::claim(&count).unwrap();
+        assert!(WriterSlot::claim(&count).is_none());
+        drop(a);
+        assert!(WriterSlot::claim(&count).is_some());
+        drop(b);
+        assert_eq!(count.into_inner(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device, no game"]
+    fn mapped_readback_uses_the_actual_buffer_size_on_hardware() {
+        let host = crate::host::host().unwrap();
+        let buffer = host.read_back_buffer(crate::hostmem::Pool::Diagnostics, 268).unwrap();
+        let mut f = D3D12_SUBRESOURCE_FOOTPRINT {
+            Width: 3, Height: 2, Depth: 1, RowPitch: 256, ..Default::default()
+        };
+        for _ in 0..128 {
+            assert_eq!(with_color_rows(&buffer, &f, |rows| rows.len()), Some(268));
+        }
+        f.Width = 4;
+        assert!(with_color_rows(&buffer, &f, |_| ()).is_none());
+        f.Width = 3;
+        assert_eq!(with_color_rows(&buffer, &f, |rows| rows.len()), Some(268));
+    }
+
+    #[test]
+    fn last_row_needs_only_its_pixels() {
+        let mut f = D3D12_SUBRESOURCE_FOOTPRINT {
+            Width: 3, Height: 2, Depth: 1, RowPitch: 256, ..Default::default()
+        };
+        assert_eq!(color_span(&f, 512), Some(268));
+        assert_eq!(color_span(&f, 268), Some(268));
+        assert_eq!(color_span(&f, 267), None);
+        f.Height = 1;
+        assert_eq!(color_span(&f, 12), Some(12));
+        f.RowPitch = 11;
+        assert_eq!(color_span(&f, 12), None);
+        f.Height = 0;
+        f.RowPitch = 256;
+        assert_eq!(color_span(&f, 256), None);
+    }
+
+    #[test]
+    fn png_keeps_the_filter_rows_and_chunk_checksums() {
+        let raw = [0, 12, 35, 78, 120, 210, 32, 0, 54, 46, 29, 70, 8, 99];
+        for level in [1, 3] {
+            let file = png(2, 2, &raw, level);
+            assert_eq!(&file[..8], b"\x89PNG\r\n\x1a\n");
+            let mut tail = &file[8..];
+            for name in [b"IHDR", b"IDAT", b"IEND"] {
+                let len = u32::from_be_bytes(tail[..4].try_into().unwrap()) as usize;
+                let chunk = &tail[4..8 + len];
+                assert_eq!(&chunk[..4], name);
+                assert_eq!(&tail[8 + len..12 + len], &crc32(chunk).to_be_bytes());
+                if name == b"IDAT" {
+                    let mut decoded = [0; 32];
+                    let (data, rc) = zlib_rs::decompress_slice(&mut decoded, &chunk[4..], Default::default());
+                    assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+                    assert_eq!(data, raw);
+                }
+                tail = &tail[12 + len..];
+            }
+            assert!(tail.is_empty());
+        }
+    }
 }
 
 #[cfg(test)]
