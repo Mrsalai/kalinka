@@ -101,8 +101,9 @@ mod bitcode;
 /// The wave-wide retry of SCC joined behind a per-lane skip, by thread-group size.
 #[cfg(test)]
 mod widen_tests;
+pub use by_hash::water_resolve_for;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for, water_resolve_for};
+pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
