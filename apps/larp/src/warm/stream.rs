@@ -9,6 +9,7 @@ use std::sync::{Mutex, mpsc::Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use larp_gpu::pipeline::warm::WarmIndex;
 
 use super::{
     Outcome, RECYCLE_AFTER, RETIRE_BELOW, available_memory, charge_job, close_worker, spawn_worker,
@@ -22,10 +23,10 @@ pub(super) struct Queue {
 }
 
 impl Queue {
-    pub(super) fn new(plan: larp_gpu::pipeline::warm::WarmPlan) -> Self {
-        let mut todo = VecDeque::with_capacity(plan.compute.len() + plan.graphics.len());
-        todo.extend(plan.compute);
-        todo.extend(plan.graphics);
+    pub(super) fn new(compute: Vec<usize>, graphics: Vec<usize>) -> Self {
+        let mut todo = VecDeque::with_capacity(compute.len() + graphics.len());
+        todo.extend(compute);
+        todo.extend(graphics);
         Self {
             todo,
             retry: VecDeque::new(),
@@ -82,17 +83,19 @@ impl Window {
     }
 }
 
-struct Activity {
+struct Activity<'a> {
+    index: Option<&'a WarmIndex>,
     began: Instant,
     last: Instant,
     busy_us: Vec<u64>,
     completed: usize,
 }
 
-impl Activity {
+impl Activity<'_> {
     fn new(threads: usize) -> Self {
         let now = Instant::now();
         Self {
+            index: None,
             began: now,
             last: now,
             busy_us: vec![0; threads],
@@ -130,7 +133,16 @@ impl Activity {
         let micros: u64 = fields.next().context("missing job time")?.parse()?;
         let slot: usize = fields.next().context("missing thread ID")?.parse()?;
         let busy = self.busy_us.get_mut(slot).context("invalid thread ID")?;
+        let name = fields.next();
+        if let Some(n) = name {
+            ensure!(!matches!(result, Outcome::Failed) && fields.next().is_none() &&
+                (n == "-" || (n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))),
+                "invalid driver blob name");
+        }
         window.record(idx, result)?;
+        if let (Some(index), Some(name)) = (self.index, name) {
+            index.record(idx, name);
+        }
         *busy = busy.saturating_add(micros);
         self.completed += 1;
         Ok(result)
@@ -202,6 +214,7 @@ pub(super) fn run(
     threads: usize,
     queue: &Mutex<Queue>,
     updates: Sender<Outcome>,
+    index: &WarmIndex,
 ) {
     let coordinator = Coordinator {
         id,
@@ -214,7 +227,7 @@ pub(super) fn run(
             eprintln!("worker {id}: retiring under memory pressure");
             return;
         }
-        let mut child = match spawn_worker(exe, threads) {
+        let mut child = match spawn_worker(exe, threads, index.index_only) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("worker {id}: failed to start: {e:#}");
@@ -223,6 +236,7 @@ pub(super) fn run(
         };
         let mut window = Window::default();
         let mut activity = Activity::new(threads);
+        activity.index = Some(index);
         // Drop both pipe ends before waiting, including on protocol errors.
         // The child drains its pool and flushes its blob writer on EOF.
         let result = coordinator.drive(
@@ -342,7 +356,7 @@ mod tests {
             pending: vec![42],
             ..Window::default()
         };
-        for line in ["R 42 C 1 2", "R 43 C 1 0", "R 42 ! 1 0", "R 42 C", "DONE"] {
+        for line in ["R 42 C 1 2", "R 43 C 1 0", "R 42 ! 1 0", "R 42 C", "R 42 C 1 0 invalid", "R 42 E 1 0 -", "DONE"] {
             assert!(activity.reply(line, &mut window).is_err());
         }
         assert_eq!(window.pending, [42]);

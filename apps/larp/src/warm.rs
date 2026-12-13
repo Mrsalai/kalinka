@@ -52,12 +52,13 @@ fn charge_job(outcome: Outcome) -> usize {
 /// `<cache>/pipelines`, and the replacement shaders.
 fn configure_caches() -> Result<()> {
     let cfg = larp_core::Config::load()?;
+    larp_hle::settings::load_shader_settings(&cfg);
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     Ok(())
 }
 
-fn spawn_worker(exe: &std::path::Path, threads: usize) -> Result<Child> {
+fn spawn_worker(exe: &std::path::Path, threads: usize, index_only: bool) -> Result<Child> {
     // Recheck at *every* start, including driver crash recovery and
     // recycling. A worker that cannot restart leaves the queue intact.
     ensure!(
@@ -71,8 +72,11 @@ fn spawn_worker(exe: &std::path::Path, threads: usize) -> Result<Child> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
+    command.args(["warm-worker", "--threads", &threads.to_string()]);
+    if index_only {
+        command.arg("--index-only");
+    }
     let mut child = command
-        .args(["warm-worker", "--threads", &threads.to_string()])
         .env("LARP_NO_ADVISOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -83,8 +87,13 @@ fn spawn_worker(exe: &std::path::Path, threads: usize) -> Result<Child> {
     // every pipeline. Only give jobs to workers that have finished initialization.
     if let Some(stdout) = child.stdout.as_mut() {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if line.trim() == "READY" {
-                return Ok(child);
+            let mut fields = line.split_ascii_whitespace();
+            if fields.next() == Some("READY") {
+                if fields.next() == larp_gpu::pipeline::warm::manifest_id().as_deref() {
+                    return Ok(child);
+                }
+                close_worker(child);
+                anyhow::bail!("warm worker and coordinator have different shader settings");
             }
         }
     }
@@ -97,7 +106,7 @@ fn close_worker(mut child: Child) {
     let _ = child.wait();
 }
 
-pub fn run(processes: Option<usize>, threads_per_process: Option<usize>, skip_shaders: bool) -> Result<()> {
+pub fn run(processes: Option<usize>, threads_per_process: Option<usize>, skip_shaders: bool, index_only: bool) -> Result<()> {
     configure_caches()?;
     let total_began = Instant::now();
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
@@ -105,7 +114,12 @@ pub fn run(processes: Option<usize>, threads_per_process: Option<usize>, skip_sh
     // plan. Initialize and, if necessary, migrate its pack before spawning.
     larp_gpu::pipeline::warm::init_gpu_for_warm()?;
 
-    if !skip_shaders {
+    if let Some(id) = larp_gpu::pipeline::warm::manifest_id() {
+        println!("Startup index identity: {id}");
+    } else {
+        ensure!(!index_only, "the startup index is disabled or unavailable");
+    }
+    if !skip_shaders && !index_only {
         let free = available_memory();
         let jobs = worker_limit(processes, cores, free);
         ensure!(
@@ -122,7 +136,12 @@ pub fn run(processes: Option<usize>, threads_per_process: Option<usize>, skip_sh
         );
     }
 
-    let plan = larp_gpu::pipeline::warm::build_warm_plan();
+    let mut plan = larp_gpu::pipeline::warm::build_warm_plan();
+    plan.index.index_only = index_only;
+    if index_only {
+        println!("Indexing graphics blobs already on disk. Missing pipelines will be left for a normal warm.");
+        plan.compute.clear();
+    }
     let compute_len = plan.compute.len();
     let graphics_len = plan.graphics.len();
     let total = compute_len + graphics_len;
@@ -133,8 +152,16 @@ pub fn run(processes: Option<usize>, threads_per_process: Option<usize>, skip_sh
         return Ok(());
     }
 
+    let mut graphics = plan.graphics;
+    graphics.retain(|&idx| !plan.index.covered(idx));
+    let indexed = graphics_len - graphics.len();
+    println!("Startup index: {indexed}/{graphics_len} graphics jobs already covered");
+    if index_only && indexed == total {
+        println!("Index complete: checked={indexed}, all graphics jobs already covered");
+        return Ok(());
+    }
     let free = available_memory();
-    let limit = worker_limit(processes, cores, free).min(total.div_ceil(8));
+    let limit = worker_limit(processes, cores, free).min((total - indexed).div_ceil(8));
     let (active_procs, threads) =
         pipeline_layout(limit, cores, threads_per_process, larp_shader::emit::host_is_amd());
     if let Some(n) = free {
@@ -154,7 +181,8 @@ pub fn run(processes: Option<usize>, threads_per_process: Option<usize>, skip_sh
     );
 
     let exe = std::env::current_exe().context("resolving current vodka.exe path")?;
-    let queue = Mutex::new(stream::Queue::new(plan));
+    let queue = Mutex::new(stream::Queue::new(plan.compute, graphics));
+    let index = &plan.index;
     let (updates, receiver) = mpsc::channel();
     let began = Instant::now();
 
@@ -163,17 +191,23 @@ pub fn run(processes: Option<usize>, threads_per_process: Option<usize>, skip_sh
     let counts = std::thread::scope(|scope| {
         for worker_id in 0..active_procs {
             let updates = updates.clone();
-            scope.spawn(move || stream::run(exe, worker_id, threads, queue, updates));
+            scope.spawn(move || stream::run(exe, worker_id, threads, queue, updates, index));
         }
         drop(updates);
-        progress::report(receiver, began, total)
+        progress::report(receiver, began, total, indexed)
     });
 
+    larp_gpu::pipeline::warm::save_manifest();
     let completed = counts.done();
     ensure!(
         completed == total,
         "warm stopped at {completed}/{total}: no workers left; restart warm to resume"
     );
+    if index_only {
+        ensure!(counts.errors == 0, "indexing failed for {} graphics jobs", counts.errors);
+        println!("Index complete: checked={completed}, elapsed={:.1}s", total_began.elapsed().as_secs_f64());
+        return Ok(());
+    }
     println!(
         "Warm complete: total={total}, skipped={}, compiled={}, errors={}, total_elapsed={:.1}s",
         counts.skipped,
@@ -185,9 +219,9 @@ pub fn run(processes: Option<usize>, threads_per_process: Option<usize>, skip_sh
     Ok(())
 }
 
-pub fn run_worker(threads: usize) -> Result<()> {
+pub fn run_worker(threads: usize, index_only: bool) -> Result<()> {
     configure_caches()?;
-    larp_gpu::pipeline::warm::run_worker(threads)?;
+    larp_gpu::pipeline::warm::run_worker(threads, index_only)?;
     Ok(())
 }
 

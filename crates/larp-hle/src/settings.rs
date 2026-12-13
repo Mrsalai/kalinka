@@ -383,6 +383,40 @@ fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
     }
 }
 
+/// Read the same title profile as Play without creating storage, writing
+/// defaults, initializing the menu, or touching unrelated runtime settings.
+/// The shader cache freezes these options at the first translation.
+pub fn load_shader_settings(cfg: &larp_core::Config) {
+    let text = cfg.game_dir.as_deref().and_then(|game| {
+        let manifest = std::fs::read_to_string(game.join("MicrosoftGame.config")).unwrap_or_default();
+        let path = shader_settings_path(&cfg.data_dir, &manifest);
+        read_settings(&path).unwrap_or_else(|e| {
+            tracing::warn!("settings: {} not read ({e}), using default screen effects", path.display());
+            None
+        })
+    });
+    let file = file::File::parse(text.as_deref().unwrap_or_default());
+    for def in SETTINGS {
+        let Target::ScreenEffect(effect) = def.target else { continue };
+        // Aim vignette is applied by the title hook only.
+        if effect != ScreenEffect::AimVignette {
+            ours(def.target, shader_setting(def, &file, env(def)));
+        }
+    }
+}
+
+fn shader_settings_path(data: &Path, manifest: &str) -> PathBuf {
+    let title = crate::runtime::Title::from_manifest(manifest);
+    data.join(format!("{:08X}", title.id)).join("settings.ini")
+}
+
+fn shader_setting(def: &'static Setting, file: &file::File, env: Option<(String, f64)>) -> Option<f64> {
+    // As in load(), the last valid line wins, including an explicit reset.
+    let wanted = file.entries().filter(|e| e.key == def.key)
+        .filter_map(|e| parse(def, e.value)).last().flatten();
+    Opt { def, wanted, running: wanted, queued: None, title: None, env }.written()
+}
+
 /// Flush a private sibling file, then check that the source has not changed
 /// while writing. Never truncate a different writer's pending .ini.new file.
 fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> {
@@ -1265,6 +1299,29 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_shaders_read_the_title_profile_without_creating_it() {
+        let data = Path::new("profiles");
+        let xml = "<Game><TitleId>00abcDEF</TitleId></Game>";
+        assert_eq!(shader_settings_path(data, xml), data.join("00ABCDEF").join("settings.ini"));
+        assert_eq!(shader_settings_path(data, ""), data.join("00000000").join("settings.ini"));
+    }
+
+    #[test]
+    fn offline_screen_effects_honor_file_resets_and_environment_overrides() {
+        for key in ["depth_of_field", "vignette", "dark_edges", "heat_haze"] {
+            let def = SETTINGS.iter().find(|d| d.key == key).unwrap();
+            let text = format!("[picture]\n{key} = on\n{key} = OFF ; saved\n{key} = invalid\n");
+            let file = file::File::parse(&text);
+            assert_eq!(shader_setting(def, &file, None), Some(0.0));
+            assert_eq!(shader_setting(def, &file, Some(("on".into(), 1.0))), Some(1.0));
+            let reset = file::File::parse(&format!("{text}{key} = default\n"));
+            assert_eq!(shader_setting(def, &reset, None), None);
+            assert_eq!(shader_setting(def, &reset, Some(("off".into(), 0.0))), Some(0.0));
+            assert_eq!(shader_setting(def, &file::File::parse(""), None), None);
+        }
+    }
 
     #[test]
     fn panel_scale_env_takes_a_percent_or_a_factor_within_bounds() {

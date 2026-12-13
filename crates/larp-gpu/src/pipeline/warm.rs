@@ -28,6 +28,55 @@ unsafe impl Send for WorkItem {}
 pub struct WarmPlan {
     pub compute: Vec<usize>,
     pub graphics: Vec<usize>,
+    pub index: WarmIndex,
+}
+
+/// Only the coordinator owns this table and writes the manifest. A worker
+/// reports the actual D3D12 name alongside its original plan index.
+pub struct WarmIndex {
+    keys: Vec<String>,
+    pub index_only: bool,
+}
+
+impl WarmIndex {
+    fn key(&self, idx: usize) -> Option<Cow<'_, str>> {
+        let key = self.keys.get(idx & !QUAD)?;
+        Some(if idx & QUAD == 0 { Cow::Borrowed(key) } else { Cow::Owned(super::make::quad_key(key)) })
+    }
+
+    pub fn record(&self, idx: usize, name: &str) {
+        let Some(key) = self.key(idx) else { return };
+        if name == "-" {
+            super::manifest::forget(&key);
+            return;
+        }
+        if super::manifest::mode() == super::manifest::Mode::Verify
+            && let Some(expected) = super::manifest::expected(&key)
+        {
+            super::manifest::verified(&key, &expected, Some(name));
+        }
+        super::manifest::note(&key, Some(name.to_owned()), false);
+    }
+
+    /// Skip only graphics whose actual driver blob still exists. The pack
+    /// alone cannot tell us which game creation a host key belongs to.
+    pub fn covered(&self, idx: usize) -> bool {
+        super::manifest::mode() == super::manifest::Mode::On
+            && self.key(idx).and_then(|key| super::manifest::expected(&key))
+                .is_some_and(|name| super::blobs::on_disk(&name))
+    }
+}
+
+pub fn manifest_id() -> Option<String> {
+    super::manifest::fingerprint().map(|id| blake3::Hash::from_bytes(id).to_hex().to_string())
+}
+
+pub fn save_manifest() {
+    match super::manifest::flush() {
+        Some(Ok(entries)) => tracing::info!(entries, "warm: saved pipeline names for startup"),
+        Some(Err(error)) => tracing::warn!(%error, "warm: could not persist startup index"),
+        None => {}
+    }
 }
 
 /// Windows reports both physical memory and system commit headroom.
@@ -41,7 +90,7 @@ pub fn available_memory() -> Option<u64> {
 pub fn init_gpu_for_warm() -> std::io::Result<()> {
     crate::shader_cache::prepare_host_for_cache();
     crate::host::offline_host()
-        .map(|_| ())
+        .map(|_| super::manifest::load())
         .ok_or_else(|| std::io::Error::other("cannot initialize the offline D3D12 device"))
 }
 
@@ -182,6 +231,7 @@ fn plan_for(list: &[super::created::Listed]) -> WarmPlan {
     WarmPlan {
         compute: compute.into_iter().map(|(_, i)| i).collect(),
         graphics: graphics.into_iter().map(|(_, i)| i).collect(),
+        index: WarmIndex { keys, index_only: false },
     }
 }
 
@@ -192,7 +242,7 @@ pub fn build_warm_plan() -> WarmPlan {
 /// Resolve the list on one thread: `Listed` shares decoded streams via Rc.
 /// Only the resolved work crosses into the pool. Adjacent entries frequently
 /// use the same shaders, but a whole run's translations would not fit in RAM.
-pub fn run_worker(threads: usize) -> std::io::Result<()> {
+pub fn run_worker(threads: usize, index_only: bool) -> std::io::Result<()> {
     init_gpu_for_warm()?;
     let list = super::created::list();
     let containers = super::created::containers();
@@ -237,13 +287,13 @@ pub fn run_worker(threads: usize) -> std::io::Result<()> {
         threads,
         || super::compile_slots(threads),
         resolve,
-        compile,
+        |job| compile(job, index_only),
     );
     super::blobs::flush_writer(Duration::from_secs(120));
     result
 }
 
-fn compile(WorkItem(idx, item): WorkItem) -> char {
+fn compile(WorkItem(idx, item): WorkItem, index_only: bool) -> char {
     let Some((shaders, graphics)) = item else { return 'E' };
     if shaders.iter().any(|s| super::left_out_on_amd(&s.hash)) {
         return 'S';
@@ -251,8 +301,12 @@ fn compile(WorkItem(idx, item): WorkItem) -> char {
     if shaders.is_empty() || super::skipped_shader(&shaders).is_some() {
         return 'E';
     }
-    let (made, passed) =
-        super::blobs::unless_on_disk_any(|| HostPipeline::new(&shaders, graphics.as_deref(), idx & QUAD != 0));
+    let host = || HostPipeline::new(&shaders, graphics.as_deref(), idx & QUAD != 0);
+    let (made, passed) = if index_only {
+        super::blobs::probe_graphics_name(host)
+    } else {
+        super::blobs::unless_on_disk_any(host)
+    };
     if passed {
         'S'
     } else if made.is_some() {
@@ -275,6 +329,8 @@ fn serve(
 ) -> std::io::Result<()> {
     use std::sync::mpsc;
     let output = Mutex::new(output);
+    let identity = manifest_id();
+    let mapping = identity.is_some();
     let (submit, work) = mpsc::sync_channel::<WorkItem>(threads);
     let work = Arc::new(Mutex::new(work));
     let (report, finished) = mpsc::channel::<std::io::Result<()>>();
@@ -294,13 +350,34 @@ fn serve(
                     let job = work.lock().unwrap_or_else(|e| e.into_inner()).recv();
                     let Ok(job) = job else { break };
                     let idx = job.0;
+                    if mapping {
+                        let _ = super::blobs::take_last_name();
+                        let _ = super::samplers::take_run_own();
+                    }
                     let started = Instant::now();
                     // A lost reply would leave the parent waiting forever.
                     let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(job))).unwrap_or('E');
                     let micros = started.elapsed().as_micros();
+                    // Never wait on a cache lookup with the IPC lock held.
+                    // A dash invalidates a run-specific or missing name. The
+                    // coordinator cannot inspect a sibling's pending writes.
+                    let name = if mapping && code != 'E' {
+                        super::blobs::take_last_name().map(|name| {
+                            if super::samplers::take_run_own() || !super::blobs::on_disk(&name) {
+                                "-".to_owned()
+                            } else {
+                                name
+                            }
+                        })
+                    } else {
+                        None
+                    };
                     let written = {
                         let mut out = output.lock().unwrap_or_else(|e| e.into_inner());
-                        writeln!(out, "R {idx} {code} {micros} {slot}").and_then(|()| out.flush())
+                        match name {
+                            Some(name) => writeln!(out, "R {idx} {code} {micros} {slot} {name}"),
+                            None => writeln!(out, "R {idx} {code} {micros} {slot}"),
+                        }.and_then(|()| out.flush())
                     };
                     if report.send(written).is_err() {
                         break;
@@ -312,7 +389,11 @@ fn serve(
         drop(report);
         {
             let mut out = output.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(id) = identity {
+            writeln!(out, "READY {id}")?;
+        } else {
             writeln!(out, "READY")?;
+        }
             out.flush()?;
         }
         let mut pending = 0;
@@ -362,6 +443,15 @@ mod tests {
         let hints = priorities(&format!("15\n{key} 22\ninvalid 100 20\n"), drawn.clone());
         assert_eq!(hints, priorities("", drawn));
         assert_eq!(hints[&key], (true, Reverse(1), u64::MAX));
+    }
+
+    #[test]
+    fn names_are_bound_to_the_correct_creation_and_quad_variant() {
+        let key = "a".repeat(32);
+        let index = WarmIndex { keys: vec![key.clone()], index_only: false };
+        assert_eq!(index.key(0).unwrap(), key);
+        assert_eq!(index.key(QUAD).unwrap(), super::super::make::quad_key(&key));
+        assert!(index.key(QUAD | 1).is_none());
     }
 
     fn dummy(index: usize) -> WorkItem {

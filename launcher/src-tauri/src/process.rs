@@ -418,9 +418,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
 
     config::validate_path("cacheDir", &paths.cache_dir)?;
     child.env("LARP_CACHE_DIR", &paths.cache_dir);
-    if matches!(kind, Kind::Warm | Kind::CacheCheck) {
-        child.env("LARP_DATA_DIR", config::data_dir(&paths.data_dir)?);
-    }
+    child.env("LARP_DATA_DIR", config::data_dir(&paths.data_dir)?);
     if kind == Kind::CacheCheck {
         return Ok(child);
     }
@@ -449,6 +447,54 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         );
     };
     child.env("LARP_SHADER_REPLACE", dir);
+
+    // Warm and Play must describe the same shaders and agree on the
+    // manifest identity. Offline commands never load the presentation
+    // plugins, write overlay preferences or touch the bindings file.
+    let streamline_dir =
+        resolve_runtime_dir(root, &paths.game_dir, "streamline", "sl.interposer.dll");
+    let launch = &config.launch;
+    let saved_settings = crate::settings::load(&paths.data_dir).unwrap_or_default();
+    let xess_fg_mult = if saved_settings
+        .get("frame_generator")
+        .map(String::as_str)
+        == Some("xess")
+    {
+        match saved_settings.get("frame_generation").map(String::as_str) {
+            Some("2x") => Some("2"),
+            Some("3x") => Some("3"),
+            Some("4x") => Some("4"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mfg = if xess_fg_mult.is_some() {
+        None
+    } else {
+        match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some()) {
+            Ok(path) => path,
+            Err(error) if kind == Kind::Play => return Err(error),
+            // A stale optional DLL path must not block offline preparation.
+            Err(_) => None,
+        }
+    };
+    if let Some(path) = &mfg {
+        child.env("LARP_MFG_UNLOCKER", path);
+    }
+    child
+        .env("LARP_RT", "hardware")
+        .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
+    if let Some(bias) = launch.mip_bias {
+        child.env("LARP_MIP_BIAS", bias.to_string());
+    }
+    if launch.dlss_int8 != "off" {
+        let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
+            .unwrap_or_else(|| root.join("dlss-int8"));
+        child
+            .env("LARP_DLSS_INT8", &launch.dlss_int8)
+            .env("LARP_DLSS_INT8_DIR", dir);
+    }
     if kind == Kind::Warm {
         child.arg("warm");
         return Ok(child);
@@ -468,8 +514,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         config::validate_path("bindings", &paths.bindings)
             .context("Key bindings file (Settings -> Keybinds)")?;
     }
-    let data = config::data_dir(&paths.data_dir)?;
-    child.env("LARP_DATA_DIR", data);
     let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
         .unwrap_or_else(|| root.join("dlss"));
     let fsr_dir = resolve_runtime_dir(
@@ -482,8 +526,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     let xess_dir = resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess.dll")
         .or_else(|| resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess_fg.dll"))
         .unwrap_or_else(|| root.join("xess"));
-    let streamline_dir =
-        resolve_runtime_dir(root, &paths.game_dir, "streamline", "sl.interposer.dll");
     child
         .env("LARP_DLSS_PATH", dlss_dir)
         .env("LARP_FSR_PATH", fsr_dir)
@@ -515,28 +557,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
 
-    let launch = &config.launch;
-    let saved_settings = crate::settings::load(&paths.data_dir).unwrap_or_default();
-    let xess_fg_mult = if saved_settings
-        .get("frame_generator")
-        .map(String::as_str)
-        == Some("xess")
-    {
-        match saved_settings.get("frame_generation").map(String::as_str) {
-            Some("2x") => Some("2"),
-            Some("3x") => Some("3"),
-            Some("4x") => Some("4"),
-            _ => None,
-        }
-    } else {
-        None
-    };
     if let Some(mult) = xess_fg_mult {
         child.env("LARP_XESS_FG", mult);
-    } else if let Some(mfg) =
-        resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
-    {
-        child.env("LARP_MFG_UNLOCKER", mfg);
+    } else if mfg.is_some() {
         // VODKA already configures the unlocker: keep its first-launch menu closed.
         let ini = root.join(MFG_UI_INI);
         // Only a missing file is an empty one: a file that cannot be read as
@@ -562,13 +585,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.dlss_preset != DEFAULT {
         child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
     }
-    if launch.dlss_int8 != "off" {
-        let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
-            .unwrap_or_else(|| root.join("dlss-int8"));
-        child
-            .env("LARP_DLSS_INT8", &launch.dlss_int8)
-            .env("LARP_DLSS_INT8_DIR", dir);
-    }
     let owned = [
         (launch.ultimate_edition, "9PN4LLBR8RCH"),
         (launch.vice_city_pack, "9PLVSSH8849X"),
@@ -581,7 +597,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
 
     child
-        .env("LARP_RT", "hardware")
         .env(
             "LARP_SUBRENDER_WORKERS",
             launch.subrender_workers.to_string(),
@@ -593,8 +608,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .env(
             "LARP_PERF_OVERLAY",
             if launch.perf_overlay { "1" } else { "0" },
-        )
-        .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
+        );
     // Optional mods never block shader preparation or Play. A missing
     // custom folder is reported in Mods and can be cleared there.
     if launch.disable_native_mods {
@@ -651,9 +665,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if launch.ds_lightbar != "dynamic" && !launch.ds_lightbar.is_empty() {
         child.env("LARP_DS_LIGHTBAR", &launch.ds_lightbar);
-    }
-    if let Some(bias) = launch.mip_bias {
-        child.env("LARP_MIP_BIAS", bias.to_string());
     }
     if let Some(mb) = launch.kept_mips_mb {
         child.env("LARP_KEPT_MIPS_MB", mb.to_string());
@@ -2106,6 +2117,82 @@ mod tests {
         assert_eq!(vars[std::ffi::OsStr::new("LARP_GAME_DIR")], Some(cfg.paths.game_dir.as_os_str()));
         assert_eq!(vars[std::ffi::OsStr::new("LARP_SHADER_REPLACE")], Some(cfg.paths.shader_replace.as_os_str()));
         assert!(!cfg.paths.game_dir.join("bindings.ini").exists());
+    }
+
+    #[test]
+    fn offline_preparation_and_play_agree_on_pipeline_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut cfg = Config::initial(root);
+        cfg.paths.larp_exe = root.join("vodka.exe");
+        cfg.paths.game_dir = root.join("game");
+        cfg.paths.data_dir = root.join("custom data");
+        cfg.paths.cache_dir = root.join("cache");
+        cfg.paths.shader_replace = root.join("shader-replace");
+        cfg.launch.mip_bias = Some(-0.5);
+        cfg.launch.ultrawide = true;
+        cfg.launch.dlss_int8 = "m-int8".into();
+        cfg.launch.use_mfg_unlocker = true;
+        for path in ["game", "shader-replace", "streamline", "mfg", "dlss-int8"] {
+            fs::create_dir(root.join(path)).unwrap();
+        }
+        fs::write(cfg.paths.game_dir.join(GAME_EXE), b"stub").unwrap();
+        for path in ["streamline/sl.interposer.dll", "mfg/MFGUnlocker.dll", "dlss-int8/dlssg_sm86.dll"] {
+            fs::write(root.join(path), b"stub").unwrap();
+        }
+        let warm = prepare_command(&cfg, root, Kind::Warm).unwrap();
+        let shaders = prepare_command(&cfg, root, Kind::Shaders).unwrap();
+        assert!(!root.join(MFG_UI_INI).exists());
+        assert!(!cfg.paths.game_dir.join("bindings.ini").exists());
+        assert!(!settings::path(&cfg.paths.data_dir).exists());
+        let play = prepare_command(&cfg, root, Kind::Play).unwrap();
+        let expected: std::collections::HashMap<_, _> = play.get_envs().collect();
+        for cmd in [&warm, &shaders] {
+            let vars: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+            for key in [
+                "LARP_GAME_DIR", "LARP_CACHE_DIR", "LARP_DATA_DIR", "LARP_SHADER_REPLACE",
+                "LARP_RT", "LARP_MIP_BIAS", "LARP_ULTRAWIDE", "LARP_DLSS_INT8",
+                "LARP_DLSS_INT8_DIR", "LARP_MFG_UNLOCKER",
+            ] {
+                let name = std::ffi::OsStr::new(key);
+                assert!(expected[name].is_some(), "{key}");
+                assert_eq!(vars[name], expected[name], "{key}");
+            }
+        }
+        assert!(root.join(MFG_UI_INI).is_file());
+    }
+
+    #[test]
+    fn offline_preparation_ignores_unavailable_play_only_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut cfg = Config::initial(root);
+        cfg.paths.larp_exe = root.join("vodka.exe");
+        cfg.paths.game_dir = root.join("game");
+        cfg.paths.data_dir = root.join("data");
+        cfg.paths.cache_dir = root.join("cache");
+        cfg.paths.shader_replace = root.join("shader-replace");
+        cfg.paths.bindings = root.join("invalid");
+        cfg.paths.mods_dir = root.join("nonexistent mods folder");
+        cfg.launch.use_mfg_unlocker = true;
+        cfg.launch.mfg_unlocker = root.join("missing.dll");
+        for path in ["game", "shader-replace", "streamline", "invalid"] {
+            fs::create_dir(root.join(path)).unwrap();
+        }
+        fs::write(cfg.paths.game_dir.join(GAME_EXE), b"stub").unwrap();
+        fs::write(root.join("streamline/sl.interposer.dll"), b"stub").unwrap();
+        let settings = settings::path(&cfg.paths.data_dir);
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(&settings, [0xff]).unwrap();
+        for kind in [Kind::Warm, Kind::Shaders] {
+            let child = prepare_command(&cfg, root, kind).unwrap();
+            for key in ["LARP_MFG_UNLOCKER", "LARP_MNK_BINDINGS", "LARP_MODS_DIR"] {
+                assert!(!child.get_envs().any(|(k, v)| k == key && v.is_some()), "{key}");
+            }
+        }
+        assert!(!root.join(MFG_UI_INI).exists());
+        assert!(!cfg.paths.game_dir.join("bindings.ini").exists());
+        assert_eq!(fs::read(settings).unwrap(), [0xff]);
     }
 
     #[test]

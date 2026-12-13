@@ -221,6 +221,10 @@ Warm starts with compute pipelines, then favors early and frequently used graphi
 
 Workers keep a small queue of up to two outstanding jobs per thread. A free thread can take another job while a slower pipeline is still compiling. If a worker exits unexpectedly, its unanswered jobs are retried individually. A thread’s activity percentage measures time spent on completed jobs since the worker started, including waits inside the driver. It can temporarily look low while a long job is still in progress.
 
+**Prepare Shaders** translates game shaders. **Warm cache** replays recorded game pipelines and their variants. These operations cover different sets. Warm checkpoints the mapping from a recorded graphics pipeline to its cached driver data every five seconds and at completion. To rebuild just that mapping for an existing cache, run `vodka warm --index-only` with the same game directory, shader replacements, data, cache and graphics settings as Play. Missing entries still need a normal warm. A change in build or shader settings can invalidate the mapping while leaving compatible driver data usable.
+
+On startup, a matching mapping and a blob on disk let the game skip speculative graphics work before it joins the queue. Compute pipelines and graphics pipelines needed in memory still have to be loaded. The **Preparing pipelines** counter includes those loads. Look for `cached_before_queue`, `loaded_per_s` and `compiled_per_s` in the startup log to distinguish reuse from new work. These counts are in different units from the total entries in the driver pack.
+
 The progress line shows total jobs per second, `compiled/s` and `skipped/s` over the last ten seconds. Skips include cached entries and intentionally excluded pipelines. The ETA uses recent overall throughput, so it can change as the mix of jobs changes. It stays blank until there is a full window of data and during a stall.
 
 With **Lazy Pipeline Compilation**, a low-priority worker uses idle menu time for deferred graphics pipelines. Set `LARP_MENU_WARM=0` to opt out.

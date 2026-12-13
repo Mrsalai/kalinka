@@ -451,6 +451,9 @@ thread_local! {
     /// The last graphics or mesh pipeline name for the warm manifest
     /// on this thread ([`take_last_name`]).
     static LAST_NAME: RefCell<Option<String>> = const { RefCell::new(None) };
+    // An offline index pass describes pipelines but never calls the driver
+    // to create missing PSOs. Never set by the game or a normal warm.
+    static PROBING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Takes the graphics or mesh pipeline name recorded for the warm manifest
@@ -481,6 +484,17 @@ pub(crate) fn unless_on_disk_any<T>(make: impl FnOnce() -> T) -> (T, bool) {
     with_warming(true, true, make)
 }
 
+pub(super) fn probe_graphics_name<T>(make: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROBING.set(self.0);
+        }
+    }
+    let _restore = Restore(PROBING.replace(true));
+    unless_on_disk_any(make)
+}
+
 // Mesh emulation needs a live compute PSO even during an offline warm.
 // Restore the enclosing policy on return and when a compile panic unwinds.
 fn with_warming<T>(warming: bool, compute: bool, make: impl FnOnce() -> T) -> (T, bool) {
@@ -507,13 +521,13 @@ pub(crate) fn passed_over() -> bool {
 fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
     let (warming, _, compute) = WARMING.get();
     if kind == "compute" {
-        if !compute {
+        if !compute && !PROBING.get() {
             return false;
         }
     } else {
         LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     }
-    if warming && on_disk(name) {
+    if PROBING.get() || (warming && on_disk(name)) {
         WARMING.set((true, true, compute));
         return true;
     }
@@ -1286,6 +1300,23 @@ mod tests {
         });
         assert!(passed);
         assert_eq!(WARMING.get(), (false, false, false));
+    }
+
+    #[test]
+    fn name_probe_stops_before_creation_and_restores_even_on_panic() {
+        let (skipped, passed) = probe_graphics_name(|| pass_over_if_on_disk("mesh", "test-miss"));
+        assert!(skipped && passed);
+        assert_eq!(take_last_name().as_deref(), Some("test-miss"));
+        let panicked = std::panic::catch_unwind(|| {
+            probe_graphics_name(|| {
+                assert!(pass_over_if_on_disk("graphics", "second"));
+                panic!("failed probe");
+            });
+        });
+        assert!(panicked.is_err());
+        assert!(!PROBING.get() && !passed_over());
+        assert!(!pass_over_if_on_disk("graphics", "second"));
+        let _ = take_last_name();
     }
 
     #[test]

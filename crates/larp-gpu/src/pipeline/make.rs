@@ -1,6 +1,6 @@
-//! Host pipelines are made by workers, from the start on: every pipeline
-//! the list of an earlier run names ([`listed`], `super::created`) and
-//! every one the title creates is queued at once. Startup workers continue
+//! Workers prepare pipelines from earlier runs ([`listed`], `super::created`)
+//! and from title creations. A graphics pipeline needed only for its blob
+//! can bypass the queue on a confirmed manifest hit. Startup workers continue
 //! until the queue drains ([`startup_active`]), with the count
 //! across the top of the picture ([`progress`]). Translating a shader and
 //! the host driver's compile take from milliseconds to seconds each, and
@@ -201,10 +201,17 @@ impl RetentionChecks {
     }
 }
 
-fn extra_retention(variant: bool) -> bool {
+fn retention_mode() -> Retention {
     static MODE: OnceLock<Retention> = OnceLock::new();
-    let mode = *MODE.get_or_init(|| retention(&std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").unwrap_or_default()));
-    if mode == Retention::Default || (variant && mode != Retention::All) {
+    *MODE.get_or_init(|| retention(&std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").unwrap_or_default()))
+}
+
+fn may_retain(mode: Retention, variant: bool) -> bool {
+    mode == Retention::All || (!variant && mode == Retention::Base)
+}
+
+fn extra_retention(variant: bool) -> bool {
+    if !may_retain(retention_mode(), variant) {
         return false;
     }
     static FLOOR: OnceLock<u64> = OnceLock::new();
@@ -385,6 +392,41 @@ impl Pending {
         let tier = self.preload_tier();
         (tier != TIER_NONE && preload_allowed_for(tier))
             || (self.asked.load(Ordering::Relaxed) == u64::MAX && extra_retention(self.base.is_some()))
+    }
+
+    /// Only graphics needed solely for the disk cache may bypass the queue.
+    /// Ask about retention policy, not the current RAM allowance. Only the
+    /// worker that will actually load a PSO may consume a preload admission.
+    fn skip_cached_warm(
+        &self,
+        mode: super::manifest::Mode,
+        preload: PreloadNoDepthMode,
+        retain: Retention,
+        covered: impl FnOnce() -> bool,
+    ) -> bool {
+        if mode != super::manifest::Mode::On || self.computes() || may_retain(retain, self.base.is_some()) {
+            return false;
+        }
+        let idle = || {
+            self.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+                && !self.warmed.load(Ordering::Relaxed)
+                && self.asked.load(Ordering::Relaxed) == u64::MAX
+                && self.made.get().is_none()
+                && preload_floor_for(preload, self.preload_tier()).is_none()
+        };
+        // Never hold QUEUE during a manifest lookup or disk access. A
+        // competing producer, preload promotion or draw can win meanwhile.
+        if !idle() || !covered() {
+            return false;
+        }
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if !idle() {
+            return false;
+        }
+        // As after release_if_unasked(), only subsequent speculative work
+        // is suppressed. A draw always goes through start(REQUESTED).
+        self.warmed.store(true, Ordering::Relaxed);
+        true
     }
 
     /// What identifies it across runs ([`key_of`]).
@@ -1367,16 +1409,24 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
-/// Hands `p` to the workers unless it is queued or made, or one of its
-/// shaders is skipped (`LARP_SKIP_PIPELINES`).
-fn queue(p: &Arc<Pending>) {
-    // One made and released already has its blob: its first draw makes it.
-    if p.warmed.load(Ordering::Relaxed) {
-        return;
+/// Confirmed cache hits that never entered WAITING or FINISHED.
+static CACHED_BEFORE_QUEUE: AtomicU64 = AtomicU64::new(0);
+
+/// True only if this producer put a new job on the workers' queue.
+fn queue(p: &Arc<Pending>) -> bool {
+    if p.warmed.load(Ordering::Relaxed) || p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
+        return false;
     }
-    if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
-        start(p, QUEUED);
+    if !lazy_pipelines() && p.skip_cached_warm(
+        super::manifest::mode(),
+        preload_no_depth_mode(),
+        retention_mode(),
+        || super::manifest::expected(p.key()).as_deref().is_some_and(super::blobs::on_disk),
+    ) {
+        CACHED_BEFORE_QUEUE.fetch_add(1, Ordering::Relaxed);
+        return false;
     }
+    start(p, QUEUED)
 }
 
 /// Lazy mode skips replay of the full creation list. Still prepare the
@@ -1549,7 +1599,7 @@ fn listed() {
                 .filter_map(|listed| Some(listed.graphics()?.target_set()))
                 .collect()
         };
-        let [mut queued, mut variants, mut without_shader, mut drawn_marked] = [0u64; 4];
+        let [mut queued, mut variants, mut queued_variants, mut without_shader, mut drawn_marked] = [0u64; 5];
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -1568,15 +1618,14 @@ fn listed() {
                 p.mark_preload_drawn();
                 drawn_marked += 1;
             }
-            queue(&p);
-            queued += 1;
+            queued += u64::from(queue(&p));
             if variant {
                 let q = shared(Pending::quad_of(&p));
                 if drawn_keys.contains(q.key()) {
                     q.mark_preload_drawn();
                     drawn_marked += 1;
                 }
-                queue(&q);
+                queued_variants += u64::from(queue(&q));
                 variants += 1;
             }
         }
@@ -1584,11 +1633,13 @@ fn listed() {
             listed = list.len(),
             queued,
             quad_mask_variants = variants,
+            queued_variants,
+            cached_before_queue = CACHED_BEFORE_QUEUE.load(Ordering::Relaxed),
             drawn_preloads = drawn_marked,
             their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
-            "pipelines: those of the title's creations in earlier runs are queued"
+            "pipelines: checked the title's creations from earlier runs"
         );
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });
@@ -1663,7 +1714,7 @@ fn finished() {
     }
 }
 
-/// `LARP_HIDE_PIPELINE_BANNER`: hides the top-of-screen "Compiling pipelines"
+/// `LARP_HIDE_PIPELINE_BANNER`: hides the top-of-screen "Preparing pipelines"
 /// progress banner while keeping startup holding and background compilation intact.
 fn hide_pipeline_banner() -> bool {
     static HIDE: OnceLock<bool> = OnceLock::new();
@@ -1688,6 +1739,9 @@ fn progress() {
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(move || {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
+        let mut sample = Instant::now();
+        let mut last_compiled = super::blobs::MADE.load(Ordering::Relaxed);
+        let mut last_loaded = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64)> = None;
         loop {
@@ -1696,13 +1750,32 @@ fn progress() {
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
             let hold = HOLD.load(Ordering::Relaxed);
+            if hold && sample.elapsed() >= Duration::from_secs(10) {
+                let seconds = sample.elapsed().as_secs_f64();
+                let compiled = super::blobs::MADE.load(Ordering::Relaxed);
+                let loaded = super::blobs::LOADED.load(Ordering::Relaxed);
+                tracing::info!(
+                    waiting, completed = made, compiled, loaded,
+                    compiled_per_s = (compiled.saturating_sub(last_compiled) as f64 / seconds).round() as u64,
+                    loaded_per_s = (loaded.saturating_sub(last_loaded) as f64 / seconds).round() as u64,
+                    cached_before_queue = CACHED_BEFORE_QUEUE.load(Ordering::Relaxed),
+                    skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                    "pipelines: startup progress"
+                );
+                sample = Instant::now();
+                last_compiled = compiled;
+                last_loaded = loaded;
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     end_startup();
                     sync_driver_compiler_priority(false);
                     tracing::info!(
-                        made,
+                        completed = made,
+                        compiled = super::blobs::MADE.load(Ordering::Relaxed),
+                        loaded = super::blobs::LOADED.load(Ordering::Relaxed),
+                        cached_before_queue = CACHED_BEFORE_QUEUE.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
                         kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
@@ -1752,7 +1825,7 @@ fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
             Row {
                 band: Band::Plain,
                 spans: vec![
-                    Span { column: 0, text: "Compiling pipelines".into(), tone: Tone::Text },
+                    Span { column: 0, text: "Preparing pipelines".into(), tone: Tone::Text },
                     Span { column: COLUMNS - count.len() as u16, text: count, tone: Tone::Value },
                 ],
             },
@@ -2075,17 +2148,17 @@ fn claim_without_workers(p: &Pending, priority: u8) -> bool {
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
-fn start(p: &Arc<Pending>, priority: u8) {
+fn start(p: &Arc<Pending>, priority: u8) -> bool {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
-        return;
+        return false;
     }
     if !workers() {
         if claim_without_workers(p, priority) {
             p.make_caught();
         }
-        return;
+        return false;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
@@ -2095,7 +2168,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
         for work in Work::wake_targets(priority) {
             work.signal().notify_one();
         }
+        return new;
     }
+    false
 }
 
 /// How many pipeline workers may run concurrently during active gameplay
@@ -2854,6 +2929,71 @@ mod tests {
     }
 
     #[test]
+    fn only_confirmed_warm_only_pipelines_bypass_the_queue() {
+        use super::super::manifest::Mode;
+        use PreloadNoDepthMode::{All, Auto};
+        let p = Pending::new(Vec::new(), None);
+        let no_lookup = || panic!("not a warm-only job");
+        assert!(!p.skip_cached_warm(Mode::Off, Auto, Retention::Default, no_lookup));
+        assert!(!p.skip_cached_warm(Mode::Verify, Auto, Retention::Default, no_lookup));
+        assert!(!p.skip_cached_warm(Mode::On, Auto, Retention::Base, no_lookup));
+        assert!(!p.skip_cached_warm(Mode::On, Auto, Retention::All, no_lookup));
+        assert!(!p.skip_cached_warm(Mode::On, All, Retention::Default, no_lookup));
+        assert!(!p.skip_cached_warm(Mode::On, Auto, Retention::Default, || false));
+
+        let compute = Pending::new(vec![test_shader("compute")], None);
+        assert!(!compute.skip_cached_warm(Mode::On, Auto, Retention::Default, no_lookup));
+        p.preload_tier.store(TIER_NO_DEPTH_SHADOW, Ordering::Relaxed);
+        assert!(!p.skip_cached_warm(Mode::On, Auto, Retention::Default, no_lookup));
+        p.mark_preload_drawn();
+        assert!(!p.skip_cached_warm(Mode::On, Auto, Retention::Default, no_lookup));
+        assert!(!p.warmed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn prefiltered_variant_can_still_be_requested_and_is_counted_once() {
+        use super::super::manifest::Mode;
+        let base = Arc::new(Pending::new(Vec::new(), None));
+        let p = Arc::new(Pending::quad_of(&base));
+        let skip = |retain| p.skip_cached_warm(Mode::On, PreloadNoDepthMode::Auto, retain, || true);
+        assert!(!skip(Retention::All));
+        assert!(skip(Retention::Base));
+        assert!(!skip(Retention::Base));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&p, QUEUED), None);
+        assert!(queue.pop(0).is_none());
+        p.asked.store(0, Ordering::Relaxed);
+        assert_eq!(queue.push(&p, REQUESTED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &p));
+    }
+
+    #[test]
+    fn a_slow_manifest_lookup_cannot_erase_a_request_or_an_earlier_preload() {
+        use super::super::manifest::Mode;
+        for priority in [QUEUED, REQUESTED] {
+            let p = Arc::new(Pending::new(Vec::new(), None));
+            let mut queue = Queue::new();
+            let skipped = p.skip_cached_warm(Mode::On, PreloadNoDepthMode::Auto, Retention::Default, || {
+                assert_eq!(queue.push(&p, priority), Some(true));
+                true
+            });
+            assert!(!skipped);
+            assert!(!p.warmed.load(Ordering::Relaxed));
+            assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+        }
+        let p = Pending::new(Vec::new(), None);
+        assert!(!p.skip_cached_warm(Mode::On, PreloadNoDepthMode::Auto, Retention::Default, || {
+            p.asked.store(0, Ordering::Relaxed);
+            true
+        }));
+        let p = Pending::new(Vec::new(), None);
+        assert!(!p.skip_cached_warm(Mode::On, PreloadNoDepthMode::Auto, Retention::Default, || {
+            p.mark_preload_drawn();
+            true
+        }));
+    }
+
+    #[test]
     fn replay_and_title_creation_share_one_queue_entry_until_a_draw() {
         let mut queue = Queue::new();
         let p = Arc::new(Pending::new(Vec::new(), None));
@@ -2975,26 +3115,27 @@ mod tests {
         assert_eq!(effective_compile_slots(0, Some(0)), 1);
     }
 
+    fn test_shader(stage: &'static str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: stage.to_owned(),
+            cull: false,
+            container: Vec::new(),
+            builder_spilled: OnceLock::new(),
+            compile_started: Default::default(),
+            translated: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            quad: OnceLock::new(),
+        })
+    }
+
     #[test]
     fn queue_tracks_each_shared_shader_once_and_quad_pixels_separately() {
-        let shader = |stage: &'static str| {
-            Arc::new(Shader {
-                stage,
-                hash: stage.to_owned(),
-                cull: false,
-                container: Vec::new(),
-                builder_spilled: OnceLock::new(),
-                compile_started: Default::default(),
-                translated: OnceLock::new(),
-                unreplaced: OnceLock::new(),
-                quad: OnceLock::new(),
-            })
-        };
-        let vertex = shader("vertex");
-        let pixel = shader("pixel");
+        let vertex = test_shader("vertex");
+        let pixel = test_shader("pixel");
         let base = Arc::new(Pending::new(vec![vertex, pixel.clone()], None));
         let shared = Arc::new(Pending::new(base.shaders.clone(), None));
-        let other = Arc::new(Pending::new(vec![shader("vertex")], None));
+        let other = Arc::new(Pending::new(vec![test_shader("vertex")], None));
         let quad = Arc::new(Pending::quad_of(&base));
         let mut queue = Queue::new();
         for p in [&base, &shared, &other] {

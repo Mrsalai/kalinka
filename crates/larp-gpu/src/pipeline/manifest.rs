@@ -25,8 +25,8 @@
 //! identity (32 bytes), then records of 32 bytes: the title pipeline's key
 //! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
 //! record is ignored; of two records of one key the later wins. It is written
-//! whole, to a temporary name renamed over it, by whoever saves the list of
-//! creations (`super::blobs::save_created`), when something changed.
+//! whole, to a temporary name renamed over it, by the game or the offline
+//! coordinator when something changed. Child workers never publish a file.
 //!
 //! `LARP_WARM_MANIFEST` (read as `larp_core::switch::word_in` reads a word):
 //! unset, empty, `1`, `on`, `true` or `yes` on; `0`, `off`, `false` or `no`
@@ -59,6 +59,22 @@ const RUNTIME_ONLY: &[&str] = &[
     // Profile storage is independent of pipeline descriptions. The actual
     // post-processing settings are hashed separately in identity_now.
     "LARP_DATA_DIR",
+    // The coordinator suppresses the advisor in child workers. The choice
+    // of when to queue a pipeline never changes its D3D12 description.
+    "LARP_NO_ADVISOR",
+    "LARP_LAZY_PIPELINES",
+    // Play may select presentation libraries and configure its window,
+    // input and diagnostics. Offline workers use the same D3D12 modules
+    // and translation settings, both hashed separately in identity_now.
+    "LARP_DLSS_PATH",
+    "LARP_DLSS_INT8_DIR",
+    "LARP_FSR_PATH",
+    "LARP_XESS_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_RESOLUTION",
+    "LARP_SCREENSHOTS",
+    "LARP_DUALSENSE",
+    "LARP_D3D12_DRED",
     "LARP_GPU_UPLOAD",
     "LARP_MENU_WARM",
     "LARP_UPLOAD_ARENA_SHARED",
@@ -289,6 +305,12 @@ pub(crate) fn load() {
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
 pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
+}
+
+/// The identity actually loaded in this process. Only accept offline
+/// pipeline names from a worker with the same nonempty fingerprint.
+pub(crate) fn fingerprint() -> Option<[u8; 32]> {
+    MANIFEST.get().map(|loaded| loaded.identity)
 }
 
 /// The blob's name the manifest has for the title pipeline with `key`.
@@ -755,6 +777,27 @@ mod tests {
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
+        }
+    }
+
+    #[test]
+    fn offline_workers_and_play_share_only_compatible_manifests() {
+        let identity = |extras: &[&str]| {
+            let mut settings = parts();
+            settings.env = blob_env(["LARP_RT", "LARP_SHADER_REPLACE"].into_iter()
+                .chain(extras.iter().copied())
+                .map(|key| (OsString::from(key), OsString::from("1"))));
+            settings.identity()
+        };
+        let coordinator = identity(&[]);
+        assert_eq!(coordinator, identity(&["LARP_NO_ADVISOR"]));
+        assert_eq!(coordinator, identity(&[
+            "LARP_LAZY_PIPELINES", "LARP_DLSS_PATH", "LARP_DLSS_INT8_DIR", "LARP_FSR_PATH",
+            "LARP_XESS_PATH", "LARP_STREAMLINE_DIR", "LARP_RESOLUTION", "LARP_SCREENSHOTS",
+            "LARP_DUALSENSE", "LARP_D3D12_DRED",
+        ]));
+        for key in ["LARP_MIP_BIAS", "LARP_MESH_EMULATE", "LARP_DLSS_INT8", "LARP_NO_ADVISOR_EXTRA"] {
+            assert_ne!(coordinator, identity(&[key]), "must still guard {key}");
         }
     }
 

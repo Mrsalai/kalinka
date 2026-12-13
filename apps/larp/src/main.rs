@@ -220,11 +220,16 @@ enum Command {
         /// Skip translating the stored shaders first.
         #[arg(long)]
         skip_shaders: bool,
+        /// Index existing graphics blobs for startup without building missing pipelines.
+        #[arg(long)]
+        index_only: bool,
     },
     #[command(hide = true)]
     WarmWorker {
         #[arg(long, default_value_t = 2)]
         threads: usize,
+        #[arg(long)]
+        index_only: bool,
     },
 }
 
@@ -334,6 +339,7 @@ fn main() -> Result<()> {
             // Include the faulting module in the launcher's current-run diagnostics.
             larp_loader::report_unhandled_crashes();
             let mode = prepare_mode.unwrap_or(if pipelines { PrepareMode::Full } else { PrepareMode::Fast });
+            larp_hle::settings::load_shader_settings(&larp_core::Config::load()?);
             translate::prepare_shaders(paths, mode, jobs)
         }
         Command::Run {
@@ -368,8 +374,8 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
-        Command::Warm { processes, threads, skip_shaders } => warm::run(processes, threads, skip_shaders),
-        Command::WarmWorker { threads } => warm::run_worker(threads),
+        Command::Warm { processes, threads, skip_shaders, index_only } => warm::run(processes, threads, skip_shaders, index_only),
+        Command::WarmWorker { threads, index_only } => warm::run_worker(threads, index_only),
     }
 }
 
