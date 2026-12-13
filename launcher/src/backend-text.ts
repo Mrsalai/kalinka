@@ -45,6 +45,7 @@ const formattedMessages: readonly [RegExp, string][] = [
 
 export function backendText(source: string): string {
   if (getLanguage() === 'en') return source
+  if (source === 'Select the VODKA executable (vodka.exe)') return t('Select {0}', t('VODKA Core (vodka.exe)'))
   const singleKey = /^([A-Za-z0-9_]+) accepts only one key\. Remove extra bindings before saving\.$/.exec(source)
   if (singleKey) return t('{0}: {1}', singleKey[1], t('Keep only one key for this action.'))
   if (/^Could not read a valid header from .*\. Check the game folder and verify the executable\.$/.test(source)) {

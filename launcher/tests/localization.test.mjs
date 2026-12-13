@@ -44,6 +44,14 @@ test('Windows display language, regional aliases and manual overrides', async ()
   assert.equal(t('toString'), 'toString')
 })
 
+test('choosing the game executable as the runner points to the localized VODKA core', async () => {
+  for (const code of languages) {
+    await setLanguage(code, null)
+    assert.equal(backendText('Select the VODKA executable (vodka.exe)'), t('Select {0}', t('VODKA Core (vodka.exe)')))
+  }
+  await setLanguage('en', null)
+})
+
 test('Game Default labels only the upscaler and preserves the saved off value', () => {
   const button = key => segmentedTitleControls[key].find(option => option.value === 'off')
   assert.equal(button('upscaler').label, 'Game Default (TAAU)')

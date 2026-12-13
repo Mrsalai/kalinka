@@ -510,6 +510,8 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
         "larpExe" => {
             ensure!(
                 absolute(path)?.is_file()
+                    // Play and Prepare Shaders both invoke the core, never the title directly.
+                    && !path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(GAME_EXE))
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
@@ -777,6 +779,22 @@ mod tests {
         .unwrap();
         let loaded = Config::load(dir.path()).unwrap();
         assert_eq!(loaded.launch.rt, "hardware");
+    }
+
+    #[test]
+    fn the_title_executable_cannot_be_used_as_the_shader_or_game_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [GAME_EXE.to_owned(), GAME_EXE.to_ascii_uppercase()] {
+            let exe = dir.path().join(name);
+            fs::write(&exe, b"game").unwrap();
+            assert!(validate_path("larpExe", &exe).unwrap_err().to_string().contains("vodka.exe"));
+        }
+        validate_path("gameDir", dir.path()).unwrap();
+        for name in ["vodka.exe", "larp.exe", "custom-vodka.EXE"] {
+            let exe = dir.path().join(name);
+            fs::write(&exe, b"core").unwrap();
+            validate_path("larpExe", &exe).unwrap();
+        }
     }
 
     #[test]

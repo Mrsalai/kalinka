@@ -468,7 +468,7 @@ fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
 }
 
 fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
-    if facts.vendor != 0x10de || !exe.is_file() {
+    if facts.vendor != 0x10de || crate::config::validate_path("larpExe", exe).is_err() {
         return None;
     }
     let title = "NVIDIA shader cache profile";
@@ -1021,6 +1021,7 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             Ok("Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.".into())
         }
         "nvprofile" => {
+            crate::config::validate_path("larpExe", exe)?;
             if let Some(reason) = crate::cpu::incompatibility(exe) {
                 bail!(reason);
             }
