@@ -117,10 +117,18 @@ fn settled(held: u32, wanted: u32) -> u32 {
     }
 }
 
-/// `own` at `percent` of itself.
+/// `own` at `percent` of itself, unless it is no limit ([`UNBOUNDED`]).
 fn scaled(own: u32, percent: u32) -> u32 {
+    if own >= UNBOUNDED {
+        return own;
+    }
     (u64::from(own) * u64::from(percent) / 100).min(u64::from(u32::MAX - 1)) as u32
 }
+
+/// A limit the title sets this high is no limit: it puts 1 << 20 in both
+/// while a load screen is up, and back its own after. Such a value is left
+/// as the title wrote it.
+const UNBOUNDED: u32 = 1 << 16;
 
 /// The title's own value, from what it holds now and what was last written
 /// over it: what it holds, unless that is what was written.
@@ -294,6 +302,13 @@ mod tests {
     }
 
     #[test]
+    fn the_title_s_no_limit_while_loading_is_left_alone() {
+        assert_eq!(scaled(1 << 20, 350), 1 << 20);
+        assert_eq!(scaled(128, 350), 448);
+        assert_eq!(scaled(UNBOUNDED - 1, 100), UNBOUNDED - 1);
+    }
+
+    #[test]
     fn a_line_comes_once_the_limits_are_known_then_for_changes_apart() {
         // Nothing before the title's own limits are read.
         assert!(!worth_saying(u64::MAX, 5, true, false));
@@ -322,7 +337,7 @@ mod tests {
         assert_eq!(scaled(128, 300), 384);
         assert_eq!(scaled(512, 275), 1408);
         assert_eq!(scaled(0, 300), 0);
-        assert_eq!(scaled(u32::MAX, 300), u32::MAX - 1);
+        assert_eq!(scaled(u32::MAX, 300), u32::MAX);
         // The title holds what was written: its own value is the one remembered.
         assert_eq!(own_of(384, 384, 128), 128);
         // It holds something else: that is its own now (the first look, or it changed it).
