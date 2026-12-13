@@ -761,6 +761,63 @@ pub struct SettingsMenu {
     pub row_classes: RowClasses,
     pub layout: MenuLayout,
     pub keys: MenuKeys,
+    /// What rows shown disabled rest on (`larp-nativemenu`'s parent and
+    /// child rows); compared on their own: a difference leaves every row
+    /// enabled.
+    pub disabled_rows: DisabledRows,
+    /// What a dropdown made of the title's own radio rows rests on;
+    /// compared on their own: a difference leaves those options steppers.
+    pub dropdown: Dropdown,
+}
+
+/// A row of the title's settings menu shown disabled (state 1): its text
+/// grey with a lock, `Enabled` 0, and the reason its `row_reason` key
+/// names shown while it has the focus.
+#[derive(Debug, Clone, Copy)]
+pub struct DisabledRows {
+    /// In a row: the text key of why it is disabled (u32).
+    pub row_reason: usize,
+    /// The code that ties state 1 to `Enabled` 0 and to the reason.
+    pub pins: &'static [Pin],
+}
+
+/// A list of the title's radio rows (item template `radio_toggle`) under
+/// a radio row of the option, shown and hidden by the rows' state: what
+/// the title's radio press calls, how its focused row is found, and how a
+/// list whose item count changed is laid out and published again.
+#[derive(Debug, Clone, Copy)]
+pub struct Dropdown {
+    /// `ui_settings_radio_action(presenter)`: the settings app's handler of
+    /// a radio row's press (`radio_button_pressed`): it visits the rows of
+    /// the focused row's section. Detoured: on the layer's tab the press
+    /// opens, closes or picks.
+    pub radio_action: Function,
+    /// `ui_settings_focused_row(builder, index, &row, &section, &out) ->
+    /// bool`: the row at a linear index of the list (each shown section's
+    /// heading, its rows not hidden, its end), as the title's relayout and
+    /// radio press look the focus up (compared).
+    pub focused_row: Function,
+    /// The list's functions the title's recount runs when the window must
+    /// move: free the realised items (`reset_realized`: and drop the items
+    /// the UI made, as the menu's close frees them), set the item count,
+    /// set the window, tell the UI (compared).
+    pub free_realized: Function,
+    pub reset_realized: Function,
+    pub list_set_count: Function,
+    pub list_window: Function,
+    pub list_notify: Function,
+    pub links: &'static [Link],
+    pub pins: &'static [Pin],
+    /// In the builder (the list): the window's first item and its end, the
+    /// item count (u32 each); the most items a window realises.
+    pub list_first: usize,
+    pub list_end: usize,
+    pub list_count: usize,
+    pub window_items: u32,
+    /// The item template of the title's radio row, and the member name of
+    /// a row's label (`Name`, its text key at `MenuLayout::row_name`).
+    pub radio_toggle: u32,
+    pub name: u32,
 }
 
 /// A 32-bit displacement that ends at `at` and reaches `target`, both
@@ -2556,6 +2613,114 @@ const HOOKS: &[Hooks] = &[Hooks {
             enabled: 0x769B_5CD3,
             can_restore: 0x654F_7DF1,
         },
+        disabled_rows: DisabledRows {
+            row_reason: 0x28,
+            pins: &[
+                // cmp cl, 2; mov [rsi+38h], cl; setne al: a row's condition (slot 8) writes its state, shown unless 2.
+                Pin { name: "a row's condition writes its state", at: 0x23A_3757, bytes: &[0x80, 0xF9, 0x02, 0x88, 0x4E, 0x38, 0x0F, 0x95, 0xC0] },
+                // cmp byte [rdi+38h], 1; mov r8, rsi; mov r9d, Enabled; setne dl; add rdi, 39h: Enabled = state not 1.
+                Pin {
+                    name: "a row pushes Enabled as its state is not 1",
+                    at: 0x23A_38AD,
+                    bytes: &[
+                        0x80, 0x7F, 0x38, 0x01, 0x49, 0x89, 0xF0, 0x41, 0xB9, 0xD3, 0x5C, 0x9B, 0x76, 0x0F, 0x95, 0xC2, 0x48,
+                        0x83, 0xC7, 0x39,
+                    ],
+                },
+                // cmp byte [rsi+38h], 1; mov eax, [rsi+28h]; sete cl; test eax, eax; setne dl; and dl, cl: the focused
+                // row's info takes the reason key of a row in state 1.
+                Pin {
+                    name: "the focused row's info takes a disabled row's reason",
+                    at: 0x239_B669,
+                    bytes: &[0x80, 0x7E, 0x38, 0x01, 0x8B, 0x46, 0x28, 0x0F, 0x94, 0xC1, 0x85, 0xC0, 0x0F, 0x95, 0xC2, 0x20, 0xCA],
+                },
+            ],
+        },
+        dropdown: Dropdown {
+            // push rsi; push rdi; sub rsp, 28h.
+            radio_action: Function { rva: 0x23A_CCD0, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+            // push rsi; push rdi; sub rsp, 98h.
+            focused_row: Function {
+                rva: 0x239_C580,
+                entry: &[0x56, 0x57, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00],
+                rip_relative: &[],
+            },
+            // xor edx, edx (then a jump to the free, `links`).
+            free_realized: Function { rva: 0x230_F0E0, entry: &[0x31, 0xD2], rip_relative: &[] },
+            // mov dl, 1 (then a jump to the free).
+            reset_realized: Function { rva: 0x230_1ED0, entry: &[0xB2, 0x01], rip_relative: &[] },
+            // push rsi; sub rsp, 30h; mov rsi, rcx; add rcx, 128h (the item count).
+            list_set_count: Function {
+                rva: 0x5A0_EC50,
+                entry: &[0x56, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0xCE, 0x48, 0x81, 0xC1, 0x28, 0x01, 0x00, 0x00],
+                rip_relative: &[],
+            },
+            // push r14, rsi, rdi, rbp, rbx; sub rsp, 40h; mov eax, [rcx+118h] (the window's first).
+            list_window: Function {
+                rva: 0x5BA_9920,
+                entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x8B, 0x81, 0x18, 0x01, 0x00, 0x00],
+                rip_relative: &[],
+            },
+            // sub rsp, 38h; mov rcx, [rcx+110h].
+            list_notify: Function {
+                rva: 0x230_F080,
+                entry: &[0x48, 0x83, 0xEC, 0x38, 0x48, 0x8B, 0x89, 0x10, 0x01, 0x00, 0x00],
+                rip_relative: &[],
+            },
+            links: &[
+                Link { name: "the settings app's radio press calls the radio action", at: 0x235_0CDE, target: 0x23A_CCD0 },
+                Link { name: "the relayout recounts the list", at: 0x239_AC4A, target: 0x239_B290 },
+                Link { name: "the recount looks the focused row up", at: 0x239_B351, target: 0x239_C580 },
+                Link { name: "the recount frees the realised items", at: 0x239_B445, target: 0x230_F0E0 },
+                Link { name: "the recount sets the item count", at: 0x239_B44F, target: 0x5A0_EC50 },
+                Link { name: "the recount sets the window", at: 0x239_B46B, target: 0x5BA_9920 },
+                Link { name: "the recount tells the UI", at: 0x239_B473, target: 0x230_F080 },
+                Link { name: "the free goes to the realised items' free", at: 0x230_F0E7, target: 0x230_36C0 },
+                Link { name: "the menu close's free goes to the same free", at: 0x230_1ED7, target: 0x230_36C0 },
+            ],
+            pins: &[
+                // cmp byte [rcx+1B8Ch], 1: the presenter's update lays the list out when asked.
+                Pin { name: "the presenter's update lays out when asked", at: 0x23A_5BF5, bytes: &[0x80, 0xB9, 0x8C, 0x1B, 0x00, 0x00, 0x01] },
+                // mov byte [rsi+1B8Ch], 0: the relayout clears the request when it is done.
+                Pin { name: "the relayout clears the request", at: 0x239_AC56, bytes: &[0xC6, 0x86, 0x8C, 0x1B, 0x00, 0x00, 0x00] },
+                // add rcx, 1008h; lea r9, [rsp+20h]; mov edx, [rsi+1B70h]: the radio press's builder and focused item.
+                Pin {
+                    name: "the radio action's builder and focus",
+                    at: 0x23A_CCDE,
+                    bytes: &[0x48, 0x81, 0xC1, 0x08, 0x10, 0x00, 0x00, 0x4C, 0x8D, 0x4C, 0x24, 0x20, 0x8B, 0x96, 0x70, 0x1B, 0x00, 0x00],
+                },
+                // mov eax, [rcx+21Ch]; mov rdx, [rcx+220h]: the focused row walks the builder's sections.
+                Pin {
+                    name: "the focused row's sections",
+                    at: 0x239_C60B,
+                    bytes: &[0x8B, 0x81, 0x1C, 0x02, 0x00, 0x00, 0x48, 0x8B, 0x91, 0x20, 0x02, 0x00, 0x00],
+                },
+                // mov edx, 99337444h: the title's radio row is made with this template.
+                Pin { name: "the radio row's template", at: 0x239_FC00, bytes: &[0xBA, 0x44, 0x74, 0x33, 0x99] },
+                // mov ecx, [rsi+118h]; xor r15d, r15d; cmp edi, 12h: the recount's window first and short list.
+                Pin {
+                    name: "the recount's window",
+                    at: 0x239_B397,
+                    bytes: &[0x8B, 0x8E, 0x18, 0x01, 0x00, 0x00, 0x45, 0x31, 0xFF, 0x83, 0xFF, 0x12],
+                },
+                // mov r8d, 11h: the window it sets.
+                Pin { name: "the recount's window size", at: 0x239_B455, bytes: &[0x41, 0xB8, 0x11, 0x00, 0x00, 0x00] },
+                // mov edx, [rsi+118h]; mov r8d, [rsi+11Ch]: the window realised, first to end.
+                Pin {
+                    name: "the window realised",
+                    at: 0x5BA_9A47,
+                    bytes: &[0x8B, 0x96, 0x18, 0x01, 0x00, 0x00, 0x44, 0x8B, 0x86, 0x1C, 0x01, 0x00, 0x00],
+                },
+            ],
+            list_first: 0x118,
+            list_end: 0x11C,
+            list_count: 0x128,
+            window_items: 0x11,
+            radio_toggle: 0x9933_7444,
+            // The row base's member at +0x1C (reflection); a push of it relabelled a row in the game (an outside
+            // mod's rows under this layer, 2026-12-13).
+            name: 0xACEC_22BE,
+        },
     }),
 }];
 
@@ -2975,5 +3140,58 @@ mod tests {
         let mut keys = [k.toggle, k.slider, k.stepper, k.value, k.index, k.range_size, k.enabled, k.can_restore];
         keys.sort_unstable();
         assert!(keys.windows(2).all(|w| w[0] != w[1]));
+
+        // Disabled rows: the pins hold the state byte, the Enabled byte and
+        // key, and the reason's offset.
+        let d = m.disabled_rows;
+        let dpin = |name: &str| d.pins.iter().find(|p| p.name.contains(name)).unwrap().bytes;
+        assert_eq!(dpin("condition writes its state")[5] as usize, l.row_state);
+        let enabled = dpin("pushes Enabled");
+        assert_eq!((enabled[2] as usize, enabled[19] as usize), (l.row_state, l.row_enabled));
+        assert!(has(enabled, &k.enabled.to_le_bytes()));
+        let info = dpin("disabled row's reason");
+        assert_eq!((info[2] as usize, info[6] as usize), (l.row_state, d.row_reason));
+        assert!(d.row_reason + 4 <= l.row_template && d.row_reason > l.row_description);
+
+        // The dropdown: its functions distinct from the table's and from one
+        // another; the radio action is detoured (five bytes or more); the
+        // recount's tail calls the four list functions; the pins hold the
+        // offsets it relies on.
+        let dd = m.dropdown;
+        let mut all = rvas.clone();
+        let parts = [
+            dd.radio_action,
+            dd.focused_row,
+            dd.free_realized,
+            dd.reset_realized,
+            dd.list_set_count,
+            dd.list_window,
+            dd.list_notify,
+        ];
+        all.extend(parts.iter().map(|f| f.rva));
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), functions.len() + parts.len());
+        assert!(dd.radio_action.entry.len() >= 5 && parts.iter().all(|f| f.rip_relative.is_empty()));
+        let dreaches = |target: usize| dd.links.iter().filter(|l| l.target == target).count();
+        for f in [dd.radio_action, dd.focused_row, dd.free_realized, dd.list_set_count, dd.list_window, dd.list_notify] {
+            assert_eq!(dreaches(f.rva), 1, "{:#x}", f.rva);
+        }
+        assert_eq!(dreaches(0x230_36C0), 2, "both frees reach the same free");
+        let ppin = |name: &str| dd.pins.iter().find(|p| p.name.contains(name)).unwrap().bytes;
+        assert!(has(ppin("lays out when asked"), &disp32(l.presenter_relayout)));
+        assert!(has(ppin("clears the request"), &disp32(l.presenter_relayout)));
+        let press = ppin("builder and focus");
+        assert!(has(press, &disp32(l.presenter_builder)) && has(press, &disp32(l.presenter_focus)));
+        let sections = ppin("focused row's sections");
+        assert!(has(sections, &disp32(l.builder_sections_count)) && has(sections, &disp32(l.builder_sections)));
+        assert!(has(ppin("radio row's template"), &dd.radio_toggle.to_le_bytes()));
+        assert!(has(ppin("recount's window"), &disp32(dd.list_first)));
+        assert!(has(ppin("recount's window size"), &dd.window_items.to_le_bytes()));
+        let realised = ppin("window realised");
+        assert!(has(realised, &disp32(dd.list_first)) && has(realised, &disp32(dd.list_end)));
+        assert!(has(dd.list_set_count.entry, &disp32(dd.list_count)));
+        assert!(has(dd.list_window.entry, &disp32(dd.list_first)));
+        assert!(!keys.contains(&dd.radio_toggle) && !keys.contains(&dd.name));
     }
 }
