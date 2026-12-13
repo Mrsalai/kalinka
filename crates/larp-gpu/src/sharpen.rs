@@ -601,14 +601,14 @@ pub(crate) fn record_from(
         crate::shows::wrote(cpu(0), Some(src), "as sharpener's view of DLSS's direct scratch output");
         host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
         crate::shows::wrote(cpu(1), Some(output), "as sharpener's view of the upscaled picture");
-        crate::barriers::record_textures(l, &[src_to_srv]);
+        crate::barriers::record_host_textures(list, &[src_to_srv]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
         l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const params).cast(), 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.Dispatch(width.div_ceil(GROUP_DIM), height.div_ceil(GROUP_DIM), 1);
-        crate::barriers::record_textures(l, &[src_to_uav]);
+        crate::barriers::record_host_textures(list, &[src_to_uav]);
     }
     list.keep(src);
     state.after_foreign(list);
