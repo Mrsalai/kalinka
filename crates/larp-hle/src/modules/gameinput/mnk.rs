@@ -420,8 +420,8 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "Handbrake", aliases: &[], label: "Driving Handbrake (A)", about: "Land-vehicle handbrake when KeyboardDriving=1 (boats keep Space=X to jump).", default_text: "Space" },
     ControlMeta { key: "AircraftYawLeft", aliases: &["aircraft_yaw_left", "YawLeft"], label: "Aircraft Yaw Left (X)", about: "Yaw left in aircraft when KeyboardDriving=1 (Space fires RB when Q is yaw).", default_text: "Q" },
     ControlMeta { key: "AircraftYawRight", aliases: &["aircraft_yaw_right", "YawRight"], label: "Aircraft Yaw Right (B)", about: "Yaw right in aircraft when KeyboardDriving=1 (default E; Delete disables).", default_text: "E" },
-    ControlMeta { key: "AircraftPitchForward", aliases: &[], label: "Aircraft Pitch Forward", about: "Lower the nose. Bind both pitch directions to use forward/back for throttle.", default_text: "Shift" },
-    ControlMeta { key: "AircraftPitchBack", aliases: &[], label: "Aircraft Pitch Back", about: "Raise the nose. Clear either pitch direction to restore forward/back for pitch.", default_text: "Ctrl" },
+    ControlMeta { key: "AircraftPitchForward", aliases: &[], label: "Aircraft Pitch Forward", about: "Lower the nose. Bind both pitch directions to use forward/back for throttle.", default_text: "none" },
+    ControlMeta { key: "AircraftPitchBack", aliases: &[], label: "Aircraft Pitch Back", about: "Raise the nose. Clear either pitch direction to restore forward/back for pitch.", default_text: "none" },
     ControlMeta { key: "AircraftGear", aliases: &["aircraft_gear", "LandingGear"], label: "Aircraft Landing Gear (LS)", about: "Toggle landing gear while piloting. This key takes priority over Quick Throw.", default_text: "G" },
     ControlMeta { key: "Headlights", aliases: &["headlights"], label: "Vehicle Headlights (Native)", about: "Native PC headlights toggle in cars without ducking (requires NativeActions=1).", default_text: "H" },
     ControlMeta { key: "QuickThrow", aliases: &["quick_throw"], label: "Quick Throw / Detonate", about: "Native PC quick-throw while aiming and detonate explosives (requires NativeActions=1).", default_text: "G" },
@@ -463,8 +463,8 @@ Horn = N
 Handbrake = Space
 AircraftYawLeft = Q
 AircraftYawRight = E
-AircraftPitchForward = Shift
-AircraftPitchBack = Ctrl
+AircraftPitchForward = none
+AircraftPitchBack = none
 AircraftGear = G
 Focus = CapsLock, Mouse4
 RightStickMouse = Alt
@@ -1057,12 +1057,9 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
             b.axes[index].extend(keys);
         }
     }
-    // Legacy files get both defaults. A partial custom pair must not silently
-    // claim a second key or make it impossible to pitch in one direction.
-    if !pitch_explicit {
-        b.axes[10].push(0x10);
-        b.axes[11].push(0x11);
-    }
+    // Default flying keeps WASD on the left stick; bind both pitch directions
+    // explicitly to separate throttle (W/S) and pitch.
+    let _ = pitch_explicit;
     b.flight = FlightControls::resolve(&b);
     let occupied = |key| {
         b.buttons.iter().any(|&(vk, _)| vk == key)
@@ -4098,26 +4095,35 @@ mod tests {
     }
 
     #[test]
-    fn aircraft_defaults_and_old_files_separate_throttle_pitch_and_gear() {
+    fn aircraft_defaults_keep_wasd_stick_and_explicit_pitch_separates_throttle() {
+        // Default and legacy files keep WASD on the left stick and Mouse1/Mouse2 on triggers.
         for b in [parse(DEFAULT_BINDINGS_INI).unwrap(), stock_bindings()] {
             let fly = |vks| flight_pad(&b, vks, Seat::AircraftPilot, UiMode::None);
-            let takeoff = fly(&[b'W', 0xA2]);
-            assert_eq!((takeoff.right_trigger, takeoff.left_y, takeoff.buttons), (1.0, -1.0, 0));
-            let descent = fly(&[b'S', 0xA1]);
-            assert_eq!((descent.left_trigger, descent.left_y, descent.buttons), (1.0, 1.0, 0));
-            assert_eq!(fly(b"W").left_y, 0.0);
+            let fwd = fly(b"W");
+            assert_eq!((fwd.right_trigger, fwd.left_y), (0.0, 1.0));
+            let back = fly(b"S");
+            assert_eq!((back.left_trigger, back.left_y), (0.0, -1.0));
             assert_eq!(fly(b"D").left_x, 1.0);
             assert_eq!(fly(&[1]).right_trigger, 1.0);
             assert_eq!(fly(&[2]).left_trigger, 1.0);
             assert_eq!(fly(b"G").buttons, LEFT_STICK);
             assert_eq!(fly(&[13]).buttons, A);
-            let overlay = fly(&[40, b'W', 0xA0, b'G', b'Q', 0x20]);
-            assert_eq!((overlay.right_trigger, overlay.left_y), (1.0, 1.0));
-            assert_eq!(overlay.buttons, DOWN | LEFT_STICK | RIGHT_SHOULDER | X);
-            let native = b.flight.native(b.native_actions);
-            assert_eq!((native.quick_throw, native.dive), (0, 0));
-            assert_eq!((b.native_actions.quick_throw, b.native_actions.dive), (b'G', 0x11));
         }
+        // Explicitly binding both pitch directions separates W/S throttle from Shift/Ctrl pitch.
+        let explicit = format!("{DEFAULT_BINDINGS_INI}\nAircraftPitchForward = Shift\nAircraftPitchBack = Ctrl");
+        let b = parse(&explicit).unwrap();
+        let fly = |vks| flight_pad(&b, vks, Seat::AircraftPilot, UiMode::None);
+        let takeoff = fly(&[b'W', 0xA2]);
+        assert_eq!((takeoff.right_trigger, takeoff.left_y, takeoff.buttons), (1.0, -1.0, 0));
+        let descent = fly(&[b'S', 0xA1]);
+        assert_eq!((descent.left_trigger, descent.left_y, descent.buttons), (1.0, 1.0, 0));
+        assert_eq!(fly(b"W").left_y, 0.0);
+        let overlay = fly(&[40, b'W', 0xA0, b'G', b'Q', 0x20]);
+        assert_eq!((overlay.right_trigger, overlay.left_y), (1.0, 1.0));
+        assert_eq!(overlay.buttons, DOWN | LEFT_STICK | RIGHT_SHOULDER | X);
+        let native = b.flight.native(b.native_actions);
+        assert_eq!((native.quick_throw, native.dive), (0, 0));
+        assert_eq!((b.native_actions.quick_throw, b.native_actions.dive), (b'G', 0x11));
     }
 
     #[test]
@@ -4173,12 +4179,14 @@ mod tests {
     }
 
     #[test]
-    fn aircraft_first_live_edit_preserves_the_other_pitch_direction() {
+    fn aircraft_first_live_edit_keeps_unconfigured_counterpart_clear() {
         let legacy = "MoveUp = W\r\nMoveDown = S\r\n# AircraftPitchBack = P\r\nLandingGear = P\r\n";
         let edited = upsert_ini_key(legacy, "AircraftPitchForward", &[], "Num8");
         let parsed = parse_bindings(&edited, true).unwrap();
-        assert_eq!(parsed.flight.pitch, [vec![0x68], vec![0x11]]);
-        let cleared = upsert_ini_key(&edited, "AircraftPitchBack", &[], "none");
+        assert!(parsed.flight.pitch[0].is_empty() && parsed.flight.pitch[1].is_empty());
+        let paired = upsert_ini_key(&edited, "AircraftPitchBack", &[], "Num2");
+        assert_eq!(parse_bindings(&paired, true).unwrap().flight.pitch, [vec![0x68], vec![0x62]]);
+        let cleared = upsert_ini_key(&paired, "AircraftPitchBack", &[], "none");
         let saved = upsert_ini_key(&cleared, "AircraftPitchForward", &[], "LShift");
         assert!(parse_bindings(&saved, true).unwrap().axes[11].is_empty());
         let gear = CONTROLS.iter().find(|m| m.key == "AircraftGear").unwrap();
