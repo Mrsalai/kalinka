@@ -247,16 +247,12 @@ struct Prefix {
 
 impl Prefix {
     fn take(&mut self, summaries: &[Summary]) {
-        self.take_including(summaries, std::iter::empty);
+        self.take_including(summaries, std::iter::empty());
     }
 
-    fn take_including<I>(&mut self, summaries: &[Summary], extra: impl Fn() -> I)
-    where
-        I: Iterator<Item = (usize, usize, usize)>,
-    {
-        let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied()).chain(extra());
-        super::join_ranges(&mut self.written, writes().map(|(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut self.by_copy, writes());
+    fn take_including(&mut self, summaries: &[Summary], extra: impl IntoIterator<Item = (usize, usize, usize)>) {
+        let writes = summaries.iter().flat_map(|s| s.writes.iter().copied()).chain(extra);
+        super::join_writes(&mut self.written, &mut self.by_copy, writes);
         super::join_ranges(
             &mut self.read,
             summaries.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))),
@@ -668,15 +664,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         // the card copies that preparation added. Join the planned and
         // actual writes together once for each index.
         let mut p = Prefix::default();
-        p.take_including(&call.summaries[call.bounds[g]..end], || {
-            back.iter()
-                .flat_map(|(s, r)| {
-                    let o = std::sync::Arc::as_ptr(s) as usize;
-                    r.iter().map(move |&(a, b)| (o, a, b))
-                })
-                .chain(backs.iter().map(|&(a, b)| (0, a, b)))
-                .chain(super::closed_in_line(closed))
-        });
+        p.take_including(&call.summaries[call.bounds[g]..end], super::flight_writes(back, backs, closed));
         if let Some(why) = rest_reason(&p, rest) {
             add(DEP_UNSENT, 1);
             said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
@@ -809,7 +797,7 @@ mod tests {
         }];
         let extra = [(1, 15, 20), (0, 25, 35), (2, 5, 10), (4, 80, 80)];
         let mut p = Prefix::default();
-        p.take_including(&sums, || extra.into_iter());
+        p.take_including(&sums, extra);
         assert_eq!(p.written, [(5, 35)]);
         assert_eq!(p.by_copy, [(0, 25, 35), (1, 10, 30), (2, 5, 10)]);
         assert_eq!(p.read, [(40, 50)]);

@@ -4902,6 +4902,21 @@ fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usiz
         .flat_map(|(_, ranges, from)| ranges.iter().map(move |&(a, b)| (std::sync::Arc::as_ptr(from) as usize, a, b)))
 }
 
+/// The same owner and address for both indices, on submit and after landing.
+fn flight_writes<'a>(
+    back: &'a [Declared],
+    backs: &'a [(usize, usize)],
+    closed: &'a [Closed],
+) -> impl Iterator<Item = (usize, usize, usize)> + 'a {
+    back.iter()
+        .flat_map(|(shadow, ranges)| {
+            let owner = std::sync::Arc::as_ptr(shadow) as usize;
+            ranges.iter().map(move |&(a, b)| (owner, a, b))
+        })
+        .chain(backs.iter().map(|&(a, b)| (0, a, b)))
+        .chain(closed_in_line(closed))
+}
+
 /// A landed flight's declared ranges released: each declared range of a
 /// copy once ([`crate::shadow::Shadow::copy_back_done`]), whether its
 /// shaders write it (`back`), its card copies do ([`Closed`]), or both.
@@ -5696,23 +5711,12 @@ fn in_air_disjoint(from: usize, to: usize) -> bool {
     min >= max || to <= min || from >= max
 }
 
-/// The line's `written` and `by_copy` are these now.
+/// The line's `written` and `by_copy` are these now. The sorted union
+/// covers every owner, so the two endpoints give the complete bounds.
 fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
+    let min = written.first().map_or(usize::MAX, |r| r.0);
+    let max = written.last().map_or(0, |r| r.1);
     let mut now = IN_AIR.write().unwrap_or_else(|e| e.into_inner());
-    let mut min = usize::MAX;
-    let mut max = 0usize;
-    for &(a, b) in written {
-        if a < b {
-            min = min.min(a);
-            max = max.max(b);
-        }
-    }
-    for &(_, a, b) in by_copy {
-        if a < b {
-            min = min.min(a);
-            max = max.max(b);
-        }
-    }
     let seq = IN_AIR_SEQ.load(Ordering::Relaxed);
     IN_AIR_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
     std::sync::atomic::fence(Ordering::Release);
@@ -6430,6 +6434,26 @@ fn join_copy_ranges(
         }
     }
     ranges.truncate(kept);
+}
+
+/// Feed both retained indices directly. They are already joined on entry.
+/// Do not re-sort an existing prefix for a submission with no new writes.
+fn join_writes(
+    written: &mut Vec<(usize, usize)>,
+    by_copy: &mut Vec<(usize, usize, usize)>,
+    writes: impl IntoIterator<Item = (usize, usize, usize)>,
+) {
+    let before = written.len();
+    for (owner, a, b) in writes {
+        if a < b {
+            written.push((a, b));
+            by_copy.push((owner, a, b));
+        }
+    }
+    if written.len() != before {
+        join_ranges(written, []);
+        join_copy_ranges(by_copy, []);
+    }
 }
 
 /// Whether anything is in the air.
@@ -10150,26 +10174,12 @@ impl Host {
             written.clear();
             by_copy.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
-            let mut copy_ranges = Vec::new();
-            for item in items.iter() {
-                if let Late::Run(flight) = item {
-                    *lists += flight.order.len().max(1);
-                    for (shadow, r) in &flight.back {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.extend(r.iter().copied());
-                        copy_ranges.extend(r.iter().map(|&(a, b)| (owner, a, b)));
-                    }
-                    ranges.extend(flight.backs.iter().copied());
-                    copy_ranges.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
-                    for (owner, a, b) in closed_in_line(&flight.closed) {
-                        ranges.push((a, b));
-                        copy_ranges.push((owner, a, b));
-                    }
-                }
-            }
-            join_ranges(written, ranges);
-            join_copy_ranges(by_copy, copy_ranges);
+            let pending = items.iter().filter_map(|item| {
+                let Late::Run(flight) = item else { return None };
+                *lists += flight.order.len().max(1);
+                Some(flight)
+            });
+            join_writes(written, by_copy, pending.flat_map(|f| flight_writes(&f.back, &f.backs, &f.closed)));
             in_air_changed(written, by_copy);
             *settling = false;
             // What queues hold is looked at by the helper thread (it takes
@@ -10758,25 +10768,7 @@ impl Host {
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
+            join_writes(written, by_copy, flight_writes(&sent.back, &sent.backs, &sent.closed));
             in_air_changed(written, by_copy);
             *flying += order.len();
             items.push(Late::Run(Flight {
@@ -10841,25 +10833,7 @@ impl Host {
         {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
+            join_writes(written, by_copy, flight_writes(&sent.back, &sent.backs, &sent.closed));
             in_air_changed(written, by_copy);
             *flying += 1;
             items.push(Late::Run(Flight {
@@ -17827,6 +17801,26 @@ mod relay_tests {
     use super::*;
     use crate::queue::Written;
     use crate::queues::{COMPUTE, GRAPHICS};
+
+    #[test]
+    fn write_union_includes_every_owner_on_append_and_rebuild() {
+        let writes = [(4, 20, 40), (1, 10, 25), (1, 25, 30), (4, 39, 60), (0, 7, 7), (0, 5, 2)];
+        let mut written = Vec::with_capacity(16);
+        let mut by_copy = Vec::with_capacity(16);
+        let storage = (written.as_ptr(), by_copy.as_ptr());
+        for batch in writes.chunks(2) {
+            join_writes(&mut written, &mut by_copy, batch.iter().copied());
+        }
+        join_writes(&mut written, &mut by_copy, flight_writes(&[], &[(80, 90)], &[]));
+        assert_eq!(written, [(10, 60), (80, 90)]);
+        assert_eq!(by_copy, [(0, 80, 90), (1, 10, 30), (4, 20, 60)]);
+        written.clear();
+        by_copy.clear();
+        join_writes(&mut written, &mut by_copy, writes);
+        assert_eq!(written, [(10, 60)]);
+        assert_eq!(by_copy, [(1, 10, 30), (4, 20, 60)]);
+        assert_eq!(storage, (written.as_ptr(), by_copy.as_ptr()));
+    }
 
     fn run(queue: usize, fence: u64) -> Late {
         Late::Run(Flight {
