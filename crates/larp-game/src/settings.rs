@@ -331,6 +331,7 @@ const DRAW_SCALE: &[Choice] = &[
     c("150%", 1.50),
 ];
 const PANEL_SCALES: &[Choice] = &[
+    c("50%", 0.5),
     c("75%", 0.75),
     c("100%", 1.0),
     c("125%", 1.25),
@@ -938,8 +939,8 @@ mod tests {
         assert_eq!(def.when, When::Now);
         assert_eq!(def.env, Some("LARP_PANEL_SCALE"));
         assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
-        assert_eq!(def.choices.len(), 5);
-        for (choice, percent) in def.choices.iter().zip([75, 100, 125, 150, 200]) {
+        assert_eq!(def.choices.len(), 6);
+        for (choice, percent) in def.choices.iter().zip([50, 75, 100, 125, 150, 200]) {
             assert_eq!(choice.text, format!("{percent}%"));
             assert_eq!(choice.value, f64::from(percent) / 100.0);
         }

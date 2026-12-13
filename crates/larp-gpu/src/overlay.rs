@@ -160,13 +160,12 @@ pub(crate) fn hide_corner() {
     take_away(Place::Corner);
 }
 
-/// F9 size relative to the monitor's text scale. At 96 DPI, 50% of the
-/// normal 0.75 scale would be below the renderer's 0.5 glyph scale floor.
+/// F9 size relative to the monitor's text scale.
 static PANEL_PERCENT: AtomicU32 = AtomicU32::new(100);
 
-/// Resize the F9 panel on its next drawing, within 75% to 200%.
+/// Resize the F9 panel on its next drawing, within 50% to 200%.
 pub fn ask_panel_scale(percent: u32) {
-    PANEL_PERCENT.store(percent.clamp(75, 200), Ordering::Relaxed);
+    PANEL_PERCENT.store(percent.clamp(50, 200), Ordering::Relaxed);
 }
 
 /// The requested F9 size before fitting the panel to the output.
@@ -849,7 +848,9 @@ mod copy {
         let stretch = if client_height > 0 { back_height as f32 / client_height as f32 } else { 1.0 };
         let asked = percent as f32 / 100.0;
         let steps = if percent == 100 { 8.0 } else { 16.0 };
-        ((dpi as f32 / 96.0 * AT_96_DPI * stretch * asked * steps).round() / steps).clamp(0.5, 4.0)
+        // Allow half of the normal 96 DPI size only when explicitly requested.
+        let minimum = if percent < 75 { AT_96_DPI / 2.0 } else { 0.5 };
+        ((dpi as f32 / 96.0 * AT_96_DPI * stretch * asked * steps).round() / steps).clamp(minimum, 4.0)
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
@@ -1046,6 +1047,7 @@ mod copy {
             for (percent, expected) in [(75, 0.5625), (100, 0.75), (125, 0.9375), (150, 1.125), (200, 1.5)] {
                 assert_eq!(scale_for(96, 1080, 1080, percent), expected);
             }
+            assert_eq!(scale_for(96, 1440, 1440, 50), 0.375);
             assert_eq!(scale_for(120, 1080, 1080, 100), 1.0);
             assert_eq!(scale_for(144, 2160, 2160, 200), 2.25);
             assert_eq!(scale_for(144, 2160, 1080, 200), 1.125);
@@ -1058,7 +1060,7 @@ mod copy {
             let output = |place| Output::new(place, 1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM);
             let original = PLACES.map(output);
             assert_eq!(panel_scale(), 100);
-            for (asked, kept) in [(50, 75), (75, 75), (125, 125), (200, 200), (900, 200), (100, 100)] {
+            for (asked, kept) in [(49, 50), (50, 50), (75, 75), (125, 125), (200, 200), (900, 200), (100, 100)] {
                 ask_panel_scale(asked);
                 let [menu, corner, banner] = PLACES.map(output);
                 assert_eq!(corner.panel_percent, Some(kept));
@@ -1084,6 +1086,9 @@ mod copy {
                 assert_eq!(fit(width, 2160, 96, Some(200)), Some(look));
                 assert_eq!(fit(3840, height, 96, Some(200)), Some(look));
             }
+            let half = fit(2560, 1440, 96, Some(50)).unwrap();
+            let normal = fit(2560, 1440, 96, Some(100)).unwrap();
+            assert_eq!(raster(&panel, half).width * 2, raster(&panel, normal).width);
             // Even 75% at 200% desktop DPI would exceed a 720p output.
             for percent in [75, 100, 200] {
                 let look = fit(1280, 720, 192, Some(percent)).unwrap();

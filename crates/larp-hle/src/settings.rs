@@ -170,11 +170,11 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 fn parse_panel_scale_env(text: &str) -> Option<f64> {
     let text = text.trim();
     if let Ok(percent) = text.parse::<f64>()
-        && (75.0..=200.0).contains(&percent)
+        && (50.0..=200.0).contains(&percent)
     {
         return Some(percent / 100.0);
     }
-    parse_scale_env(text, 0.75, 2.0)
+    parse_scale_env(text, 0.5, 2.0)
 }
 
 fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
@@ -1191,16 +1191,18 @@ mod tests {
     #[test]
     fn panel_scale_env_takes_a_percent_or_a_factor_within_bounds() {
         let def = SETTINGS.iter().find(|d| d.target == Target::PanelScale).unwrap();
-        assert_eq!(parse(def, "50%"), None);
+        assert_eq!(parse(def, "50%"), Some(Some(0)));
+        assert_eq!(parse(def, "49%"), None);
         assert_eq!(parse(def, "default"), Some(None));
         assert!(file::default_text().contains("panel_scale = default\n"));
         for (text, factor) in [
+            ("50", 0.5), ("50%", 0.5), ("0.5", 0.5),
             ("120", 1.2), ("120%", 1.2), ("1.2", 1.2), (" 75 % ", 0.75),
             ("0.75", 0.75), ("200", 2.0), ("2", 2.0), ("200%", 2.0),
         ] {
             assert_eq!(parse_panel_scale_env(text), Some(factor), "{text}");
         }
-        for text in ["50", "74.99%", "200.01", "0.5", "3", "1.2%", "big", "", "NaN", "inf"] {
+        for text in ["49", "49.99%", "200.01", "0.49", "3", "1.2%", "big", "", "NaN", "inf"] {
             assert_eq!(parse_panel_scale_env(text), None, "{text}");
         }
     }
@@ -1213,7 +1215,7 @@ mod tests {
         // Isolate the menu state and environment from concurrent settings tests.
         const CHILD: &str = "LARP_TEST_PANEL_SCALE";
         let Ok(case) = std::env::var(CHILD) else {
-            for value in ["50", "1.236"] {
+            for value in ["49", "1.236"] {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
                     .env(CHILD, value)
@@ -1246,11 +1248,12 @@ mod tests {
         for _ in 0..row {
             press(DOWN);
         }
-        if case == "50" {
+        if case == "49" {
             // An invalid override leaves the saved choice editable.
             assert_eq!(panel_scale(), 75);
             for (label, percent) in [
-                ("100%", 100), ("125%", 125), ("150%", 150), ("200%", 200), ("default", 100), ("75%", 75),
+                ("100%", 100), ("125%", 125), ("150%", 150), ("200%", 200), ("default", 100),
+                ("50%", 50), ("75%", 75),
             ] {
                 press(CONFIRM);
                 press(RIGHT);
