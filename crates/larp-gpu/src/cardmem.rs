@@ -35,7 +35,7 @@
 //!   slowly, so nothing here moves it; the player can ask for coarser
 //!   streamed textures (the texture detail, [`ask_texture_drop`]), and the
 //!   streaming pressure ([`Pressure`]) thins far textures first while the
-//!   pool refuses or the card is past its target, which the title then
+//!   pool refuses or the card reaches its pressure threshold, which the title then
 //!   streams by its own level choice;
 //! - the rest is required and is never refused.
 //!
@@ -292,13 +292,13 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// gives that room back to what is near, which the title then streams by its
 /// own jobs; its own priorities and prefetch by motion stay its own.
 ///
-/// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
-/// with refusals at the pool's budget or the card's use past its target;
-/// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, the pool
-/// under nine tenths of its budget, the card under its target), the calm
-/// asked for doubling each time a lowering is undone soon after
-/// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
-/// stays at level 0: nothing changes there.
+/// Rise one level after [`RAISE_FRAMES`] consecutive frames with refusals
+/// or below the level requested by [`card_pressure_limit`]. The default
+/// card threshold is the normal placement target. An explicit streaming
+/// margin can start sooner without changing placement.
+/// Lower one level after [`LOWER_FRAMES`] frames without refusals, below
+/// 90% pool use and above the level the card still needs. Double that wait
+/// for each lowering undone within [`BOUNCE_FRAMES`], up to [`MOST_BOUNCES`].
 /// (LarpCity PR #5691.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pressure {
@@ -412,8 +412,35 @@ impl Pressure {
 static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
 /// The frame the pressure was last stepped in.
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-/// The pressure and the refusal count at its last step.
-static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
+/// The pressure, the refusal count at its last step and the interval since
+/// the last card summary. The interval uses the same samples as the policy.
+static PRESSURE: Mutex<(Pressure, u64, BudgetWindow)> = Mutex::new((Pressure::NEW, 0, BudgetWindow::EMPTY));
+
+/// A point sample can miss a short excursion or a temporary budget cut
+/// (#1236, #1239). Compare each usage with its own effective budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BudgetWindow {
+    samples: u64,
+    over_target: u64,
+    at_budget: u64,
+    min_room_mb: Option<i64>,
+    refused: u64,
+}
+
+impl BudgetWindow {
+    const EMPTY: Self = Self { samples: 0, over_target: 0, at_budget: 0, min_room_mb: None, refused: 0 };
+
+    fn observe(&mut self, card: Option<Figures>, refused: u64) {
+        self.refused = self.refused.saturating_add(refused);
+        let Some(f) = card.filter(|f| f.budget != 0) else { return };
+        self.samples += 1;
+        self.over_target += u64::from(f.used > f.target());
+        self.at_budget += u64::from(f.used >= f.budget);
+        // Subtract before rounding. Even a one-byte overrun stays negative.
+        let room = ((i128::from(f.budget) - i128::from(f.used)) >> 20) as i64;
+        self.min_room_mb = Some(self.min_room_mb.map_or(room, |min| min.min(room)));
+    }
+}
 
 // On a pressure change, report the same card sample that triggered it.
 // The periodic summary can predate a streaming burst by 900 frames (#1203).
@@ -439,7 +466,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     }
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let Ok(mut g) = PRESSURE.try_lock() else { return };
-    let (p, seen) = &mut *g;
+    let (p, seen, window) = &mut *g;
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
     let card = figures();
@@ -447,9 +474,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     let margin_pct = stream_margin_pct();
     let card_limit = card_pressure_limit(card, margin_pct);
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
-    if frame % SUMMARY_FRAMES == 0 {
-        summary(p.level, used, budget, refused);
-    }
+    window.observe(card, refused);
     if let Some(level) = p.step(Sample { refused, pool_milli, card_limit }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         let [card_mb, card_budget_mb, card_target_mb, card_system_budget_mb] = pressure_card_mb(card);
@@ -469,11 +494,21 @@ pub(crate) fn pressure_tick(frame: u64) {
              chooses); the nearest keep their detail longest"
         );
     }
+    // Keep an incomplete interval if DXGI is temporarily unavailable.
+    // Formatting the pool breakdown must not hold the pressure lock.
+    let report = if frame % SUMMARY_FRAMES == 0 && card.is_some() {
+        Some((p.level, std::mem::replace(window, BudgetWindow::EMPTY)))
+    } else {
+        None
+    };
     drop(g);
     // The pool's budget follows a new scene's demand while the card has room
     // (`crate::pager` "The elastic budget"), outside the pressure's lock.
-    if let Some(f) = figures() {
+    if let Some(f) = card {
         crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
+        if let Some((level, interval)) = report {
+            summary(level, used, budget, refused, f, interval);
+        }
     }
 }
 
@@ -495,9 +530,8 @@ const SUMMARY_FRAMES: u64 = 900;
 /// compaction (`crate::mips` `compact`), the pool and the pressure. The
 /// figures a run on a small card is judged by.
 /// (LarpCity PR #5691.)
-fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
+fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, interval: BudgetWindow) {
     let mb = |b: u64| b >> 20;
-    let Some(f) = figures() else { return };
     let (heaps, taken) = crate::texheap::blocks()
         .zip(crate::texheap::bytes())
         .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
@@ -516,6 +550,12 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
+        budget_samples = interval.samples,
+        over_target_samples = interval.over_target,
+        at_budget_samples = interval.at_budget,
+        min_headroom_mb = interval.min_room_mb,
+        window_refused = interval.refused,
+        margin_pct = stream_margin_pct(),
         heaps_mb = mb(heaps),
         taken_mb = mb(taken),
         kept_mb = mb(crate::mips::kept_bytes()),
@@ -758,6 +798,27 @@ mod tests {
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+
+    #[test]
+    fn budget_window_keeps_short_spikes_and_pairs_use_with_the_concurrent_budget() {
+        let mut window = BudgetWindow::EMPTY;
+        let f = Figures { budget: 6953 << 20, system: 6953 << 20, used: 6937 << 20 };
+        window.observe(Some(f), 0);
+        assert_eq!(window.min_room_mb, Some(16));
+        window.observe(None, 12);
+        window.observe(Some(Figures { budget: 0, ..f }), 3);
+        assert_eq!((window.samples, window.over_target, window.at_budget), (1, 1, 0));
+        let capped = Figures { budget: 5500 << 20, used: 5500 << 20, ..f };
+        window.observe(Some(capped), 0);
+        assert_eq!(window.min_room_mb, Some(0));
+        window.observe(Some(Figures { used: capped.used + 1, ..capped }), 4);
+        window.observe(Some(Figures { used: f.target(), ..f }), 0);
+        let report = std::mem::replace(&mut window, BudgetWindow::EMPTY);
+        assert_eq!(report.min_room_mb, Some(-1));
+        assert_eq!((report.samples, report.over_target, report.at_budget), (4, 3, 2));
+        assert_eq!(report.refused, 19);
+        assert_eq!(window, BudgetWindow::EMPTY);
+    }
 
     #[test]
     fn pressure_reports_the_cards_own_sample_even_below_its_budget() {
