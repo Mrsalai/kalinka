@@ -928,14 +928,14 @@ struct RunOutput {
     /// Whether that is the listed size put in place of one the title does
     /// not list ([`settle_output`]): kept so at every apply.
     fell_back: bool,
-    /// The host reserved the extra plane and the scaled HUD is active.
-    scaled_ui: bool,
+    /// The host reserved the extra plane for a scaled HUD or DLSS-G.
+    ui_reserved: bool,
 }
 
 static RUN_OUTPUT: std::sync::Mutex<RunOutput> = std::sync::Mutex::new(RunOutput {
     size: (0, 0),
     fell_back: false,
-    scaled_ui: false,
+    ui_reserved: false,
 });
 
 /// The run's output size in `block` (its width and height at `at`): read at
@@ -989,8 +989,8 @@ static ON_OUTPUT: std::sync::OnceLock<Box<dyn Fn(u32, u32) -> bool + Send + Sync
 /// settings apply: the size whichever way it was chosen (the environment,
 /// or the title's own saved one), for what must be sized from it
 /// before the title makes its back buffers (`apps/larp` hooks'
-/// `backbuffer_budget`). It returns true only for an active, budgeted
-/// scaled HUD that needs a separate plane even with a saved 4K mode.
+/// `backbuffer_budget`). It returns true only when the host reserved a
+/// separate plane even with a saved 4K mode.
 pub fn on_output(f: impl Fn(u32, u32) -> bool + Send + Sync + 'static) {
     let _ = ON_OUTPUT.set(Box::new(f));
 }
@@ -1033,7 +1033,7 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
 /// size the title does not list (16:10): `larp-ultrawide` reads this layer's
 /// detour of the settings apply as a fork that forces 3840x2160 here, and
 /// maps its UI from that size. At a saved 4K it stays off unless the host
-/// confirms a scaled UI plane for the actual output (#1046).
+/// confirms a UI plane for the actual output (#1046, #1402).
 /// The size is the run's, from its
 /// first apply: the title makes its back buffers once.
 ///
@@ -1061,7 +1061,7 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
                 read(block, 0x640, Kind::U32)
             );
             if let Some(f) = ON_OUTPUT.get() {
-                guard.scaled_ui = f(run.0, run.1);
+                guard.ui_reserved = f(run.0, run.1);
             }
         }
         apply_ui_plane(block, &guard);
@@ -1075,7 +1075,7 @@ unsafe fn apply_ui_plane(block: *mut u8, run: &RunOutput) {
     unsafe {
         match run.size {
             (0, _) | (_, 0) => {}
-            (3840, 2160) if !run.scaled_ui => write(block, 0x638, Kind::Bool, 0.0),
+            (3840, 2160) if !run.ui_reserved => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);
@@ -1409,18 +1409,18 @@ mod tests {
     }
 
     #[test]
-    fn a_budgeted_scaled_hud_keeps_its_plane_across_4k_settings_applies() {
+    fn a_reserved_hud_keeps_its_plane_across_4k_settings_applies() {
         let mut block = vec![0u8; BLOCK_SIZE];
         let b = block.as_mut_ptr();
         let mut run = RunOutput { size: (3840, 2160), ..Default::default() };
         // SAFETY: b points to the writable test block throughout.
         unsafe {
-            for scaled in [false, true, true, false] {
-                run.scaled_ui = scaled;
-                write(b, 0x638, Kind::Bool, if scaled { 0.0 } else { 1.0 });
+            for reserved in [false, true, true, false] {
+                run.ui_reserved = reserved;
+                write(b, 0x638, Kind::Bool, if reserved { 0.0 } else { 1.0 });
                 apply_ui_plane(b, &run);
-                assert_eq!(read(b, 0x638, Kind::Bool), if scaled { 1.0 } else { 0.0 });
-                if scaled {
+                assert_eq!(read(b, 0x638, Kind::Bool), if reserved { 1.0 } else { 0.0 });
+                if reserved {
                     assert_eq!(read(b, 0x63C, Kind::U32), 3840.0);
                     assert_eq!(read(b, 0x640, Kind::U32), 2160.0);
                 }
