@@ -66,7 +66,7 @@ const RECORD: usize = 32;
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
     // Profile storage is independent of pipeline descriptions. The actual
-    // post-processing settings are hashed separately in identity_now.
+    // post-processing settings are hashed separately in parts_now.
     "LARP_DATA_DIR",
     "LARP_UPLOAD_ARENA_SHARED",
     "LARP_UPLOAD_ARENA_AHEAD",
@@ -262,21 +262,8 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
-    let Some((identity, water)) = identity_now(dir) else { return };
-    let path = manifest_path(dir, water);
-    let (entries, found) = match std::fs::read(&path) {
-        Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
-        Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
-            (Entries::new(), "unreadable")
-        }
-    };
-    let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let Some(parts) = parts_now(dir) else { return };
+    let (loaded, found, count, water) = read_manifest(dir, mode, &parts);
     if MANIFEST.set(loaded).is_err() {
         return;
     }
@@ -292,6 +279,27 @@ pub(crate) fn load() {
     } else {
         tracing::info!(file = found, water, ?mode, ms, "pipeline warm manifest: no entries");
     }
+}
+
+/// Select and read the index using one snapshot of all translation inputs.
+fn read_manifest(dir: &Path, mode: Mode, parts: &Parts) -> (Loaded, &'static str, usize, bool) {
+    let identity = parts.identity();
+    let water = parts.water_requested();
+    let path = manifest_path(dir, water);
+    let (entries, found) = match std::fs::read(&path) {
+        Ok(bytes) => match decode(&bytes, &identity) {
+            Some(entries) => (entries, "this build's"),
+            None => (Entries::new(), "another build's, replaced at the next save"),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
+        Err(e) => {
+            tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
+            (Entries::new(), "unreadable")
+        }
+    };
+    let count = entries.len();
+    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    (loaded, found, count, water)
 }
 
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
@@ -539,7 +547,7 @@ impl Parts {
 }
 
 /// This run's identity and water index choice, if the executable can be read.
-fn identity_now(dir: &Path) -> Option<([u8; IDENTITY], bool)> {
+fn parts_now(dir: &Path) -> Option<Parts> {
     let exe = match exe_hash() {
         Ok(exe) => exe,
         Err(e) => {
@@ -564,7 +572,7 @@ fn identity_now(dir: &Path) -> Option<([u8; IDENTITY], bool)> {
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
     };
-    Some((parts.identity(), parts.water_requested()))
+    Some(parts)
 }
 
 /// The settings a translation runs with, matching `crate::shader_cache::build`.
@@ -728,6 +736,28 @@ mod tests {
             flip(&mut p);
             assert!(seen.insert(p.identity()), "{name} did not change the identity");
         }
+    }
+
+    #[test]
+    fn loading_switches_between_warm_indexes_from_the_captured_environment() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-load-water-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut off = parts();
+        off.env.clear();
+        let mut on = parts();
+        on.env = blob_env([(OsString::from("LARP_WATER_RESOLVE"), OsString::from("1"))].into_iter());
+        for (file, snapshot, value) in [(FILE, &off, 5), (WATER_FILE, &on, 6)] {
+            write_whole(&dir.join(file), &encode(&snapshot.identity(), vec![(name(3), name(value))])).unwrap();
+        }
+        for (snapshot, value) in [(&off, 5), (&on, 6), (&off, 5)] {
+            let (loaded, _, count, _) = read_manifest(&dir, Mode::On, snapshot);
+            assert_eq!(count, 1);
+            assert_eq!(loaded.state.into_inner().unwrap().entries.get(&name(3)), Some(&name(value)));
+        }
+        on.exe[0] ^= 1;
+        assert_eq!(read_manifest(&dir, Mode::On, &on).2, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
