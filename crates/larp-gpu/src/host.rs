@@ -7578,6 +7578,32 @@ impl Drop for CutExecuted {
     }
 }
 
+/// Query the actual D3D12 device, including a possible offline WARP device.
+/// A failed query is inconclusive, so offline checks still try the driver.
+pub(crate) fn mesh_shader_support(device: &ID3D12Device) -> Option<bool> {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_6,
+    };
+    // SAFETY: each query writes its own structure of the given size.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS7,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        ).ok()?;
+        if options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
+            return Some(false);
+        }
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_SHADER_MODEL,
+            (&raw mut model).cast(),
+            size_of_val(&model) as u32,
+        ).ok()?;
+    }
+    Some(model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0)
+}
+
 impl Host {
     /// Share a successful OPTIONS5 query between pipeline preparation and
     /// ray tracing setup. A failed query leaves the driver free to retry.
@@ -7602,31 +7628,7 @@ impl Host {
     pub(crate) fn mesh_shaders(&self) -> bool {
         static MESH: OnceLock<bool> = OnceLock::new();
         *MESH.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
-            let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
-                HighestShaderModel: D3D_SHADER_MODEL_6_6,
-            };
-            // SAFETY: each query writes its own structure of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS7,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-                    && self
-                        .device
-                        .CheckFeatureSupport(
-                            D3D12_FEATURE_SHADER_MODEL,
-                            (&raw mut model).cast(),
-                            size_of_val(&model) as u32,
-                        )
-                        .is_ok()
-            };
-            let mesh = ok
-                && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
-                && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+            let mesh = mesh_shader_support(&self.device).unwrap_or(false);
             tracing::info!(supported = mesh, "host device: mesh shaders");
             mesh
         })

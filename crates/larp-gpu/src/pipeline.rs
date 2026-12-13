@@ -1263,6 +1263,11 @@ pub fn compile_slots(max: usize) -> usize {
     make::effective_compile_slots(max, headroom)
 }
 
+/// Query once per offline run. Only a definite negative rules out a mesh PSO.
+pub fn preparation_mesh_support(host: &larp_shader::emit::host::Host) -> Option<bool> {
+    crate::host::mesh_shader_support(&host.device)
+}
+
 /// Graphics shader hashes worth a host pipeline check in balanced offline
 /// preparation. No history is normal on the first run. Shader translation
 /// and the actual in-game pipeline cache are independent of this hint.

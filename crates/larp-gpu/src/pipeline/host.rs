@@ -943,6 +943,11 @@ impl HostPipeline {
         if quad && compute.is_some() {
             return refuse("a quad mask variant of a compute pipeline", shaders);
         }
+        // Avoid translating the first stage to synthesize a quad mask for
+        // a mesh pipeline the device cannot run.
+        if mesh.is_some() && !host()?.mesh_shaders() {
+            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+        }
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
             (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
@@ -962,9 +967,6 @@ impl HostPipeline {
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
-        }
         fn translation(s: &Shader, quad: bool, fallback: bool) -> Option<&Translated> {
             if quad {
                 s.quad_translated()

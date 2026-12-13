@@ -119,12 +119,29 @@ impl Drop for Close<'_> {
     }
 }
 
+enum PipelineCheck {
+    NotRequested,
+    UnsupportedMesh,
+    Attempted(bool),
+}
+
+impl PipelineCheck {
+    fn run(stage: HwStage, mesh_support: Option<bool>, check: impl FnOnce() -> bool) -> Self {
+        if stage == HwStage::Ms && mesh_support == Some(false) {
+            Self::UnsupportedMesh
+        } else {
+            Self::Attempted(check())
+        }
+    }
+}
+
 #[derive(Default)]
 struct Stats {
     done: usize,
     skipped: usize,
     pipelines: usize,
     failed_pipelines: usize,
+    unsupported_mesh: usize,
     shader_time: Duration,
     pipeline_time: Duration,
     total: Option<usize>,
@@ -133,11 +150,12 @@ struct Stats {
 impl Stats {
     // Fast mode, policy exclusions and failed translations never attempt a
     // pipeline. A driver rejection does not undo a successful translation.
-    fn record_pipeline(&mut self, made: Option<bool>) {
-        match made {
-            Some(true) => self.pipelines += 1,
-            Some(false) => self.failed_pipelines += 1,
-            None => {}
+    fn record_pipeline(&mut self, check: PipelineCheck) {
+        match check {
+            PipelineCheck::Attempted(true) => self.pipelines += 1,
+            PipelineCheck::Attempted(false) => self.failed_pipelines += 1,
+            PipelineCheck::UnsupportedMesh => self.unsupported_mesh += 1,
+            PipelineCheck::NotRequested => {}
         }
     }
 
@@ -211,6 +229,9 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     }
     let device =
         open_host(pipelines, larp_gpu::shader_cache::pipeline_host)?.map(|h| (h, host::stub_ps()));
+    let mesh_support = device
+        .as_ref()
+        .and_then(|(h, _)| larp_gpu::pipeline::preparation_mesh_support(h));
 
     println!("cache_dir    {}", cache_dir.display());
     println!(
@@ -249,7 +270,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                 let shader = d3d12x::warm_container(&bytes);
                 let shader_time = before.elapsed();
                 let mut pipeline_time = Duration::ZERO;
-                let mut made = None;
+                let mut check = PipelineCheck::NotRequested;
                 if let (Ok(shader), Some(device)) = (&shader, &device)
                     && mode.wants_pipeline(shader.stage, used)
                     && (!amd
@@ -257,16 +278,19 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                             &blake3::hash(&bytes).to_hex()[..16],
                         ))
                 {
-                    let before = Instant::now();
-                    made = Some(check_pipeline(device, shader, &mut stubs).is_ok());
-                    pipeline_time = before.elapsed();
+                    check = PipelineCheck::run(shader.stage, mesh_support, || {
+                        let before = Instant::now();
+                        let made = check_pipeline(device, shader, &mut stubs).is_ok();
+                        pipeline_time = before.elapsed();
+                        made
+                    });
                 }
                 drop(bytes);
                 queue.finish(size);
                 let mut s = lock(&stats);
                 s.done += 1;
                 s.skipped += usize::from(shader.is_err());
-                s.record_pipeline(made);
+                s.record_pipeline(check);
                 s.shader_time += shader_time;
                 s.pipeline_time += pipeline_time;
                 if s.done.is_multiple_of(64) || s.total == Some(s.done) {
@@ -308,6 +332,12 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         return Ok(());
     }
     let s = stats.into_inner().unwrap();
+    if s.unsupported_mesh != 0 {
+        eprintln!(
+            "Shader preparation: skipped {} mesh pipeline checks. This device does not support mesh shaders at Shader Model 6.6. Some objects may be invisible.",
+            s.unsupported_mesh,
+        );
+    }
     if s.failed_pipelines != 0 {
         eprintln!(
             "Shader preparation: {} pipeline checks failed. These pipelines may need to compile during play.",
@@ -341,21 +371,37 @@ mod tests {
 
     #[test]
     fn pipeline_counts_separate_failures_from_skips() {
+        use PipelineCheck::*;
         let mut s = Stats::default();
-        for result in [None, Some(false), Some(true), None, Some(true)] {
+        for result in [NotRequested, Attempted(false), Attempted(true), UnsupportedMesh, Attempted(true)] {
             s.record_pipeline(result);
         }
         assert_eq!((s.pipelines, s.failed_pipelines, s.skipped), (2, 1, 0));
+        assert_eq!(s.unsupported_mesh, 1);
+    }
+
+    #[test]
+    fn only_a_known_unsupported_mesh_stage_bypasses_the_driver() {
+        let mut s = Stats::default();
+        s.record_pipeline(PipelineCheck::run(HwStage::Ms, Some(false), || unreachable!()));
+        for stage in [HwStage::Cs, HwStage::Ps, HwStage::Vs] {
+            s.record_pipeline(PipelineCheck::run(stage, Some(false), || true));
+        }
+        s.record_pipeline(PipelineCheck::run(HwStage::Ms, Some(true), || true));
+        s.record_pipeline(PipelineCheck::run(HwStage::Ms, None, || false));
+        assert_eq!((s.pipelines, s.failed_pipelines, s.unsupported_mesh, s.skipped), (4, 1, 1, 0));
     }
 
     #[test]
     fn modes_select_only_the_requested_host_work() {
         use PrepareMode::*;
         assert!(!Fast.wants_pipeline(HwStage::Cs, true));
+        assert!(!Fast.wants_pipeline(HwStage::Ms, true));
         assert!(Balanced.wants_pipeline(HwStage::Cs, false));
         assert!(Balanced.wants_pipeline(HwStage::Vs, true));
         assert!(!Balanced.wants_pipeline(HwStage::Vs, false));
         assert!(!Balanced.wants_pipeline(HwStage::Ms, false));
+        assert!(Balanced.wants_pipeline(HwStage::Ms, true));
         assert!(Full.wants_pipeline(HwStage::Ms, false));
     }
 
