@@ -11,6 +11,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import {
   advancedEngineFields,
   allowsNative,
+  lowVramDlaa,
   outputSize,
   renderDimensions,
   advancedGroup,
@@ -1051,6 +1052,12 @@ function nativeAvailable(): boolean {
   return allowsNative(config.launch.console, config.launch.resolution, settingValue('upscaler'), isNvidiaGpu())
 }
 
+function dlaaMemoryHint(): string | undefined {
+  if (lowVramDlaa(hardware?.vramBytes, isNvidiaGpu(), settingValue('upscaler'), displayChoice('upscaler_mode'))) {
+    return 'DLAA can increase video memory pressure on this GPU. Try Quality if the game stutters.'
+  }
+}
+
 // Keep a saved Native preference when changing profile or resolution. Display
 // the effective fallback without silently overwriting the player's INI.
 function displayChoice(key: string): string {
@@ -1363,7 +1370,7 @@ function renderQuickGraphicsInner(): string {
         t('Upscaler'),
         displayChoice('upscaler_mode') !== settingValue('upscaler_mode') && up !== 'off'
           ? t('DLAA is unavailable with these settings. Using Quality.')
-          : t('Boosts FPS by rendering fewer pixels.'),
+          : t(dlaaMemoryHint() ?? 'Boosts FPS by rendering fewer pixels.'),
         renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
           renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
       )}
@@ -1507,7 +1514,8 @@ function renderTitleSettingRow(def: Definition): string {
     : dim.disabled && dim.offHint ? dim.offHint
     : def.key === 'upscaler_mode' && isSeriesS() && !nativeAvailable()
       ? 'Series S DLAA requires DLSS and a resolution up to 2560×1440.'
-      : friendlyDescriptions[def.key] ?? def.description
+      : (def.key === 'upscaler_mode' && !dim.disabled ? dlaaMemoryHint() : undefined)
+        ?? friendlyDescriptions[def.key] ?? def.description
 
   let controlHtml = ''
   let cellClass = 'setting-control-cell'
