@@ -22,6 +22,8 @@ use crate::{
 pub enum Kind {
     Play,
     Shaders,
+    Warm,
+    CacheCheck,
     Profile,
 }
 
@@ -30,6 +32,8 @@ impl Kind {
         match self {
             Self::Play => "Play",
             Self::Shaders => "Prepare Shaders",
+            Self::Warm => "Warm cache",
+            Self::CacheCheck => "Cache check",
             Self::Profile => "NVIDIA Shader Profile",
         }
     }
@@ -211,6 +215,45 @@ pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
         .to_owned())
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheStatus {
+    total: u64,
+    ready: u64,
+    driver: Option<String>,
+    cached_driver: Option<String>,
+    driver_changed: bool,
+    seek_penalty: Option<bool>,
+    has_seed: bool,
+}
+
+pub fn cache_status(config: &Config, automatic: bool) -> Result<CacheStatus> {
+    let exe = &config.paths.larp_exe;
+    let root = runtime_dir(exe)?;
+    if automatic {
+        // A config can point at any executable. Only invoke a bundled core
+        // without a click, even when the working directory contains vodka.exe.
+        let launcher = std::env::current_exe()?.canonicalize()?;
+        let bundled = launcher.with_file_name("vodka.exe");
+        ensure!(
+            exe.canonicalize()? == bundled,
+            "Click Reload to query the selected VODKA executable."
+        );
+    }
+    let output = prepare_command(config, &root, Kind::CacheCheck)?
+        .args(["cache", "status", "--json"])
+        .env_remove("LARP_TRACY_WAIT")
+        .env("LARP_LOG", "error")
+        .output()
+        .context("Reading the pipeline cache status")?;
+    ensure!(
+        output.status.success(),
+        "Cache status unavailable: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    serde_json::from_slice(&output.stdout).context("Invalid cache status from vodka.exe")
+}
+
 fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, marker: &str) -> Option<PathBuf> {
     [root.join(subdir), game_dir.join("bin").join(subdir)]
         .into_iter()
@@ -373,14 +416,18 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         return Ok(child);
     }
 
-    config::validate_path("gameDir", &paths.game_dir)?;
     config::validate_path("cacheDir", &paths.cache_dir)?;
+    child.env("LARP_CACHE_DIR", &paths.cache_dir);
+    if matches!(kind, Kind::Warm | Kind::CacheCheck) {
+        child.env("LARP_DATA_DIR", config::data_dir(&paths.data_dir)?);
+    }
+    if kind == Kind::CacheCheck {
+        return Ok(child);
+    }
+    config::validate_path("gameDir", &paths.game_dir)?;
     config::validate_path("shaderReplace", &paths.shader_replace)?;
-
     fs::create_dir_all(&paths.cache_dir).context("Creating the shader cache directory")?;
-    child
-        .env("LARP_GAME_DIR", &paths.game_dir)
-        .env("LARP_CACHE_DIR", &paths.cache_dir);
+    child.env("LARP_GAME_DIR", &paths.game_dir);
     let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
     let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
         if !paths.shader_replace.is_dir() {
@@ -402,6 +449,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         );
     };
     child.env("LARP_SHADER_REPLACE", dir);
+    if kind == Kind::Warm {
+        child.arg("warm");
+        return Ok(child);
+    }
     if kind == Kind::Shaders {
         return Ok(child);
     }
@@ -652,7 +703,7 @@ fn unsupported_preparation(lower: &str) -> bool {
 
 fn progress(text: &str) -> Option<(u64, u64)> {
     let text = text.trim();
-    if let Some(rest) = text.strip_prefix("PROGRESS ") {
+    if let Some(rest) = text.strip_prefix("PROGRESS ").or_else(|| text.strip_prefix('[')) {
         let (done, total) = rest.split_whitespace().next()?.split_once('/')?;
         let (done, total): (u64, u64) = (done.parse().ok()?, total.parse().ok()?);
         return (total > 0).then_some((done.min(total), total));
@@ -1080,6 +1131,10 @@ impl Runner {
                     ensure_nvprofile(&config.paths.larp_exe, root, output);
                 }
             }
+            Kind::Warm => warn_foreign_shaders(config, root, output),
+            Kind::CacheCheck => {
+                first.args(["cache", "check"]);
+            }
             Kind::Shaders => {
                 warn_foreign_shaders(config, root, output);
                 first
@@ -1151,6 +1206,10 @@ impl Runner {
             }
         } else if output.status.kind == Kind::Profile {
             output.message("Applying NVIDIA shader profile");
+        } else if output.status.kind == Kind::Warm {
+            output.message("Warming cache…");
+        } else if output.status.kind == Kind::CacheCheck {
+            output.message("Checking cache…");
         } else if !output.status.message.starts_with("Translating") {
             output.message("Preparing shaders");
         }
@@ -1185,7 +1244,7 @@ impl Runner {
                 let lower = line.text.to_ascii_lowercase();
                 diagnostics.observe(line, &lower);
                 unknown_prepare |= unsupported_preparation(&lower);
-                if output.status.kind == Kind::Shaders {
+                if matches!(output.status.kind, Kind::Shaders | Kind::Warm | Kind::CacheCheck) {
                     if let Some((done, total)) = progress(&line.text) {
                         output.status.done = Some(done);
                         output.status.total = Some(total);
@@ -1930,6 +1989,9 @@ mod tests {
     #[test]
     fn shader_progress_accepts_both_cli_formats() {
         assert_eq!(progress("PROGRESS 4/12 compiling"), Some((4, 12)));
+        assert_eq!(progress("[26/130 | skipped=19 | compiled=7 | err=0 | 14.2/s | 1.8s]"), Some((26, 130)));
+        assert_eq!(progress("[0/0 | skipped=0]"), None);
+        assert_eq!(progress("[INFO] compiling"), None);
         assert_eq!(
             progress("programs     59 translated of 60 (600 IR instructions)"),
             Some((59, 60))
@@ -1993,11 +2055,45 @@ mod tests {
             (Kind::Play, Some("")),
             (Kind::Profile, None),
             (Kind::Shaders, None),
+            (Kind::Warm, None),
+            (Kind::CacheCheck, None),
         ] {
             let mut child = command("vodka.exe");
             assert!(!apply_truekeys_compat(&mut child, kind, game, value.map(AsRef::as_ref)));
             assert!(!child.get_envs().any(|(key, _)| key == RAW_MOUSE_THREAD));
         }
+    }
+
+    #[test]
+    fn warm_and_cache_check_share_play_paths_without_changing_bindings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut cfg = Config::initial(root);
+        cfg.paths.larp_exe = root.join("vodka.exe");
+        cfg.paths.game_dir = root.join("game");
+        cfg.paths.data_dir = root.join("data");
+        cfg.paths.cache_dir = root.join("different cache");
+        cfg.paths.shader_replace = root.join("custom shaders");
+        fs::write(&cfg.paths.larp_exe, b"stub").unwrap();
+        // An automatic refresh must never execute a custom path.
+        assert!(matches!(cache_status(&cfg, true), Err(e) if e.to_string().contains("Reload")));
+        let check = prepare_command(&cfg, root, Kind::CacheCheck).unwrap();
+        assert!(!cfg.paths.cache_dir.exists());
+        fs::create_dir(&cfg.paths.game_dir).unwrap();
+        fs::write(cfg.paths.game_dir.join(GAME_EXE), b"stub").unwrap();
+        fs::create_dir(&cfg.paths.shader_replace).unwrap();
+        let warm = prepare_command(&cfg, root, Kind::Warm).unwrap();
+        assert_eq!(warm.get_args().collect::<Vec<_>>(), ["warm"]);
+        for child in [&check, &warm] {
+            let vars: std::collections::HashMap<_, _> = child.get_envs().collect();
+            for (key, path) in [("LARP_CACHE_DIR", &cfg.paths.cache_dir), ("LARP_DATA_DIR", &cfg.paths.data_dir)] {
+                assert_eq!(vars[std::ffi::OsStr::new(key)], Some(path.as_os_str()));
+            }
+        }
+        let vars: std::collections::HashMap<_, _> = warm.get_envs().collect();
+        assert_eq!(vars[std::ffi::OsStr::new("LARP_GAME_DIR")], Some(cfg.paths.game_dir.as_os_str()));
+        assert_eq!(vars[std::ffi::OsStr::new("LARP_SHADER_REPLACE")], Some(cfg.paths.shader_replace.as_os_str()));
+        assert!(!cfg.paths.game_dir.join("bindings.ini").exists());
     }
 
     #[test]

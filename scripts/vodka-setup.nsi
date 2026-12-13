@@ -104,6 +104,10 @@ Section "Uninstall"
   !include "${UNINSTALL_FILES}"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR\shader-replace"
+  !ifdef PIPELINE_LISTS
+    ; The generated uninstall manifest deletes only the packaged lists.
+    RMDir "$INSTDIR\pipeline-lists"
+  !endif
   RMDir "$INSTDIR\scripts"
   RMDir "$INSTDIR\linux"
   RMDir "$INSTDIR\licenses"

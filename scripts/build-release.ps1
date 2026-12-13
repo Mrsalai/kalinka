@@ -18,6 +18,10 @@ of this script.
 Builds only the portable package and removes any previous installer from dist.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes, including untracked files (test builds only).
+.PARAMETER PipelineListsDir
+For personal use only. Include the pipeline and shader lists recorded by your own copy,
+plus quad-pipelines.txt. Close the game first. These files contain title data.
+The result goes to dist\personal, separate from publishable artifacts. Do not redistribute it.
 .EXAMPLE
 .\scripts\build-release.ps1 -TargetDir F:\DevCaches\vodka-fat
 #>
@@ -27,6 +31,7 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$AllowDirty,
+    [ValidateNotNullOrEmpty()][string]$PipelineListsDir,
     [switch]$Help
 )
 
@@ -44,6 +49,55 @@ function Set-ProcessEnvironmentVariable([string]$Name, $Value) {
         Remove-Item -LiteralPath "Env:$Name" -ErrorAction SilentlyContinue
     } else {
         [Environment]::SetEnvironmentVariable($Name, [string]$Value, 'Process')
+    }
+}
+
+function Copy-PipelineLists([string]$Source, [string]$Destination) {
+    # Copy a fixed list, never the cache directory or driver-specific PSO blobs.
+    $tags = [ordered]@{
+        'created-pipelines.bin' = 'VICPSOS1'
+        'created-shaders.bin' = 'VICPSHD1'
+        'quad-pipelines.txt' = $null
+    }
+    foreach ($name in $tags.Keys) {
+        $path = Join-Path $Source $name
+        $tag = $tags[$name]
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw "Missing pipeline list '$path'."
+        }
+        $inputFile = Get-Item -LiteralPath $path
+        if ($inputFile.PSIsContainer -or ($inputFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Expected a regular pipeline list at '$path'."
+        }
+        $copy = Join-Path $Destination $name
+        [IO.File]::Copy($inputFile.FullName, $copy)
+        # Check the staged snapshot. The runtime verifies individual records on import.
+        if ($tag) {
+            $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($copy))
+            try {
+                if ([Text.Encoding]::ASCII.GetString($reader.ReadBytes(8)) -cne $tag) {
+                    throw "Wrong pipeline list tag in '$name'."
+                }
+                $stream = $reader.BaseStream
+                $length = $stream.Length
+                while ($stream.Position -lt $length) {
+                    if ($length - $stream.Position -lt 4) { throw "Truncated record in '$name'." }
+                    $size = $reader.ReadUInt32()
+                    if (-not $size -or $size -gt ($length - $stream.Position)) {
+                        throw "Invalid record length in '$name'."
+                    }
+                    [void]$stream.Seek($size, [IO.SeekOrigin]::Current)
+                }
+            } finally { $reader.Dispose() }
+        } else {
+            $reader = [IO.File]::OpenText($copy)
+            try {
+                while ($null -ne ($line = $reader.ReadLine())) {
+                    if ($line -notmatch '^[0-9a-f]{32}$') { throw "Invalid pipeline key in '$name'." }
+                }
+            } finally { $reader.Dispose() }
+        }
+        "pipeline-lists/$name"
     }
 }
 
@@ -315,6 +369,11 @@ $package = 'vodka-win64'
 $zipName = "$package.zip"
 $setupName = 'VODKA-Setup.exe'
 $dist = Join-Path $repo 'dist'
+if ($PipelineListsDir) {
+    # A local build must never overwrite the artifacts published by publish-mirror.ps1.
+    $dist = Join-Path $dist 'personal'
+    Write-Warning 'Personal package includes game-derived data. Do not redistribute it.'
+}
 $release = Join-Path $dist $package
 $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part')
 $payload = Join-Path $stage $package
@@ -326,6 +385,9 @@ $subfolders = @{
     'scripts' = '^get-runtimes\.ps1$'
     'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS)\.txt$'
     'shader-replace' = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)$'
+}
+if ($PipelineListsDir) {
+    $subfolders['pipeline-lists'] = '^(created-(pipelines|shaders)\.bin|quad-pipelines\.txt)$'
 }
 $copies = [ordered]@{
     'linux/run.sh' = 'linux\run.sh'
@@ -397,6 +459,9 @@ try {
     $zip = Join-Path $stage $zipName
     $entryNames = @('vodka.exe', 'vodka-launcher.exe') + @($copies.Keys) +
         @($shaderFiles.Keys | ForEach-Object { "shader-replace/$_" })
+    if ($PipelineListsDir) {
+        $entryNames += @(Copy-PipelineLists -Source $PipelineListsDir -Destination (Join-Path $payload 'pipeline-lists'))
+    }
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($entryName in $entryNames) {
@@ -446,8 +511,10 @@ try {
             $deletes += 'RMDir "$INSTDIR\shader-replace\nvidia-od"'
         }
         Set-Content -LiteralPath $uninstallFiles -Value $deletes -Encoding ascii
+        $installerFlags = @()
+        if ($PipelineListsDir) { $installerFlags += '/DPIPELINE_LISTS' }
         Invoke-Build $repo @{} {
-            & $makensis /V2 "/DVERSION=$version" "/DPAYLOAD=$payload" "/DICON=$icon" "/DOUTFILE=$setup" "/DUNINSTALL_FILES=$uninstallFiles" $nsi
+            & $makensis /V2 @installerFlags "/DVERSION=$version" "/DPAYLOAD=$payload" "/DICON=$icon" "/DOUTFILE=$setup" "/DUNINSTALL_FILES=$uninstallFiles" $nsi
         }
         if (-not (Test-Path -LiteralPath $setup -PathType Leaf) -or (Get-Item -LiteralPath $setup).Length -lt 1MB) {
             throw "NSIS installer '$setup' is missing or unexpectedly small."

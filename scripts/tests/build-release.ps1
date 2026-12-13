@@ -17,9 +17,9 @@ function git {
     & git.exe @args
 }
 
-function Assert-PackageFailure([string]$Pattern) {
+function Assert-PackageFailure([string]$Pattern, [hashtable]$Options = @{}) {
     try {
-        & $packager -TargetDir $target -SkipBuild -SkipInstaller
+        & $packager -TargetDir $target -SkipBuild -SkipInstaller @Options
     } catch {
         if ($_.Exception.Message -notmatch $Pattern) { throw }
         return
@@ -58,6 +58,13 @@ try {
     $id = 'VODKA-BUILD-ID:aaaaaaaaaaaa-20260101000000;'
     Set-FixtureFile 'target/x86_64-pc-windows-msvc/release/vodka.exe' $id
     Set-FixtureFile 'target/launcher/release/larp-launcher.exe' $id
+    $lists = Join-Path $fixture 'local lists'
+    $record = ([string][char]1) + "`0`0`0a"
+    Set-FixtureFile 'local lists/created-pipelines.bin' ("VICPSOS1" + $record)
+    Set-FixtureFile 'local lists/created-shaders.bin' ("VICPSHD1" + $record)
+    Set-FixtureFile 'local lists/quad-pipelines.txt' ('a' * 32)
+    Set-FixtureFile 'local lists/drawn-pipelines.txt' 'private'
+    Set-FixtureFile 'local lists/blobs/unused.bin' 'private'
     & git.exe init --quiet $fixture
     if ($LASTEXITCODE) { throw 'Fixture git init failed.' }
     # Ignore only the baseline files and outputs. New inputs must remain visible.
@@ -125,6 +132,7 @@ try {
     try {
         $scripts = @($archive.Entries.FullName -like 'linux/*')
         if (Compare-Object $linux $scripts) { throw "Unexpected Linux files: $scripts" }
+        if ($archive.Entries.FullName -like 'pipeline-lists/*') { throw 'Default release included private data.' }
         $shaders = @($archive.Entries.FullName -like 'shader-replace/*')
         $expected = @('shader-replace/bbbbbbbbbbbbbbbb.compute.dxil', "shader-replace/$shadow.dxil", $odName)
         if (Compare-Object $expected $shaders) {
@@ -152,6 +160,31 @@ try {
     Assert-PackageFailure 'Move .*nvidia-od.*bbbbbbbbbbbbbbbb'
     Remove-Item -LiteralPath (Join-Path $fixture $extra)
     & $packager -TargetDir $target -SkipBuild -SkipInstaller
+    $options = @{ PipelineListsDir = $lists }
+    $publicHash = (Get-FileHash -LiteralPath $zip).Hash
+    & $packager -TargetDir $target -SkipBuild -SkipInstaller @options
+    $privateZip = Join-Path $fixture 'dist/personal/vodka-win64.zip'
+    $archive = [IO.Compression.ZipFile]::OpenRead($privateZip)
+    try {
+        $entries = @($archive.Entries.FullName -like 'pipeline-lists/*')
+        if ($entries.Count -ne 3) { throw "Unexpected pipeline lists: $entries" }
+        foreach ($name in 'created-pipelines.bin', 'created-shaders.bin', 'quad-pipelines.txt') {
+            if ("pipeline-lists/$name" -notin $entries) { throw "Missing list $name." }
+        }
+    } finally { $archive.Dispose() }
+    $privateHash = (Get-FileHash -LiteralPath $privateZip).Hash
+    Set-FixtureFile 'local lists/quad-pipelines.txt' 'bogus'
+    Assert-PackageFailure 'Invalid pipeline key' $options
+    Set-FixtureFile 'local lists/quad-pipelines.txt' ('a' * 32)
+    Set-FixtureFile 'local lists/created-shaders.bin' ('VICPSOS1' + $record)
+    Assert-PackageFailure 'Wrong pipeline list tag' $options
+    Set-FixtureFile 'local lists/created-shaders.bin' ('VICPSHD1' + $record.Substring(0, 4))
+    Assert-PackageFailure 'Invalid record length' $options
+    Set-FixtureFile 'local lists/created-shaders.bin' ('VICPSHD1' + $record)
+    Remove-Item -LiteralPath (Join-Path $lists 'quad-pipelines.txt')
+    Assert-PackageFailure 'Missing pipeline list' $options
+    if ((Get-FileHash -LiteralPath $zip).Hash -ne $publicHash) { throw 'Replaced a public archive with private data.' }
+    if ((Get-FileHash -LiteralPath $privateZip).Hash -ne $privateHash) { throw 'Failed build replaced private archive.' }
 
     Set-FixtureFile $lock ("[[package]]`n$package" -replace '1\.2\.3', '1.2.4')
     Assert-PackageFailure 'Versions disagree: .*Cargo\.lock=1\.2\.4'

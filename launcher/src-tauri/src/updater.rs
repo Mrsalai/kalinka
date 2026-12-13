@@ -479,6 +479,12 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             }
             iter.next().is_none().then_some(clean)
         }
+        ("pipeline-lists", Some(name))
+            if iter.next().is_none()
+                && matches!(
+                    name.as_os_str().to_str(),
+                    Some("created-pipelines.bin" | "created-shaders.bin" | "quad-pipelines.txt")
+                ) => Some(clean),
         _ => None,
     }
 }
@@ -827,6 +833,17 @@ mod tests {
         let (launcher, migrated) = apply_archive(writer.finish().unwrap(), dir.path()).unwrap();
         assert!(launcher.is_none() && !migrated);
         assert_eq!(fs::read(dir.path().join("larp.exe")).unwrap(), b"legacy");
+    }
+
+    #[test]
+    fn updates_accept_only_portable_pipeline_lists() {
+        for name in ["created-pipelines.bin", "created-shaders.bin", "quad-pipelines.txt"] {
+            let path = format!("pipeline-lists/{name}");
+            assert_eq!(allowed_release_entry(&path), Some(PathBuf::from(path)));
+        }
+        for path in ["pipeline-lists/local.bin", "pipeline-lists/blobs/created-pipelines.bin", "cache/pipelines/created-shaders.bin"] {
+            assert_eq!(allowed_release_entry(path), None);
+        }
     }
 
     #[test]

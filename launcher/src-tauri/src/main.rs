@@ -192,6 +192,13 @@ fn stop_process(state: State<'_, Launcher>) -> Reply<()> {
 }
 
 #[tauri::command]
+async fn cache_status(config: Config, automatic: bool) -> Reply<process::CacheStatus> {
+    async_runtime::spawn_blocking(move || reply(process::cache_status(&config, automatic)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn runtime_status(larp_exe: PathBuf) -> Reply<Vec<runtimes::Status>> {
     async_runtime::spawn_blocking(move || {
         let root = process::runtime_dir(&larp_exe).ok();
@@ -543,6 +550,7 @@ fn main() {
             reset_bindings,
             start_process,
             stop_process,
+            cache_status,
             runtime_status,
             install_runtimes,
             import_runtime,
