@@ -1554,6 +1554,12 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
+/// When the whole submission fits in a single job, wide_for_each would
+/// already run it on this thread. Skip constructing the work lists.
+fn one_job(mut sizes: impl Iterator<Item = usize>) -> bool {
+    sizes.try_fold(WIDE_JOB, usize::checked_sub).is_some()
+}
+
 /// The snapshots noted while a submission is prepared
 /// (from, to, bytes), taken by [`take_snapshots`].
 static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
@@ -1571,13 +1577,21 @@ pub(crate) fn take_snapshots() {
     let _timed = Timed(std::time::Instant::now(), 9);
     #[cfg(feature = "diagnostics")]
     SNAP_STATS[8].fetch_add(1, Ordering::Relaxed);
-    wide_for_each(copy_groups(snaps), |group| {
+    let copy = |group: Vec<(usize, usize, usize)>| {
         for (src, dst, len) in group {
+            if len == 0 {
+                continue;
+            }
             // SAFETY: the caller's ranges: a host copy's mapping and
             // its snapshot, which do not overlap.
             unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
         }
-    });
+    };
+    if one_job(snaps.iter().map(|s| s.2)) {
+        copy(snaps);
+    } else {
+        wide_for_each(copy_groups(snaps), copy);
+    }
 }
 
 /// Diagnostics, since the last frame-rate line: refreshes around declared
@@ -1701,6 +1715,32 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
 /// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
 /// work of about [`WIDE_JOB`] bytes that hold whole pieces.
 fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
+    let compare = |data: usize, before: usize, start: usize, from: usize, to: usize| {
+        let mut pieces = Vec::new();
+        let mut at = from;
+        while at < to {
+            let n = (PIECE - (start + at) % PIECE).min(to - at);
+            // SAFETY: inside the copy's mapping and its snapshot
+            // (which holds the copy's bytes at the copy's offsets).
+            // Neither changes while a submission's results are compared.
+            let (now, old) = unsafe {
+                (
+                    std::slice::from_raw_parts((data + at) as *const u8, n),
+                    std::slice::from_raw_parts((before + at) as *const u8, n),
+                )
+            };
+            if now != old {
+                pieces.push((at, n));
+            }
+            at += n;
+        }
+        pieces
+    };
+    if one_job(scans.iter().map(|s| s.4.saturating_sub(s.3))) {
+        return scans.into_iter()
+            .map(|(data, before, start, from, to)| compare(data, before, start, from, to))
+            .collect();
+    }
     // What a job finds: (which scan, its place among that scan's jobs, the
     // pieces).
     type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
@@ -1740,26 +1780,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     wide_for_each(groups, move |group| {
         let mut mine: Found = Vec::with_capacity(group.len());
         for (data, before, start, from, to, which, place) in group {
-            let mut pieces = Vec::new();
-            let mut at = from;
-            while at < to {
-                let n = (PIECE - (start + at) % PIECE).min(to - at);
-                // SAFETY: inside the copy's mapping and its snapshot
-                // (which holds the copy's bytes at the copy's offsets);
-                // nothing writes either while a submission's results
-                // are compared.
-                let (now, old) = unsafe {
-                    (
-                        std::slice::from_raw_parts((data + at) as *const u8, n),
-                        std::slice::from_raw_parts((before + at) as *const u8, n),
-                    )
-                };
-                if now != old {
-                    pieces.push((at, n));
-                }
-                at += n;
-            }
-            mine.push((which, place, pieces));
+            mine.push((which, place, compare(data, before, start, from, to)));
         }
         found_work.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
     });
@@ -1767,7 +1788,11 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     found.sort_unstable_by_key(|f| (f.0, f.1));
     let mut out = vec![Vec::new(); count];
     for (which, _, pieces) in found {
-        out[which].extend(pieces);
+        if out[which].is_empty() {
+            out[which] = pieces;
+        } else {
+            out[which].extend(pieces);
+        }
     }
     out
 }
@@ -6275,6 +6300,43 @@ mod card_dirty_tests {
 #[cfg(test)]
 mod taken_memory_tests {
     use super::*;
+
+    #[test]
+    fn snapshot_job_limit_includes_exact_fit_and_stops_before_overflow() {
+        assert!(one_job(std::iter::empty()));
+        assert!(one_job([0, WIDE_JOB - 1, 1, 0].into_iter()));
+        assert!(!one_job([WIDE_JOB, 1].into_iter()));
+        assert!(!one_job([1, usize::MAX].into_iter()));
+        let groups = copy_groups(vec![(0, 0, 0), (1, 2, WIDE_JOB - 1), (50, 80, 3)]);
+        assert_eq!(groups, [vec![(1, 2, WIDE_JOB - 1), (50, 80, 1)], vec![(51, 81, 2)]]);
+    }
+
+    #[test]
+    fn snapshot_comparison_keeps_partial_pieces_and_empty_scans_in_order() {
+        let original = vec![0u8; 2 * WIDE_JOB + PIECE];
+        let mut changed = original.clone();
+        let first = PIECE - 5;
+        // A non-aligned title address shortens the first piece. Differences
+        // on both sides of the worker boundary must appear exactly once.
+        for i in [3, first, WIDE_JOB - 6, WIDE_JOB - 5, 2 * WIDE_JOB] {
+            changed[i] = 1;
+        }
+        let a = changed.as_ptr() as usize;
+        let b = original.as_ptr() as usize;
+        for to in [4, first, first + 1, WIDE_JOB, WIDE_JOB + 1, 2 * WIDE_JOB + 1] {
+            let scans = vec![(0, 0, 0, 0, 0), (a, b, 5, 3, to), (a, a, 0, 0, 2)];
+            let mut expected = Vec::new();
+            let mut at = 3;
+            while at < to {
+                let end = (((at + 5) / PIECE + 1) * PIECE - 5).min(to);
+                if changed[at..end] != original[at..end] {
+                    expected.push((at, end - at));
+                }
+                at = end;
+            }
+            assert_eq!(find_pieces(scans), [vec![], expected, vec![]]);
+        }
+    }
 
     #[test]
     fn cut_and_join_keep_the_allocation_and_exact_coverage() {
