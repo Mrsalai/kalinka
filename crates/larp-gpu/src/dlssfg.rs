@@ -1023,6 +1023,25 @@ fn schedule_remaining(
     waiting.push_back((first + step * each, Shown::Kept));
 }
 
+/// A failed options call may mean only the requested MFG multiplier was
+/// unsupported. Let the ordinary path discover the driver's limit, then
+/// allow a mask again at a lower count. A failed mask draw/tag is independent
+/// of the count.
+#[derive(Clone, Copy, Debug)]
+enum UiRefusal {
+    Mask,
+    Options(u32),
+}
+
+impl UiRefusal {
+    fn blocks(self, count: u32) -> bool {
+        match self {
+            Self::Mask => true,
+            Self::Options(rejected) => count >= rejected,
+        }
+    }
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -1037,7 +1056,7 @@ struct Presenting {
     /// One output-sized opacity mask on the presentation queue. Remember
     /// a failed allocation for this size to avoid retrying every present.
     ui_alpha: Option<([u32; 2], Option<ID3D12Resource>)>,
-    ui_refused: bool,
+    ui_refused: Option<UiRefusal>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
@@ -1079,7 +1098,7 @@ impl Presenting {
             lists: Vec::new(),
             pictures: None,
             ui_alpha: None,
-            ui_refused: false,
+            ui_refused: None,
             feature: None,
             refused: None,
             retiring: Vec::new(),
@@ -1166,14 +1185,14 @@ impl Presenting {
         }
     }
 
-    fn refuse_ui_alpha(&mut self) {
-        self.ui_refused = true;
+    fn refuse_ui_alpha(&mut self, reason: UiRefusal) {
+        self.ui_refused = Some(reason);
         self.release_ui_alpha();
-        tracing::warn!("DLSS-G: UI opacity unavailable, continuing without recomposition");
+        tracing::warn!(?reason, "DLSS-G: UI opacity unavailable, continuing without recomposition");
     }
 
-    fn ui_mask(&mut self, window: [u32; 2]) -> Option<ID3D12Resource> {
-        if self.ui_refused {
+    fn ui_mask(&mut self, window: [u32; 2], count: u32) -> Option<ID3D12Resource> {
+        if self.ui_refused.is_some_and(|reason| reason.blocks(count)) {
             return None;
         }
         if let Some((made_for, mask)) = &self.ui_alpha
@@ -1976,7 +1995,7 @@ fn streamline_frame(
     // unconfirmed stretched picture.
     let ui = ui_plane
         .filter(|(plane, _)| !stretch && hudless.is_some() && plane.texture != shown.texture)
-        .and_then(|plane| p.ui_mask(window).map(|mask| (plane, mask)));
+        .and_then(|plane| p.ui_mask(window, count).map(|mask| (plane, mask)));
     let mut masked = false;
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
@@ -2070,7 +2089,7 @@ fn streamline_frame(
     let ui_source = ui.as_ref().map(|((plane, _), _)| plane.texture.clone());
     p.retire(Box::new((hudless.clone(), inputs.copies.clone(), ui_source)));
     if ran && ui.is_some() && (!masked || !tagged) {
-        p.refuse_ui_alpha();
+        p.refuse_ui_alpha(UiRefusal::Mask);
     }
     if !ran || !tagged {
         *held(&SL_WARPED) = None;
@@ -2109,7 +2128,7 @@ fn streamline_frame(
     } else {
         let Some(active) = crate::streamline::dlssg(true, count, masked) else {
             if masked {
-                p.refuse_ui_alpha();
+                p.refuse_ui_alpha(UiRefusal::Options(count));
             }
             return off(&mut earlier, &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
         };
@@ -2352,6 +2371,20 @@ mod tests {
         }
         assert!(!ui_reservation(1, 1, true, false));
         assert!(!ui_reservation(1, 1, false, true));
+    }
+
+    #[test]
+    fn a_rejected_multiplier_allows_ui_after_the_driver_steps_down() {
+        use super::UiRefusal;
+        // The API counts generated frames, so 4x requests three.
+        let denied = UiRefusal::Options(3);
+        assert!(denied.blocks(3));
+        assert!(!denied.blocks(2));
+        assert!(!denied.blocks(1));
+        for count in 1..=super::MOST_GENERATED {
+            assert!(UiRefusal::Options(1).blocks(count));
+            assert!(UiRefusal::Mask.blocks(count));
+        }
     }
 
     #[test]
