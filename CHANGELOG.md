@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.0
+
+Built on 0.7.0 with the open community fixes below merged and reviewed. None of it has been checked in the running game.
+
+- Crashes: use-after-free in async calls, faults inside the crash handler, freed descriptor slots reused while the GPU still read them, an empty frame context pool (#1237), low address space at startup (#1198, #1353, #1374), and unresolved imports now named in the launcher (#1325).
+- NVIDIA rendering: ray-traced effects on GTX 16 cards without DXR 1.1, subtitles kept out of frame generation at 4K, a stalled DLSS-G picture now recovers, the secondary texture LOD bias is honoured, and thick volume textures use the right layout. Opt-in: `LARP_FG_WIRES=1` (fences in frame generation), `LARP_PIPELINE_SKIP_NEW_MS` (new-pipeline hitches), and a DLSS road speckle filter (#143).
+- Streaming: texture request limits follow the frame rate (#952, #1041, #1042), storage workers run level with the translators (#1194), shader caches are kept apart per driver, and the drawn-pipeline history is bounded.
+- Input: a mouse trigger no longer sticks (#1104, #1113), Space answers the gas station prompt in a car (#1010), and the Settings FOV slider tracks the mouse correctly.
+- Launcher: log lines show their own level (#1349), RTX 50 no longer asks for the MFG Unlocker (#1263), and updater, portable relaunch and save import fixes.
+- Build: two shaders compile on newer DXC (#1323).
+- `ISSUE_VERDICTS.md` lists a verdict for every open issue at the time.
+
 ## Unreleased
 
 ### Shadows, water and speed (not confirmed in game)
