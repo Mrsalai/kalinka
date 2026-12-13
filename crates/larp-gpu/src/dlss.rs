@@ -1880,6 +1880,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
 
+        let mut road_active = false;
         if code != FFX_OK {
             if !crate::rr::ready() && release_idle(&ctx.rr_feature) {
                 crate::rr::release_guides();
@@ -1894,6 +1895,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
             crate::cardzones::own(list, "layer: DLSS upscale");
             let sr_reset = reset || crate::rr::switching(false);
+            let road = crate::asphalt::run(list, state, color, depth, title_depth as usize, render, None);
+            road_active = road.is_some();
+            let color = road.as_ref().map_or(color, |(tex, _)| tex.as_raw());
             let (result, sr_reset) = {
                 let _held = lock();
                 let sr_reset = feature.needs_reset(dispatch, sr_reset);
@@ -1904,6 +1908,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 feature.evaluated(dispatch, result);
                 (result, sr_reset)
             };
+            if let Some((_, restore)) = road {
+                crate::barriers::record_textures(&list.list, &[restore]);
+            }
             state.after_foreign(list);
             list.hold(Box::new(feature));
             if succeeded(result) {
@@ -1926,7 +1933,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 );
             }
             if let Some((src, strength, mode)) = sharpen_src {
-                crate::sharpen::record_from(list, state, &src, out, hdr, strength, mode);
+                let fixed = if road_active {
+                    crate::asphalt::run(list, state, src.as_raw(), depth, title_depth as usize, render, Some(upscale))
+                } else {
+                    None
+                };
+                let input = fixed.as_ref().map_or(&src, |(t, _)| t);
+                crate::sharpen::record_from(list, state, input, out, hdr, strength, mode);
             }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
