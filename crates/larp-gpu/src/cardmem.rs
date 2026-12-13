@@ -446,6 +446,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
     let (heaps, taken) = crate::texheap::blocks()
         .zip(crate::texheap::bytes())
         .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
+    let (kept, [moved, moved_bytes, dropped, no_room]) = crate::mips::report_compaction();
     let a = crate::hostmem::now();
     let pools = a
         .largest(crate::hostmem::Place::Card)
@@ -454,7 +455,6 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
-    let (kept, [moved, moved_bytes, dropped, no_room]) = crate::mips::report_compaction();
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
