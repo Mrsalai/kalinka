@@ -1,7 +1,7 @@
 //! The table compared with the image before anything of it is used, and
 //! reads of the title's memory that fail instead of faulting.
 
-use larp_game::hooks::SettingsMenu;
+use larp_game::hooks::{Link, Pin, SettingsMenu};
 
 /// Bytes of an image by offset.
 pub trait Image {
@@ -19,27 +19,13 @@ fn u64_at(image: &impl Image, rva: usize) -> Option<u64> {
     image.read(rva, &mut b).then(|| u64::from_le_bytes(b))
 }
 
-/// Whether the image is the one `m` was read in, as far as the native menu
-/// uses it: each function's first instructions, each link's displacement,
-/// each pin's bytes, the empty string, each row class vtable's slots
-/// (addresses in the image mapped at `base`) and the two globals. The first
-/// difference is returned.
-pub fn check(m: &SettingsMenu, base: usize, image: &impl Image) -> Result<(), String> {
-    let functions = [
-        ("the text lookup", m.text_resolve),
-        ("the tab list build", m.tab_list_build),
-        ("the tab add", m.add_tab),
-        ("the sections finish", m.sections_finish),
-        ("the section get", m.section_get),
-        ("the pointer array growth", m.array_grow),
-        ("the presenter's update", m.presenter_update),
-        ("the u8 push", m.push_u8),
-        ("the u32 push", m.push_u32),
-        ("the f32 push", m.push_f32),
-        ("RESTORE DEFAULT", m.restore_default),
-        ("RESTORE ALL", m.restore_all),
-    ];
-    for (name, f) in functions {
+/// The first function of `functions` whose first instructions the image
+/// does not hold.
+fn functions(
+    image: &impl Image,
+    functions: &[(&str, larp_game::hooks::Function)],
+) -> Result<(), String> {
+    for &(name, f) in functions {
         let mut got = vec![0u8; f.entry.len()];
         if !image.read(f.rva, &mut got) || got != f.entry {
             return Err(format!(
@@ -48,7 +34,13 @@ pub fn check(m: &SettingsMenu, base: usize, image: &impl Image) -> Result<(), St
             ));
         }
     }
-    for l in m.links {
+    Ok(())
+}
+
+/// The first link whose displacement does not reach its target, or pin
+/// whose bytes the image does not hold.
+fn links_and_pins(image: &impl Image, links: &[Link], pins: &[Pin]) -> Result<(), String> {
+    for l in links {
         let reached = u32_at(image, l.at - 4).map(|d| l.at.wrapping_add_signed(d as i32 as isize));
         if reached != Some(l.target) {
             return Err(format!(
@@ -57,7 +49,7 @@ pub fn check(m: &SettingsMenu, base: usize, image: &impl Image) -> Result<(), St
             ));
         }
     }
-    for p in m.pins {
+    for p in pins {
         let mut got = vec![0u8; p.bytes.len()];
         if !image.read(p.at, &mut got) || got != p.bytes {
             return Err(format!(
@@ -66,6 +58,33 @@ pub fn check(m: &SettingsMenu, base: usize, image: &impl Image) -> Result<(), St
             ));
         }
     }
+    Ok(())
+}
+
+/// Whether the image is the one `m` was read in, as far as the native menu
+/// uses it: each function's first instructions, each link's displacement,
+/// each pin's bytes, the empty string, each row class vtable's slots
+/// (addresses in the image mapped at `base`) and the two globals. The first
+/// difference is returned.
+pub fn check(m: &SettingsMenu, base: usize, image: &impl Image) -> Result<(), String> {
+    functions(
+        image,
+        &[
+            ("the text lookup", m.text_resolve),
+            ("the tab list build", m.tab_list_build),
+            ("the tab add", m.add_tab),
+            ("the sections finish", m.sections_finish),
+            ("the section get", m.section_get),
+            ("the pointer array growth", m.array_grow),
+            ("the presenter's update", m.presenter_update),
+            ("the u8 push", m.push_u8),
+            ("the u32 push", m.push_u32),
+            ("the f32 push", m.push_f32),
+            ("RESTORE DEFAULT", m.restore_default),
+            ("RESTORE ALL", m.restore_all),
+        ],
+    )?;
+    links_and_pins(image, m.links, m.pins)?;
     let mut zero = [0xFFu8];
     if !image.read(m.text_missing, &mut zero) || zero[0] != 0 {
         return Err(format!(
@@ -100,6 +119,31 @@ pub fn check(m: &SettingsMenu, base: usize, image: &impl Image) -> Result<(), St
         }
     }
     Ok(())
+}
+
+/// Whether the image holds what rows shown disabled rest on
+/// (`SettingsMenu::disabled_rows`); the first difference.
+pub fn check_disabled_rows(m: &SettingsMenu, image: &impl Image) -> Result<(), String> {
+    links_and_pins(image, &[], m.disabled_rows.pins)
+}
+
+/// Whether the image holds what the dropdowns rest on
+/// (`SettingsMenu::dropdown`); the first difference.
+pub fn check_dropdown(m: &SettingsMenu, image: &impl Image) -> Result<(), String> {
+    let d = &m.dropdown;
+    functions(
+        image,
+        &[
+            ("the radio action", d.radio_action),
+            ("the focused row", d.focused_row),
+            ("the free of the realised items", d.free_realized),
+            ("the menu close's free", d.reset_realized),
+            ("the list's item count", d.list_set_count),
+            ("the list's window", d.list_window),
+            ("the list's notice", d.list_notify),
+        ],
+    )?;
+    links_and_pins(image, d.links, d.pins)
 }
 
 /// The image as it is mapped in this process at `base`.
@@ -180,11 +224,23 @@ pub(crate) mod tests {
             ] {
                 f.put(e.rva, e.entry);
             }
-            for l in m.links {
+            let d = &m.dropdown;
+            for e in [
+                d.radio_action,
+                d.focused_row,
+                d.free_realized,
+                d.reset_realized,
+                d.list_set_count,
+                d.list_window,
+                d.list_notify,
+            ] {
+                f.put(e.rva, e.entry);
+            }
+            for l in m.links.iter().chain(d.links) {
                 let disp = (l.target as i64 - l.at as i64) as i32;
                 f.put(l.at - 4, &disp.to_le_bytes());
             }
-            for p in m.pins {
+            for p in m.pins.iter().chain(m.disabled_rows.pins).chain(d.pins) {
                 f.put(p.at, p.bytes);
             }
             f.put(m.text_missing, &[0]);
@@ -287,6 +343,38 @@ pub(crate) mod tests {
         );
         let file = File::parse(&data);
         assert_eq!(check(table(), file.base, &file), Ok(()));
+        assert_eq!(check_disabled_rows(table(), &file), Ok(()));
+        assert_eq!(check_dropdown(table(), &file), Ok(()));
+    }
+
+    /// A difference in what a row kind rests on is that kind's alone: the
+    /// rest of the table still holds.
+    #[test]
+    fn the_row_kinds_against_a_fake_image() {
+        let m = table();
+        let base = 0x7FF6_0000_0000;
+        let good = Fake::of(m, base);
+        assert_eq!(check_disabled_rows(m, &good), Ok(()));
+        assert_eq!(check_dropdown(m, &good), Ok(()));
+        let mut f = Fake::of(m, base);
+        let p = m.disabled_rows.pins[1];
+        f.put(p.at, &[0x90]);
+        assert!(check_disabled_rows(m, &f).unwrap_err().contains(p.name));
+        assert_eq!(check(m, base, &f), Ok(()));
+        assert_eq!(check_dropdown(m, &f), Ok(()));
+        let mut f = Fake::of(m, base);
+        f.put(m.dropdown.radio_action.rva, &[0xCC]);
+        assert!(check_dropdown(m, &f).unwrap_err().contains("radio action"));
+        assert_eq!(check(m, base, &f), Ok(()));
+        let mut f = Fake::of(m, base);
+        let l = m.dropdown.links[2];
+        f.put(l.at - 4, &0i32.to_le_bytes());
+        assert!(check_dropdown(m, &f).unwrap_err().contains(l.name));
+        let mut f = Fake::of(m, base);
+        let p = m.dropdown.pins[3];
+        f.put(p.at + 1, &[0x45]);
+        assert!(check_dropdown(m, &f).unwrap_err().contains(p.name));
+        assert_eq!(check_disabled_rows(m, &f), Ok(()));
     }
 
     /// A PE file's sections by offset in the image (as far as this test needs).
