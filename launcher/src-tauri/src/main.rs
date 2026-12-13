@@ -353,14 +353,24 @@ fn open_link(name: String) -> Reply<()> {
             .find(|(key, _)| *key == name)
             .map(|(_, url)| *url)
             .context("Unknown link")?;
-        let explorer = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .context("The Windows folder could not be located")?
-            .join("explorer.exe");
-        process::command(explorer)
-            .arg(url)
-            .spawn()
-            .context("Opening the link in your browser")?;
+        #[cfg(windows)]
+        {
+            let explorer = std::env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .context("The Windows folder could not be located")?
+                .join("explorer.exe");
+            process::command(explorer)
+                .arg(url)
+                .spawn()
+                .context("Opening the link in your browser")?;
+        }
+        #[cfg(not(windows))]
+        {
+            process::command("xdg-open")
+                .arg(url)
+                .spawn()
+                .context("Opening the link in your browser")?;
+        }
         Ok(())
     })())
 }
@@ -409,14 +419,24 @@ fn open_mods_folder(config: Config, kind: String) -> Reply<()> {
 }
 
 fn open_directory(path: &Path) -> Result<()> {
-    let explorer = std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .context("The Windows folder could not be located")?
-        .join("explorer.exe");
-    process::command(explorer)
-        .arg(path)
-        .spawn()
-        .with_context(|| format!("Opening {}", path.display()))?;
+    #[cfg(windows)]
+    {
+        let explorer = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .context("The Windows folder could not be located")?
+            .join("explorer.exe");
+        process::command(explorer)
+            .arg(path)
+            .spawn()
+            .with_context(|| format!("Opening {}", path.display()))?;
+    }
+    #[cfg(not(windows))]
+    {
+        process::command("xdg-open")
+            .arg(path)
+            .spawn()
+            .with_context(|| format!("Opening {}", path.display()))?;
+    }
     Ok(())
 }
 
