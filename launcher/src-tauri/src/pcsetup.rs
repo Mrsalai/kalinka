@@ -372,7 +372,7 @@ fn check_pagefile(facts: &Facts) -> Check {
             let drives = managed_pagefile_drives(raw.as_deref().unwrap_or(""), existing.as_deref(), &sys_drive);
             let best = drives
                 .iter()
-                .filter_map(|d| free_gb(Path::new(&format!("{d}\\"))).map(|free| (d.as_str(), free)))
+                .filter_map(|d| free_bytes(Path::new(&format!("{d}\\"))).map(|n| (d.as_str(), n as f64 / GIB as f64)))
                 .max_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((drive, free)) = best
                 && free < 20.0
@@ -864,19 +864,81 @@ fn check_overlays(procs: &[String]) -> Option<Check> {
     })
 }
 
+const GIB: u64 = 1 << 30;
+
 #[cfg(windows)]
-fn free_gb(path: &Path) -> Option<f64> {
-    let drive = path.components().next()?.as_os_str().to_string_lossy().into_owned();
-    let text = run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &format!("(Get-PSDrive '{}').Free", drive.trim_end_matches(':'))])?;
-    text.trim().parse::<f64>().ok().map(|b| b / (1u64 << 30) as f64)
+fn free_bytes(root: &Path) -> Option<u64> {
+    use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::HSTRING};
+    let mut available = 0;
+    // SAFETY: the terminated root and writable counter live through this call.
+    unsafe { GetDiskFreeSpaceExW(&HSTRING::from(root), Some(&mut available), None, None) }.ok()?;
+    Some(available)
 }
 
 #[cfg(not(windows))]
-fn free_gb(_path: &Path) -> Option<f64> {
+fn free_bytes(_root: &Path) -> Option<u64> {
     None
 }
 
+struct CacheVolume {
+    root: PathBuf,
+    id: Option<String>,
+}
+
+#[cfg(windows)]
+fn cache_volume(path: &Path) -> Option<CacheVolume> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::{
+        Win32::Storage::FileSystem::{GetVolumeNameForVolumeMountPointW, GetVolumePathNameW},
+        core::HSTRING,
+    };
+
+    if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
+        return None;
+    }
+    // Follow junctions and mounted folders even before the cache itself exists.
+    let path = HSTRING::from(path);
+    let mut mount = vec![0u16; (path.len() + 2).max(261)];
+    let mut name = [0u16; 50];
+    // SAFETY: both inputs are terminated and the bindings pass the output slice lengths.
+    unsafe { GetVolumePathNameW(&path, &mut mount) }.ok()?;
+    let end = mount.iter().position(|&c| c == 0)?;
+    let root = PathBuf::from(OsString::from_wide(&mount[..end]));
+    let id = unsafe { GetVolumeNameForVolumeMountPointW(&HSTRING::from(root.as_path()), &mut name) }
+        .ok()
+        .and_then(|()| name.iter().position(|&c| c == 0))
+        .filter(|&n| n > 0)
+        .map(|n| String::from_utf16_lossy(&name[..n]));
+    Some(CacheVolume { root, id })
+}
+
+#[cfg(not(windows))]
+fn cache_volume(_path: &Path) -> Option<CacheVolume> {
+    None
+}
+
+fn driver_cache_folder(vendor: u32) -> &'static str {
+    match vendor {
+        0x10de => r"NVIDIA\DXCache",
+        0x1002 => r"AMD\DxcCache",
+        _ => "D3DSCache",
+    }
+}
+
 fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
+    let cache = cache_volume(cache_dir);
+    let driver = cache.as_ref().and_then(|v| v.id.as_ref())
+        .and_then(|_| std::env::var_os("LOCALAPPDATA"))
+        .and_then(|local| cache_volume(&PathBuf::from(local).join(driver_cache_folder(facts.vendor))));
+    memory_report(facts, cache.as_ref(), driver.as_ref(), free_bytes)
+}
+
+fn memory_report(
+    facts: &Facts,
+    cache: Option<&CacheVolume>,
+    driver: Option<&CacheVolume>,
+    available: impl Fn(&Path) -> Option<u64>,
+) -> Check {
     let title = "Memory and disk";
     let mut notes = Vec::new();
     let mut status = Status::Ok;
@@ -888,12 +950,30 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
             notes.push(format!("{:.0} GB RAM.", facts.ram_gb));
         }
     }
-    if let Some(free) = (!cache_dir.as_os_str().is_empty()).then(|| free_gb(cache_dir)).flatten() {
-        if free < 20.0 {
+    // #1275, #1408: only add the driver warning for a known, separate volume.
+    if let (Some(cache), Some(driver)) = (cache, driver)
+        && let (Some(a), Some(b)) = (&cache.id, &driver.id)
+        && !a.eq_ignore_ascii_case(b)
+        && let Some(bytes) = available(&driver.root)
+        && bytes < 10 * GIB
+    {
+        let mount = driver.root.to_string_lossy();
+        let root = mount.strip_prefix(r"\\?\").unwrap_or(&mount);
+        let location = match root.as_bytes() {
+            [letter, b':', b'\\'] if letter.is_ascii_alphabetic() => format!("{}:", letter.to_ascii_uppercase() as char),
+            _ => format!(r"%LOCALAPPDATA%\{}", driver_cache_folder(facts.vendor)),
+        };
+        let free = bytes / GIB;
+        status = Status::Warn;
+        notes.push(format!("Only {free} GB free on {location}, where your graphics driver may cache shaders. Keep at least 10 GB free."));
+    }
+    if let Some(bytes) = cache.and_then(|v| available(&v.root)) {
+        let free = bytes / GIB;
+        if bytes < 20 * GIB {
             status = Status::Warn;
-            notes.push(format!("Only {free:.0} GB free on the shader cache drive: keep at least 20 GB free."));
+            notes.push(format!("Only {free} GB free on the shader cache drive: keep at least 20 GB free."));
         } else {
-            notes.push(format!("{free:.0} GB free on the shader cache drive."));
+            notes.push(format!("{free} GB free on the shader cache drive."));
         }
     }
     Check::new("memory", title, status, notes.join(" "))
@@ -1087,6 +1167,91 @@ fn collect_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn volume(root: &str, id: &str) -> CacheVolume {
+        CacheVolume { root: root.into(), id: Some(id.into()) }
+    }
+
+    #[test]
+    fn separate_driver_cache_warns_below_ten_gb_without_a_fix_or_block() {
+        let facts = Facts { ram_gb: 32.0, ..Default::default() };
+        let cache = volume(r"D:\", "project");
+        let driver = volume(r"\\?\c:\", "driver");
+        let report = |driver_bytes, cache_bytes| {
+            memory_report(&facts, Some(&cache), Some(&driver), |root| {
+                if root == driver.root { driver_bytes } else { cache_bytes }
+            })
+        };
+        let low = report(Some(10 * GIB - 1), Some(20 * GIB));
+        assert_eq!(low.status, Status::Warn);
+        assert_eq!(low.id, "memory");
+        assert_eq!(low.fix, None);
+        assert!(!low.admin && !low.reboot);
+        assert_eq!(
+            low.detail,
+            "32 GB RAM. Only 9 GB free on C:, where your graphics driver may cache shaders. Keep at least 10 GB free. 20 GB free on the shader cache drive."
+        );
+        for bytes in [Some(10 * GIB), Some(30 * GIB), None] {
+            let enough = report(bytes, Some(20 * GIB));
+            assert_eq!(enough.status, Status::Ok);
+            assert_eq!(enough.detail, "32 GB RAM. 20 GB free on the shader cache drive.");
+        }
+        let both = report(Some(0), Some(20 * GIB - 1));
+        assert!(both.detail.contains("Only 0 GB free on C:"));
+        assert!(both.detail.ends_with("Only 19 GB free on the shader cache drive: keep at least 20 GB free."));
+        assert_eq!(report(Some(4 * GIB), None).status, Status::Warn);
+    }
+
+    #[test]
+    fn shared_or_unknown_cache_volumes_never_trigger_a_second_free_space_query() {
+        let cache = volume(r"D:\", "VolumeA");
+        let alias = volume(r"C:\mount\", "volumea");
+        let unknown = CacheVolume { root: r"C:\".into(), id: None };
+        let facts = Facts::default();
+        for driver in [Some(&alias), Some(&unknown), None] {
+            let low = memory_report(&facts, Some(&cache), driver, |root| {
+                assert_eq!(root, cache.root);
+                Some(4 * GIB)
+            });
+            assert_eq!(low.status, Status::Warn);
+            assert_eq!(low.detail, "Only 4 GB free on the shader cache drive: keep at least 20 GB free.");
+        }
+        assert!(memory_report(&facts, None, Some(&alias), |_| unreachable!()).detail.is_empty());
+        let low = memory_report(&facts, Some(&unknown), Some(&alias), |root| {
+            assert_eq!(root, unknown.root);
+            None
+        });
+        assert_eq!(low.status, Status::Ok);
+        assert!(low.detail.is_empty());
+    }
+
+    #[test]
+    fn driver_cache_on_a_mounted_volume_does_not_name_the_host_drive_or_user_path() {
+        let cache = volume(r"C:\", "system");
+        let driver = volume(r"C:\private\mount\", "other");
+        for (vendor, folder) in [(0x10de, r"NVIDIA\DXCache"), (0x1002, r"AMD\DxcCache"), (0, "D3DSCache")] {
+            let facts = Facts { vendor, ..Default::default() };
+            let check = memory_report(&facts, Some(&cache), Some(&driver), |_| Some(GIB));
+            assert!(check.detail.contains(&format!(r"%LOCALAPPDATA%\{folder}")));
+            assert!(!check.detail.contains("C:") && !check.detail.contains("private"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cache_volume_uses_the_existing_parent_before_preparation() {
+        assert!(cache_volume(Path::new("")).is_none());
+        assert!(cache_volume(Path::new(r"C:relative")).is_none());
+        assert!(cache_volume(Path::new(r"\relative")).is_none());
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("not-created").join("shaders");
+        let parent = cache_volume(temp.path()).unwrap();
+        let volume = cache_volume(&missing).unwrap();
+        assert_eq!(volume.id, parent.id);
+        assert_eq!(volume.root, parent.root);
+        assert!(free_bytes(&volume.root).is_some());
+        assert!(!missing.exists());
+    }
 
     #[test]
     fn presets_follow_vram() {
