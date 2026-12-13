@@ -40,6 +40,9 @@ pub const ACTION_KEYS: &[&str] = &[
     "Handbrake",
     "AircraftYawLeft",
     "AircraftYawRight",
+    "AircraftRollLeft",
+    "AircraftRollRight",
+    "AircraftFire",
     "AircraftPitchForward",
     "AircraftPitchBack",
     "AircraftGear",
@@ -62,6 +65,7 @@ pub const SINGLE_KEY_ACTIONS: &[&str] = &[
     "Handbrake",
     "AircraftYawLeft",
     "AircraftYawRight",
+    "AircraftFire",
     "AircraftGear",
     "RightStickMouse",
 ];
@@ -78,6 +82,9 @@ const BACKFILL_ACTIONS: &[&str] = &[
     "Handbrake",
     "AircraftYawLeft",
     "AircraftYawRight",
+    "AircraftRollLeft",
+    "AircraftRollRight",
+    "AircraftFire",
     "AircraftPitchForward",
     "AircraftPitchBack",
     "AircraftGear",
@@ -148,6 +155,9 @@ impl Default for Bindings {
             ("Handbrake", &["Space"][..]),
             ("AircraftYawLeft", &["Q"][..]),
             ("AircraftYawRight", &["E"][..]),
+            ("AircraftRollLeft", &[][..]),
+            ("AircraftRollRight", &[][..]),
+            ("AircraftFire", &[][..]),
             ("AircraftPitchForward", &["Shift"][..]),
             ("AircraftPitchBack", &["Ctrl"][..]),
             ("AircraftGear", &["G"][..]),
@@ -623,6 +633,9 @@ pub fn format_ini(b: &Bindings) -> String {
         "Handbrake",
         "AircraftYawLeft",
         "AircraftYawRight",
+        "AircraftRollLeft",
+        "AircraftRollRight",
+        "AircraftFire",
         "AircraftPitchForward",
         "AircraftPitchBack",
         "AircraftGear",
@@ -836,6 +849,67 @@ mod tests {
         assert!(partial.keys["AircraftPitchBack"].is_empty());
         assert!(partial.keys["AircraftGear"].is_empty());
         assert_eq!(parse(&format_ini(&partial)).unwrap(), partial);
+    }
+
+    #[test]
+    fn aircraft_roll_and_fire_load_edit_save_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        fs::write(
+            &path,
+            "MoveLeft = A\nMoveRight = D\nAircraftRollLeft = Num4, Left\n\
+             AircraftRollRight = Num6\nAircraftFire = Space\n[Plugin]\nCustom = 42\n",
+        ).unwrap();
+        let loaded = load(&path).unwrap().bindings;
+        assert_eq!(loaded.keys["AircraftRollLeft"], ["Num4", "Left"]);
+        assert_eq!(loaded.keys["AircraftRollRight"], ["Num6"]);
+        assert_eq!(loaded.keys["AircraftFire"], ["Space"]);
+        // Follow the launcher payload path, including an edit before saving.
+        let payload = serde_json::to_value(&loaded).unwrap();
+        let mut edited: Bindings = serde_json::from_value(payload).unwrap();
+        edited.keys.insert(
+            "AircraftRollRight".into(), vec!["num8".into(), "Right".into()],
+        );
+        edited.keys.insert("AircraftFire".into(), vec!["mouse5".into()]);
+        let saved = save(&path, edited).unwrap().bindings;
+        let reloaded = load(&path).unwrap().bindings;
+        assert_eq!(reloaded, saved);
+        assert_eq!(reloaded.keys["AircraftRollLeft"], ["Num4", "Left"]);
+        assert_eq!(reloaded.keys["AircraftRollRight"], ["Num8", "Right"]);
+        assert_eq!(reloaded.keys["AircraftFire"], ["Mouse5"]);
+        assert_eq!(reloaded.keys["MoveLeft"], ["A"]);
+        assert_eq!(reloaded.keys["MoveRight"], ["D"]);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[Plugin]\nCustom = 42"));
+    }
+
+    #[test]
+    fn aircraft_overrides_default_to_unbound_and_can_be_cleared() {
+        let actions = ["AircraftRollLeft", "AircraftRollRight", "AircraftFire"];
+        for b in [Bindings::default(), parse("MoveUp = Z").unwrap()] {
+            let text = format_ini(&b);
+            for action in actions {
+                assert!(b.keys[action].is_empty());
+                assert!(text.contains(&format!("{action} = none\n")));
+            }
+            assert_eq!(parse(&text).unwrap(), b);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        let mut b = parse(
+            "AircraftRollLeft = Num4\nAircraftRollRight = Num6\nAircraftFire = Space",
+        ).unwrap();
+        for action in actions {
+            b.keys.get_mut(action).unwrap().clear();
+        }
+        save(&path, b).unwrap();
+        let reloaded = load(&path).unwrap().bindings;
+        for action in actions {
+            assert!(reloaded.keys[action].is_empty());
+        }
+        assert!(SINGLE_KEY_ACTIONS.contains(&"AircraftFire"));
+        assert!(!SINGLE_KEY_ACTIONS.contains(&"AircraftRollLeft"));
+        assert!(!SINGLE_KEY_ACTIONS.contains(&"AircraftRollRight"));
     }
 
     #[test]
