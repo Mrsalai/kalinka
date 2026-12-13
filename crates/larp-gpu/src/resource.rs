@@ -250,6 +250,18 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
     })
 }
 
+#[test]
+fn bc_formats_keep_their_blocks_and_colour_space() {
+    for f in (70..=84).chain(94..=99) {
+        assert!(crate::hostmem::report::compressed(f));
+        assert_eq!(pc_format(f), f);
+        assert_eq!(target_format(f), f);
+    }
+    for f in [28, 67, 69, 85, 93, 100, 115, 118] {
+        assert!(!crate::hostmem::report::compressed(f));
+    }
+}
+
 /// A format as the host has it. The console's 16-bit depth with stencil
 /// (and its typeless views) has no PC format: the 24-bit ones stand in.
 pub(crate) fn pc_format(format: u32) -> u32 {
@@ -2256,6 +2268,7 @@ fn host_texture(
     }
     let host = crate::host::host()?;
     let d = host_desc(desc);
+    crate::hostmem::report::mapped(desc.format, d.format);
     const TARGET: u32 = 1;
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;

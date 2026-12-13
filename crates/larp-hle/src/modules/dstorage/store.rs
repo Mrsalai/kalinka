@@ -192,6 +192,8 @@ pub(crate) fn open(dir: PathBuf) {
             match load(store, &dir) {
                 Ok(files) => {
                     STATE.store(READY, Release);
+                    let mut background = false;
+                    larp_gpu::cache_writer_priority(true, &mut background);
                     write(store, files);
                 }
                 Err(error) => {

@@ -178,6 +178,17 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Snapshot the same chunks as HELD, including idle chunks until unmap.
+/// IDs are never recycled. Do not take a report lock or retain COM objects
+/// while walking the registry.
+pub(crate) fn held_bytes() -> BTreeMap<u64, u64> {
+    registry()
+        .buffers
+        .iter()
+        .map(|(&id, e)| (id, e.chunks.len() as u64 * e.chunk))
+        .collect()
+}
+
 /// Whether [`send`] has immediate work (`to_map` or `dead` non-empty):
 /// set under [`SPARSE`]'s lock, read without it.
 static URGENT: AtomicBool = AtomicBool::new(false);
@@ -306,6 +317,11 @@ impl Sparse {
             );
             id
         };
+        // Its virtual width is not a charge. At report time, join the
+        // buffer's reads with its current chunks after releasing SPARSE.
+        if crate::hostmem::report::enabled() {
+            crate::hostmem::observe_sparse(&resource, class.pool(), &desc, id);
+        }
         BUFFERS[class as usize].fetch_add(1, Ordering::Relaxed);
         RESERVED[class as usize].fetch_add(width, Ordering::Relaxed);
         Some(Arc::new(Sparse { id, resource, width, chunk, class }))

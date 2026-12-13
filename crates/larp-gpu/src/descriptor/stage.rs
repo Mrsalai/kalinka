@@ -1541,6 +1541,16 @@ impl Taken {
         }
     }
 
+    /// The live list pins the staged resource. Avoid reconstructing a
+    /// texture or looking up an address which could have been rebound.
+    pub(crate) fn note_read(&self) {
+        if let Shows::Kept(k) = &self.shows
+            && let Some(resource) = &live_ref(*k).staged.resource
+        {
+            crate::hostmem::report::read(resource, None);
+        }
+    }
+
     /// Whether its view is of a texture (`super::host::is_texture_view`),
     /// as found at its making: with no look at the title's resource.
     pub(crate) fn is_texture(&self) -> bool {

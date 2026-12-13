@@ -190,6 +190,9 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
     if !crate::poolheap::hold(&buffer, &heap) {
         return None;
     }
+    if !shared {
+        crate::hostmem::observe(&buffer, crate::hostmem::Pool::Copies, crate::hostmem::Place::Card, size);
+    }
     crate::host::note_buffer(if shared { "shared" } else { "unordered access" }, &buffer, size);
     Some((buffer, placed))
 }

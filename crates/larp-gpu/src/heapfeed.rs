@@ -1886,6 +1886,7 @@ fn writers_done(generation: usize) {
     if let Some(since) = since {
         let elapsed = since.elapsed();
         crate::host::note_hitch_us(crate::host::HITCH_HEAPFEED, elapsed.as_micros() as u64);
+        crate::hostmem::report::feed_wait(elapsed.as_micros() as u64);
         waited_long(elapsed);
     }
 }
@@ -3492,11 +3493,19 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     }
     drop(sc);
     drop(made);
-    writers_done(generation);
     if queued.is_empty() {
+        writers_done(generation);
         SPARE.set(queued);
         return;
     }
+    // take_all switched writers to the other generation. Build descriptors
+    // from the detached queue while the old generation finishes its bytes.
+    // These are offsets and resource handles only. Publish nothing until
+    // the acquire observes every old writer, even on the stack path.
+    let send = |copies: &[CopyUp<&ID3D12Resource>]| {
+        writers_done(generation);
+        send(copies);
+    };
     if crate::cardzones::times() {
         lie(&queued);
     }

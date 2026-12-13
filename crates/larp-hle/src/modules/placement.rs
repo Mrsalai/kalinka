@@ -40,7 +40,9 @@
 //!   A thread the card driver starts from the host's own side under Proton
 //!   is not a Windows thread: it takes its creator's mask (Linux), which is
 //!   all of the process's processors unless a bound thread created it. A host
-//!   whose cores are all alike to the process binds nothing.
+//!   whose cores are all alike to the process binds nothing by default.
+//!   With `LARP_FRAME_SPLIT=1` the title and frame threads can instead use
+//!   separate groups of whole cores within the eligible processors.
 //! - `title`: the process is not bound, and a mask of console processors is
 //!   translated: each console processor is one host core, taken in the
 //!   host's order, and the thread may run on every hardware thread of the
@@ -276,7 +278,13 @@ fn mode() -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
-    if let Some(mask) = bound_to() {
+    let group = split();
+    if let Some((masks, count)) = group {
+        tracing::info!(title = listed(masks[0] as u64), layer = listed(masks[1] as u64),
+            count, "thread placement: split physical cores");
+        larp_gpu::set_translation_cores(count);
+    }
+    if let Some(mask) = group.map(|(m, _)| m[0] | m[1]).or_else(bound_to) {
         larp_gpu::set_frame_threads(mask.count_ones() as usize);
         larp_gpu::on_frame_thread(frame_thread);
         if background_mask().is_some() {
@@ -345,13 +353,52 @@ pub(crate) fn bind_background(background_only: bool) {
     }
 }
 
-/// The processors the title's threads and the layer's frame threads are
-/// bound to (the module's text): in [`Mode::Fast`] the host's better cores
-/// within the process's processors, where they are fewer than those;
-/// otherwise none, and nothing is bound.
+/// The preferred processors before any optional split. None leaves all of
+/// the process's processors available for placement.
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
     *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+}
+
+// Never split SMT siblings, span groups, or escape the process/fast-CCD mask.
+fn partition(cores: &[(u8, u64)], allowed: u64) -> Option<([usize; 2], usize)> {
+    let class = cores.iter().map(|&(c, _)| c).max()?;
+    let eligible: Vec<_> = cores.iter()
+        .filter(|&&(c, m)| c == class && m != 0 && m & allowed == m)
+        .map(|&(_, m)| m as usize).collect();
+    if eligible.len() < 6 {
+        return None;
+    }
+    let count = eligible.len() / 2;
+    let (game, layer) = eligible.split_at(eligible.len() - count);
+    let union = |set: &[usize]| set.iter().fold(0, |acc, m| acc | m);
+    let masks = [union(game), union(layer)];
+    (masks[0] & masks[1] == 0).then_some((masks, count))
+}
+
+fn split() -> Option<([usize; 2], usize)> {
+    static SPLIT: OnceLock<Option<([usize; 2], usize)>> = OnceLock::new();
+    *SPLIT.get_or_init(|| {
+        if mode() != Mode::Fast || std::env::var("LARP_FRAME_SPLIT").as_deref() != Ok("1") {
+            return None;
+        }
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        partition(&classed_cores().ok()?, (allowed & bound_to().unwrap_or(allowed)) as u64)
+    })
+}
+
+#[test]
+fn split_keeps_siblings_together_and_respects_the_fast_mask() {
+    let mut cores: Vec<_> = (0..8).map(|i| (1, 3u64 << (2 * i))).collect();
+    cores.push((0, 1 << 16));
+    assert_eq!(partition(&cores, u64::MAX), Some(([255, 65280], 4)));
+    assert_eq!(partition(&cores, 0x1fff), Some(([63, 4032], 3)));
+    assert_eq!(partition(&cores, 0x07ff), None);
 }
 
 fn chosen() -> Option<usize> {
@@ -371,7 +418,7 @@ fn chosen() -> Option<usize> {
     if wanted == 0 || wanted == allowed as u64 {
         tracing::info!(
             processors = listed(allowed as u64),
-            "thread placement: the host's cores are all alike to the process; nothing is bound"
+            "thread placement: no preferred subset of the process's processors"
         );
         return None;
     }
@@ -392,13 +439,23 @@ enum Side {
     Layer,
 }
 
+impl Side {
+    fn mask(self, group: Option<([usize; 2], usize)>, shared: Option<usize>) -> Option<usize> {
+        group.map(|(masks, _)| masks[self as usize]).or(shared)
+    }
+
+    fn binding(self) -> Option<usize> {
+        self.mask(split(), bound_to())
+    }
+}
+
 /// Threads bound so far: the title's, the layer's frame threads; and binds
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+/// Binds `thread` to its side's processors, if any.
 fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
+    let Some(mask) = side.binding() else { return };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -421,6 +478,14 @@ fn current_thread() -> *mut c_void {
 pub fn title_thread() {
     console_float_mode();
     bind(current_thread(), Side::Title);
+}
+
+/// Only the title entry thread gets a boost, not all asynchronous callbacks.
+pub fn title_main() {
+    title_thread();
+    if split().is_some() {
+        SetThreadPriority(current_thread(), 1);
+    }
 }
 
 /// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
@@ -522,7 +587,7 @@ pub extern "system" fn CreateThread(
     } else {
         (start, parameter, None)
     };
-    let bind_before_start = bound_to().is_some();
+    let bind_before_start = Side::Title.binding().is_some();
     let host_flags = if bind_before_start { flags | CREATE_SUSPENDED } else { flags };
     let thread = create(attributes, stack, start, parameter, host_flags, id);
     if thread.is_null() {
@@ -544,7 +609,7 @@ pub extern "system" fn CreateThread(
 /// better cores); in the other modes the host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
-    match bound_to() {
+    match Side::Title.binding() {
         Some(bound) => {
             SAID.call_once(|| {
                 tracing::debug!(
@@ -671,7 +736,23 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
-/// Caps title thread priority requests on 6-core/12-thread and smaller CPUs
+fn default_title_priority_max(mask: Option<usize>) -> Option<i32> {
+    let logical = mask
+        .map(|m| m.count_ones() as usize)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()));
+    if logical <= 12 {
+        tracing::info!(
+            max_priority = 1,
+            logical,
+            "title thread priority capped at ABOVE_NORMAL (+1) on <=12T bound/logical pool (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
+        );
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// Caps title thread priority requests based on the title's own processor pool
 /// (`LARP_TITLE_PRIORITY_MAX`, default `1` = `THREAD_PRIORITY_ABOVE_NORMAL` on
 /// <=12 logical processors, unclamped on larger CPUs; MiniXS #501).
 fn title_priority_max() -> Option<i32> {
@@ -687,19 +768,7 @@ fn title_priority_max() -> Option<i32> {
                 return Some(v.clamp(-2, 15));
             }
         }
-        let logical = bound_to()
-            .map(|m| m.count_ones() as usize)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()));
-        if logical <= 12 {
-            tracing::info!(
-                max_priority = 1,
-                logical,
-                "title thread priority capped at ABOVE_NORMAL (+1) on <=12T bound/logical pool (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
-            );
-            Some(1)
-        } else {
-            None
-        }
+        default_title_priority_max(Side::Title.binding())
     })
 }
 
@@ -756,6 +825,24 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+
+    #[test]
+    fn split_caps_title_priority_using_only_the_title_processors() {
+        use super::{Side, default_title_priority_max, partition};
+
+        let cores: Vec<_> = (0..8).map(|i| (1, 3u64 << (2 * i))).collect();
+        let group = partition(&cores, 0xffff);
+        let shared = Some(0xffff);
+        assert_eq!(default_title_priority_max(Side::Title.mask(None, shared)), None);
+        for preferred in [None, shared] {
+            let title = Side::Title.mask(group, preferred);
+            assert_eq!(title, Some(0xff));
+            assert_eq!(Side::Layer.mask(group, preferred), Some(0xff00));
+            assert_eq!(default_title_priority_max(title), Some(1));
+        }
+        assert_eq!(default_title_priority_max(Some(0xfff)), Some(1));
+        assert_eq!(default_title_priority_max(Some(0x1fff)), None);
+    }
 
     #[test]
     fn background_affinity_respects_classes_and_process_restrictions() {

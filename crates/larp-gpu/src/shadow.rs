@@ -107,6 +107,8 @@ pub(crate) struct Shadow {
     /// outside buffers nothing asked for in a while, and nothing holds, is
     /// let go ([`let_go_idle`]).
     used: AtomicU64,
+    /// Never evict a card mirror which may have become authoritative.
+    shader_written: AtomicBool,
     /// The lowest and highest title address asked for in the copy (a
     /// window is 4 MiB whatever was asked: measured for the memory line).
     asked: [AtomicU64; 2],
@@ -2031,6 +2033,52 @@ pub(crate) fn window_use() -> [u64; 7] {
     out
 }
 
+/// Only disposable CPU-backed mirrors are eligible. A hash cannot replace
+/// an object the GPU owns or a write that has not landed. The next lookup
+/// re-reads title memory with a fresh write-watch history.
+fn trim_card_mirrors(idle_ms: u64) {
+    let Ok(registry) = CARDED.try_lock() else { return };
+    let candidates: Vec<_> = registry.iter().filter_map(|weak| {
+        let s = weak.upgrade()?;
+        (s.card.is_some() && !s.owned && !s.shader_written.load(Ordering::Relaxed)
+            && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, 300))
+            .then_some((s.start, s.id))
+    }).collect();
+    drop(registry);
+    if candidates.is_empty() {
+        return;
+    }
+    let mut gone = Vec::new();
+    let Ok(mut map) = BUFFERS.try_write() else { return };
+    for (start, id) in candidates {
+        for (_, entry) in map.range_mut((start, 0)..=(start, usize::MAX)) {
+            let Some(s) = entry.shadow.as_ref().filter(|s| s.id == id) else { continue };
+            let Some(card) = &s.card else { continue };
+            if entry.taken || entry.upload || entry.object.is_some() || s.owned || s.fed || s.window
+                || Arc::strong_count(s) != 1 || s.shader_written.load(Ordering::Relaxed)
+                || card.has_dirty.load(Ordering::Acquire) || card.has_sent.load(Ordering::Acquire)
+                || !crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, 300)
+                || s.writes_pending() || crate::host::references(&s.buffer) != 1
+            {
+                continue;
+            }
+            gone.push(entry.shadow.take().expect("matched mirror"));
+            crate::descriptor::stage::changed(start, entry.end);
+        }
+        if gone.len() >= 4 {
+            break;
+        }
+    }
+    drop(map);
+    if !gone.is_empty() {
+        let bytes: u64 = gone.iter().filter_map(|s| s.card.as_ref()).map(|c| c.size).sum();
+        tracing::info!(count = gone.len(), bytes, idle_ms, "retiring idle read-only card mirrors");
+        for s in gone {
+            crate::host::retire(s);
+        }
+    }
+}
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -2047,6 +2095,10 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    let tight = crate::cardmem::figures().is_some_and(crate::cardmem::Figures::trim_early);
+    if tight {
+        trim_card_mirrors(12_000);
+    }
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -2055,7 +2107,8 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(available);
+        let normal = crate::host::ram_idle_ms(available);
+        let idle_ms = if tight { normal.min(5_000) } else { normal };
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -2172,7 +2225,8 @@ impl Shadow {
     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
     /// after the idle time from its last use.
     pub(crate) fn used_again(&self) {
-        if self.window {
+        crate::hostmem::report::read(&self.buffer, None);
+        if self.window || self.card.is_some() {
             crate::host::note_used(&self.used);
         }
     }
@@ -2215,11 +2269,15 @@ impl Shadow {
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         let _zone = larp_tracy::zone_fine!("mirror: refresh asked");
         self.place.asked(ask.who());
+        if self.card.is_some() {
+            crate::host::note_used(&self.used);
+        }
         // The layer's card buffer: only held.
         if self.owned {
             self.owned_use(list, address, len, ask);
             return;
         }
+        crate::hostmem::report::read(&self.buffer, None);
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
@@ -2259,6 +2317,7 @@ impl Shadow {
     /// an open lock is asked here, or follows an ask in the same list made
     /// while that lock was open (`crate::bufobj::opened`).
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
+        crate::hostmem::report::read(&self.buffer, None);
         let len = asked.min(self.start + self.len - address);
         let first = list.hold_copy(self);
         // A buffer object's copy: its truth is title memory, which is not
@@ -2296,6 +2355,10 @@ impl Shadow {
     /// by the engine's size (`crate::rootsize`). Keeps the copy alive until
     /// the list is reset.
     pub(crate) fn refresh_exact(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+        if self.card.is_some() {
+            crate::host::note_used(&self.used);
+        }
+        crate::hostmem::report::read(&self.buffer, None);
         let _zone = larp_tracy::zone_fine!("mirror: exact refresh asked");
         self.place.asked(ask.who());
         if self.owned {
@@ -2337,6 +2400,7 @@ impl Shadow {
             flights: Mutex::default(),
             before: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
+            shader_written: AtomicBool::new(false),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             id: {
@@ -2420,6 +2484,7 @@ impl Shadow {
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
                 .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+            crate::hostmem::observe(&buffer, crate::hostmem::Pool::Copies, crate::hostmem::Place::Card, size);
             slab = Some(placed);
             Some(buffer)
         });
@@ -2665,6 +2730,9 @@ impl Shadow {
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
         self.place.wrote();
+        if self.card.is_some() {
+            self.shader_written.store(true, Ordering::Relaxed);
+        }
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.

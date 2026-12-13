@@ -35,7 +35,7 @@
 //! with every piece free is released, but for one spare of each kind kept
 //! empty for the next buffers (uploads keep a bounded burst reserve): made and let go every frame, they would
 //! otherwise make and release a heap at the boundary. When memory use
-//! reaches the target on a tight-budget card, the sweep can release a card
+//! reaches the target, the sweep can release a card
 //! spare that has stayed empty for several seconds. A heap's number stays
 //! its own while it lives (pieces name it); a released
 //! one's number is taken by the next heap made. Releasing is safe once every
@@ -515,14 +515,14 @@ fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
 /// The pool lock covers the age check and removal, so a racing allocation
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
-    if !crate::cardmem::tight_budget() || !crate::cardmem::figures().is_some_and(|f| f.used >= f.target()) {
+    if !crate::cardmem::figures().is_some_and(|f| f.used >= f.target()) {
         return;
     }
     let now = crate::host::now_ms();
     let released = {
         let mut pools = pools();
         pools[Kind::Card as usize].heaps.iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
+            .find(|h| h.as_ref().is_some_and(|h| h.empty() && spare_idle(h.empty_since, now)))
             .and_then(Option::take)
     };
     release(Kind::Card, released);
@@ -737,6 +737,7 @@ pub(crate) fn buffer(
         COUNT[2].fetch_add(1, Ordering::Relaxed);
     }
     // Counted while taken; a lost piece stays counted, as it stays taken.
+    crate::hostmem::observe(&buffer, pool, kind.place(), len);
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
     Some(buffer)

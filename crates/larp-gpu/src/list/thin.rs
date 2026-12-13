@@ -60,7 +60,9 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 const CHUNK: usize = 384;
 
 fn chunk() -> usize {
-    CHUNK
+    static WORDS: OnceLock<usize> = OnceLock::new();
+    *WORDS.get_or_init(|| std::env::var("LARP_LIST_CHUNK_WORDS").ok()
+        .and_then(|s| s.parse().ok()).filter(|size| (128..=4096).contains(size)).unwrap_or(CHUNK))
 }
 
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
@@ -914,6 +916,10 @@ fn threads() -> usize {
     {
         return n.min(MOST_THREADS);
     }
+    let reserved = crate::host::translation_cores();
+    if reserved != 0 {
+        return reserved.min(MOST_THREADS);
+    }
     let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
     // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
     // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
@@ -929,7 +935,8 @@ fn start() {
         std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
         Some("0" | "normal" | "off" | "NORMAL" | "OFF")
     );
-    let fast_cores = matches!(
+    let fast_cores = (crate::host::translation_cores() != 0 && std::env::var_os("LARP_THIN_CORES").is_none())
+        || matches!(
         std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
     );
@@ -960,8 +967,12 @@ fn start() {
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
                     }
                 };
+                let start = crate::hostmem::report::enabled().then(std::time::Instant::now);
                 while let Some(next) = recording.run_slice(true) {
                     recording = next;
+                }
+                if let Some(start) = start {
+                    crate::hostmem::report::translated(i, start.elapsed().as_nanos() as u64);
                 }
             }
         };
@@ -973,6 +984,7 @@ fn start() {
     }
     tracing::info!(
         threads = n,
+        chunk_words = chunk(),
         largest_first = largest_first(),
         priority = if boost_prio { "above_normal" } else { "normal" },
         cores = if fast_cores { "fast" } else { "all" },
@@ -1728,7 +1740,14 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
     }
     records[count * RECORD..(count + 1) * RECORD].copy_from_slice(&record(depth));
     let records = &records[..(count + 1) * RECORD];
-    front(this).put_with(
+    let stream = front(this);
+    // A new target set is a possible pass boundary. When testing smaller
+    // chunks, give the previous pass to the queue now. A recording still
+    // has exactly one translator at any point in time.
+    if chunk() < CHUNK && stream.words.len() >= chunk() / 2 {
+        stream.hand_over();
+    }
+    stream.put_with(
         TARGETS,
         &[count as u64, present, u64::from(depth != 0)],
         &[bytes_of(records.as_ptr(), records.len())],

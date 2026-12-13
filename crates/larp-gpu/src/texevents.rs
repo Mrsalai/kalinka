@@ -2120,6 +2120,22 @@ pub(crate) fn peek_ready(view: &View) -> Option<bool> {
     with_registry(|r| r.entries.get(&address(desc)).filter(|e| e.key == key).map(|e| e.hosted.ready()))
 }
 
+/// A matching entry may still refuse the SRV. Only successful lookups
+/// have a read to report, with the same level range as the SRV writer.
+fn report_target(r: &Registry, view: &View) -> Option<(Arc<Hosted>, u32)> {
+    let (hosted, words) = find(r, view).texture.ok()?;
+    Some((hosted, crate::resource::first_mip(&words)))
+}
+
+/// Read the registry without counting a descriptor creation or making a texture.
+pub(crate) fn report_view(view: &View) {
+    if let Some((hosted, first)) = with_registry(|r| report_target(r, view))
+        && let Some(texture) = hosted.made()
+    {
+        crate::hostmem::report::read(texture, Some(first));
+    }
+}
+
 /// The host texture and view description for a record of the registry's
 /// (`View::Placed`): the entry's at the view's address if it has the
 /// view's description, with the view's levels moved to the host texture's
@@ -5587,6 +5603,33 @@ pub mod mips {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    #[test]
+    fn report_rejects_a_view_without_levels_and_uses_the_hosted_mip_for_a_valid_one() {
+        let mut registry = Registry::default();
+        // Three RGBA8 mips. Title level 1 is level 0 of the hosted chain.
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x30001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 1, true).unwrap());
+        let hosted = Arc::new(Hosted::described(Default::default(), key, MIP_HANDLE));
+        hosted.enter();
+        registry.entries.insert(4096, Entry {
+            key, first: 1, serial: 1, kind: LEVELS, shape, hosted: hosted.clone(), hash: None, frame: 0,
+            #[cfg(feature = "diagnostics")]
+            chain: Default::default(),
+        });
+        let mut desc = [0; 16];
+        desc[10] = 4096;
+        desc[1] = 6; // Multisample SRV with no mip range.
+        assert!(report_target(&registry, &View::Placed(false, key, desc)).is_none());
+        desc[1] = 4;
+        desc[4] = 2;
+        desc[5] = 1;
+        let (texture, first) = report_target(&registry, &View::Placed(false, key, desc)).unwrap();
+        assert!(Arc::ptr_eq(&texture, &hosted));
+        assert_eq!(first, 1);
+        assert!(texture.made().is_none());
+        registry.remove_entry(4096);
+    }
 
     #[test]
     fn sent_advances_only_through_a_matching_texture_and_releases_each_predecessor() {

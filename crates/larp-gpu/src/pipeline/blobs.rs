@@ -1071,12 +1071,17 @@ fn send(job: Job) -> bool {
                 // fast; below the title's threads in play
                 // (`super::make::sync_worker_priority`).
                 let mut current_bulk = None;
-                super::make::sync_worker_priority(super::make::bulk_building(), &mut current_bulk);
+                let mut background = false;
                 run_writer(
                     jobs,
                     &CREATED_WANTED,
                     |name, blob, replace| {
-                        super::make::sync_worker_priority(super::make::bulk_building(), &mut current_bulk);
+                        let bulk = super::make::bulk_building();
+                        if current_bulk != Some(bulk) {
+                            crate::host::cache_writer_priority(false, &mut background);
+                            super::make::sync_worker_priority(bulk, &mut current_bulk);
+                            crate::host::cache_writer_priority(!bulk, &mut background);
+                        }
                         if let (Some(pack), Some(key)) = (PACK.get(), parse_hex(&name)) {
                             let began = Instant::now();
                             match pack.put(key, &blob, replace) {

@@ -509,6 +509,7 @@ pub(crate) struct State {
     own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
     /// 1-entry MRU for `list_views`: `(heap_key, chunk, view_slot)`.
     last_list_view: (usize, usize, u32),
+    table_uploads: TableUploads,
     /// Cached `stage::region_in(&host.heap)` result for `self.heaps[0]`:
     /// `(title_heap_ptr, staged_here)`.
     last_staged_heap: (usize, bool),
@@ -921,6 +922,87 @@ struct Scratch {
     tables: Option<Box<TableScratch>>,
 }
 
+// Only the immutable, fully resolved words may be reused. Descriptor
+// remakes, lifetime tracking, UAV writes and refreshes still run. Restrict
+// reuse to the current list, view heap and scratch chunk. Never read back
+// from mapped upload memory, which may be write-combined.
+const SHORT_TABLE: usize = 16;
+#[derive(Clone, Copy, Default)]
+struct Upload {
+    chunk: usize,
+    offset: u64,
+    len: usize,
+    words: [u32; SHORT_TABLE],
+}
+
+#[derive(Default)]
+struct TableUploads {
+    owner: (u64, usize),
+    // Resetting a command list invalidates all entries at once. Avoid
+    // zeroing the backing storage again on each list or heap change.
+    valid: u32,
+    slots: Option<Box<[Upload; 32]>>,
+}
+
+impl TableUploads {
+    fn clear(&mut self) {
+        self.valid = 0;
+    }
+
+    fn index(words: &[u32]) -> Option<usize> {
+        if words.is_empty() || words.len() > SHORT_TABLE {
+            return None;
+        }
+        let hash = words.iter().fold(words.len() as u32, |h, &w| h.rotate_left(5).wrapping_add(w));
+        Some((hash.wrapping_mul(0x9e37_79b9) >> 27) as usize)
+    }
+
+    fn lookup(&self, owner: (u64, usize), chunk: usize, slot: usize, words: &[u32]) -> Option<u64> {
+        if self.valid & (1 << slot) == 0 || owner != self.owner || chunk == 0 {
+            return None;
+        }
+        let hit = &self.slots.as_ref()?[slot];
+        (hit.chunk == chunk && &hit.words[..hit.len] == words).then_some(hit.offset)
+    }
+
+    fn remember(&mut self, owner: (u64, usize), location: (usize, u64), slot: usize, words: &[u32]) {
+        if self.owner != owner {
+            self.clear();
+            self.owner = owner;
+        }
+        let entry = &mut self.slots.get_or_insert_with(Default::default)[slot];
+        entry.words[..words.len()].copy_from_slice(words);
+        (entry.len, entry.chunk, entry.offset) = (words.len(), location.0, location.1);
+        self.valid |= 1 << slot;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cached_table_uploads_require_the_same_owner_chunk_and_all_words() {
+    let mut saved = TableUploads::default();
+    let key = (4, 9);
+    let slot = TableUploads::index(&[1, 2]).unwrap();
+    saved.remember(key, (8, 128), slot, &[1, 2]);
+    assert_eq!(saved.lookup(key, 8, slot, &[1, 2]), Some(128));
+    assert_eq!(saved.lookup(key, 8, slot, &[1, 3]), None);
+    assert_eq!(saved.lookup(key, 8, slot, &[1]), None);
+    assert_eq!(saved.lookup((5, 9), 8, slot, &[1, 2]), None);
+    assert_eq!(saved.lookup((4, 5), 8, slot, &[1, 2]), None);
+    assert_eq!(saved.lookup(key, 7, slot, &[1, 2]), None);
+    assert_eq!(TableUploads::index(&[0; 17]), None);
+    saved.clear();
+    assert_eq!(saved.lookup(key, 8, slot, &[1, 2]), None);
+    saved.remember(key, (8, 64), 31, &[7]);
+    assert_eq!(saved.lookup(key, 8, 31, &[7]), Some(64));
+    saved.remember((5, 9), (8, 128), 0, &[3]);
+    assert_eq!(saved.lookup((5, 9), 8, 31, &[7]), None);
+    assert_eq!(saved.lookup((5, 9), 8, 0, &[3]), Some(128));
+    saved.clear();
+    saved.remember((5, 9), (8, 128), 31, &[4]);
+    assert_eq!(saved.lookup((5, 9), 8, 0, &[3]), None);
+}
+
 /// Temporary data for the tables of one shader stage.
 #[derive(Default)]
 struct TableScratch {
@@ -1137,6 +1219,7 @@ impl State {
         self.own_cache_list = 0;
         self.own_table_cache.clear();
         self.last_list_view = (0, 0, 0);
+        self.table_uploads.clear();
         self.tables_gone = true;
     }
 }
@@ -3025,6 +3108,7 @@ impl State {
             own_cache_list,
             own_table_cache,
             last_list_view,
+            table_uploads,
             last_staged_heap,
             last_sig,
             tables_gone,
@@ -3110,6 +3194,7 @@ impl State {
         *own_cache_list = 0;
         own_table_cache.reuse();
         *last_list_view = (0, 0, 0);
+        table_uploads.clear();
         *last_staged_heap = (0, false);
         *last_sig = (0, 0, None);
         *tables_gone = false;
@@ -5084,6 +5169,10 @@ impl State {
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         self.rect_indirect_cache = None;
+        if x == 0 || y == 0 || z == 0 {
+            crate::hostmem::report::empty_command();
+            return;
+        }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -6006,6 +6095,10 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.rect_indirect_cache = None;
+        if x == 0 && !list.queries().open() {
+            crate::hostmem::report::empty_command();
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -7278,14 +7371,17 @@ impl State {
             return None;
         };
         let chunk = buffer.as_raw() as usize;
-        if !(self.last_list_view.0 == heap_key && self.last_list_view.1 == chunk)
-            && !self.list_views.contains_key(&(heap_key, chunk))
-        {
-            let view = self.single(heap_key, host)?;
-            // SAFETY: a live buffer.
-            let width = unsafe { buffer.GetDesc() }.Width;
-            host.raw_at(view, &buffer, 0, width);
-            self.list_views.insert((heap_key, chunk), view);
+        if self.last_list_view.0 != heap_key || self.last_list_view.1 != chunk {
+            let view = if let Some(&view) = self.list_views.get(&(heap_key, chunk)) {
+                view
+            } else {
+                let view = self.single(heap_key, host)?;
+                // SAFETY: a live buffer.
+                let width = unsafe { buffer.GetDesc() }.Width;
+                host.raw_at(view, &buffer, 0, width);
+                self.list_views.insert((heap_key, chunk), view);
+                view
+            };
             self.last_list_view = (heap_key, chunk, view);
         }
         Some((chunk, offset, to.cast()))
@@ -7300,10 +7396,27 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
     ) -> Option<(usize, u64)> {
+        static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let slot = if *REUSE.get_or_init(|| crate::enabled_by_default("LARP_TABLE_REUSE")) {
+            TableUploads::index(words)
+        } else {
+            None
+        };
+        let owner = (list.id(), heap_key);
+        if let Some(i) = slot
+            && self.last_list_view.0 == heap_key
+            && let Some(offset) = self.table_uploads.lookup(owner, self.last_list_view.1, i, words)
+        {
+            crate::hostmem::report::saved_table(words.len());
+            return Some((self.last_list_view.1, offset));
+        }
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+        if let Some(i) = slot {
+            self.table_uploads.remember(owner, (chunk, offset), i, words);
+        }
         Some((chunk, offset))
     }
 
@@ -7766,6 +7879,10 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        if (vertices == 0 || instances == 0) && !list.queries().open() {
+            crate::hostmem::report::empty_command();
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -7949,6 +8066,10 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        if (indices == 0 || instances == 0) && !list.queries().open() {
+            crate::hostmem::report::empty_command();
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -8684,6 +8805,16 @@ fn readable(
         return Some(Steady::Any);
     }
     let mut steady = None;
+    // Observe the original record before resolving aliases. Some placed
+    // views become a Shader view here, losing the title's requested mip.
+    if crate::hostmem::report::enabled() && kind == ResourceType::Srv {
+        if let Some(taken) = staged {
+            taken.note_read();
+        }
+        if let View::Placed(false, ..) = view {
+            crate::texevents::report_view(view);
+        }
+    }
     // A texture view's resolution, kept by its staged view.
     let kept = staged.and_then(crate::descriptor::stage::Taken::texture);
     #[cfg(feature = "diagnostics")]
@@ -8795,7 +8926,7 @@ fn readable(
     // (`crate::descriptor::host::TextureSide`) unless it was kept.
     let mut asked = None;
     match (view, kind) {
-        (View::Shader(resource, _), ResourceType::Srv) => {
+        (View::Shader(resource, srv), ResourceType::Srv) => {
             #[cfg(feature = "diagnostics")]
             if found == drawstat::OTHER {
                 found = drawstat::TEXTURE;
@@ -8810,6 +8941,9 @@ fn readable(
             };
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::TEXTURE_RESOLVED, u64::from(side.copy.is_some()));
+            if let Some(copy) = &side.copy {
+                crate::hostmem::report::read(&copy.texture, Some(srv.as_ref().map_or(0, |w| crate::resource::first_mip(w))));
+            }
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).

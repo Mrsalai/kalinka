@@ -44,6 +44,8 @@
 //! layer's by the panel four times a second ([`now`]).
 
 use std::ffi::c_void;
+pub(crate) mod report;
+
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -191,7 +193,9 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
-    tag(resource, pool, place_of(heap), bytes);
+    let place = place_of(heap);
+    let ticket = (place == Place::Card && report::enabled()).then(|| report::register(resource, pool, bytes, &desc, None));
+    tag(resource, pool, place, bytes, ticket);
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -199,7 +203,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes, None);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -226,9 +230,25 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
     IN_HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// Placed resources are accounted for by the heap, piece or D3D12MA.
+/// Attach a zero-byte lifetime tag only for the optional working-set report.
+pub(crate) fn observe(resource: &ID3D12Resource, pool: Pool, place: Place, bytes: u64) {
+    if place == Place::Card && report::enabled() {
+        // SAFETY: a live placed resource, prior to publication.
+        let desc = unsafe { resource.GetDesc() };
+        tag(resource, pool, place, 0, Some(report::register(resource, pool, bytes, &desc, None)));
+    }
+}
+
+/// Only the tiles charge the pool. A reserved buffer gets a lifetime tag
+/// for read tracking, with its backing size looked up at each report.
+pub(crate) fn observe_sparse(resource: &ID3D12Resource, pool: Pool, desc: &D3D12_RESOURCE_DESC, id: u64) {
+    tag(resource, pool, Place::Card, 0, Some(report::register(resource, pool, 0, desc, Some(id))));
+}
+
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, ticket: Option<report::Ticket>) {
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, _ticket: ticket }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -254,6 +274,7 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    _ticket: Option<report::Ticket>,
 }
 
 #[repr(C)]

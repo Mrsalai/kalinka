@@ -107,6 +107,20 @@ pub fn ask(budget: Option<u64>) {
     }
 }
 
+// Track demand, not heap size: allocating a fresh block is not a surge in
+// texture reads. Conservatively retain a burst and decay over quiet frames.
+static GROWTH: AtomicU64 = AtomicU64::new(0);
+
+fn next_growth(peak: u64, previous: Option<u64>, taken: u64) -> u64 {
+    let growth = taken.saturating_sub(previous.unwrap_or(taken));
+    peak.saturating_sub(peak.div_ceil(48)).max(growth)
+}
+
+fn reserve_bytes(budget: u64, growth: u64) -> u64 {
+    let cap = (budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST);
+    (128u64 << 20).saturating_add(growth.saturating_mul(4)).min(cap)
+}
+
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {
@@ -128,10 +142,15 @@ impl Figures {
 
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
-    /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// textures of the next frames take with no heap made. The old fixed
+    /// allowance is the ceiling while streaming demand is growing.
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        reserve_bytes(self.budget, GROWTH.load(Relaxed))
+    }
+
+    /// Trim cold mirrors when the current streaming reserve no longer fits.
+    pub(crate) fn trim_early(self) -> bool {
+        self.used.saturating_add(self.reserve()) >= self.target()
     }
 }
 
@@ -155,10 +174,11 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    taken: Option<u64>,
     placed: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, taken: None, placed: 0 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -175,7 +195,13 @@ fn refresh_look(l: &mut Look) {
         return;
     }
     l.figures = fresh_figures();
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    let usage = crate::texheap::bytes();
+    l.heaps = usage.map_or(0, |[heaps, _]| heaps);
+    if let Some([_, taken]) = usage {
+        let peak = GROWTH.load(Relaxed);
+        let next = next_growth(peak, l.taken.replace(taken), taken);
+        GROWTH.store(if frame == l.frame { peak.max(next) } else { next }, Relaxed);
+    }
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -394,10 +420,11 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (p, seen) = &mut *g;
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
-    let card_over = figures().is_some_and(|f| f.used > f.target());
+    let card = figures();
+    let card_over = card.is_some_and(|f| f.used > f.target());
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
-    if frame % SUMMARY_FRAMES == 0 {
-        summary(p.level, used, budget, refused);
+    if frame % SUMMARY_FRAMES == 0 && let Some(f) = card {
+        summary(p.level, used, budget, refused, f);
     }
     if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
@@ -414,7 +441,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     drop(g);
     // The pool's budget follows a new scene's demand while the card has room
     // (`crate::pager` "The elastic budget"), outside the pressure's lock.
-    if let Some(f) = figures() {
+    if let Some(f) = card {
         crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
     }
 }
@@ -437,12 +464,10 @@ const SUMMARY_FRAMES: u64 = 900;
 /// compaction (`crate::mips` `compact`), the pool and the pressure. The
 /// figures a run on a small card is judged by.
 /// (LarpCity PR #5691.)
-fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
+fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures) {
     let mb = |b: u64| b >> 20;
-    let Some(f) = figures() else { return };
-    let (heaps, taken) = crate::texheap::blocks()
-        .zip(crate::texheap::bytes())
-        .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
+    let (heaps, taken) = crate::texheap::block_usage()
+        .map_or((0, 0), |[_, pooled, all, taken]| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
     let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
     let a = crate::hostmem::now();
     let pools = a
@@ -455,6 +480,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
+        stream_reserve_mb = mb(f.reserve()),
+        stream_growth_mb = mb(GROWTH.load(Relaxed)),
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
@@ -578,17 +605,6 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
-/// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
-/// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
-/// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
-pub(crate) fn tight_budget() -> bool {
-    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    match TIGHT.get() {
-        Some(&tight) => tight,
-        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
-    }
-}
-
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
@@ -641,8 +657,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
-        let taken = crate::texheap::bytes().map_or(0, |[_, taken]| taken.saturating_sub(all.saturating_sub(pooled)));
+    let heaps = crate::texheap::block_usage().map_or(String::new(), |[blocks, pooled, all, taken]| {
+        let taken = taken.saturating_sub(all.saturating_sub(pooled));
         let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
         format!(
             "; the streamed textures' heaps: {blocks} blocks ({} MB pooled, {} MB of them taken), {} MB in heaps of one \
@@ -704,6 +720,18 @@ mod tests {
         for budget in [SHARE_UNDER, 15 * GIB, 16 * GIB, 22 * GIB, 24 * GIB] {
             assert_eq!(placement_cap(budget, true), budget / 10 * 8, "budget {} MB", budget >> 20);
             assert_eq!(placement_cap(budget, false), budget / 10 * 8);
+            let f = Figures { budget, system: budget, used: 5 * GIB };
+            assert_eq!(placement_room_since(f, GIB, true), budget / 10 * 8 - 6 * GIB);
+        }
+    }
+
+    #[test]
+    fn early_trim_follows_pressure_on_both_small_and_large_cards() {
+        for budget in [EIGHT_GB_BUDGET, 16 * GIB] {
+            let card = Figures { budget, system: budget, used: budget / 2 };
+            assert!(!card.trim_early());
+            let full = Figures { used: card.target() - (128 << 20), ..card };
+            assert!(full.trim_early());
         }
     }
 
@@ -805,5 +833,26 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+}
+
+#[cfg(test)]
+mod growth_tests {
+    use super::*;
+
+    #[test]
+    fn reserve_is_bounded_and_recovers_after_streaming() {
+        let mb = 1u64 << 20;
+        let budget = 8192 * mb;
+        assert_eq!(next_growth(0, None, 500 * mb), 0);
+        let mut peak = next_growth(0, Some(500 * mb), 650 * mb);
+        assert_eq!(reserve_bytes(budget, peak), 512 * mb);
+        assert_eq!(reserve_bytes(budget, u64::MAX), 512 * mb);
+        assert_eq!(reserve_bytes(16 << 30, peak), 728 * mb);
+        assert_eq!(reserve_bytes(16 << 30, 0), 128 * mb);
+        for _ in 0..400 {
+            peak = next_growth(peak, Some(650 * mb), 600 * mb);
+        }
+        assert!(reserve_bytes(budget, peak) < 129 * mb);
     }
 }

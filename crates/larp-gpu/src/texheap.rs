@@ -228,7 +228,9 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+    let texture = unsafe { ID3D12Resource::from_raw(texture) };
+    crate::hostmem::observe(&texture, crate::hostmem::Pool::Streamed, crate::hostmem::Place::Card, bytes);
+    Some((texture, bytes))
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -300,7 +302,9 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
     }
     crate::made::at("texture moved to a fuller heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+    let texture = unsafe { ID3D12Resource::from_raw(texture) };
+    crate::hostmem::observe(&texture, crate::hostmem::Pool::Streamed, crate::hostmem::Place::Card, bytes);
+    Some((texture, bytes))
 }
 
 /// Whether the pools' heaps hold enough free space for their textures to be
@@ -319,14 +323,8 @@ pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: b
 /// [`compaction_wanted`]'s free space, in heaps. (LarpCity PR #5691.)
 const COMPACT_SLACK_BLOCKS: u64 = 3;
 
-/// The pools' heaps, their count and bytes, and the bytes of all the
-/// allocator's heaps (the rest are heaps of one texture); `None` before
-/// the first texture. A pass over the heaps: for a line, not a frame.
-pub(crate) fn blocks() -> Option<[u64; 3]> {
-    block_usage().map(|[count, pooled, all, _]| [count, pooled, all])
-}
-
-/// Same pass, including allocated bytes for compaction.
+/// Pooled heap count and bytes, total heap bytes and total allocated bytes.
+/// Scans the heaps for compaction or a report. None before the first texture.
 pub(crate) fn block_usage() -> Option<[u64; 4]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);

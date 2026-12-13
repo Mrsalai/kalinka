@@ -827,6 +827,13 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get().and_then(Option::as_ref)
 }
 
+/// In lazy mode only, let a new world mesh with multiple color targets miss
+/// its first frame. Keep depth-only shadows, UI, full-screen passes, culling
+/// and lasting work on their existing path. Never bypass an explicit wait.
+fn defer_mesh(first: u64, frame: u64, targets: u32, mesh: bool, protected: bool) -> bool {
+    first == frame && targets >= 2 && mesh && !protected
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -859,7 +866,19 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     start(p, REQUESTED);
-    if p.shaders.iter().any(|shader| shader.cull) {
+    let cull = p.shaders.iter().any(|shader| shader.cull);
+    if lazy_pipelines() && !wait_all_graphics() && !cull && p.base.is_none()
+        && crate::activity::first_world_frame().is_some()
+        && let Some(g) = p.graphics_state()
+        && !g.is_depth_tested_geometry()
+        && defer_mesh(
+            p.asked.load(Ordering::Relaxed), frame, g.targets.NumRenderTargets,
+            p.shaders.iter().any(|s| s.stage == "mesh"), p.lasting(),
+        )
+    {
+        return p.made.get()?.as_ref();
+    }
+    if cull {
         wait_for(p, frame);
     } else if waits_for_all() {
         // Non-lasting quad mask variants seamlessly fall back to their base
@@ -1447,8 +1466,12 @@ fn prior_draws() -> &'static HashSet<String> {
     DRAWN.get_or_init(super::created::drawn)
 }
 
-fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
+fn preload_on_creation(lazy: bool, compute: bool, tier: u8, mode: PreloadNoDepthMode) -> bool {
+    // A shadow pass can be required before a menu worker ever sees the
+    // permutation. Queue it with the other blocking work when the retention
+    // policy permits it. Workers still check physical and commit headroom.
     !lazy || compute || tier == TIER_DRAWN
+        || (tier == TIER_NO_DEPTH_SHADOW && preload_floor_for(mode, tier).is_some())
 }
 
 /// Compute dispatches are synchronous. Deferring them to their first
@@ -1473,7 +1496,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     if !p.computes() && prior_draws().contains(p.key()) {
         p.mark_preload_drawn();
     }
-    if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
+    if preload_on_creation(lazy, p.computes(), p.preload_tier(), preload_no_depth_mode()) {
         queue(&p);
     } else {
         defer_to_menu(&p);
@@ -3052,11 +3075,18 @@ mod tests {
 
     #[test]
     fn selective_startup_keeps_blocking_dispatches_and_draw_history() {
-        assert!(preload_on_creation(true, true, TIER_NONE));
-        assert!(preload_on_creation(true, false, TIER_DRAWN));
-        for tier in [TIER_NONE, TIER_NO_DEPTH_SHADOW, TIER_NO_DEPTH_OTHER] {
-            assert!(!preload_on_creation(true, false, tier));
-            assert!(preload_on_creation(false, false, tier));
+        use PreloadNoDepthMode::{All, Auto, Drawn, Force, Off};
+        for mode in [Auto, All, Force, Off, Drawn] {
+            assert!(preload_on_creation(true, true, TIER_NONE, mode));
+            assert!(preload_on_creation(true, false, TIER_DRAWN, mode));
+            for tier in [TIER_NONE, TIER_NO_DEPTH_OTHER] {
+                assert!(!preload_on_creation(true, false, tier, mode));
+                assert!(preload_on_creation(false, false, tier, mode));
+            }
+            assert_eq!(
+                preload_on_creation(true, false, TIER_NO_DEPTH_SHADOW, mode),
+                matches!(mode, Auto | All | Force)
+            );
         }
     }
 
@@ -3299,6 +3329,16 @@ mod tests {
                 Some((floor - 1, floor))
             }
         }));
+    }
+
+    #[test]
+    fn only_the_first_frame_of_a_nonlasting_multi_target_mesh_can_be_deferred() {
+        assert!(super::defer_mesh(7, 7, 2, true, false));
+        assert!(!super::defer_mesh(7, 8, 2, true, false));
+        assert!(!super::defer_mesh(7, 7, 2, true, true));
+        assert!(!super::defer_mesh(7, 7, 2, false, false));
+        assert!(!super::defer_mesh(7, 7, 1, true, false));
+        assert!(!super::defer_mesh(7, 7, 0, true, false));
     }
 
     #[test]

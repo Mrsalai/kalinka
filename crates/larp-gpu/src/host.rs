@@ -232,6 +232,9 @@ pub(crate) struct Host {
     /// for last ([`Host::order`]); held while a wait is put on a queue, so
     /// that what any thread sends after it is behind it.
     waited: Mutex<[u64; 2]>,
+    // Completed GPU work, never queued waits. The device removal sentinel
+    // is not a completion and must never enter the cache.
+    observed: [AtomicU64; 2],
     /// Per host queue, the other queue's fence value the title's waits put
     /// its work behind, the highest so far ([`Host::title_ordered`]).
     ordered: [std::sync::atomic::AtomicU64; 2],
@@ -1684,6 +1687,35 @@ pub fn on_background_thread(bind: fn(bool)) {
     let _ = ON_BACKGROUND_THREAD.set(bind);
 }
 
+static TRANSLATION_CORES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The host has reserved complete physical cores for frame translation.
+pub fn set_translation_cores(n: usize) {
+    TRANSLATION_CORES.store(n, Ordering::Relaxed);
+}
+
+pub(crate) fn translation_cores() -> usize {
+    TRANSLATION_CORES.load(Ordering::Relaxed)
+}
+
+/// For dedicated cache writers only. Restore the ordinary priority before
+/// a bulk load. Never demote a caller performing a synchronous game read.
+pub fn cache_writer_priority(playing: bool, active: &mut bool) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+    };
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_BACKGROUND_IO").as_deref() == Ok("1"));
+    if *active == playing || !*ENABLED {
+        return;
+    }
+    let mode = if playing { THREAD_MODE_BACKGROUND_BEGIN } else { THREAD_MODE_BACKGROUND_END };
+    // SAFETY: only the caller enters or leaves background mode.
+    if unsafe { SetThreadPriority(GetCurrentThread(), mode) } != 0 {
+        *active = playing;
+    }
+}
+
 /// Records the number of logical processors bound to title/frame threads.
 pub fn set_frame_threads(count: usize) {
     FRAME_THREADS.store(count, Ordering::Relaxed);
@@ -2255,6 +2287,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             submitted: Mutex::new([0; 2]),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
+            observed: [const { AtomicU64::new(0) }; 2],
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             sends_made: std::sync::atomic::AtomicBool::new(false),
             sends_at: std::sync::atomic::AtomicU64::new(0),
@@ -4782,8 +4815,26 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+fn landable(
+    line: impl Iterator<Item = Option<(usize, u64)>>,
+    mut completed: impl FnMut(usize) -> u64,
+) -> Result<usize, (usize, u64)> {
+    // A single ordered scan under the line lock. Don't poll the other
+    // queue until we actually reach one of its flights.
+    let mut seen = [None; 2];
+    let mut ready = 0;
+    for item in line {
+        if let Some((queue, fence)) = item
+            && fence > *seen[queue].get_or_insert_with(|| completed(queue))
+        {
+            if ready == 0 {
+                return Err((queue, fence));
+            }
+            break;
+        }
+        ready += 1;
+    }
+    Ok(ready)
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -6299,6 +6350,10 @@ fn touches_other(
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    merge_ranges(ranges);
+}
+
+fn merge_ranges(ranges: &mut Vec<(usize, usize)>) {
     ranges.sort_unstable();
     ranges.dedup_by(|next, prev| {
         if next.0 > prev.1 {
@@ -6315,6 +6370,10 @@ fn join_copy_ranges(
     more: impl IntoIterator<Item = (usize, usize, usize)>,
 ) {
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
+    merge_copy_ranges(ranges);
+}
+
+fn merge_copy_ranges(ranges: &mut Vec<(usize, usize, usize)>) {
     ranges.sort_unstable();
     let mut kept = 0;
     for i in 0..ranges.len() {
@@ -6828,6 +6887,9 @@ fn relay_worker() {
         fail(format_args!("no event for the thread that lands submissions sent ahead"));
     };
     let mut fetch: Option<RelayFetch> = None;
+    // Only this worker drains the line. Reuse the batch after relay_land
+    // has consumed every item, without retaining any list references.
+    let mut batch = Vec::new();
     loop {
         let next = {
             let mut line = line();
@@ -6837,35 +6899,26 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
-                // SAFETY: plain queries.
-                let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
-                if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
-                }
+                let fences = line.line.iter().map(|l| match l {
+                    Late::Run(flight) => Some((flight.queue, flight.fence)),
+                    _ => None,
+                });
+                let n = match landable(fences, |q| host.completed_for_order(q)) {
+                    Ok(n) => n,
+                    Err(wait) => break Err(wait),
+                };
                 line.settling = true;
-                let items: Vec<Late> = line.line.drain(..n).collect();
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
-                break Ok(items);
+                debug_assert!(batch.is_empty() && line.in_hand.is_empty());
+                batch.extend(line.line.drain(..n));
+                line.in_hand.extend(batch.iter().filter_map(|l| match l {
+                    Late::Write(at, what, bytes, _) => Some((*at, *what, *bytes)),
+                    _ => None,
+                }));
+                break Ok(());
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(()) => host.relay_land(&mut batch, &mut fetch),
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
@@ -9945,7 +9998,7 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(&self, items: &mut Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
@@ -9977,24 +10030,32 @@ impl Host {
                         last_notes(&runs)
                     ));
                 }
-                let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
-                self.relay_card_back(&plans, fetch);
-                let mut back: Vec<Declared> = Vec::new();
-                for flight in &flights {
-                    for (shadow, ranges) in &flight.back {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => {
-                                for range in ranges {
-                                    if !all.contains(range) {
-                                        all.push(*range);
+                if let [flight] = flights.as_slice() {
+                    // declared_writes already grouped and deduplicated this
+                    // submission. No second copy of its shadows or ranges.
+                    let plan = flight.card.as_ref();
+                    self.relay_card_back(plan.as_slice(), fetch);
+                    relay_hand_back(&flight.back);
+                } else {
+                    let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
+                    self.relay_card_back(&plans, fetch);
+                    let mut back: Vec<Declared> = Vec::new();
+                    for flight in &flights {
+                        for (shadow, ranges) in &flight.back {
+                            match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+                                Some((_, all)) => {
+                                    for range in ranges {
+                                        if !all.contains(range) {
+                                            all.push(*range);
+                                        }
                                     }
                                 }
+                                None => back.push((shadow.clone(), ranges.clone())),
                             }
-                            None => back.push((shadow.clone(), ranges.clone())),
                         }
                     }
+                    relay_hand_back(&back);
                 }
-                relay_hand_back(&back);
                 // Only now, and flight by flight: a range another flight
                 // in the air declared too stays closed to refreshes.
                 for flight in &flights {
@@ -10008,7 +10069,7 @@ impl Host {
         // In the order given: what tells the title the card is done.
         let mut last = 0;
         let mut landed = Vec::new();
-        for item in items {
+        for item in items.drain(..) {
             match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
@@ -10056,26 +10117,33 @@ impl Host {
             written.clear();
             by_copy.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
-            let mut copy_ranges = Vec::new();
+            // Build directly in the cleared vectors. Neither index can be
+            // observed before in_air_changed and release of the line lock.
+            let mut add = |owner, a, b| {
+                if a < b {
+                    written.push((a, b));
+                    by_copy.push((owner, a, b));
+                }
+            };
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
                     for (shadow, r) in &flight.back {
                         let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.extend(r.iter().copied());
-                        copy_ranges.extend(r.iter().map(|&(a, b)| (owner, a, b)));
+                        for &(a, b) in r {
+                            add(owner, a, b);
+                        }
                     }
-                    ranges.extend(flight.backs.iter().copied());
-                    copy_ranges.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
+                    for &(a, b) in &flight.backs {
+                        add(0, a, b);
+                    }
                     for (owner, a, b) in closed_in_line(&flight.closed) {
-                        ranges.push((a, b));
-                        copy_ranges.push((owner, a, b));
+                        add(owner, a, b);
                     }
                 }
             }
-            join_ranges(written, ranges);
-            join_copy_ranges(by_copy, copy_ranges);
+            merge_ranges(written);
+            merge_copy_ranges(by_copy);
             in_air_changed(written, by_copy);
             *settling = false;
             // What queues hold is looked at by the helper thread (it takes
@@ -10219,12 +10287,12 @@ impl Host {
     /// lock of [`Host::waited`], so that whatever any thread sends to the
     /// queue after it returns is behind the wait.
     fn order(&self, queue: usize, value: u64, why: usize) -> bool {
-        if value == 0 {
+        let other = crate::queues::other(queue);
+        if value <= self.observed[other].load(Ordering::Relaxed) {
             return false;
         }
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a plain query.
-        if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
+        if value <= waited[queue] || self.completed_for_order(other) >= value {
             return false;
         }
         // SAFETY: our queue and the other queue's fence, at a value whose
@@ -10245,6 +10313,15 @@ impl Host {
             clock.waits[queue].notify_one();
         }
         true
+    }
+
+    fn completed_for_order(&self, queue: usize) -> u64 {
+        // SAFETY: a plain query of a live fence. Values on each are monotonic.
+        let value = unsafe { self.fences[queue].GetCompletedValue() };
+        if value != u64::MAX && value > self.observed[queue].load(Ordering::Relaxed) {
+            self.observed[queue].fetch_max(value, Ordering::Relaxed);
+        }
+        value
     }
 
     /// What host queue `queue`'s clock reads now, the clock its lists'
@@ -10345,12 +10422,10 @@ impl Host {
     /// the card has not completed, checked without taking the `waited` or line locks.
     fn has_flights(&self, of: usize, floor: u64) -> bool {
         let latest = self.signalled[of].load(Ordering::Acquire);
-        if latest <= floor {
+        if latest <= floor.max(self.observed[of].load(Ordering::Relaxed)) {
             return false;
         }
-        // SAFETY: a plain query.
-        let done = unsafe { self.fences[of].GetCompletedValue() };
-        latest > floor.max(done)
+        latest > self.completed_for_order(of)
     }
 
     /// The flights of host queue `of` the card may still be running whose
@@ -10360,13 +10435,14 @@ impl Host {
     /// so far ([`Host::order`]). `None` if there are none.
     fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
-        let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
-        // SAFETY: a plain query.
-        let done = unsafe { self.fences[of].GetCompletedValue() };
-        let floor = floor.max(done);
+        if latest <= floor.max(self.observed[of].load(Ordering::Relaxed)) {
+            return None;
+        }
+        let floor = floor.max(self.completed_for_order(of));
         if latest <= floor {
             return None;
         }
+        let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         let line = line();
         let flights: Vec<(u64, Option<&Touch>)> = line
             .line
@@ -12381,6 +12457,9 @@ impl HostList {
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let write = wanted & WRITE_STATES != 0;
+        if !write {
+            crate::hostmem::report::read(&copy.texture, None);
+        }
         self.note_gpu_commands(|| !write);
         let legal = legal_for(copy.flags(), wanted);
         let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
@@ -16549,6 +16628,7 @@ impl Host {
         };
         crate::hostmem::heap(pool, &heap);
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        crate::hostmem::observe(&buffer, pool, crate::hostmem::Place::Card, size);
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
     }
@@ -16597,6 +16677,7 @@ impl Host {
             return None;
         }
         crate::hostmem::heap(pool, &heap);
+        crate::hostmem::observe(&buffer, pool, crate::hostmem::Place::Card, size);
         note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
         Some((buffer, heap, data.cast()))
     }
@@ -17636,6 +17717,37 @@ fn plan_group_actions(ends: &[usize]) -> impl Iterator<Item = GroupAction> + '_ 
 #[cfg(test)]
 mod group_plan_tests {
     use super::*;
+
+    #[test]
+    fn landing_stops_at_the_first_pending_flight_and_polls_each_needed_queue_once() {
+        let mut polls = [0; 2];
+        let mut completed = |queue: usize| {
+            polls[queue] += 1;
+            [7, 3][queue]
+        };
+        let line = [Some((0, 6)), None, Some((0, 7)), None, Some((0, 8)), None, Some((1, 3))];
+        assert_eq!(landable(line.into_iter(), &mut completed), Ok(4));
+        assert_eq!(polls, [1, 0]);
+        assert_eq!(landable(line[4..].iter().copied(), |_| 7), Err((0, 8)));
+        assert_eq!(landable([None, None].into_iter(), |_| panic!("no flight")), Ok(2));
+    }
+
+    #[test]
+    fn landing_matches_the_completed_prefix_for_interleaved_writes_and_queues() {
+        let items = [None, Some((0, 1)), Some((1, 1)), Some((0, 2)), Some((1, 2))];
+        for a in items {
+            for b in items {
+                for c in items {
+                    let line = [a, b, c];
+                    for done in [[0, 0], [1, 0], [0, 1], [2, 1], [1, 2], [2, 2]] {
+                        let n = line.iter().position(|i| i.is_some_and(|(q, f)| f > done[q])).unwrap_or(line.len());
+                        let expected = if n == 0 { Err(line[0].unwrap()) } else { Ok(n) };
+                        assert_eq!(landable(line.into_iter(), |q| done[q]), expected);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn fenced_repeated_and_individually_timed_lists_cannot_take_following_maintenance() {
