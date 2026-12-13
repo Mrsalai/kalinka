@@ -506,6 +506,22 @@ pub(crate) fn vehicle_settings() -> Option<VehicleSettings> {
     load_bindings().map(|b| b.vehicle)
 }
 
+/// `VehicleAutoCenter` from bindings.ini while mouse and keyboard is off (`Enabled = 0`
+/// or `LARP_MNK=0`): it is a vehicle camera setting, so it still applies to a controller
+/// (#1751). `None` while mouse and keyboard is on (see [`vehicle_settings`]) or when the
+/// file is missing or does not parse.
+pub(crate) fn auto_center_without_mnk() -> Option<crate::vehicle::AutoCenterMode> {
+    if store().is_some() {
+        return None;
+    }
+    let (path, exists) = configured_path();
+    if !exists {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    parse(&text).ok().map(|b| b.vehicle.auto_center)
+}
+
 /// Surgical native-action bridge settings; `None` while mouse and keyboard is off.
 pub(crate) fn native_action_settings() -> Option<NativeActionSettings> {
     load_bindings().map(|b| b.native_actions)
