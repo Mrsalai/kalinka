@@ -2171,7 +2171,12 @@ function renderKeybindsTab(): string {
       return `
         <div class="adv-section">
           <h3 class="adv-section-title">${tx(group.title)}</h3>
-          <div class="flat-rows">${rowsHtml}</div>
+          <div class="flat-rows">
+            ${group.title === 'Vehicles & Aircraft' ? renderBindingSwitch('aircraftBumperYaw',
+              'Aircraft Bumper Yaw',
+              'Use LB/RB for yaw while piloting with an Xbox-compatible pad. Hold A first for normal bumper actions. Requires Native PC Actions.') : ''}
+            ${rowsHtml}
+          </div>
         </div>`
     })
     .join('')
@@ -4449,6 +4454,7 @@ function wireEvents(): void {
         | 'menuMouse'
         | 'keyboardDriving'
         | 'nativeActions'
+        | 'aircraftBumperYaw'
         | 'wheelWeaponSwitch'
       bindingsState[key] = (target as HTMLInputElement).checked
       void persistBindings(t('Saved'))
