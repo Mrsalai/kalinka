@@ -24,7 +24,7 @@ test('compatibility output reports translations and per-stage pipelines, not cac
   stats.ingest('programs     31 translated of 35 (540 IR instructions)')
   stats.ingest('DXIL         13 emitted of 15 vertex and pixel programs; 13 validated, 11 pipelines')
   stats.ingest('             5 emitted of 5 compute programs; 5 validated, 5 pipelines')
-  assert.equal(stats.summary(false), 'Shader preparation finished · Translated 31 / 35 · Pipelines 16')
+  assert.equal(stats.summary(false), 'Last shader preparation · Translated 31 / 35 · Pipelines 16')
 })
 
 test('partial and interrupted runs retain progress without inventing counts', () => {
@@ -40,9 +40,16 @@ test('zero containers and explicit legacy counters keep their zeroes', () => {
   const stats = new ShaderStats()
   stats.ingest('PROGRESS 0/0')
   stats.ingest('prepared     0/0 shaders (no shader containers found)')
-  assert.equal(stats.summary(false), 'Shader preparation finished · Processed 0 / 0')
+  assert.equal(stats.summary(false), 'Shader preparation incomplete · Processed 0 / 0')
   stats.ingest('cache hits=0 pipelines=0')
-  assert.equal(stats.summary(false), 'Shader preparation finished · Processed 0 / 0 · Cached 0 · Pipelines 0')
+  assert.equal(stats.summary(false), 'Shader preparation incomplete · Processed 0 / 0 · Cached 0 · Pipelines 0')
+})
+
+test('a run with only skips is incomplete even when progress reached 100%', () => {
+  const stats = new ShaderStats()
+  stats.ingest('PROGRESS 8/8')
+  stats.ingest('prepared 0/8 shaders (0 cached, 0 newly translated, 0 pipelines, 8 skipped)')
+  assert.match(stats.summary(false), /^Shader preparation incomplete · Processed 8 \/ 8 .*Skipped 8$/)
 })
 
 test('a final prepared report supersedes compatibility progress and can be relabeled', () => {
@@ -51,7 +58,7 @@ test('a final prepared report supersedes compatibility progress and can be relab
   assert.equal(stats.label, 'Translated')
   stats.ingest('prepared 4/5 shaders (1 cached, 3 newly translated, 4 pipelines, 1 skipped)')
   assert.equal(stats.summary(false, text => '[' + text + ']', 'en'),
-    '[Shader preparation finished] · [Processed] 5 / 5 · [Cached] 1 · [Newly translated] 3 · [Pipelines] 4 · [Skipped] 1')
+    '[Last shader preparation] · [Processed] 5 / 5 · [Cached] 1 · [Newly translated] 3 · [Pipelines] 4 · [Skipped] 1')
   assert.equal(stats.label, 'Processed')
   assert.ok(stats.summary(false).includes('Processed 5 / 5'))
 })

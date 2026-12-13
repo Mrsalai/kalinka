@@ -987,7 +987,7 @@ export default {
   "Shader and pipeline threads": "著色器與管線執行緒數",
   "Limit CPU threads for shader preparation and game startup to 1–8. Leave blank for Auto. Low memory may reduce the count.": "將準備著色器與啟動遊戲時的 CPU 執行緒數上限設為 1 到 8。留空會自動選擇。記憶體不足時，實際使用的執行緒數可能較少。",
   "Choose 1 to 8 shader threads or leave blank for Auto.": "請選擇 1 到 8 個著色器執行緒，或留空以自動選擇。",
-  "Shader preparation finished": "著色器準備完成",
+  "Last shader preparation": "上次著色器準備",
   "Shader preparation incomplete": "著色器準備尚未完成",
   "Shader preparation progress": "著色器準備進度",
   "Shader replacements": "著色器替換",

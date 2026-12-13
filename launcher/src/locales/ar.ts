@@ -820,7 +820,7 @@ export default {
   "Shader and pipeline threads": "خيوط معالجة المظللات وخطوط الأنابيب",
   "Limit CPU threads for shader preparation and game startup to 1–8. Leave blank for Auto. Low memory may reduce the count.": "حدّد الحد الأقصى لخيوط المعالج لتجهيز المظللات وبدء اللعبة من 1 إلى 8. اترك الحقل فارغًا للاختيار التلقائي. قد ينخفض العدد عند نقص الذاكرة.",
   "Choose 1 to 8 shader threads or leave blank for Auto.": "اختر من 1 إلى 8 خيوط لمعالجة المظللات أو اترك الحقل فارغًا للاختيار التلقائي.",
-  "Shader preparation finished": "اكتمل تجهيز المظللات",
+  "Last shader preparation": "آخر تجهيز للمظللات",
   "Shader preparation incomplete": "لم يكتمل تجهيز المظللات",
   "Shader preparation progress": "تقدّم تجهيز المظللات",
   "Shader replacements": "المظللات البديلة",

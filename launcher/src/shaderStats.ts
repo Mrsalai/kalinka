@@ -58,8 +58,8 @@ export class ShaderStats {
   }
 
   summary(interrupted: boolean, t: (text: string) => string = text => text, locale?: string): string {
-    const incomplete = interrupted || this.incomplete
-    const parts = [incomplete ? t('Shader preparation incomplete') : t('Shader preparation finished')]
+    const incomplete = interrupted || this.incomplete || (this.done != null && this.done <= (this.skipped ?? 0))
+    const parts = [incomplete ? t('Shader preparation incomplete') : t('Last shader preparation')]
     if (this.done != null && this.total != null) {
       parts.push(t(this.label) + ' ' + this.done.toLocaleString(locale) + ' / ' + this.total.toLocaleString(locale))
     }

@@ -1003,7 +1003,7 @@ export default {
   "Limit CPU threads for shader preparation and game startup to 1–8. Leave blank for Auto. Low memory may reduce the count.": "Задайте предел от 1 до 8 потоков ЦП для подготовки шейдеров и запуска игры. Оставьте поле пустым для автоматического выбора. При нехватке памяти потоков может быть меньше.",
   "Choose 1 to 8 shader threads or leave blank for Auto.": "Выберите от 1 до 8 потоков для шейдеров или оставьте поле пустым для автоматического выбора.",
   "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.": "Подготовка шейдеров прервана (0xC0000005). Нажмите «Подготовить шейдеры», чтобы продолжить с сохранённого места. При повторном сбое обновите драйвер видеокарты, доверьте размер файла подкачки Windows и закройте программы, расходующие много памяти.",
-  "Shader preparation finished": "Подготовка шейдеров завершена",
+  "Last shader preparation": "Последняя подготовка шейдеров",
   "Shader preparation incomplete": "Подготовка шейдеров не завершена",
   "Shader preparation progress": "Прогресс в подготовке шейдеров",
   "Shader replacements": "Замены шейдеров",

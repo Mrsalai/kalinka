@@ -820,7 +820,7 @@ export default {
   "Shader and pipeline threads": "Thread per shader e pipeline",
   "Limit CPU threads for shader preparation and game startup to 1–8. Leave blank for Auto. Low memory may reduce the count.": "Imposta un limite da 1 a 8 thread CPU per preparare gli shader e avviare il gioco. Lascia vuoto per la modalità automatica. Se la memoria è scarsa, possono essere usati meno thread.",
   "Choose 1 to 8 shader threads or leave blank for Auto.": "Scegli da 1 a 8 thread per gli shader o lascia vuoto per la modalità automatica.",
-  "Shader preparation finished": "Preparazione shader completata",
+  "Last shader preparation": "Ultima preparazione degli shader",
   "Shader preparation incomplete": "Preparazione shader incompleta",
   "Shader preparation progress": "Avanzamento preparazione shader",
   "Shader replacements": "Shader sostitutivi",

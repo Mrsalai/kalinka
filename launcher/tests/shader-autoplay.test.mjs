@@ -4,12 +4,13 @@ import test from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 import { Script } from 'node:vm'
 import ts from 'typescript'
+import { pathsReady } from '../src/controls.ts'
 import { ShaderStats } from '../src/shaderStats.ts'
 
 // Drive the real status and switch handlers without starting a native process.
 const main = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
-const names = ['wireEvents', 'resetLiveMetrics', 'updateShaderDrawer', 'handleProcessStatus',
-  'launchProcess', 'matchesPreparation', 'stopProcess', 'isBusyProcess', 'changePath']
+const names = ['wireEvents', 'resetLiveMetrics', 'ingestLogMetrics', 'updateShaderDrawer', 'handleProcessStatus',
+  'launchProcess', 'matchesPreparation', 'matchesShaderRun', 'stopProcess', 'isBusyProcess', 'changePath']
 const handlers = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 const script = new Script(ts.transpileModule(handlers.map(node => node.getText(main)).join('\n'), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
@@ -19,16 +20,25 @@ async function fixture() {
   const events = {}, calls = []
   class HTMLInputElement {}
   const toggle = Object.assign(new HTMLInputElement(), { dataset: { afterShaders: 'play' } })
+  const result = {}, summary = {}
   const state = {
     HTMLInputElement, ShaderStats, calls, toggle, tab: 'Play', process: undefined, playAfterShaders: undefined,
-    config: { paths: { gameDir: 'F:/first', larpExe: 'F:/first/vodka.exe' }, launch: { anisotropy: 'default', waterResolve: false } },
+    result, summary, shaderRun: undefined, t: String, getLanguage: () => 'en',
+    config: {
+      paths: { gameDir: 'F:/first', larpExe: 'F:/first/vodka.exe', cacheDir: 'F:/cache', shaderReplace: '', dataDir: 'F:/data' },
+      launch: { anisotropy: 'default', waterResolve: false, prepareMode: 'full' },
+    },
     ready: true, starting: false, stopping: false, modsBusy: false, runtimeBusy: false,
-    updateInstalling: false, updateRevision: 0, pathStates: {}, cacheEdit: undefined,
+    updateInstalling: false, updateRevision: 0, cacheEdit: undefined,
+    pathStates: {
+      gameDir: { state: 'ok' }, larpExe: { state: 'ok' }, cacheDir: { state: 'ok' },
+      shaderReplace: { state: 'optional' }, dataDir: { state: 'ok' },
+    },
     app: { addEventListener(type, handler) { events[type] = handler } },
     document: { addEventListener() {} }, window: { addEventListener() {}, setInterval() {} },
-    el: id => ({ 'after-shaders-play': toggle, 'shader-drawer': {} })[id],
-    updateChrome() { state.updateShaderDrawer() }, pathsReady: () => state.ready,
-    setNotice() {}, refineFailureNotice: () => ({}),
+    el: id => ({ 'after-shaders-play': toggle, 'shader-drawer': {}, 'shader-result': result, 'shader-result-text': summary })[id],
+    updateChrome() { state.updateShaderDrawer() }, pathsReady: kind => state.ready && pathsReady(kind, state.pathStates),
+    setNotice(text) { state.notice = text }, refineFailureNotice: () => ({}), refreshSettings() {},
     async savePath(key, value) { state.config.paths[key] = value; return true },
     flushPendingWrites: () => state.writes,
     invoke(command, args) { calls.push([command, args?.kind]) },
@@ -191,4 +201,74 @@ test('autoplay needs a successful shader, even on a clean exit with completed pr
     await tick()
     assert.deepEqual(s.calls, [], lines.join(' / '))
   }
+})
+
+test('shader history follows the prepared inputs, even when changed before completion', async () => {
+  for (const [section, key, value] of [
+    ['paths', 'gameDir', 'F:/other'], ['paths', 'larpExe', 'F:/other/vodka.exe'],
+    ['paths', 'cacheDir', 'G:/new'], ['paths', 'shaderReplace', 'G:/shaders'],
+    ['launch', 'waterResolve', true], ['launch', 'anisotropy', '8'], ['launch', 'prepareMode', 'fast'],
+  ]) {
+    for (const during of [true, false]) {
+      const s = await fixture()
+      s.ingestLogMetrics({ text: 'prepared 3/3 shaders (2 cached, 1 newly translated, 3 pipelines, 0 skipped)' })
+      if (!during) {
+        s.status(false)
+        assert.equal(s.result.hidden, false)
+      }
+      s.config[section][key] = value
+      if (key === 'shaderReplace') s.pathStates.shaderReplace.state = 'ok'
+      if (during) s.status(false, { message: 'Prepare Shaders finished' })
+      else s.updateChrome()
+      assert.equal(s.result.hidden, true, key)
+      assert.equal(s.summary.textContent, '', key)
+      assert.equal(s.notice, undefined, key)
+      assert.deepEqual(s.calls, [], key)
+    }
+  }
+})
+
+test('invalid cache paths and unresolved cache edits discard the previous result', async () => {
+  for (const draft of [true, false]) {
+    const s = await fixture()
+    s.shaderStats.ingest('PROGRESS 8/8')
+    s.status(false)
+    if (draft) s.cacheEdit = { value: 'G:/new' }
+    else s.pathStates.cacheDir.state = 'error'
+    s.updateChrome()
+    assert.equal(s.result.hidden, true)
+    s.cacheEdit = undefined
+    s.pathStates.cacheDir.state = 'ok'
+    s.updateChrome()
+    assert.equal(s.result.hidden, true)
+    await s.prepare()
+    s.shaderStats.ingest('PROGRESS 2/2')
+    s.status(false)
+    assert.equal(s.summary.textContent, 'Last shader preparation · Processed 2 / 2')
+  }
+})
+
+test('last run survives play-only settings, worker changes and Play without consuming late logs', async () => {
+  const s = await fixture()
+  await s.changePath('dataDir', 'G:/saves')
+  Object.assign(s.config.launch, { shaderWorkers: 2, frameGenerationUi: true, autoMipBias: true })
+  s.ingestLogMetrics({ text: 'prepared 3/3 shaders (2 cached, 1 newly translated, 3 pipelines, 0 skipped)' })
+  s.status(false)
+  const expected = 'Last shader preparation · Processed 3 / 3 · Cached 2 · Newly translated 1 · Pipelines 3 · Skipped 0'
+  assert.equal(s.summary.textContent, expected)
+  s.ingestLogMetrics({ text: 'PROGRESS 99/99' })
+  s.status(true, { kind: 'play' })
+  assert.equal(s.result.hidden, true)
+  s.status(false, { kind: 'play' })
+  assert.equal(s.result.hidden, false)
+  assert.equal(s.summary.textContent, expected)
+  assert.deepEqual(s.calls, [])
+})
+
+test('an interrupted run stays incomplete even after a duplicate terminal event', async () => {
+  const s = await fixture()
+  s.shaderStats.ingest('PROGRESS 8/8')
+  s.status(false, { cancelled: true })
+  s.status(false)
+  assert.equal(s.summary.textContent, 'Shader preparation incomplete · Processed 8 / 8')
 })

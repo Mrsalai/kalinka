@@ -820,7 +820,7 @@ export default {
   "Shader and pipeline threads": "Gölgelendirici ve işlem hattı iş parçacıkları",
   "Limit CPU threads for shader preparation and game startup to 1–8. Leave blank for Auto. Low memory may reduce the count.": "Gölgelendirici hazırlığı ve oyunun başlatılması için CPU iş parçacığı sınırını 1 ile 8 arasında ayarlayın. Otomatik seçim için boş bırakın. Bellek azsa sayı düşebilir.",
   "Choose 1 to 8 shader threads or leave blank for Auto.": "Gölgelendiriciler için 1 ile 8 arasında iş parçacığı seçin veya otomatik seçim için boş bırakın.",
-  "Shader preparation finished": "Shader hazırlığı tamamlandı",
+  "Last shader preparation": "Son shader hazırlığı",
   "Shader preparation incomplete": "Shader hazırlığı tamamlanmadı",
   "Shader preparation progress": "Shader hazırlama ilerlemesi",
   "Shader replacements": "Alternatif shader dosyaları",

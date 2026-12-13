@@ -206,9 +206,9 @@ let lookKeysOpen = false
 
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats = new ShaderStats()
-let shaderResult: { interrupted: boolean } | undefined
-type ShaderPreparation = Pick<LaunchOptions, 'anisotropy' | 'waterResolve'> & { paths: Paths; enabled: boolean }
-let playAfterShaders: ShaderPreparation | undefined
+type ShaderPreparation = Pick<LaunchOptions, 'anisotropy' | 'waterResolve' | 'prepareMode'> & { paths: Paths }
+let shaderRun: { input: ShaderPreparation; result?: { stats: ShaderStats; interrupted: boolean } } | undefined
+let playAfterShaders: (ShaderPreparation & { enabled: boolean }) | undefined
 
 /* ============================================================================
  * Utilities
@@ -750,10 +750,7 @@ function scheduleColorSave(): void {
 
 function resetLiveMetrics(kind: ProcessKind): void {
   telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
-  if (kind === 'shaders') {
-    shaderStats = new ShaderStats()
-    shaderResult = undefined
-  }
+  if (kind === 'shaders') shaderStats = new ShaderStats()
 }
 
 function ingestLogMetrics(line: LogLine): void {
@@ -762,8 +759,7 @@ function ingestLogMetrics(line: LogLine): void {
     updateHeroLiveReadout()
     updateTopbarLiveChip()
   }
-  if (process?.kind === 'shaders' && shaderStats.ingest(text)) updateShaderDrawer()
-
+  if (process?.active && process.kind === 'shaders' && shaderStats.ingest(text)) updateShaderDrawer()
 }
 
 /* ============================================================================
@@ -1113,11 +1109,13 @@ function updateHeroLiveReadout(): void {
 }
 
 function updateShaderDrawer(): void {
+  if (shaderRun && !matchesShaderRun(shaderRun.input)) shaderRun = undefined
   const result = el('shader-result')
   const summary = el('shader-result-text')
   if (result && summary) {
-    result.hidden = !shaderResult || !!process?.active
-    if (shaderResult) summary.textContent = shaderStats.summary(shaderResult.interrupted, t, getLanguage())
+    const last = process?.active ? undefined : shaderRun?.result
+    result.hidden = !last
+    summary.textContent = last ? last.stats.summary(last.interrupted, t, getLanguage()) : ''
   }
   const drawer = el('shader-drawer')
   if (!drawer) return
@@ -3318,11 +3316,23 @@ function matchesPreparation(prepared: ShaderPreparation): boolean {
     Object.entries(prepared.paths).every(([key, path]) => config.paths[key as keyof Paths] === path)
 }
 
+// Only inputs that affect the prepared output belong here. Autoplay also
+// checks play-only paths. A writable cache path does not prove a cache hit.
+function matchesShaderRun(input: ShaderPreparation): boolean {
+  const { paths, launch } = config
+  return pathsReady('shaders', pathStates) && (!paths.shaderReplace || pathStates.shaderReplace.state === 'ok') &&
+    (!cacheEdit || cacheEdit.value.trim() === paths.cacheDir) &&
+    input.paths.gameDir === paths.gameDir && input.paths.larpExe === paths.larpExe &&
+    input.paths.cacheDir === paths.cacheDir && input.paths.shaderReplace === paths.shaderReplace &&
+    input.prepareMode === launch.prepareMode && input.anisotropy === launch.anisotropy && input.waterResolve === launch.waterResolve
+}
+
 async function launchProcess(kind: ProcessKind, prepared?: ShaderPreparation): Promise<void> {
   if (isBusyProcess() || runtimeBusy || modsBusy || updateInstalling) return
   if (prepared && !matchesPreparation(prepared)) return
   if (!pathsReady(kind, pathStates)) return
   starting = true
+  if (kind === 'shaders') shaderRun = undefined
   resetLiveMetrics(kind)
   updateChrome()
   setNotice()
@@ -3346,12 +3356,17 @@ async function launchProcess(kind: ProcessKind, prepared?: ShaderPreparation): P
     // Bind the switch to the exact paths sent to Prepare. Changing a path
     // disarms it until another preparation starts, even after a tab change.
     if (kind === 'shaders') {
-      const { anisotropy, waterResolve } = config.launch
-      playAfterShaders = { paths: { ...config.paths }, anisotropy, waterResolve, enabled: false }
+      const { anisotropy, waterResolve, prepareMode } = config.launch
+      const input = { paths: { ...config.paths }, anisotropy, waterResolve, prepareMode }
+      shaderRun = { input }
+      playAfterShaders = { ...input, enabled: false }
     }
     await invoke<void>('start_process', { config, kind, changes: {} })
   } catch (error) {
-    if (kind === 'shaders') playAfterShaders = undefined
+    if (kind === 'shaders') {
+      playAfterShaders = undefined
+      shaderRun = undefined
+    }
     telemetry.startedAt = null
     setNotice(error, true)
   } finally {
@@ -3737,6 +3752,7 @@ async function applySetupFix(id: string): Promise<boolean> {
     } else if (id === 'driver') {
       await invoke<void>('open_link', { name: 'nvidia-driver' })
     } else {
+      if (id === 'shaders') shaderRun = undefined
       setupResults[id] = await invoke<string>('pc_fix', { config, id })
     }
     return true
@@ -3927,7 +3943,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await changeMods(() => chooseModFolder(name === 'mods-clear'))
       break
     case 'dismiss-shader-result':
-      shaderResult = undefined
+      shaderRun = undefined
       updateShaderDrawer()
       break
     case 'dismiss-notice':
@@ -4092,7 +4108,16 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         if (cacheEdit || revision !== updateRevision || updateInstalling) return
       }
       if (triggerBtn?.isConnected === false) return
-      await invoke<void>('open_cache', { path: config.paths.cacheDir })
+      const path = config.paths.cacheDir
+      try {
+        await invoke<void>('open_cache', { path })
+      } catch (error) {
+        if (shaderRun?.input.paths.cacheDir === path) {
+          shaderRun = undefined
+          updateChrome()
+        }
+        throw error
+      }
       break
     }
     case 'open-logs':
@@ -4994,12 +5019,14 @@ function handleProcessStatus(payload: ProcessStatus): void {
       && !stopping && !interrupted && shaderStats.canAutoPlay ? playAfterShaders : undefined
     playAfterShaders = undefined
     stopping = false
-    if (process.kind === 'shaders') shaderResult = { interrupted }
+    if (wasPreparing && process.kind === 'shaders' && shaderRun) {
+      shaderRun.result = { stats: shaderStats, interrupted }
+    }
     telemetry.startedAt = null
     if (process.failed && process.message) {
       const refined = refineFailureNotice(process)
       setNotice(refined.text, true, refined.actions)
-    } else {
+    } else if (process.kind !== 'shaders' || interrupted) {
       setNotice(process.message, process.failed)
     }
     if (process.kind === 'play') void refreshSettings()

@@ -973,7 +973,7 @@ export default {
   "Shader and pipeline threads": "셰이더 및 파이프라인 스레드",
   "Limit CPU threads for shader preparation and game startup to 1–8. Leave blank for Auto. Low memory may reduce the count.": "셰이더 준비와 게임 시작에 사용할 최대 CPU 스레드 수를 1~8개로 설정합니다. 비워 두면 자동으로 결정됩니다. 메모리가 부족하면 더 적은 수를 사용할 수 있습니다.",
   "Choose 1 to 8 shader threads or leave blank for Auto.": "셰이더 스레드 수를 1~8개로 설정하거나 자동으로 설정하려면 비워 두세요.",
-  "Shader preparation finished": "셰이더 준비 완료",
+  "Last shader preparation": "마지막 셰이더 준비",
   "Shader preparation incomplete": "셰이더 준비 미완료",
   "Shader preparation progress": "셰이더 준비 진행률",
   "Shader replacements": "셰이더 교체 파일",
