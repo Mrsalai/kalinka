@@ -758,6 +758,9 @@ pub const SEAT_DRIVE_TRIGGERS: u8 = 1;
 pub const SEAT_AIRCRAFT: u8 = 2;
 /// On a motorbike / moped: RMB presses LS (boost), Shift does not.
 pub const SEAT_BIKE_BOOST: u8 = 4;
+/// At the wheel of an arm machine (`ArmVehicles`: excavator, bulldozer,
+/// forklift...): the lean keys, Shift / X, move its arm (LS up / down).
+pub const SEAT_ARM: u8 = 8;
 
 /// What decides the icon a prompt shows now.
 #[derive(Clone, Copy, Default)]
@@ -792,6 +795,9 @@ fn move_keys_icon(number: u64, ctx: Context) -> Option<u64> {
         35 if seat(SEAT_DRIVE_TRIGGERS) => Some(13),
         // A motorbike's boost (LS) is RMB.
         16 if seat(SEAT_BIKE_BOOST) => Some(35),
+        // An arm machine's boom / blade / forks (LS up / down): Shift over X
+        // (`keyboard.gfx` icon 40, drawn for it).
+        18 if seat(SEAT_ARM) => Some(40),
         6 if ctx.driving => Some(59),
         _ => None,
     }
@@ -875,8 +881,8 @@ fn item_wheel_key_class(name: &[u8]) -> Option<&'static [u8]> {
             seat: SEAT_PROMPTS.get().map_or(0, |detect| detect()),
         },
     )?;
-    const SHOWN: [u64; 10] = [12, 13, 16, 18, 30, 34, 35, 36, 37, 59];
-    static NAMES: OnceLock<[Box<[u8]>; 10]> = OnceLock::new();
+    const SHOWN: [u64; 11] = [12, 13, 16, 18, 30, 34, 35, 36, 37, 40, 59];
+    static NAMES: OnceLock<[Box<[u8]>; 11]> = OnceLock::new();
     let names = NAMES.get_or_init(|| SHOWN.map(|n| {
         let mut name = ICON_CLASS.to_vec();
         name.extend(n.to_string().as_bytes());
@@ -986,7 +992,7 @@ mod move_keys_tests {
 
     #[test]
     fn each_seat_shows_the_keys_that_press_its_controls() {
-        use super::{SEAT_AIRCRAFT, SEAT_BIKE_BOOST, SEAT_DRIVE_TRIGGERS};
+        use super::{SEAT_AIRCRAFT, SEAT_ARM, SEAT_BIKE_BOOST, SEAT_DRIVE_TRIGGERS};
         let seat = |seat| Context { seat, ..Context::default() };
         // Flying: RT W, LT S, RB Space, X Q, B E; LB and the gear (LS) keep their own caps.
         let air = seat(SEAT_AIRCRAFT);
@@ -1000,6 +1006,10 @@ mod move_keys_tests {
         // A motorbike's boost (LS) is RMB; a car's horn stays Shift.
         assert_eq!(move_keys_icon(16, seat(SEAT_DRIVE_TRIGGERS | SEAT_BIKE_BOOST)), Some(35));
         assert_eq!(move_keys_icon(16, seat(SEAT_DRIVE_TRIGGERS)), None);
+        // An arm machine: the boom's up / down shows Shift over X; other cars keep W / S.
+        assert_eq!(move_keys_icon(18, seat(SEAT_DRIVE_TRIGGERS | SEAT_ARM)), Some(40));
+        assert_eq!(move_keys_icon(18, seat(SEAT_DRIVE_TRIGGERS)), None);
+        assert_eq!(move_keys_icon(37, seat(SEAT_DRIVE_TRIGGERS | SEAT_ARM)), Some(12));
     }
 }
 

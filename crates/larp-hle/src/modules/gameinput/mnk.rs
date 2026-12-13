@@ -510,6 +510,11 @@ SoftTriggers = T
 SoftTriggersAuto = 1
 # LeanCars = 0 leans on two-wheelers only: in a car or boat the lean keys press their pad buttons
 LeanCars = 1
+# Heavy equipment whose left stick Y is an arm (boom, blade, forks, hook): the lean keys move it there even with
+# LeanCars = 0, and a quick tap of a lean key also bound to LS still clicks LS (horn / beacons). Items are
+# offset:value[/mask] of the model info, hex. Unset: heavy machinery (flag 0x40 at +0x18: bulldozer, crane, digger),
+# forklift, telehandler and the Guardian TX2 tow truck. none: no vehicle.
+# ArmVehicles = 0x18:0x40/0x40, 0x68:0x58e49664, 0x68:0x5dbbf4ba, 0x68:0x70cb15b3
 # FollowPadLayout = 0 presses the bound pad buttons as written, whatever controller layout the game uses
 FollowPadLayout = 1
 BikeBoost = Mouse2
@@ -627,6 +632,10 @@ struct Bindings {
     /// `LeanCars = 0`: lean on two-wheelers only; in a car or boat the lean
     /// keys keep their pad buttons and the left stick stays level.
     lean_cars: bool,
+    /// `ArmVehicles`: models (`offset:value[/mask]` of their model info) whose
+    /// left stick Y is an arm (the excavator's boom): the lean keys move it
+    /// there even with `LeanCars = 0`.
+    arm_vehicles: Vec<(u32, u32, u32)>,
     /// `FollowPadLayout = 0`: keys press the bound pad buttons literally, not
     /// the action those buttons do on the stock layout.
     follow_pad_layout: bool,
@@ -967,6 +976,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         soft_triggers: b'T',
         soft_auto: true,
         lean_cars: true,
+        arm_vehicles: DEFAULT_ARM_VEHICLES.to_vec(),
         follow_pad_layout: true,
         bike_boost: 2,
         light_triggers: [0; 2],
@@ -1170,6 +1180,24 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         }
         if out.eq_ignore_ascii_case("LeanCars") || out.eq_ignore_ascii_case("lean_cars") {
             b.lean_cars = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("ArmVehicles") || out.eq_ignore_ascii_case("arm_vehicles") {
+            b.arm_vehicles.clear();
+            if !is_unbound(input) {
+                for item in input.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let num = |s: &str| {
+                        let s = s.trim();
+                        let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+                        u32::from_str_radix(s, 16).ok()
+                    };
+                    let (off, rest) = item.split_once(':').ok_or_else(err)?;
+                    let off = num(off).filter(|o| o % 4 == 0 && *o < 0x100).ok_or_else(err)?;
+                    let (value, mask) = rest.split_once('/').unwrap_or((rest, "ffffffff"));
+                    let mask = num(mask).ok_or_else(err)?;
+                    b.arm_vehicles.push((off, num(value).ok_or_else(err)? & mask, mask));
+                }
+            }
             continue;
         }
         if out.eq_ignore_ascii_case("SoftTriggersAuto") || out.eq_ignore_ascii_case("soft_triggers_auto") {
@@ -1835,6 +1863,10 @@ pub fn seat_prompts() -> u8 {
     SEAT_PROMPTS.load(Relaxed)
 }
 
+/// `larp_game::prompts::hook::SEAT_ARM`: an `ArmVehicles` machine, whose lean
+/// keys move its arm.
+const SEAT_ARM_PROMPT: u8 = 8;
+
 /// Prompt bits (`larp_game::prompts::hook::SEAT_*`): driving outside the
 /// cinematic camera and the radio menu, W / S are RT / LT (1); piloting, the
 /// aircraft keys (2); on a motorbike with `BikeBoost` on the right mouse
@@ -2456,7 +2488,8 @@ fn eval_pad(
     // While driving the lean keys only lean (0.7.0). `LeanCars = 0` keeps the
     // lean to two-wheelers: in a car or boat a lean key presses its pad
     // buttons as on foot (Shift = LS horn, as before 0.7.0).
-    let leaning = driving && (b.lean_cars || two_wheeler_now());
+    // `ArmVehicles` (the excavator): the lean keys are its boom, whatever `LeanCars`.
+    let leaning = driving && (b.lean_cars || two_wheeler_now() || arm_vehicle_now(&b.arm_vehicles));
         // Holding D-Pad Down opens GTA VI's Quick Navigation / Camera overlay
     // (`CINEMATIC [Esc]`, `MARKERS [Tab][Q]`, `CAMERA 1/2/3 [Space]`); yield
     // Space handbrake and aircraft yaw/shoot overrides so overlay buttons work
@@ -2700,6 +2733,80 @@ thread_local! {
 #[cfg(test)]
 fn motorbike_now() -> bool {
     TEST_MOTORBIKE.with(std::cell::Cell::get)
+}
+
+/// A tap of an arm machine's `LeanForward` key (Shift): let go within
+/// [`ArmTap::TAP`], it clicks LS for [`ArmTap::PULSE`] (horn / beacons); held
+/// longer, it only moves the arm.
+#[derive(Default)]
+struct ArmTap {
+    down_since: Option<Instant>,
+    pulse_until: Option<Instant>,
+}
+
+impl ArmTap {
+    const TAP: Duration = Duration::from_millis(250);
+    const PULSE: Duration = Duration::from_millis(100);
+
+    /// Whether LS is pressed now.
+    fn step(&mut self, arm: bool, key: bool, now: Instant) -> bool {
+        if !arm {
+            *self = Self::default();
+            return false;
+        }
+        match (key, self.down_since) {
+            (true, None) => self.down_since = Some(now),
+            (false, Some(since)) => {
+                self.down_since = None;
+                if now.duration_since(since) < Self::TAP {
+                    self.pulse_until = Some(now + Self::PULSE);
+                }
+            }
+            _ => {}
+        }
+        let pulse = self.pulse_until.is_some_and(|until| now < until);
+        if !pulse {
+            self.pulse_until = None;
+        }
+        pulse
+    }
+}
+
+/// A lean key also bound to LS is held (`LS = Shift` with `LeanForward = Shift`).
+fn arm_tap_key_held(b: &Bindings, held: impl Fn(u8) -> bool) -> bool {
+    b.buttons.iter().any(|&(vk, bit)| bit == LEFT_STICK && lean_key(b, vk) && held(vk))
+}
+
+/// `ArmVehicles` unset: heavy machinery (model flag 0x40 at +0x18: bulldozer,
+/// crane, digger) and, by model name hash at +0x68, forklift, telehandler and
+/// guardiantx2 (the Guardian TX2 tow truck).
+const DEFAULT_ARM_VEHICLES: [(u32, u32, u32); 4] = [
+    (0x18, 0x40, 0x40),
+    (0x68, 0x58e4_9664, u32::MAX),
+    (0x68, 0x5dbb_f4ba, u32::MAX),
+    (0x68, 0x70cb_15b3, u32::MAX),
+];
+
+fn arm_tap() -> &'static Mutex<ArmTap> {
+    static TAP: OnceLock<Mutex<ArmTap>> = OnceLock::new();
+    TAP.get_or_init(Mutex::default)
+}
+
+#[cfg(not(test))]
+fn arm_vehicle_now(models: &[(u32, u32, u32)]) -> bool {
+    models.iter().any(|&(off, value, mask)| crate::vehicle::driven_model_word(off).is_some_and(|w| w & mask == value))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MODEL_WORDS: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn arm_vehicle_now(models: &[(u32, u32, u32)]) -> bool {
+    TEST_MODEL_WORDS.with(|w| {
+        models.iter().any(|&(off, value, mask)| w.borrow().iter().any(|&(o, word)| o == off && word & mask == value))
+    })
 }
 
 #[cfg(not(test))]
@@ -2971,7 +3078,9 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     DRIVING_PROMPTS.store(driving && ui == UiMode::None, Relaxed);
     DRIVING_SEAT.store(driving, Relaxed);
     SEAT_PROMPTS.store(
-        seat_prompt_bits(seat, cinematic, radio_menu, driving && motorbike_now(), b.bike_boost),
+        seat_prompt_bits(seat, cinematic, radio_menu, driving && motorbike_now(), b.bike_boost)
+            // An `ArmVehicles` machine: its arm's prompt (LS up / down) shows Shift / X.
+            | if driving && arm_vehicle_now(&b.arm_vehicles) { SEAT_ARM_PROMPT } else { 0 },
         Relaxed,
     );
     let (sprint_buttons, sprint_tap_release) =
@@ -3054,6 +3163,16 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     );
     if vehicle_menu_held {
         pad.buttons |= LEFT;
+    }
+    {
+        // An `ArmVehicles` machine: a quick tap of a lean key that is also LS
+        // (`LS = Shift`, the horn / beacons in a car with `LeanCars = 0`) still
+        // clicks LS once it is let go; held, it only moves the arm.
+        let arm = driving && ui == UiMode::None && !cinematic && arm_vehicle_now(&b.arm_vehicles);
+        let key = arm && arm_tap_key_held(b, &held);
+        if arm_tap().lock().unwrap_or_else(|e| e.into_inner()).step(arm, key, now) {
+            pad.buttons |= LEFT_STICK;
+        }
     }
     {
         let key = b.cinematic_camera != 0 && ui == UiMode::None && !unlocked && held(b.cinematic_camera);
@@ -3701,6 +3820,59 @@ mod tests {
         assert!(upstream.lean_cars);
         assert_eq!(drive(&upstream).buttons & LEFT_STICK, 0);
         assert_eq!(drive(&upstream).left_y, 1.0);
+    }
+    #[test]
+    fn arm_vehicles_move_the_boom_on_the_lean_keys_and_other_cars_keep_the_horn() {
+        let ini = "LS = Shift\nBikeLeanBack = X, RCtrl\nDpadLeft = Left, X\nLeanCars = 0\nArmVehicles = 0x18:0xAB12CD34, 0x40:0x10/0x10\n";
+        let b = parse(&with_default_keys(ini)).unwrap();
+        assert_eq!(b.arm_vehicles, vec![(0x18, 0xab12_cd34, 0xffff_ffff), (0x40, 0x10, 0x10)]);
+        let drive = |down: &[u8]| {
+            let keys: Vec<KeyState> = down.iter().map(|&k| ks(k)).collect();
+            eval_pad(&b, |k| down.contains(&k) || (k == 0x10 && down.contains(&0xA0)), &keys, Seat::Driver, false, false,
+                UiMode::None, PadState::default(), 0, [0.0; 2], GameplayControls::default())
+        };
+        let set = |words: &[(u32, u32)]| TEST_MODEL_WORDS.with(|w| *w.borrow_mut() = words.to_vec());
+        // An ordinary car: Shift is the horn (LS), X its D-pad, no stick.
+        set(&[(0x18, 0x1111_1111), (0x40, 0x0)]);
+        let car = drive(&[0xA0]);
+        assert_ne!(car.buttons & LEFT_STICK, 0);
+        assert_eq!(car.left_y, 0.0);
+        assert_ne!(drive(&[b'X']).buttons & LEFT, 0);
+        // The excavator, by its model word or by a flag bit: Shift raises, X lowers the boom.
+        for words in [[(0x18, 0xab12_cd34), (0x40, 0)], [(0x18, 0x2222_2222), (0x40, 0x31)]] {
+            set(&words);
+            let up = drive(&[0xA0]);
+            assert_eq!(up.buttons & LEFT_STICK, 0);
+            assert_eq!(up.left_y, 1.0);
+            let down = drive(&[b'X']);
+            assert_eq!(down.buttons & LEFT, 0);
+            assert_eq!(down.left_y, -1.0);
+        }
+        set(&[]);
+        // Only a lean key that is LS taps: Shift here, not X (its D-pad) nor a stock layout's Shift.
+        assert!(arm_tap_key_held(&b, |k| k == 0xA0 || k == 0x10));
+        assert!(!arm_tap_key_held(&b, |k| k == b'X'));
+        assert!(!arm_tap_key_held(&parse(&with_default_keys("")).unwrap(), |k| k == 0xA0 || k == 0x10));
+        // A quick tap of Shift still clicks LS (horn / beacons) once let go; a hold does not.
+        let at = Instant::now();
+        let ms = |n| at + Duration::from_millis(n);
+        let mut tap = ArmTap::default();
+        assert!(!tap.step(true, true, ms(0)));
+        assert!(!tap.step(true, true, ms(100)));
+        assert!(tap.step(true, false, ms(150)));
+        assert!(tap.step(true, false, ms(200)));
+        assert!(!tap.step(true, false, ms(260)));
+        assert!(!tap.step(true, true, ms(1000)));
+        assert!(!tap.step(true, true, ms(1400)));
+        assert!(!tap.step(true, false, ms(1450)));
+        // Out of the machine nothing fires, and a press there is forgotten.
+        assert!(!tap.step(true, true, ms(2000)));
+        assert!(!tap.step(false, false, ms(2050)));
+        assert!(!tap.step(true, false, ms(2100)));
+        assert!(parse("ArmVehicles = 0x18\n").is_err());
+        assert!(parse("ArmVehicles = 0x102:1\n").is_err());
+        assert_eq!(parse(&with_default_keys("")).unwrap().arm_vehicles, DEFAULT_ARM_VEHICLES);
+        assert!(parse(&with_default_keys("ArmVehicles = none\n")).unwrap().arm_vehicles.is_empty());
     }
     #[test]
     fn the_pre_070_vehicle_scheme_is_a_few_lines_of_bindings() {
