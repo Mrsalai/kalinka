@@ -940,6 +940,28 @@ impl Runner {
         kind: Kind,
         changes: Values,
     ) -> Result<()> {
+        self.start_inner(app, base, config, kind, changes, false)
+    }
+
+    pub fn start_steam(
+        &self,
+        app: AppHandle,
+        base: &Path,
+        config: Config,
+        changes: Values,
+    ) -> Result<()> {
+        self.start_inner(app, base, config, Kind::Play, changes, true)
+    }
+
+    fn start_inner(
+        &self,
+        app: AppHandle,
+        base: &Path,
+        config: Config,
+        kind: Kind,
+        changes: Values,
+        exit_when_done: bool,
+    ) -> Result<()> {
         let mut active = self.active.lock().unwrap();
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
@@ -1042,7 +1064,12 @@ impl Runner {
             };
             output.note(&message);
             output.message(message);
+            let exit_code = i32::from(output.status.failed);
             *active = Active::default();
+            drop(active);
+            if exit_when_done {
+                output.app.exit(exit_code);
+            }
         });
         Ok(())
     }
