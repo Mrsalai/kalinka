@@ -3491,10 +3491,11 @@ impl State {
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         let collect_rr = crate::rr::gbuffer::active(self.target_handles.len(), self.depth_view.is_some());
+        let collect_road = self.target_handles.len() == 6 && self.depth_view.is_some() && crate::asphalt::enabled();
         let mut gb_slots = smallvec::SmallVec::<[(usize, u32); 8]>::new();
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
-                if collect_rr {
+                if collect_rr || collect_road {
                     gb_slots.push((0, 0));
                 }
                 // A typed null view (or a target without a host copy) still
@@ -3512,7 +3513,7 @@ impl State {
                 continue;
             };
             let desc = record.desc();
-            if collect_rr {
+            if collect_rr || collect_road {
                 let fmt = desc.as_ref().map_or(0, |d| d.Format.0 as u32);
                 gb_slots.push((record.resource as usize, fmt));
             }
@@ -3534,6 +3535,9 @@ impl State {
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, dd.as_ref()))
         });
+        if collect_road && rtvs.len() == 6 && gb_slots.len() == 6 && self.depth != 0 {
+            crate::asphalt::bound(&gb_slots, self.depth);
+        }
         if collect_rr {
             // Missing records and unrepresentable null views shift the host slots.
             // Still show the binding to a probe, but never use it as a mapped pass.
@@ -3893,6 +3897,15 @@ impl State {
             return false;
         }
         self.targets_used(list);
+        // Ground material draws identify the main G-buffer. Other six-target passes
+        // may only refresh a previously identified set with matching depth.
+        if self.targets.len() == 6 && self.depth != 0 && crate::asphalt::enabled()
+            && p.stages.last().is_some_and(|st| matches!(
+                st.shader.hash.as_str(), "4a45195a99ac14f7" | "d4f7cbbbf181e452"
+            ))
+        {
+            crate::asphalt::note([self.targets[0], self.targets[1], self.targets[3]], self.depth);
+        }
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};
