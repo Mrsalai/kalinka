@@ -597,6 +597,8 @@ export default {
   "Perf Alerts": "성능 알림",
   "Always": "항상",
   "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.": "‘자동’은 VRAM, 시스템 메모리 또는 셰이더 컴파일로 인해 FPS가 떨어질 때만 알림을 표시합니다. F11을 누르면 알림이 숨겨집니다. ‘항상’은 FPS를 제한하는 요인을 화면 상단에 표시합니다. ‘끄기’는 알림을 표시하지 않습니다.",
+  "Performance overlay type": "성능 오버레이 유형",
+  "Simple": "간단",
   "PlayStation input": "PlayStation 입력",
   "Native input": "네이티브",
   "Auto keeps your input overrides. Try SDL if your controller does not respond.": "자동 모드에서는 사용자 지정 입력 설정이 유지됩니다. 컨트롤러가 반응하지 않으면 SDL을 사용해 보세요.",

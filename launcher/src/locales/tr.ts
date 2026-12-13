@@ -563,6 +563,8 @@ export default {
   "Perf Alerts": "Performans uyarıları",
   "Always": "Her zaman",
   "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.": "“Otomatik” yalnızca ekran kartı belleği, sistem belleği veya gölgelendirici derlemesi nedeniyle FPS düştüğünde uyarı verir. Uyarıyı gizlemek için F11’e basın. “Her zaman”, FPS’yi neyin sınırladığını ekranın üstünde gösterir. “Kapalı” uyarıları devre dışı bırakır.",
+  "Performance overlay type": "Performans göstergesi türü",
+  "Simple": "Basit",
   "PlayStation input": "PlayStation girişi",
   "Native input": "Yerel",
   "Auto keeps your input overrides. Try SDL if your controller does not respond.": "Otomatik mod özel giriş ayarlarınızı korur. Kontrol cihazınız yanıt vermiyorsa SDL’yi deneyin.",

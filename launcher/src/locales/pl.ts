@@ -529,6 +529,8 @@ export default {
   "Perf Alerts": "Alerty wydajności",
   "Always": "Zawsze",
   "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.": "Tryb „Auto” ostrzega tylko wtedy, gdy liczba FPS spada z powodu pamięci VRAM, pamięci RAM lub kompilacji shaderów. Klawisz F11 ukrywa alert. Tryb „Zawsze” pokazuje u góry ekranu, co ogranicza liczbę FPS. „Wył.” wyłącza alerty.",
+  "Performance overlay type": "Typ nakładki wydajności",
+  "Simple": "Prosta",
   "Plugins": "Wtyczki",
   "Processed": "Przetworzono",
   "Recommended for your GPU": "Zalecane dla twojego GPU",

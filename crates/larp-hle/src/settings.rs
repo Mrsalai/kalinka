@@ -301,6 +301,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
         Target::HdrPaperWhite => larp_gpu::hdr::parse_paper_white(&text).map(f64::from),
+        Target::PerfOverlay => larp_gpu::overlay::perf::Size::parse(&text).map(|s| f64::from(s as u8)),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -369,6 +370,11 @@ fn ours(target: Target, value: Option<f64>) {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
         }
+        Target::PerfOverlay => larp_gpu::overlay::perf::ask(match value {
+            Some(v) if v >= 2.0 => larp_gpu::overlay::perf::Size::Full,
+            Some(v) if v >= 1.0 => larp_gpu::overlay::perf::Size::Simple,
+            _ => larp_gpu::overlay::perf::Size::Off,
+        }),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -410,6 +416,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
+        | Target::PerfOverlay
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -828,7 +835,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::RainFix
-            | Target::PerfAlerts => None,
+            | Target::PerfAlerts
+            | Target::PerfOverlay => None,
         }
     }
 }
@@ -872,7 +880,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::RainFix
-            | Target::PerfAlerts => {}
+            | Target::PerfAlerts
+            | Target::PerfOverlay => {}
         }
     }
 }
@@ -1858,6 +1867,22 @@ mod tests {
             ours(def.target, pick.map(|i| def.choices[i].value));
             assert_eq!(larp_gpu::hdr::paper_white(), nits, "{text}");
         }
+    }
+
+    #[test]
+    fn perf_overlay_type_is_a_live_picture_setting_with_the_f9_modes() {
+        let def = SETTINGS.iter().find(|s| s.target == Target::PerfOverlay).unwrap();
+        assert_eq!(def.key, "perf_overlay");
+        assert_eq!(def.page, larp_game::settings::Page::Picture);
+        assert_eq!(def.when, When::Now);
+        assert_eq!(def.env, Some("LARP_PERF_OVERLAY"));
+        assert!(!def.target.in_block());
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(parse(def, "simple"), Some(Some(1)));
+        assert_eq!(parse(def, "full"), Some(Some(2)));
+        assert_eq!(parse(def, "mini"), None);
+        assert_eq!(file::values(def), "default, off, simple, full");
+        assert!(file::default_text().contains("perf_overlay = default\n"));
     }
 
     #[test]

@@ -609,6 +609,8 @@ export default {
   "Perf Alerts": "Предупреждения о производительности",
   "Always": "Всегда",
   "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.": "В режиме «Авто» предупреждение появляется, только если FPS падает из-за видеопамяти, оперативной памяти или компиляции шейдеров. Нажмите F11, чтобы скрыть его. В режиме «Всегда» вверху экрана показано, что ограничивает FPS. «Выкл» отключает предупреждения.",
+  "Performance overlay type": "Тип панели производительности",
+  "Simple": "Простая",
   "PlayStation input": "Ввод с контроллера PlayStation",
   "Native input": "Прямой",
   "Auto keeps your input overrides. Try SDL if your controller does not respond.": "Режим «Авто» сохраняет ваши настройки ввода. Если контроллер не отвечает, попробуйте SDL.",

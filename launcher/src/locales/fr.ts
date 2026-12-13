@@ -557,6 +557,8 @@ export default {
   "Perf Alerts": "Alertes de performances",
   "Always": "Toujours",
   "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.": "« Automatique » vous avertit uniquement si la mémoire vidéo, la mémoire vive ou la compilation des shaders fait baisser les FPS. Appuyez sur F11 pour masquer l’alerte. « Toujours » indique en haut de l’écran ce qui limite les FPS. « Désactivé » coupe les alertes.",
+  "Performance overlay type": "Type d’affichage des performances",
+  "Simple": "Simple",
   "Plugins": "Plugins",
   "Processed": "Traités",
   "Recommended for your GPU": "Recommandé pour votre GPU",
