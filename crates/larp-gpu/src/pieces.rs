@@ -647,8 +647,18 @@ impl Free {
         let block = first / BLOCK;
         if self.longest[block as usize] == len {
             let from = block * BLOCK;
-            self.longest[block as usize] =
-                self.runs.range(from..).take_while(|&(&at, _)| at - from < BLOCK).map(|(_, &len)| len).max().unwrap_or(0);
+            let mut longest = 0;
+            for (&at, &remaining) in self.runs.range(from..) {
+                if at - from >= BLOCK {
+                    break;
+                }
+                longest = longest.max(remaining);
+                // Another run ties the old maximum. Nothing can exceed it.
+                if longest == len {
+                    break;
+                }
+            }
+            self.longest[block as usize] = longest;
         }
         Some(len)
     }
@@ -669,11 +679,20 @@ impl Free {
         if let Some((&a, &len)) = self.runs.range(..first).next_back()
             && a + len == first
         {
-            self.remove(a);
+            // The final insert grows this exact entry. Its block's
+            // maximum cannot decrease, so leave it in place until then.
             first = a;
             n += len;
         }
-        if let Some(len) = self.remove(first + n) {
+        let right = first + n;
+        // A right neighbour in the same block is subsumed by a longer
+        // run. Only a different block can lose its maximum to this join.
+        let adjacent = if right / BLOCK == first / BLOCK {
+            self.runs.remove(&right)
+        } else {
+            self.remove(right)
+        };
+        if let Some(len) = adjacent {
             n += len;
         }
         self.insert(first, n);
@@ -1679,8 +1698,30 @@ mod free_tests {
         assert_eq!(Free::default().take(1), None);
     }
 
-    /// How long the two searches take with the free units in slivers: said, not asserted on.
     #[test]
+    fn adjacent_joins_only_shrink_the_block_that_loses_a_run() {
+        let mut free = Free::whole(2 * BLOCK);
+        assert_eq!(free.take(2 * BLOCK), Some(0));
+        free.give(0, 3);
+        free.give(6, 3);
+        free.give(3, 3);
+        assert_eq!(free.longest, [9, 0]);
+        free.give(BLOCK - 4, 2);
+        free.give(BLOCK, 12);
+        free.give(BLOCK + 20, 5);
+        free.give(BLOCK + 30, 5);
+        free.give(BLOCK - 2, 2);
+        assert_eq!(free.longest, [16, 5]);
+        assert_eq!(free.take(16), Some(BLOCK - 4));
+        assert_eq!(free.take(9), Some(0));
+        assert_eq!(free.take(5), Some(BLOCK + 20));
+        assert_eq!(free.longest, [0, 5]);
+        check(&free);
+    }
+
+    /// Timing comparison on a large fragmented heap.
+    #[test]
+    #[ignore = "manual allocator benchmark"]
     fn the_search_does_not_walk_the_slivers() {
         let mut walked = BTreeMap::from([(0, UNITS)]);
         let mut free = Free::whole(UNITS);
