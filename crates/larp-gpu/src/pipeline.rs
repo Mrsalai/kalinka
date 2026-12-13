@@ -115,6 +115,13 @@ fn shed_dxil_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| shed_dxil_enabled_from(std::env::var("LARP_SHED_DXIL").ok().as_deref()))
 }
+/// Only the disk-cache path records hits or misses. When opening the
+/// cache failed, reload_dxil would translate each shader from scratch,
+/// discard the identical bytes and translate again on the next use.
+/// A nonzero count only permits the per-slot byte comparison below.
+fn can_probe_dxil(enabled: bool, (hits, misses): (u64, u64)) -> bool {
+    enabled && (hits != 0 || misses != 0)
+}
 /// Reloads translated DXIL from the on-disk shader cache for `container`.
 fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
     let reloaded = if quad {
@@ -136,7 +143,7 @@ fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
 /// Only sheds a slot whose reload probe returns the held bytes, so a shed
 /// entry is always persisted/reproducible from the shader cache.
 pub(crate) fn shed_dxil() {
-    if !shed_dxil_enabled() {
+    if !can_probe_dxil(shed_dxil_enabled(), crate::shader_cache::counts()) {
         return;
     }
     let snapshot: Vec<Arc<Shader>> = {
@@ -1445,6 +1452,20 @@ mod shed_tests {
         assert!(!shed_dxil_enabled_from(Some("0")));
         assert!(!shed_dxil_enabled_from(Some("off")));
         assert!(!shed_dxil_enabled_from(Some(" FALSE ")));
+    }
+    #[test]
+    fn no_disk_cache_activity_keeps_dxil_without_a_retranslation_probe() {
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let s = shader("pixel", b"no-cache", Some(translated(vec![1, 2], false)), None);
+        let unexpected = |_: &[u8], _: bool| -> Option<Arc<[u8]>> {
+            panic!("uncached shader must stay in memory")
+        };
+        assert_eq!(s.shed_dxil_if_safe_with(false, can_probe_dxil(true, (0, 0)), &unexpected), None);
+        assert_eq!(s.dxil_bytes_with(false, false, &unexpected).as_deref(), Some(&[1, 2][..]));
+        rebalance(s.translated().unwrap());
+        assert!(can_probe_dxil(true, (1, 0)));
+        assert!(can_probe_dxil(true, (0, 1)));
+        assert!(!can_probe_dxil(false, (1, 1)));
     }
     #[test]
     fn store_dxil_moves_host_dxil_into_sheddable_slot() {
