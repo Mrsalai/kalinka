@@ -78,6 +78,7 @@ const LEFT: u32 = 0x100;
 const RIGHT: u32 = 0x200;
 const LEFT_SHOULDER: u32 = 0x400;
 const RIGHT_SHOULDER: u32 = 0x800;
+const BUMPERS: u32 = LEFT_SHOULDER | RIGHT_SHOULDER;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
@@ -688,6 +689,67 @@ fn joined_input(mode: playstation::Mode, pads: &[Option<PadState>; PADS], hid: O
         (playstation::Mode::Auto, Some(ps)) => merged(&[Some(physical), Some(ps)]),
         (_, Some(ps)) => with_keys(physical, &ps),
     }
+}
+
+/// The current physical-pad yaw request for the title's input-update thread.
+/// Publish zero on every poll outside the remap, including disconnects.
+static AIRCRAFT_BUMPER_YAW: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn aircraft_bumper_yaw() -> [bool; 2] {
+    let buttons = AIRCRAFT_BUMPER_YAW.load(Ordering::Acquire);
+    [buttons & LEFT_SHOULDER != 0, buttons & RIGHT_SHOULDER != 0]
+}
+
+/// Remove only the shoulders being routed to native flight actions. Leaving
+/// A/X/B alone keeps their original actions, including the phone controls.
+/// Hold A first to pass normal bumper actions through (e.g. aircraft fire).
+fn route_aircraft_bumpers(pads: &mut [Option<PadState>; PADS], ps_slots: &[bool; PADS]) -> u32 {
+    let mut yaw = 0;
+    for (pad, &playstation) in pads.iter_mut().zip(ps_slots) {
+        if let Some(pad) = pad.as_mut()
+            && !playstation && pad.buttons & A == 0
+        {
+            yaw |= pad.buttons & BUMPERS;
+            pad.buttons &= !BUMPERS;
+        }
+    }
+    yaw
+}
+
+#[cfg(test)]
+#[test]
+fn aircraft_bumpers_route_without_synthesizing_face_buttons() {
+    let mut pads = [
+        Some(PadState { buttons: LEFT_SHOULDER | B | X, left_x: 0.5, ..PadState::default() }),
+        Some(PadState { buttons: RIGHT_SHOULDER, right_trigger: 0.75, ..PadState::default() }),
+        Some(PadState { buttons: A | RIGHT_SHOULDER, ..PadState::default() }),
+        Some(PadState { buttons: BUMPERS, ..PadState::default() }),
+    ];
+    let original = pads;
+    let ps = [false, false, false, true];
+    assert_eq!(route_aircraft_bumpers(&mut pads, &ps), BUMPERS);
+    assert_eq!(pads[0].unwrap().buttons, B | X);
+    assert_eq!(pads[0].unwrap().left_x, 0.5);
+    assert_eq!(pads[1].unwrap().buttons, 0);
+    assert_eq!(pads[1].unwrap().right_trigger, 0.75);
+    assert_eq!(pads[2..], original[2..]);
+    assert_eq!(route_aircraft_bumpers(&mut pads, &ps), 0);
+}
+
+fn aircraft_bumpers_in_context(pad: PadState, keys: &[KeyState]) -> bool {
+    use crate::{mouselook, native_actions, vehicle::{self, Seat}};
+    pad.buttons & BUMPERS != 0
+        && pad.buttons & DOWN == 0
+        && !f10_open()
+        && !larp_gpu::pipeline::holding_input()
+        && native_actions::aircraft_yaw_bound()
+        && mnk::aircraft_bumper_yaw_requested(keys)
+        && native_actions::our_window_in_front()
+        && mouselook::menu_or_paused().is_none()
+        && !mouselook::radial_wheel_active()
+        && vehicle::seat() == Seat::AircraftPilot
+        && !vehicle::is_cinematic_camera_active()
+        && native_actions::right_stick_context(|| Seat::AircraftPilot) != native_actions::StickContext::Minigame
 }
 
 fn host_activity(pads: &[Option<PadState>; PADS], ps_slots: &[bool; PADS]) -> Option<LastInput> {
@@ -1615,7 +1677,19 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let host_pad = joined_input(mode, &pads, hid_ps_pad);
-        let (pad, keys) = menu_input(host_pad, perf_key(keys));
+        let (mut pad, keys) = menu_input(host_pad, perf_key(keys));
+        // F10 sees the original host pad. Remap selected host slots before
+        // merging mouse/keyboard or a directly connected PlayStation pad.
+        let yaw = if pads.iter().zip(ps_slots).any(|(pad, ps)| {
+            !ps && pad.is_some_and(|pad| pad.buttons & BUMPERS != 0 && pad.buttons & A == 0)
+        }) && aircraft_bumpers_in_context(pad, &keys) {
+            let yaw = route_aircraft_bumpers(&mut pads, &ps_slots);
+            pad = joined_input(mode, &pads, hid_ps_pad);
+            yaw
+        } else {
+            0
+        };
+        AIRCRAFT_BUMPER_YAW.store(yaw, Ordering::Release);
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);
