@@ -157,6 +157,8 @@ Leaving the optional roll/fire bindings unassigned preserves the shared roll axi
 
 - **Live hotkeys:** `F5` Force On-Foot toggle · `F6` cursor lock/unlock · `F7` First-Person View · `F8` cycle vehicle camera auto-center (`auto` 1.5 s / `off` / `on`) · `[` / `]` live AimSensitivity · `F9` performance HUD · `F10` settings & live Controls · `Alt+Enter` borderless fullscreen toggle.
 
+**Xbox-compatible aircraft yaw** — Enable **Aircraft bumper yaw** in **F10 → Controls** or **Keybinds → Vehicles & Aircraft** in the launcher. It defaults to off and saves as `AircraftBumperYaw = 1` in `bindings.ini`. With **Native PC Actions** enabled and both native yaw routes available on supported build 1.0.2.1, **LB** and **RB** turn the nose left and right while piloting. Hold **A** before pressing a bumper to use its original action, including **RB** weapon fire where available. X/B keep their original game actions, including B for phone cancel. The option yields to Quick Navigation and menus, and stock bumper behavior applies in other seats and when the native paths are unavailable.
+
 ### Post-Processing & Screen Effects
 
 In **Settings → Graphics → Post-Processing & Screen Effects** (also in `settings.ini` and the in-game `F10` menu), you can toggle:
