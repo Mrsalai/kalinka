@@ -776,11 +776,13 @@ impl Store {
             self.force_reset |= force_reset;
         }
         let next_key = self.config.build_key();
-        if next_key != self.applied_build || force_rebuild {
+        if force_rebuild {
+            // One rebuild at once, with the current values; nothing is left for the debounce.
+            self.applied_build = next_key;
+            self.pending_rebuild_at = None;
+            self.force_rebuild = true;
+        } else if next_key != self.applied_build {
             self.pending_rebuild_at = Some(now + REBUILD_DEBOUNCE);
-            if force_rebuild {
-                self.force_rebuild = true;
-            }
         }
         ENABLED_FAST.store(self.config.enabled, Ordering::Relaxed);
     }
@@ -1316,5 +1318,25 @@ mod tests {
         assert_eq!(s.applied_build.preset, Preset::A);
         assert_eq!(s.applied_build.passes, 2);
         assert_eq!(s.applied_build.intensity_q, 1250);
+    }
+
+    #[test]
+    fn force_rebuild_makes_the_feature_once_with_the_current_values() {
+        let mut s = Store::new();
+        let t0 = Instant::now();
+        let before = s.config.clone();
+        s.config.intensity = 1.25;
+        s.record_diff(&before, t0, true, false);
+        assert!(s.force_rebuild);
+        assert!(
+            s.pending_rebuild_at.is_none(),
+            "no second, debounced rebuild"
+        );
+        assert_eq!(s.applied_build.intensity_q, 1250);
+        s.poll(t0 + REBUILD_DEBOUNCE);
+        assert_eq!(
+            s.rebuild_epoch, 0,
+            "only taking force_rebuild moves the epoch"
+        );
     }
 }
