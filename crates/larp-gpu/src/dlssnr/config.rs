@@ -305,16 +305,16 @@ impl Default for Config {
 
 /// Fields whose change requires rebuilding the NGX feature handle.
 ///
-/// In `nvngx_dlssnr.dll` `310.9.16`, the model latches its tuning parameters
-/// (`Style`, `Intensity`, `LocalToneStrength`, `LocalStructureStrength`,
-/// `SkinStructureStrength`, `UseAutoMask`) at `CreateFeature(18)` time; values
-/// written only at `EvaluateFeature` are ignored by the `310.9.16` runtime.
+/// `nvngx_dlssnr.dll` `310.9.16` reads `Style` and `LocalToneStrength` at each
+/// `EvaluateFeature`, so those two are not here: a change takes effect on the
+/// next frame (with the one-frame reset of [`Config::eval_changed`]). The other
+/// tuning parameters (`Intensity`, `LocalStructureStrength`,
+/// `SkinStructureStrength`, `UseAutoMask`) are still treated as latched at
+/// `CreateFeature(18)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BuildKey {
     pub preset: Preset,
-    pub style: Style,
     pub intensity_q: u16,
-    pub local_tone_q: u16,
     pub local_structure_q: u16,
     pub auto_mask: bool,
     pub skin_structure_q: i16,
@@ -352,9 +352,7 @@ impl Config {
     pub(crate) fn build_key(&self) -> BuildKey {
         BuildKey {
             preset: self.preset,
-            style: self.style,
             intensity_q: quantize_u16(self.intensity),
-            local_tone_q: quantize_u16(self.local_tone),
             local_structure_q: quantize_u16(self.local_structure),
             auto_mask: self.auto_mask,
             skin_structure_q: quantize_skin(self.skin_structure),
@@ -679,7 +677,7 @@ pub(crate) const INI_TEMPLATE: &str = "\
 # passes = 1                 # 1 | 2
 # color_format = fp16        # fp16 | rgba8
 
-# Appearance (model tuning rebuilds after a 250ms debounce)
+# Appearance (style and local_tone apply on the next frame; the rest rebuild after a 250ms debounce)
 # style = natural            # default | natural | cinematic
 # intensity = 1.00           # 0.00..2.00
 # local_tone = 0.00          # 0.00..2.00
@@ -1022,10 +1020,10 @@ mod tests {
     fn a_latched_change_asks_for_a_rebuild_and_a_blend_change_does_not() {
         let mut store = Store::new();
         let t0 = Instant::now();
-        store.update(t0, |c| c.local_tone = 0.2);
+        store.update(t0, |c| c.intensity = 1.25);
         assert!(
             store.pending_rebuild_at.is_some(),
-            "local tone latches at CreateFeature: rebuild"
+            "intensity is treated as latched at CreateFeature: rebuild"
         );
         store.poll(t0 + REBUILD_DEBOUNCE);
         assert_eq!(
@@ -1041,6 +1039,25 @@ mod tests {
         );
         assert_eq!(store.rebuild_epoch, epoch);
         assert!((store.snapshot().mix_amount - 0.85).abs() < 1e-6);
+    }
+
+    #[test]
+    fn style_and_local_tone_reset_without_a_rebuild() {
+        let mut store = Store::new();
+        let t0 = Instant::now();
+        for change in [
+            (|c: &mut Config| c.style = Style::Default) as fn(&mut Config),
+            |c| c.local_tone = 1.0,
+        ] {
+            let eval = store.eval_epoch;
+            store.update(t0, change);
+            assert_eq!(store.eval_epoch, eval.wrapping_add(1), "a one-frame reset");
+            assert!(
+                store.pending_rebuild_at.is_none(),
+                "read at evaluate: no rebuild"
+            );
+            assert_eq!(store.applied_build, store.snapshot().build_key());
+        }
     }
 
     #[test]

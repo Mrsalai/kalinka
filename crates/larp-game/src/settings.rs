@@ -610,7 +610,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "dlss_nr_style",
         page: Page::Picture,
         label: "DLSS 5 style",
-        about: "The look: standard (the model's default), natural (nearest the game's own colours) or cinematic. A change rebuilds DLSS 5.",
+        about: "The look: standard (the model's default), natural (nearest the game's own colours) or cinematic.",
         target: Target::DlssNr(DlssNr::Style),
         choices: &[c("standard", 0.0), c("natural", 1.0), c("cinematic", 2.0)],
         when: When::Now,
