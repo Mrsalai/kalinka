@@ -8022,11 +8022,9 @@ impl State {
             None => None,
         };
         let single_dispatch = kind == DISPATCH && max == 1 && count.is_none();
-        let arguments = if single_dispatch && stride == 12 && argument_buffer.0 == water_resolve::HALF_RECORD {
-            water_resolve::full_record(self, p, arguments, argument_buffer.1, args.span()).unwrap_or(arguments)
-        } else {
-            arguments
-        };
+        let arguments = water_resolve::select_record(single_dispatch, stride, argument_buffer, arguments, |addr, size| {
+            water_resolve::full_record(self, p, addr, size, args.span())
+        });
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:

@@ -6,7 +6,23 @@
 use super::{HostPipeline, ResourceType, Root, RootType, State, View};
 use windows::Win32::Graphics::Direct3D12::*;
 
-pub(super) const HALF_RECORD: u64 = 64;
+const HALF_RECORD: u64 = 64;
+
+/// Only consult the pipeline and bound views for a candidate water dispatch.
+#[inline]
+pub(super) fn select_record(
+    single_dispatch: bool,
+    stride: u32,
+    (offset, size): (u64, u64),
+    address: u64,
+    full: impl FnOnce(u64, u64) -> Option<u64>,
+) -> u64 {
+    if single_dispatch && stride == 12 && offset == HALF_RECORD {
+        full(address, size).unwrap_or(address)
+    } else {
+        address
+    }
+}
 
 /// Called only for a single 12-byte dispatch at +64 in the title buffer.
 pub(super) fn full_record(
@@ -127,6 +143,20 @@ mod tests {
         };
         d.SampleDesc.Count = 1;
         d
+    }
+
+    #[test]
+    fn only_a_matching_single_dispatch_can_redirect_the_argument_record() {
+        for (single, stride, offset) in [(false, 12, 64), (true, 16, 64), (true, 12, 0), (true, 12, 60)] {
+            let at = 1024 + offset;
+            assert_eq!(select_record(single, stride, (offset, 76), at, |_, _| unreachable!()), at);
+        }
+        let resolve = |size| {
+            select_record(true, 12, (64, size), 1088, |addr, len| checked_record(addr, len, (1024, 76)))
+        };
+        assert_eq!(resolve(76), 1024);
+        assert_eq!(resolve(75), 1088);
+        assert_eq!(select_record(true, 12, (64, 76), 1088, |_, _| None), 1088);
     }
 
     #[test]

@@ -393,9 +393,11 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // and mask free space for the coordinate shift in s96 without moving the code
     // that follows. Half resolution keeps one group per tile and doubles each
     // coordinate. Full resolution uses all four groups and the texel's own pixel.
+    // In this exact unpatched program the highest scalar operand, including
+    // register ranges, is s95. No relative scalar access can alias s96.
     Code {
-        len: 78528,
-        fnv: 0x50dd_1599_dd20_8467,
+        len: WATER_CODE.0,
+        fnv: WATER_CODE.1,
         from: 0x88,
         to: 0xe0,
         every_host: true,
@@ -409,8 +411,8 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         ],
     },
     Code {
-        len: 78528,
-        fnv: 0x50dd_1599_dd20_8467,
+        len: WATER_CODE.0,
+        fnv: WATER_CODE.1,
         from: 0x1d0,
         to: 0x1d8,
         every_host: true,
