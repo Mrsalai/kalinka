@@ -52,6 +52,10 @@ First-person FOV requires the supported 1.0.2.1 game executable. Open **Settings
 
 Use a portable ZIP that includes the `linux` directory. Follow the [Linux guide](linux/README.md) to set up Proton with umu or a configured Wine prefix with vkd3d-proton. If you need the verified compiler, run `bash linux/setup.sh --install-compiler`. Then run `bash linux/setup.sh --check` and `bash linux/run.sh --config`. This launches the command-line runtime. Full gameplay testing is still needed.
 
+On **Play**, **Warm cache** replays the pipeline lists from your earlier runs. **Check and repair** verifies the lists and the compiled blobs. Close the game before using either action. The launcher shows separate counts because one game pipeline can produce several host variants and different game pipelines can share a blob. After a driver change, warm the cache again. If the drive reports a seek penalty, you can choose an SSD under **Settings → Game & Paths**.
+
+Use **F10 → Discord** to switch Rich Presence on or off. The activity shows the game and elapsed time. **View + Menu** or **LB + RB + View** toggles F10 on a controller. **F12** or **View + right stick click** saves a PNG in the screenshots folder. HDR10 frames are tone-mapped to sRGB.
+
 ### Command line
 
 Open PowerShell in the extracted folder. This example downloads the Direct3D runtime, DLSS, Streamline, MFG-Unlocker (for RTX 20/30/40 DLSS Frame Generation), FidelityFX, and SDL3. Use `-Components D3D12` for the Direct3D runtime alone. The downloader verifies pinned SHA-256 digests and saves upstream license terms beside them.
@@ -200,7 +204,28 @@ To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before l
 
 Choose **Settings → Advanced → Shader preparation**. **Full** is the launcher default. **Balanced** prepares compute shaders and graphics shaders used in previous draws. **Fast** translates shaders without preparing pipelines. On the command line, use `--prepare-mode full`, `--prepare-mode balanced` or `--prepare-mode fast`. The CLI defaults to Fast. The existing `--pipelines` flag selects Full and cannot be combined with `--prepare-mode`.
 
+### Pipeline cache
+
+Run these commands from the folder containing `vodka.exe`. Use the same `LARP_CACHE_DIR`, `LARP_DATA_DIR` and `LARP_SHADER_REPLACE` paths as you use for the game.
+
+```powershell
+.\vodka.exe cache status --json
+.\vodka.exe cache prepare
+.\vodka.exe warm --processes 4 --threads 2
+.\vodka.exe cache check
+```
+
+On native Windows, the first launch or warm imports the old blobs into an append-only pack per adapter and driver. Allow enough free space for a second copy during migration. Only verified entries are retired. The preparation command runs the import without compiling pipelines. Wine and PIX keep the loose-file backend. Cache check backs up damaged lists and packs under `pipelines/repair-backups` before replacing them. A badly damaged directory may leave some entries unrecoverable. Run warm again to replace missing blobs.
+
+Warm starts with compute pipelines, then favors early and frequently used graphics pipelines from the previous session. The process count is an upper bound. Each worker needs roughly 4 GiB of available memory and commit headroom at startup. With **Lazy Pipeline Compilation**, a low-priority worker uses idle menu time for deferred graphics pipelines. Set `LARP_MENU_WARM=0` to opt out.
+
+For personal builds, `scripts/build-release.ps1 -PipelineListsDir <path>` accepts your own `created-pipelines.bin`, `created-shaders.bin` and `quad-pipelines.txt`. The result stays under `dist/personal`. The shader list contains game bytecode. Keep these files and personal packages private. Ordinary releases include no lists.
+
+The experimental mesh fallback translates direct mesh draws to compute and vertex work when the GPU lacks native mesh support. Indirect mesh dispatches are skipped and counted. To compare on a supported GPU, set `LARP_MESH_EMULATE=1` for one run. This does not establish support for additional GPUs. To investigate an upload regression, compare with `LARP_GPU_UPLOAD=0`. Remove the variable to restore capability and memory-budget checks.
+
 ## Diagnosing long frames
+
+For a local profile, build with `cargo build --profile tracy -p larp --features tracy`, set `LARP_CARD_TIMES=1` and start that binary with the usual runtimes. In another PowerShell window run `./scripts/capture-profile.ps1 -TracyDir <Tracy-0.14.1-folder> -LauncherLog <log-path> -Label city -Seconds 45`. Switch back to the game within five seconds. The report includes CPU and GPU zone timings and ranks shader work when the log contains card timings. Compare the same scene, settings and warmed cache. Timings on overlapping queues cannot be added together.
 
 For a repeatable GPU crash, enable **Settings → Advanced → GPU crash details** before launching again. This adds diagnostic overhead. Turn it off after collecting the log. Command-line users can set `LARP_D3D12_DRED=hw` for hardware breadcrumbs on supported devices.
 
