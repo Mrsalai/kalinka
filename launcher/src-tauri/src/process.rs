@@ -1251,37 +1251,6 @@ mod tests {
     }
 
     #[test]
-    fn gentle_rumble_requires_the_option_and_ps5_curve_but_not_usb_haptics() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        fs::create_dir_all(root.join("shader-replace")).unwrap();
-        fs::write(root.join(GAME_EXE), b"exe").unwrap();
-        let mut config = Config {
-            paths: config::Paths {
-                game_dir: root.to_owned(),
-                larp_exe: root.join("vodka.exe"),
-                data_dir: root.join("data"),
-                cache_dir: root.join("cache"),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        for (triggers, gentle, haptics, enabled) in [
-            (true, false, true, false),
-            (false, true, true, false),
-            (true, true, false, true),
-            (true, true, true, true),
-        ] {
-            config.launch.ds_triggers = triggers;
-            config.launch.ds_gentle_rumble = gentle;
-            config.launch.ds_haptics = haptics;
-            let child = prepare_command(&config, root, Kind::Play).unwrap();
-            let value = child.get_envs().find(|(key, _)| *key == "LARP_DS_GENTLE_RUMBLE");
-            assert_eq!(value.and_then(|(_, v)| v), enabled.then(|| std::ffi::OsStr::new("1")));
-        }
-    }
-
-    #[test]
     fn play_falls_back_only_for_missing_saved_bindings() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -1320,6 +1289,37 @@ mod tests {
         config.paths.bindings = game.join(GAME_EXE);
         let err = prepare_command(&config, root, Kind::Play).unwrap_err();
         assert!(format!("{err:#}").contains("Key bindings file"));
+    }
+
+    #[test]
+    fn gentle_rumble_requires_the_option_and_ps5_curve_but_not_usb_haptics() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: root.to_owned(),
+                larp_exe: root.join("vodka.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (triggers, gentle, haptics, enabled) in [
+            (true, false, true, false),
+            (false, true, true, false),
+            (true, true, false, true),
+            (true, true, true, true),
+        ] {
+            config.launch.ds_triggers = triggers;
+            config.launch.ds_gentle_rumble = gentle;
+            config.launch.ds_haptics = haptics;
+            let child = prepare_command(&config, root, Kind::Play).unwrap();
+            let value = child.get_envs().find(|(key, _)| *key == "LARP_DS_GENTLE_RUMBLE");
+            assert_eq!(value.and_then(|(_, v)| v), enabled.then(|| std::ffi::OsStr::new("1")));
+        }
     }
 
     #[test]

@@ -433,7 +433,7 @@ export const graphicsTabFields: string[] = [
 ]
 
 /** DualSense options shown on the Controls page. */
-export const dualsenseFields: string[] = ['dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsGentleRumble', 'dsHaptics']
+export const dualsenseFields: string[] = ['dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
 
 /** Post-processing & screen effect toggles shown under Graphics. */
 export const postfxFields: string[] = [
