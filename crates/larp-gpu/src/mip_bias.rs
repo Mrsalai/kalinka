@@ -19,14 +19,15 @@
 //! magnification, not anisotropic).
 //!
 //! Timing: `auto` and `auto-soft` read the active render/display ratio at the
-//! moment `host::make` builds the sampler (`dlss::resetting` / `dlss::dispatch`
-//! populate the ratio). Samplers created before the first upscaler reset or
-//! dispatch receive offset `0.0` until recreated; static samplers in root
+//! moment the host builds the sampler. DLSS and, for auto-soft, FSR/XeSS
+//! can publish a provisional ratio before the first reset. Target sizing
+//! and dispatch refine it. Samplers created before a ratio is known
+//! receive offset `0.0` until recreated. Static samplers in root
 //! signatures are not touched. One INFO line logs the mode; once, after 30 s
 //! or 256 samplers, a second logs the histogram of incoming title biases and
 //! changed/kept counts, after which the enabled path is lock-free.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -41,9 +42,10 @@ const SUMMARY_AFTER: Duration = Duration::from_secs(30);
 /// The most an offset can be (the D3D12 range's size).
 const MAX_OFFSET: f32 = 16.0;
 
-/// The scene's width over the display's width while DLSS/FSR is active, as f32
-/// bits (`0`: upscaler off or unknown). Updated by `crate::dlss` via [`set_scale`].
-static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
+/// Render/display ratio in the low word, corresponding bias in the high
+/// word. Read them together even during a live resolution change. Zero
+/// means no active ratio, in which case a numeric offset still applies.
+static SCALE: AtomicU64 = AtomicU64::new(0);
 /// Set once the one-time histogram summary has been logged so steady-state
 /// sampler creation never touches the stats mutex.
 static SUMMARISED: AtomicBool = AtomicBool::new(false);
@@ -72,7 +74,7 @@ pub(crate) fn parse(value: &str) -> Mode {
 }
 
 /// The mode configured by `LARP_MIP_BIAS` at startup.
-fn mode() -> Mode {
+pub(crate) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
 }
@@ -82,12 +84,31 @@ fn mode() -> Mode {
 /// upscaler is active, or `None` when off.
 pub(crate) fn set_scale(ratio: Option<f32>) {
     let bits = ratio.filter(|r| r.is_finite() && *r > 0.0).map_or(0, f32::to_bits);
-    RENDER_RATIO.store(bits, Relaxed);
+    // Dispatch repeats this every frame. Only compute log2 on a change,
+    // never on the descriptor creation path.
+    if SCALE.load(Relaxed) as u32 != bits {
+        SCALE.store(pack_scale(mode(), bits), Relaxed);
+    }
 }
 
+fn pack_scale(mode: Mode, bits: u32) -> u64 {
+    if bits == 0 {
+        return 0;
+    }
+    let bias = offset(mode, Some(f32::from_bits(bits)));
+    u64::from(bits) | (u64::from(bias.to_bits()) << 32)
+}
+
+fn unpack_scale(mode: Mode, word: u64) -> (Option<f32>, f32) {
+    if word == 0 {
+        return (None, offset(mode, None));
+    }
+    (Some(f32::from_bits(word as u32)), f32::from_bits((word >> 32) as u32))
+}
+
+#[cfg(test)]
 fn render_ratio() -> Option<f32> {
-    let bits = RENDER_RATIO.load(Relaxed);
-    (bits != 0).then(|| f32::from_bits(bits))
+    unpack_scale(mode(), SCALE.load(Relaxed)).0
 }
 
 fn describe(mode: Mode) -> String {
@@ -221,8 +242,8 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
     if mode == Mode::Off {
         return desc;
     }
-    let ratio = render_ratio();
-    let (out, verdict) = apply(desc, offset(mode, ratio));
+    let (ratio, bias) = unpack_scale(mode, SCALE.load(Relaxed));
+    let (out, verdict) = apply(desc, bias);
     if SUMMARISED.load(Relaxed) {
         return out;
     }
@@ -233,7 +254,7 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
         tracing::info!(
             "LARP_MIP_BIAS: {}; offset now {:+.3} (render/display {})",
             describe(mode),
-            offset(mode, ratio),
+            bias,
             ratio.map_or("n/a, upscaler off".to_string(), |r| format!("{r:.3}"))
         );
     }
@@ -390,6 +411,17 @@ mod tests {
         assert_eq!(s.buckets, [1, 1, 0, 3, 1, 0, 1]);
         assert_eq!((s.total, s.changed, s.same, s.kept), (7, 2, 1, [1, 1, 1, 1]));
         assert!(s.summary().contains("7 samplers"));
+    }
+
+    #[test]
+    fn cached_bias_keeps_ratio_and_offset_together_including_manual_before_dispatch() {
+        for mode in [Mode::AutoSoft, Mode::Auto, Mode::Off, Mode::Offset(-0.25)] {
+            assert_eq!(unpack_scale(mode, 0), (None, offset(mode, None)));
+            for ratio in [1712.0f32 / 2560.0, 0.5, 1.0] {
+                let word = pack_scale(mode, ratio.to_bits());
+                assert_eq!(unpack_scale(mode, word), (Some(ratio), offset(mode, Some(ratio))));
+            }
+        }
     }
 
     #[test]
