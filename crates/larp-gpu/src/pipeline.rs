@@ -802,19 +802,24 @@ fn first_title_bind(bound: &AtomicBool) -> bool {
     !bound.load(Ordering::Relaxed) && !bound.swap(true, Ordering::Relaxed)
 }
 
-#[test]
-fn concurrent_title_binds_report_once_and_stay_bound() {
-    let bound = AtomicBool::new(false);
-    let start = std::sync::Barrier::new(4);
-    std::thread::scope(|scope| {
-        let threads = std::array::from_fn::<_, 4, _>(|_| scope.spawn(|| {
-            start.wait();
-            first_title_bind(&bound)
-        }));
-        let won = threads.map(|t| t.join().unwrap());
-        assert_eq!(won.into_iter().filter(|v| *v).count(), 1);
-    });
-    assert!(!first_title_bind(&bound));
+#[cfg(test)]
+mod title_bind_tests {
+    use super::{AtomicBool, first_title_bind};
+
+    #[test]
+    fn concurrent_title_binds_report_once_and_stay_bound() {
+        let bound = AtomicBool::new(false);
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let threads = std::array::from_fn::<_, 4, _>(|_| scope.spawn(|| {
+                start.wait();
+                first_title_bind(&bound)
+            }));
+            let won = threads.map(|t| t.join().unwrap());
+            assert_eq!(won.into_iter().filter(|v| *v).count(), 1);
+        });
+        assert!(!first_title_bind(&bound));
+    }
 }
 
 /// List method: logs each pipeline's shaders the first time a list binds
