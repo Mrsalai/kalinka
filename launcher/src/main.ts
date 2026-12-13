@@ -16,6 +16,7 @@ import {
   advancedGroups,
   advancedOverrideFields,
   autoCenterOptions,
+  autoEquivalent,
   automaticSwitchOptions,
   titleSwitchOff,
   friendlyDescriptions,
@@ -41,7 +42,7 @@ import {
   type LaunchFieldMeta,
   type SegmentedOption,
 } from './controls'
-import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, t } from './i18n'
+import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from './i18n'
 import {
   applyThemeToDocument,
   buildThemeForPreset,
@@ -942,6 +943,12 @@ function renderSegmentedHtml(
     options = options.filter(option => option.value !== 'dlss')
     if (current === 'dlss') current = 'default'
   }
+  const auto = autoEquivalent(key, hardware?.gpu ?? null, vendor(hardware))
+  if (auto) {
+    options = options.map(option => option.value === 'default' && option.label === 'Auto'
+      ? { ...option, label: t('Auto ({0})', t(auto)) }
+      : option)
+  }
   return renderChoices(kind, key, label ?? key, current, options, disabled)
 }
 
@@ -981,6 +988,11 @@ function formatSliderReadout(
     max: 30,
     pct: (clamped / 30) * 100,
   }
+}
+
+function systemDefaultLabel(): string {
+  const locale = systemLocale(boot.systemLanguage ? [boot.systemLanguage] : navigator.languages)
+  return `${t('System Default')} (${LAUNCHER_LANGUAGES.find(([code]) => code === locale)?.[1] ?? locale})`
 }
 
 function defaultResolutionLabel(): string {
@@ -1032,7 +1044,8 @@ function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const { console: profile, resolution } = config.launch
   const backend = settingValue('upscaler')
   const opts = ['default', ...choices].map(mode => {
-    const label = mode === 'default' ? t('Auto') : formatChoiceLabel(mode)
+    const label = mode !== 'default' ? formatChoiceLabel(mode)
+      : def?.defaultDetail ? t('Auto ({0})', formatChoiceLabel(def.defaultDetail)) : t('Auto')
     const size = renderDimensions(profile, resolution, mode, backend, isNvidiaGpu())
     return [mode, size ? `${label} · \u2066${size}\u2069` : label]
   })
@@ -2022,7 +2035,7 @@ function renderAppearanceSection(): string {
   const langSelectHtml = `
     <div class="select-wrap">
       <select id="launcher-language" class="select-native" data-launcher-language="1">
-        ${LAUNCHER_LANGUAGES.map(([code, label]) => `<option value="${esc(code)}"${currentLang === code ? ' selected' : ''}>${esc(code === 'auto' ? t(label) : label)}</option>`).join('')}
+        ${LAUNCHER_LANGUAGES.map(([code, label]) => `<option value="${esc(code)}"${currentLang === code ? ' selected' : ''}>${esc(code === 'auto' ? systemDefaultLabel() : label)}</option>`).join('')}
       </select>
       <span class="select-chevron">${icons.chevron}</span>
     </div>`
