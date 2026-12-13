@@ -1,0 +1,12 @@
+&[
+    entry!("0a2ea81ca59d6510"),
+    entry!("0a2ea81ca59d6510.pair"),
+    entry!("0a2ea81ca59d6510.pair.shared"),
+    entry!("18bbb989c875c8fb"),
+    entry!("29f7805ffefc2e63"),
+    entry!("674e860f9713b8ce"),
+    entry!("dbbc6ccc56963935"),
+    entry!("fd08d25a8c755b78"),
+    entry!("792314eae4f7da77"),
+    entry!("b7a81f5b96f4ca93"),
+]

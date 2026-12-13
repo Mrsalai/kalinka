@@ -101,6 +101,16 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
 
+mod drain;
+
+#[derive(Default)]
+pub(crate) struct DrainStats {
+    pub(crate) wait_us: u64,
+    pub(crate) read_us: u64,
+    pub(crate) reads: u64,
+    pub(crate) busy: u64,
+}
+
 const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
 /// bytes are read and detiled at the drain instead.
@@ -1135,17 +1145,36 @@ impl Late {
 /// other reader (a drain then waits for it) or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
 /// texture thread leaves an upload over the upload bound to the drain.
-fn read_late(late: &Late, by_drain: bool) {
+fn read_late(late: &Late, by_drain: bool, wait: bool, mut stats: Option<&mut DrainStats>) -> bool {
     {
         let mut state = late.state();
-        while by_drain && matches!(*state, Bytes::Reading) {
-            state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, Bytes::Reading) {
+            if !wait {
+                return false;
+            }
+            let at = stats.as_ref().map(|_| std::time::Instant::now());
+            while matches!(*state, Bytes::Reading) {
+                state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if let (Some(s), Some(at)) = (&mut stats, at) {
+                s.wait_us += at.elapsed().as_micros() as u64;
+            }
         }
         if !matches!(*state, Bytes::Waiting) {
-            return;
+            return true;
         }
         *state = Bytes::Reading;
     }
+    let at = stats.as_ref().map(|_| std::time::Instant::now());
+    read_claimed(late, by_drain);
+    if let (Some(s), Some(at)) = (stats, at) {
+        s.reads += 1;
+        s.read_us += at.elapsed().as_micros() as u64;
+    }
+    true
+}
+
+fn read_claimed(late: &Late, by_drain: bool) {
     let _zone = larp_tracy::zone!("texture events: detile");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
@@ -1253,7 +1282,7 @@ fn send_late(late: &Arc<Late>) {
         let work = move || {
             crate::host::frame_thread();
             for late in receive {
-                read_late(&late, false);
+                read_late(&late, false, false, None);
             }
         };
         match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
@@ -2772,7 +2801,7 @@ pub(crate) fn due() -> Vec<u64> {
 /// Slots that show a texture whose memory the title released: the
 /// submission whose lists were the last sent when the drain heard of it,
 /// the frame then, the slot and the texture.
-static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
+static LINGER: Mutex<drain::Lingers<Arc<Hosted>>> = Mutex::new(drain::Lingers::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
 
 /// Frames a slot keeps a released texture: the title's own wait between a
@@ -2789,10 +2818,15 @@ const LINGER_FRAMES: u64 = 2;
 /// held on it until its copy runs before every reader), or else until
 /// submission `number` and every one before it have finished and
 /// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
-pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
-    add(LINGER_BEGUN, 1);
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((number, crate::frame::current(), handle, hosted));
-    LINGERING.fetch_add(1, Relaxed);
+pub(crate) fn linger(slots: Vec<(u64, Arc<Hosted>)>, number: u64) {
+    if slots.is_empty() { return; }
+    let count = slots.len() as u64;
+    add(LINGER_BEGUN, count);
+    let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
+    for (handle, hosted) in slots {
+        all.push(number, crate::frame::current(), handle, hosted);
+    }
+    LINGERING.fetch_add(count, Relaxed);
 }
 
 /// The slots of [`linger`] whose time is over (`finished`: the last
@@ -2807,28 +2841,20 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         return Vec::new();
     }
     let frame = crate::frame::current();
-    let holding = (HOLDING.load(Relaxed) > 0).then(held);
-    let mut over = Vec::new();
-    {
-        let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
-        // A freed slot held on it stays until its hold ends ([`freed_held`]).
-        let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
-        let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
-        let mut i = 0;
-        while i < all.len() {
-            let (number, since, handle, _) = &all[i];
-            if *number <= finished
-                && since + LINGER_FRAMES <= frame
-                && !holding.as_ref().is_some_and(|h| h.contains_key(handle))
-                && !freed_held(handle)
-            {
-                let (_, _, handle, hosted) = all.swap_remove(i);
-                over.push((handle, hosted));
-            } else {
-                i += 1;
-            }
-        }
+    // Only the serialized submitter adds entries. Release this guard
+    // before acquiring held -> LINGER -> freed in the original order.
+    if !LINGER.lock().unwrap_or_else(|e| e.into_inner()).may_expire(finished, frame, LINGER_FRAMES) {
+        return Vec::new();
     }
+    let holding = (HOLDING.load(Relaxed) > 0).then(held);
+    let mut over = {
+        let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
+        let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
+        all.expire(finished, frame, LINGER_FRAMES, |h| {
+            holding.as_ref().is_some_and(|m| m.contains_key(h))
+                || freed_holding.as_ref().is_some_and(|m| m.contains_key(h))
+        })
+    };
     drop(holding);
     if over.is_empty() {
         return over;
@@ -4289,7 +4315,7 @@ pub(crate) struct Drained {
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
-pub(crate) fn take() -> Option<Drained> {
+pub(crate) fn take(mut stats: Option<&mut DrainStats>) -> Option<Drained> {
     let _zone = larp_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
     {
@@ -4332,9 +4358,13 @@ pub(crate) fn take() -> Option<Drained> {
         match taken {
             Ok(taken) => break taken?,
             Err(unread) => {
-                for late in &unread {
-                    read_late(late, true);
-                }
+                drain::assist(&unread, |a, b| {
+                    a.address == b.address || Arc::ptr_eq(&a.hosted, &b.hosted)
+                }, |late, wait| {
+                    let done = read_late(late, true, wait, stats.as_deref_mut());
+                    if !done && let Some(s) = &mut stats { s.busy += 1; }
+                    done
+                });
             }
         }
     };

@@ -18,6 +18,12 @@ pub(super) fn gather(
                 0
             }
             b'r' => read(slot, k as usize)?,
+            b'u' if !packed => read(slot, k as usize)?.min(999999),
+            b'u' | b'p' if packed => {
+                // Preserve the original value until packed view shifts are installed.
+                expand = true;
+                read(slot, k as usize)?
+            }
             b's' | b'n' if !packed => {
                 end += if mode == b's' { 2 } else { 1 };
                 expand = true;
@@ -51,6 +57,12 @@ pub(super) fn gather(
             b'r' => {
                 to -= 1;
                 out[to] = w;
+            }
+            b'u' | b'p' => {
+                // Plain unsigned descriptor clamps do not interpret bit 31 as a tag.
+                to -= 1;
+                let value = if mode == b'p' { w & 0xcfff_ffff } else { w };
+                out[to] = value.min(999999);
             }
             b's' | b'n' => {
                 // Non-packed MS. The t253 table may change after recording.
@@ -88,6 +100,80 @@ pub(super) fn gather(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compute_clamp_matches_dxil_across_full_payload() {
+        let mut out = [0; 128];
+        let modes =
+            std::array::from_fn::<_, 128, _>(|i| (4, i as u32, [b'p', b'u', b'r', b'-'][i % 4]));
+        let mut seed = 43u32;
+        for _ in 0..1024 {
+            let mut input = [0; 128];
+            for (i, word) in input.iter_mut().enumerate() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *word = match i / 4 % 4 {
+                    0 => seed,
+                    1 => seed % 1_000_001,
+                    2 => 999_998 + seed % 4,
+                    _ => seed % 1_000_001 | ((seed & 3) << 28),
+                };
+            }
+            assert_eq!(
+                gather(&mut out, &modes, true, |_, i| Some(input[i]), |_| {}),
+                Some(128)
+            );
+            for (i, (&x, &y)) in input.iter().zip(&out).enumerate() {
+                let expected = match i % 4 {
+                    0 => (x & !(3 << 28)).min(999999),
+                    1 => x.min(999999),
+                    2 => x,
+                    _ => 0,
+                };
+                assert_eq!(y, expected);
+            }
+        }
+    }
+    #[test]
+    fn compute_clamp_preserves_pack_order_and_tag_semantics() {
+        let mut out = [0; 8];
+        let plain = [(4, 0, b'u'), (4, 1, b'u')];
+        let packed = [(4, 0, b'u'), (5, 1, b'p'), (5, 2, b'z'), (5, 3, b'p')];
+        let values = [0x8000_0000, 0x3000_0001, 0xffff_ffff, 999999];
+        assert_eq!(
+            gather(
+                &mut out,
+                &plain,
+                false,
+                |_, i| Some(values[i]),
+                |_| panic!()
+            ),
+            Some(2)
+        );
+        assert_eq!(&out[..2], &[999999, 999999]);
+        assert_eq!(
+            gather(
+                &mut out,
+                &packed,
+                false,
+                |_, i| Some(values[i]),
+                |_| panic!()
+            ),
+            None
+        );
+        assert_eq!(
+            gather(
+                &mut out,
+                &packed,
+                true,
+                |_, i| Some(values[i]),
+                |words| {
+                    assert_eq!(words, values);
+                    words[3] = 0x1000_0002;
+                }
+            ),
+            Some(5)
+        );
+        assert_eq!(&out[..5], &[999999, 1, 606783, 0xffff_fff0, 2]);
+    }
     #[test]
     fn mixed_modes_and_offsets() {
         let mut out = [u32::MAX; 64];

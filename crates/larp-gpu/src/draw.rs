@@ -8563,13 +8563,18 @@ impl State {
             // Read only its named words from the final CPU lists (including
             // substitutions), never from the mapped upload. The own-list
             // GPU cache is disabled above because it cannot supply those words.
-            let n = payload.gather(c, plan.packed_tables, |slot, k| {
-                let p = starts.iter().find(|p| p.slot == slot)?;
-                if k >= p.len { return None; }
-                match p.source {
-                    Source::Table(at) => self.built_ref(compute, at).words.get(k).copied(),
-                    Source::Own(start) => words.get(start.checked_add(k)?).copied(),
-                }
+            // Resolve each distinct table once per stage. The dense indices
+            // are fixed at PSO creation, but the selected slices are live.
+            let mut rows: [&[u32]; 8] = [&[]; 8];
+            for (dst, slot) in rows.iter_mut().zip(&c.slots) {
+                let p = starts.iter().find(|p| p.slot == *slot)?;
+                *dst = match p.source {
+                    Source::Table(at) => self.built_ref(compute, at).words.get(..p.len)?,
+                    Source::Own(start) => words.get(start..start.checked_add(p.len)?)?,
+                };
+            }
+            let n = payload.gather(c, plan.packed_tables, |i, k| {
+                rows.get(i as usize)?.get(k).copied()
             }, |selected| host.pack_view_words(selected))?;
             if let Some(t) = trace {
                 t.tables = starts.len();

@@ -5,8 +5,16 @@ use crate::pipeline::host::CompactPlan;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[derive(Default)]
+enum Block {
+    #[default]
+    Empty,
+    Small([u32; 64]),
+    Large([u32; 128]),
+}
+
+#[derive(Default)]
 pub(super) struct Payload {
-    buf: Option<[u32; 64]>,
+    buf: Block,
     shared: Option<u32>,
     used: usize,
     total: usize,
@@ -19,18 +27,38 @@ impl Payload {
         read: impl FnMut(u8, usize) -> Option<u32>,
         pack: impl FnOnce(&mut [u32]),
     ) -> Option<usize> {
-        let end = match (plan.shared, plan.offset, self.shared) {
-            (false, 0, None) => 64,
-            (true, 0, None) => {
-                self.shared = Some(plan.param);
-                32
+        // Two graphics stages may share a 256-byte record. Only large
+        // standalone compute tables need the second 256 bytes.
+        let end = plan.offset.checked_add(plan.dwords)?;
+        match (plan.shared, plan.offset, self.shared) {
+            (false, 0, None) if end <= 128 => {
+                self.buf = if end <= 64 {
+                    Block::Small([0; 64])
+                } else {
+                    Block::Large([0; 128])
+                };
             }
-            (true, 32, Some(p)) if p == plan.param => 64,
+            (true, 0, None) if end <= 64 => {
+                self.shared = Some(plan.param);
+                self.buf = Block::Small([0; 64]);
+            }
+            (true, at, Some(p))
+                if p == plan.param && at >= self.used && at % 4 == 0 && end <= 64 => {}
             _ => return None,
+        }
+        let data: &mut [u32] = match &mut self.buf {
+            Block::Small(b) => b,
+            Block::Large(b) => b,
+            Block::Empty => return None,
         };
-        let data = self.buf.get_or_insert_with(|| [0; 64]);
-        let n = ridge_words::gather(&mut data[plan.offset..end], &plan.words, packed, read, pack)?;
-        if n == 0 {
+        let n = ridge_words::gather(
+            data.get_mut(plan.offset..end)?,
+            &plan.words,
+            packed,
+            read,
+            pack,
+        )?;
+        if n == 0 || n != plan.dwords {
             return None;
         }
         self.used = plan.offset + n;
@@ -47,12 +75,16 @@ impl Payload {
         if plan.shared && plan.offset == 0 {
             return Some(());
         }
-        let data = self.buf.as_ref()?;
-        let (gpu, to) = list.scratch(256)?;
+        let data: &[u32] = match &self.buf {
+            Block::Small(b) => b,
+            Block::Large(b) if compute => b,
+            _ => return None,
+        };
+        let (gpu, to) = list.scratch((data.len() * 4) as u64)?;
         if gpu == 0 || gpu % 256 != 0 || to.is_null() {
             return None;
         }
-        // SAFETY: fresh aligned 256-byte list allocation retained across
+        // SAFETY: fresh aligned list allocation retained across
         // execution, disjoint from this stack array. Only full 16B CBV
         // registers used by the verified shader are transferred.
         unsafe {
@@ -63,7 +95,7 @@ impl Payload {
             );
             state.sent.set(list, compute, plan.param, Arg::Cbv, gpu);
         }
-        self.buf = None;
+        self.buf = Block::Empty;
         self.shared = None;
         Some(())
     }
@@ -165,4 +197,107 @@ pub(super) fn report(seq: u64) {
         mesh(&hits, 5),
         mesh(&fallback, 5)
     );
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn plan(offset: usize, len: usize, shared: bool) -> CompactPlan {
+        CompactPlan {
+            param: 6,
+            words: (0..len).map(|i| (0, i as u32, b'r')).collect(),
+            slots: vec![8],
+            dwords: len,
+            offset,
+            shared,
+        }
+    }
+    #[test]
+    fn disjoint_stages_retain_separate_live_contents() {
+        for first in 1usize..=60 {
+            let at = first.next_multiple_of(4);
+            let mut payload = Payload::default();
+            let m = plan(0, first, true);
+            let p = plan(at, 64 - at, true);
+            assert_eq!(
+                payload.gather(&m, false, |_, i| Some(i as u32 + 10), |_| {}),
+                Some(first)
+            );
+            assert_eq!(
+                payload.gather(&p, false, |_, i| Some(i as u32 + 500), |_| {}),
+                Some(64 - at)
+            );
+            let Block::Small(v) = payload.buf else {
+                panic!()
+            };
+            assert_eq!(payload.used, 64);
+            for (i, w) in v.iter().enumerate() {
+                assert_eq!(
+                    *w,
+                    if i < first {
+                        i as u32 + 10
+                    } else if i < at {
+                        0
+                    } else {
+                        (i - at) as u32 + 500
+                    }
+                );
+            }
+        }
+    }
+    #[test]
+    fn reject_overlaps_and_truncated_reads() {
+        let mut payload = Payload::default();
+        let m = plan(0, 37, true);
+        let mut p = plan(36, 20, true);
+        let mut go = |c: &CompactPlan| payload.gather(c, false, |_, i| Some(i as u32), |_| {});
+        assert_eq!(go(&p), None);
+        assert_eq!(go(&m), Some(37));
+        assert_eq!(go(&p), None);
+        p.offset = 40;
+        p.param = 7;
+        assert_eq!(go(&p), None);
+        p.param = 6;
+        assert_eq!(
+            payload.gather(&p, false, |_, i| (i < 19).then_some(i as u32), |_| {}),
+            None
+        );
+    }
+    #[test]
+    fn standalone_compute_boundaries() {
+        for n in [1, 63, 64, 65, 127, 128, 129] {
+            let mut payload = Payload::default();
+            let c = plan(0, n, false);
+            assert_eq!(
+                payload.gather(
+                    &c,
+                    true,
+                    |_, i| Some(i as u32),
+                    |a| for x in a {
+                        *x ^= 7
+                    }
+                ),
+                (n <= 128).then_some(n)
+            );
+            let data: &[u32] = match &payload.buf {
+                Block::Small(a) => {
+                    assert!(n <= 64);
+                    a
+                }
+                Block::Large(a) => {
+                    assert!(n > 64);
+                    a
+                }
+                Block::Empty => {
+                    assert_eq!(n, 129);
+                    continue;
+                }
+            };
+            assert!(
+                data[..n]
+                    .iter()
+                    .enumerate()
+                    .all(|(i, w)| *w == i as u32 ^ 7)
+            );
+        }
+    }
 }

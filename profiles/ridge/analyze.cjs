@@ -9,7 +9,7 @@ const fields=s=>Object.fromEntries([...s.matchAll(/(\w+)=("(?:\\.|[^"])*"|[^\s]+
 for(const raw of fs.readFileSync(input,'utf8').split(/\r?\n/)){
  const line=raw.replace(/\x1b\[[\d;]*m/g,'')
  if(line.startsWith('[launcher] Play ')&&!line.includes('finished'))reset()
- const m=line.match(/\bridge_(window|compact|prep|cpu|thin|gpu_missed|gpu|pass|work|table|final)\b(.*)/)
+ const m=line.match(/\bridge_(window|compact|prep|texture|cpu|thin|gpu_missed|gpu|pass|work|table|final)\b(.*)/)
  if(!m)continue
  const [,kind,s]=m,f=fields(s),seq=+f.seq
  const ts=line.match(/\d{4}-\d\d-\d\dT[0-9:.]+Z/)?.[0]
@@ -93,7 +93,13 @@ for(let k of ['binds','fallback','ms','ps','shared','ms_0a2e','fallback_0a2e','w
 const prep=extra.filter(v=>v.kind==='prep')
 const breakdown=prep.map(v=>({...v,largest:Object.entries(v).filter(([k])=>k.endsWith('_us')&&!/^(dt|hitch|net|settled|peak)_us$/.test(k)).sort((a,b)=>+b[1]-a[1])[0]?.[0]}))
 csv('prep',breakdown)
-console.log({coverage,prepRows:prep.length})
+const texture=extra.filter(v=>v.kind==='texture')
+const byFrame=new Map(prep.map(v=>[v.seq+'-'+v.frame,v]))
+csv('texture',texture.map(v=>{
+ const frame=byFrame.get(v.seq+'-'+v.frame)
+ return {...v,dt_us:frame?.dt_us,hitch_us:frame?.hitch_us}
+}))
+console.log({coverage,prepRows:prep.length,textureRows:texture.length})
 
 const totals={},ranking={}
 for(const g of Object.values(gpu)){

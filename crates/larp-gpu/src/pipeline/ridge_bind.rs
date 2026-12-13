@@ -9,7 +9,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 pub(crate) struct CompactPlan {
     pub(crate) param: u32,
+    /// Each word indexes this dense list, not the guest root slot.
+    pub(crate) slots: Vec<u8>,
     pub(crate) words: Vec<(u8, u32, u8)>,
+    pub(crate) dwords: usize,
     pub(crate) offset: usize,
     pub(crate) shared: bool,
 }
@@ -55,6 +58,7 @@ struct Layout {
     variant: &'static Variant,
     stage: &'static str,
     zero: u32,
+    dwords: usize,
     offset: usize,
     words: Vec<(u8, u32, u8)>,
     code: OnceLock<Arc<[u8]>>,
@@ -104,6 +108,11 @@ fn parse(line: &'static str) -> Option<Layout> {
     let stage = cols.next()?;
     let zero = cols.next()?.parse().ok()?;
     let offset: usize = cols.next()?.parse().ok()?;
+    let cs2 = variant.group == "compute2" && stage == "compute";
+    let unpack = cs2 || (stage == "mesh" && matches!(variant.group, "geometry" | "geometry2"));
+    if offset > 64 {
+        return None;
+    }
     let mut n = offset;
     let mut words = Vec::new();
     for token in cols.next()?.split(';') {
@@ -116,8 +125,10 @@ fn parse(line: &'static str) -> Option<Layout> {
         let lane: u8 = f.next()?.parse().ok()?;
         let word: u32 = f.next()?.parse().ok()?;
         let mode = match f.next()? {
-            "s" if stage == "mesh" && variant.group == "geometry" => b's',
-            "n" if stage == "mesh" && variant.group == "geometry" => b'n',
+            "s" if unpack => b's',
+            "n" if unpack => b'n',
+            "u" if cs2 => b'u',
+            "p" if cs2 => b'p',
             "r" => b'r',
             "b" => b'b',
             "z" => b'z',
@@ -128,18 +139,23 @@ fn parse(line: &'static str) -> Option<Layout> {
         }
         words.push((lane, word, mode));
         n += match mode {
-            b'r' => 1,
+            b'r' | b'u' | b'p' => 1,
             b's' => 3,
             _ => 2,
         };
     }
     let shared = id.ends_with(".shared");
+    let offset_ok = if variant.group == "dual" {
+        stage == "pixel" && offset > 0 && offset % 4 == 0 && id.ends_with(&format!(".dual{offset}"))
+    } else {
+        offset == if shared && stage == "pixel" { 32 } else { 0 }
+    };
     if words.is_empty()
         || (zero == u32::MAX) != (stage == "compute")
         || cols.next().is_some()
         || !valid(stage, variant)
-        || n > 64
-        || offset != if shared && stage == "pixel" { 32 } else { 0 }
+        || n > if cs2 { 128 } else { 64 }
+        || !offset_ok
         || (shared && stage == "mesh" && n > 32)
     {
         return None;
@@ -148,6 +164,7 @@ fn parse(line: &'static str) -> Option<Layout> {
         variant,
         stage,
         zero,
+        dwords: n - offset,
         offset,
         words,
         code: OnceLock::new(),
@@ -233,13 +250,14 @@ fn resolve(
     {
         return None;
     }
+    let mut slots = Vec::with_capacity(3);
     let mut words = Vec::with_capacity(layout.words.len());
     for &(idx, word, mode) in &layout.words {
         if mode == b'-' {
             words.push((0, 0, b'-'));
             continue;
         }
-        if matches!(mode, b'b' | b'z') && !s.plan.packed_tables
+        if matches!(mode, b'b' | b'z' | b'p') && !s.plan.packed_tables
             || matches!(mode, b's' | b'n') && s.plan.packed_tables
         {
             return None;
@@ -252,7 +270,16 @@ fn resolve(
         if !s.plan.tables.iter().any(|p| p.slot == u.slot) {
             return None;
         }
-        words.push((u.slot, word, mode));
+        let slot = if let Some(i) = slots.iter().position(|&s| s == u.slot) {
+            i
+        } else {
+            if slots.len() == 8 {
+                return None;
+            }
+            slots.push(u.slot);
+            slots.len() - 1
+        };
+        words.push((slot as u8, word, mode));
     }
     // Never redirect other live title-table roots into the compact buffer.
     if t.host.user_data.iter().any(|u| {
@@ -267,7 +294,9 @@ fn resolve(
     Some((
         CompactPlan {
             param,
+            slots,
             words,
+            dwords: layout.dwords,
             offset: layout.offset,
             shared,
         },
@@ -331,6 +360,40 @@ pub(super) fn install(
             &stages[1],
             codes[1].as_deref()?,
             "19acd330dacc8f32.shared",
+            param,
+            true,
+        )
+    {
+        append(params, D3D12_SHADER_VISIBILITY_ALL);
+        stages[0].compact = Some(m);
+        stages[1].compact = Some(p);
+        codes[0] = Some(mc);
+        codes[1] = Some(pc);
+        return Some(());
+    }
+    // These MS/PS layouts share a single aligned upload and a single
+    // b1 root descriptor. The pixel loads have been shifted by a whole
+    // number of 16-byte rows. Each stage still gathers its own live words.
+    if mode() == 3
+        && dispatch()
+        && !paired
+        && stages.len() == 2
+        && stages[0].shader.stage == "mesh"
+        && stages[1].shader.stage == "pixel"
+        && let Some(ms) = registry().get(stages[0].shader.hash.as_str())
+        && let Some(ps) = registry().get(stages[1].shader.hash.as_str())
+        && let offset = ms.dwords.next_multiple_of(4)
+        && offset + ps.dwords <= 64
+        && let id = format!("{}.dual{}", stages[1].shader.hash, offset)
+        && let Some(shifted) = registry().get(id.as_str())
+        && shifted.offset == offset
+        && shifted.words == ps.words
+        && shifted.zero == ps.zero
+        && let Some((m, mc)) = resolve(&stages[0], codes[0].as_deref()?, ms.variant.id, param, true)
+        && let Some((p, pc)) = resolve(
+            &stages[1],
+            codes[1].as_deref()?,
+            shifted.variant.id,
             param,
             true,
         )
@@ -413,10 +476,13 @@ mod tests {
         let mut cs = 0;
         for v in VARIANTS {
             let l = &registry()[v.id];
-            if v.group == "compute" {
+            if matches!(v.group, "compute" | "compute2") {
                 assert_eq!(l.stage, "compute");
                 assert_eq!(l.zero, u32::MAX);
-                assert!(l.words.iter().all(|w| matches!(w.2, b'r' | b'-')));
+                if v.group == "compute" {
+                    assert!(l.words.iter().all(|w| matches!(w.2, b'r' | b'-')));
+                }
+                assert!(l.dwords <= 128);
                 assert!(!v.id.contains('.'));
                 cs += 1;
             } else {
@@ -426,9 +492,25 @@ mod tests {
         assert!(cs > 0);
         for id in ["674e860f9713b8ce", "fd08d25a8c755b78"] {
             let l = &registry()[id];
-            assert_eq!(l.variant.group, "geometry");
+            assert!(matches!(l.variant.group, "geometry" | "geometry2"));
             assert!(l.words.iter().any(|w| w.2 == b's'));
         }
+    }
+    #[test]
+    fn ridge_pair_offsets_are_disjoint_and_equivalent() {
+        let mut count = 0;
+        for v in VARIANTS.iter().filter(|v| v.group == "dual") {
+            let (id, shift) = v.id.split_once(".dual").unwrap();
+            let x = &registry()[v.id];
+            let y = &registry()[id];
+            assert_eq!(x.offset, shift.parse::<usize>().unwrap());
+            assert_eq!(x.words, y.words);
+            assert_eq!(x.zero, y.zero);
+            assert_eq!(v.base, y.variant.base);
+            assert!(x.offset + x.dwords <= 64 && x.offset % 4 == 0);
+            count += 1;
+        }
+        assert!(count > 0);
     }
     #[test]
     fn ridge_bind_shared_pair_matches_both_bases() {

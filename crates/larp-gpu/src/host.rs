@@ -8876,9 +8876,13 @@ impl Host {
     /// (`crate::texevents::hold`); then the held slots whose texture's
     /// copy now runs before every list that may read them, or whose texture
     /// left the registry.
-    fn texture_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
+    fn texture_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) -> [u64; 24] {
         let _zone = larp_tracy::zone!("texture_send");
-        let started = prep_trace_enabled().then(std::time::Instant::now);
+        let ridge = crate::ridge::enabled();
+        let started = (ridge || prep_trace_enabled()).then(std::time::Instant::now);
+        let mut mip = DeepTrace { start: started, mark: started, us: [0; 10] };
+        let mut drain = crate::texevents::DrainStats::default();
+        let mut row = [0; 24];
         let mut mark = started;
         let mut times = [0u64; 4];
         macro_rules! detail {
@@ -8886,13 +8890,21 @@ impl Host {
         }
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        self.mips_send(number, coalesce.as_deref_mut());
+        row[10] = self.mips_send(number, coalesce.as_deref_mut(), &mut mip) as u64;
         detail!(0);
-        if let Some(drained) = crate::texevents::take() {
+        let drained = crate::texevents::take(ridge.then_some(&mut drain));
+        if let Some(at) = mark {
+            row[11] = at.elapsed().as_micros() as u64;
+        }
+        if let Some(drained) = drained {
+            row[12] = drained.uploads.len() as u64;
+            row[13] = (drained.mirrors.len() + drained.remakes.len()) as u64;
+            row[14] = drained.unbind.len() as u64;
             self.texture_drain(number, drained, coalesce);
         }
         detail!(1);
         let due = crate::texevents::due();
+        row[15] = due.len() as u64;
         if !due.is_empty() {
             let began = std::time::Instant::now();
             for handle in due {
@@ -8921,19 +8933,21 @@ impl Host {
         if let Some(last) = mark {
             times[3] = last.elapsed().as_micros() as u64;
         }
-        if let Some(started) = started && started.elapsed().as_micros() >= 5_000 {
+        if let Some(started) = started && prep_trace_enabled() && started.elapsed().as_micros() >= 5_000 {
             tracing::info!(submission = number, mips_us = times[0], drain_us = times[1],
                 flips_us = times[2], linger_us = times[3], "slow texture upload breakdown");
         }
+        row[..10].copy_from_slice(&mip.us);
+        row[16..20].copy_from_slice(&[drain.busy, drain.wait_us, drain.reads, drain.read_us]);
+        row[20..].copy_from_slice(&times);
+        row
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
     fn texture_drain(&self, number: u64, drained: crate::texevents::Drained, coalesce: Option<&mut PreludeSends>) {
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
-        for (handle, hosted) in drained.unbind {
-            crate::texevents::linger(handle, hosted, number);
-        }
+        crate::texevents::linger(drained.unbind, number);
         // Each texture moves once to the copy state and once out of it.
         // A texture with no host copy has no work to record.
         let mut seen = FastSet::default();
@@ -9041,21 +9055,20 @@ impl Host {
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
-    fn mips_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
+    fn mips_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>, trace: &mut DeepTrace) -> usize {
         use crate::mips::Op;
         use crate::texevents::Hosted;
-        let mut trace = DeepTrace::new();
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
         trace.step(0);
         let ops = crate::mips::take();
         trace.step(1);
         if ops.is_empty() {
-            if trace.slow() {
+            if prep_trace_enabled() && trace.slow() {
                 tracing::info!(submission = number, ops = 0, submission_us = trace.us[0],
                     take_us = trace.us[1], "slow mip upload breakdown");
             }
-            return;
+            return 0;
         }
         let op_count = ops.len();
         let _zone = larp_tracy::zone!("mips: the handles' copies");
@@ -9347,13 +9360,14 @@ impl Host {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
         trace.step(9);
-        if trace.slow() {
+        if prep_trace_enabled() && trace.slow() {
             tracing::info!(submission = number, ops = op_count, submission_us = trace.us[0],
                 take_us = trace.us[1], prepare_us = trace.us[2], graphics_order_us = trace.us[3],
                 list_us = trace.us[4], resolve_us = trace.us[5], record_us = trace.us[6],
                 close_us = trace.us[7], execute_us = trace.us[8], finish_us = trace.us[9],
                 "slow mip upload breakdown");
         }
+        op_count
     }
 
     /// Ahead of submission `number`'s lists: the uploads of
@@ -11963,7 +11977,7 @@ impl Host {
         crate::poolheap::send(self);
         detail_checkpoint!(8);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission, prelude_sends.as_mut());
+        let texture_detail = self.texture_send(this_submission, prelude_sends.as_mut());
         detail_checkpoint!(9);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
@@ -12212,7 +12226,7 @@ impl Host {
             SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
             note_hitch_us(HITCH_PREP, prep_us);
             if ridge_prep {
-                ridge_prep::record(prep_us, settled.as_micros() as u64, runs.len(), refreshes, queue, &detail);
+                ridge_prep::record(prep_us, settled.as_micros() as u64, runs.len(), refreshes, queue, &detail, &texture_detail);
             }
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -12349,7 +12363,7 @@ impl Host {
         SUBMISSION_US[1].fetch_add(gpu_us, Ordering::Relaxed);
         note_hitch_us(HITCH_PREP, prep_us);
         if ridge_prep {
-            ridge_prep::record(prep_us, settled.as_micros() as u64, runs.len(), refreshes, queue, &detail);
+            ridge_prep::record(prep_us, settled.as_micros() as u64, runs.len(), refreshes, queue, &detail, &texture_detail);
         }
         note_hitch_us(HITCH_GPU_WAIT, gpu_us);
         #[cfg(feature = "diagnostics")]
