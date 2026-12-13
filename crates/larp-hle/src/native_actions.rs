@@ -1073,7 +1073,7 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             let rs = rs_active_hashes(base as u64);
             let script_look = script_look_only_with(&rs);
             SCRIPT_LOOK_ONLY.store(script_look, Ordering::Release);
-            MOUSE_AXES_LIVE.store(script_look || rs.iter().any(|&h| minigame_axis_hash(h)), Ordering::Release);
+            MOUSE_AXES_LIVE.store(mouse_axes_live_with(&rs, script_look, minigame_axis_hash), Ordering::Release);
             let generic = generic_minigame(&rs);
             let scan = scan_minigame_active(base as u64, &st.minigame_ctls, &st.camera_look_ctls);
             let (scan_ctx, matched_ctl) = scan.stick;
@@ -2325,6 +2325,16 @@ fn minigame_axis_hash(h: u32) -> bool {
         && (is_minigame_right_stick_hash(h) || extra_minigame_hashes().contains(&h))
 }
 
+/// Whether the mouse feeds the stick now ([`MOUSE_AXES_LIVE`]). The script
+/// axes (`INPUT_SCRIPT_RIGHT_AXIS_X` / `_Y`, listed in rs-minigame.txt for the
+/// underwater cable) count only without `INPUT_LOOK_LR` / `_UD` beside them:
+/// with the look on the stick too they are a story scene's camera, which the
+/// 1:1 look turns (fed as a stick as well, it turned the wrong way).
+fn mouse_axes_live_with(rs: &[u32], script_look: bool, axis: impl Fn(u32) -> bool) -> bool {
+    let look = rs.iter().any(|&h| h == 0xa987_235f || h == 0xd204_7988);
+    script_look || rs.iter().any(|&h| axis(h) && !(look && (h == 0xa6b7_69e9 || h == 0x27a5_ebc0)))
+}
+
 /// Controls given the mouse's axis sources: the minigames' own, and
 /// `INPUT_LOOK_LR` / `INPUT_LOOK_UD`, which the pool table reads for the cue
 /// (fed only while a minigame control is on the stick, [`MOUSE_AXES_LIVE`],
@@ -3172,6 +3182,20 @@ mod tests {
         assert!(!scan(true, true, HASH_SCRIPT_LT).trigger_pair);
         // No drill control (a gym workout): the pair is up, but it is not the drill.
         assert!(!both.drill);
+    }
+
+    #[test]
+    fn script_axes_drive_the_mouse_on_the_cable_but_not_in_a_story_scene() {
+        // rs-minigame.txt lists INPUT_SCRIPT_RIGHT_AXIS_X for the underwater cable.
+        let listed = |h: u32| h == 0xa6b7_69e9 || h == 0xeafa_d9ba;
+        // The cable (diag logs): only the script axes on the stick.
+        assert!(mouse_axes_live_with(&[0x27a5_ebc0, 0xa6b7_69e9], false, listed));
+        // A walk-and-talk / office scene: the same axes with the look; the 1:1 look turns it.
+        assert!(!mouse_axes_live_with(&[0x27a5_ebc0, 0xa6b7_69e9, 0xa987_235f, 0xd204_7988], false, listed));
+        // A minigame's own control still takes the mouse beside the look (pool cue).
+        assert!(mouse_axes_live_with(&[0xeafa_d9ba, 0xa987_235f], false, listed));
+        assert!(mouse_axes_live_with(&[0xa987_235f], true, listed));
+        assert!(!mouse_axes_live_with(&[0xa987_235f, 0xd204_7988], false, listed));
     }
 
     #[test]
