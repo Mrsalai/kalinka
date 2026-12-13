@@ -108,7 +108,7 @@ const RIGHT_TRIGGER: u32 = 0x300c;
 const HASH_SCRIPT_LT: u32 = joaat("INPUT_SCRIPT_LT");
 const HASH_SCRIPT_RT: u32 = joaat("INPUT_SCRIPT_RT");
 
-/// Button copy sources (`0x1020..=0x1028`) and analog combo sources (`0x2200..=0x2208`).
+/// Button copy sources (`0x1020..=0x102a`) and analog combo sources (`0x2200..=0x220a`).
 /// Never overlaps `0x1040`/`0x1041` (cursor buttons).
 const BUTTON_SRC_BASE: u32 = 0x1020;
 const COMBO_SRC_BASE: u32 = 0x2200;
@@ -291,10 +291,12 @@ const SLOT_QUICK_THROW: usize = 5;
 const SLOT_SWITCH_SHOULDER: usize = 6;
 const SLOT_DIVE: usize = 7;
 const SLOT_VEHICLE_AIM: usize = 8;
-const SLOT_COUNT: usize = 9;
+const SLOT_AIRCRAFT_YAW_LEFT: usize = 9;
+const SLOT_AIRCRAFT_YAW_RIGHT: usize = 10;
+const SLOT_COUNT: usize = 11;
 
 /// Existing-mapping actions to patch: `(control_hash, slot, label)`.
-const PATCH_TARGETS: [(u32, usize, &str); 9] = [
+const PATCH_TARGETS: [(u32, usize, &str); 13] = [
     (HASH_HUD_QUICK_SELECT_NEXT_ITEM, SLOT_WHEEL_NEXT_HUD, "INPUT_HUD_QUICK_SELECT_NEXT_ITEM"),
     (HASH_HUD_QUICK_SELECT_PREV_ITEM, SLOT_WHEEL_PREV_HUD, "INPUT_HUD_QUICK_SELECT_PREV_ITEM"),
     (HASH_VEH_HEADLIGHT_NEXT, SLOT_HEADLIGHTS, "INPUT_VEH_HEADLIGHT_NEXT"),
@@ -304,6 +306,10 @@ const PATCH_TARGETS: [(u32, usize, &str); 9] = [
     (HASH_SWITCH_SHOULDER, SLOT_SWITCH_SHOULDER, "INPUT_SWITCH_SHOULDER"),
     (HASH_DIVE, SLOT_DIVE, "INPUT_DIVE"),
     (HASH_VEH_CAR_AIM, SLOT_VEHICLE_AIM, "INPUT_VEH_CAR_AIM"),
+    (joaat("INPUT_VEH_FLY_YAW_LEFT"), SLOT_AIRCRAFT_YAW_LEFT, "INPUT_VEH_FLY_YAW_LEFT"),
+    (joaat("INPUT_VEH_FLY_YAW_RIGHT"), SLOT_AIRCRAFT_YAW_RIGHT, "INPUT_VEH_FLY_YAW_RIGHT"),
+    (joaat("INPUT_VEH_PLANE_YAW_LEFT"), SLOT_AIRCRAFT_YAW_LEFT, "INPUT_VEH_PLANE_YAW_LEFT"),
+    (joaat("INPUT_VEH_PLANE_YAW_RIGHT"), SLOT_AIRCRAFT_YAW_RIGHT, "INPUT_VEH_PLANE_YAW_RIGHT"),
 ];
 
 /// Boat aim shares `SLOT_VEHICLE_AIM` with car aim.
@@ -631,6 +637,15 @@ pub(crate) fn shoulder_bound() -> bool {
     KBM_SUBSCRIBED.load(Ordering::Acquire)
         && (SLOT_USES_BUTTON[SLOT_SWITCH_SHOULDER].load(Ordering::Acquire)
             || SLOT_USES_COMBO[SLOT_SWITCH_SHOULDER].load(Ordering::Acquire))
+}
+
+/// Suppress virtual X/B only after BOTH dedicated yaw directions can be fed.
+/// X/B also serve phone/UI actions; separate KBM sources must never target them.
+pub(crate) fn aircraft_yaw_bound() -> bool {
+    let bound = |slot: usize| SLOT_USES_BUTTON[slot].load(Ordering::Acquire)
+        || SLOT_USES_COMBO[slot].load(Ordering::Acquire);
+    KBM_SUBSCRIBED.load(Ordering::Acquire)
+        && bound(SLOT_AIRCRAFT_YAW_LEFT) && bound(SLOT_AIRCRAFT_YAW_RIGHT)
 }
 
 /// Installs the surgical native-action and active-context hook when `mnk` is active
@@ -1762,6 +1777,8 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
         in_world && vk_down(cfg.switch_shoulder),     // SLOT_SWITCH_SHOULDER
         in_world && vk_down(cfg.dive),                // SLOT_DIVE
         vehicle_aim,                                 // SLOT_VEHICLE_AIM
+        in_world && aircraft_yaw_bound() && vk_down(cfg.aircraft_yaw_left),
+        in_world && aircraft_yaw_bound() && vk_down(cfg.aircraft_yaw_right),
     ];
 
     // SAFETY: verified `KBM_SET_SOURCE` prologue and `KBM_DEVICE` address.
@@ -1850,6 +1867,23 @@ mod tests {
         assert_eq!(PadLayout::for_seat(packed, Seat::BoatDriver), PadLayout::default());
         masks.include(specific, 1 << 8);
         assert_eq!(masks.resolve().source(12), 12, "ambiguous assignments stay literal");
+    }
+
+    #[test]
+    fn aircraft_yaw_sources_are_separate_from_phone_actions() {
+        for (name, slot, expected) in [
+            ("INPUT_VEH_FLY_YAW_LEFT", SLOT_AIRCRAFT_YAW_LEFT, 0x3158_9ad1),
+            ("INPUT_VEH_FLY_YAW_RIGHT", SLOT_AIRCRAFT_YAW_RIGHT, 0xbd14_3fc6),
+            ("INPUT_VEH_PLANE_YAW_LEFT", SLOT_AIRCRAFT_YAW_LEFT, 0xa8d4_23c5),
+            ("INPUT_VEH_PLANE_YAW_RIGHT", SLOT_AIRCRAFT_YAW_RIGHT, 0x7490_6321),
+        ] {
+            assert_eq!(joaat(name), expected);
+            assert_eq!(slot_for_hash(expected), Some(slot));
+            assert_eq!(label_for_hash(expected), name);
+        }
+        assert_eq!(slot_for_hash(joaat("INPUT_CELLPHONE_CANCEL")), None);
+        assert_ne!(button_src(SLOT_AIRCRAFT_YAW_LEFT), button_src(SLOT_AIRCRAFT_YAW_RIGHT));
+        assert!(button_src(SLOT_COUNT - 1) < 0x1040, "custom sources must not overlap cursor buttons");
     }
 
     #[test]
