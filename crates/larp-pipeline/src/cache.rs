@@ -65,6 +65,10 @@ impl Cache {
         self.store(&key, &output)
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Publish a completed conversion separately from consuming its result.
     pub fn store(&self, key: &CacheKey, output: &[u8]) -> Result<PathBuf> {
         let path = self.path_for(key);

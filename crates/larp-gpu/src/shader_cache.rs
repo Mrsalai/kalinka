@@ -465,10 +465,14 @@ fn cached(
     // Do not round-trip through disk. A transient write failure would otherwise
     // permanently poison this shader's OnceLock, dropping every dependent draw.
     let shader = translate(container)?;
-    let bytes = encode(&shader);
-    if let Err(error) = cache.store(&key, &bytes) {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(%error, "shader cache unavailable, keeping translation in memory"));
+    if crate::cache_space::admit(cache.root(), 0) {
+        let bytes = encode(&shader);
+        if crate::cache_space::admit(cache.root(), bytes.len()) {
+            if let Err(error) = cache.store(&key, &bytes) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(%error, "shader cache unavailable, keeping translation in memory"));
+            }
+        }
     }
     Ok(shader)
 }
