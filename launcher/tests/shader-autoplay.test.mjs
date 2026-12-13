@@ -21,7 +21,7 @@ async function fixture() {
   const toggle = Object.assign(new HTMLInputElement(), { dataset: { afterShaders: 'play' } })
   const state = {
     HTMLInputElement, ShaderStats, calls, toggle, tab: 'Play', process: undefined, playAfterShaders: undefined,
-    config: { paths: { gameDir: 'F:/first', larpExe: 'F:/first/vodka.exe' }, launch: { waterResolve: false } },
+    config: { paths: { gameDir: 'F:/first', larpExe: 'F:/first/vodka.exe' }, launch: { anisotropy: 'default', waterResolve: false } },
     ready: true, starting: false, stopping: false, modsBusy: false, runtimeBusy: false,
     updateInstalling: false, updateRevision: 0, pathStates: {}, cacheEdit: undefined,
     app: { addEventListener(type, handler) { events[type] = handler } },
@@ -105,25 +105,25 @@ test('a late executable change before opt-in or during the final save cancels au
   }
 })
 
-test('shader autoplay requires the same water shader through the final save', async () => {
+async function changePreparedOption(key, next) {
   for (const timing of ['before opt-in', 'off tab', 'during save']) {
     const s = await fixture()
     const writes = Promise.withResolvers()
     s.writes = writes.promise
     if (timing === 'before opt-in') {
-      s.config.launch.waterResolve = true
+      s.config.launch[key] = next
       s.updateChrome()
       assert.equal(s.toggle.disabled, true)
     }
     s.check(true)
     if (timing === 'off tab') {
       s.tab = 'Settings'
-      s.config.launch.waterResolve = true
+      s.config.launch[key] = next
     }
     s.shaderStats.ingest('PROGRESS 10/10')
     s.status(false)
     assert.equal(s.starting, timing === 'during save', timing)
-    if (timing === 'during save') s.config.launch.waterResolve = true
+    if (timing === 'during save') s.config.launch[key] = next
     writes.resolve()
     await tick()
     assert.deepEqual(s.calls, [], timing)
@@ -137,7 +137,10 @@ test('shader autoplay requires the same water shader through the final save', as
     await tick()
     assert.deepEqual(s.calls, [['start_process', 'play']], timing)
   }
-})
+}
+
+test('shader autoplay requires the same water shader through the final save', () => changePreparedOption('waterResolve', true))
+test('shader autoplay requires the same anisotropy through the final save', () => changePreparedOption('anisotropy', '8'))
 
 test('switching folders disables autoplay until a new preparation uses the new folder', async () => {
   const s = await fixture()

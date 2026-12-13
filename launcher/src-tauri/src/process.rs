@@ -402,6 +402,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         );
     };
     child.env("LARP_SHADER_REPLACE", dir);
+    if config.launch.anisotropy != DEFAULT {
+        child.env("LARP_ANISOTROPY", &config.launch.anisotropy);
+    }
     if config.launch.water_resolve {
         child.env("LARP_WATER_RESOLVE", "1");
     }
@@ -2233,25 +2236,34 @@ mod tests {
     }
 
     #[test]
-    fn water_resolve_matches_play_and_shader_preparation_without_clearing_overrides() {
+    fn shader_options_match_play_and_preparation_without_clearing_overrides() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let mut config = shader_config(root);
-        let water_env = |child: &Command| {
+        let assignment = |child: &Command, name: &str| {
             child
                 .get_envs()
-                .find(|(key, _)| key.eq_ignore_ascii_case("LARP_WATER_RESOLVE"))
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
                 .map(|(_, value)| value.map(|v| v.to_owned()))
         };
-        for enabled in [false, true, false] {
+        for (level, enabled) in [(DEFAULT, false), ("2", true), ("4", false), ("8", true), ("16", false), (DEFAULT, true)] {
+            config.launch.anisotropy = level.into();
             config.launch.water_resolve = enabled;
-            let expected = enabled.then(|| Some(std::ffi::OsString::from("1")));
-            assert_eq!(water_env(&prepare_command(&config, root, Kind::Profile).unwrap()), None);
-            assert_eq!(water_env(&prepare_command(&config, root, Kind::Play).unwrap()), expected);
+            let profile = prepare_command(&config, root, Kind::Profile).unwrap();
+            let check = |child: &Command| {
+                for (key, value) in [
+                    ("LARP_WATER_RESOLVE", enabled.then_some("1")),
+                    ("LARP_ANISOTROPY", (level != DEFAULT).then_some(level)),
+                ] {
+                    assert_eq!(assignment(&profile, key), None, "{key}");
+                    assert_eq!(assignment(child, key), value.map(|v| Some(std::ffi::OsString::from(v))), "{key}");
+                }
+            };
+            check(&prepare_command(&config, root, Kind::Play).unwrap());
             for action in ["prepare-shaders", "translate"] {
                 let mut child = prepare_command(&config, root, Kind::Shaders).unwrap();
                 shader_command(&mut child, action, &config);
-                assert_eq!(water_env(&child), expected, "{action}");
+                check(&child);
             }
         }
     }
@@ -2552,6 +2564,7 @@ mod tests {
         "LARP_DUALSENSE",
         "LARP_DS_SDL",
         "LARP_PIPELINE_WORKERS",
+        "LARP_ANISOTROPY",
         "LARP_WATER_RESOLVE",
     ];
 
@@ -2634,6 +2647,7 @@ mod tests {
         launch.dstorage_cache_gb = Some(4);
         launch.gpu_crash_diagnostics = true;
         launch.shader_workers = Some(4);
+        launch.anisotropy = "8".into();
         launch.water_resolve = true;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
@@ -2650,6 +2664,7 @@ mod tests {
             "LARP_DSTORAGE_CACHE_GB",
             "LARP_D3D12_DRED",
             "LARP_PIPELINE_WORKERS",
+            "LARP_ANISOTROPY",
             "LARP_WATER_RESOLVE",
             "LARP_DUALSENSE",
             "LARP_DS_SDL",

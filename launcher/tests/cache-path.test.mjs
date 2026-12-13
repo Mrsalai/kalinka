@@ -29,7 +29,8 @@ function fixture() {
   const label = {}, dot = {}
   const state = {
     pathFields, gameTabPathKeys, pathStates: { cacheDir: { state: 'missing', detail: 'Not set' } },
-    config: { paths: { cacheDir: input.value }, launch: { waterResolve: false } }, ready: false, pathsReady: () => true,
+    config: { paths: { cacheDir: input.value }, launch: { anisotropy: 'default', waterResolve: false } },
+    ready: false, pathsReady: () => true,
     updateInstalling: false, updateRevision: 0, cacheEdit: undefined, capturingBind: null, capturedButton: null,
     tab: 'Settings', settingsTab: 'game', HTMLElement, icons: {}, t: String, tx: String, esc: String, backendText: String,
     el: id => ({ 'path-cacheDir': input, 'open-cache': button, 'path-state-cacheDir': label, 'path-dot-cacheDir': dot })[id],

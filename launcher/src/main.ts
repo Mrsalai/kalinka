@@ -206,7 +206,7 @@ let lookKeysOpen = false
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats = new ShaderStats()
 let shaderResult: { interrupted: boolean } | undefined
-type ShaderPreparation = { paths: Paths; waterResolve: boolean; enabled: boolean }
+type ShaderPreparation = Pick<LaunchOptions, 'anisotropy' | 'waterResolve'> & { paths: Paths; enabled: boolean }
 let playAfterShaders: ShaderPreparation | undefined
 
 /* ============================================================================
@@ -3307,7 +3307,7 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
 }
 
 function matchesPreparation(prepared: ShaderPreparation): boolean {
-  return prepared.waterResolve === config.launch.waterResolve &&
+  return prepared.anisotropy === config.launch.anisotropy && prepared.waterResolve === config.launch.waterResolve &&
     Object.entries(prepared.paths).every(([key, path]) => config.paths[key as keyof Paths] === path)
 }
 
@@ -3339,7 +3339,8 @@ async function launchProcess(kind: ProcessKind, prepared?: ShaderPreparation): P
     // Bind the switch to the exact paths sent to Prepare. Changing a path
     // disarms it until another preparation starts, even after a tab change.
     if (kind === 'shaders') {
-      playAfterShaders = { paths: { ...config.paths }, waterResolve: config.launch.waterResolve, enabled: false }
+      const { anisotropy, waterResolve } = config.launch
+      playAfterShaders = { paths: { ...config.paths }, anisotropy, waterResolve, enabled: false }
     }
     await invoke<void>('start_process', { config, kind, changes: {} })
   } catch (error) {
