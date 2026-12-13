@@ -92,6 +92,12 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'frameGenerationUi',
+    label: 'DLSS-G HUD and subtitles (experimental)',
+    description: 'Composites supported UI separately. For 4K, select DLSS as the frame generator and enable it before launch. Allow about 72 MiB extra VRAM at 4K plus SDK copies.',
+    control: 'toggle',
+  },
+  {
     key: 'useMfgUnlocker',
     label: 'Frame generation unlocker',
     description: 'Enables DLSS frame generation on RTX 20, 30 and 40 series cards.',
@@ -516,6 +522,7 @@ export const upscalingTabFields: string[] = [
   'upscaler_sharpening',
   'frame_generation',
   'frame_generator',
+  'frameGenerationUi',
   'useMfgUnlocker',
   'reflex',
 ]
@@ -735,7 +742,7 @@ export const icons = {
 // verified memory budgets for the output that the game actually creates.
 const seriesSNative = new Set(['1280x720', '1280x800', '1664x936', '1680x1050', '1920x1080', '1920x1200', '2560x1440'])
 
-function outputSize(profile: string, resolution: string): string {
+export function outputSize(profile: string, resolution: string): string {
   if (resolution !== 'default') return resolution
   return profile === 'series-s' ? '1920x1080' : '3840x2160'
 }

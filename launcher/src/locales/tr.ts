@@ -355,6 +355,8 @@ export default {
   "Found {0} unrecognized extra file(s) in shader-replace. Clean them so only VODKA's shipped shaders remain.": "shader-replace klasöründe tanınmayan {0} ek dosya bulundu. Yalnızca VODKA ile gelen shader dosyalarının kalması için bunları temizleyin.",
   "Found {0} unrecognized file(s) in shader-replace ({1} foreign .dxil). Mixing shader packs from other forks (Victory, LarpCity, etc.) causes missing pipelines and a black 3D world.": "shader-replace klasöründe tanınmayan {0} dosya bulundu ({1} yabancı .dxil dosyası). Başka sürümlerin (Victory, LarpCity vb.) shader paketlerini karıştırmak işlem hatlarının eksik kalmasına ve 3B dünyanın siyah görünmesine yol açar.",
   "Frame generation": "Kare oluşturma",
+  "DLSS-G HUD and subtitles (experimental)": "DLSS-G ile HUD ve altyazılar (deneysel)",
+  "Composites supported UI separately. For 4K, select DLSS as the frame generator and enable it before launch. Allow about 72 MiB extra VRAM at 4K plus SDK copies.": "Desteklenen arayüz öğelerini ayrı bir katmanda birleştirir. 4K için oyunu başlatmadan önce kare oluşturucu olarak DLSS’yi seçin ve kare oluşturmayı açın. 4K’da SDK kopyalarına ek olarak yaklaşık 72 MiB daha VRAM gerekir.",
   "Frame generation unlocker": "Kare oluşturma kilidini aç",
   "Frame generator": "Kare oluşturucu",
   "Frame rate": "Kare hızı",

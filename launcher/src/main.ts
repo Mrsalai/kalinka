@@ -11,6 +11,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import {
   advancedEngineFields,
   allowsNative,
+  outputSize,
   renderDimensions,
   advancedGroup,
   advancedGroups,
@@ -440,6 +441,11 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   }
   if (key === 'frame_generator') {
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to choose DLSS, FSR, or XeSS.') }
+  }
+  if (key === 'frameGenerationUi') {
+    const fourK = outputSize(config.launch.console, config.launch.resolution) === '3840x2160'
+    const dlss = gen === 'dlss' || (gen === 'default' && !fourK)
+    return { disabled: !isNvidiaGpu() || fgOff || up === 'off' || !dlss }
   }
   if (key === 'useMfgUnlocker') {
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to use MFG-Unlocker.') }

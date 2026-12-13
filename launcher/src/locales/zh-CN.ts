@@ -399,6 +399,8 @@ export default {
   "Found {0} unrecognized extra file(s) in shader-replace. Clean them so only VODKA's shipped shaders remain.": "shader-replace 中发现 {0} 个无法识别的额外文件。请清理这些文件，只保留 VODKA 自带的着色器。",
   "Found {0} unrecognized file(s) in shader-replace ({1} foreign .dxil). Mixing shader packs from other forks (Victory, LarpCity, etc.) causes missing pipelines and a black 3D world.": "shader-replace 中发现 {0} 个无法识别的文件，其中有 {1} 个外来 .dxil 文件。混用 Victory、LarpCity 等其他版本的着色器包会导致渲染管线缺失，游戏场景全黑。",
   "Frame generation": "帧生成",
+  "DLSS-G HUD and subtitles (experimental)": "DLSS-G HUD 和字幕（实验性）",
+  "Composites supported UI separately. For 4K, select DLSS as the frame generator and enable it before launch. Allow about 72 MiB extra VRAM at 4K plus SDK copies.": "单独合成受支持的界面元素。使用 4K 时，请在启动游戏前选择 DLSS 作为帧生成器并启用帧生成。4K 下除 SDK 副本外，还需约 72 MiB 额外显存。",
   "Frame generation unlocker": "帧生成解锁工具",
   "Frame generator": "帧生成技术",
   "Frame rate": "帧率",

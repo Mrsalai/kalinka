@@ -404,6 +404,8 @@ export default {
   "Found {0} unrecognized extra file(s) in shader-replace. Clean them so only VODKA's shipped shaders remain.": "shader-replace 폴더에 알 수 없는 파일이 {0}개 더 있습니다. VODKA에 포함된 셰이더만 남도록 정리하세요.",
   "Found {0} unrecognized file(s) in shader-replace ({1} foreign .dxil). Mixing shader packs from other forks (Victory, LarpCity, etc.) causes missing pipelines and a black 3D world.": "shader-replace 폴더에서 알 수 없는 파일 {0}개를 발견했습니다(외부 .dxil 파일 {1}개 포함). Victory, LarpCity 등 다른 버전의 셰이더 팩을 섞어 쓰면 일부 파이프라인이 누락되고 게임 화면이 검게 나옵니다.",
   "Frame generation": "프레임 생성",
+  "DLSS-G HUD and subtitles (experimental)": "DLSS-G HUD 및 자막 (실험적)",
+  "Composites supported UI separately. For 4K, select DLSS as the frame generator and enable it before launch. Allow about 72 MiB extra VRAM at 4K plus SDK copies.": "지원되는 UI를 별도로 합성합니다. 4K에서는 게임 실행 전에 프레임 생성기로 DLSS를 선택하고 프레임 생성을 켜세요. 4K에서는 SDK 사본 외에 약 72 MiB의 VRAM이 추가로 필요합니다.",
   "Frame generation unlocker": "프레임 생성 잠금 해제 도구",
   "Frame generator": "프레임 생성기",
   "Frame rate": "프레임 속도",

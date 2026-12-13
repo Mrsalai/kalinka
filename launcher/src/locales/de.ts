@@ -378,6 +378,8 @@ export default {
   "Found {0} unrecognized extra file(s) in shader-replace. Clean them so only VODKA's shipped shaders remain.": "Unbekannte Zusatzdateien in shader-replace: {0}. Entferne sie, damit nur die mitgelieferten VODKA-Shader übrig bleiben.",
   "Found {0} unrecognized file(s) in shader-replace ({1} foreign .dxil). Mixing shader packs from other forks (Victory, LarpCity, etc.) causes missing pipelines and a black 3D world.": "Unbekannte Dateien in shader-replace: {0} (davon {1} fremde .dxil-Dateien). Wenn du Shader-Pakete verschiedener Varianten wie Victory oder LarpCity mischst, fehlen Pipelines und die 3D-Welt bleibt schwarz.",
   "Frame generation": "Frame Generation",
+  "DLSS-G HUD and subtitles (experimental)": "HUD und Untertitel mit DLSS-G (experimentell)",
+  "Composites supported UI separately. For 4K, select DLSS as the frame generator and enable it before launch. Allow about 72 MiB extra VRAM at 4K plus SDK copies.": "Blendet unterstützte Oberflächen separat ein. Wähle für 4K vor dem Spielstart DLSS als Frame-Generator und aktiviere Frame Generation. Plane bei 4K rund 72 MiB zusätzlichen Grafikspeicher plus SDK-Kopien ein.",
   "Frame generation unlocker": "Frame-Generation-Unlocker",
   "Frame generator": "Zwischenbildgenerator",
   "Frame rate": "Bildrate",

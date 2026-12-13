@@ -114,6 +114,7 @@ pub struct LaunchOptions {
     pub ds_lightbar: String,
     pub ds_haptics: bool,
     pub dstorage_cache_gb: Option<u64>,
+    pub frame_generation_ui: bool,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
 }
@@ -156,6 +157,7 @@ impl Default for LaunchOptions {
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
             dstorage_cache_gb: None,
+            frame_generation_ui: false,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
         }
@@ -625,6 +627,18 @@ mod tests {
         }
         config.launch.prepare_mode = "unsupported".into();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn frame_generation_ui_defaults_off_independently_of_the_unlocker() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"useMfgUnlocker":false}}"#).unwrap();
+        assert!(!config.launch.frame_generation_ui);
+        config.launch.frame_generation_ui = true;
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["launch"]["frameGenerationUi"], true);
+        let restored = serde_json::from_value::<Config>(saved).unwrap();
+        assert!(restored.launch.frame_generation_ui);
+        assert!(!restored.launch.use_mfg_unlocker);
     }
 
     #[test]

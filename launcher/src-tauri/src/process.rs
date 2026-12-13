@@ -464,6 +464,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
 
     let launch = &config.launch;
+    if launch.frame_generation_ui {
+        child.env("LARP_FRAME_GENERATION_UI", "1");
+    }
     if let Some(workers) = launch.shader_workers {
         // A bare number skips the runtime's initial RAM and driver limits.
         // Auto leaves existing user overrides untouched.
@@ -1045,6 +1048,7 @@ impl Runner {
         let nvidia = crate::hardware::detect().vendor_id == Some(0x10de);
         ensure!(kind != Kind::Profile || nvidia, "NVIDIA profile requires an NVIDIA GPU.");
         if !nvidia {
+            config.launch.frame_generation_ui = false;
             config.launch.use_mfg_unlocker = false;
             config.launch.dlss_int8 = "off".into();
             config.launch.dlss_preset = DEFAULT.into();
@@ -2236,6 +2240,27 @@ mod tests {
     }
 
     #[test]
+    fn frame_generation_ui_only_overrides_play_when_enabled() {
+        const KEY: &str = "LARP_FRAME_GENERATION_UI";
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut config = shader_config(root);
+        assert!(!config.launch.frame_generation_ui);
+        for enabled in [false, true, false] {
+            config.launch.frame_generation_ui = enabled;
+            for kind in [Kind::Play, Kind::Profile, Kind::Shaders] {
+                let child = prepare_command(&config, root, kind).unwrap();
+                let assignment = child.get_envs().find(|(name, _)| name.eq_ignore_ascii_case(KEY));
+                if enabled && kind == Kind::Play {
+                    assert_eq!(assignment.and_then(|(_, value)| value), Some(std::ffi::OsStr::new("1")));
+                } else {
+                    assert!(assignment.is_none(), "{kind:?} must inherit {KEY}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shader_options_match_play_and_preparation_without_clearing_overrides() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -2566,6 +2591,7 @@ mod tests {
         "LARP_PIPELINE_WORKERS",
         "LARP_ANISOTROPY",
         "LARP_WATER_RESOLVE",
+        "LARP_FRAME_GENERATION_UI",
     ];
 
     /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
@@ -2649,6 +2675,7 @@ mod tests {
         launch.shader_workers = Some(4);
         launch.anisotropy = "8".into();
         launch.water_resolve = true;
+        launch.frame_generation_ui = true;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
             .get_envs()
@@ -2666,6 +2693,7 @@ mod tests {
             "LARP_PIPELINE_WORKERS",
             "LARP_ANISOTROPY",
             "LARP_WATER_RESOLVE",
+            "LARP_FRAME_GENERATION_UI",
             "LARP_DUALSENSE",
             "LARP_DS_SDL",
         ] {

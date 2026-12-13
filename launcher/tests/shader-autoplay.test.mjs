@@ -142,6 +142,18 @@ async function changePreparedOption(key, next) {
 test('shader autoplay requires the same water shader through the final save', () => changePreparedOption('waterResolve', true))
 test('shader autoplay requires the same anisotropy through the final save', () => changePreparedOption('anisotropy', '8'))
 
+test('the play-only DLSS-G HUD setting does not invalidate shader preparation', async () => {
+  const s = await fixture()
+  s.check(true)
+  s.config.launch.frameGenerationUi = true
+  s.updateChrome()
+  assert.equal(s.toggle.checked, true)
+  s.shaderStats.ingest('PROGRESS 10/10')
+  s.status(false)
+  await tick()
+  assert.deepEqual(s.calls, [['start_process', 'play']])
+})
+
 test('switching folders disables autoplay until a new preparation uses the new folder', async () => {
   const s = await fixture()
   s.tab = 'Settings'

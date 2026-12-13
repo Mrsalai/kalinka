@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import {
   launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, renderDimensions, segmentedTitleControls,
-  isBinarySwitchDef, titleSwitchOff,
+  isBinarySwitchDef, titleSwitchOff, upscalingTabFields, outputSize,
   advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions,
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
@@ -262,7 +262,7 @@ function launchFieldState(launch) {
   const functions = main.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const config = { launch }
   const state = {
-    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, getLanguage,
+    config, boot: { defaultLaunch: { ...config.launch } }, launchFields, getLanguage, renderSwitch, outputSize,
     t, esc, tx: (...args) => esc(t(...args)), icons: {},
     HTMLInputElement: class {}, isNvidiaGpu: () => false, settingValue: () => 'default',
     setLaunchOptionValue(key, value) { config.launch[key] = value },
@@ -272,6 +272,50 @@ function launchFieldState(launch) {
   }).outputText, state)
   return state
 }
+
+test('DLSS-G HUD and subtitle recomposition is independent of the unlocker and needs explicit DLSS at 4K', async () => {
+  const field = launchFields.find(f => f.key === 'frameGenerationUi')
+  assert.equal(field.control, 'toggle')
+  assert.equal(upscalingTabFields.filter(k => k === field.key).length, 1)
+  const state = launchFieldState({ console: 'series-x', resolution: 'default', frameGenerationUi: false, useMfgUnlocker: false })
+  const settings = { frame_generator: 'default', frame_generation: '2x', upscaler: 'dlss' }
+  state.settingValue = key => settings[key]
+  state.isNvidiaGpu = () => true
+  const disabled = () => state.getFieldDimState(field.key).disabled
+  assert.equal(disabled(), true)
+  state.config.launch.console = 'series-s'
+  assert.equal(disabled(), false)
+  state.config.launch.resolution = '3840x2160'
+  assert.equal(disabled(), true)
+  settings.frame_generator = 'dlss'
+  assert.equal(disabled(), false)
+  for (const [key, value] of [
+    ['frame_generator', 'fsr'], ['frame_generator', 'xess'], ['upscaler', 'off'],
+    ['frame_generation', 'default'], ['frame_generation', 'off'],
+  ]) {
+    const previous = settings[key]
+    settings[key] = value
+    assert.equal(disabled(), true, key + ' ' + value)
+    settings[key] = previous
+  }
+  state.isNvidiaGpu = () => false
+  assert.equal(disabled(), true)
+  state.isNvidiaGpu = () => true
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    const html = state.renderLaunchFieldRow(field)
+    assert.match(html, /data-option="frameGenerationUi"/)
+    assert.doesNotMatch(html, / checked| disabled>/)
+    for (const term of ['DLSS-G', '4K', '72 MiB', 'SDK']) assert.ok(html.includes(term), code + ' ' + term)
+    if (code !== 'en') assert.notEqual(t(field.label), field.label, code)
+    for (const checked of [true, false]) {
+      const input = Object.assign(new state.HTMLInputElement(), { type: 'checkbox', checked, reportValidity: () => true })
+      state.handleLaunchInput(input, field.key)
+      assert.equal(state.config.launch.frameGenerationUi, checked)
+      assert.equal(state.config.launch.useMfgUnlocker, false)
+    }
+  }
+})
 
 test('Graphics exposes only supported anisotropy levels and keeps texture mip bias', async () => {
   const field = launchFields.find(f => f.key === 'anisotropy')

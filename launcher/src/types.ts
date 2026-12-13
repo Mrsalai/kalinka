@@ -70,6 +70,7 @@ export interface LaunchOptions {
   dsLightbar: string
   dsHaptics: boolean
   dstorageCacheGb: number | null
+  frameGenerationUi: boolean
   useMfgUnlocker: boolean
   mfgUnlocker: string
 }
