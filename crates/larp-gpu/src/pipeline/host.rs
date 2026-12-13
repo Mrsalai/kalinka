@@ -330,10 +330,10 @@ impl GraphicsState {
         )
     }
 
-    /// The targets it draws to, as text: their formats and the depth
-    /// format (`make::listed`'s choice of quad mask variants).
-    pub(crate) fn target_set(&self) -> String {
-        format!("{:?} {}", self.targets, self.depth_format.0)
+    /// Match all fields of the former debug string, including unused slots,
+    /// without formatting or allocating a string per pipeline during replay.
+    pub(crate) fn target_set(&self) -> (u32, [i32; 8], i32) {
+        (self.targets.NumRenderTargets, self.targets.RTFormats.map(|f| f.0), self.depth_format.0)
     }
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
@@ -2225,6 +2225,29 @@ mod tests {
         };
         let subobject = InputLayoutSubobject { kind: 12, _pad: 0, layout };
         unsafe { g.read(12, std::ptr::from_ref(&subobject).cast()) }
+    }
+
+    #[test]
+    fn quad_target_keys_preserve_all_format_and_count_distinctions() {
+        let mut cases = Vec::new();
+        for count in [0, 1, 6, 8] {
+            for i in 0..8 {
+                for depth in [DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D32_FLOAT] {
+                    for color in [DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R8G8B8A8_UNORM] {
+                        let mut g = GraphicsState::default();
+                        g.targets.NumRenderTargets = count;
+                        g.targets.RTFormats[i] = color;
+                        g.depth_format = depth;
+                        cases.push((g.target_set(), format!("{:?} {}", g.targets, g.depth_format.0)));
+                    }
+                }
+            }
+        }
+        for (key, old) in &cases {
+            for (other, previous) in &cases {
+                assert_eq!(key == other, old == previous);
+            }
+        }
     }
 
     #[test]
