@@ -394,6 +394,13 @@ impl Pending {
             || (self.asked.load(Ordering::Relaxed) == u64::MAX && extra_retention(self.base.is_some()))
     }
 
+    fn idle_for_warmup(&self) -> bool {
+        self.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+            && self.asked.load(Ordering::Relaxed) == u64::MAX
+            && !self.warmed.load(Ordering::Relaxed)
+            && self.made.get().is_none()
+    }
+
     /// Only graphics needed solely for the disk cache may bypass the queue.
     /// Ask about retention policy, not the current RAM allowance. Only the
     /// worker that will actually load a PSO may consume a preload admission.
@@ -407,13 +414,7 @@ impl Pending {
         if mode != super::manifest::Mode::On || self.computes() || may_retain(retain, self.base.is_some()) {
             return false;
         }
-        let idle = || {
-            self.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
-                && !self.warmed.load(Ordering::Relaxed)
-                && self.asked.load(Ordering::Relaxed) == u64::MAX
-                && self.made.get().is_none()
-                && preload_floor_for(preload, self.preload_tier()).is_none()
-        };
+        let idle = || self.idle_for_warmup() && preload_floor_for(preload, self.preload_tier()).is_none();
         // Never hold QUEUE during a manifest lookup or disk access. A
         // competing producer, preload promotion or draw can win meanwhile.
         if !idle() || !covered() {
@@ -1424,8 +1425,22 @@ pub(super) fn save_usage() {
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
+    shared_entry(p).0
+}
+
+fn shared_entry(p: Pending) -> (Arc<Pending>, bool) {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    intern(shared.get_or_insert_with(HashMap::new), p)
+}
+
+/// Only the first creation may add a menu candidate. Decide this under
+/// the shared table lock, then release it before touching the work queue.
+fn intern(table: &mut HashMap<String, Arc<Pending>>, p: Pending) -> (Arc<Pending>, bool) {
+    use std::collections::hash_map::Entry;
+    match table.entry(p.key.clone()) {
+        Entry::Occupied(e) => (Arc::clone(e.get()), false),
+        Entry::Vacant(e) => (Arc::clone(e.insert(Arc::new(p))), true),
+    }
 }
 
 /// Confirmed cache hits that never entered WAITING or FINISHED.
@@ -1492,13 +1507,13 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         }
     });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
-    let p = shared(p);
+    let (p, first) = shared_entry(p);
     if !p.computes() && prior_draws().contains(p.key()) {
         p.mark_preload_drawn();
     }
     if preload_on_creation(lazy, p.computes(), p.preload_tier(), preload_no_depth_mode()) {
         queue(&p);
-    } else {
+    } else if first {
         defer_to_menu(&p);
     }
     if lazy && !p.computes() {
@@ -1533,7 +1548,7 @@ fn defer_to_menu(p: &Arc<Pending>) {
         }
     });
     if *running && !p.shaders.is_empty() && super::skipped_shader(&p.shaders).is_none() {
-        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).deferred.push_back(p.clone());
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).defer(p);
     }
 }
 
@@ -1961,6 +1976,14 @@ impl Queue {
         }
     }
 
+    fn defer(&mut self, p: &Arc<Pending>) {
+        // A concurrent creation may already have returned the shared
+        // pipeline to a draw while the first creator started the worker.
+        if p.idle_for_warmup() {
+            self.deferred.push_back(Arc::clone(p));
+        }
+    }
+
     /// Share the normal queue lock so a draw racing us will either take
     /// this pipeline first or observe MAKING and use the usual wait path.
     fn claim_deferred(&mut self) -> Option<Arc<Pending>> {
@@ -1968,11 +1991,7 @@ impl Queue {
         // the deferred pipelines before returning to the menu.
         for _ in 0..64 {
             let p = self.deferred.pop_front()?;
-            if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
-                && p.asked.load(Ordering::Relaxed) == u64::MAX
-                && !p.warmed.load(Ordering::Relaxed)
-                && p.made.get().is_none()
-            {
+            if p.idle_for_warmup() {
                 p.queue_state.store(MAKING, Ordering::Relaxed);
                 return Some(p);
             }
@@ -3057,6 +3076,35 @@ mod tests {
         assert!(!menu_idle(Now { since_world: Some(Duration::ZERO), ..menu }));
         assert!(!menu_idle(Now { since_present: Some(Duration::from_secs(1)), ..menu }));
         assert!(!menu_idle(Now { shaders: Some((12, 100)), ..menu }));
+    }
+
+    #[test]
+    fn repeated_creations_keep_one_menu_entry_while_the_worker_is_paused() {
+        let mut table = HashMap::new();
+        let mut q = Queue::new();
+        let shader = test_shader("vertex");
+        for _ in 0..10_000 {
+            let (p, first) = intern(&mut table, Pending::new(vec![shader.clone()], None));
+            if first {
+                q.defer(&p);
+            }
+        }
+        assert_eq!(table.len(), 1);
+        assert_eq!(q.deferred.len(), 1);
+        let p = table.values().next().unwrap();
+        assert_eq!(Arc::strong_count(p), 2);
+        assert!(Arc::ptr_eq(&q.claim_deferred().unwrap(), p));
+        assert_eq!(Arc::strong_count(p), 1);
+    }
+
+    #[test]
+    fn a_draw_racing_the_first_creation_prevents_menu_admission() {
+        let mut q = Queue::new();
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(q.push(&p, REQUESTED), Some(true));
+        q.defer(&p);
+        assert!(q.deferred.is_empty());
+        assert!(Arc::ptr_eq(&q.pop_requested(0).unwrap(), &p));
     }
 
     #[test]

@@ -103,12 +103,40 @@ fn key(name: &str, body: &[u8]) -> Option<String> {
 }
 
 pub(in crate::pipeline) fn count(dir: &Path) -> io::Result<usize> {
-    let bytes = read(&dir.join(FILE))?;
+    let file = match fs::File::open(dir.join(FILE)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    count_records(BufReader::with_capacity(IO_BUFFER, file))
+}
+
+/// Status needs only the number of complete, nonempty records. Skip each
+/// body in the read buffer so even a torn length never sizes an allocation.
+fn count_records(mut input: impl BufRead) -> io::Result<usize> {
+    let mut header = [0; TAG.len()];
+    if !read_field(&mut input, &mut header)? || &header != TAG {
+        return Ok(0);
+    }
     let mut n = 0;
-    records(FILE, &bytes, |b| {
-        n += usize::from(!b.is_empty());
-        true
-    });
+    let mut len = [0; 4];
+    while read_field(&mut input, &mut len)? {
+        let mut left = u32::from_le_bytes(len) as usize;
+        if left == 0 {
+            continue;
+        }
+        while left != 0 {
+            let used = match input.fill_buf() {
+                Ok([]) => return Ok(n),
+                Ok(bytes) => left.min(bytes.len()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            input.consume(used);
+            left -= used;
+        }
+        n += 1;
+    }
     Ok(n)
 }
 
@@ -279,6 +307,38 @@ fn repair_keeps_good_records_after_a_bad_one_and_backs_up_the_original() -> io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_counts_complete_records_across_buffer_boundaries() -> io::Result<()> {
+        let mut bytes = TAG.to_vec();
+        write_records(&mut bytes, FILE, &[b"first", b"", b"", b"another record", b"first"])?;
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(b"torn");
+        for end in 0..=bytes.len() {
+            let data = &bytes[..end];
+            let mut expected = 0;
+            records(FILE, data, |body| {
+                expected += usize::from(!body.is_empty());
+                true
+            });
+            for capacity in [1, 3, 11, 128] {
+                let reader = BufReader::with_capacity(capacity, data);
+                assert_eq!(count_records(reader)?, expected, "end={end}, capacity={capacity}");
+            }
+        }
+        assert_eq!(count_records(bytes.as_slice())?, 3);
+        bytes[0] ^= 1;
+        assert_eq!(count_records(bytes.as_slice())?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn status_does_not_create_a_missing_list() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("vodka-status-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        assert_eq!(count(&dir)?, 0);
+        fs::remove_dir(dir)
+    }
 
     #[test]
     fn local_order_survives_duplicates_and_repeated_imports() -> io::Result<()> {
