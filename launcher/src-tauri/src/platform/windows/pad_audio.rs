@@ -1,5 +1,7 @@
 //! Read-only Windows audio checks. Match physical controllers by container,
 //! including disabled outputs, without opening HID handles or playing sound.
+pub(crate) mod feedback;
+
 use anyhow::{Result, ensure};
 use serde::Serialize;
 use windows::Win32::{
@@ -37,6 +39,9 @@ pub(crate) struct PadAudio {
     muted: Option<bool>,
     volume: Option<u8>,
     primary: bool,
+    // Per-launch sequence number. Neither PnP IDs nor device paths go to the UI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session: Option<u32>,
 }
 
 impl PadAudio {
@@ -49,6 +54,7 @@ impl PadAudio {
             muted: None,
             volume: None,
             primary: false,
+            session: None,
         }
     }
 }
@@ -75,8 +81,11 @@ fn controller(instance: &str) -> Option<(bool, bool)> {
 }
 
 #[tauri::command]
-pub(crate) async fn dualsense_audio() -> crate::Reply<Vec<PadAudio>> {
-    tauri::async_runtime::spawn_blocking(|| crate::reply(inspect()))
+pub(crate) async fn dualsense_audio(
+    state: tauri::State<'_, crate::Launcher>,
+) -> crate::Reply<Vec<PadAudio>> {
+    let feedback = state.feedback.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::reply(inspect(&feedback)))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -175,7 +184,7 @@ fn read_output(device: &IMMDevice, pad: &mut PadAudio) {
     }
 }
 
-fn inspect() -> Result<Vec<PadAudio>> {
+fn inspect(feedback: &feedback::Control) -> Result<Vec<PadAudio>> {
     let mut pads = Vec::new();
     for instance in devices(w!("USB"))?.into_iter().chain(devices(w!("HID"))?) {
         let Some((edge, bt)) = controller(&instance) else {
@@ -194,20 +203,25 @@ fn inspect() -> Result<Vec<PadAudio>> {
         };
         pads.push((id, PadAudio::new(edge, state)));
     }
+    feedback.identify(&mut pads);
     if pads.iter().any(|(_, pad)| pad.state == State::Missing) {
-        // SAFETY: balance every successful initialization, including S_FALSE.
-        // A worker in an existing apartment can use that apartment instead.
-        let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if init != RPC_E_CHANGED_MODE {
-            init.ok()?;
-        }
-        let result = scan_outputs(&mut pads);
-        if init.is_ok() {
-            unsafe { CoUninitialize() };
-        }
-        result?;
+        with_com(|| scan_outputs(&mut pads))?;
     }
     Ok(pads.into_iter().map(|(_, pad)| pad).collect())
+}
+
+fn with_com<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
+    // SAFETY: balance every successful initialization, including S_FALSE.
+    // A worker in an existing apartment can use that apartment instead.
+    let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if init != RPC_E_CHANGED_MODE {
+        init.ok()?;
+    }
+    let result = run();
+    if init.is_ok() {
+        unsafe { CoUninitialize() };
+    }
+    result
 }
 
 fn scan_outputs(pads: &mut [(Option<GUID>, PadAudio)]) -> Result<()> {
@@ -278,6 +292,9 @@ mod tests {
     #[test]
     #[ignore = "read the current Windows playback configuration"]
     fn live_audio() {
-        println!("{}", serde_json::to_string(&inspect().unwrap()).unwrap());
+        println!(
+            "{}",
+            serde_json::to_string(&inspect(&feedback::Control::default()).unwrap()).unwrap()
+        );
     }
 }

@@ -1,5 +1,6 @@
 /** Health of the Windows playback endpoint. No controller identifiers leave the backend. */
 export interface PadAudio {
+  session?: number
   edge: boolean
   state: 'active' | 'disabled' | 'missing' | 'bluetooth' | 'unknown'
   primary: boolean

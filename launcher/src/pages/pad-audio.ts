@@ -3,6 +3,18 @@ import { icons } from '../controls'
 import { padAudioRows, type PadAudio } from '../padAudio'
 import { el, replaceContent, tx } from '../render'
 import { state } from '../state'
+import { showGuide, type PadGuide, type SaveLevel } from '../pad-test/dialog'
+
+let guide: PadGuide | undefined
+
+export function openPadGuide(save: SaveLevel): void {
+  if (guide || state.tab !== 'Settings' || !state.boot.platform.padAudio) return
+  state.capturingBind = null
+  guide = showGuide(pads, () => refreshPadAudio(true), () => {
+    guide = undefined
+    el('pad-guide-open')?.focus({ preventScroll: true })
+  }, save)
+}
 
 let busy = false
 let lastCheck = 0
@@ -15,6 +27,7 @@ let dismissed = ''
 const content = new WeakMap<HTMLElement, string>()
 
 function drawPadAudio(): void {
+  guide?.sync(pads)
   const host = el('pad-audio')
   if (!host) return
   const play = state.tab === 'Play'
@@ -35,7 +48,13 @@ function drawPadAudio(): void {
       ${play
         ? `<button type="button" class="btn sm ghost" data-action="dismiss-pad-audio">${tx('Dismiss')}</button>`
         : `<button id="pad-recheck" type="button" class="btn sm ghost" data-action="recheck-pad-audio">${icons.refresh}${tx('Recheck')}</button>`}
-    </div></div>`
+    </div></div>${play ? '' : `
+    <button type="button" class="pad-guide-open" id="pad-guide-open" data-action="open-pad-guide" aria-haspopup="dialog">
+      <span class="pad-guide-mini" aria-hidden="true"></span>
+      <span><strong>${tx('Controller feedback test')}</strong>
+        <span>${tx('Adaptive triggers, grip haptics and speaker')}</span></span>
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m7 4 6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>`}`
   if (content.get(host) !== html) {
     content.set(host, html)
     replaceContent(host, html)
