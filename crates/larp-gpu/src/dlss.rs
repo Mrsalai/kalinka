@@ -52,13 +52,12 @@ use windows::core::Interface;
 use crate::console::Console;
 use crate::object::This;
 
+mod bias_mask;
+
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
 /// `LARP_UPSCALER=off` leaves the title's own, unhooked.
 pub fn wanted() -> bool {
-    // Title startup checks this before preparing either upscaler on the host device.
-    crate::streamline::load_mfg_unlocker();
-    crate::streamline::load_dlss_int8();
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_UPSCALER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off")))
 }
@@ -81,7 +80,6 @@ static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
 static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
 const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
-static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
 
 /// Why DLSS, FSR and XeSS, by their number less one, cannot answer in this run.
 static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
@@ -143,7 +141,13 @@ static BUDGETED_OUTPUT: OnceLock<(u32, u32)> = OnceLock::new();
 
 /// Called once by the host's first settings apply after all budget patches succeed.
 pub fn render_pools_ready(width: u32, height: u32) {
-    let _ = BUDGETED_OUTPUT.set((width, height));
+    if BUDGETED_OUTPUT.set((width, height)).is_ok()
+        && TAKEN.load(Relaxed) == NOT_TAKEN && SIZES.load(Relaxed) == 0
+        && RESET_REQUEST.load(Relaxed) != 0
+        && let Some(scale) = dlss_mip_scale(selection(), None)
+    {
+        crate::mip_bias::set_scale(Some(scale));
+    }
 }
 
 /// Series S needs the enlarged pools even when the output is a stock size.
@@ -214,6 +218,10 @@ pub fn ask_scale(scale: f64) {
 /// its request is the byte at `request`.
 pub fn reset_hooked(request: usize) {
     RESET_REQUEST.store(request, Relaxed);
+    // Both upscaler hooks are installed and the title has not started.
+    if let Some(scale) = dlss_mip_scale(selection(), None) {
+        crate::mip_bias::set_scale(Some(scale));
+    }
 }
 
 /// The begin of the render thread's frames is hooked
@@ -308,16 +316,13 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
-/// The DLSS render-to-output width ratio. Before the title sizes its targets,
-/// use the selected scale for samplers created during startup.
-pub(crate) fn render_ratio() -> Option<f32> {
-    let selected = selection();
-    if upscaler_of(selected) != DLSS {
-        return None;
-    }
-    let measured = RENDER_RATIO.load(Relaxed);
-    let ratio = f32::from_bits(if measured == 0 { selected as u32 } else { measured });
-    (ratio.is_finite() && ratio > 0.0).then_some(ratio)
+// Tequila 94e3ef8: the first samplers can precede the first dispatch.
+// Use only the selected, available DLSS backend and replace the provisional
+// scale as soon as the title sizes its targets (including tile rounding).
+fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
+    (upscaler_of(selected) == DLSS)
+        .then(|| measured.unwrap_or_else(|| f32::from_bits(selected as u32)))
+        .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
 }
 
 /// The title's frame reset is about to set its output and render size, the
@@ -325,12 +330,12 @@ pub(crate) fn render_ratio() -> Option<f32> {
 pub fn resetting() {
     SIZES.store(0, Relaxed);
     crate::slotfree::frame_reset();
+    crate::rr::reset_guides(None);
     let asked = asked_for();
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
-        RENDER_RATIO.store(0, Relaxed);
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
             scale = f32::from_bits(asked as u32),
@@ -369,8 +374,11 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         }
     }
     let render = scaled_size(width, height, scale, upscaler_of(selected));
-    if width > 0 {
-        RENDER_RATIO.store((render.0 as f32 / width as f32).to_bits(), Relaxed);
+    // The size hook can be installed even if the mode hook failed.
+    if width > 0 && render.0 > 0 && NOT_USED.get().is_none()
+        && let Some(scale) = dlss_mip_scale(selected, Some(render.0 as f32 / width as f32))
+    {
+        crate::mip_bias::set_scale(Some(scale));
     }
     render
 }
@@ -609,10 +617,6 @@ pub fn rr_at_start() -> bool {
     rr_available() && asked_upscaler() == DLSS
 }
 
-pub(crate) fn evaluated_count() -> u64 {
-    EVALUATED.load(Relaxed)
-}
-
 /// NGX's calls are not thread-safe: every one goes under this.
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -642,7 +646,7 @@ fn core_folders() -> Vec<String> {
 }
 
 /// A text value under `HKEY_LOCAL_MACHINE`.
-fn registry_text(key: &str, value: &str) -> Option<String> {
+pub(super) fn registry_text(key: &str, value: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
     let key = wide(key);
     let value = wide(value);
@@ -769,8 +773,10 @@ fn rr_runtime_present(model: Option<&str>) -> bool {
 /// Err: why DLSS is not used.
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
-    crate::streamline::load_dlss_int8();
     let host = crate::host::host().ok_or("no host D3D12 device")?;
+    if !larp_shader::emit::host_nvidia() {
+        return Err("DLSS requires an NVIDIA adapter".to_owned());
+    }
     let (module, core) = load_core()?;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
     let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
@@ -1428,11 +1434,16 @@ fn feature_request(
     }
 }
 
-#[derive(Default)]
-struct FeatureSlot {
-    feature: Option<Arc<Feature>>,
+struct FeatureSlot<T = Feature> {
+    feature: Option<Arc<T>>,
     /// A refused creation is only retried with a different request.
     refused: Option<FeatureRequest>,
+}
+
+impl<T> Default for FeatureSlot<T> {
+    fn default() -> Self {
+        Self { feature: None, refused: None }
+    }
 }
 
 fn ensure_feature(
@@ -1454,19 +1465,21 @@ fn ensure_feature(
     }) {
         return (slot.feature.clone(), false);
     }
-    let make = slot.refused != Some(request);
-    let feature = if make {
+    // A refused request can coexist with a different, prewarmed SR
+    // feature. A cache hit on the refusal must leave that fallback intact.
+    if slot.refused == Some(request) {
+        return (None, false);
+    }
+    let feature = {
         let _held = lock();
         make_feature(ngx, ctx, raw, request).map(Arc::new)
-    } else {
-        None
     };
     slot.refused = feature.is_none().then_some(request);
     let old = std::mem::replace(&mut slot.feature, feature.clone());
     // Dropping the last share calls NGX and takes its lock.
     drop(slot);
     drop(old);
-    (feature, make)
+    (feature, true)
 }
 
 fn release_idle(slot: &Mutex<FeatureSlot>) -> bool {
@@ -1484,25 +1497,44 @@ fn keep_sr_with_rr() -> bool {
     *KEEP.get_or_init(|| crate::enabled_by_default("LARP_DLSS_KEEP_SR"))
 }
 
-// A first frame rendered with RR can leave the SR slot empty until a
-// cutscene. Create that fallback once alongside the first RR feature when
-// the adapter has room. Never extend G-buffer lifetimes across scene cuts.
+// Tequila 94e3ef8: RR can first succeed well after dispatch one. Prepare
+// SR on that creation if there's room and the fallback slot is vacant.
+// Check vacancy under the same lock as creation so a concurrent SR
+// evaluation can never lose its feature or its refusal history.
+fn standby_request(rr: FeatureRequest, resident: bool, refused: Option<FeatureRequest>) -> Option<FeatureRequest> {
+    let sr = FeatureRequest { packed: None, ..rr };
+    (!resident && refused != Some(sr)).then_some(sr)
+}
+
 fn prewarm_room(budget: u64, used: u64) -> bool {
     budget >= 10 << 30 && budget.saturating_sub(used) >= 2 << 30
 }
 
-fn prewarm_sr() -> bool {
-    keep_sr_with_rr() && crate::enabled_by_default("LARP_RR_PREWARM_SR")
-        && crate::cardmem::figures().is_some_and(|m| prewarm_room(m.budget, m.used))
+// Only the feature changes on success. A prior refusal belongs to the
+// real SR request and must survive either outcome of this speculative one.
+impl<T> FeatureSlot<T> {
+    fn install_standby(&mut self, standby: &Option<Arc<T>>) {
+        debug_assert!(self.feature.is_none());
+        self.feature.clone_from(standby);
+    }
 }
 
-impl Feature {
-    fn needs_reset(&self, dispatch: u64, reset: bool) -> bool {
-        reset || self.last_evaluated.load(Relaxed).checked_add(1) != Some(dispatch)
-    }
-
-    fn evaluated(&self, dispatch: u64, result: u32) {
-        self.last_evaluated.store(if succeeded(result) { dispatch } else { 0 }, Relaxed);
+// Adapted from vaststudios #672 (e52c97c1). Return the reset NGX actually
+// used only on success. A failed RR attempt leaves SR's history independent.
+fn evaluate_with_history(
+    last_evaluated: &AtomicU64,
+    dispatch: u64,
+    reset: bool,
+    evaluate: impl FnOnce(bool) -> u32,
+) -> Result<bool, u32> {
+    let reset = reset || last_evaluated.load(Relaxed).checked_add(1) != Some(dispatch);
+    let result = evaluate(reset);
+    if succeeded(result) {
+        last_evaluated.store(dispatch, Relaxed);
+        Ok(reset)
+    } else {
+        last_evaluated.store(0, Relaxed);
+        Err(result)
     }
 }
 
@@ -1571,11 +1603,19 @@ fn input(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
 
 /// As [`input`], the host copy itself (for [`crate::fsr`]).
 pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
+    resolved_input(list, resource, crate::resource::alias_of(resource))
+}
+
+fn resolved_input<'a>(
+    list: &crate::host::HostList,
+    resource: This,
+    source: Option<This>,
+) -> Option<&'a ID3D12Resource> {
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     if resource.is_null() {
         return None;
     }
-    let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source));
+    let aliased = source.is_some_and(|source| crate::texture::alias(list, resource, source));
     #[cfg(feature = "diagnostics")]
     if !aliased
         && let Some(t) = crate::resource::host_resource(resource)
@@ -1605,6 +1645,56 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
     crate::resource::host_resource(resource)
 }
 
+// Adapted from ZerefDragnee1l's LarpCity #1558. The title can leave the
+// reactive mask in its producer's UAV layout. input() tracks use, while
+// transitions on title textures must be recorded as enhanced barriers.
+const MASK_READ: u32 = 0x40; // D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+const MASK_OFFSET: usize = 0xD8;
+const MASK_STATE: usize = MASK_OFFSET + std::mem::offset_of!(crate::ffx::Resource, state);
+const _: () = assert!(MASK_STATE == 0x100);
+
+/// RR and its SR fallback borrow the same title texture. Restore the
+/// producer's layout once, including on a failed fallback's early return.
+struct RestoreMask<F: Fn(u32, u32)> {
+    transition: F,
+    before: u32,
+}
+
+impl<F: Fn(u32, u32)> Drop for RestoreMask<F> {
+    fn drop(&mut self) {
+        (self.transition)(MASK_READ, self.before);
+    }
+}
+
+fn reactive_input<T, F: Fn(u32, u32)>(
+    state: Option<u32>,
+    placed_alias: bool,
+    transition: F,
+    input: impl FnOnce() -> Option<T>,
+) -> (Option<T>, Option<RestoreMask<F>>) {
+    let Some(state) = state else { return (None, None) };
+    let Some(before) = crate::ffx::texture_legacy_state(state) else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                state = format_args!("{state:#x}"),
+                "DLSS: skipping title reactive mask with unsupported texture state (said once)"
+            );
+        }
+        return (None, None);
+    };
+    // For a format alias the input path copies into an untracked placed
+    // texture in COMMON. The producer layout does not describe that copy.
+    let restore = (!placed_alias && before & MASK_READ == 0).then(|| {
+        transition(before, MASK_READ);
+        RestoreMask { transition, before }
+    });
+    match input() {
+        Some(resource) => (Some(resource), restore),
+        None => (None, None), // drop any restore guard before returning
+    }
+}
+
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
 /// title's list stands.
@@ -1629,7 +1719,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
-    let reactive = resource(0xD8);
+    let title_mask = resource(MASK_OFFSET);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1746,10 +1836,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return code;
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
-    let mut code = FFX_ERROR;
+    let mut evaluated_reset = None;
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
+    if reset {
+        crate::rr::reset_guides(Some(crate::queue::presented() + 1));
+    }
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         // The colour's host copy once, for the upscaler and Ray Reconstruction both.
@@ -1771,7 +1864,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         let exposure = input(list, exposure);
-        let reactive = input(list, reactive);
+        let mask_state = (bias_mask::use_title()
+            && !title_mask.is_null()
+            && crate::resource::host_side(title_mask).is_some())
+            .then(|| read::<u32>(desc, MASK_STATE));
+        let mask_alias = mask_state.and_then(|_| crate::resource::alias_of(title_mask));
+        let (reactive, restore_mask) = reactive_input(
+            mask_state,
+            mask_alias.is_some(),
+            |from, to| crate::barriers::title_transition(list, title_mask as usize, u32::MAX, from, to),
+            || resolved_input(list, title_mask, mask_alias).map(ID3D12Resource::as_raw),
+        );
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
@@ -1798,53 +1901,50 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let wtv = guides.view.map(|v| v.world_to_view);
                 let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
                 let rr_reset = reset || crate::rr::switching(true);
-                let rr_reactive = reactive.or_else(|| guides.reactive.as_ref().map(Interface::as_raw));
-                let (result, rr_reset) = {
+                let rr_reactive = bias_mask::for_dispatch(true, reactive, guides.reactive.as_ref().map(Interface::as_raw));
+                let result = {
                     let _held = lock();
-                    let rr_reset = feature.needs_reset(dispatch, rr_reset);
-                    set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, rr_reset);
-                    map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
-                    map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
-                    map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
-                    map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                    map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", rr_reactive.unwrap_or(std::ptr::null_mut()));
-                    map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                    map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
-                    map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
-                    // SAFETY: open host list, live RR feature, guide textures and parameter map.
-                    let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
-                    feature.evaluated(dispatch, result);
-                    (result, rr_reset)
+                    evaluate_with_history(&feature.last_evaluated, dispatch, rr_reset, |reset| {
+                        set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, reset);
+                        map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
+                        map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
+                        map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
+                        map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                        map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                        map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", rr_reactive.unwrap_or(std::ptr::null_mut()));
+                        map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                        map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
+                        map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
+                        // SAFETY: open host list, live RR feature, guide textures and parameter map.
+                        unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+                    })
                 };
                 state.after_foreign(list);
                 list.hold(Box::new(feature));
-                if succeeded(result) {
+                evaluated_reset = result.map_err(crate::rr::eval_failed).ok();
+                if evaluated_reset.is_some() {
                     if !keep_sr_with_rr() {
                         release_idle(&ctx.feature);
-                    } else if made && dispatch == 1 && prewarm_sr() {
-                        let sr = FeatureRequest { packed: None, ..request };
-                        let (standby, created) = ensure_feature(ngx, ctx, &ctx.feature, raw, render, sr);
-                        if created {
+                    } else if made && crate::enabled_by_default("LARP_RR_PREWARM_SR") {
+                        let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(sr) = standby_request(request, slot.feature.is_some(), slot.refused)
+                            && crate::cardmem::fresh_figures().is_some_and(|m| prewarm_room(m.budget, m.used))
+                        {
+                            let standby = {
+                                let _held = lock();
+                                make_feature(ngx, ctx, raw, sr).map(Arc::new)
+                            };
+                            // A speculative failure must not poison a real SR request.
+                            slot.install_standby(&standby);
+                            drop(slot);
                             state.after_foreign(list);
-                        }
-                        if let Some(standby) = standby {
-                            list.hold(Box::new(standby));
-                        } else if created {
-                            // A speculative failure must not prevent a later real SR request.
-                            let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-                            if slot.refused == Some(sr) {
-                                slot.refused = None;
+                            if let Some(feature) = standby {
+                                list.hold(Box::new(feature));
                             }
                         }
                     }
                     crate::rr::took(true);
                     crate::rr::eval_succeeded();
-                    EVALUATED.fetch_add(1, Relaxed);
-                    RESETS.fetch_add(u64::from(rr_reset), Relaxed);
-                    code = FFX_OK;
-                } else {
-                    crate::rr::eval_failed(result);
                 }
             } else {
                 if made || guides.converted {
@@ -1854,7 +1954,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
 
-        if code != FFX_OK {
+        if evaluated_reset.is_none() {
             if !crate::rr::ready() && release_idle(&ctx.rr_feature) {
                 crate::rr::release_guides();
             }
@@ -1868,29 +1968,28 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
             crate::cardzones::own(list, "layer: DLSS upscale");
             let sr_reset = reset || crate::rr::switching(false);
-            let (result, sr_reset) = {
+            let sr_reactive = bias_mask::for_dispatch(false, reactive, None);
+            let result = {
                 let _held = lock();
-                let sr_reset = feature.needs_reset(dispatch, sr_reset);
-                set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, sr_reset);
-                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive.unwrap_or(std::ptr::null_mut()));
-                // SAFETY: an open host list, a live feature and its map.
-                let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
-                feature.evaluated(dispatch, result);
-                (result, sr_reset)
+                evaluate_with_history(&feature.last_evaluated, dispatch, sr_reset, |reset| {
+                    set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, reset);
+                    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", sr_reactive.unwrap_or(std::ptr::null_mut()));
+                    // SAFETY: an open host list, a live feature and its map.
+                    unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
+                })
             };
             state.after_foreign(list);
             list.hold(Box::new(feature));
-            if succeeded(result) {
+            evaluated_reset = result.map_err(|result| once_failed("evaluating", result)).ok();
+            if evaluated_reset.is_some() {
                 crate::rr::took(false);
-                EVALUATED.fetch_add(1, Relaxed);
-                RESETS.fetch_add(u64::from(sr_reset), Relaxed);
-                code = FFX_OK;
-            } else {
-                once_failed("evaluating", result);
             }
         }
 
-        if code == FFX_OK {
+        drop(restore_mask);
+        if let Some(reset) = evaluated_reset {
+            EVALUATED.fetch_add(1, Relaxed);
+            RESETS.fetch_add(u64::from(reset), Relaxed);
             if dispatch == 1 {
                 tracing::info!(
                     input = format_args!("{}x{}", render[0], render[1]),
@@ -1935,7 +2034,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             );
         }
     }
-    code
+    if evaluated_reset.is_some() {
+        FFX_OK
+    } else {
+        crate::dlssfg::missed_upscale(ran.then_some(title_list));
+        FFX_ERROR
+    }
 }
 
 // SAFETY: two integers that name NGX objects; they are used under `LOCK`.
@@ -1988,6 +2092,140 @@ mod tests {
         Console, DLSS, FSR, OWN, QUALITY, XESS, feature_request, scaled_size, native_allowed, perf_quality,
         resolved_scale, sanitize_pre_exposure,
     };
+
+    #[test]
+    fn frame_history_forwards_the_evaluated_reset_across_gaps_and_switches() {
+        use super::{AtomicU64, evaluate_with_history};
+        let sr = AtomicU64::new(0);
+        let rr = AtomicU64::new(0);
+        // The caller supplies the title reset or a change of mode. A gap
+        // in this feature's dispatch numbers can also force a reset.
+        for (feature, dispatch, requested, expected) in [
+            (&sr, 1, false, false),
+            (&sr, 2, false, false),
+            (&sr, 4, false, true),
+            (&sr, 5, false, false),
+            (&sr, 6, true, true),
+            (&rr, 7, true, true),
+            (&rr, 8, false, false),
+            (&sr, 9, true, true),
+            (&sr, 10, false, false),
+        ] {
+            let published = evaluate_with_history(feature, dispatch, requested, |reset| {
+                assert_eq!(reset, expected, "NGX dispatch {dispatch}");
+                1
+            });
+            assert_eq!(published, Ok(expected), "generation dispatch {dispatch}");
+        }
+    }
+
+    #[test]
+    fn frame_history_only_publishes_the_successful_fallback() {
+        use super::{AtomicU64, evaluate_with_history};
+        const FAILED: u32 = 0xBAD0_0001;
+        // A failed switch away from continuous SR must not reset SR.
+        // Conversely, falling back from continuous RR must reset SR.
+        for was_rr in [false, true] {
+            let rr = AtomicU64::new(if was_rr { 5 } else { 4 });
+            let sr = AtomicU64::new(if was_rr { 4 } else { 5 });
+            let attempt = evaluate_with_history(&rr, 6, !was_rr, |reset| {
+                assert_eq!(reset, !was_rr);
+                FAILED
+            });
+            assert_eq!(attempt, Err(FAILED));
+            assert_eq!(evaluate_with_history(&sr, 6, was_rr, |_| 1), Ok(was_rr));
+            assert_eq!(evaluate_with_history(&sr, 7, false, |_| 1), Ok(false));
+        }
+        let sr = AtomicU64::new(5);
+        assert_eq!(evaluate_with_history(&sr, 6, false, |_| FAILED), Err(FAILED));
+        assert_eq!(evaluate_with_history(&sr, 7, false, |_| 1), Ok(true));
+    }
+
+    #[test]
+    fn reactive_mask_missing_or_invalid_does_not_bind_or_transition() {
+        // None covers an opt-out, null resource or absent host copy. The
+        // unsupported state must not accidentally turn into COMMON.
+        for state in [None, Some(0), Some(1 << 7), Some(1 << 6), Some(0x8000_0004), Some(2 | 4)] {
+            let (input, restore) = super::reactive_input::<u32, _>(
+                state,
+                false,
+                |_, _| panic!("unexpected barrier"),
+                || panic!("unexpected input"),
+            );
+            assert_eq!(input, None);
+            assert!(restore.is_none());
+        }
+    }
+
+    #[test]
+    fn reactive_mask_alias_keeps_the_copy_destination_in_common() {
+        let (input, restore) = super::reactive_input(
+            Some(crate::ffx::STATE_UNORDERED_ACCESS),
+            true,
+            |_, _| panic!("producer state does not apply to the alias"),
+            || Some(7),
+        );
+        assert_eq!(input, Some(7));
+        assert!(restore.is_none());
+    }
+
+    #[test]
+    fn reactive_mask_compute_read_needs_no_transition() {
+        for state in [4, 4 | 8, 4 | 16] {
+            let (input, restore) = super::reactive_input(
+                Some(state),
+                false,
+                |_, _| panic!("unexpected barrier"),
+                || Some(7),
+            );
+            assert_eq!(input, Some(7));
+            assert!(restore.is_none());
+        }
+    }
+
+    #[test]
+    fn reactive_mask_scopes_both_evaluations_and_restores_on_early_exit() {
+        use std::cell::RefCell;
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Step { Barrier(u32, u32), Lookup, Rr, Sr }
+        use Step::*;
+        for (state, before) in [(1, 0), (2, 8), (8, 0x80), (16, 0x800), (32, 0x400), (256, 4), (512, 0x10)] {
+            for (found, rr_ok, sr_ready) in [(false, false, false), (true, true, false), (true, false, false), (true, false, true)] {
+                let trace = RefCell::new(Vec::new());
+                let execute = || {
+                    let (input, restore) = super::reactive_input(
+                        Some(state),
+                        false,
+                        |from, to| trace.borrow_mut().push(Barrier(from, to)),
+                        || {
+                            trace.borrow_mut().push(Lookup);
+                            found.then_some(7)
+                        },
+                    );
+                    if !found {
+                        assert_eq!(input, None);
+                        assert!(restore.is_none());
+                        return;
+                    }
+                    assert_eq!(input, Some(7));
+                    trace.borrow_mut().push(Rr);
+                    if !rr_ok {
+                        if !sr_ready {
+                            return; // failure to create the fallback feature
+                        }
+                        trace.borrow_mut().push(Sr);
+                    }
+                    drop(restore);
+                };
+                execute();
+                let mut expected = vec![Barrier(before, 0x40), Lookup];
+                if found { expected.push(Rr); }
+                if sr_ready { expected.push(Sr); }
+                expected.push(Barrier(0x40, before));
+                assert_eq!(trace.into_inner(), expected);
+            }
+        }
+    }
 
     #[test]
     fn aligned_dlss_sizes_and_ngx_modes_do_not_depend_on_capacity() {
@@ -2066,6 +2304,42 @@ mod tests {
         for budget in [None, Some((1280, 800))] {
             let request = feature_request(Console::SeriesS, budget, output, output, output, false);
             assert_eq!(request.quality, 2);
+        }
+    }
+
+    #[test]
+    fn early_mip_scale_tracks_only_dlss_then_uses_the_aligned_width() {
+        let selected = |backend: u32| (u64::from(backend) << super::UPSCALER_SHIFT) | u64::from(QUALITY.to_bits());
+        assert_eq!(super::dlss_mip_scale(selected(DLSS), None), Some(QUALITY));
+        let measured = 848.0 / 1280.0;
+        assert_eq!(super::dlss_mip_scale(selected(DLSS), Some(measured)), Some(measured));
+        for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(super::dlss_mip_scale(selected(DLSS), Some(invalid)), None);
+        }
+        for backend in [OWN, FSR, XESS] {
+            assert_eq!(super::dlss_mip_scale(selected(backend), None), None);
+            assert_eq!(super::dlss_mip_scale(selected(backend), Some(measured)), None);
+        }
+    }
+
+    #[test]
+    fn late_rr_creation_only_prepares_a_vacant_non_refused_sr_request() {
+        let output = [1920, 1080];
+        let sr = feature_request(Console::SeriesX, None, output, [1280, 720], output, true);
+        for packed in [true, false] {
+            let rr = super::FeatureRequest { packed: Some(packed), ..sr };
+            assert!(super::standby_request(rr, false, None) == Some(sr));
+            assert!(super::standby_request(rr, true, None).is_none());
+            assert!(super::standby_request(rr, false, Some(sr)).is_none());
+            let other = super::FeatureRequest { quality: 0, ..sr };
+            let refused = Some(other);
+            assert!(super::standby_request(rr, false, refused) == Some(sr));
+            let mut slot = super::FeatureSlot { feature: None, refused };
+            slot.install_standby(&None);
+            assert!(slot.feature.is_none() && slot.refused == refused);
+            slot.install_standby(&Some(std::sync::Arc::new(sr)));
+            assert!(slot.feature.as_deref() == Some(&sr));
+            assert!(super::standby_request(other, false, slot.refused).is_none());
         }
     }
 

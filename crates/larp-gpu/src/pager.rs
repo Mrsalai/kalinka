@@ -169,15 +169,32 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// The target for scaling streaming categories. Use the explicit target when
 /// present. For an adapter under 10 GiB, otherwise use a third of the lesser
 /// of its dedicated memory and the current process budget, rounded to 64 KiB.
-fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
+///
+/// `nvidia_wine` (a discrete NVIDIA card under Wine/Proton): the same third
+/// on a card of any size, but at most [`NVIDIA_WINE_MOST`]. There the title's
+/// own budgets stream so much that the NVIDIA kernel driver fails a GPU
+/// mapping (`intermapRegisterDmaMapping: Failed to insert new mapping node`,
+/// then the run dies, sometimes with the PC): on an RTX 3080 12 GB, driver
+/// 620.73, a budget of 5000 MB had three of five runs end so, 3000 MB none.
+fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_wine: bool) -> u64 {
     if asked != 0 {
         return asked;
     }
-    if physical == 0 || physical >= (10 << 30) {
+    if physical == 0 {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    let third = (process_budget.min(physical) / 3) & !0xFFFF;
+    if nvidia_wine {
+        return third.min(NVIDIA_WINE_MOST);
+    }
+    if physical >= (10 << 30) {
+        return 0;
+    }
+    third
 }
+
+/// [`auto_category_target`]'s most on a discrete NVIDIA card under Wine.
+const NVIDIA_WINE_MOST: u64 = 3000 << 20;
 
 /// The target the launch asked for (`larp run --stream-budget`) lowers
 /// the category budgets in its ratio to the console pool. Where the
@@ -205,7 +222,9 @@ fn lower_categories() {
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_category_target(asked, process, physical);
+    // Apply PR #746 only to a discrete NVIDIA adapter under Wine.
+    let nvidia_wine = physical != 0 && crate::host::on_wine() && larp_shader::emit::host_nvidia();
+    let asked = auto_category_target(asked, process, physical, nvidia_wine);
     if asked == 0 {
         return;
     }
@@ -1418,22 +1437,16 @@ fn add(i: usize, n: u64) {
 // the start that never reset, so a reader takes differences (`crate::cardmem`
 // `pressure_tick`).
 
-/// A hand-out refused, for any counted reason: never reset, so a reader
-/// takes differences.
-static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
-
-/// Hand-outs refused for the title's budget since the start (of
-/// [`REFUSED_TOTAL`]).
+/// Count disjoint causes. A failure racing a sample belongs to this
+/// frame or the next, never both, even if only one frame grows the pool.
 static REFUSED_FOR_BUDGET: AtomicU64 = AtomicU64::new(0);
+static REFUSED_FOR_SPACE: AtomicU64 = AtomicU64::new(0);
 
-/// A hand-out refused: counted in the total.
 fn refused_any() {
-    REFUSED_TOTAL.fetch_add(1, Relaxed);
+    REFUSED_FOR_SPACE.fetch_add(1, Relaxed);
 }
 
-/// A hand-out refused for the title's budget: counted, with [`REFUSED_TOTAL`].
 fn refused_for_budget() {
-    REFUSED_TOTAL.fetch_add(1, Relaxed);
     REFUSED_FOR_BUDGET.fetch_add(1, Relaxed);
 }
 
@@ -1445,15 +1458,14 @@ fn title_use() -> (u64, u64) {
     unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) }
 }
 
-/// The streamed pool as the streaming pressure reads it: hand-outs refused
-/// since the start, and the title's pool use and budget in bytes. `None`
+/// Cumulative budget and space refusals, pool use and budget in bytes. `None`
 /// before the arena is open (the title's counters are not known yet).
-pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
+pub(crate) fn pressure_sample() -> Option<(u64, u64, u64, u64)> {
     if ARENA[1].load(Relaxed) == 0 {
         return None;
     }
     let (used, budget) = title_use();
-    Some((REFUSED_TOTAL.load(Relaxed), used, budget))
+    Some((REFUSED_FOR_BUDGET.load(Relaxed), REFUSED_FOR_SPACE.load(Relaxed), used, budget))
 }
 
 // ---------------------------------------------------------------------------
@@ -1481,8 +1493,7 @@ pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
 /// arena's size where it is larger); 0: the arena is not open, nothing moves.
 static ELASTIC_BASE: AtomicU64 = AtomicU64::new(0);
 static ELASTIC_MOST: AtomicU64 = AtomicU64::new(0);
-/// Refusals for the budget at the last step, and frames since one.
-static ELASTIC_SEEN: AtomicU64 = AtomicU64::new(0);
+/// Frames since a budget refusal.
 static ELASTIC_CALM_FRAMES: AtomicU64 = AtomicU64::new(0);
 const ELASTIC_STEP: u64 = 32 << 20;
 const ELASTIC_CALM: u64 = 300;
@@ -1528,29 +1539,37 @@ fn elastic_next(
 /// One frame's step of the elastic budget (comment above), with the card's
 /// use, the free space in the texture heaps and the target: the new budget
 /// if it moved.
-pub(crate) fn elastic_tick(card: u64, room: u64, target: u64) -> Option<u64> {
+pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> Option<u64> {
     let base = ELASTIC_BASE.load(Relaxed);
     if base == 0 || ARENA[1].load(Relaxed) == 0 {
         return None;
     }
-    let total = REFUSED_FOR_BUDGET.load(Relaxed);
-    let refused = total.saturating_sub(ELASTIC_SEEN.swap(total, Relaxed));
     let calm = if refused > 0 {
         ELASTIC_CALM_FRAMES.store(0, Relaxed);
         0
     } else {
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
+    let most = ELASTIC_MOST.load(Relaxed);
+    let next = |used, budget| elastic_next(budget, base, most, used, refused, calm, card, room, target);
     let (used, budget) = title_use();
-    let next = elastic_next(budget, base, ELASTIC_MOST.load(Relaxed), used, refused, calm, card, room, target);
+    if next(used, budget) == budget {
+        return None;
+    }
+    apply_elastic_step(&Locked::take(), next)
+}
+
+// The unlocked sample only avoids taking the lock on steady frames.
+// An allocation can have used the last step while this thread waited.
+fn apply_elastic_step(l: &Locked<'_>, step: impl FnOnce(u64, u64) -> u64) -> Option<u64> {
+    let budget = l.budget();
+    let next = step(l.used(), budget);
     if next == budget {
         return None;
     }
-    let l = Locked::take();
     // SAFETY: the title's pool budget, eight bytes in its image, written
     // under its lock as its pager reads it.
     unsafe { (l.0.budget as *mut u64).write_volatile(next) };
-    drop(l);
     Some(next)
 }
 
@@ -1619,7 +1638,7 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
 
-    fn with_map_pool(budget: u64, pages: u32, test: impl FnOnce(&Locked, &mut State)) {
+    fn with_map_pool(mut budget: u64, pages: u32, test: impl FnOnce(&Locked, &mut State)) {
         use windows_sys::Win32::System::Memory::{
             MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -1643,7 +1662,7 @@ mod tests {
             lock_fn: 0,
             unlock_fn: unlock as *const () as usize,
             used: (&raw mut used) as usize,
-            budget: (&raw const budget) as usize,
+            budget: (&raw mut budget) as usize,
             starved: (&raw mut starved) as usize,
             peak: (&raw mut peak) as usize,
             categories: 0,
@@ -1663,6 +1682,24 @@ mod tests {
             map[4 + 3 * i] = size;
         }
         map
+    }
+
+    #[test]
+    fn elastic_shrink_rechecks_allocations_under_the_title_lock() {
+        let base = ELASTIC_STEP;
+        let raised = base * 2;
+        let step = |used, budget| elastic_next(budget, base, raised, used, 0, ELASTIC_CALM, 0, 0, raised);
+        with_map_pool(raised, 1, |t, _| {
+            assert_eq!(step(t.used(), t.budget()), base);
+            // A hand-out crosses the proposed budget before the updater gets the lock.
+            t.set_used(base + PAGE as u64);
+            assert_eq!(apply_elastic_step(t, step), None);
+            assert_eq!(t.budget(), raised);
+            assert!(t.allows(0));
+            t.set_used(0);
+            assert_eq!(apply_elastic_step(t, step), Some(base));
+            assert_eq!(t.budget(), base);
+        });
     }
 
     #[test]
@@ -1877,16 +1914,28 @@ mod tests {
     #[test]
     fn auto_category_target_only_lowers_small_cards_without_an_asked_budget() {
         const MIB: u64 = 1 << 20;
-        assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
-        assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
-        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30), 2 << 30);
-        assert_eq!(auto_category_target(0, 8 << 30, 16 << 30), 0);
-        assert_eq!(auto_category_target(0, 4 << 30, 16 << 30), 0);
-        assert_eq!(auto_category_target(0, 10 << 30, 10 << 30), 0);
-        assert_eq!(auto_category_target(0, 16 << 30, 16 << 30), 0);
-        assert_eq!(auto_category_target(0, 0, 0), 0);
-        assert_eq!(auto_category_target(0, 8 << 30, 0), 0);
+        assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
+        assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), ((8 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, false), 2 << 30);
+        assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, false), 0);
+        assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, false), 0);
+        assert_eq!(auto_category_target(0, 10 << 30, 10 << 30, false), 0);
+        assert_eq!(auto_category_target(0, 16 << 30, 16 << 30, false), 0);
+        assert_eq!(auto_category_target(0, 0, 0, false), 0);
+        assert_eq!(auto_category_target(0, 8 << 30, 0, false), 0);
+    }
+
+    #[test]
+    fn auto_category_target_on_nvidia_under_wine_is_a_third_at_most_3000_mb() {
+        const MIB: u64 = 1 << 20;
+        // An asked-for target still stands.
+        assert_eq!(auto_category_target(5000 * MIB, 10 << 30, 12 << 30, true), 5000 * MIB);
+        // Any card size: a third, at most 3000 MB.
+        assert_eq!(auto_category_target(0, 10302 * MIB, 12 << 30, true), 3000 * MIB);
+        assert_eq!(auto_category_target(0, 22 << 30, 24 << 30, true), 3000 * MIB);
+        assert_eq!(auto_category_target(0, 7 << 30, 8 << 30, true), ((7 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 0, 0, true), 0);
     }
 
     static TEST_SERIAL: Mutex<()> = Mutex::new(());

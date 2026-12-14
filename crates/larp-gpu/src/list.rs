@@ -136,6 +136,12 @@ struct List {
     thin: thin::Front,
 }
 
+impl Drop for List {
+    fn drop(&mut self) {
+        crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
+    }
+}
+
 /// One part of a title list cut at its waits: the waits the queue stands
 /// at, then the host list that runs once they are met.
 struct Part {
@@ -290,8 +296,11 @@ unsafe impl Send for Idle {}
 /// thrown away after its run: a hundred a frame in gameplay, each two
 /// command allocators and two lists, and for four in ten a budget and an
 /// argument buffer (one run: "104 host lists made 21.2 ms" a frame, and the
-/// graphics kernel's time to free them).
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+/// graphics kernel's time to free them). Kept by type, graphics then
+/// compute (`HostList::compute`): a list is only ever given to a title list
+/// of its own type, which is its queue's.
+static IDLE: std::sync::Mutex<([Vec<Idle>; 2], u64)> =
+    std::sync::Mutex::new(([Vec::new(), Vec::new()], 0));
 // Skip releasing a list for the pool when its list count is already full.
 // Insertion still checks both limits with IDLE locked.
 static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -324,35 +333,44 @@ fn spare_state() -> crate::draw::State {
     spare.unwrap_or_default()
 }
 
-/// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list() -> Option<crate::host::HostList> {
+/// A host list that has run and was given back ([`IDLE`]), if one of the
+/// type asked for (`compute`, as `HostList::compute`) is kept.
+fn idle_list(compute: bool) -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0.pop()?;
-    if idle.0.len() == IDLE_MOST.0 - 1 {
+    let Idle(list, bytes) = idle.0[usize::from(compute)].pop()?;
+    if idle.0[0].len() + idle.0[1].len() == IDLE_MOST.0 - 1 {
         IDLE_FULL.store(false, std::sync::atomic::Ordering::Release);
     }
     idle.1 -= bytes;
     Some(list)
 }
 
+/// Whether the host lists of a title list of `kind` are compute ones
+/// (`HostList::compute`): the type of the queue it is submitted to.
+fn compute_for(kind: u32) -> bool {
+    crate::queues::allocator_kind(kind == 2) == crate::allocators::COMPUTE
+}
+
 /// A host list open for recording on one of this thread's allocators (for
-/// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
-    match idle_list() {
+/// the part after a cut), of the type asked for (`compute`, as the part
+/// before it): one that has run, or a new one.
+fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
+    match idle_list(compute) {
         Some(list) => {
             list.open();
             Some(list)
         }
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| h.new_list_for(compute).ok()),
     }
 }
 
 /// A closed host list on no allocator, for a title list whose host side a
 /// submission takes: the title's next call on its list is a reset, which
-/// opens it on the thread that records ([`reset`]). One that has run, or a
-/// new one.
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| crate::host::host().and_then(|h| h.new_closed_list().ok()))
+/// opens it on the thread that records ([`reset`]). Of the type asked for
+/// (`compute`, as the one it replaces); one that has run, or a new one.
+fn spare_list(compute: bool) -> Option<crate::host::HostList> {
+    idle_list(compute)
+        .or_else(|| crate::host::host().and_then(|h| h.new_closed_list_for(compute).ok()))
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -386,11 +404,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes; and its allocators' leases.
         host.release();
         let bytes = host.scratch_kept();
+        let pool = usize::from(host.compute);
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+        let kept = idle.0[0].len() + idle.0[1].len();
+        if kept < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+            idle.0[pool].push(Idle(host, bytes));
             idle.1 += bytes;
-            if idle.0.len() == IDLE_MOST.0 {
+            if kept + 1 == IDLE_MOST.0 {
                 IDLE_FULL.store(true, std::sync::atomic::Ordering::Release);
             }
         } else {
@@ -441,7 +461,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(current.compute) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -543,7 +563,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     defer_write_on(current, address, what, bytes);
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(current.compute) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -640,12 +660,16 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let compute = list
+            .host
+            .as_ref()
+            .map_or_else(|| compute_for(list.kind), |host| host.compute);
+        let Some(fresh) = spare_list(compute) else {
+            continue;
+        };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -735,12 +759,16 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend(places.clone());
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let compute = list
+            .host
+            .as_ref()
+            .map_or_else(|| compute_for(list.kind), |host| host.compute);
+        let Some(fresh) = spare_list(compute) else {
+            continue;
+        };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -885,7 +913,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
                 }
             }),
             Made::Front => None,
-            Made::Back => spare_list(),
+            Made::Back => spare_list(compute_for(kind)),
         },
         state: {
             let mut state = crate::draw::State::default();
@@ -937,6 +965,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    crate::dlssfg::discard_recording(this);
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
     // Every submission of the list has run (submissions are waited for).
@@ -1153,9 +1182,12 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         }
         return false;
     }
-    let (Some(from), Some(to), Some(host)) =
-        (crate::shadow::find(src, len), crate::shadow::find(dst, len), crate::host::host())
-    else {
+    // A failed initial upload cannot become a deferred title-memory
+    // copy. The caller can recycle the source as soon as recording ends.
+    // No command was recorded, and the next lookup may try again.
+    let Ok(from) = crate::shadow::try_find(src, len) else { return true };
+    let Ok(to) = crate::shadow::try_find(dst, len) else { return true };
+    let (Some(from), Some(to), Some(host)) = (from, to, crate::host::host()) else {
         // Only a buffer object's source: done in title memory, which holds
         // its bytes.
         if !owned_side {
@@ -1210,6 +1242,35 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     }
     crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     true
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires an isolated D3D12 device and queued object uploads"]
+fn refused_initial_upload_never_defers_a_recyclable_source() {
+    use crate::shadow::{self, first_upload_tests::{refuse_once, with_object}};
+
+    let host = crate::host::host().expect("D3D12 device");
+    let list = host.new_list().unwrap();
+    with_object(|bytes| {
+        let src = bytes.as_ptr() as u64;
+        let mut destination = [0u8; 256];
+        let dst = destination.as_mut_ptr() as u64;
+        assert!(crate::bufobj::in_one(src as usize, destination.len()));
+        assert!(!crate::regions::owned(dst as usize, destination.len()));
+        // All three recording paths schedule a deferred CPU read on false.
+        let handled = refuse_once(|| copy_owned(&list, dst, src, destination.len() as u64));
+        assert!(handled, "deferred a read of memory the title is free to recycle");
+        assert!(!shadow::owned_sends_waiting());
+        bytes.fill(0x79);
+        assert_eq!(destination, [0; 256]);
+        let copy = shadow::try_find(src, 256).unwrap().unwrap();
+        let sends = shadow::owned_sends(0);
+        assert_eq!(sends.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&copy, &sends[0].copy));
+    });
+    list.close();
+    list.release();
 }
 
 /// Buffer to buffer: both are host memory, copied at submission (on the
@@ -2460,31 +2521,50 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let buffer = |resource, offset| {
+        crate::resource::buffer_bytes(resource).map(|(p, width)| crate::indirect::Buffer {
+            base: p as u64,
+            width,
+            offset,
+        })
+    };
+    let source = buffer(arguments, offset);
+    let counter = buffer(count, count_offset);
     let mut ran = false;
-    if let ([[kind, ..]], Some(address)) = (args, address)
-        && (count.is_null() || counter.is_some())
-    {
+    if let [[kind, ..]] = args {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        let spec = (kind, stride, max);
+        let records = source
+            .filter(|_| count.is_null() || counter.is_some())
+            .and_then(|src| crate::indirect::records(spec, src, counter));
+        // A valid zero-count command reads no argument records and cannot
+        // affect a query. In particular, offset == width needs no shadow.
+        if max == 0 && records.is_some() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        if records.is_none() {
+            crate::pipeline::note_why(format!(
+                "invalid indirect buffers: kind {kind}, stride {stride}, max {max}, offset {offset}, width {:?}, count offset {count_offset}, count width {:?}",
+                source.map(|b| b.width),
+                counter.map(|b| b.width),
+            ));
+        }
         with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            ran = records.is_some_and(|r| s.execute_indirect(list, spec, r));
             if kind != DISPATCH {
                 s.queried(list, ran);
             }
         });
-    } else {
-        #[cfg(feature = "diagnostics")]
-        crate::pipeline::note_why(format!(
-            "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
-            address.is_some(),
-            count.is_null() || counter.is_some()
-        ));
     }
     if ran {
         return;
+    }
+    #[cfg(feature = "diagnostics")]
+    if !matches!(args, [[_, ..]]) {
+        crate::pipeline::note_why(format!("unsupported indirect signature {args:?}"));
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     thread_local! {
@@ -2505,7 +2585,9 @@ extern "system" fn execute_indirect(
             stride,
             ?args,
             max,
-            address = ?address.map(|a| format!("{a:#x}")),
+            address = ?source.and_then(|b| b.base.checked_add(b.offset)).map(|a| format!("{a:#x}")),
+            width = ?source.map(|b| b.width),
+            offset,
             counted = !count.is_null(),
             "indirect execution: dropped (said once per signature)"
         );

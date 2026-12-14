@@ -99,6 +99,13 @@ pub fn read_optional(path: &Path) -> Result<String> {
 }
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    stage_write(path, data)?
+        .persist(path)
+        .with_context(|| format!("Replacing {}", path.display()))?;
+    Ok(())
+}
+
+pub fn stage_write(path: &Path, data: &[u8]) -> Result<tempfile::NamedTempFile> {
     use std::io::Write;
     let parent = path
         .parent()
@@ -107,9 +114,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(data)?;
     file.as_file().sync_all()?;
-    file.persist(path)
-        .with_context(|| format!("Replacing {}", path.display()))?;
-    Ok(())
+    Ok(file)
 }
 
 pub fn path(data_dir: &Path) -> std::path::PathBuf {
@@ -264,6 +269,24 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_person_fov_has_a_distinct_default_and_preserves_camera_mode() {
+        let key = "first_person_fov";
+        let def = definitions().into_iter().find(|d| d.key == key).unwrap();
+        assert_eq!(def.choices, (70..=120).map(|v| v.to_string()).collect::<Vec<_>>());
+        let change = |value: &str| Values::from([(key.into(), value.into())]);
+        let text = "[picture]\nfirst_person = off\n";
+        for value in ["70", "91", "120"] {
+            let saved = rewrite(text, &change(value)).unwrap();
+            assert_eq!(parse(&saved)[key], value);
+            assert_eq!(parse(&saved)["first_person"], "off");
+            assert!(!parse(&rewrite(&saved, &change("default")).unwrap()).contains_key(key));
+        }
+        for invalid in ["69", "121", "90.5", "NaN"] {
+            assert!(rewrite(text, &change(invalid)).is_err());
+        }
+    }
 
     #[test]
     fn ini_only_warp_is_preserved_but_unavailable_to_the_launcher() {
