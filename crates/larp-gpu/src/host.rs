@@ -16856,11 +16856,11 @@ pub fn display_mode_status() -> String {
 }
 
 /// Display requested by settings (`ask_monitor`): 0 the one the window is on,
-/// n the nth by Windows device name (`\\.\DISPLAY1` is 1).
+/// n the one named `\\.\DISPLAYn`.
 static MONITOR_ASKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// The attached displays, ordered by device name.
-fn displays() -> Vec<windows::Win32::Graphics::Gdi::HMONITOR> {
+/// The attached displays with their device names.
+fn displays() -> Vec<(String, windows::Win32::Graphics::Gdi::HMONITOR)> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
@@ -16881,8 +16881,17 @@ fn displays() -> Vec<windows::Win32::Graphics::Gdi::HMONITOR> {
     let mut found: Vec<(String, HMONITOR)> = Vec::new();
     // SAFETY: the callback only pushes to `found`, which outlives the call.
     let _ = unsafe { EnumDisplayMonitors(None, None, Some(visit), LPARAM(&raw mut found as isize)) };
-    found.sort_by(|a, b| a.0.cmp(&b.0));
-    found.into_iter().map(|(_, m)| m).collect()
+    found
+}
+
+fn display_number(device_name: &str) -> Option<u8> {
+    device_name.rsplit_once("DISPLAY")?.1.parse().ok()
+}
+
+/// The display named `\\.\DISPLAY<number>`, the number Windows display
+/// settings shows; `None` when no attached display has it.
+fn display_named<T: Copy>(displays: &[(String, T)], number: u8) -> Option<T> {
+    displays.iter().find(|(name, _)| display_number(name) == Some(number)).map(|&(_, display)| display)
 }
 
 /// The monitor the borderless window covers: the one asked for, else the
@@ -16893,7 +16902,7 @@ fn target_monitor(hwnd: HWND) -> windows::Win32::Graphics::Gdi::HMONITOR {
     let nearest = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     match usize::from(MONITOR_ASKED.load(Ordering::Acquire)) {
         0 => nearest,
-        n => displays().get(n - 1).copied().unwrap_or(nearest),
+        n => u8::try_from(n).ok().and_then(|n| display_named(&displays(), n)).unwrap_or(nearest),
     }
 }
 
@@ -18219,9 +18228,24 @@ mod prelude_sends_tests {
 #[cfg(test)]
 mod borderless_tests {
     use super::{
-        ASKED_BORDERLESS, ASKED_WINDOWED, Borderless, PerMonitorDpiAwareness, fit_aspect,
-        startup_borderless,
+        ASKED_BORDERLESS, ASKED_WINDOWED, Borderless, PerMonitorDpiAwareness, display_named,
+        display_number, fit_aspect, startup_borderless,
     };
+
+    #[test]
+    fn display_named_matches_the_device_number_not_the_position() {
+        let attached = [("\\\\.\\DISPLAY10".to_owned(), 'c'), ("\\\\.\\DISPLAY2".to_owned(), 'b'), ("\\\\.\\DISPLAY1".to_owned(), 'a')];
+        assert_eq!(display_named(&attached, 1), Some('a'));
+        assert_eq!(display_named(&attached, 2), Some('b'));
+        assert_eq!(display_named(&attached, 10), Some('c'));
+    }
+
+    #[test]
+    fn display_named_finds_nothing_for_a_missing_number() {
+        let attached = [("\\\\.\\DISPLAY1".to_owned(), 'a'), ("\\\\.\\DISPLAY3".to_owned(), 'c')];
+        assert_eq!(display_named(&attached, 2), None);
+        assert_eq!(display_number("not a display"), None);
+    }
 
     #[test]
     fn fit_aspect_letterboxes_and_pillarboxes_cleanly() {
