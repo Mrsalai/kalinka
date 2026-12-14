@@ -842,6 +842,9 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
 }
 
 fn note_used(p: &Arc<Pending>, frame: u64) {
+    if evict_idle_ms() == 0 {
+        return;
+    }
     p.last_used_ms.store(crate::host::now_ms(), Ordering::Relaxed);
     p.last_used_frame.store(frame, Ordering::Relaxed);
     if !p.computes() && !p.lasting() && !p.tracked.swap(true, Ordering::AcqRel) {
@@ -1444,6 +1447,26 @@ fn prior_draws() -> &'static HashSet<String> {
     DRAWN.get_or_init(super::created::drawn)
 }
 
+const COMPUTE_FILTER_MIN: usize = 50;
+
+/// `LARP_PIPELINE_HOLD=drawn`: hold only pipelines actually drawn/dispatched
+/// instead of eagerly pinning all 3,000+ async graphics and 2,682 compute PSOs
+/// in `no pool` VRAM at startup.
+fn pipeline_hold_drawn() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PIPELINE_HOLD")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("drawn"));
+        if on {
+            tracing::info!(
+                "pipelines: LARP_PIPELINE_HOLD=drawn (selective compute + synchronous-only graphics residency to reduce `no pool` VRAM)"
+            );
+        }
+        on
+    })
+}
+
 /// Share one snapshot of dispatched compute keys between `created()` and
 /// `listed()` so title-thread creations never race ahead of `listed()` and get
 /// skipped before being marked `TIER_DRAWN`.
@@ -1533,26 +1556,6 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// says what it draws to. In one run 382 of the 451 pipelines with a
 /// variant drew to the two six-target sets, which 6,924 of the listed
 /// creations do.
-const COMPUTE_FILTER_MIN: usize = 50;
-
-/// `LARP_PIPELINE_HOLD=drawn`: hold only pipelines actually drawn/dispatched
-/// instead of eagerly pinning all 3,000+ async graphics and 2,682 compute PSOs
-/// in `no pool` VRAM at startup.
-fn pipeline_hold_drawn() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_PIPELINE_HOLD")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("drawn"));
-        if on {
-            tracing::info!(
-                "pipelines: LARP_PIPELINE_HOLD=drawn (selective compute + synchronous-only graphics residency to reduce `no pool` VRAM)"
-            );
-        }
-        on
-    })
-}
-
 fn listed() {
     set_worker_phase(&HOLD, true);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
@@ -3351,5 +3354,21 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+    }
+
+    #[test]
+    fn note_used_is_noop_when_eviction_is_off_and_try_evict_skips_unmade_or_failed() {
+        assert_eq!(evict_idle_ms(), 0);
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        note_used(&p, 42);
+        assert_eq!(p.last_used_ms.load(Ordering::Relaxed), 0);
+        assert_eq!(p.last_used_frame.load(Ordering::Relaxed), 0);
+        assert!(!p.tracked.load(Ordering::Relaxed));
+        assert!(try_evict_one(&p, 1_000_000, 10_000, 1_000, 100).is_none());
+
+        p.set_made(None);
+        assert!(matches!(p.made_live(), Some(None)));
+        assert_ne!(p.queue_state.load(Ordering::Relaxed), MADE);
+        assert!(try_evict_one(&p, 1_000_000, 10_000, 1_000, 100).is_none());
     }
 }
