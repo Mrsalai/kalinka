@@ -19,7 +19,7 @@ fn auto_enter_only_writes_a_single_play_confirmation() {
     }
     let mut child = command("vodka.exe");
     apply_auto_enter(&mut child, root, Kind::Play, true, false, true).unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), "f900 press A 500\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "transient\nf900 press A 500\n");
     assert_eq!(
         child
             .get_envs()
@@ -30,7 +30,7 @@ fn auto_enter_only_writes_a_single_play_confirmation() {
     );
     fs::write(&path, "old generated script").unwrap();
     apply_auto_enter(&mut child, root, Kind::Play, true, false, true).unwrap();
-    assert_eq!(fs::read_to_string(path).unwrap(), "f900 press A 500\n");
+    assert_eq!(fs::read_to_string(path).unwrap(), "transient\nf900 press A 500\n");
     assert!(!is_managed_larp_env("LARP_INPUT_SCRIPT"));
 }
 
@@ -48,7 +48,7 @@ fn auto_enter_config_reaches_play_command() {
             .unwrap()
             .1
             .unwrap();
-        assert_eq!(fs::read_to_string(path).unwrap(), "f900 press A 500\n");
+        assert_eq!(fs::read_to_string(path).unwrap(), "transient\nf900 press A 500\n");
     }
 }
 

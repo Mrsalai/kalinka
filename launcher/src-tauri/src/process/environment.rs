@@ -160,7 +160,7 @@ pub(super) fn apply_auto_enter(
     }
     let path = cache.join("launcher-auto-enter.txt");
     let mut script = tempfile::NamedTempFile::new_in(cache)?;
-    script.write_all(b"f900 press A 500\n")?;
+    script.write_all(b"transient\nf900 press A 500\n")?;
     script.persist(&path).map_err(|error| error.error)?;
     child.env("LARP_INPUT_SCRIPT", path);
     Ok(())
