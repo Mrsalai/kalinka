@@ -2,7 +2,6 @@ import { segmentedTitleControls, titleSwitchOff } from './controls'
 import { flashSaved, setNotice, updateSyncPill } from './feedback'
 import { t } from './i18n'
 import { el, formatChoiceLabel, frameGenerationOptions, settingValue } from './render'
-import { forkDefaultProfile } from './profiles'
 import { isLaunchModified } from './render'
 import type { LaunchOptions } from './types'
 import { vendor } from './runtimePlan'
@@ -26,6 +25,16 @@ function reportSaveFailure(error: unknown, retry?: () => Promise<void>): void {
 }
 
 type ConfigEdit = { key: 'cacheDir' | 'larpExe' | 'gameDir', value: string, gameFile?: string } | { key: 'linux', value: LinuxOptions } | { key: 'rememberWindowState', value: boolean }
+
+function forkDefaultProfile(): boolean {
+  if (state.config.active_profile !== 'Default') return false
+  const names = Object.keys(state.config.profiles).map(name => name.toLowerCase())
+  let index = 1
+  while (names.includes(`profile ${index}`)) index++
+  state.config.active_profile = `Profile ${index}`
+  views.renderPane()
+  return true
+}
 
 function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Promise<void>): Promise<void> {
   if (state.boot?.platform?.importPath) return Promise.reject(t('Review the previous settings before saving or playing.'))
@@ -96,7 +105,7 @@ function flushSettingWrites(flashLabel?: string, requireSuccess = false): Promis
   const request = ++state.settingsRequest
   updateSyncPill()
   const dataDir = state.config.paths.dataDir
-  const profileSave = Object.values(batch).some(value => value !== 'default') && forkDefaultProfile()
+  const profileSave = state.config.active_profile === 'Default' && Object.values(batch).some(value => value !== 'default') && forkDefaultProfile()
     ? saveConfig()
     : Promise.resolve()
   const write = state.settingsQueue.then(async () => {

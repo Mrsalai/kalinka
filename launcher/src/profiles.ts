@@ -25,16 +25,6 @@ function renderProfileSelect(id: string): string {
   </div>`
 }
 
-function forkDefaultProfile(): boolean {
-  if (state.config.active_profile !== 'Default') return false
-  const names = Object.keys(state.config.profiles).map(name => name.toLowerCase())
-  let index = 1
-  while (names.includes(`profile ${index}`)) index++
-  state.config.active_profile = `Profile ${index}`
-  views.renderPane()
-  return true
-}
-
 function showProfileEditor(kind: 'create' | 'rename'): void {
   const form = el<HTMLFormElement>('new-profile')
   const input = el<HTMLInputElement>('profile-name')
@@ -129,4 +119,4 @@ async function runProfileAction(name: string): Promise<void> {
   }
 }
 
-export { editProfile, forkDefaultProfile, profileEditBlocked, renderProfileControls, renderProfileSelect, runProfileAction, showProfileEditor }
+export { editProfile, profileEditBlocked, renderProfileControls, renderProfileSelect, runProfileAction, showProfileEditor }
