@@ -223,6 +223,17 @@ fn controller_settings() -> &'static ControllerSettings {
         std::sync::LazyLock::new(ControllerSettings::load);
     &SETTINGS
 }
+
+fn default_controller_settings() -> &'static ControllerSettings {
+    static SETTINGS: std::sync::LazyLock<ControllerSettings> =
+        std::sync::LazyLock::new(ControllerSettings::default);
+    &SETTINGS
+}
+
+fn is_steam_controller_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("steam controller") || name.contains("steam triton")
+}
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
 
@@ -558,6 +569,8 @@ struct Raw {
     /// SDL 3.6+ capsense: left/right stick touch, left/right grip touch.
     capsense: [bool; 4],
     capsense_supported: bool,
+    /// Apply the launcher profile only to Steam Controller devices.
+    steam_controller: bool,
 }
 
 
@@ -634,7 +647,13 @@ impl Raw {
                 [false; 4]
             };
             let joystick = (api.get_gamepad_joystick)(gamepad);
-            let settings = controller_settings();
+            let name = text((api.get_gamepad_name)(gamepad));
+            let steam_controller = is_steam_controller_name(&name);
+            let settings = if steam_controller {
+                controller_settings()
+            } else {
+                default_controller_settings()
+            };
             let mut buttons = mapped_buttons_from(
                 |button| (api.get_gamepad_button)(gamepad, button),
                 settings,
@@ -654,6 +673,7 @@ impl Raw {
                 gyro,
                 capsense,
                 capsense_supported,
+                steam_controller,
             }
         }
     }
@@ -661,7 +681,12 @@ impl Raw {
     /// Raw values, no dead zone, as XInput's (`host::convert`): sticks -1
     /// to 1 with up positive (SDL's y is positive down), triggers 0 to 1.
     fn state(&self) -> PadState {
-        self.state_with(controller_settings())
+        let settings = if self.steam_controller {
+            controller_settings()
+        } else {
+            default_controller_settings()
+        };
+        self.state_with(settings)
     }
 
     fn state_with(&self, settings: &ControllerSettings) -> PadState {
@@ -1003,6 +1028,7 @@ mod tests {
             gyro: [0.0; 3],
             capsense: [false; 4],
             capsense_supported: false,
+            steam_controller: false,
         };
         assert_eq!(raw.state().buttons, VIEW);
         // XINPUT_GAMEPAD_BACK (0x0020) is reflected in edge-line `down()`.
@@ -1018,6 +1044,7 @@ mod tests {
             gyro: [0.0; 3],
             capsense: [false; 4],
             capsense_supported: false,
+            steam_controller: false,
         };
         let state = raw.state();
         assert_eq!((state.left_x, state.left_y), (0.0, 0.0));
@@ -1033,6 +1060,7 @@ mod tests {
             gyro: [0.0; 3],
             capsense: [false; 4],
             capsense_supported: false,
+            steam_controller: false,
         };
         let state = raw.state();
         // A diagonal touch is normalized to unit length, so each component
