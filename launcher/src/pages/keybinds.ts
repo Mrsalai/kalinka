@@ -398,6 +398,9 @@ function renderKeybindsTab(): string {
             ${group.title === 'Vehicles & Aircraft' ? renderBindingSwitch('aircraftBumperYaw',
               'Aircraft Bumper Yaw',
               'Xbox-compatible pads while piloting. LB/RB control yaw. Hold X to open the weapon wheel. A fires and confirms. B cancels. Requires Native PC Actions.') : ''}
+            ${group.title === 'Vehicles & Aircraft' ? renderBindingSwitch('aircraftTenkeyless',
+              'Aircraft Tenkeyless',
+              'While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).') : ''}
             ${rowsHtml}
           </div>
         </div>`
@@ -550,6 +553,7 @@ function handleBindingChange(target: HTMLInputElement | HTMLSelectElement): bool
       | 'keyboardDriving'
       | 'nativeActions'
       | 'aircraftBumperYaw'
+      | 'aircraftTenkeyless'
       | 'autoPadLayout'
       | 'wheelWeaponSwitch'
     state.bindingsState[key] = (target as HTMLInputElement).checked
