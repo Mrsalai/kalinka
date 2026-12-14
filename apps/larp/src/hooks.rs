@@ -3304,27 +3304,24 @@ mod backbuffer_budget_tests {
 
 // ---- LarpCeption port: SysDependency futex ----
 
-static SYSDEP_BASE: AtomicUsize = AtomicUsize::new(0);
+/// The title's `WaitForSingleObject` thunk, for the stub's fallback.
+static SYSDEP_WAIT_FN: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SYSDEP_WAKE: AtomicUsize = AtomicUsize::new(0);
 
-#[link(name = "api-ms-win-core-synch-l1-2-0", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn WaitOnAddress(
-        address: *const std::ffi::c_void,
-        compare_address: *const std::ffi::c_void,
-        address_size: usize,
-        dw_milliseconds: u32,
-    ) -> i32;
-    fn WakeByAddressSingle(address: *const std::ffi::c_void);
+/// `LARP_JOB_FUTEX`: opt-in, so only `1`, `true`, `on` or `yes` turn it on.
+fn job_futex_asked(value: Option<&str>) -> bool {
+    matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "true" | "on" | "yes"))
 }
+
+/// Set once the worker wait stub is placed. Until then (and if placing it
+/// failed) the wake detour passes every call to the title's original, so the
+/// title's event waits are always woken by the title's own `SetEvent`s.
+static SYSDEP_WAIT_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn job_futex_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_JOB_FUTEX").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
+        job_futex_asked(std::env::var("LARP_JOB_FUTEX").ok().as_deref())
     })
 }
 
@@ -3332,7 +3329,7 @@ fn job_futex_enabled() -> bool {
 /// user-space `WakeByAddressSingle` on `[slot + 0x10]` (zero ring-0 syscall
 /// when a worker is spinning or waking).
 extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
-    if !job_futex_enabled() || pool == 0 {
+    if !job_futex_enabled() || pool == 0 || !SYSDEP_WAIT_PLACED.load(Ordering::Acquire) {
         let orig: extern "system" fn(usize, i32) =
             unsafe { std::mem::transmute(ORIG_SYSDEP_WAKE.load(Ordering::Acquire)) };
         orig(pool, count);
@@ -3365,7 +3362,7 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
                     .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
                     .is_ok()
             {
-                WakeByAddressSingle((awake as *const std::sync::atomic::AtomicU32).cast());
+                larp_gpu::fence::wake_address((awake as *const std::sync::atomic::AtomicU32).cast());
                 count -= 1;
                 if count <= 0 {
                     break;
@@ -3379,10 +3376,10 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
 /// in `SysDependency` worker sleep with a short user-space spin + `WaitOnAddress`.
 extern "system" fn sysdep_worker_wait(slot: usize) {
     if !job_futex_enabled() {
-        let base = SYSDEP_BASE.load(Ordering::Relaxed);
+        let wait = SYSDEP_WAIT_FN.load(Ordering::Relaxed);
         unsafe {
             let ev = ((slot + 0x18) as *const usize).read();
-            let wait_fn: extern "system" fn(usize) = std::mem::transmute(base + 0x17_84D0);
+            let wait_fn: extern "system" fn(usize) = std::mem::transmute(wait);
             wait_fn(ev);
         }
         return;
@@ -3396,7 +3393,9 @@ extern "system" fn sysdep_worker_wait(slot: usize) {
             std::hint::spin_loop();
         }
         let zero: u32 = 0;
-        let _ = WaitOnAddress(
+        // SAFETY: the slot's awake word and a local, both 4 bytes and live
+        // for the call.
+        let _ = larp_gpu::fence::wait_on_address(
             (awake as *const std::sync::atomic::AtomicU32).cast(),
             (&zero as *const u32).cast(),
             4,
@@ -3405,33 +3404,70 @@ extern "system" fn sysdep_worker_wait(slot: usize) {
     }
 }
 
-/// LarpCeption port: `LARP_JOB_FUTEX` (default on; `0` off). The title's
-/// `SysDependency` worker wake and sleep in user space (`WakeByAddressSingle` /
-/// `WaitOnAddress`) instead of events. Both places are byte-checked first.
-pub fn job_futex(base: usize) {
-    SYSDEP_BASE.store(base, Ordering::Release);
-    const WAKE_ENTRY: &[u8] = &[
-        0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x71, 0x14, 0x48, 0x85, 0xF6,
-    ];
-    const WAIT_OLD: &[u8] = &[0x48, 0x8B, 0x4E, 0x18, 0xE8, 0x0E, 0xC1, 0xF5, 0xFD];
+/// LarpCeption port: `LARP_JOB_FUTEX` (opt-in: `1` on; unset or `0` off). The
+/// title's `SysDependency` worker wake and sleep in user space
+/// (`WakeByAddressAll` / `WaitOnAddress`) instead of events.
+///
+/// Only on a build with a `job_futex` entry in `larp_game::hooks`, and only
+/// when both sites still hold the expected bytes. If the wake detour is placed
+/// but the wait stub is not, the detour hands every call to the original
+/// (`SYSDEP_WAIT_PLACED`), so the title's own event protocol keeps working.
+pub fn job_futex(blake3_hex: &str, base: usize) {
+    if !job_futex_enabled() {
+        return;
+    }
+    let Some(hook) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.job_futex) else {
+        tracing::debug!("hook: SysDependency futex is unavailable for this build");
+        return;
+    };
+    if !larp_gpu::fence::address_waits_available() {
+        tracing::warn!("hook: SysDependency futex skipped, WaitOnAddress unavailable");
+        return;
+    }
+    // SAFETY: the mapped title image; both ranges lie in its code section on
+    // this build.
+    let matches = |at: usize, bytes: &[u8]| unsafe { std::slice::from_raw_parts(at as *const u8, bytes.len()) == bytes };
+    if !matches(base + hook.wake.rva, hook.wake.entry) || !matches(base + hook.wait_site, hook.wait_old) {
+        tracing::warn!("hook: SysDependency futex code differs, nothing placed");
+        return;
+    }
+    SYSDEP_WAIT_FN.store(base + hook.wait_for_single_object, Ordering::Release);
     let mut stub = vec![0x48, 0x89, 0xF1, 0xFF, 0x25, 0, 0, 0, 0];
     stub.extend((sysdep_worker_wait as *const () as usize as u64).to_le_bytes());
+    // SAFETY: byte-checked sites in the mapped title image; no title thread
+    // runs yet.
     unsafe {
-        if let Err(e) = larp_loader::detour(
-            base + 0x4DA_4240,
-            WAKE_ENTRY,
-            &[],
+        if let Err(error) = larp_loader::detour(
+            base + hook.wake.rva,
+            hook.wake.entry,
+            hook.wake.rip_relative,
             sysdep_wake_workers as *const () as usize,
             &ORIG_SYSDEP_WAKE,
         ) {
-            tracing::warn!("SysDependency futex: wake detour not placed: {e}");
+            tracing::warn!(%error, "hook: SysDependency futex wake detour not placed, nothing changed");
             return;
         }
-        if let Err(e) = larp_loader::call_stub(base + 0x221_C3B9, WAIT_OLD, &stub) {
-            tracing::warn!("SysDependency futex: wait stub not placed: {e}");
+        if let Err(error) = larp_loader::call_stub(base + hook.wait_site, hook.wait_old, &stub) {
+            tracing::warn!(%error, "hook: SysDependency futex wait stub not placed, wake left to the title");
             return;
         }
     }
-    tracing::info!("SysDependency futex: installed (enabled={})", job_futex_enabled());
+    SYSDEP_WAIT_PLACED.store(true, Ordering::Release);
+    tracing::info!("hook: installed SysDependency futex (LARP_JOB_FUTEX)");
 }
 
+
+#[cfg(test)]
+mod job_futex_tests {
+    use super::job_futex_asked;
+
+    #[test]
+    fn job_futex_is_opt_in() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("no"), Some("2")] {
+            assert!(!job_futex_asked(off), "{off:?}");
+        }
+        for on in ["1", " on ", "TRUE", "yes"] {
+            assert!(job_futex_asked(Some(on)), "{on}");
+        }
+    }
+}
