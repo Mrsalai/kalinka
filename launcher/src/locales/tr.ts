@@ -1108,4 +1108,15 @@ export default {
   "{0}/{1} runtimes verified": "{0}/{1} bileşen doğrulandı",
   "−1 Level": "−1 seviye",
   "−2 Levels": "−2 seviye"
+,
+  "Front: touchpads · Back: four rear paddles": "Ön: dokunmatik yüzeyler · Arka: dört arka palet",
+  "Front trackpads": "Ön dokunmatik yüzeyler",
+  "Optional: use the left pad as a virtual left stick or D-pad.": "İsteğe bağlı: sol yüzeyi sanal sol çubuk veya yön tuş takımı olarak kullanın.",
+  "Rear paddles": "Arka paletler",
+  "Assign to gamepad button": "Oyun kumandası düğmesine ata",
+  "Select a rear paddle in the diagram to configure it. The four paddles remain independently assignable.": "Yapılandırmak için diyagramdan bir arka palet seçin. Dört paletin tümü bağımsız olarak atanabilir.",
+  "Gyroscope camera": "Jiroskop kamerası",
+  "Use gyro movement to control the camera. Applies at next game launch.": "Kamerayı kontrol etmek için jiroskop hareketini kullanın. Değişiklik sonraki oyun başlangıcında uygulanır.",
+  "Trackpad haptics": "Dokunmatik yüzey dokunsal geri bildirimi",
+  "Enable or disable the short tactile pulse when pressing either trackpad.": "Herhangi bir dokunmatik yüzeye basıldığında oluşan kısa dokunsal titreşimi etkinleştirin veya devre dışı bırakın.",
 } satisfies Record<string, string>
