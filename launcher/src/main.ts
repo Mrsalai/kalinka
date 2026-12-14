@@ -2523,8 +2523,8 @@ function renderSteamControllerSvg(): string {
        <rect class="steam-trigger-surface" x="125" y="78" width="70" height="22" rx="11"></rect>
        <rect class="steam-trigger-surface" x="485" y="78" width="70" height="22" rx="11"></rect>
        <text class="steam-analog-label" x="160" y="73">LT</text><text class="steam-analog-label" x="520" y="73">RT</text>
-       <rect class="steam-pad-well" x="182" y="226" width="112" height="120" rx="19"></rect>
-       <rect class="steam-pad-well" x="386" y="226" width="112" height="120" rx="19"></rect>
+       <rect class="steam-pad-well" x="182" y="230" width="112" height="112" rx="16"></rect>
+       <rect class="steam-pad-well" x="386" y="230" width="112" height="112" rx="16"></rect>
        <circle class="steam-stick-well" cx="270" cy="177" r="34"></circle><circle class="steam-stick-cap" cx="270" cy="177" r="25"></circle>
        <circle class="steam-stick-well" cx="410" cy="177" r="34"></circle><circle class="steam-stick-cap" cx="410" cy="177" r="25"></circle>
        <path class="steam-dpad-base" d="M132 189 L149 206 L166 223 L149 240 L132 257 L115 240 L98 223 L115 206 Z"></path>
