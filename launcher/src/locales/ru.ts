@@ -1366,7 +1366,7 @@ export default {
   "{0}/{1} Verified": "Проверено {0}/{1}",
   "{0}/{1} runtimes verified": "Проверено компонентов: {0}/{1}",
   "−1 Level": "−1 уровень",
-  "−2 Levels": "−2 уровня"
+  "−2 Levels": "−2 уровня",
   "Front: touchpads · Back: four rear paddles": "Спереди: тачпады · сзади: четыре лепестка",
   "Front trackpads": "Передние тачпады",
   "Left trackpad": "Левый тачпад",
