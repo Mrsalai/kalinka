@@ -153,7 +153,7 @@ export function showGuide(initial: Pads, refresh: () => Promise<void>, closed: (
   }
   const check = () => blocker(pads, g.current, isBusyProcess() || state.runtimeBusy || state.updateInstalling)
   const field = () => g.current === 'speaker' ? 'dsSpeakerLevel' : 'dsHapticLevel'
-  const level = () => state.config?.launch?.[field()] ?? 'original'
+  const level = () => state.config?.launch?.[field()] ?? (g.current === 'speaker' ? 'strong' : 'original')
   function meter() {
     const { phase, travel } = g.reading
     dialog.dataset.phase = phase

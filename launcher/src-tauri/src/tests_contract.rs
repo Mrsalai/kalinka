@@ -88,7 +88,7 @@ fn empty_config_has_the_windows_wire_defaults() {
             "weatherFix": false, "gpuCrashDiagnostics": false,
             "dsInput": "auto", "dsTriggers": true, "dsTriggerStrength": "strong",
             "dsLightbar": "dynamic", "dsHaptics": true,
-            "dsHapticLevel": "original", "dsSpeakerLevel": "original", "dstorageCacheGb": null,
+            "dsHapticLevel": "original", "dsSpeakerLevel": "strong", "dstorageCacheGb": null,
             "useMfgUnlocker": true, "mfgUnlocker": ""
         }
     });

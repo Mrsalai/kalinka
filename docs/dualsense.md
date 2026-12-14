@@ -20,7 +20,7 @@ Inside the dialog, use Left/Right to change checks, Up/Down to adjust the curren
 
 ## In game
 
-Levels in the launcher apply to the next game launch. Original preserves the runtime defaults. The test uses bounded diagnostic signals so it can be repeated without loading a save.
+Levels in the launcher apply to the next game launch. The launcher defaults to **Original** for the grips and **Strong** for the speaker. It keeps any saved selections. Original uses the runtime gain for that channel. The test uses bounded diagnostic signals so it can be repeated without loading a save.
 
 | Level | Grip gain | Speaker gain |
 | --- | ---: | ---: |

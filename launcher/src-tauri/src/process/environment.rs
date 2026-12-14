@@ -446,8 +446,8 @@ pub(super) fn build(
         child.env("LARP_DS_HAPTICS", "0");
     } else if kind == Kind::Play {
         use crate::config::PadLevel;
-        // Original leaves the runtime defaults unchanged, including on
-        // upgrades from profiles that predate the two independent levels.
+        // Original defers to the runtime. Each explicit level controls
+        // only its own channels, independent of trigger strength.
         if launch.ds_haptic_level != PadLevel::Original {
             child.env("LARP_HAPTICS_GAIN_DB", launch.ds_haptic_level.grip_db().to_string());
         }

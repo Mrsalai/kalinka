@@ -63,6 +63,7 @@ fn play() -> Env {
     let mut env = shared();
     env.extend([
         ("LARP_DS_TRIGGER_STRENGTH", "strong"),
+        ("LARP_DS_SPEAKER_GAIN_DB", "5"),
         ("LARP_LAZY_PIPELINES", "0"),
         ("LARP_MNK_BINDINGS", "@/game $ 雪/bindings.ini"),
         ("LARP_OVERLAY_THEME", "ember"),
@@ -621,6 +622,8 @@ fn dualsense_levels_apply_independently_and_only_to_play() {
                 .map(|v| v.to_str().unwrap().parse::<i8>().unwrap())
         })
     };
+    assert_eq!(gains(&config, Kind::Play), [None, Some(5)]);
+    config.launch.ds_speaker_level = PadLevel::Original;
     assert_eq!(gains(&config, Kind::Play), [None, None]);
     for (level, grip, speaker) in [
         (PadLevel::Gentle, 6, -6),

@@ -2,7 +2,7 @@
 export default {
   "Extra strong": "极强",
   "Gentle": "轻柔",
-  "Original": "原档",
+  "Original": "常规",
   "Strong": "强劲",
   "Grip haptics": "握把触觉强度",
   "Controller speaker volume": "手柄扬声器音量",
