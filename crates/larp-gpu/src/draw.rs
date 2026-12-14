@@ -4032,59 +4032,84 @@ impl State {
         }
     }
 
-    /// Viewports, scissors, the blend factor and the stencil reference: set
-    /// on the host list lazily when `pending_replay` is set, or skipped when
-    /// bit-identical to the currently bound values.
-    pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+    /// Viewports, scissors, the blend factor, the stencil reference and the
+    /// depth bounds: kept for [`State::flush_replay`], and set on the host
+    /// list at once unless `pending_replay` defers them to the next graphics
+    /// draw or they are bit-identical to what the host list has (upstream
+    /// #1557's fixed-function dedup). Each `cache_*` keeps the value and says
+    /// whether to set it now.
+    fn cache_viewports(&mut self, viewports: &[D3D12_VIEWPORT]) -> bool {
         if !self.pending_replay && viewports_eq(&self.viewports, viewports) {
-            return;
+            return false;
         }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
-        if !self.pending_replay {
+        !self.pending_replay
+    }
+
+    pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        if self.cache_viewports(viewports) {
             crate::draw::viewports(list, viewports);
         }
     }
 
-    pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+    fn cache_scissors(&mut self, rects: &[RECT]) -> bool {
         if !self.pending_replay && rects_eq(&self.scissors, rects) {
-            return;
+            return false;
         }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
-        if !self.pending_replay {
+        !self.pending_replay
+    }
+
+    pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if self.cache_scissors(rects) {
             crate::draw::scissors(list, rects);
         }
     }
 
-    pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+    /// `None` is D3D12's default factor, all ones: kept as such, so a later
+    /// explicit `[1.0; 4]` is the same state.
+    fn cache_blend_factor(&mut self, factor: Option<&[f32; 4]>) -> Option<[f32; 4]> {
         let next = factor.copied().unwrap_or([1.0; 4]);
         if !self.pending_replay && self.blend.is_some_and(|cur| f32_array_eq(&cur, &next)) {
-            return;
+            return None;
         }
         self.blend = Some(next);
-        if !self.pending_replay {
+        (!self.pending_replay).then_some(next)
+    }
+
+    pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        if let Some(next) = self.cache_blend_factor(factor) {
             crate::draw::blend_factor(list, Some(&next));
         }
     }
 
-    pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+    fn cache_stencil_ref(&mut self, reference: u32) -> bool {
         if !self.pending_replay && self.stencil == Some(reference) {
-            return;
+            return false;
         }
         self.stencil = Some(reference);
-        if !self.pending_replay {
+        !self.pending_replay
+    }
+
+    pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if self.cache_stencil_ref(reference) {
             crate::draw::stencil_ref(list, reference);
         }
     }
 
-    pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+    fn cache_depth_bounds(&mut self, min: f32, max: f32) -> bool {
         let next = [min, max];
         if !self.pending_replay && self.depth_bounds.is_some_and(|cur| f32_array_eq(&cur, &next)) {
-            return;
+            return false;
         }
         self.depth_bounds = Some(next);
-        if !self.pending_replay {
+        !self.pending_replay
+    }
+
+    pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        if self.cache_depth_bounds(min, max) {
             crate::draw::depth_bounds(list, min, max);
         }
     }
@@ -10222,6 +10247,68 @@ mod tests {
         assert!(f32_array_eq(&[0.0, 1.0], &[0.0, 1.0]));
         assert!(!f32_array_eq(&[0.0, 1.0], &[-0.0, 1.0]));
         assert!(f32_array_eq(&[f32::NAN, 1.0], &[f32::NAN, 1.0]));
+    }
+
+    /// Upstream #1557's fixed-function dedup, on this tree's lazy replay: a
+    /// value bit-identical to the host list's is not set again; while a
+    /// replay is pending every value is only kept (the replay sets it); a
+    /// reset or a new host list makes the next draw set all of them.
+    #[test]
+    fn fixed_function_state_is_set_once_until_it_changes_or_the_list_is_new() {
+        let vp = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 2560.0, Height: 1440.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        let rect = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let blend = [1.0, 0.5, 0.25, 1.0];
+        let mut s = State::default();
+        // A reset list waits for its first draw: kept, set by the replay.
+        s.clear();
+        assert!(s.pending_replay);
+        assert!(!s.cache_viewports(&[vp]));
+        assert!(!s.cache_scissors(&[rect]));
+        assert_eq!(s.cache_blend_factor(Some(&blend)), None);
+        assert!(!s.cache_stencil_ref(0x7f));
+        assert!(!s.cache_depth_bounds(0.1, 0.9));
+        assert_eq!(s.viewports, [vp]);
+        assert_eq!(s.blend, Some(blend));
+        assert_eq!((s.stencil, s.depth_bounds), (Some(0x7f), Some([0.1, 0.9])));
+        // The draw's replay has set them (`flush_replay`).
+        s.pending_replay = false;
+        // The same values again: nothing set.
+        assert!(!s.cache_viewports(&[vp]));
+        assert!(!s.cache_scissors(&[rect]));
+        assert_eq!(s.cache_blend_factor(Some(&blend)), None);
+        assert!(!s.cache_stencil_ref(0x7f));
+        assert!(!s.cache_depth_bounds(0.1, 0.9));
+        // A pipeline switch keeps them (D3D12 keeps them across pipelines).
+        s.set_pipeline(std::ptr::null());
+        assert!(!s.cache_viewports(&[vp]));
+        assert!(!s.cache_stencil_ref(0x7f));
+        // A change is set, once.
+        let half = D3D12_VIEWPORT { Width: 1280.0, Height: 720.0, ..vp };
+        assert!(s.cache_viewports(&[half]));
+        assert!(!s.cache_viewports(&[half]));
+        assert!(s.cache_viewports(&[half, half]), "another count is another state");
+        assert!(s.cache_stencil_ref(0));
+        assert!(!s.cache_stencil_ref(0));
+        assert!(s.cache_depth_bounds(0.0, 1.0));
+        // -0.0 is not 0.0: set (bitwise comparison).
+        assert!(s.cache_depth_bounds(-0.0, 1.0));
+        // No factor is the default, all ones: the same as an explicit one.
+        assert_eq!(s.cache_blend_factor(None), Some([1.0; 4]));
+        assert_eq!(s.cache_blend_factor(Some(&[1.0; 4])), None);
+        // A new host list (cut at a wait) or a foreign recording: kept until the next draw replays them.
+        s.mark_replay_needed(false);
+        assert!(!s.cache_viewports(&[vp]));
+        assert_eq!(s.viewports, [vp]);
+        assert!(!s.cache_stencil_ref(0x7f));
+        assert_eq!(s.stencil, Some(0x7f));
+        // A reset forgets everything and waits for the next draw.
+        s.pending_replay = false;
+        s.clear();
+        assert!(s.pending_replay);
+        assert!(!s.cache_scissors(&[rect]));
+        s.pending_replay = false;
+        assert!(!s.cache_scissors(&[rect]));
+        assert!(s.cache_scissors(&[]));
     }
 
     #[test]
