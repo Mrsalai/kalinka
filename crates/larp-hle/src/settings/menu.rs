@@ -1,9 +1,9 @@
 //! The settings menu over the game: toggled with F10, driven by a pad's
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
-//! gives the buttons held at each of its polls). While it is open, and
-//! until everything is let go after it closes, the title is given no pad
-//! or keyboard input. Drawn by `larp_gpu::overlay`.
+//! gives the buttons held at each of its polls). While open the menu owns
+//! input. On closing, only the button or key used to close it is withheld
+//! until released. Drawn by `larp_gpu::overlay`.
 
 mod fov;
 
@@ -108,6 +108,46 @@ struct Rebind {
     wait_release: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CloseRelease {
+    toggle: bool,
+    escape: bool,
+    pub pad_back: bool,
+}
+
+impl CloseRelease {
+    fn new(action: u32, raw_vks: &[u8], pad_back: bool) -> Self {
+        Self {
+            toggle: action == TOGGLE && raw_vks.contains(&0x79),
+            escape: action == BACK && raw_vks.contains(&0x1B),
+            pad_back: action == BACK && pad_back,
+        }
+    }
+
+    fn while_held(&mut self, raw_vks: &[u8], pad_back: bool) -> Self {
+        self.toggle &= raw_vks.contains(&0x79);
+        self.escape &= raw_vks.contains(&0x1B);
+        self.pad_back &= pad_back;
+        *self
+    }
+
+    pub(crate) fn blocks_key(self, vk: u8) -> bool {
+        (vk == 0x79 && self.toggle) || (vk == 0x1B && self.escape)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct MenuInput {
+    pub open: bool,
+    pub closing: CloseRelease,
+}
+
+impl MenuInput {
+    fn open() -> Self {
+        Self { open: true, ..Self::default() }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
@@ -128,8 +168,8 @@ pub(super) struct Menu {
     held: u32,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// Closed, and the title gets nothing until all is let go.
-    swallow: bool,
+    /// Closing controls stay out of the game until individually released.
+    close_release: CloseRelease,
     /// A line for the next panel (status / feedback note).
     note: Option<String>,
 }
@@ -172,19 +212,21 @@ fn step_choice(def: &larp_game::settings::Setting, from: usize, step: usize, n: 
 }
 
 /// The menu's share of a poll of the input (without raw keyboard keys).
-pub fn input(held: u32, anything: bool) -> bool {
-    input_with_keys(held, anything, &[])
+pub fn input(held: u32, _anything: bool) -> bool {
+    input_with_keys(held, &[], false).open
 }
 
-/// The menu's share of a poll of the input: `held` actions, `anything` pressed,
-/// and `raw_vks` (currently held keyboard virtual keys for live key rebinding).
-/// Returns true if the title is to get no input from this poll.
-pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+/// Menu actions and the physical sources used to close the menu. The caller
+/// can return all other input to the game as soon as the menu is closed.
+pub(crate) fn input_with_keys(held: u32, raw_vks: &[u8], pad_back: bool) -> MenuInput {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
-        return false;
+        return MenuInput::default();
     };
+    input_state(s, held, raw_vks, pad_back)
+}
 
+fn input_state(s: &mut State, held: u32, raw_vks: &[u8], pad_back: bool) -> MenuInput {
     // While listening for a rebind, capture the next keyboard key or Mouse1..Mouse5 click.
     if s.menu.open
         && let Some(mut rb) = s.menu.rebind
@@ -198,7 +240,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
                 mnk::set_capturing_rebind(true);
             }
             s.menu.held = held;
-            return true;
+            return MenuInput::open();
         }
         let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
         let key_vk = mnk::take_rebind_mouse_vk()
@@ -209,7 +251,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             if vk == 0x79 /* VK_F10 */ {
                 close(s);
                 s.menu.held = held;
-                return true;
+                return closing(&mut s.menu, TOGGLE, raw_vks, pad_back);
             }
             s.menu.rebind = None;
             s.menu.rebind_swallow = true;
@@ -239,7 +281,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             show(s);
         }
         s.menu.held = held;
-        return true;
+        return MenuInput::open();
     }
 
     if s.menu.open && s.menu.rebind_swallow {
@@ -248,7 +290,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             s.menu.rebind_swallow = false;
         }
         s.menu.held = held;
-        return true;
+        return MenuInput::open();
     }
 
     let pressed = held & !s.menu.held;
@@ -264,19 +306,19 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     if pressed & TOGGLE != 0 {
         if s.menu.open {
             close(s);
+            return closing(&mut s.menu, TOGGLE, raw_vks, pad_back);
         } else {
             s.menu.open = true;
-            s.menu.swallow = false;
+            s.menu.close_release = CloseRelease::default();
             show(s);
         }
-        return true;
+        return MenuInput::open();
     }
     if !s.menu.open {
-        if s.menu.swallow && anything {
-            return true;
-        }
-        s.menu.swallow = false;
-        return false;
+        return MenuInput {
+            open: false,
+            closing: s.menu.close_release.while_held(raw_vks, pad_back),
+        };
     }
     let now = Instant::now();
     let mut act = pressed;
@@ -296,11 +338,18 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         act_on(s, act);
         if s.menu.open {
             show(s);
+        } else {
+            return closing(&mut s.menu, BACK, raw_vks, pad_back);
         }
     } else if fov::mouse(s) {
         show(s);
     }
-    true
+    MenuInput::open()
+}
+
+fn closing(menu: &mut Menu, action: u32, raw_vks: &[u8], pad_back: bool) -> MenuInput {
+    menu.close_release = CloseRelease::new(action, raw_vks, pad_back);
+    MenuInput { open: false, closing: menu.close_release }
 }
 
 fn close(s: &mut State) {
@@ -313,7 +362,6 @@ fn close(s: &mut State) {
     s.menu.rebind_swallow = false;
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.swallow = true;
     overlay::hide();
 }
 
@@ -760,7 +808,7 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             "Aircraft bumper yaw",
             if mnk::aircraft_bumper_yaw_enabled() { "on" } else { "off" }.to_owned(),
             "now",
-            "Xbox-compatible pads: LB/RB yaw while piloting. Hold A first for normal bumper actions. Requires Native PC actions.",
+            "Pilot controls: LB/RB yaw, hold X for the weapon wheel, A fire and confirm, B cancel. Requires Native PC actions.",
         ),
         ControlRow::WheelWeaponSwitch => (
             "Wheel weapon switch",
@@ -1026,6 +1074,54 @@ fn show(s: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f10_close_returns_gameplay_input_while_other_controls_stay_held() {
+        let mut s = open_controls_menu();
+        let held_keys = [0x57, 0x79]; // W and F10
+        for _ in 0..2 {
+            let result = input_state(&mut s, TOGGLE | PREV_PAGE, &held_keys, false);
+            assert!(!result.open);
+            assert!(result.closing.blocks_key(0x79));
+            assert!(!result.closing.blocks_key(0x57));
+            assert!(!result.closing.pad_back);
+        }
+        // The left bumper can remain held even after the closing key is released.
+        let released = input_state(&mut s, PREV_PAGE, &[0x57], false);
+        assert!(!released.open);
+        assert_eq!(released.closing, CloseRelease::default());
+    }
+
+    #[test]
+    fn escape_and_pad_back_are_released_independently_after_close() {
+        let mut s = open_controls_menu();
+        let both = input_state(&mut s, BACK, &[0x1B, 0x57], true);
+        assert!(!both.open);
+        assert!(both.closing.blocks_key(0x1B));
+        assert!(!both.closing.blocks_key(0x57));
+        assert!(both.closing.pad_back);
+
+        let pad_held = input_state(&mut s, BACK, &[0x57], true);
+        assert!(!pad_held.open);
+        assert!(!pad_held.closing.blocks_key(0x1B));
+        assert!(pad_held.closing.pad_back);
+
+        let escape_pressed_again = input_state(&mut s, BACK, &[0x1B, 0x57], false);
+        assert!(!escape_pressed_again.open);
+        assert_eq!(escape_pressed_again.closing, CloseRelease::default());
+    }
+
+    fn open_controls_menu() -> State {
+        State {
+            path: Default::default(),
+            file: file::File::parse(""),
+            opts: Vec::new(),
+            menu: Menu { open: true, page: CONTROLS_PAGE, ..Menu::default() },
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
 
     #[test]
     fn reflection_quality_waits_for_restart_in_both_directions() {
