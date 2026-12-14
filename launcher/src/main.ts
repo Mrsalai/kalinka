@@ -81,6 +81,7 @@ import type {
   SaveSource,
   SetupCheck,
   SettingsTab,
+  SteamControllerConfig,
   SprintMode,
   StoredLogLine,
   Tab,
@@ -131,6 +132,68 @@ const TITLE_CASE: Values = {
   ultra: 'Ultra',
   full: 'Full',
 }
+
+const DEFAULT_STEAM_CONTROLLER_CONFIG: SteamControllerConfig = {
+  gyroEnabled: true,
+  gyroSensitivity: 1.5,
+  gyroInvertX: false,
+  gyroInvertY: false,
+  leftTrackpadMode: 'stick',
+  rightTrackpadMode: 'stick',
+  buttonMap: {
+    a: 'A', b: 'B', x: 'X', y: 'Y',
+    back: 'View', guide: 'Menu', start: 'Menu',
+    left_stick_click: 'LS', right_stick_click: 'RS',
+    left_bumper: 'LB', right_bumper: 'RB',
+    dpad_up: 'DpadUp', dpad_down: 'DpadDown',
+    dpad_left: 'DpadLeft', dpad_right: 'DpadRight',
+    qam: 'View', left_paddle_1: 'LB', right_paddle_1: 'RB',
+    left_paddle_2: 'LS', right_paddle_2: 'RS',
+    left_trackpad_click: 'View', right_trackpad_click: 'View',
+  },
+}
+
+const STEAM_BUTTON_TARGETS = [
+  ['None', 'Unassigned'], ['A', 'A'], ['B', 'B'], ['X', 'X'], ['Y', 'Y'],
+  ['LB', 'Left bumper'], ['RB', 'Right bumper'], ['LS', 'Left stick click'],
+  ['RS', 'Right stick click'], ['Menu', 'Menu'], ['View', 'View'],
+  ['DpadUp', 'D-pad up'], ['DpadDown', 'D-pad down'],
+  ['DpadLeft', 'D-pad left'], ['DpadRight', 'D-pad right'],
+] as const
+
+type SteamControlMeta = {
+  id: string
+  label: string
+  x: number
+  y: number
+  radius?: number
+}
+const STEAM_FRONT_CONTROLS: SteamControlMeta[] = [
+  { id: 'left_bumper', label: 'LB', x: 178, y: 102, radius: 22 },
+  { id: 'right_bumper', label: 'RB', x: 502, y: 102, radius: 22 },
+  { id: 'left_trackpad_click', label: 'LEFT PAD', x: 252, y: 198, radius: 59 },
+  { id: 'right_trackpad_click', label: 'RIGHT PAD', x: 428, y: 198, radius: 59 },
+  { id: 'left_stick_click', label: 'LS', x: 338, y: 302, radius: 23 },
+  { id: 'right_stick_click', label: 'RS', x: 342, y: 362, radius: 15 },
+  { id: 'dpad_up', label: '↑', x: 132, y: 220, radius: 15 },
+  { id: 'dpad_down', label: '↓', x: 132, y: 256, radius: 15 },
+  { id: 'dpad_left', label: '←', x: 114, y: 238, radius: 15 },
+  { id: 'dpad_right', label: '→', x: 150, y: 238, radius: 15 },
+  { id: 'a', label: 'A', x: 557, y: 252, radius: 18 },
+  { id: 'b', label: 'B', x: 584, y: 225, radius: 18 },
+  { id: 'x', label: 'X', x: 530, y: 225, radius: 18 },
+  { id: 'y', label: 'Y', x: 557, y: 198, radius: 18 },
+  { id: 'back', label: 'VIEW', x: 313, y: 188, radius: 12 },
+  { id: 'guide', label: 'STEAM', x: 340, y: 188, radius: 12 },
+  { id: 'start', label: 'START', x: 367, y: 188, radius: 12 },
+  { id: 'qam', label: 'QAM', x: 340, y: 223, radius: 10 },
+]
+const STEAM_BACK_CONTROLS: SteamControlMeta[] = [
+  { id: 'left_paddle_1', label: 'L1', x: 188, y: 152, radius: 27 },
+  { id: 'left_paddle_2', label: 'L2', x: 250, y: 254, radius: 27 },
+  { id: 'right_paddle_1', label: 'R1', x: 492, y: 152, radius: 27 },
+  { id: 'right_paddle_2', label: 'R2', x: 430, y: 254, radius: 27 },
+]
 
 const MAX_LOG_LINES = 8000
 const app = document.querySelector<HTMLDivElement>('#app')!
@@ -202,6 +265,14 @@ let lastSaveFailure: { error: unknown } | undefined
 let capturedButton: number | null = null
 let capturingBind: { action: string; index: number | null } | null = null
 let lookKeysOpen = false
+let steamConfig: SteamControllerConfig | undefined
+let steamConfigLoading = false
+let steamConfigError: string | undefined
+let steamConfigRevision = 0
+let steamConfigQueue: Promise<void> = Promise.resolve()
+let steamSaveTimer: number | undefined
+let steamSelectedControl = 'a'
+let steamControllerSide: 'front' | 'back' = 'front'
 
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats = new ShaderStats()
@@ -2040,11 +2111,13 @@ async function flushPendingWrites(): Promise<void> {
       void saveConfig().catch(() => undefined)
     }
     if (bindingsSaveTimer !== undefined) void persistBindings()
+    if (steamSaveTimer !== undefined) void persistSteamController()
     void flushSettingWrites()
-    const pending = [configQueue, settingsQueue, bindingsQueue]
+    const pending = [configQueue, settingsQueue, bindingsQueue, steamConfigQueue]
     await Promise.all(pending)
     if (pending[0] === configQueue && pending[1] === settingsQueue && pending[2] === bindingsQueue &&
-        colorSaveTimer === undefined && bindingsSaveTimer === undefined && settingFlushTimer === undefined) break
+        pending[3] === steamConfigQueue && colorSaveTimer === undefined && bindingsSaveTimer === undefined &&
+        steamSaveTimer === undefined && settingFlushTimer === undefined) break
   }
   if (lastSaveFailure && lastSaveFailure !== previousFailure) throw lastSaveFailure.error
 }
@@ -2352,6 +2425,194 @@ function renderKeybindsTab(): string {
 
 // Keep the same keyboard target through synchronous UI redraws. A reset button
 // disappears when the value returns to its default, so focus its control instead.
+async function refreshSteamControllerConfig(notify = false): Promise<void> {
+  if (steamSaveTimer !== undefined) void persistSteamController()
+  await steamConfigQueue
+  const revision = ++steamConfigRevision
+  steamConfigLoading = true
+  steamConfigError = undefined
+  try {
+    const loaded = await invoke<SteamControllerConfig>('load_steam_controller', {
+      larpExe: config.paths.larpExe,
+    })
+    if (revision !== steamConfigRevision) return
+    steamConfig = loaded
+    if (notify) setNotice(t('Steam Controller settings reloaded.'))
+  } catch (error) {
+    if (revision !== steamConfigRevision) return
+    steamConfig = structuredClone(DEFAULT_STEAM_CONTROLLER_CONFIG)
+    steamConfigError = error instanceof Error ? error.message : String(error)
+    if (notify) setNotice(error, true)
+  } finally {
+    if (revision === steamConfigRevision) {
+      steamConfigLoading = false
+      if (tab === 'Settings' && settingsTab === 'steam') drawSettingsTabContent()
+    }
+  }
+}
+
+function persistSteamController(label = t('Steam Controller settings saved')): Promise<void> {
+  window.clearTimeout(steamSaveTimer)
+  steamSaveTimer = undefined
+  if (!steamConfig) return steamConfigQueue
+  if (!config.paths.larpExe) {
+    steamConfigError = t('Choose vodka.exe in Game & Paths before saving controller settings.')
+    if (tab === 'Settings' && settingsTab === 'steam') drawSettingsTabContent()
+    return steamConfigQueue
+  }
+  const expectedRevision = ++steamConfigRevision
+  const snapshot = structuredClone(steamConfig)
+  const larpExe = config.paths.larpExe
+  savingCount++
+  updateSyncPill()
+  steamConfigQueue = steamConfigQueue.then(async () => {
+    const saved = await invoke<SteamControllerConfig>('save_steam_controller', {
+      larpExe,
+      config: snapshot,
+    })
+    if (expectedRevision !== steamConfigRevision || larpExe !== config.paths.larpExe) return
+    steamConfig = saved
+    steamConfigError = undefined
+    flashSaved(label)
+  }).catch(error => {
+    if (expectedRevision !== steamConfigRevision) return
+    steamConfigError = error instanceof Error ? error.message : String(error)
+    reportSaveFailure(error)
+    if (tab === 'Settings' && settingsTab === 'steam') drawSettingsTabContent()
+  }).finally(() => {
+    savingCount = Math.max(0, savingCount - 1)
+    updateSyncPill()
+  })
+  return steamConfigQueue
+}
+
+function scheduleSteamControllerSave(label = t('Steam Controller settings saved'), delay = 220): void {
+  steamConfigRevision++
+  window.clearTimeout(steamSaveTimer)
+  steamSaveTimer = window.setTimeout(() => {
+    void persistSteamController(label)
+  }, delay)
+}
+
+function renderSteamControllerSvg(): string {
+  const config = steamConfig ?? DEFAULT_STEAM_CONTROLLER_CONFIG
+  const controls = steamControllerSide === 'front' ? STEAM_FRONT_CONTROLS : STEAM_BACK_CONTROLS
+  const hotspots = controls.map(control => {
+    const selected = steamSelectedControl === control.id
+    const radius = control.radius ?? 18
+    const mapped = config.buttonMap[control.id] ?? 'None'
+    return `<g class="steam-hit${selected ? ' selected' : ''}" role="button" tabindex="0"
+      data-steam-control="${esc(control.id)}" aria-label="${tx(control.label)} — ${tx(mapped)}">
+      <circle class="steam-hit-ring" cx="${control.x}" cy="${control.y}" r="${radius}"></circle>
+      <text class="steam-hit-label" x="${control.x}" y="${control.y + 3}">${esc(control.label)}</text>
+      <text class="steam-hit-map" x="${control.x}" y="${control.y + radius + 14}">${esc(mapped)}</text>
+    </g>`
+  }).join('')
+  const shell = steamControllerSide === 'front'
+    ? `<path class="steam-shell-shape" d="M92 124 C105 72 147 61 203 71 L279 91 Q340 69 401 91 L477 71 C533 61 575 72 588 124 L621 274 C635 333 597 365 551 352 L479 330 Q410 310 340 333 Q270 310 201 330 L129 352 C83 365 45 333 59 274 Z"></path>
+       <circle class="steam-pad-well" cx="252" cy="198" r="72"></circle>
+       <circle class="steam-pad-well" cx="428" cy="198" r="72"></circle>
+       <circle class="steam-stick-well" cx="338" cy="302" r="30"></circle>
+       <circle class="steam-stick-well" cx="342" cy="362" r="20"></circle>
+       <path class="steam-dpad-base" d="M132 202 L150 220 L168 238 L150 256 L132 274 L114 256 L96 238 L114 220 Z"></path>
+       <path class="steam-face-detail" d="M543 174 Q584 153 604 191 M543 278 Q584 300 604 264"></path>`
+    : `<path class="steam-shell-shape" d="M92 124 C105 72 147 61 203 71 L279 91 Q340 69 401 91 L477 71 C533 61 575 72 588 124 L621 274 C635 333 597 365 551 352 L479 330 Q410 310 340 333 Q270 310 201 330 L129 352 C83 365 45 333 59 274 Z"></path>
+       <path class="steam-back-spine" d="M250 104 Q340 72 430 104 L466 293 Q340 344 214 293 Z"></path>
+       <path class="steam-grip-line" d="M135 156 Q98 210 137 298 M545 156 Q582 210 543 298"></path>`
+  return `<svg class="steam-controller-svg" viewBox="0 0 680 410" role="group" aria-label="${tx(steamControllerSide === 'front' ? 'Steam Controller front' : 'Steam Controller rear')}">
+    <defs>
+      <linearGradient id="steam-body-gradient" x1="0" x2="0.9" y1="0" y2="1">
+        <stop offset="0" stop-color="var(--steam-body-top)"></stop>
+        <stop offset="1" stop-color="var(--steam-body-bottom)"></stop>
+      </linearGradient>
+    </defs>
+    ${shell}
+    ${hotspots}
+  </svg>`
+}
+
+function renderSteamControllerTab(): string {
+  if (steamConfigLoading && !steamConfig) return `<div class="empty-state">${tx('Loading Steam Controller settings…')}</div>`
+  const config = steamConfig ?? DEFAULT_STEAM_CONTROLLER_CONFIG
+  const selected = (steamControllerSide === 'front' ? STEAM_FRONT_CONTROLS : STEAM_BACK_CONTROLS)
+    .find(control => control.id === steamSelectedControl)
+    ?? STEAM_FRONT_CONTROLS.find(control => control.id === 'a')!
+  const target = config.buttonMap[selected.id] ?? 'None'
+  const sdl = packages.find(pkg => pkg.id === 'sdl')
+  const sdlStatus = !config.paths?.larpExe ? 'Set vodka.exe path' : !runtimesChecked || runtimeLoading ? 'Checking…'
+    : sdl?.status === 'Verified' ? 'SHA-256 verified' : sdl?.status === 'Installed' ? 'Hash mismatch' : 'Not installed'
+  const sdlAction = sdl?.status === 'Verified' ? t('Reinstall SDL3') : sdl?.status === 'Installed' ? t('Repair SDL3') : t('Install SDL3')
+  const busy = runtimeBusy || isBusyProcess() || updateInstalling
+  const disabled = !config.paths?.larpExe || !config.paths.larpExe || busy
+  const progress = runtimeProgress?.id === 'sdl' ? runtimeProgress.message : ''
+  const noPath = !config.paths.larpExe
+  const selectOptions = STEAM_BUTTON_TARGETS.map(([value, label]) =>
+    `<option value="${value}"${target === value ? ' selected' : ''}>${esc(label)}</option>`).join('')
+  const trackpadOptions = (value: string) => ['stick', 'off'].map(option =>
+    `<option value="${option}"${value === option ? ' selected' : ''}>${tx(option === 'stick' ? 'Virtual stick' : 'Disabled')}</option>`).join('')
+  return `
+    <div class="steam-controller-stack">
+      <section class="steam-runtime-card">
+        <div class="steam-runtime-copy">
+          <div class="setting-label-row"><span class="setting-label">${tx('SDL3 Controller Runtime')}</span>
+            <span class="kb-pad-tag">${tx(sdlStatus)}</span></div>
+          <p class="setting-desc">${tx('Downloads the official 64-bit SDL3 runtime and verifies SDL3.dll before installing it beside vodka.exe. Restart VODKA after installation.')}</p>
+          <p class="steam-runtime-progress" id="steam-sdl-progress">${esc(progress || (sdl?.status === 'Verified' ? t('SDL3 is ready for Steam Controller input.') : ''))}</p>
+        </div>
+        <button type="button" class="btn sm primary" data-action="steam-install-sdl" ${disabled ? 'disabled' : ''}>
+          ${icons.download}<span>${esc(sdlAction)}</span>
+        </button>
+      </section>
+      ${noPath ? `<div class="steam-warning" role="status">${tx('Select vodka.exe in Settings → Game & Paths before editing or saving this controller profile.')}</div>` : ''}
+      ${steamConfigError ? `<div class="steam-warning" role="alert">${esc(steamConfigError)}</div>` : ''}
+      <div class="steam-editor-grid">
+        <section class="steam-controller-card">
+          <div class="steam-controller-toolbar">
+            <div><h3 class="card-title">${tx('Steam Controller')}</h3><p class="card-subtitle">${tx('Select a physical control to assign its virtual gamepad output.')}</p></div>
+            <div class="steam-side-tabs">
+              <button type="button" class="btn sm ${steamControllerSide === 'front' ? 'primary' : 'ghost'}" data-steam-side="front" aria-pressed="${steamControllerSide === 'front'}">${tx('Front')}</button>
+              <button type="button" class="btn sm ${steamControllerSide === 'back' ? 'primary' : 'ghost'}" data-steam-side="back" aria-pressed="${steamControllerSide === 'back'}">${tx('Back')}</button>
+            </div>
+          </div>
+          <div class="steam-svg-stage">${renderSteamControllerSvg()}</div>
+          <p class="kb-toolbar-hint">${tx('Highlighted control is selected. Use Tab and Enter to navigate the vector controls.')}</p>
+        </section>
+        <section class="steam-editor-card">
+          <h3 class="card-title">${tx('Button assignment')}</h3>
+          <p class="card-subtitle">${tx(selected.label)} · ${esc(selected.id.replaceAll('_', ' '))}</p>
+          <div class="steam-field">
+            <label class="setting-label" for="steam-map-select">${tx('Virtual XInput control')}</label>
+            <select id="steam-map-select" class="select-native" data-steam-map="${esc(selected.id)}" ${noPath ? 'disabled' : ''}>${selectOptions}</select>
+            <p class="setting-desc">${tx('Choose which gamepad button this physical control produces. Select Unassigned to ignore it.')}</p>
+          </div>
+          <div class="steam-field">
+            <label class="setting-label" for="steam-left-trackpad">${tx('Left trackpad')}</label>
+            <select id="steam-left-trackpad" class="select-native" data-steam-field="leftTrackpadMode" ${noPath ? 'disabled' : ''}>${trackpadOptions(config.leftTrackpadMode)}</select>
+          </div>
+          <div class="steam-field">
+            <label class="setting-label" for="steam-right-trackpad">${tx('Right trackpad')}</label>
+            <select id="steam-right-trackpad" class="select-native" data-steam-field="rightTrackpadMode" ${noPath ? 'disabled' : ''}>${trackpadOptions(config.rightTrackpadMode)}</select>
+          </div>
+          <p class="setting-desc">${tx('Virtual-stick mode uses touch position while the pad is touched. Disabled mode always uses the physical thumbstick.')}</p>
+        </section>
+      </div>
+      <section class="steam-motion-card">
+        <div class="steam-motion-head"><div><h3 class="card-title">${tx('Gyroscope')}</h3><p class="card-subtitle">${tx('Use the controller gyro as the right camera stick. Applies at the next game launch.')}</p></div>
+          <label class="steam-toggle"><input type="checkbox" data-steam-field="gyroEnabled" ${config.gyroEnabled ? 'checked' : ''} ${noPath ? 'disabled' : ''}><span>${tx('Enabled')}</span></label>
+        </div>
+        <div class="steam-motion-grid">
+          <div class="steam-field">
+            <label class="setting-label" for="steam-gyro-sensitivity">${tx('Sensitivity')} <output id="steam-gyro-value" class="mono">${config.gyroSensitivity.toFixed(1)}</output></label>
+            <input id="steam-gyro-sensitivity" type="range" min="0.1" max="10" step="0.1" value="${config.gyroSensitivity}" data-steam-sensitivity ${noPath ? 'disabled' : ''}>
+          </div>
+          <label class="steam-toggle"><input type="checkbox" data-steam-field="gyroInvertX" ${config.gyroInvertX ? 'checked' : ''} ${noPath ? 'disabled' : ''}><span>${tx('Invert horizontal axis')}</span></label>
+          <label class="steam-toggle"><input type="checkbox" data-steam-field="gyroInvertY" ${config.gyroInvertY ? 'checked' : ''} ${noPath ? 'disabled' : ''}><span>${tx('Invert vertical axis')}</span></label>
+        </div>
+      </section>
+      <p class="kb-toolbar-hint">${tx('These assignments target the virtual XInput buttons. Keyboard and mouse actions remain configurable in Settings → Controls.')}</p>
+    </div>`
+}
+
 function replaceContent(host: HTMLElement, html: string): void {
   const active = document.activeElement
   const previous = active instanceof HTMLElement && host.contains(active) ? active : null
@@ -2410,6 +2671,13 @@ function drawSettingsTabContent(): void {
       void refreshBindings()
     }
     replaceContent(host, renderKeybindsTab())
+    return
+  }
+
+  if (settingsTab === 'steam') {
+    if (!steamConfig && !steamConfigLoading) void refreshSteamControllerConfig()
+    if (config.paths.larpExe && !runtimesChecked && !runtimeLoading) void refreshRuntimes(false)
+    replaceContent(host, renderSteamControllerTab())
     return
   }
 
@@ -3286,7 +3554,11 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
       packages = []
       runtimesChecked = false
       runtimeRequest++
-      void refreshRuntimes(tab === 'Runtimes')
+      steamConfigRevision++
+      steamConfig = undefined
+      steamConfigError = undefined
+      void refreshSteamControllerConfig()
+      void refreshRuntimes(tab === 'Runtimes' || (tab === 'Settings' && settingsTab === 'steam'))
     }
     if (tab === 'Settings' && !edit) drawSettingsTabContent()
     await refreshReady()
@@ -3384,7 +3656,7 @@ async function refreshRuntimes(rerender = true): Promise<void> {
       else if (tab === 'Play') {
         updateQuickGraphics()
         updateFactsBar()
-      } else if (tab === 'Settings' && (settingsTab === 'upscaling' ||
+      } else if (tab === 'Settings' && (settingsTab === 'upscaling' || settingsTab === 'steam' ||
         (settingsTab === 'keybinds' && config.launch.dsInput === 'sdl'))) {
         drawSettingsTabContent()
         updateChrome()
@@ -3581,6 +3853,12 @@ async function resetActiveSettingsTab(): Promise<void> {
   if (settingsTab === 'keybinds') {
     capturingBind = null
     await persistBindings(t('Keybinds reset'), true)
+    return
+  }
+  if (settingsTab === 'steam') {
+    steamConfig = structuredClone(DEFAULT_STEAM_CONTROLLER_CONFIG)
+    drawSettingsTabContent()
+    await persistSteamController(t('Steam Controller settings reset'))
     return
   }
 
