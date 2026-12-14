@@ -114,8 +114,16 @@ const WRAPPERS: [Export; 9] = [
 static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// The [`Mode`] the wrappers were bound with.
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
-/// Open movies seen so far, and whether each is skipped.
-static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+/// Open movies seen so far, and whether each is skipped ([`PLAY`], [`FIRST`], [`SKIP`]).
+static MOVIES: Mutex<Option<HashMap<usize, u8>>> = Mutex::new(None);
+/// A movie that plays.
+const PLAY: u8 = 0;
+/// The intro, skipped once its first frame is decoded: a movie put on its last frame before
+/// any frame is decoded leaves its frame buffers as allocated, which the title shows once as a
+/// full-screen green flash (zeroed YUV); its decoded first frame is dark instead.
+const FIRST: u8 = 1;
+/// A skipped movie, kept on its last frame.
+const SKIP: u8 = 2;
 
 /// The address an import of `dll!name` found at `address` is bound to:
 /// a wrapper when movies are skipped and it is a wrapped Bink export.
@@ -164,7 +172,7 @@ fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
     original(movie, a, b, c)
 }
 
-fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, bool>>> {
+fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, u8>>> {
     MOVIES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -189,6 +197,11 @@ fn skipped(movie: *mut Movie) -> bool {
             !looping || mode == Mode::All as u8
         };
         let skip = m.frames > 0 && wanted;
+        let state = match (skip, mode == Mode::Intro as u8) {
+            (false, _) => PLAY,
+            (true, true) => FIRST,
+            (true, false) => SKIP,
+        };
         tracing::info!(
             width = m.width,
             height = m.height,
@@ -197,8 +210,9 @@ fn skipped(movie: *mut Movie) -> bool {
             skip,
             "Bink movie"
         );
-        skip
+        state
     });
+    let skip = skip == SKIP;
     if skip {
         // SAFETY: as above; the title reads these fields, the DLL does not
         // run for this movie any more (except to close it).
@@ -209,6 +223,16 @@ fn skipped(movie: *mut Movie) -> bool {
         }
     }
     skip
+}
+
+/// The intro's first frame is decoded: from now on it is skipped.
+fn decoded(movie: *mut Movie) {
+    let mut movies = movies();
+    if let Some(state) = movies.as_mut().and_then(|m| m.get_mut(&(movie as usize))) {
+        if *state == FIRST {
+            *state = SKIP;
+        }
+    }
 }
 
 extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
@@ -236,11 +260,30 @@ macro_rules! wrapper {
 // advancing or seeking off the last frame.
 wrapper!(wait, 1, 0);
 wrapper!(should_skip, 2, 0);
-wrapper!(do_frame, 3, 0);
 wrapper!(do_frame_async, 4, 1);
 wrapper!(do_frame_async_multi, 5, 1);
-wrapper!(do_frame_async_wait, 6, 1);
 wrapper!(next_frame, 7, 0);
+
+// The decodes also end the intro's first frame ([`FIRST`]).
+extern "system" fn do_frame(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    if skipped(movie) {
+        return 0;
+    }
+    let r = forward(3, movie, a, b, c);
+    decoded(movie);
+    r
+}
+
+extern "system" fn do_frame_async_wait(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    if skipped(movie) {
+        return 1;
+    }
+    let r = forward(6, movie, a, b, c);
+    if r != 0 {
+        decoded(movie);
+    }
+    r
+}
 wrapper!(goto, 8, 0);
 
 /// Resolves through `inner`, binding the title's Bink exports to the
@@ -378,6 +421,7 @@ mod tests {
         // The intro only: the first movie, when it is the 4K one of 450
         // frames; not another movie, nor a later one like the intro.
         bind(Mode::Intro, dll, "BinkWait", dll_wait);
+        let frame = bind(Mode::Intro, dll, "BinkDoFrame", dll_wait);
         let intro = || {
             let mut m = movie(450, 0);
             (m.width, m.height) = (3840, 2160);
@@ -389,6 +433,10 @@ mod tests {
         let again_ptr: *mut Movie = &mut *again;
         let mut logo = movie(450, 0);
         let logo_ptr: *mut Movie = &mut *logo;
+        // Its first frame is decoded (no green flash), then it is skipped.
+        assert_eq!(wait(first_ptr, 0, 0, 0), 7);
+        assert_eq!(first.frame_num, 1);
+        assert_eq!(frame(first_ptr, 0, 0, 0), 7);
         assert_eq!(wait(first_ptr, 0, 0, 0), 0);
         assert_eq!(first.frame_num, 450);
         assert_eq!(wait(again_ptr, 0, 0, 0), 7);
