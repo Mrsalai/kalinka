@@ -1,4 +1,4 @@
-//! `LARP_JOIN_WAKE=0|report|1|all` (default `1` on known build; set `0` or `off` to disable):
+//! `LARP_JOIN_WAKE=0|report|1|all` (opt-in: unset or `0` places nothing; `1` turns it on):
 //! when the title's main thread enters a task-graph join (`TaskGraph_WaitAndReset` 0x145098940)
 //! whose graph is not done, sleeping job workers are woken for the work queued in their pools,
 //! instead of leaving that work stranded until Windows schedules a previously-signaled worker.
@@ -40,17 +40,26 @@ impl Mode {
     }
 }
 
-/// `LARP_JOIN_WAKE` (default `1` = `Queued`; `0`/`off` disables; `report` measures only; `all` wakes all).
+/// `LARP_JOIN_WAKE` (opt-in): unset, empty, `0`, `off` or `false` is `Off`;
+/// `1`/`on`/`true` wakes for queued work; `report` measures only; `all` wakes
+/// every sleeping worker.
 fn requested() -> Mode {
-    match std::env::var("LARP_JOIN_WAKE").ok().as_deref().map(str::trim) {
-        None | Some("") | Some("1") | Some("on") | Some("true") => Mode::Queued,
-        Some("0") | Some("off") | Some("false") => Mode::Off,
+    let value = std::env::var("LARP_JOIN_WAKE").ok();
+    let mode = parse_mode(value.as_deref());
+    if let (Mode::Off, Some(other)) = (mode, value.as_deref().map(str::trim)) {
+        if !matches!(other.to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no") {
+            tracing::warn!("join wake (LARP_JOIN_WAKE={other}): not 0, report, 1 or all; nothing placed");
+        }
+    }
+    mode
+}
+
+fn parse_mode(value: Option<&str>) -> Mode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => Mode::Queued,
         Some("report") => Mode::Report,
         Some("all") => Mode::All,
-        Some(other) => {
-            tracing::warn!("join wake (LARP_JOIN_WAKE={other}): not 0, report, 1 or all; nothing placed");
-            Mode::Off
-        }
+        _ => Mode::Off,
     }
 }
 
@@ -419,7 +428,6 @@ unsafe fn verify_pools(base: usize) -> bool {
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     let mode = requested();
     if mode == Mode::Off {
-        tracing::info!("join wake (LARP_JOIN_WAKE=0): disabled");
         return;
     }
     if !blake3_hex.eq_ignore_ascii_case(KNOWN_BLAKE3) {
@@ -461,4 +469,34 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         mode.text(),
         MARK_MS.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, parse_mode, queued_from};
+
+    #[test]
+    fn join_wake_is_opt_in() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("junk")] {
+            assert_eq!(parse_mode(off), Mode::Off, "{off:?}");
+        }
+        assert_eq!(parse_mode(Some(" 1 ")), Mode::Queued);
+        assert_eq!(parse_mode(Some("ON")), Mode::Queued);
+        assert_eq!(parse_mode(Some("report")), Mode::Report);
+        assert_eq!(parse_mode(Some("all")), Mode::All);
+        assert!(!Mode::Report.wakes() && Mode::Queued.wakes() && Mode::All.wakes());
+    }
+
+    #[test]
+    fn queued_counts_each_level_and_survives_cursor_wrap() {
+        assert_eq!(queued_from(&[]), 0);
+        assert_eq!(queued_from(&[(10, 10), (7, 4)]), 3);
+        // Push wrapped past u32::MAX while pop has not.
+        assert_eq!(queued_from(&[(2, u32::MAX - 1)]), 4);
+        // A torn read (pop ahead of push) is ignored rather than counted as ~4G.
+        assert_eq!(queued_from(&[(4, 9), (5, 0)]), 5);
+        // More than a queue holds (2048) is a torn read too.
+        assert_eq!(queued_from(&[(3000, 0)]), 0);
+        assert_eq!(queued_from(&[(2048, 0)]), 2048);
+    }
 }
