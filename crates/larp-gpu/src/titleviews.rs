@@ -254,29 +254,33 @@ impl Views {
         self.spans.remove(&s);
         if s < r_start { self.spans.insert(s, r_start); }
         if r_end < e { self.spans.insert(r_end, e); }
-        if let Some((&vb, &(vlen, ..))) = self.views.range(..=r_start).next_back() && vb.saturating_add(vlen) > r_start {
-            self.add_span(vb, vlen);
-        }
-        let after = r_start.saturating_add(1);
-        if after < r_end && self.views.range(after..r_end).next().is_some() {
-            let rest: Vec<(usize, usize)> = self.views.range(after..r_end).map(|(&b, &(n, ..))| (b, n)).collect();
-            for (vb, vlen) in rest { self.add_span(vb, vlen); }
-        }
         true
     }
 
     /// Inserts or replaces a view and returns `(spans_changed, needs_notify)`.
     fn insert_view(&mut self, at: usize, len: usize, section: usize, offset: u64) -> (bool, bool) {
-        let spans_changed = if let Some(old) = self.views.insert(at, (len, section, offset)) {
+        let end = at.saturating_add(len);
+        if end <= at {
+            // An empty replacement drops only the view at this exact base.
+            let Some(old) = self.views.remove(&at) else { return (false, false) };
             self.remove_index(at, old);
-            if old.0 == len { false } else { self.remove_span(at, old.0) | self.add_span(at, len) }
-        } else {
-            self.add_span(at, len)
-        };
-        let may_alias = self.add_index(at, (len, section, offset));
-        if len == 0 { return (spans_changed, false); }
-        let (end, after) = (at.saturating_add(len), at.saturating_add(1));
-        (spans_changed, may_alias || (after < end && self.views.range(after..end).next().is_some()))
+            return (self.remove_span(at, old.0), false);
+        }
+        let view = (len, section, offset);
+        // xmem retires intersecting virtual views in full before announcing
+        // survivors. Enforce that invariant even if a lift was missed. A
+        // nested entry would otherwise hide its predecessor during unmap.
+        // Overlapping *section offsets* at distinct addresses remain aliases.
+        if self.spans.range(..end).next_back().is_some_and(|(_, &e)| e > at) {
+            if let Some(old) = self.views.get_mut(&at).filter(|old| old.0 == len) {
+                let old = std::mem::replace(old, view);
+                self.remove_index(at, old);
+                return (false, self.add_index(at, view));
+            }
+            self.remove_views(at, len);
+        }
+        self.views.insert(at, view);
+        (self.add_span(at, len), self.add_index(at, view))
     }
 
     /// Removes all views touching `[at, at + len)`. Returns `(views_changed, spans_changed)`.
@@ -701,6 +705,49 @@ mod tests {
         views_gone(base, 2 * ALIAS_BLOCK);
         views_gone(alias, ALIAS_BLOCK);
         assert!(!shown(base, 1) && !shown(alias, 1));
+    }
+
+    #[test]
+    fn overlapping_announcements_retire_whole_views_and_their_aliases() {
+        let (mut views, cache) = (Views::new(), ShownCache::new());
+        let b = ALIAS_BLOCK;
+        let map = |v: &mut Views, start: usize, blocks: usize, section| {
+            if v.insert_view(start * b, blocks * b, section, 0).0 {
+                cache.publish(&v.spans);
+            }
+        };
+        let check = |v: &Views, mapped: &[usize]| {
+            for i in 0..24 {
+                let range = (i * b, (i + 1) * b);
+                assert_eq!(v.contains_span(range.0, range.1), mapped.contains(&i), "block {i}");
+                assert_eq!(cache.try_contains(range.0, range.1), Some(mapped.contains(&i)), "block {i}");
+            }
+        };
+
+        // A nested announcement must not leave the old tail readable, or
+        // keep the retired address in the section's reverse index.
+        map(&mut views, 16, 4, 1);
+        map(&mut views, 2, 4, 1);
+        assert_eq!(views.aliases_of_block(16 * b), [2 * b]);
+        map(&mut views, 3, 1, 2);
+        check(&views, &[3, 16, 17, 18, 19]);
+        assert!(views.aliases_of_block(16 * b).is_empty());
+        assert_eq!(views.remove_views(3 * b + 1, 1), (true, true));
+        cache.publish(&views.spans);
+        check(&views, &[16, 17, 18, 19]);
+
+        // A view starting inside one mapping and ending inside another
+        // retires both, but leaves adjacent mappings alone.
+        map(&mut views, 1, 1, 3);
+        map(&mut views, 2, 3, 4);
+        map(&mut views, 5, 3, 5);
+        map(&mut views, 8, 1, 6);
+        map(&mut views, 4, 2, 7);
+        check(&views, &[1, 4, 5, 8, 16, 17, 18, 19]);
+        assert!(!views.by_section.contains_key(&4));
+        assert!(!views.by_section.contains_key(&5));
+        map(&mut views, 4, 0, 7);
+        check(&views, &[1, 8, 16, 17, 18, 19]);
     }
 
     #[test]
