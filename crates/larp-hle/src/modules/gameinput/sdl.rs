@@ -595,9 +595,10 @@ impl HapticOutput {
             return Err(unsafe { GetLastError() });
         }
 
-        let mut preparsed = std::ptr::null_mut();
+        // windows-sys 0.61 models PHIDP_PREPARSED_DATA as isize.
+        let mut preparsed: isize = 0;
         // SAFETY: the HID handle is open and preparsed receives the device data.
-        if unsafe { HidD_GetPreparsedData(handle, &mut preparsed) } == 0 {
+        if !unsafe { HidD_GetPreparsedData(handle, &mut preparsed) } {
             let error = unsafe { GetLastError() };
             unsafe { CloseHandle(handle) };
             return Err(error);
