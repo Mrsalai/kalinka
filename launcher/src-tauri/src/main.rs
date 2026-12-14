@@ -339,6 +339,7 @@ const STEAM_BUTTON_TARGETS: &[&str] = &[
 #[serde(default, rename_all = "camelCase")]
 struct SteamControllerConfig {
     gyro_enabled: bool,
+    gyro_activation: String,
     gyro_sensitivity: f32,
     gyro_invert_x: bool,
     gyro_invert_y: bool,
@@ -367,6 +368,7 @@ impl Default for SteamControllerConfig {
         .collect();
         Self {
             gyro_enabled: true,
+            gyro_activation: "always".into(),
             gyro_sensitivity: 1.5,
             gyro_invert_x: false,
             gyro_invert_y: false,
@@ -381,6 +383,7 @@ impl Default for SteamControllerConfig {
 
 impl SteamControllerConfig {
     fn normalized(mut self) -> anyhow::Result<Self> {
+        ensure!(matches!(self.gyro_activation.as_str(), "always" | "touch"), "Unsupported gyro activation mode");
         ensure!(
             self.gyro_sensitivity.is_finite() && (0.1..=10.0).contains(&self.gyro_sensitivity),
             "Gyro sensitivity must be between 0.1 and 10"
@@ -432,6 +435,7 @@ impl SteamControllerConfig {
                 }
                 "gyro" => match key.to_ascii_lowercase().as_str() {
                     "enabled" => if let Some(value) = parse_steam_bool(value) { config.gyro_enabled = value; },
+                    "activation" if matches!(value, "always" | "touch") => config.gyro_activation = value.to_owned(),
                     "sensitivity" => if let Ok(value) = value.parse() { config.gyro_sensitivity = value; },
                     "invert_x" => if let Some(value) = parse_steam_bool(value) { config.gyro_invert_x = value; },
                     "invert_y" => if let Some(value) = parse_steam_bool(value) { config.gyro_invert_y = value; },
@@ -468,8 +472,8 @@ impl SteamControllerConfig {
             text.push_str(&format!("{id}={target}\n"));
         }
         text.push_str(&format!(
-            "\n[gyro]\nenabled={}\nsensitivity={}\ninvert_x={}\ninvert_y={}\n",
-            self.gyro_enabled, self.gyro_sensitivity, self.gyro_invert_x, self.gyro_invert_y
+            "\n[gyro]\nenabled={}\nactivation={}\nsensitivity={}\ninvert_x={}\ninvert_y={}\n",
+            self.gyro_enabled, self.gyro_activation, self.gyro_sensitivity, self.gyro_invert_x, self.gyro_invert_y
         ));
         text.push_str(&format!(
             "\n[trackpads]\nleft={}\nright={}\nright_sensitivity={}\n",
@@ -530,6 +534,7 @@ mod steam_controller_config_tests {
         config.button_map.insert("a".into(), "B".into());
         config.button_map.insert("right_paddle_1".into(), "None".into());
         config.gyro_sensitivity = 2.25;
+        config.gyro_activation = "touch".into();
         config.gyro_invert_y = true;
         config.left_trackpad_mode = "dpad".into();
         config.right_trackpad_mode = "off".into();
