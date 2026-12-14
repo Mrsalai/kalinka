@@ -625,7 +625,7 @@ pub fn validate_and_normalize(mut b: Bindings) -> Result<Bindings> {
         .context("Sprint mode must be click, hold, tap, or holda")?
         .to_owned();
     b.prompts = normalize_prompts(&b.prompts)
-        .context("Prompts must be auto, keys, xbox, xbox-color, or playstation")?
+        .context("Unknown prompt style. Choose a layout under Controls > On-Screen Button Prompts")?
         .to_owned();
     b.vehicle_auto_center = normalize_auto_center(&b.vehicle_auto_center)
         .context("Vehicle auto-center must be auto, off, or on")?

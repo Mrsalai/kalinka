@@ -680,7 +680,8 @@ static EXPORTED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU
 
 fn look_index(style: Option<Style>) -> usize {
     match style {
-        None | Some(Style::XboxColor) => 0,
+        None => 0,
+        Some(Style::XboxColor) => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
     }
@@ -973,6 +974,7 @@ mod tests {
                 .set(Choice {
                     styles: vec![Style::KeyCaps, Style::PlayStation],
                     pick: Box::new(|| match WANTED.load(Ordering::Relaxed) {
+                        3 => Some(Style::XboxColor),
                         1 => Some(Style::KeyCaps),
                         2 => Some(Style::PlayStation),
                         _ => None,
