@@ -338,9 +338,9 @@ export const settingsTabs: { id: SettingsTab; label: string }[] = [
   { id: 'graphics', label: 'Graphics' },
   { id: 'upscaling', label: 'Upscaling & Frame Gen' },
   { id: 'keybinds', label: 'Controls' },
-  { id: 'app', label: 'Launcher' },
-  { id: 'game', label: 'Folders & Saves' },
   { id: 'advanced', label: 'Advanced' },
+  { id: 'game', label: 'Folders & Saves' },
+  { id: 'app', label: 'Launcher' },
 ]
 
 export interface KeybindActionMeta {

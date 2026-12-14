@@ -2612,9 +2612,9 @@ function renderSearchResults(words: string[]): string {
     advancedSection('Graphics', filterKeys(words, [...graphicsTabFields, ...postfxFields, ...worldFields], 'Graphics')) +
     advancedSection('Upscaling & Frame Gen', filterKeys(words, upscalingTabFields, 'Upscaling & Frame Gen')) +
     advancedSection('Controls', filterKeys(words, dualsenseFields, 'Controls', 'dualsense controller') + actions) +
+    advancedSection('Folders & Saves', paths) +
     (appearance ? renderAppearanceSection() : '') +
     advancedSection('Launcher', appRows) +
-    advancedSection('Folders & Saves', paths) +
     searchAdvanced(advanced)
   return found || `<div class="empty-state">${tx('No settings match “{0}”.', search.trim())}</div>`
 }
