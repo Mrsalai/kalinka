@@ -11332,7 +11332,7 @@ impl Host {
             queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted));
             let released = list.released();
             let folded = list.fold_barriers(fold_barriers && !released, unique);
-            let send_title_list = !released && folded.is_none() && (own || list.has_gpu_work());
+            let send_title_list = sends_title_list(released, folded.is_some(), own, list.has_gpu_work(), keep_empty_lists());
             if let Some(batches) = folded {
                 list.layouts_submitted();
                 queue_barriers(&mut prelude, batches);
@@ -17741,6 +17741,27 @@ fn share_trailing_prelude(has_title_tail: bool, has_prelude: bool, enabled: bool
 }
 
 #[inline(always)]
+/// Whether `Host::submit` sends a title's host list: not one given back
+/// (`released`), nor one whose barriers were folded into a prelude
+/// (`folded`); the layer's own always, and a title's only if it recorded GPU
+/// work, unless empty lists are kept ([`keep_empty_lists`]). Upstream's
+/// empty-list skip (#1230), on `HostList::has_gpu_work`.
+fn sends_title_list(released: bool, folded: bool, own: bool, has_work: bool, keep_empty: bool) -> bool {
+    !released && !folded && (own || has_work || keep_empty)
+}
+
+/// Whether title host lists that recorded no GPU work are still sent:
+/// `LARP_OPT_SKIP_UNTOUCHED_LISTS=0`, or a PIX capture (so it shows the
+/// title's submissions list by list).
+fn keep_empty_lists() -> bool {
+    keeps_empty_lists(crate::perf_flags::opt_skip_untouched_lists(), crate::pix::capturing())
+}
+
+/// [`keep_empty_lists`] given the switch and whether PIX captures.
+fn keeps_empty_lists(skip_switch: bool, capturing: bool) -> bool {
+    !skip_switch || capturing
+}
+
 fn work_after_command(work: u8, preserves_twin: impl FnOnce() -> bool) -> u8 {
     if work == GPU_TWIN_SYNCED && preserves_twin() { GPU_TWIN_SYNCED } else { GPU_COMMANDS }
 }
@@ -17927,6 +17948,41 @@ mod group_plan_tests {
         for work in [GPU_EMPTY, GPU_BARRIERS, GPU_COMMANDS] {
             assert_eq!(work_after_command(work, || panic!("no synchronized twin")), GPU_COMMANDS);
         }
+    }
+
+    #[test]
+    fn empty_title_lists_are_skipped_unless_kept() {
+        // An empty title list: skipped by default, sent when kept.
+        assert!(!sends_title_list(false, false, false, false, false));
+        assert!(sends_title_list(false, false, false, false, true));
+        // GPU work, or the layer's own list: always sent.
+        assert!(sends_title_list(false, false, false, true, false));
+        assert!(sends_title_list(false, false, true, false, false));
+        // Given back, or its barriers folded into a prelude: never.
+        for bits in 0..8u8 {
+            let (own, work, keep) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            assert!(!sends_title_list(true, false, own, work, keep));
+            assert!(!sends_title_list(false, true, own, work, keep));
+        }
+    }
+
+    #[test]
+    fn empty_lists_are_kept_with_the_switch_off_or_during_a_pix_capture() {
+        assert!(!keeps_empty_lists(true, false));
+        assert!(keeps_empty_lists(false, false));
+        assert!(keeps_empty_lists(true, true));
+        assert!(keeps_empty_lists(false, true));
+    }
+
+    #[test]
+    fn an_occlusion_query_alone_makes_a_list_worth_sending() {
+        // `crate::query` notes its segments and resolves as twin-preserving
+        // commands: an empty list or one of barriers alone gets work (it is
+        // neither skipped nor folded), and a synchronised twin stays so.
+        assert_eq!(work_after_command(GPU_EMPTY, || true), GPU_COMMANDS);
+        assert_eq!(work_after_command(GPU_BARRIERS, || true), GPU_COMMANDS);
+        assert_eq!(work_after_command(GPU_TWIN_SYNCED, || true), GPU_TWIN_SYNCED);
+        assert!(sends_title_list(false, false, false, GPU_COMMANDS != GPU_EMPTY, false));
     }
 
     #[test]

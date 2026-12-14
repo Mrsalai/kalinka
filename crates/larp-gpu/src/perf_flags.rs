@@ -71,6 +71,18 @@ pub(crate) fn upload_heap_retain() -> bool {
     env_bool(&ON, "LARP_UPLOAD_HEAP_RETAIN", "bounded upload heap reserve")
 }
 
+/// `Host::submit` leaves out a title's host list that recorded no GPU work
+/// (`HostList::has_gpu_work`: no draw, dispatch, copy, clear, barrier,
+/// occlusion query or bottom-of-pipe write; its submission-time steps and
+/// value writes still run). `LARP_OPT_SKIP_UNTOUCHED_LISTS=0` sends every
+/// one, for A/B runs; a PIX capture sends every one too
+/// (`crate::host::sends_title_list`).
+#[inline]
+pub(crate) fn opt_skip_untouched_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_SKIP_UNTOUCHED_LISTS", "skip submitting untouched title command lists")
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

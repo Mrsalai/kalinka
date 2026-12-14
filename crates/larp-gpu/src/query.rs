@@ -319,6 +319,11 @@ impl Queries {
             SLOTS_MOST.fetch_max(u64::from(self.used), Ordering::Relaxed);
         }
         let chunk = &self.chunks[(slot / CHUNK) as usize];
+        // A segment is GPU work: a list with no other must still be sent, or
+        // its slot is never written and the answer adds what the slot held
+        // from an earlier list (`crate::host`'s empty-list skip). Leaves a
+        // synchronised depth twin as it is (no depth is touched).
+        list.note_gpu_commands(|| true);
         // SAFETY: an open list and our heap; no other host occlusion query
         // is active on it.
         unsafe {
@@ -580,6 +585,8 @@ pub(crate) fn close(list: &crate::host::HostList) {
         if from >= used {
             break;
         }
+        // The resolve is GPU work too (see `begin_segment`).
+        list.note_gpu_commands(|| true);
         // SAFETY: an open list; our heap and read-back buffer, the slots
         // begun and ended on this list.
         unsafe {
