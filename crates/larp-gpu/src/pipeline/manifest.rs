@@ -308,6 +308,10 @@ pub(crate) fn load() {
     let began = std::time::Instant::now();
     let Some(identity) = identity_now(dir) else { return };
     let (loaded, found) = load_from(dir, identity, mode);
+    // A missing file refers to this key only. Log a compact identifier,
+    // without dumping paths or scanning the blob directory on startup.
+    let key = blake3::Hash::from_bytes(identity).to_hex();
+    let manifest_key = &key.as_str()[..16];
     let count = state(&loaded).entries.len();
     if MANIFEST.set(loaded).is_err() {
         return;
@@ -316,13 +320,14 @@ pub(crate) fn load() {
     if count > 0 {
         tracing::info!(
             entries = count,
+            manifest_key,
             file = found,
             ?mode,
             ms,
             "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed"
         );
     } else {
-        tracing::info!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+        tracing::info!(file = found, manifest_key, ?mode, ms, "pipeline warm manifest: no entries");
     }
 }
 
@@ -1007,6 +1012,27 @@ mod tests {
         for path in v1_paths {
             assert_eq!(std::fs::read(path)?, v1);
         }
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn an_executable_update_misses_its_own_key_without_erasing_the_old_file() -> io::Result<()> {
+        let dir = fixture("exe-change")?;
+        let mut inputs = parts();
+        let old = inputs.identity();
+        let path = manifest_path(&dir, &old);
+        let bytes = encode(&old, vec![(name(1), name(2))]);
+        std::fs::write(&path, &bytes)?;
+        inputs.exe[0] ^= 1;
+        let new = inputs.identity();
+        assert_ne!(old, new);
+        let (cold, found) = load_from(&dir, new, Mode::Verify);
+        assert_eq!(found, "none");
+        assert!(state(&cold).entries.is_empty());
+        assert_eq!(std::fs::read(path)?, bytes);
+        let (warm, found) = load_from(&dir, old, Mode::Verify);
+        assert_eq!(found, "current");
+        assert_eq!(state(&warm).entries.get(&name(1)), Some(&name(2)));
         std::fs::remove_dir_all(dir)
     }
 
