@@ -526,7 +526,9 @@ impl Pending {
         // pipelines bypass warming (`keep_preload`) so their host PSOs are
         // loaded from disk blobs into RAM at startup, eliminating multi-second
         // mid-gameplay draw-thread stalls.
-        let keep_preload = self.should_preload_keep();
+        // Offline replay needs persistent blobs, not resident graphics PSOs.
+        // In gameplay the same drawn/no-depth PSOs must still be retained.
+        let keep_preload = !OFFLINE.load(Ordering::Relaxed) && self.should_preload_keep();
         // Lazy mode has no obligation to populate a blob for a prediction
         // refused under pressure. A concurrent draw still wins under QUEUE.
         if !keep_preload && self.preload_tier() == TIER_PREDICTED && lazy_pipelines()
@@ -1939,6 +1941,31 @@ static OFFLINE: AtomicBool = AtomicBool::new(false);
 static OFFLINE_TOTAL: AtomicU64 = AtomicU64::new(0);
 static OFFLINE_FAILED: AtomicU64 = AtomicU64::new(0);
 
+// A full replay may take much longer than this, but it must keep finishing
+// jobs. The deadline is deliberately on lack of progress, not total time.
+const OFFLINE_STALL_LIMIT: Duration = Duration::from_secs(600);
+
+struct OfflineProgress {
+    done: u64,
+    last: Instant,
+}
+
+impl OfflineProgress {
+    fn check(&mut self, done: u64, waiting: u64, workers: u64, now: Instant) -> Result<(), &'static str> {
+        if done != self.done {
+            self.done = done;
+            self.last = now;
+        }
+        if waiting != 0 && workers == 0 {
+            return Err("offline pipeline workers stopped with jobs remaining");
+        }
+        if waiting != 0 && now.duration_since(self.last) >= OFFLINE_STALL_LIMIT {
+            return Err("offline pipeline replay stalled for 600 seconds");
+        }
+        Ok(())
+    }
+}
+
 /// Offline entry point: use the same queue and current recorded pipeline
 /// descriptions as gameplay. No title, prediction replay or overlay.
 pub(super) fn prepare_recorded() -> Result<(), String> {
@@ -1965,6 +1992,8 @@ pub(super) fn prepare_recorded() -> Result<(), String> {
     };
     let total = OFFLINE_TOTAL.load(Ordering::Acquire);
     let mut last_save = Instant::now();
+    let mut progress = OfflineProgress { done: FINISHED.load(Ordering::Acquire), last: last_save };
+    let mut stall = StallWatch::default();
     loop {
         let waiting = WAITING.load(Ordering::Acquire);
         let done = FINISHED.load(Ordering::Acquire);
@@ -1974,6 +2003,12 @@ pub(super) fn prepare_recorded() -> Result<(), String> {
             super::blobs::LOADED.load(Ordering::Relaxed));
         let _ = std::io::stdout().flush();
         if waiting == 0 { break; }
+        let now = Instant::now();
+        stall.check(waiting, done, now, || report_stall(waiting, done));
+        if let Err(why) = progress.check(done, waiting, WORKERS.load(Ordering::Acquire), now) {
+            super::blobs::save_created();
+            return Err(format!("{why}; {done}/{total} completed; compatible cache entries retained"));
+        }
         if last_save.elapsed() >= Duration::from_secs(20) {
             super::blobs::save_created();
             last_save = Instant::now();
@@ -3438,7 +3473,7 @@ fn workers() -> bool {
         let _ = crate::host::host();
         crate::drivercache::start();
         let plan = worker_count();
-        let prebind_on_worker = prebind::enabled();
+        let prebind_on_worker = !OFFLINE.load(Ordering::Relaxed) && prebind::enabled();
         for _ in 0..plan.spawn {
             // Failed spawns must not leave a hole at worker zero, the only
             // worker guaranteed to drain under critical memory pressure.
@@ -3718,6 +3753,19 @@ mod tests {
             assert!(pipeline_banner_visible("", false, false, at_phases, 1, 10));
             assert!(!pipeline_banner_visible("", false, false, at_phases, 0, 10));
         }
+    }
+
+    #[test]
+    fn offline_replay_timeout_is_reset_by_completions_and_not_total_runtime() {
+        let start = Instant::now();
+        let mut p = OfflineProgress { done: 0, last: start };
+        assert!(p.check(0, 100, 8, start + Duration::from_secs(599)).is_ok());
+        let progress = start + Duration::from_secs(599);
+        assert!(p.check(1, 99, 8, progress).is_ok());
+        assert!(p.check(1, 99, 8, progress + Duration::from_secs(599)).is_ok());
+        assert!(p.check(1, 99, 8, progress + OFFLINE_STALL_LIMIT).is_err());
+        assert!(p.check(2, 98, 0, progress + OFFLINE_STALL_LIMIT).is_err());
+        assert!(p.check(100, 0, 0, progress + OFFLINE_STALL_LIMIT).is_ok());
     }
 
     #[test]
