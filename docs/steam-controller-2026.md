@@ -62,9 +62,8 @@ after changing settings.
 - Trackpad haptics: enables or disables the short independent tactile pulse
   sent when either trackpad is pressed.
 
-In Always mode, the right trackpad keeps precedence over gyro camera input.
-In Only while touching mode, right-trackpad camera movement and gyro input are
-combined while the pad is touched. Touching the left trackpad or right stick
+Right-trackpad camera movement is combined with gyro input whenever gyro is
+active. In Only while touching mode, touching the left trackpad or right stick
 activates gyro input without changing their normal stick/D-pad behavior.
 The legacy environment variables `LARP_STEAM_GYRO` and
 `LARP_STEAM_GYRO_SENSITIVITY` can still override the gyro settings for a
