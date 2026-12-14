@@ -859,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn both_trackpads_are_centered_at_rest_and_pressure_is_clamped() {
+    fn both_trackpads_are_centered_at_rest() {
         let raw = Raw {
             buttons: 0,
             axes: [0; AXES],
@@ -880,6 +880,8 @@ mod tests {
             axes: [0; AXES],
             trackpads: [[0.5, 0.5, 0.0], [1.0, 0.0, 1.0]],
             gyro: [0.0; 3],
+            capsense: [false; 4],
+            capsense_supported: false,
         };
         let state = raw.state();
         assert!(state.right_x > 0.9);
