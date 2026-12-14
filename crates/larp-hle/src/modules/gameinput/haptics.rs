@@ -34,8 +34,8 @@
 //! (`0x144de7250`) returns group 0, the main mix, for route 6; before it
 //! is even asked, the voice path (`0x144de6730`) rewrites route 6 to 2
 //! because the manager says it has no pad speaker. So those sounds play on
-//! the TV. To get the PS5's behaviour we make the same mono
-//! group (by the title's own group constructor, right after `PadHaptics`,
+//! the TV. To preserve the speaker on stereo and surround systems we make a
+//! separate group (by the title's own group constructor, right after `PadHaptics`,
 //! as the PS5 build does), keep route 6 in the voice path instead of the
 //! rewrite to 2, let route 6 take the voice path's ordinary send (its own
 //! branch there makes none), point route 6 of the switch's jump table at it,
@@ -175,8 +175,10 @@ const SOUND_OF_HANDLE_PROLOGUE: [u8; 5] = [0x44, 0x0f, 0xb6, 0x41, 0x06];
 const SOUND_STOP: usize = 0x95_19a0;
 const SOUND_STOP_PROLOGUE: [u8; 6] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
 const SOUND_STOP_HASH: u32 = 0x7585_d45d;
-/// The `Pad` group's channels.
-const PAD_CHANNELS: u32 = 2;
+/// Route 6 can live on the centre alone when the main output is surround.
+/// Keep the title's FL, FR, SL, SR, C, LFE layout until we fold it to stereo.
+/// See swad231's surround fix in VODKA #518 (55252b6) and #1086.
+const PAD_CHANNELS: u32 = 6;
 
 /// Samples per channel in a mixer frame.
 const FRAME: usize = 256;
@@ -849,14 +851,14 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
         cadence::observe(group);
     }
     let feedback = super::Feedback::current();
-    if feedback.enabled() && ACTIVE.load(Ordering::Relaxed) {
+    if ACTIVE.load(Ordering::Relaxed) {
         let base = IMAGE.load(Ordering::Relaxed);
         // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
         unsafe {
-            if pad_haptics_group(base) == Some(group) {
+            if feedback.enabled() && pad_haptics_group(base) == Some(group) {
                 take(
                     group,
-                    feedback,
+                    Capture::Grips(feedback),
                     &RING_STATE,
                     &DESCRIBED,
                     "haptics: first PadHaptics frame",
@@ -864,7 +866,7 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
             } else if group != 0 && PAD_GROUP.load(Ordering::Relaxed) == group {
                 take(
                     group,
-                    feedback,
+                    Capture::Speaker,
                     &SPEAKER_RING,
                     &PAD_DESCRIBED,
                     "haptics: first Pad (speaker) frame",
@@ -879,13 +881,41 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
     }
 }
 
-/// Copies the group's frame into `ring` (a one-channel group on both sides).
+// The title's vibration setting must not swallow a phone call.
+#[derive(Clone, Copy)]
+enum Capture {
+    Grips(super::Feedback),
+    Speaker,
+}
+
+impl Capture {
+    fn allowed(self) -> bool {
+        match self {
+            Self::Grips(feedback) => feedback.allows(),
+            Self::Speaker => true,
+        }
+    }
+}
+
+/// Reduce the pad group only. Never fold surround content into the actuators.
+/// Stereo already contains the centre. In surround the fifth channel carries
+/// it separately. Ignore the LFE channel altogether. No heap allocations here.
+fn pad_stereo(channels: [Option<&[f32]>; 5]) -> [[f32; FRAME]; 2] {
+    std::array::from_fn(|side| {
+        std::array::from_fn(|i| {
+            let at = |n: usize| channels[n].map_or(0.0, |c| c[i]);
+            at(side) + at(side + 2) + 0.707 * at(4)
+        })
+    })
+}
+
+/// Copies the group's frame into the corresponding ring.
 ///
 /// # Safety
 /// `group` is one of the title's groups, during its output step.
 unsafe fn take(
     group: usize,
-    feedback: super::Feedback,
+    source: Capture,
     ring: &Mutex<Option<Ring>>,
     described: &AtomicBool,
     what: &str,
@@ -909,15 +939,24 @@ unsafe fn take(
         if channels == 0 {
             return;
         }
-        let left = *buffers;
-        let right = if channels >= 2 { *buffers.add(1) } else { left };
-        if left.is_null() || right.is_null() {
-            return;
-        }
-        let left = std::slice::from_raw_parts(left, FRAME);
-        let right = std::slice::from_raw_parts(right, FRAME);
+        let channel = |index: usize| {
+            let ptr = *buffers.add(index);
+            (!ptr.is_null()).then(|| std::slice::from_raw_parts(ptr, FRAME))
+        };
+        let stereo;
+        let (left, right) = if matches!(source, Capture::Speaker) && channels >= 5 {
+            stereo = pad_stereo(std::array::from_fn(channel));
+            (&stereo[0][..], &stereo[1][..])
+        } else {
+            let Some(left) = channel(0) else { return };
+            let right = if channels == 1 { left } else {
+                let Some(right) = channel(1) else { return };
+                right
+            };
+            (left, right)
+        };
         if let Some(ring) = ring.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-            && feedback.allows()
+            && source.allowed()
         {
             ring.push(left, right);
         }
@@ -999,8 +1038,7 @@ unsafe fn make_pad_group(base: usize, manager: usize) {
 
 /// Whether the pad speaker plays the `Pad` group now.
 pub(super) fn speaker_live() -> bool {
-    super::Feedback::current().enabled()
-        && ACTIVE.load(Ordering::Relaxed)
+    ACTIVE.load(Ordering::Relaxed)
         && PLAYING.load(Ordering::Relaxed)
         && SPEAKER.load(Ordering::Relaxed)
         && PAD_GROUP.load(Ordering::Acquire) != 0
@@ -1374,7 +1412,9 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
 /// user's choice of haptics backend.
 pub(super) fn clear_pending() {
     RUMBLE_LEVELS.store(0, Ordering::Release);
-    clear_rings();
+    if let Some(ring) = lock().as_mut() {
+        ring.clear();
+    }
 }
 
 /// Stops ring capture and signals the WASAPI player thread to stop on exit.
@@ -2066,11 +2106,11 @@ mod player {
                 // already submitted to WASAPI, including a fast mute/unmute.
                 let now = Feedback::current();
                 if now != applied {
+                    // Flush queued actuator samples on a mute edge. The
+                    // speaker still needs this same endpoint while muted.
                     if applied.enabled() {
                         client.Stop()?;
                         client.Reset()?;
-                    }
-                    if now.enabled() {
                         client.Start()?;
                     }
                     synth = RumbleSynth::new();
@@ -2078,9 +2118,6 @@ mod player {
                     menu_touch = super::MenuTouch::default();
                     speaker_resampler = Resampler::new(rate);
                     applied = now;
-                }
-                if !applied.enabled() {
-                    continue;
                 }
                 if LIVE_DISABLED.load(Ordering::Acquire) {
                     synth = RumbleSynth::new();
@@ -2154,7 +2191,12 @@ mod player {
                         }
                     }
                 }
-                let (target_low, target_high) = current_rumble();
+                let (target_low, target_high) = if applied.enabled() {
+                    current_rumble()
+                } else {
+                    got_haptics = 0;
+                    (0.0, 0.0)
+                };
                 let mix = f32::from_bits(RUMBLE_MIX.load(Ordering::Relaxed));
                 let menu = super::menu_active();
                 if menu != was_menu {
@@ -2177,7 +2219,7 @@ mod player {
                 let got = got_haptics.max(got_speaker);
                 // Nothing to play: let the endpoint run dry (it plays silence)
                 // rather than add latency ahead of the next haptic sound.
-                if got > 0 && applied.allows() {
+                if got > 0 && applied == Feedback::current() {
                     if got > got_haptics {
                         frames[got_haptics..got].fill([0.0; 2]);
                     }
@@ -2487,6 +2529,9 @@ mod tests {
         };
         apply(10);
         let original = Feedback::current();
+        let mut sound = Ring::new(8);
+        sound.push(&[0.25], &[0.25]);
+        *lock_speaker() = Some(sound);
         let motors = original.motors(10, 20);
         assert_eq!(motors.speeds(), (10, 20));
         let mut ring = Ring::new(8);
@@ -2502,6 +2547,10 @@ mod tests {
         assert_eq!(current_rumble(), (0.0, 0.0));
         assert_eq!(motors.speeds(), (0, 0));
         assert_eq!(lock().as_ref().unwrap().len, 0);
+        assert!(!Capture::Grips(original).allowed());
+        assert!(!Capture::Grips(Feedback::current()).allowed());
+        assert!(Capture::Speaker.allowed());
+        assert_eq!(lock_speaker().as_ref().unwrap().len, 1);
         assert_eq!(playstation::triggers(), playstation::Triggers::default());
         playstation::set_levels(Feedback::current(), 1.0, 1.0);
         apply(1);
@@ -2513,6 +2562,18 @@ mod tests {
         assert_eq!(resumed.motors(10, 20).speeds(), (10, 20));
         playstation::set_levels(resumed, 1.0, 1.0);
         assert_eq!(playstation::triggers(), active);
+    }
+
+    #[test]
+    fn pad_group_keeps_centre_only_sounds_and_preserves_stereo_sides() {
+        let centre = [0.5; FRAME];
+        let left = [0.1; FRAME];
+        let right = [-0.2; FRAME];
+        let call = pad_stereo([None, None, None, None, Some(&centre)]);
+        assert_eq!(call, [[0.3535; FRAME]; 2]);
+        let stereo = pad_stereo([Some(&left), Some(&right), None, None, None]);
+        assert_eq!(stereo, [left, right]);
+        assert_eq!(pad_stereo([None; 5]), [[0.0; FRAME]; 2]);
     }
 
     #[test]
