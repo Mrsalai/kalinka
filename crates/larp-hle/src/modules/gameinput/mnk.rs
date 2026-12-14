@@ -323,11 +323,16 @@ fn wheel() -> MutexGuard<'static, Wheel> {
 /// and keyboard is on, the window has the focus and F10 is closed.
 pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
     if enabled() && !MENU_OPEN.load(Relaxed) && unsafe { wm::GetForegroundWindow() } == hwnd {
-        wheel().scroll(delta);
-        // The radio carousel or the phone has the wheel: no weapon change.
-        if !WHEEL_TAKEN.load(Relaxed) {
-            crate::native_actions::note_wheel(delta);
-        }
+        scroll_wheel(delta, WHEEL_TAKEN.load(Relaxed), |d| wheel().scroll(d), crate::native_actions::note_wheel);
+    }
+}
+
+/// Every notch reaches the bindings' wheel keys. The native weapon change
+/// gets it only when the radio carousel and the phone leave the wheel free.
+fn scroll_wheel(delta: i32, taken: bool, keys: impl FnOnce(i32), weapons: impl FnOnce(i32)) {
+    keys(delta);
+    if !taken {
+        weapons(delta);
     }
 }
 
@@ -1960,10 +1965,6 @@ impl TriggerMode {
     }
 }
 
-/// A held mouse trigger's pressure per second in scripted drills, and its fall.
-const SCRIPTED_RISE: f32 = 5.0;
-const SCRIPTED_FALL: f32 = 6.5;
-
 /// Keep both ramps and momentary pressures with the mouse so losing focus
 /// or closing capture discards them along with mouse movement.
 #[derive(Default)]
@@ -2007,9 +2008,7 @@ impl AnalogTriggers {
                 // Never build up a hidden mouse squeeze behind a hold.
                 self.level[i] = 0.0;
             } else if mode == TriggerMode::Scripted {
-                // Quick enough for drills that want both triggers at once
-                // (gym machines): full in 0.2 s, let go in 0.15 s.
-                let rate = if held[i] { SCRIPTED_RISE } else { -SCRIPTED_FALL };
+                let rate = if held[i] { 0.8 } else { -0.6 };
                 self.level[i] = (self.level[i] + rate * dt).clamp(0.0, 1.0);
             }
         }
@@ -3473,6 +3472,16 @@ mod tests {
     }
 
     #[test]
+    fn the_radio_and_phone_keep_wheel_notches_from_weapon_changes() {
+        for taken in [false, true] {
+            let (mut keys, mut weapons) = (Vec::new(), Vec::new());
+            scroll_wheel(-WHEEL_DELTA, taken, |d| keys.push(d), |d| weapons.push(d));
+            assert_eq!(keys, [-WHEEL_DELTA], "{taken}");
+            assert_eq!(weapons, if taken { vec![] } else { vec![-WHEEL_DELTA] }, "{taken}");
+        }
+    }
+
+    #[test]
     fn scripted_triggers_ramp_independently_and_limit_hitches() {
         let mut analog = AnalogTriggers::default();
         let at = Instant::now();
@@ -3482,14 +3491,13 @@ mod tests {
         };
         assert_eq!(step(0, [true, true]), [0.0; 2]);
         let [lt, rt] = step(100, [true, true]);
-        assert!((lt - 0.5).abs() < 1e-6 && lt == rt);
-        // A hitch counts as 100 ms at most: still not full.
-        let [lt, rt] = step(1100, [true, true]);
-        assert!(lt == 1.0 && rt == 1.0);
-        let [lt, rt] = step(1150, [true, false]);
-        assert!(lt == 1.0 && (rt - 0.675).abs() < 1e-5, "{rt}");
-        step(1250, [true, false]);
-        assert_eq!(step(1350, [true, false]), [1.0, 0.0]);
+        assert!((lt - 0.08).abs() < 1e-6 && lt == rt);
+        let [lt, rt] = step(1100, [true, false]);
+        assert!((lt - 0.16).abs() < 1e-6 && (rt - 0.02).abs() < 1e-6);
+        for n in 12..25 {
+            step(n * 100, [true, false]);
+        }
+        assert_eq!(step(2500, [true, false]), [1.0, 0.0]);
     }
 
     fn trigger_sample(
@@ -3612,7 +3620,7 @@ mod tests {
         for n in 1..=20 {
             let [lt, rt] = press(60016 + n * 100, &[b'U', 2, 1]);
             assert_eq!(lt, 0.5);
-            assert!((rt - (n as f32 * SCRIPTED_RISE * 0.1).min(1.0)).abs() < 1e-6);
+            assert!((rt - (n as f32 * 0.08).min(1.0)).abs() < 1e-6);
         }
         assert_eq!(press(62116, &[1]), [0.0, 1.0]);
         assert_eq!(press(62216, b"O"), [0.0, 0.5]);
@@ -3983,7 +3991,7 @@ mod tests {
         assert_eq!(poll(1308, 0), 0.25);
         assert_eq!(buttons.take(AIM_PRESS, 1_308_000), 0);
         buttons.note(2, true, 1_309_000);
-        assert!((poll(1408, 1 << 2) - SCRIPTED_RISE * 0.1).abs() < 1e-6);
+        assert!((poll(1408, 1 << 2) - 0.08).abs() < 1e-6);
     }
 
     #[test]
@@ -4023,7 +4031,7 @@ mod tests {
                     buttons.note(lt, false, 1_301_000);
                 }
                 let (left, right) = poll(1400, 1 << 1, true);
-                assert!((left - (1.0 - SCRIPTED_FALL * 0.1)).abs() < 1e-6);
+                assert!((left - 0.94).abs() < 1e-6);
                 assert_eq!(right, 1.0);
                 for ms in (1500..3000).step_by(100) {
                     poll(ms, 1 << 1, true);
