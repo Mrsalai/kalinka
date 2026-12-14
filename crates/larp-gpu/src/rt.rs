@@ -2638,8 +2638,9 @@ fn oversized_blas_uses_slab_only_for_a_valid_short_allocation() {
 
 /// Select backing for a valid title allocation. Reserved blocks need their tiles mapped
 /// before recording. A BLAS can use a slab because TLAS instance translation resolves its
-/// title address. A TLAS still needs to fit at its title address.
-fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placement> {
+/// title address. A TLAS still needs to fit at its title address. Returns the title range
+/// alongside the placement so recording can check the final build against the same range.
+fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<(Placement, u64)> {
     let refuse = |why: Option<usize>| {
         if let Some(why) = why {
             C[why].fetch_add(1, Ordering::Relaxed);
@@ -2651,7 +2652,7 @@ fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placeme
         None | Some((_, 0, _)) => refuse(Some(C_UNPLACED)),
         // TLAS instance translation already maps every BLAS name to its host GPU address.
         // Keep the title's valid allocation as the name and store oversized BLAS bytes in a slab.
-        Some((_, range, _)) if needs_blas_slab(top, range, need) => Some(Placement::Slab),
+        Some((_, range, _)) if needs_blas_slab(top, range, need) => Some((Placement::Slab, range)),
         Some((_, range, _)) if need > range => {
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -2666,9 +2667,9 @@ fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placeme
             }
             refuse(Some(C_LARGER))
         }
-        Some((resource, capacity, None)) => Some(Placement::Block { resource, span: None, capacity }),
-        Some((resource, _, Some((sparse, at)))) => match sparse.span(at, need) {
-            Some(span) => Some(Placement::Block { resource, span: Some(Arc::new(span)), capacity: need }),
+        Some((resource, range, None)) => Some((Placement::Block { resource, span: None, capacity: range }, range)),
+        Some((resource, range, Some((sparse, at)))) => match sparse.span(at, need) {
+            Some(span) => Some((Placement::Block { resource, span: Some(Arc::new(span)), capacity: need }, range)),
             None => refuse(None),
         },
     }
@@ -3053,6 +3054,9 @@ struct Job {
     /// Rehydrates and oversized bottom levels use a slab. Other builds
     /// retain the exact range checked by [`placed`] until recording.
     placement: Placement,
+    /// A build's title allocation range, read by [`placed`] before recording.
+    /// It is not a write limit for a BLAS moved to a layer-owned slab.
+    range: u64,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
     /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
     /// and the layer's own is used.
@@ -3122,8 +3126,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             };
             let scratch_need = job.scratch_size(standing.is_some());
             let Some(scratch) = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need) else { continue };
-            let Some(placement) = placed(dest, need, job.top, what) else { continue };
+            let Some((placement, range)) = placed(dest, need, job.top, what) else { continue };
             job.placement = placement;
+            job.range = range;
             job.scratch = Some(scratch);
             jobs.push(job);
         }
@@ -3366,7 +3371,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     // At the destination, in its block, when it fits the range the title gave it.
-    let Some(placement) = placed(dest, size, from.top, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
+    let Some((placement, _range)) = placed(dest, size, from.top, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
         return;
     };
     let (resource, gpu, span, lease) = match placement {
@@ -3563,6 +3568,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         geom_sig: 0,
         placement: Placement::Slab,
+        range: 0,
         scratch: None,
         posts: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -4688,6 +4694,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 continue;
             }
             let standing = previous.as_ref().map(|s| s.size);
+            // A build must stay inside the title's allocation range even when
+            // the block is whole and has no sparse span. A BLAS moved to a
+            // layer-owned slab is bounded by that slab instead.
+            let build_size = build_writes(updating, standing, info.ResultDataMaxSizeInBytes);
+            let title_range = matches!(&job.placement, Placement::Block { .. }).then_some(job.range);
+            let span_size = span.as_ref().map(|_| capacity);
+            let room = build_room(span_size, title_range);
+            if build_size > room {
+                C[C_LARGER].fetch_add(1, Ordering::Relaxed);
+                discard_previous(job.dest, previous.as_ref());
+                continue;
+            }
             let Some(size) = build_write_size(flags, info.ResultDataMaxSizeInBytes, standing, capacity) else {
                 C[C_LARGER].fetch_add(1, Ordering::Relaxed);
                 discard_previous(job.dest, previous.as_ref());
@@ -7025,6 +7043,25 @@ fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, ge
     existing.0 == top && existing.1 && (existing.2 & mask) == (flags & mask) && existing.3 == geom_sig
 }
 
+/// The bytes a build writes at its destination: an update, the standing structure's size
+/// (`standing`; a full build's when none is mapped there); a full build, `full`.
+#[inline]
+fn build_writes(updating: bool, standing: Option<u64>, full: u64) -> u64 {
+    if updating {
+        standing.unwrap_or(full)
+    } else {
+        full
+    }
+}
+
+/// The most bytes a build may write at its destination: the span taken for it in a reserved
+/// block (`span`) and the range the title gave the destination (`range`), whichever is smaller.
+/// Neither (a rehydrate's or a layer-owned slab's): not limited here, its lease's size is.
+#[inline]
+fn build_room(span: Option<u64>, range: Option<u64>) -> u64 {
+    span.unwrap_or(u64::MAX).min(range.unwrap_or(u64::MAX))
+}
+
 /// Stable signature of an RT structure's geometry/instance layout for validating in-place
 /// `PERFORM_UPDATE` compatibility (larp #5464).
 fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> u64 {
@@ -7520,5 +7557,42 @@ mod triangles_shader_tests {
         let tlas_sig_11 = geom_signature(true, 11, &[]);
         assert!(update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_10));
         assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
+    }
+
+    #[test]
+    fn title_range_bounds_rebuilt_structures_without_a_sparse_span() {
+        let sig = geom_signature(false, 3, &[]);
+        let other = geom_signature(false, 4, &[]);
+        let existing = (false, true, 0x05, sig);
+        let decide = |flags, signature, standing, full, span, range| {
+            let updating = flags & PERFORM_UPDATE != 0 && update_compatible(existing, false, flags, signature);
+            build_writes(updating, Some(standing), full) <= build_room(span, range)
+        };
+        const KIB4: u64 = 4096;
+        const KIB8: u64 = 8192;
+
+        assert!(decide(0x25, sig, KIB4, KIB8, None, Some(KIB4)));
+        assert!(!decide(0x25, other, KIB4, KIB8, None, Some(KIB4)));
+        assert_eq!(build_room(Some(2048), Some(KIB4)), 2048);
+        assert!(!decide(0x25, sig, KIB4, KIB8, Some(2048), Some(KIB4)));
+        assert_eq!(build_room(None, None), u64::MAX);
+
+        const COMPACTED: u64 = 42_112;
+        const REBUILD: u64 = 64_896;
+        assert!(!decide(0x25, other, COMPACTED, REBUILD, None, Some(COMPACTED)));
+        assert!(!decide(0x25, other, COMPACTED, REBUILD, Some(65_536), Some(COMPACTED)));
+        assert!(decide(0x25, sig, COMPACTED, REBUILD, None, Some(COMPACTED)));
+        assert!(decide(0x25, sig, COMPACTED, REBUILD, Some(65_536), Some(COMPACTED)));
+        assert_eq!(build_writes(true, None, REBUILD), REBUILD);
+    }
+
+    #[test]
+    fn title_range_is_checked_independently_of_adapter_or_sparse_span() {
+        const COMPACTED: u64 = 42_112;
+        const REBUILD: u64 = 64_896;
+        assert_eq!(build_room(None, Some(COMPACTED)), COMPACTED);
+        assert!(build_writes(false, Some(COMPACTED), REBUILD) > build_room(None, Some(COMPACTED)));
+        assert!(build_writes(true, Some(COMPACTED), REBUILD) <= build_room(None, Some(COMPACTED)));
+        assert!(build_writes(false, None, REBUILD) > build_room(None, Some(0)));
     }
 }
