@@ -593,6 +593,7 @@ export default {
   "Always": "始终显示",
   "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.": "“自动”仅在显存、系统内存或着色器编译导致帧率下降时提醒你，按 F11 可隐藏提醒。“始终显示”会在屏幕顶部显示限制帧率的因素。“关闭”则不显示提醒。",
   "Performance overlay type": "性能监控面板类型",
+  "Type of the F9 performance overlay: simple keeps the frame rate and 1% low; full adds the graph, GPU, CPU and memory rows.": "F9 性能面板的类型：简洁保留帧率和 1% 低帧；完整还会显示图表、GPU、CPU 和内存。",
   "Simple": "简洁",
   "PlayStation input": "PlayStation 输入",
   "Native input": "原生",

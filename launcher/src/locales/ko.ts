@@ -598,6 +598,7 @@ export default {
   "Always": "항상",
   "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.": "‘자동’은 VRAM, 시스템 메모리 또는 셰이더 컴파일로 인해 FPS가 떨어질 때만 알림을 표시합니다. F11을 누르면 알림이 숨겨집니다. ‘항상’은 FPS를 제한하는 요인을 화면 상단에 표시합니다. ‘끄기’는 알림을 표시하지 않습니다.",
   "Performance overlay type": "성능 오버레이 유형",
+  "Type of the F9 performance overlay: simple keeps the frame rate and 1% low; full adds the graph, GPU, CPU and memory rows.": "F9 성능 오버레이 유형: 간단은 프레임률과 1% 최저값을 유지하고, 전체는 그래프와 GPU, CPU, 메모리 행을 추가합니다.",
   "Simple": "간단",
   "PlayStation input": "PlayStation 입력",
   "Native input": "네이티브",

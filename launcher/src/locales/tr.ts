@@ -564,6 +564,7 @@ export default {
   "Always": "Her zaman",
   "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.": "“Otomatik” yalnızca ekran kartı belleği, sistem belleği veya gölgelendirici derlemesi nedeniyle FPS düştüğünde uyarı verir. Uyarıyı gizlemek için F11’e basın. “Her zaman”, FPS’yi neyin sınırladığını ekranın üstünde gösterir. “Kapalı” uyarıları devre dışı bırakır.",
   "Performance overlay type": "Performans göstergesi türü",
+  "Type of the F9 performance overlay: simple keeps the frame rate and 1% low; full adds the graph, GPU, CPU and memory rows.": "F9 göstergesinin türü: Basit FPS ve %1 düşük değeri tutar; Tam grafik, GPU, CPU ve bellek satırlarını ekler.",
   "Simple": "Basit",
   "PlayStation input": "PlayStation girişi",
   "Native input": "Yerel",
