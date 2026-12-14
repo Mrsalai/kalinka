@@ -227,11 +227,16 @@ pub fn run(
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         larp_shader::emit::set_host_max_wave(n);
     }
-    let nvidia = std::env::var("LARP_HOST_NVIDIA").ok().is_some_and(|v| {
-        let s = v.trim();
-        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
-    });
-    larp_shader::emit::set_host_nvidia(nvidia);
+    let host = |name: &str| {
+        std::env::var(name).ok().is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+        })
+    };
+    larp_shader::emit::set_host_nvidia(host("LARP_HOST_NVIDIA"));
+    // `LARP_HOST_AMD=1`: as on a Radeon, to look at what its players get (and
+    // put it through AMD's offline compiler) without one.
+    larp_shader::emit::set_host_amd(host("LARP_HOST_AMD"));
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

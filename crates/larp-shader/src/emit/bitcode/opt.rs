@@ -64,6 +64,7 @@ use crate::emit::shader::{
 
 mod amd_branches;
 mod guarded;
+mod values;
 use amd_branches::AmdBranches;
 
 /// Dead-code elimination.
@@ -2286,6 +2287,9 @@ impl Module {
                 self.drop_dead();
             }
             self.narrow_raw_loads();
+        }
+        if self.place_shared {
+            self.place_shared_values(passes, cfg, values::MIN_MERGED);
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -15601,15 +15605,15 @@ mod pr3145_tests {
     use super::*;
 
     /// `main` with one block and a function of each kind of effect.
-    struct Kit {
-        m: Module,
-        b: usize,
-        pure: V,
-        reads: V,
-        writes: V,
+    pub(super) struct Kit {
+        pub(super) m: Module,
+        pub(super) b: usize,
+        pub(super) pure: V,
+        pub(super) reads: V,
+        pub(super) writes: V,
     }
 
-    fn kit() -> Kit {
+    pub(super) fn kit() -> Kit {
         let mut m = Module::default();
         let i32t = m.int(32);
         let void = m.void();
