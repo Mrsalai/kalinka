@@ -2533,17 +2533,17 @@ function renderSteamControllerSvg(): string {
 
 function renderSteamControllerTab(): string {
   if (steamConfigLoading && !steamConfig) return `<div class="empty-state">${tx('Loading Steam Controller settings…')}</div>`
-  const config = steamConfig ?? DEFAULT_STEAM_CONTROLLER_CONFIG
+  const profile = steamConfig ?? DEFAULT_STEAM_CONTROLLER_CONFIG
   const selected = (steamControllerSide === 'front' ? STEAM_FRONT_CONTROLS : STEAM_BACK_CONTROLS)
     .find(control => control.id === steamSelectedControl)
     ?? STEAM_FRONT_CONTROLS.find(control => control.id === 'a')!
-  const target = config.buttonMap[selected.id] ?? 'None'
+  const target = profile.buttonMap[selected.id] ?? 'None'
   const sdl = packages.find(pkg => pkg.id === 'sdl')
-  const sdlStatus = !config.paths?.larpExe ? 'Set vodka.exe path' : !runtimesChecked || runtimeLoading ? 'Checking…'
+  const sdlStatus = !config.paths.larpExe ? 'Set vodka.exe path' : !runtimesChecked || runtimeLoading ? 'Checking…'
     : sdl?.status === 'Verified' ? 'SHA-256 verified' : sdl?.status === 'Installed' ? 'Hash mismatch' : 'Not installed'
   const sdlAction = sdl?.status === 'Verified' ? t('Reinstall SDL3') : sdl?.status === 'Installed' ? t('Repair SDL3') : t('Install SDL3')
   const busy = runtimeBusy || isBusyProcess() || updateInstalling
-  const disabled = !config.paths?.larpExe || !config.paths.larpExe || busy
+  const disabled = !config.paths.larpExe || busy
   const progress = runtimeProgress?.id === 'sdl' ? runtimeProgress.message : ''
   const noPath = !config.paths.larpExe
   const selectOptions = STEAM_BUTTON_TARGETS.map(([value, label]) =>
@@ -2587,26 +2587,26 @@ function renderSteamControllerTab(): string {
           </div>
           <div class="steam-field">
             <label class="setting-label" for="steam-left-trackpad">${tx('Left trackpad')}</label>
-            <select id="steam-left-trackpad" class="select-native" data-steam-field="leftTrackpadMode" ${noPath ? 'disabled' : ''}>${trackpadOptions(config.leftTrackpadMode)}</select>
+            <select id="steam-left-trackpad" class="select-native" data-steam-field="leftTrackpadMode" ${noPath ? 'disabled' : ''}>${trackpadOptions(profile.leftTrackpadMode)}</select>
           </div>
           <div class="steam-field">
             <label class="setting-label" for="steam-right-trackpad">${tx('Right trackpad')}</label>
-            <select id="steam-right-trackpad" class="select-native" data-steam-field="rightTrackpadMode" ${noPath ? 'disabled' : ''}>${trackpadOptions(config.rightTrackpadMode)}</select>
+            <select id="steam-right-trackpad" class="select-native" data-steam-field="rightTrackpadMode" ${noPath ? 'disabled' : ''}>${trackpadOptions(profile.rightTrackpadMode)}</select>
           </div>
           <p class="setting-desc">${tx('Virtual-stick mode uses touch position while the pad is touched. Disabled mode always uses the physical thumbstick.')}</p>
         </section>
       </div>
       <section class="steam-motion-card">
         <div class="steam-motion-head"><div><h3 class="card-title">${tx('Gyroscope')}</h3><p class="card-subtitle">${tx('Use the controller gyro as the right camera stick. Applies at the next game launch.')}</p></div>
-          <label class="steam-toggle"><input type="checkbox" data-steam-field="gyroEnabled" ${config.gyroEnabled ? 'checked' : ''} ${noPath ? 'disabled' : ''}><span>${tx('Enabled')}</span></label>
+          <label class="steam-toggle"><input type="checkbox" data-steam-field="gyroEnabled" ${profile.gyroEnabled ? 'checked' : ''} ${noPath ? 'disabled' : ''}><span>${tx('Enabled')}</span></label>
         </div>
         <div class="steam-motion-grid">
           <div class="steam-field">
-            <label class="setting-label" for="steam-gyro-sensitivity">${tx('Sensitivity')} <output id="steam-gyro-value" class="mono">${config.gyroSensitivity.toFixed(1)}</output></label>
-            <input id="steam-gyro-sensitivity" type="range" min="0.1" max="10" step="0.1" value="${config.gyroSensitivity}" data-steam-sensitivity ${noPath ? 'disabled' : ''}>
+            <label class="setting-label" for="steam-gyro-sensitivity">${tx('Sensitivity')} <output id="steam-gyro-value" class="mono">${profile.gyroSensitivity.toFixed(1)}</output></label>
+            <input id="steam-gyro-sensitivity" type="range" min="0.1" max="10" step="0.1" value="${profile.gyroSensitivity}" data-steam-sensitivity ${noPath ? 'disabled' : ''}>
           </div>
-          <label class="steam-toggle"><input type="checkbox" data-steam-field="gyroInvertX" ${config.gyroInvertX ? 'checked' : ''} ${noPath ? 'disabled' : ''}><span>${tx('Invert horizontal axis')}</span></label>
-          <label class="steam-toggle"><input type="checkbox" data-steam-field="gyroInvertY" ${config.gyroInvertY ? 'checked' : ''} ${noPath ? 'disabled' : ''}><span>${tx('Invert vertical axis')}</span></label>
+          <label class="steam-toggle"><input type="checkbox" data-steam-field="gyroInvertX" ${profile.gyroInvertX ? 'checked' : ''} ${noPath ? 'disabled' : ''}><span>${tx('Invert horizontal axis')}</span></label>
+          <label class="steam-toggle"><input type="checkbox" data-steam-field="gyroInvertY" ${profile.gyroInvertY ? 'checked' : ''} ${noPath ? 'disabled' : ''}><span>${tx('Invert vertical axis')}</span></label>
         </div>
       </section>
       <p class="kb-toolbar-hint">${tx('These assignments target the virtual XInput buttons. Keyboard and mouse actions remain configurable in Settings → Controls.')}</p>
