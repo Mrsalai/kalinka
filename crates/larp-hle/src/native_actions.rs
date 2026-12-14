@@ -108,7 +108,7 @@ const RIGHT_TRIGGER: u32 = 0x300c;
 const HASH_SCRIPT_LT: u32 = joaat("INPUT_SCRIPT_LT");
 const HASH_SCRIPT_RT: u32 = joaat("INPUT_SCRIPT_RT");
 
-/// Button copy sources (`0x1020..=0x102a`) and analog combo sources (`0x2200..=0x220a`).
+/// Button copy sources (`0x1020..=0x102b`) and analog combo sources (`0x2200..=0x220b`).
 /// Never overlaps `0x1040`/`0x1041` (cursor buttons).
 const BUTTON_SRC_BASE: u32 = 0x1020;
 const COMBO_SRC_BASE: u32 = 0x2200;
@@ -293,10 +293,11 @@ const SLOT_DIVE: usize = 7;
 const SLOT_VEHICLE_AIM: usize = 8;
 const SLOT_AIRCRAFT_YAW_LEFT: usize = 9;
 const SLOT_AIRCRAFT_YAW_RIGHT: usize = 10;
-const SLOT_COUNT: usize = 11;
+const SLOT_AIRCRAFT_FIRE: usize = 11;
+const SLOT_COUNT: usize = 12;
 
 /// Existing-mapping actions to patch: `(control_hash, slot, label)`.
-const PATCH_TARGETS: [(u32, usize, &str); 13] = [
+const PATCH_TARGETS: [(u32, usize, &str); 15] = [
     (HASH_HUD_QUICK_SELECT_NEXT_ITEM, SLOT_WHEEL_NEXT_HUD, "INPUT_HUD_QUICK_SELECT_NEXT_ITEM"),
     (HASH_HUD_QUICK_SELECT_PREV_ITEM, SLOT_WHEEL_PREV_HUD, "INPUT_HUD_QUICK_SELECT_PREV_ITEM"),
     (HASH_VEH_HEADLIGHT_NEXT, SLOT_HEADLIGHTS, "INPUT_VEH_HEADLIGHT_NEXT"),
@@ -310,6 +311,8 @@ const PATCH_TARGETS: [(u32, usize, &str); 13] = [
     (joaat("INPUT_VEH_FLY_YAW_RIGHT"), SLOT_AIRCRAFT_YAW_RIGHT, "INPUT_VEH_FLY_YAW_RIGHT"),
     (joaat("INPUT_VEH_PLANE_YAW_LEFT"), SLOT_AIRCRAFT_YAW_LEFT, "INPUT_VEH_PLANE_YAW_LEFT"),
     (joaat("INPUT_VEH_PLANE_YAW_RIGHT"), SLOT_AIRCRAFT_YAW_RIGHT, "INPUT_VEH_PLANE_YAW_RIGHT"),
+    (joaat("INPUT_VEH_FLY_ATTACK"), SLOT_AIRCRAFT_FIRE, "INPUT_VEH_FLY_ATTACK"),
+    (joaat("INPUT_VEH_PLANE_ATTACK"), SLOT_AIRCRAFT_FIRE, "INPUT_VEH_PLANE_ATTACK"),
 ];
 
 /// Boat aim shares `SLOT_VEHICLE_AIM` with car aim.
@@ -512,6 +515,11 @@ static SLOT_USES_COMBO: [AtomicBool; SLOT_COUNT] = [const { AtomicBool::new(fals
 static SLOT_BTN_STATE: [AtomicU32; SLOT_COUNT] = [const { AtomicU32::new(0) }; SLOT_COUNT];
 static SLOT_COMBO_STATE: [AtomicU32; SLOT_COUNT] = [const { AtomicU32::new(0) }; SLOT_COUNT];
 static LAYOUT: AtomicU64 = AtomicU64::new(0);
+static AIRCRAFT_FIRE_READY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn aircraft_fire_ready() -> bool {
+    AIRCRAFT_FIRE_READY.load(Ordering::Acquire)
+}
 
 /// Created PC-only mapping entry `(control_hash, slot, mapping_ptr)`.
 struct CreatedMap {
@@ -531,6 +539,7 @@ struct EngineState {
     logged_layouts: [Option<PadLayout>; 3],
     minigame_ctls: Vec<u16>,
     camera_look_ctls: Vec<u16>,
+    aircraft_fire_ctls: Vec<u16>,
     jump_ctl: Option<u16>,
     // Indexed by control id, refreshed only when the array or seat changes.
     layout_targets: Vec<Option<LayoutTarget>>,
@@ -785,7 +794,7 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                         }
                     }
                     if patch_native {
-                        bind_actions(base, &mut st, count, cptr, &candidates);
+                        bind_actions(base, &mut st, count, cptr, &candidates, cfg.aircraft_bumper_yaw);
                     }
                 } else {
                     LAYOUT.store(0, Ordering::Release);
@@ -793,6 +802,15 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             }
             if patch_native {
                 sync_created_mappings(base, &st);
+            }
+            let fire_ready = patch_native && cfg.aircraft_bumper_yaw && seat == Seat::AircraftPilot
+                && controls_header(base as u64).is_some_and(|(count, cptr)| {
+                    active_aircraft_fire(cptr, count, &st, |mapping, set| {
+                        ensure_aircraft_fire_dispatch(base, mapping, set)
+                    })
+                });
+            if AIRCRAFT_FIRE_READY.swap(fire_ready, Ordering::AcqRel) != fire_ready {
+                tracing::info!(active = fire_ready, "native actions: aircraft fire route changed");
             }
             drop(st);
             unlock(base + SYSTEM_LOCK);
@@ -889,6 +907,7 @@ unsafe fn update_control_indices(base: u64, st: &mut EngineState, seat: Option<S
     st.target_indices.clear();
     st.minigame_ctls.clear();
     st.camera_look_ctls.clear();
+    st.aircraft_fire_ctls.clear();
     st.jump_ctl = None;
     for i in 0..count {
         let h = unsafe { control_hash(cptr, i) };
@@ -896,11 +915,16 @@ unsafe fn update_control_indices(base: u64, st: &mut EngineState, seat: Option<S
             st.jump_ctl = u16::try_from(i).ok();
         }
         let target = layout_target(seat, h);
-        let wanted = target.is_some() || slot_for_hash(h).is_some();
+        let slot = slot_for_hash(h);
+        let wanted = target.is_some() || slot.is_some();
         st.layout_targets.push(target);
         st.wanted.push(wanted);
         if wanted {
             st.target_indices.push(i);
+        }
+        if slot == Some(SLOT_AIRCRAFT_FIRE) && let Ok(idx) = u16::try_from(i)
+        {
+            st.aircraft_fire_ctls.push(idx);
         }
         if MINIGAME_RIGHT_STICK_HASHES.contains(&h)
             && let Ok(idx) = u16::try_from(i)
@@ -914,6 +938,38 @@ unsafe fn update_control_indices(base: u64, st: &mut EngineState, seat: Option<S
         }
     }
     true
+}
+
+/// The fire action must be active and registered to receive our source events.
+unsafe fn active_aircraft_fire(
+    cptr: u64, count: usize, st: &EngineState, mut dispatch_ready: impl FnMut(u64, u64) -> bool,
+) -> bool {
+    for &ctl in &st.aircraft_fire_ctls {
+        if usize::from(ctl) >= count
+            || !unsafe { control_enabled(cptr, count, ctl) }
+        {
+            continue;
+        }
+        let obj = cptr + usize::from(ctl) as u64 * CONTROL_SIZE as u64;
+        let number = unsafe { ((obj + 4) as *const u32).read_unaligned() };
+        let list = unsafe { ((obj + 8) as *const u64).read_unaligned() };
+        if number == 0 || number > 16 || !ptr_ok(list) {
+            continue;
+        }
+        for i in 0..u64::from(number) {
+            let mapping = unsafe { ((list + i * 8) as *const u64).read_unaligned() };
+            let Some(&installed_set) = st.patched.get(&mapping).filter(|_| ptr_ok(mapping)) else {
+                continue;
+            };
+            let active = unsafe { ((mapping + 0x41) as *const u8).read() } == 1;
+            let live_ctl = unsafe { ((mapping + 0x18) as *const u16).read_unaligned() };
+            let live_set = unsafe { ((mapping + 0x10) as *const u64).read_unaligned() };
+            if active && live_ctl == ctl && live_set == installed_set && dispatch_ready(mapping, live_set) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Reads the currently active single-button alternatives for a mapping. A source
@@ -1230,23 +1286,27 @@ unsafe fn record_value(
 }
 
 unsafe fn list_has(list: u64, m: u64) -> bool {
+    unsafe { mapping_in_list(list, m) }.unwrap_or(true)
+}
+
+unsafe fn mapping_in_list(list: u64, m: u64) -> Option<bool> {
     if !ptr_ok(list) {
-        return true; // unreadable: never append
+        return None;
     }
     let n = unsafe { ((list + 4) as *const u32).read_unaligned() } as usize;
     let p = unsafe { ((list + 8) as *const u64).read_unaligned() };
     if n == 0 {
-        return false;
+        return Some(false);
     }
     if n > 4096 || !ptr_ok(p) {
-        return true;
+        return None;
     }
     for q in 0..n {
         if unsafe { ((p + (q * 8) as u64) as *const u64).read_unaligned() } == m {
-            return true;
+            return Some(true);
         }
     }
-    false
+    Some(false)
 }
 
 /// Collects candidate mapping pointers from target controls' own lists AND from
@@ -1326,13 +1386,13 @@ unsafe fn mirror_active_listing(
     append: extern "win64" fn(usize, usize, usize),
     base: usize,
     m: u64,
-    orig_entries: &[(u32, u32, u32)],
+    original_sources: impl IntoIterator<Item = u32>,
     new_src: u32,
 ) {
     let Some(kval) = (unsafe { record_value(find_insert, base, new_src) }) else {
         return;
     };
-    for &(pad_src, _, _) in orig_entries {
+    for pad_src in original_sources {
         if !(0x3000..=0x3013).contains(&pad_src) {
             continue;
         }
@@ -1342,16 +1402,50 @@ unsafe fn mirror_active_listing(
         for which in 0..2u64 {
             let p_list = pval + which * 0x10;
             let k_list = kval + which * 0x10;
-            if unsafe { list_has(p_list, m) && !list_has(k_list, m) } {
+            if unsafe { mapping_in_list(p_list, m) == Some(true) && mapping_in_list(k_list, m) == Some(false) } {
                 append(kval as usize, k_list as usize, m as usize);
             }
         }
     }
 }
 
+/// An inactive mapping can acquire its pad listing after we patch its source set.
+/// Mirror that listing when it becomes active before sending aircraft fire.
+unsafe fn ensure_aircraft_fire_dispatch(base: usize, mapping: u64, set: u64) -> bool {
+    let class = unsafe { (mapping as *const u64).read_unaligned() }.wrapping_sub(base as u64);
+    let source = match class {
+        CLASS_PLAIN => button_src(SLOT_AIRCRAFT_FIRE),
+        CLASS_STEPS | CLASS_THRESHOLD => combo_src(SLOT_AIRCRAFT_FIRE),
+        _ => return false,
+    };
+    let find_insert: extern "win64" fn(usize, *mut u8, *const u32) -> usize =
+        unsafe { std::mem::transmute(base + MAP_FIND_INSERT) };
+    let append: extern "win64" fn(usize, usize, usize) = unsafe { std::mem::transmute(base + LIST_APPEND) };
+    let registered = |record| unsafe {
+        mapping_in_list(record, mapping) == Some(true) || mapping_in_list(record + 0x10, mapping) == Some(true)
+    };
+    let Some(record) = (unsafe { record_value(find_insert, base, source) }) else { return false };
+    if registered(record) {
+        return true;
+    }
+
+    let count = unsafe { ((set + 4) as *const u32).read_unaligned() };
+    let entries = unsafe { ((set + 8) as *const u64).read_unaligned() };
+    if count == 0 || count > 33 || !ptr_ok(entries) {
+        return false;
+    }
+    let primary_sources = (0..u64::from(count)).map(|idx| unsafe {
+        ((entries + idx * 12) as *const u32).read_unaligned()
+    });
+    unsafe { mirror_active_listing(find_insert, append, base, mapping, primary_sources, source) };
+    unsafe { record_value(find_insert, base, source) }.is_some_and(registered)
+}
+
 /// Patches existing mappings for our surgical PC actions and creates mappings for the
 /// two PC-only weapon-cycle controls (`INPUT_NEXT_WEAPON` / `INPUT_PREV_WEAPON`).
-unsafe fn bind_actions(base: usize, st: &mut EngineState, count: usize, cptr: u64, cands: &[u64]) {
+unsafe fn bind_actions(
+    base: usize, st: &mut EngineState, count: usize, cptr: u64, cands: &[u64], aircraft_weapons: bool,
+) {
     let alloc: extern "win64" fn(usize, usize) -> usize = unsafe { std::mem::transmute(base + GAME_ALLOC) };
     let find_insert: extern "win64" fn(usize, *mut u8, *const u32) -> usize =
         unsafe { std::mem::transmute(base + MAP_FIND_INSERT) };
@@ -1379,6 +1473,9 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState, count: usize, cptr: u6
         let Some(slot) = slot_for_hash(hash) else {
             continue;
         };
+        if !aircraft_weapons && slot == SLOT_AIRCRAFT_FIRE {
+            continue;
+        }
         let cur_set = unsafe { ((m + 0x10) as *const u64).read_unaligned() };
         if !ptr_ok(cur_set) {
             continue;
@@ -1459,7 +1556,7 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState, count: usize, cptr: u6
                     ((m + 0x10) as *mut u64).write_volatile(new_set as u64);
                 }
                 if active {
-                    unsafe { mirror_active_listing(find_insert, append, base, m, &entries, bsrc) };
+                    unsafe { mirror_active_listing(find_insert, append, base, m, entries.iter().map(|e| e.0), bsrc) };
                 }
                 SLOT_USES_BUTTON[slot].store(true, Ordering::Release);
                 st.patched.insert(m, new_set as u64);
@@ -1513,7 +1610,7 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState, count: usize, cptr: u6
                     ((m + 0x10) as *mut u64).write_volatile(new_set as u64);
                 }
                 if active {
-                    unsafe { mirror_active_listing(find_insert, append, base, m, &entries, csrc) };
+                    unsafe { mirror_active_listing(find_insert, append, base, m, entries.iter().map(|e| e.0), csrc) };
                 }
                 SLOT_USES_COMBO[slot].store(true, Ordering::Release);
                 st.patched.insert(m, new_set as u64);
@@ -1769,12 +1866,12 @@ unsafe fn feed_slots(
         } else {
             vk_down(cfg.vehicle_aim)
         };
-    let pad_yaw = if cfg.aircraft_bumper_yaw && in_world && seat == Seat::AircraftPilot
+    let aircraft_pad = if cfg.aircraft_bumper_yaw && in_world && seat == Seat::AircraftPilot
         && !radial && !cinematic && right_stick_context(|| seat) != StickContext::Minigame
     {
-        crate::modules::gameinput::aircraft_bumper_yaw()
+        crate::modules::gameinput::aircraft_pad_input()
     } else {
-        [false; 2]
+        Default::default()
     };
     let yaw_enabled = in_world && aircraft_yaw_bound();
     let desired: [bool; SLOT_COUNT] = [
@@ -1787,8 +1884,9 @@ unsafe fn feed_slots(
         in_world && vk_down(cfg.switch_shoulder),     // SLOT_SWITCH_SHOULDER
         in_world && vk_down(cfg.dive),                // SLOT_DIVE
         vehicle_aim,                                 // SLOT_VEHICLE_AIM
-        yaw_enabled && (pad_yaw[0] || vk_down(cfg.aircraft_yaw_left)), // SLOT_AIRCRAFT_YAW_LEFT
-        yaw_enabled && (pad_yaw[1] || vk_down(cfg.aircraft_yaw_right)), // SLOT_AIRCRAFT_YAW_RIGHT
+        yaw_enabled && (aircraft_pad.yaw_left || vk_down(cfg.aircraft_yaw_left)), // SLOT_AIRCRAFT_YAW_LEFT
+        yaw_enabled && (aircraft_pad.yaw_right || vk_down(cfg.aircraft_yaw_right)), // SLOT_AIRCRAFT_YAW_RIGHT
+        aircraft_pad.fire && aircraft_fire_ready(), // SLOT_AIRCRAFT_FIRE
     ];
 
     // SAFETY: verified `KBM_SET_SOURCE` prologue and `KBM_DEVICE` address.
@@ -1877,6 +1975,50 @@ mod tests {
         assert_eq!(PadLayout::for_seat(packed, Seat::BoatDriver), PadLayout::default());
         masks.include(specific, 1 << 8);
         assert_eq!(masks.resolve().source(12), 12, "ambiguous assignments stay literal");
+    }
+
+    #[test]
+    fn aircraft_fire_has_a_dedicated_slot() {
+        for (name, hash) in [
+            ("INPUT_VEH_FLY_ATTACK", 0x1d71_d7aa),
+            ("INPUT_VEH_PLANE_ATTACK", 0xe61e_db7c),
+        ] {
+            assert_eq!(joaat(name), hash);
+            assert_eq!(slot_for_hash(hash), Some(SLOT_AIRCRAFT_FIRE));
+        }
+        assert_ne!(button_src(SLOT_AIRCRAFT_YAW_LEFT), button_src(SLOT_AIRCRAFT_FIRE));
+        assert_eq!(slot_for_hash(joaat("INPUT_VEH_SELECT_NEXT_WEAPON")), None);
+        assert_eq!(slot_for_hash(joaat("INPUT_VEH_FLY_SELECT_NEXT_WEAPON")), None);
+        assert_eq!(slot_for_hash(joaat("INPUT_CELLPHONE_CANCEL")), None);
+    }
+
+    #[test]
+    fn aircraft_fire_requires_current_enabled_mapping() {
+        let mut mapping = [0u64; 9];
+        let address = mapping.as_mut_ptr() as u64;
+        let list = [address];
+        let mut control = [0u64; CONTROL_SIZE / 8];
+        let cptr = control.as_mut_ptr() as u64;
+        let mut st = EngineState::default();
+        st.aircraft_fire_ctls.push(0);
+        st.patched.insert(address, 0x1234);
+        // SAFETY: both synthetic arrays cover the fields inspected by the
+        // scanner. The source set is compared by address, never dereferenced.
+        unsafe {
+            ((cptr + 4) as *mut u32).write_unaligned(1);
+            ((cptr + 8) as *mut u64).write_unaligned(list.as_ptr() as u64);
+            ((address + 0x10) as *mut u64).write_unaligned(0x1234);
+            ((address + 0x41) as *mut u8).write(1);
+            assert!(!active_aircraft_fire(cptr, 1, &st, |_, _| true));
+            ((cptr + CONTROL_FLAGS_OFFSET) as *mut u8).write(CONTROL_ENABLED_BIT);
+            assert!(!active_aircraft_fire(cptr, 1, &st, |_, _| false));
+            assert!(active_aircraft_fire(cptr, 1, &st, |mapping, set| (mapping, set) == (address, 0x1234)));
+            ((address + 0x41) as *mut u8).write(0);
+            assert!(!active_aircraft_fire(cptr, 1, &st, |_, _| true));
+            ((address + 0x41) as *mut u8).write(1);
+            ((address + 0x10) as *mut u64).write_unaligned(0x5678);
+            assert!(!active_aircraft_fire(cptr, 1, &st, |_, _| true));
+        }
     }
 
     #[test]
