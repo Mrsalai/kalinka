@@ -938,13 +938,24 @@ pub unsafe fn applying(block: *mut u8) {
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
     if HDR_STEP.load(Ordering::Acquire) == STEP_GIVEN {
-        // The apply of the step: our own black level, if set, would undo it.
         if let Some(at) = black_level_at() {
-            let to = stepped(STEP_FROM.load(Ordering::Relaxed));
             // SAFETY: the caller's block, writable; a field of the table.
-            unsafe { write(block, at, Kind::U32, f64::from(to)) };
+            let level = unsafe { read(block, at, Kind::U32) as u32 };
+            let from = STEP_FROM.load(Ordering::Relaxed);
+            if let Some(to) = keep_hdr_step(level, from) {
+                // The apply of our step: our own black level, if set, would undo it.
+                // SAFETY: the caller's block, writable; a field of the table.
+                unsafe { write(block, at, Kind::U32, f64::from(to)) };
+                HDR_STEP.store(STEP_BACK, Ordering::Release);
+            } else {
+                HDR_STEP.store(STEP_DONE, Ordering::Release);
+                println!(
+                    "settings       HDR refresh left the title's changed black level ({level}) alone"
+                );
+            }
+        } else {
+            HDR_STEP.store(STEP_DONE, Ordering::Release);
         }
-        HDR_STEP.store(STEP_BACK, Ordering::Release);
     }
     if first {
         println!(
@@ -1256,6 +1267,31 @@ const STEP_DONE: u8 = 3;
 /// The black level the step went from.
 static STEP_FROM: AtomicU32 = AtomicU32::new(0);
 
+#[derive(Debug, PartialEq, Eq)]
+enum PendingHdrStep {
+    Applied,
+    Restore(u32),
+    Changed(u32),
+    NotApplied(u32),
+}
+
+fn pending_hdr_step(step: u8, level: u32, from: u32) -> PendingHdrStep {
+    let to = stepped(from);
+    match (step, level) {
+        (STEP_GIVEN, level) if level == to => PendingHdrStep::Applied,
+        (STEP_GIVEN, level) if level == from => PendingHdrStep::NotApplied(level),
+        (STEP_GIVEN, level) => PendingHdrStep::Changed(level),
+        (STEP_BACK, level) if level == to => PendingHdrStep::Restore(from),
+        (STEP_BACK, level) => PendingHdrStep::Changed(level),
+        _ => PendingHdrStep::NotApplied(level),
+    }
+}
+
+fn keep_hdr_step(level: u32, from: u32) -> Option<u32> {
+    let to = stepped(from);
+    (level == from || level == to).then_some(to)
+}
+
 /// At some starts the title's HDR picture does not follow its HDR
 /// settings: at 4 of 9 test starts it stayed darker (median about 33 nits
 /// instead of 52, highlights no brighter than about 700 nits whatever the
@@ -1270,7 +1306,10 @@ static STEP_FROM: AtomicU32 = AtomicU32::new(0);
 /// As [`asking`].
 unsafe fn hdr_step(manager: usize) {
     let step = HDR_STEP.load(Ordering::Acquire);
-    if step == STEP_GIVEN || step == STEP_WAITING && !world_drawn() {
+    if step == STEP_DONE {
+        return;
+    }
+    if step == STEP_WAITING && !world_drawn() {
         return;
     }
     let Some(at) = black_level_at() else {
@@ -1300,13 +1339,39 @@ unsafe fn hdr_step(manager: usize) {
     };
     // SAFETY: our copy.
     let level = unsafe { read(block, at, Kind::U32) } as u32;
+    let from = STEP_FROM.load(Ordering::Relaxed);
     let to = if step == STEP_WAITING {
         STEP_FROM.store(level, Ordering::Relaxed);
         HDR_STEP.store(STEP_GIVEN, Ordering::Release);
         stepped(level)
     } else {
-        HDR_STEP.store(STEP_DONE, Ordering::Release);
-        STEP_FROM.load(Ordering::Relaxed)
+        match pending_hdr_step(step, level, from) {
+            PendingHdrStep::Applied => {
+                // The apply hook did not run, but the title now holds our
+                // temporary value. Restore it on the next settings pass.
+                HDR_STEP.store(STEP_BACK, Ordering::Release);
+                println!(
+                    "settings       HDR refresh apply was observed; restoring on the next pass"
+                );
+                return;
+            }
+            PendingHdrStep::Restore(value) => {
+                HDR_STEP.store(STEP_DONE, Ordering::Release);
+                value
+            }
+            PendingHdrStep::Changed(value) => {
+                HDR_STEP.store(STEP_DONE, Ordering::Release);
+                println!(
+                    "settings       HDR refresh kept the title's changed black level ({value})"
+                );
+                return;
+            }
+            PendingHdrStep::NotApplied(value) => {
+                HDR_STEP.store(STEP_DONE, Ordering::Release);
+                println!("settings       HDR refresh was not applied; keeping black level {value}");
+                return;
+            }
+        }
     };
     // SAFETY: our copy.
     unsafe { write(block, at, Kind::U32, f64::from(to)) };
@@ -1328,7 +1393,11 @@ unsafe fn hdr_step(manager: usize) {
         } else {
             "(back)"
         },
-        if changed & 1 != 0 { "" } else { "; it took no change" }
+        if changed & 1 != 0 {
+            ""
+        } else {
+            "; it took no change"
+        }
     );
     drop(copy);
 }
@@ -1360,6 +1429,39 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_refresh_preserves_changes_and_recovers_when_apply_is_missing() {
+        assert_eq!(keep_hdr_step(50, 50), Some(51));
+        assert_eq!(keep_hdr_step(51, 50), Some(51));
+        assert_eq!(keep_hdr_step(55, 50), None);
+        assert_eq!(keep_hdr_step(100, 100), Some(99));
+
+        assert_eq!(
+            pending_hdr_step(STEP_GIVEN, 50, 50),
+            PendingHdrStep::NotApplied(50)
+        );
+        assert_eq!(
+            pending_hdr_step(STEP_GIVEN, 51, 50),
+            PendingHdrStep::Applied
+        );
+        assert_eq!(
+            pending_hdr_step(STEP_GIVEN, 55, 50),
+            PendingHdrStep::Changed(55)
+        );
+        assert_eq!(
+            pending_hdr_step(STEP_BACK, 51, 50),
+            PendingHdrStep::Restore(50)
+        );
+        assert_eq!(
+            pending_hdr_step(STEP_BACK, 55, 50),
+            PendingHdrStep::Changed(55)
+        );
+        assert_eq!(
+            pending_hdr_step(STEP_BACK, 99, 100),
+            PendingHdrStep::Restore(100)
+        );
+    }
 
     #[test]
     fn frame_rate_uses_the_effective_setting_and_keeps_the_title_default_separate() {
