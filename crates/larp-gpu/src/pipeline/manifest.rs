@@ -444,16 +444,16 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
 
 fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    let entries: Vec<([u8; 16], [u8; 16])> = {
+    let (count, mut bytes) = {
         let mut state = state(loaded);
         if !state.dirty {
             return None;
         }
         state.dirty = false;
-        state.entries.iter().map(|(k, v)| (*k, *v)).collect()
+        let entries = state.entries.iter().map(|(k, v)| (*k, *v));
+        (entries.len(), snapshot(&loaded.identity, entries))
     };
-    let count = entries.len();
-    let bytes = encode(&loaded.identity, entries);
+    finish_snapshot(&mut bytes);
     match write_whole(&loaded.path, &bytes) {
         Ok(()) => {
             loaded.trimmed.call_once(|| trim_manifests(&loaded.path));
@@ -498,19 +498,32 @@ fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
     Some(entries)
 }
 
-/// The file of `entries` (in sorted order, so that one content is one file).
-fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
-    entries.sort_unstable();
-    let mut bytes = Vec::with_capacity(HEADER + entries.len() * RECORD + blake3::OUT_LEN);
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(identity);
-    for (key, name) in entries {
-        bytes.extend_from_slice(&key);
-        bytes.extend_from_slice(&name);
+/// Copy the records directly into the file buffer while holding the state lock.
+/// Allocate the digest space now so we can finish the snapshot in place.
+fn snapshot(
+    identity: &[u8; IDENTITY],
+    entries: impl ExactSizeIterator<Item = ([u8; 16], [u8; 16])>,
+) -> Vec<u8> {
+    let end = HEADER + entries.len() * RECORD;
+    let mut bytes = vec![0; end + blake3::OUT_LEN];
+    bytes[..MAGIC.len()].copy_from_slice(MAGIC);
+    bytes[MAGIC.len()..HEADER].copy_from_slice(identity);
+    let (records, _) = bytes[HEADER..end].as_chunks_mut::<RECORD>();
+    for (record, (key, name)) in records.iter_mut().zip(entries) {
+        record[..16].copy_from_slice(&key);
+        record[16..].copy_from_slice(&name);
     }
-    let digest = blake3::hash(&bytes);
-    bytes.extend_from_slice(digest.as_bytes());
     bytes
+}
+
+/// Sort and hash after releasing the state lock. Reading each unique key
+/// as big-endian preserves the v2 byte order without comparing blob names.
+fn finish_snapshot(bytes: &mut [u8]) {
+    let (body, digest) = bytes.split_at_mut(bytes.len() - blake3::OUT_LEN);
+    let (records, tail) = body[HEADER..].as_chunks_mut::<RECORD>();
+    debug_assert!(tail.is_empty());
+    records.sort_unstable_by_key(|record| u128::from_be_bytes(*record.first_chunk().unwrap()));
+    digest.copy_from_slice(blake3::hash(body).as_bytes());
 }
 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
@@ -794,6 +807,28 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encode(identity: &[u8; IDENTITY], entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+        let mut bytes = snapshot(identity, entries.into_iter());
+        finish_snapshot(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn checkpoint_sorts_by_the_full_key_and_preserves_key_name_pairs() {
+        let identity = [7; IDENTITY];
+        let entries = (0..513u32).rev().map(|n| {
+            let key = u128::from(n);
+            (key.to_be_bytes(), (!key).to_be_bytes())
+        });
+        let mut bytes = snapshot(&identity, entries);
+        finish_snapshot(&mut bytes);
+        let decoded = decode(&bytes, &identity).unwrap();
+        assert_eq!(decoded.len(), 513);
+        for key in 0..513u128 {
+            assert_eq!(decoded[&key.to_be_bytes()], (!key).to_be_bytes());
+        }
+    }
 
     fn parts() -> Parts {
         Parts {
