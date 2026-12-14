@@ -1048,6 +1048,10 @@ impl Shader {
         }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            // (a pixel program's derivatives read their operands in lanes that
+            // need not run the block a value went down to)
+            self.m.place_shared =
+                self.threads.is_some() && self.mesh.is_none() && super::host_is_amd() && super::lower::place_values();
             self.m.optimise(passes);
             if (self.threads.is_some() || self.pixel)
                 && self.mesh.is_none()
