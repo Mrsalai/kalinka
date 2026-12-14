@@ -144,9 +144,12 @@ type Export = unsafe extern "system" fn() -> isize;
 
 /// The SDL functions used, with their signatures from SDL 3.4's headers.
 macro_rules! api {
-    ($($field:ident: $name:literal => $ty:ty,)*) => {
+    ($($field:ident: $name:literal => $ty:ty,)* ; optional {
+        $($optional_field:ident: $optional_name:literal => $optional_ty:ty,)*
+    }) => {
         struct Api {
             $($field: $ty,)*
+            $($optional_field: Option<$optional_ty>,)*
         }
 
         impl Api {
@@ -157,6 +160,10 @@ macro_rules! api {
                         // SAFETY: SDL's export of that name, of that signature.
                         unsafe { std::mem::transmute::<Export, $ty>(f) }
                     },)*
+                    $($optional_field: find($optional_name).ok().map(|f| {
+                        // SAFETY: SDL's optional export has the declared signature.
+                        unsafe { std::mem::transmute::<Export, $optional_ty>(f) }
+                    }),)*
                 })
             }
         }
@@ -190,6 +197,10 @@ api! {
     gamepad_has_sensor: c"SDL_GamepadHasSensor" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     set_gamepad_sensor_enabled: c"SDL_SetGamepadSensorEnabled" => unsafe extern "C" fn(Gamepad, c_int, bool) -> bool,
     get_gamepad_sensor_data: c"SDL_GetGamepadSensorData" => unsafe extern "C" fn(Gamepad, c_int, *mut f32, c_int) -> bool,
+    ; optional {
+        gamepad_has_capsense: c"SDL_GamepadHasCapSense" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
+        get_gamepad_capsense: c"SDL_GetGamepadCapSense" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
+    }
 }
 
 impl Api {
@@ -410,6 +421,9 @@ struct Raw {
     trackpads: [[f32; 3]; 2],
     /// Gyroscope angular velocity in radians/second (pitch, yaw, roll).
     gyro: [f32; 3],
+    /// SDL 3.6+ capsense: left/right stick touch, left/right grip touch.
+    capsense: [bool; 4],
+    capsense_supported: bool,
 }
 
 
@@ -467,6 +481,17 @@ impl Raw {
             if !gyro.iter().all(|v| v.is_finite()) {
                 gyro = [0.0; 3];
             }
+            let cap_types = [0, 1, 2, 3];
+            let capsense_supported = api.gamepad_has_capsense.is_some()
+                && api.get_gamepad_capsense.is_some()
+                && cap_types.iter().any(|kind| {
+                    (api.gamepad_has_capsense.unwrap())(gamepad, *kind)
+                });
+            let capsense = if capsense_supported {
+                std::array::from_fn(|i| (api.get_gamepad_capsense.unwrap())(gamepad, i as c_int))
+            } else {
+                [false; 4]
+            };
             let joystick = (api.get_gamepad_joystick)(gamepad);
             let mut buttons = buttons_from(|button| (api.get_gamepad_button)(gamepad, button));
             if !joystick.is_null() {
@@ -479,6 +504,8 @@ impl Raw {
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
                 trackpads,
                 gyro,
+                capsense,
+                capsense_supported,
             }
         }
     }
@@ -515,7 +542,9 @@ impl Raw {
         };
         let (right_x, right_y) = if self.trackpads[1][2] > 0.05 {
             pad_stick(self.trackpads[1])
-        } else if gyro_camera_enabled() {
+        } else if gyro_camera_enabled()
+            && (!self.capsense_supported || self.capsense[2] || self.capsense[3])
+        {
             let gain = gyro_sensitivity();
             ((self.gyro[1] * gain).clamp(-1.0, 1.0),
              (-self.gyro[0] * gain).clamp(-1.0, 1.0))
@@ -818,6 +847,8 @@ mod tests {
             axes: [0; AXES],
             trackpads: [[0.5, 0.5, 0.0]; 2],
             gyro: [0.0; 3],
+            capsense: [false; 4],
+            capsense_supported: false,
         };
         assert_eq!(raw.state().buttons, VIEW);
         // XINPUT_GAMEPAD_BACK (0x0020) is reflected in edge-line `down()`.
