@@ -1,5 +1,6 @@
-//! Host pads through SDL3's gamepad API: XInput's pads, and those XInput
-//! does not see, the DualShock 4 and the DualSense over USB and Bluetooth.
+//! Host pads through SDL3's gamepad API: XInput's pads, the DualShock 4 and
+//! DualSense, and Steam Controller (2026) over USB, Bluetooth and its Puck.
+
 //! `SDL3.dll` is loaded at run time from the folder `LARP_SDL_PATH` names,
 //! else from beside the executable; without it, or when SDL's gamepads do
 //! not start, the pads come from XInput (`super::host`). The keyboard is
@@ -67,6 +68,7 @@ const BUTTONS: [(c_int, u32); 15] = [
     (2, X), // west
     (3, Y), // north
     (4, VIEW),
+    (5, MENU), // Steam / guide
     (6, MENU), // start
     (7, LEFT_STICK),
     (8, RIGHT_STICK),
@@ -81,7 +83,7 @@ const BUTTONS: [(c_int, u32); 15] = [
 /// Steam Triton-specific joystick button indices exposed by SDL's HIDAPI driver.
 /// Paddles are aliases because the emulated title exposes only XInput's 14 buttons.
 const TRITON_BUTTONS: [(c_int, u32); 7] = [
-    (11, MENU),           // QAM
+    (11, VIEW),           // QAM
     (12, RIGHT_SHOULDER), // right paddle 1
     (13, LEFT_SHOULDER),  // left paddle 1
     (14, RIGHT_STICK),    // right paddle 2
