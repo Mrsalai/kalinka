@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 /// stay English unless the same environment variable is explicitly set.
 pub fn persian_enabled() -> bool {
     static PERSIAN: OnceLock<bool> = OnceLock::new();
-    *PERSIAN.get_or_init(|| std::env::var("LARP_OVERLAY_LANGUAGE").is_ok_and(|v| v.eq_ignore_ascii_case("fa")))
+    *PERSIAN.get_or_init(|| std::env::var("LARP_OVERLAY_LANG").is_ok_and(|v| v.split(['-', '_']).next().is_some_and(|lang| lang.eq_ignore_ascii_case("fa"))))
 }
 
 /// Localize a user-facing overlay string, leaving unknown strings intact.
