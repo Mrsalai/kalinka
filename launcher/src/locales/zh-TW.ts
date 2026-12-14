@@ -1362,10 +1362,10 @@ export default {
   "Gyroscope camera": "陀螺儀攝影機控制",
   "Use gyro movement to control the camera. Applies at next game launch.": "使用陀螺儀動作控制鏡頭。下次啟動遊戲時生效。",
   "Trackpad haptics": "觸控板觸覺回饋",
-  "Enable or disable the short tactile pulse when pressing either trackpad.": "啟用或停用按下任一觸控板時的短促觸覺脈衝。",,
+  "Enable or disable the short tactile pulse when pressing either trackpad.": "啟用或停用按下任一觸控板時的短促觸覺脈衝。",
   "Gyro activation": "陀螺儀啟用方式",
   "Always active": "一律啟用",
   "Only while touching": "僅觸摸時啟用",
-  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "觸摸模式下，觸摸任一觸控板或右搖桿時，陀螺儀才會控制鏡頭。",,
+  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "觸摸模式下，觸摸任一觸控板或右搖桿時，陀螺儀才會控制鏡頭。",
   "Right-stick touch requires SDL 3.6 or newer; trackpad touch works on all supported runtimes.": "偵測右搖桿觸摸需要 SDL 3.6 或更新版本；觸控板觸摸在所有支援的執行階段版本中皆可使用。",
 } satisfies Record<string, string>
