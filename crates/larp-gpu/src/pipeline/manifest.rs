@@ -310,8 +310,8 @@ pub(crate) fn load() {
     let (loaded, found) = load_from(dir, identity, mode);
     // A missing file refers to this key only. Log a compact identifier,
     // without dumping paths or scanning the blob directory on startup.
-    let key = blake3::Hash::from_bytes(identity).to_hex();
-    let manifest_key = &key.as_str()[..16];
+    let key = manifest_key(&identity);
+    let manifest_key = key.as_str();
     let count = state(&loaded).entries.len();
     if MANIFEST.set(loaded).is_err() {
         return;
@@ -329,6 +329,14 @@ pub(crate) fn load() {
     } else {
         tracing::info!(file = found, manifest_key, ?mode, ms, "pipeline warm manifest: no entries");
     }
+}
+
+/// The first 16 hex digits of the manifest identity, as logged on startup.
+/// They are a prefix of the hash in the manifest's file name, so a log line
+/// can be matched to the file on disk.
+fn manifest_key(identity: &[u8; IDENTITY]) -> String {
+    let hex = blake3::Hash::from_bytes(*identity).to_hex();
+    hex.as_str()[..16].to_owned()
 }
 
 fn manifest_path(dir: &Path, identity: &[u8; IDENTITY]) -> PathBuf {
@@ -1034,6 +1042,24 @@ mod tests {
         assert_eq!(found, "current");
         assert_eq!(state(&warm).entries.get(&name(1)), Some(&name(2)));
         std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn the_logged_manifest_key_names_its_file_and_tells_updates_apart() {
+        let dir = Path::new("unused");
+        let mut inputs = parts();
+        let old = inputs.identity();
+        inputs.exe[0] ^= 1;
+        let new = inputs.identity();
+        for identity in [old, new] {
+            let key = manifest_key(&identity);
+            assert_eq!(key.len(), 16);
+            assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+            let file = manifest_path(dir, &identity);
+            let file = file.file_name().and_then(|f| f.to_str()).unwrap_or_default();
+            assert!(file.starts_with(&format!("{FILE_PREFIX}{key}")), "{file} vs {key}");
+        }
+        assert_ne!(manifest_key(&old), manifest_key(&new));
     }
 
     #[test]
