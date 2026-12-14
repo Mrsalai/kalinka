@@ -67,6 +67,7 @@ pub struct Runner {
 }
 
 pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut command = Command::new(path);
     #[cfg(windows)]
     {
@@ -76,6 +77,7 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+#[cfg(any(windows, test))]
 fn ps_single_quote(text: &str) -> String {
     // PowerShell reads U+2018, U+2019, U+201A and U+201B as a single quote too.
     let mut quoted = String::with_capacity(text.len() + 2);
@@ -189,6 +191,7 @@ fn apply_truekeys_compat(
 /// Silently ensures the NVIDIA driver shader-heap profile is registered for
 /// `vodka.exe` before launching Play; prompts UAC once only when exit code 2
 /// indicates the profile needs administrator privileges to be created/updated.
+#[cfg(windows)]
 fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
     let is_nvidia = crate::hardware::detect()
         .gpu
@@ -1384,6 +1387,7 @@ impl Runner {
         mut first: Command,
         config: &Config,
         root: &Path,
+        #[cfg_attr(not(windows), allow(unused_variables))]
         nvidia: bool,
         output: &mut Output,
     ) -> Result<RunReport> {

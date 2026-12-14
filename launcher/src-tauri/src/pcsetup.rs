@@ -82,11 +82,13 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
 }
 
 /// The data of value `name` under `key` as `reg query` prints it.
+#[cfg(windows)]
 fn reg_value(key: &str, name: &str) -> Option<String> {
     let text = run("reg.exe", &["query", key, "/v", name])?;
     parse_reg_value(&text, name)
 }
 
+#[cfg(any(windows, test))]
 fn parse_reg_value(text: &str, name: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let line = line.trim();
@@ -228,6 +230,7 @@ fn facts() -> Facts {
 
 /// NVIDIA's version from the user-mode driver version `a.b.c.d` (e.g.
 /// 32.0.15.7216 → 572.16): the last digit of `c` and the four of `d`.
+#[cfg(any(windows, test))]
 fn nvidia_version(umd: u64) -> (u32, u32) {
     let c = ((umd >> 16) & 0xffff) as u32;
     let d = (umd & 0xffff) as u32;
@@ -242,11 +245,13 @@ const MIN_NVIDIA_DRIVER: (u32, u32) = (572, 16);
 // Checks
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 const MEMORY_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
 #[cfg(windows)]
 const GPU_PREFS_SUBKEY: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
 
 /// How the pagefile is set, from the `PagingFiles` value.
+#[cfg(any(windows, test))]
 #[derive(Debug, PartialEq)]
 enum Pagefile {
     None,
@@ -257,6 +262,7 @@ enum Pagefile {
 }
 
 // Parse sizes from the right so spaces in the path do not affect its identity.
+#[cfg(any(windows, test))]
 fn fixed_pagefile(entry: &str) -> Option<(&str, u64)> {
     let entry = entry.trim_start_matches(r"\??\");
     if entry.starts_with('?') {
@@ -272,6 +278,7 @@ fn fixed_pagefile(entry: &str) -> Option<(&str, u64)> {
     (initial != 0 || maximum != 0).then_some((path, maximum))
 }
 
+#[cfg(any(windows, test))]
 fn parse_pagefile(data: &str) -> Pagefile {
     let mut limits = std::collections::BTreeMap::new();
     for entry in data.split("\\0").map(str::trim).filter(|e| !e.is_empty()) {
@@ -288,6 +295,7 @@ fn parse_pagefile(data: &str) -> Pagefile {
     }
 }
 
+#[cfg(any(windows, test))]
 fn extract_drive(entry: &str) -> Option<String> {
     let trimmed = entry.trim().trim_start_matches(r"\??\");
     let bytes = trimmed.as_bytes();
@@ -301,6 +309,7 @@ fn extract_drive(entry: &str) -> Option<String> {
 /// Drives that have a system-managed pagefile according to `PagingFiles` (and
 /// `ExistingPageFiles` when `PagingFiles` uses `?:\pagefile.sys`), falling back
 /// to `sys_drive` when no explicit drive letter is present (#236).
+#[cfg(any(windows, test))]
 fn managed_pagefile_drives(paging_files: &str, existing: Option<&str>, sys_drive: &str) -> Vec<String> {
     let mut drives = Vec::new();
     let mut saw_auto = false;
