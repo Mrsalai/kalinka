@@ -1369,5 +1369,6 @@ export default {
   "Gyro activation": "Activation du gyroscope",
   "Always active": "Toujours actif",
   "Only while touching": "Uniquement au toucher",
-  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "En mode tactile, le gyroscope contrôle la caméra tant que l'un des pavés tactiles ou le stick droit est touché.",
+  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "En mode tactile, le gyroscope contrôle la caméra tant que l'un des pavés tactiles ou le stick droit est touché.",,
+  "Right-stick touch requires SDL 3.6 or newer; trackpad touch works on all supported runtimes.": "Le toucher du stick droit nécessite SDL 3.6 ou une version ultérieure ; le toucher des pavés fonctionne avec toutes les versions du runtime prises en charge.",
 } satisfies Record<string, string>
