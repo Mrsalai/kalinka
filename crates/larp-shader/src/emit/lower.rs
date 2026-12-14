@@ -3125,6 +3125,8 @@ thread_local! {
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_kills_going_on`].
     static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_mesh_compute`].
+    static MESH_COMPUTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// [from larp #3535] Runs `f` with every lane of a pixel program going on past its kills
@@ -3135,6 +3137,26 @@ thread_local! {
 /// kill inside a per-lane branch.
 pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
     crate::with_translation_setting(&KILLS_GO_ON, true, f)
+}
+
+// Offline translation keeps full shader model semantics. Only a device that
+// reports no barycentrics needs the interpolation fallback.
+static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Set from D3D12_OPTIONS3 before translating any shaders.
+pub fn set_host_barycentrics(available: bool) {
+    HOST_BARYCENTRICS.store(available, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether DXIL can use SV_Barycentrics and AttributeAtVertex.
+pub fn host_barycentrics() -> bool {
+    HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Runs `f` with mesh programs lowered as compute programs that store their
+/// outputs ([`super::translate_mesh_compute`]).
+pub(super) fn with_mesh_compute<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&MESH_COMPUTE, true, f)
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -3691,7 +3713,7 @@ impl<'a> Lower<'a> {
         let mut no_barrier = HashSet::new();
         let (mut mesh_mode, mut mesh_plan, mut mesh_class) = (MeshExact::Off, None, None);
         if let StageIo::Ms(ms) = &x.native.io {
-            mesh_mode = super::mesh_exact();
+            mesh_mode = if MESH_COMPUTE.get() { MeshExact::Off } else { super::mesh_exact() };
             if mesh_mode != MeshExact::Off {
                 let blocks: HashSet<usize> = x.io.exports.iter().map(|e| e.site.0).collect();
                 match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
@@ -3710,6 +3732,7 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            s.mesh_compute = MESH_COMPUTE.get();
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -5046,6 +5069,11 @@ impl<'a> Lower<'a> {
         };
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
+        }
+        if !host_barycentrics() {
+            // Standalone reads have no vertex data to interpolate. Approximate
+            // the two explicit weights at the triangle's center.
+            return Val::I32(self.s.m.i32((1.0f32 / 3.0).to_bits()));
         }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
@@ -7506,6 +7534,11 @@ impl<'a> Lower<'a> {
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
+        if self.s.mesh_compute
+            && (threads == 0 || !super::shader::MeshBytes::valid(mesh, &self.s.outputs, &self.s.prims))
+        {
+            return Err("invalid mesh output layout");
+        }
         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
         // writes only vertex n and primitive n, so maxima past the lanes are
         // never reached: they come down to the lane count when the outputs
@@ -7534,8 +7567,9 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        if !self.s.mesh_compute {
+            self.s.op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        }
         self.mesh_counted(e);
         self.mesh_pre_cull(mesh, p, false);
         if self.mesh_mode.counts() && self.mesh_plan.is_none() {
@@ -7550,7 +7584,6 @@ impl<'a> Lower<'a> {
     /// program's own count).
     fn mesh_pre_cull(&mut self, mesh: super::shader::Mesh, p: V, always: bool) {
         let threads = self.s.threads.expect("mesh")[0];
-        let void = self.s.t.void;
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -7569,17 +7602,63 @@ impl<'a> Lower<'a> {
             let guard = (always || (pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
-            self.s.op(
-                self.cur,
-                "emitIndices",
-                Attr::NoUnwind,
-                void,
-                169,
-                &[index, z, z, z],
-            );
+            self.mesh_primitive(index, [z, z, z]);
             self.mesh_wrote(2);
             self.end_guarded(at, &[]);
         }
+    }
+
+    /// Mesh: primitive `index` of the group has vertices `corners`.
+    fn mesh_primitive(&mut self, index: V, corners: [V; 3]) {
+        if !self.s.mesh_compute {
+            let void = self.s.t.void;
+            let [a, b, c] = corners;
+            self.s
+                .op(self.cur, "emitIndices", Attr::NoUnwind, void, 169, &[index, a, b, c]);
+            return;
+        }
+        let stride = self.mesh_bytes().primitive;
+        for (k, corner) in corners.into_iter().enumerate() {
+            let at = self.mesh_at(index, stride, 4 * k as u32);
+            self.mesh_store(at, corner);
+        }
+    }
+
+    /// A mesh program run as compute: its output buffer's layout.
+    fn mesh_bytes(&self) -> super::shader::MeshBytes {
+        super::shader::MeshBytes::of(self.s.mesh.expect("mesh"), &self.s.outputs, &self.s.prims)
+    }
+
+    /// `index * stride + base`.
+    fn mesh_at(&mut self, index: V, stride: u32, base: u32) -> V {
+        let c = self.cur;
+        let (stride, base) = (self.s.m.i32(stride), self.s.m.i32(base));
+        let at = self.s.m.bin(c, Bin::Mul, index, stride);
+        self.s.m.bin(c, Bin::Add, at, base)
+    }
+
+    /// A mesh program run as compute: the dword `value` stored `at` bytes into
+    /// its group's part of the output buffer.
+    fn mesh_store(&mut self, at: V, value: V) {
+        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        let h = self.s.root_uav_handle(super::shader::SLOT_MESH);
+        let each = self.mesh_bytes().group;
+        let base = self.mesh_at(group, each, 0);
+        let c = self.cur;
+        let at = self.s.m.bin(c, Bin::Add, base, at);
+        let (i32t, void) = (self.s.t.i32, self.s.t.void);
+        let iu = self.s.m.undef(i32t);
+        let (mask, align) = (self.s.m.i8(1), self.s.m.i32(4));
+        self.s.op(
+            c,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[h, at, iu, value, iu, iu, iu, mask, align],
+        );
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -13665,7 +13744,7 @@ impl<'a> Lower<'a> {
                 ..
             } => {
                 let mode = interp_mode(barycentric).ok_or("pull-model interpolation")?;
-                let eval = if self.per_vertex(attribute.row) {
+                let eval = if host_barycentrics() && self.per_vertex(attribute.row) {
                     // The element is read per vertex elsewhere, so it is
                     // constant: weigh its vertices with SV_Barycentrics.
                     let mut ij = [None; 2];
@@ -13861,6 +13940,19 @@ impl<'a> Lower<'a> {
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
+        // Without AttributeAtVertex, let the rasterizer do the full
+        // interpolation in P1. P2 keeps that value (the caller adds the
+        // previous destination). Explicit P10/P20 deltas are unavailable.
+        let eval = match eval {
+            Eval::Weights { p0, .. } if !host_barycentrics() => {
+                if !p0 {
+                    return Ok(self.s.m.i32(0));
+                }
+                let e = &self.s.inputs[id];
+                Eval::Mode(if e.comp != 9 { 1 } else { e.interp.max(2) })
+            }
+            _ => eval,
+        };
         let mode = match eval {
             Eval::Mode(mode) => mode,
             Eval::Weights { .. } => 1,
@@ -15756,6 +15848,23 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            if mesh && self.s.mesh_compute {
+                let el = &elements(self, primitive)[id];
+                let (Some(row), first) = (el.row, el.col) else {
+                    continue;
+                };
+                let thread = self.mesh_thread();
+                let layout = self.mesh_bytes();
+                let (stride, base) = if primitive {
+                    (layout.primitive, 16)
+                } else {
+                    (layout.vertex, layout.vertices_at)
+                };
+                let at = self.mesh_at(thread, stride, base + 16 * row + 4 * u32::from(first + col));
+                self.mesh_store(at, x);
+                continue;
+            }
+            let el = &mut elements(self, primitive)[id];
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -15852,13 +15961,8 @@ impl<'a> Lower<'a> {
         // count is culled (live), or counted (verify).
         let culled = self.mesh_check_primitive(flat, culled, indices);
         let c = self.cur;
-        let mut args = vec![flat];
-        for i in indices {
-            args.push(self.s.m.select(c, culled, z, i));
-        }
-        let void = self.s.t.void;
-        self.s
-            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        let corners = indices.map(|i| self.s.m.select(c, culled, z, i));
+        self.mesh_primitive(flat, corners);
         self.mesh_wrote(2);
         self.end_guarded(at, &[]);
         Ok(())

@@ -17,7 +17,7 @@ use crate::askwhy::{Ask, Who};
 use crate::descriptor::host::Mirrored;
 use crate::descriptor::{DecodedRecord, View};
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
@@ -569,6 +569,18 @@ const PERSISTENT_FAST: usize = 256;
 struct CachedSig(ID3D12CommandSignature);
 // SAFETY: D3D12 command signatures are immutable free-threaded COM interfaces.
 unsafe impl Send for CachedSig {}
+
+/// A one-dimensional mesh dispatch, or the matching pair of GPU-written
+/// commands produced by the indirect argument clamp.
+enum MeshCall {
+    Direct(u32),
+    Indirect {
+        buffer: ID3D12Resource,
+        offset: u64,
+        dispatch: ID3D12CommandSignature,
+        draw: ID3D12CommandSignature,
+    },
+}
 
 /// Cached zero-GS expanded indirect argument record on the current host list.
 struct RectIndirectCache {
@@ -3735,7 +3747,8 @@ impl State {
 
     fn masked_out_with(&mut self, p: &HostPipeline) -> bool {
         let out = skip_masked_draw(self.quad_class(p), || {
-            p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images)
+            let first = p.emulation.as_ref().map_or(p, |e| &e.compute.0);
+            first.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images)
         });
         #[cfg(feature = "diagnostics")]
         if out {
@@ -4801,6 +4814,15 @@ impl State {
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    if srv && slot == larp_shader::emit::SLOT_MESH {
+                        // Ours: what an emulated mesh program wrote, for its vertex shader.
+                        let Some(output) = crate::pipeline::emulation::output() else {
+                            return false;
+                        };
+                        // SAFETY: an open list and a process-lifetime buffer.
+                        unsafe { self.sent.set(list, compute, param, Arg::Srv, output) };
+                        continue;
+                    }
                     if srv && slot == larp_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -4900,6 +4922,15 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == larp_shader::emit::SLOT_MESH {
+                    // Ours: where an emulated mesh program writes.
+                    let Some(output) = crate::pipeline::emulation::output() else {
+                        return false;
+                    };
+                    // SAFETY: an open list and a process-lifetime buffer.
+                    unsafe { self.sent.set(list, compute, param, Arg::Uav, output) };
+                    continue;
+                }
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
                     // to structure view k (`crate::rt`; a replacement that declares positions).
@@ -6420,6 +6451,90 @@ impl State {
         out
     }
 
+    /// Run the mesh stage as compute using the title's graphics arguments,
+    /// then draw its output on the same queue. Both steps use the same group
+    /// count and reserve three vertices for each primitive slot.
+    fn emulated_mesh(&mut self, list: &HostList, p: &HostPipeline, call: MeshCall) -> bool {
+        use crate::pipeline::emulation;
+        let Some(e) = &p.emulation else { return false };
+        if let MeshCall::Direct(x) = call {
+            if x == 0 {
+                return true;
+            }
+            if x > e.group_limit() {
+                once!(x, "mesh emulation: dispatch exceeds output capacity");
+                return false;
+            }
+        }
+        std::mem::swap(&mut self.graphics, &mut self.compute);
+        self.table_slots.swap(0, 1);
+        let bound = self.bind(list, &e.compute.0, true);
+        std::mem::swap(&mut self.graphics, &mut self.compute);
+        self.table_slots.swap(0, 1);
+        if !bound {
+            return false;
+        }
+        list.note_gpu_work();
+        list.bump_indirect_epoch();
+        self.rect_indirect_cache = None;
+        emulation::before_writes(&list.list7);
+        // SAFETY: the compute pipeline is bound. The indirect clamp wrote
+        // the dispatch at +0 and the draw at +16 in a list-owned allocation.
+        unsafe {
+            match &call {
+                MeshCall::Direct(x) => list.list.Dispatch(*x, 1, 1),
+                MeshCall::Indirect {
+                    dispatch,
+                    buffer,
+                    offset,
+                    ..
+                } => {
+                    list.list
+                        .ExecuteIndirect(dispatch, 1, buffer, *offset, None, 0);
+                }
+            }
+        }
+        emulation::after_writes(&list.list7);
+        #[cfg(feature = "diagnostics")]
+        let path = match call {
+            MeshCall::Direct(_) => PrepPath::Direct,
+            MeshCall::Indirect { .. } => PrepPath::Indirect,
+        };
+        if !self.prepare_with(
+            list,
+            p,
+            false,
+            #[cfg(feature = "diagnostics")]
+            path,
+        ) {
+            return false;
+        }
+        // SAFETY: the graphics pipeline reads the output just written by
+        // compute. The clamp has already consumed any optional count.
+        unsafe {
+            list.list
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            match &call {
+                MeshCall::Direct(x) => list.list.DrawInstanced(*x * e.max_primitives * 3, 1, 0, 0),
+                MeshCall::Indirect {
+                    draw,
+                    buffer,
+                    offset,
+                    ..
+                } => {
+                    list.list
+                        .ExecuteIndirect(draw, 1, buffer, *offset + 16, None, 0);
+                }
+            }
+        }
+        self.host_topology = Some(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32);
+        if self.topology_set {
+            self.apply_topology(list);
+        }
+        inc_drawn();
+        true
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
@@ -6438,8 +6553,21 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, true);
-        if ran {
+        let p = Self::direct_pipeline(self.pipeline as This, true);
+        let ran = p.is_some_and(|p| {
+            if p.emulation.is_some() {
+                self.emulated_mesh(list, p, MeshCall::Direct(x))
+            } else {
+                self.prepare_with(
+                    list,
+                    p,
+                    false,
+                    #[cfg(feature = "diagnostics")]
+                    PrepPath::Direct,
+                )
+            }
+        });
+        if ran && p.is_some_and(|p| p.emulation.is_none()) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
             #[cfg(not(feature = "diagnostics"))]
@@ -8691,6 +8819,34 @@ impl State {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
+            }
+            if let Some(e) = &p.emulation {
+                // Only one record can own the output between compute and draw.
+                if max != 1 {
+                    setup_failed("emulated mesh dispatch needs a single record");
+                    return false;
+                }
+                let (Some(dispatch), Some(draw)) = (
+                    host_signature_cloned(DISPATCH, 12),
+                    host_signature_cloned(DRAW, 16),
+                ) else {
+                    setup_failed("mesh emulation signatures unavailable");
+                    return false;
+                };
+                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                let Some((buffer, offset)) = crate::indirect::expand_mesh(
+                    list,
+                    (&args.buffer, offset),
+                    count_arg,
+                    stride,
+                    e.group_limit(),
+                    e.max_primitives,
+                ) else {
+                    setup_failed("could not expand mesh dispatch");
+                    return false;
+                };
+                self.host_compute_lost();
+                return self.emulated_mesh(list, p, MeshCall::Indirect { buffer, offset, dispatch, draw });
             }
             let mut ran_compute = false;
             let resolved = if expand_rects {

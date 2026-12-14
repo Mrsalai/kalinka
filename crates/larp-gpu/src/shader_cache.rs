@@ -278,6 +278,7 @@ fn build() -> &'static [u8; 32] {
         // for them then) plus its reported max wave size for wave-bound folds:
         // known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        hash.update(&[u8::from(larp_shader::emit::host_barycentrics())]);
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         hash_amd_settings(&mut hash);
@@ -305,7 +306,7 @@ fn build() -> &'static [u8; 32] {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, false, translate)
+    translation(container, variant_id(false), translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -313,7 +314,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, true, translate)
+    translation(container, variant_id(true), translate)
 }
 
 fn variant_id(quad: bool) -> &'static str {
@@ -324,9 +325,9 @@ fn variant_id(quad: bool) -> &'static str {
     }
 }
 
-fn translation_key(container: &[u8], quad: bool, strips: Strips) -> CacheKey {
+fn translation_key(container: &[u8], variant: &'static str, strips: Strips) -> CacheKey {
     cache_key(
-        variant_id(quad),
+        variant,
         build(),
         larp_shader::emit::host_uses_wave32(),
         larp_shader::emit::differs_by_diagnostics(container),
@@ -338,12 +339,19 @@ fn translation_key(container: &[u8], quad: bool, strips: Strips) -> CacheKey {
 /// Probe persistence before shedding DXIL. A miss must never translate,
 /// repair an entry or contribute to gameplay hit/miss counts.
 pub(crate) fn cached_dxil(container: &[u8], quad: bool) -> Option<Vec<u8>> {
-    CACHE.cached_dxil(|| translation_key(container, quad, postfx_strips(container)))
+    CACHE.cached_dxil(|| translation_key(container, variant_id(quad), postfx_strips(container)))
+}
+
+/// A mesh program's translation as compute
+/// (`larp_shader::emit::translate_mesh_compute`), an entry of its own.
+pub(crate) fn host_shader_mesh_compute(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_mesh_compute(c).map_err(|e| e.to_string());
+    translation(container, "shader-mesh-compute.dxil", translate)
 }
 
 fn translation(
     container: &[u8],
-    quad: bool,
+    variant: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     // Use the same strips for the key and for translation on a miss,
@@ -352,11 +360,11 @@ fn translation(
     let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
     let out = CACHE.cached(
         container,
-        || translation_key(container, quad, strips),
+        || translation_key(container, variant, strips),
         translate,
     );
     if strips.any() {
-        stripped(container, variant_id(quad), strips, &out);
+        stripped(container, variant, strips, &out);
     }
     out
 }

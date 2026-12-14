@@ -818,6 +818,7 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    pub(crate) emulation: Option<Box<super::emulation::Emulation>>,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch (`larpcity/larp#4234`).
@@ -902,8 +903,27 @@ impl HostPipeline {
         if quad && compute.is_some() {
             return refuse("a quad mask variant of a compute pipeline", shaders);
         }
+        // A host without mesh shaders (or told to do without them) runs the mesh program as
+        // compute and draws what it wrote with a vertex shader of ours (`super::emulation`).
+        let emulated = match mesh {
+            Some(ms) if super::emulation::wanted(host()?.mesh_shaders()) => {
+                let ps = match find("pixel") {
+                    Some(ps) => Some(ps.dxil_bytes(quad, fallback)?),
+                    None => None,
+                };
+                match super::emulation::of(ms, ps.as_deref()) {
+                    Ok(made) => Some(made),
+                    Err(e) => {
+                        tracing::debug!(error = %e, ?shaders, "mesh emulation: not made");
+                        return refuse("a mesh shader that could not be emulated", shaders);
+                    }
+                }
+            }
+            _ => None,
+        };
         // The variant's pixel stage where the pipeline has none.
-        let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
+        let first = emulated.as_ref().map(|(vs, _)| vs).or(mesh).or(find("vertex"));
+        let quad_stage = match (quad, find("pixel"), first) {
             (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
             _ => None,
         };
@@ -911,19 +931,17 @@ impl HostPipeline {
         let stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
         } else {
-            let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
-                (None, None) => return refuse("no vertex or mesh shader", shaders),
+            let first = match (&emulated, mesh, find("vertex")) {
+                (Some((vs, _)), ..) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
+                (None, Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
+                (None, None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
+                (None, None, None) => return refuse("no vertex or mesh shader", shaders),
             };
             let mut stages = vec![first];
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
-        }
         fn translation(s: &Shader, quad: bool, fallback: bool) -> Option<&Translated> {
             if quad {
                 s.quad_translated()
@@ -1038,7 +1056,8 @@ impl HostPipeline {
                     // of raw view shifts, the directory of title memory by
                     // address and its fault notes, ray tracing's).
                     let tabled = if uav {
-                        !(slot == larp_shader::emit::SLOT_FAULTS
+                        !(slot == larp_shader::emit::SLOT_MESH
+                            || slot == larp_shader::emit::SLOT_FAULTS
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                             || crate::rt::is_positions_slot(slot))
                     } else {
@@ -1108,8 +1127,9 @@ impl HostPipeline {
                     let desc_flags = if kind == D3D12_ROOT_PARAMETER_TYPE_CBV {
                         D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                     } else if kind == D3D12_ROOT_PARAMETER_TYPE_SRV {
-                        if is_shared_sys_srv(slot) {
-                            // CPU-written asynchronously while GPU executes.
+                        if is_shared_sys_srv(slot) || slot == larp_shader::emit::SLOT_MESH {
+                            // System buffers can change on the CPU. The emulated
+                            // mesh dispatch rewrites its output between draws.
                             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
                         } else if larp_shader::emit::sites::is_rtas_slot(slot) || !any_stage_stores {
                             D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
@@ -1166,7 +1186,7 @@ impl HostPipeline {
             });
         let has_inputs =
             compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
-        let flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
+        let flags = root_flags(compute.is_some(), mesh.is_some() && emulated.is_none(), has_pixel, has_inputs, host.mesh_shaders());
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
             Ok(root) => root,
             Err(e) if can_fallback => {
@@ -1254,6 +1274,7 @@ impl HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: true,
                 mesh: false,
+                emulation: None,
                 pso,
                 root,
                 pso_unk,
@@ -1298,7 +1319,7 @@ impl HostPipeline {
         } else {
             Cow::Borrowed(g.describe())
         };
-        if mesh.is_some() {
+        if mesh.is_some() && emulated.is_none() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
                 "mesh triangles",
@@ -1336,6 +1357,7 @@ impl HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: false,
                 mesh: true,
+                emulation: None,
                 pso,
                 root,
                 pso_unk,
@@ -1361,7 +1383,7 @@ impl HostPipeline {
         // expands each rectangle directly into two CCW triangles (`3 -> 6`
         // vertices), eliminating NVIDIA Ampere's GS VPC/serializer overhead.
         let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES && !zero_gs_rect {
+        if g.topology.0 == RECTANGLES && !zero_gs_rect && emulated.is_none() {
             let vs = dxils[0].as_deref()?;
             match larp_shader::emit::rect_list_gs(vs, dxils.get(1).and_then(|o| o.as_deref())) {
                 Ok(gs) => rect_gs = Some(gs),
@@ -1385,7 +1407,7 @@ impl HostPipeline {
             SampleMask: sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
-            InputLayout: if zero_gs_rect {
+            InputLayout: if zero_gs_rect || emulated.is_some() {
                 D3D12_INPUT_LAYOUT_DESC::default()
             } else {
                 D3D12_INPUT_LAYOUT_DESC {
@@ -1397,6 +1419,7 @@ impl HostPipeline {
             // The console's rectangle and quad types draw as triangles on
             // the host (see `draw`).
             PrimitiveTopologyType: match g.topology.0 {
+                _ if emulated.is_some() => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 _ => g.topology,
             },
@@ -1490,20 +1513,22 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
-        let (inputs, input_ranges) = input_layout(if zero_gs_rect { Vec::new() } else { g.elements() });
+        let no_input = zero_gs_rect || emulated.is_some();
+        let (inputs, input_ranges) = input_layout(if no_input { Vec::new() } else { g.elements() });
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
             bind_trace: BindTrace::new(blob),
             compute: false,
-            mesh: false,
+            mesh: emulated.is_some(),
+            emulation: emulated.map(|(_, e)| Box::new(e)),
             pso,
             root,
             pso_unk,
             root_unk,
             stages: bound,
             name: format!("{shaders:?}").into(),
-            slots: if zero_gs_rect { 0 } else { g.slots() },
+            slots: if no_input { 0 } else { g.slots() },
             inputs,
             input_ranges,
             rects: if zero_gs_rect {

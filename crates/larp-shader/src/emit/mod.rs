@@ -120,6 +120,7 @@ mod meshexact;
 mod own_bits;
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
+mod mesh_vs;
 mod rect;
 mod sampler;
 mod shader;
@@ -134,10 +135,12 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia, set_host_nvidia};
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
+pub use lower::{host_barycentrics, set_host_barycentrics};
 pub use lower::{host_is_rdna2, set_host_rdna2};
+pub use mesh_vs::{MeshVs, mesh_emulation_vs};
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_MESH, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
@@ -540,6 +543,19 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_quad_mask(|| translate(container))
+}
+
+/// [`translate`] of a mesh program's container as a compute program, for a host
+/// without mesh shaders: dispatched with the same groups, it leaves its
+/// primitives and vertices in the raw buffer `u<SLOT_MESH>`, which
+/// [`mesh_emulation_vs`] draws.
+pub fn translate_mesh_compute(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let mut shader = lower::with_mesh_compute(|| translate(container))?;
+    if shader.stage != HwStage::Ms {
+        return Err(ShaderError::Unsupported { offset: 0, what: "not a mesh program" });
+    }
+    shader.stage = HwStage::Cs;
+    Ok(shader)
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
@@ -1656,6 +1672,10 @@ fn emit_program(
     };
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
+    if pixel && !host_barycentrics() {
+        // Strip the system value before assigning DXIL signature indices.
+        inputs.retain(|e| e.kind != 28);
+    }
     let mut outputs = sig(FourCC::OSG1)?;
     // Interpolation as the console container's PSV0 declares it, falling back
     // to DXC's defaults when no PSV0 is present; pixel inputs that are read

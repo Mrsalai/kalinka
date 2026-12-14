@@ -1311,3 +1311,64 @@ mod tests {
         std::fs::remove_dir(dir)
     }
 }
+
+/// Run in isolation with LARP_MESH_EMULATE=1 and LARP_SHADER_REPLACE set.
+/// LARP_TEST_GRAPHICS_RECORDS is a VICPSOS1 subset of known-good graphics
+/// records including at least one mesh stage. LARP_TEST_SHADER_RECORDS is
+/// the corresponding VICPSHD1 file. No title process or live cache is needed.
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12 and private graphics pipeline fixtures"]
+fn graphics_without_mesh_or_barycentrics() {
+    use super::host::HostPipeline;
+    use std::fs;
+
+    // Read only the supplied records. Leave the user's live caches closed.
+    let input = |name| fs::read(std::env::var_os(name).expect(name)).unwrap();
+    let bytes = input("LARP_TEST_GRAPHICS_RECORDS");
+    let (records, end) = parse(&bytes);
+    assert_eq!(end, bytes.len() as u64);
+    let needed = records
+        .iter()
+        .flat_map(|r| r.shaders.iter().map(|(_, h)| h.as_str()))
+        .collect();
+    let file = fs::File::open(std::env::var_os("LARP_TEST_SHADER_RECORDS").unwrap()).unwrap();
+    let (mut loaded, _) =
+        parse_shaders(BufReader::with_capacity(IO_BUFFER, file), Some(&needed)).unwrap();
+    crate::shader_replace::open().unwrap();
+    crate::shader_cache::prepare_host_for_cache().unwrap();
+    larp_shader::emit::set_host_barycentrics(false);
+    let mut meshes = 0;
+    let mut failed = 0;
+    for record in &records {
+        let shaders: Vec<_> = record
+            .shaders
+            .iter()
+            .map(|(stage, hash)| loaded.get_mut(hash).unwrap().resolve(stage))
+            .collect();
+        let mesh = shaders.iter().any(|s| s.stage == "mesh");
+        meshes += usize::from(mesh);
+        let state = record.graphics().unwrap();
+        let Some(p) = HostPipeline::new(&shaders, Some(&state), false) else {
+            eprintln!("refused {shaders:?}");
+            failed += 1;
+            continue;
+        };
+        assert_eq!(p.emulation.is_some(), mesh);
+        if let Some(ps) = shaders.iter().find(|s| s.stage == "pixel") {
+            let dxil = ps.dxil_bytes(false, false).unwrap();
+            let c = larp_shader::Container::parse(&dxil).unwrap();
+            let flags = c.part(larp_shader::FourCC::SFI0).unwrap().data;
+            assert_eq!(
+                u64::from_le_bytes(flags[..8].try_into().unwrap()) & 0x20000,
+                0
+            );
+        }
+    }
+    eprintln!(
+        "{} pipelines including {meshes} mesh, {failed} refused",
+        records.len()
+    );
+    assert_ne!(meshes, 0);
+    assert_eq!(failed, 0);
+}

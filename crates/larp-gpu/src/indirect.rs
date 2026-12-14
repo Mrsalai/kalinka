@@ -19,9 +19,11 @@
 //! executions that read the scratch record no barrier of their own.
 //!
 //! When a count buffer is given, threads at or past `min(max, count)` return
-//! immediately without charging the list's budget or reading uninitialized
-//! tail slots. Each list has a budget (2^27 vertex instances or threads,
-//! groups counted as 64 threads, mesh groups as 128): active records past it
+//! without charging the list's budget or reading uninitialized tail slots.
+//! A single emulated mesh dispatch also clears both output records when
+//! inactive. Each list has a budget (2^27 vertex instances or threads,
+//! groups counted as 64 threads, mesh groups as 128 plus their expanded
+//! vertices when emulated): active records past it
 //! run empty, saturating without 32-bit wraparound so a list of thousands of
 //! garbage records cannot run for seconds either.
 //!
@@ -68,7 +70,9 @@ cbuffer Record : register(b0) {
     // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
     // the check below. Bit 4: zero-GS TOPO(19) DRAW expansion (3 -> 6
     // vertices/rect). Bit 5: zero-GS TOPO(19) DRAW_INDEXED -> packed
-    // 16-byte DRAW expansion. Bit 6: FinalGather diagnostics.
+    // 16-byte DRAW expansion. Bit 6: FinalGather diagnostics. Bit 7: expand
+    // a single mesh record (bits 8..15: primitives per group minus one,
+    // bits 16..31: group capacity of the reserved mesh output).
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -149,6 +153,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         return;
     }
     bool split = (has_count & 4u) != 0;
+    bool expand_mesh = (has_count & 128u) != 0;
+    uint mesh_vertices = 3u * (1u + ((has_count >> 8u) & 255u));
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
     }
@@ -221,8 +227,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
-        g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
-        cost = g.x * g.y * g.z * 128u;
+        if (expand_mesh) {
+            // Both commands must cover the same groups. The emulated
+            // shader addresses its output only by group X.
+            g.x = (g.y == 1u && g.z == 1u) ? min(g.x, has_count >> 16u) : 0u;
+            if (g.x == 0u) {
+                g = uint3(0, 0, 0);
+            }
+            cost = g.x * (128u + mesh_vertices);
+        } else {
+            g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
+            cost = g.x * g.y * g.z * 128u;
+        }
         groups = g;
     }
     costs[gi] = cost;
@@ -322,6 +338,23 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (changed_count != 0) {
             InterlockedAdd(budget[5], changed_count, was);
         }
+    }
+    if (expand_mesh) {
+        // The two ExecuteIndirect calls have no count buffer. Always
+        // initialize both records, including when count_buf held zero.
+        if (id.x == 0u) {
+            uint x = (active && !over) ? groups.x : 0u;
+            uint run = x != 0u ? 1u : 0u;
+            dst_args[0] = x;
+            dst_args[1] = run;
+            dst_args[2] = run;
+            dst_args[3] = 0u;
+            dst_args[4] = x * mesh_vertices;
+            dst_args[5] = run;
+            dst_args[6] = 0u;
+            dst_args[7] = 0u;
+        }
+        return;
     }
     if (!active) {
         return;
@@ -606,6 +639,36 @@ const CHECK: u32 = 8;
 const RECT_EXPAND_DRAW: u32 = 16;
 /// Zero-GS `TOPO(19)` indirect `DRAW_INDEXED` -> packed 16-byte `DRAW` expansion.
 const RECT_EXPAND_INDEXED: u32 = 32;
+const MESH_EXPAND: u32 = 128;
+const MESH_ARGS_BYTES: u64 = 32;
+
+/// Keep the six root constants shared with the other passes. A group emits
+/// at most 256 triangles, so even PART groups fit in the draw's u32 count.
+fn mesh_flags(group_limit: u32, max_primitives: u32) -> Option<u32> {
+    if group_limit == 0 || !(1..=256).contains(&max_primitives) {
+        return None;
+    }
+    Some(MESH_EXPAND | ((max_primitives - 1) << 8) | (group_limit.min(PART) << 16))
+}
+
+/// Expand one DISPATCH_MESH into DISPATCH at +0 and DRAW at +16. The caller
+/// reserves output for `group_limit` groups and executes both without a
+/// counter. The clamp consumes the original count on the GPU.
+pub(crate) fn expand_mesh(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    stride: u32,
+    group_limit: u32,
+    max_primitives: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    let spec = (10, stride, 1);
+    validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let how = mesh_flags(group_limit, max_primitives)?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(MESH_ARGS_BYTES)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, how).then_some((dst, at))
+}
 
 /// Scales a console `TOPO(19)` (`RECTANGLES`) vertex/index count or start offset
 /// (3 vertices per rectangle) to a host `TRIANGLELIST` count (6 vertices per
@@ -1343,13 +1406,25 @@ mod tests {
         unsafe { data.cast::<[u32; 3]>().write_unaligned(given) };
         let clamp = host.new_list().unwrap();
         let (dst, at) = bound_split(&clamp, (&src, 0), hash).unwrap();
-        clamp.close();
-        host.execute(&[&clamp]);
+        read_clamp(&clamp, &dst, at)
+    }
 
-        let back = host.read_back_buffer(Pool::ReadBack, SPLIT_BYTES).unwrap();
+    fn read_clamp<const N: usize, const WORDS: usize>(
+        clamp: &HostList,
+        dst: &ID3D12Resource,
+        at: u64,
+    ) -> [[u32; WORDS]; N] {
+        use crate::hostmem::Pool;
+
+        let host = host().expect("D3D12 host");
+        let bytes = size_of::<[[u32; WORDS]; N]>() as u64;
+        clamp.close();
+        host.execute(&[clamp]);
+
+        let back = host.read_back_buffer(Pool::ReadBack, bytes).unwrap();
         let copy = host.new_list().unwrap();
-        // SAFETY: the clamp has completed and both ranges cover SPLIT records.
-        unsafe { copy.list.CopyBufferRegion(&back, 0, &dst, at, SPLIT_BYTES) };
+        // SAFETY: the clamp has completed and both ranges cover N records.
+        unsafe { copy.list.CopyBufferRegion(&back, 0, dst, at, bytes) };
         copy.note_gpu_work();
         copy.close();
         host.execute(&[&copy]);
@@ -1357,13 +1432,58 @@ mod tests {
         let records = unsafe {
             let mut mapped = std::ptr::null_mut();
             back.Map(0, None, Some(&mut mapped)).unwrap();
-            let records = mapped.cast::<[[u32; 3]; SPLIT as usize]>().read_unaligned();
+            let records = mapped.cast::<[[u32; WORDS]; N]>().read_unaligned();
             back.Unmap(0, Some(&D3D12_RANGE::default()));
             records
         };
         clamp.release();
         copy.release();
         records
+    }
+
+    #[test]
+    fn mesh_expansion_bounds_and_layout() {
+        assert_eq!(MESH_ARGS_BYTES, size_of::<[[u32; 4]; 2]>() as u64);
+        assert_eq!(validate_layout((10, 12, 1), 0, None), Some(12));
+        assert_eq!(validate_layout((10, 16, 1), 4, Some(20)), Some(16));
+        assert_eq!(validate_layout((10, 8, 1), 0, None), None);
+        assert_eq!(validate_layout((10, 12, 1), 0, Some(2)), None);
+        assert_eq!(mesh_flags(0, 32), None);
+        assert_eq!(mesh_flags(1, 0), None);
+        assert_eq!(mesh_flags(1, 257), None);
+        assert_eq!(mesh_flags(1, 1), Some(0x0001_0080));
+        assert_eq!(mesh_flags(u32::MAX, 256), Some(0xffff_ff80));
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 to run the clamp and read back its records"]
+    fn mesh_expansion_writes_matching_dispatch_and_draw() {
+        use crate::hostmem::Pool;
+
+        let host = host().expect("D3D12 host");
+        for ([x, y, z], count, expected) in [
+            ([3, 1, 1], None, 3),
+            ([9, 1, 1], Some(2), 7),
+            ([3, 1, 1], Some(0), 0),
+            ([0, 1, 1], None, 0),
+            ([1, 2, 1], None, 0),
+            ([1, 1, 0], None, 0),
+            ([PART + 1, 1, 1], None, 0),
+            ([u32::MAX; 3], None, 0),
+        ] {
+            let (src, data) = host.upload_buffer(Pool::Upload, 24).unwrap();
+            let words = [0, x, y, z, u32::MAX, count.unwrap_or(0)];
+            // SAFETY: six words in the mapped 24-byte upload.
+            unsafe { data.cast::<[u32; 6]>().write_unaligned(words) };
+            let list = host.new_list().unwrap();
+            let counter = count.map(|_| (&src, 20));
+            let stride = if count.is_some() { 16 } else { 12 };
+            let (dst, at) = expand_mesh(&list, (&src, 4), counter, stride, 7, 256).unwrap();
+            let args = read_clamp::<2, 4>(&list, &dst, at);
+            let run = u32::from(expected != 0);
+            assert_eq!(args[0], [expected, run, run, 0]);
+            assert_eq!(args[1], [expected * 256 * 3, run, 0, 0]);
+        }
     }
 
     #[test]

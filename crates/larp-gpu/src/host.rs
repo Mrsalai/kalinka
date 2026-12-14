@@ -2293,6 +2293,17 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         // Set these before any worker, heap probe, or translation cache key
         // is made (vodka-rdna 830c64b, 48f5910). The console DXGI shim
         // always reports AMD and is not the host's adapter.
+        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+            .is_ok()
+        {
+            let supported = o3.BarycentricsSupported.as_bool();
+            larp_shader::emit::set_host_barycentrics(supported);
+            if !supported {
+                tracing::info!("host device: no barycentrics, approximating per-vertex interpolation");
+            }
+        }
         larp_shader::emit::set_host_nvidia(nvidia);
         larp_shader::emit::set_host_amd(amd);
         larp_shader::emit::set_host_rdna2(rdna2);
