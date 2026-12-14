@@ -210,6 +210,8 @@ impl ControllerSettings {
                 },
                 "trackpads" => match key.to_ascii_lowercase().as_str() {
                     "left" if matches!(value, "stick" | "dpad" | "off") => settings.left_trackpad_mode = value.to_owned(),
+                    // Older launcher profiles called this mode "stick"; it is now the camera mode.
+                    "right" if value == "stick" => settings.right_trackpad_mode = "camera".to_owned(),
                     "right" if matches!(value, "camera" | "off") => settings.right_trackpad_mode = value.to_owned(),
                     "right_sensitivity" => if let Ok(value) = value.parse::<f32>() {
                         if value.is_finite() && (0.1..=10.0).contains(&value) { settings.right_trackpad_sensitivity = value; }
@@ -780,6 +782,18 @@ fn trackpad_dpad_bits(pad: [f32; 3]) -> u32 {
         | (if y < -0.28 { DOWN } else if y > 0.28 { UP } else { 0 })
 }
 
+/// Scales a virtual stick without allowing diagonal input to exceed the unit circle.
+fn scale_stick(x: f32, y: f32, sensitivity: f32) -> (f32, f32) {
+    let x = x * sensitivity;
+    let y = y * sensitivity;
+    let magnitude = x.hypot(y);
+    if magnitude > 1.0 {
+        (x / magnitude, y / magnitude)
+    } else {
+        (x, y)
+    }
+}
+
 impl Raw {
     fn read(api: &Api, gamepad: Gamepad) -> Raw {
         // SAFETY: an open gamepad and SDL's button, axis, touchpad and sensor APIs.
@@ -895,8 +909,7 @@ impl Raw {
         };
         let (right_x, right_y) = if settings.right_trackpad_mode == "camera" && self.trackpads[1][2] > 0.05 {
             let (x, y) = pad_stick(self.trackpads[1]);
-            ((x * settings.right_trackpad_sensitivity).clamp(-1.0, 1.0),
-             (y * settings.right_trackpad_sensitivity).clamp(-1.0, 1.0))
+            scale_stick(x, y, settings.right_trackpad_sensitivity)
         } else if gyro_camera_enabled(settings)
             && (!self.capsense_supported || self.capsense[2] || self.capsense[3])
         {
@@ -1290,6 +1303,32 @@ mod tests {
     }
 
     #[test]
+    fn right_trackpad_camera_sensitivity_scales_radially_without_exceeding_unit_circle() {
+        let raw = Raw {
+            buttons: 0,
+            axes: [0; AXES],
+            trackpads: [[0.5, 0.5, 0.0], [0.8, 0.5, 1.0]],
+            gyro: [0.0; 3],
+            capsense: [false; 4],
+            capsense_supported: false,
+            steam_controller: true,
+        };
+        let mut settings = ControllerSettings::default();
+        settings.right_trackpad_sensitivity = 1.0;
+        let normal = raw.state_with(&settings);
+        settings.right_trackpad_sensitivity = 1.5;
+        let boosted = raw.state_with(&settings);
+        assert!(boosted.right_x > normal.right_x);
+        assert_eq!(boosted.right_y, 0.0);
+
+        let diagonal = Raw {
+            trackpads: [[0.5, 0.5, 0.0], [1.0, 0.0, 1.0]],
+            ..raw
+        }.state_with(&settings);
+        assert!((diagonal.right_x.hypot(diagonal.right_y) - 1.0).abs() < 0.001);
+    }
+
+    #[test]
     fn launcher_controller_profile_changes_physical_button_targets_and_trackpad_modes() {
         let settings = ControllerSettings::from_ini(
             "[buttons]\na=B\nright_paddle_1=None\n[gyro]\nenabled=false\nsensitivity=2.5\ninvert_y=true\n[trackpads]\nleft=off\nright=stick\n",
@@ -1300,7 +1339,7 @@ mod tests {
         assert_eq!(settings.gyro_sensitivity, 2.5);
         assert!(settings.gyro_invert_y);
         assert_eq!(settings.left_trackpad_mode, "off");
-        assert_eq!(settings.right_trackpad_mode, "stick");
+        assert_eq!(settings.right_trackpad_mode, "camera");
 
         let raw = Raw {
             buttons: 0,
