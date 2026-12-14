@@ -1365,10 +1365,7 @@ pub fn landed(into: Destination, ok: bool) {
         queue(d.gpu);
         // A different completion can finish the immutable level-zero
         // image while this worker is detiling outside the lock.
-        if let Some(slices) = pending_cpu_slices(r) {
-            slices.extend(d.cpu);
-            r.cpu_image = cpu_image_of(r, &shape);
-        }
+        commit_cpu_slices(r, d.cpu, |r| cpu_image_of(r, &shape));
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
         record_pieces(c, new, shape.layout().slices, d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
@@ -1869,6 +1866,18 @@ fn pending_cpu_slices(r: &mut Record) -> Option<&mut BTreeMap<u32, Vec<u8>>> {
     (r.range.cpu_read && r.cpu_image.is_none()).then_some(&mut r.cpu_slices)
 }
 
+// Recheck under the commit lock, after detiling may have raced another completion.
+fn commit_cpu_slices(
+    r: &mut Record,
+    incoming: Vec<(u32, Vec<u8>)>,
+    finish: impl FnOnce(&mut Record) -> Option<CpuImage>,
+) {
+    if let Some(slices) = pending_cpu_slices(r) {
+        slices.extend(incoming);
+        r.cpu_image = finish(r);
+    }
+}
+
 #[test]
 fn a_late_completion_cannot_reopen_a_finished_cpu_image() {
     let mut r = Record {
@@ -1888,11 +1897,16 @@ fn a_late_completion_cannot_reopen_a_finished_cpu_image() {
         cpu_image: None,
         loaded: None,
     };
-    assert!(pending_cpu_slices(&mut r).is_none());
+    commit_cpu_slices(&mut r, vec![(0, vec![99])], |_| panic!("CPU reads disabled"));
+    assert!(r.cpu_slices.is_empty());
     r.range.cpu_read = true;
-    pending_cpu_slices(&mut r).unwrap().insert(0, vec![7]);
-    let bytes = join_cpu_slices(std::mem::take(&mut r.cpu_slices));
-    r.cpu_image = Some(CpuImage { bytes: bytes.into(), width: 1, height: 1, depth: 1, row_bytes: 1, rows: 1 });
+    // Both workers saw an open collection before detiling.
+    assert!(pending_cpu_slices(&mut r).is_some());
+    commit_cpu_slices(&mut r, vec![(0, vec![7])], |r| {
+        let bytes = join_cpu_slices(std::mem::take(&mut r.cpu_slices));
+        Some(CpuImage { bytes: bytes.into(), width: 1, height: 1, depth: 1, row_bytes: 1, rows: 1 })
+    });
+    commit_cpu_slices(&mut r, vec![(0, vec![9])], |_| panic!("late completion rebuilt the image"));
     assert!(pending_cpu_slices(&mut r).is_none());
     assert!(r.cpu_slices.is_empty());
     assert_eq!(&*r.cpu_image.unwrap().bytes, &[7]);
