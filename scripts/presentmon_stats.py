@@ -104,17 +104,31 @@ def compare(baseline, candidate):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog="presentmon_stats.py", description=__doc__,
+                                     allow_abbrev=False, exit_on_error=False)
     parser.add_argument("capture", type=Path, help="PresentMon CSV with display tracking")
     parser.add_argument("--baseline", type=Path, help="compare against another run of the same scene")
-    args = parser.parse_args(argv)
+    # argparse and OSError can echo private paths in diagnostics shared in bug reports.
+    try:
+        args, extra = parser.parse_known_args(argv)
+    except argparse.ArgumentError:
+        parser.error("invalid arguments, see --help")
+    if extra:
+        parser.error("unexpected arguments, quote paths containing spaces")
+    which = "capture"
     try:
         result = read_capture(args.capture)
         if args.baseline is not None:
+            which = "baseline"
             result = compare(read_capture(args.baseline), result)
-        print(json.dumps(result, allow_nan=False, indent=2))
-    except (OSError, ValueError, OverflowError, csv.Error) as error:
-        parser.error(str(error))
+        report = json.dumps(result, allow_nan=False, indent=2)
+    except OSError:
+        parser.error(f"cannot read {which}, check the path and file permissions")
+    except UnicodeError:
+        parser.error(f"{which} must be a UTF-8 CSV")
+    except (ValueError, OverflowError, csv.Error) as error:
+        parser.error(f"{which}: {error}")
+    print(report)
 
 
 if __name__ == "__main__":
