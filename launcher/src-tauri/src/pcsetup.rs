@@ -579,10 +579,15 @@ fn hags_check(mode: Option<u32>) -> Check {
     }
 }
 
-/// Files of the game dump whose absence the title asserts on.
+/// Files of the game dump the title cannot start without.
 const GAME_FILES: &[(&str, &str)] = &[
     ("appdata0.rpf", "appdata0.rpf next to game_scarlett_master.exe"),
     (r"data\ttdb\graphics\ttdb_graphics.ttpf", r"data\ttdb\graphics\ttdb_graphics.ttpf"),
+    // The title's own DLLs that VODKA loads (#1442).
+    ("XboxBvhBuilder.dll", "XboxBvhBuilder.dll"),
+    ("amd_fidelityfx_loader_xbox.dll", "amd_fidelityfx_loader_xbox.dll"),
+    ("libHttpClient.GDK.dll", "libHttpClient.GDK.dll"),
+    ("Bink2Scarlett.dll", "Bink2Scarlett.dll"),
 ];
 
 fn check_game_files(game_dir: &Path) -> Check {
@@ -1199,6 +1204,7 @@ mod tests {
         let missing = check_game_files(temp.path());
         assert_eq!(missing.status, Status::Bad);
         assert!(missing.detail.contains(GAME_FILES[0].1));
+        assert!(GAME_FILES.iter().any(|(path, _)| *path == "XboxBvhBuilder.dll"));
     }
 
     #[test]
