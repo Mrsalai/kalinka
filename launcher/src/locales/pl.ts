@@ -1122,5 +1122,6 @@ export default {
   "Gyro activation": "Aktywacja żyroskopu",
   "Always active": "Zawsze aktywny",
   "Only while touching": "Tylko podczas dotyku",
-  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "W trybie dotyku żyroskop steruje kamerą, gdy dotykasz dowolnego gładzika lub prawego drążka.",
+  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "W trybie dotyku żyroskop steruje kamerą, gdy dotykasz dowolnego gładzika lub prawego drążka.",,
+  "Right-stick touch requires SDL 3.6 or newer; trackpad touch works on all supported runtimes.": "Wykrywanie dotyku prawego drążka wymaga SDL 3.6 lub nowszego; dotyk gładzików działa we wszystkich obsługiwanych wersjach środowiska.",
 } satisfies Record<string, string>
