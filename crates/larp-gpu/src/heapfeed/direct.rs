@@ -1,4 +1,5 @@
-//! `LARP_HEAP_DIRECT=1` (opt-in, default off; LarpCity #5707, after Nipeno's
+//! `LARP_HEAP_DIRECT` (default on where the host has GPU upload heaps, `=0` /
+//! `off` / `false` turns it off; LarpCity #5707, after Nipeno's
 //! `RicerBoy/DropItLikeItsHot#289` design): the fed heap's card buffer in
 //! card memory the CPU maps (GPU_UPLOAD, `Shadow::fed_copy`), and an
 //! announcement written into it in place where that is as safe as the
@@ -40,11 +41,15 @@
 //! wait) are not counted as in flight, on purpose: none of them is cut yet,
 //! so a write in place before their cut reaches each of them whole, and the
 //! queued copy that would replace it would be taken by the very same cut and
-//! reach the same submission.
+//! reach the same submission. The same holds while `larp-submit-ahead`
+//! waits for a submission's written-down lists to be translated
+//! (`crate::submitahead::pipelined`): translation records no copy of the
+//! heap, and the cut is still made in `Host::submit`, after it.
 //!
 //! Needs GPU upload heaps: Windows 11 24H2 or later with a large BAR (on
 //! older releases the runtime has none, and the heap is fed through the copy
-//! queue whatever the switch says).
+//! queue whatever the switch says, and [`wanted`] is false so no cut tracks
+//! writes in place).
 //!
 //! Local adaptation: announcements travel the single-lock feed path while in
 //! use (never the shard path), so every queue, mark and cut meets under the
@@ -59,17 +64,38 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
-/// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
-/// upload heaps fall back to the copy queue regardless. Read once.
-pub(crate) fn wanted() -> bool {
+/// Whether a `LARP_HEAP_DIRECT` value (`None`: unset) leaves the switch on:
+/// default on; `0` / `off` / `false` / `no` turn it off.
+pub(crate) fn switch_on(value: Option<&str>) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
+}
+
+/// The switch, read once ([`switch_on`]).
+fn switch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_DIRECT").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        })
+        let on = switch_on(std::env::var("LARP_HEAP_DIRECT").ok().as_deref());
+        if !on {
+            tracing::info!("the fed graphics heap goes through the copy queue (LARP_HEAP_DIRECT=0)");
+        }
+        on
     })
+}
+
+/// Whether the switch and the host's support give writes in place.
+pub(crate) fn wanted_with(switch: bool, upload_heaps: bool) -> bool {
+    switch && mapped_heap_allowed(upload_heaps)
+}
+
+/// `LARP_HEAP_DIRECT` (default on where the host has GPU upload heaps; `=0`
+/// turns it off): whether the fed heap is requested in CPU-mapped card memory
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD`) and writes in place are tracked. Off, as
+/// before, on hosts without GPU upload heaps
+/// (`D3D12_FEATURE_D3D12_OPTIONS16::GPUUploadHeapSupported` false: Windows 11
+/// before 24H2, no large BAR) and before the host device exists: the heap is
+/// then fed through the copy queue and no cut tracks writes in place.
+pub(crate) fn wanted() -> bool {
+    switch() && wanted_with(true, crate::host::host().is_some_and(|h| h.card_mapped_supported()))
 }
 
 /// Whether the fed heap may be made in CPU-mapped card memory: requires
@@ -368,7 +394,7 @@ pub(super) fn line(frames: f64) {
     }
     let all = c[0] + c[2] + c[4];
     tracing::info!(
-        "the fed graphics heap written in place (LARP_HEAP_DIRECT=1) per frame: {:.0} ranges ({:.2} MB); \
+        "the fed graphics heap written in place (LARP_HEAP_DIRECT) per frame: {:.0} ranges ({:.2} MB); \
          queued instead, a copy into the stripe still pending {:.1} ({:.3} MB), \
          the stripe seen by a submission in flight {:.1} ({:.3} MB); {:.2} % in place",
         c[0] as f64 / frames,
@@ -383,7 +409,50 @@ pub(super) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
+    use super::{Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write, switch_on, wanted_with};
+
+    #[test]
+    fn default_on_with_opt_out_and_no_upload_heap_fallback() {
+        for v in [None, Some("1"), Some("on"), Some("true"), Some(""), Some("yes")] {
+            assert!(switch_on(v), "{v:?}");
+        }
+        for v in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!switch_on(Some(v)), "{v:?}");
+        }
+        // On by default only where the host has GPU upload heaps.
+        assert!(wanted_with(switch_on(None), true));
+        assert!(!wanted_with(switch_on(None), false));
+        assert!(!wanted_with(switch_on(Some("0")), true));
+        assert!(!wanted_with(false, false));
+    }
+
+    /// Submit-ahead with written-down lists: submission 8 waits in the line
+    /// while its lists are translated (not cut). A write in place then is
+    /// first seen by 8, whole; once 8 is cut and running the stripe is
+    /// queued; once 8 has finished it is written in place again.
+    #[test]
+    fn a_submission_waiting_for_translation_sees_writes_in_place_whole() {
+        let m = Marks::new(2 * SPAN);
+        m.sent([(0, 2 * SPAN as u64)].into_iter(), 1);
+        // Cut up to 7, finished up to 7: submission 8 waits for translation.
+        let (finished, cut) = (7, 7);
+        assert_eq!(m.check(0, 64, finished, cut), Verdict::InPlace);
+        m.wrote(0, 64, cut);
+        assert_eq!(m.direct[0].load(std::sync::atomic::Ordering::Relaxed), 8, "first seen by the waiting submission");
+        // More writes while it still waits: still in place (not cut yet).
+        assert_eq!(m.check(0, 64, finished, cut), Verdict::InPlace);
+        // The worker translates and cuts 8: in flight, so the stripe is queued.
+        assert_eq!(m.check(0, 64, 7, 8), Verdict::InFlight);
+        // The other stripe was never written in place: free.
+        assert_eq!(m.check(SPAN, SPAN + 64, 7, 8), Verdict::InPlace);
+        // A copy queued meanwhile goes with the next cut (9) and holds the
+        // stripe until 9 has run.
+        m.queued(0, 64);
+        assert_eq!(m.check(0, 64, 8, 8), Verdict::CopyPending);
+        m.sent([(0, 64)].into_iter(), 9);
+        assert_eq!(m.check(0, 64, 8, 9), Verdict::CopyPending);
+        assert_eq!(m.check(0, 64, 9, 9), Verdict::InPlace);
+    }
 
     #[test]
     fn extending_a_staged_copy_marks_the_next_stripe_until_completion() {

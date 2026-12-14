@@ -16795,7 +16795,7 @@ impl Host {
     /// [`Host::uav_buffer_in_heap`] in card memory the CPU maps
     /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`, where the host has it), the buffer
     /// mapped: what the CPU writes there the card reads in place, with no
-    /// copy (`LARP_HEAP_DIRECT=1`, `crate::heapfeed`; LarpCity #5707). `None`
+    /// copy (`LARP_HEAP_DIRECT`, `crate::heapfeed`; LarpCity #5707). `None`
     /// where the host has no such heaps (Windows 11 before 24H2, or no large
     /// BAR), or one could not be made or mapped: the caller then makes the
     /// default one and feeds it through the copy queue.

@@ -60,7 +60,8 @@ use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
-/// `LARP_HEAP_DIRECT=1` (opt-in, default off): announcements written in place.
+/// `LARP_HEAP_DIRECT` (default on where the host has GPU upload heaps; `=0`
+/// turns it off): announcements written in place.
 mod direct;
 
 /// `LARP_HEAP_DIRECT`: whether the fed heap is asked for in card memory the
@@ -2106,7 +2107,7 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
             }
             tracing::info!(
                 mapped_fill = filled,
-                "the fed graphics heap in card memory the CPU maps (LARP_HEAP_DIRECT=1)"
+                "the fed graphics heap in card memory the CPU maps (LARP_HEAP_DIRECT, default on; =0 feeds it through the copy queue)"
             );
         }
         // (Before the range: a caller that finds the range finds the copy.)

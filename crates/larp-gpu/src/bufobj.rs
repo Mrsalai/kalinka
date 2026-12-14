@@ -69,6 +69,14 @@ pub(crate) mod rings;
 /// object's copy in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`),
 /// written in place at first use and a write lock's close where safe
 /// (`crate::shadow::objdirect`). Read once.
+///
+/// Kept opt-in, unlike the fed heap's `LARP_HEAP_DIRECT`. The cut and copy
+/// guards are the heap's, so it is as safe with submit-ahead. But each
+/// object's copy then becomes a committed GPU upload resource of its own
+/// (`Host::card_mapped_buffer_as`, rounded to 64 KiB), not a placement in the
+/// owned slab (`crate::ownedslab`). The cost in committed resources and card
+/// memory grows with the object count, and nobody has measured it. Promote it
+/// once A/B frame-time and VRAM numbers show it pays.
 pub(crate) fn direct_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
