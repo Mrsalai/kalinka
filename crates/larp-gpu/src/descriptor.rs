@@ -1156,15 +1156,53 @@ impl View {
 static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Keep the fast-path flag and its queue together. Both transitions happen
+/// under the same lock so draining cannot clear a concurrent push's signal.
+struct LateQueue {
+    resources: std::sync::Mutex<Vec<usize>>,
+    pending: std::sync::atomic::AtomicBool,
+}
+
+impl LateQueue {
+    const fn new() -> Self {
+        Self {
+            resources: std::sync::Mutex::new(Vec::new()),
+            pending: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn push(&self, resource: usize) {
+        let mut resources = self.resources.lock().unwrap_or_else(|e| e.into_inner());
+        resources.push(resource);
+        self.pending.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn take(&self) -> Vec<usize> {
+        if !self.pending.load(std::sync::atomic::Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut resources = self.resources.lock().unwrap_or_else(|e| e.into_inner());
+        self.pending.store(false, std::sync::atomic::Ordering::Release);
+        std::mem::take(&mut *resources)
+    }
+}
+
 /// Textures given their host copy since [`make_waiting`] last ran.
-static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-static MADE_LATE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MADE_LATE: LateQueue = LateQueue::new();
 
 /// Textures the title fills and has stated written whose view a slot made
 /// inside a submission's drain was found to hold, with no host copy
 /// ([`stated_late`]): the next submission makes their copies.
-static STATED_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-static STATED_LATE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STATED_LATE: LateQueue = LateQueue::new();
+
+/// Making a stated copy can enqueue it in `made` for this same submission.
+/// A statement received during the drain belongs to the next submission.
+fn take_late_copies(stated: &LateQueue, made: &LateQueue, mut make: impl FnMut(usize)) -> Vec<usize> {
+    for resource in stated.take() {
+        make(resource);
+    }
+    made.take()
+}
 
 /// A slot made inside a submission's drain holds a view of `resource`, a
 /// texture the title fills and has stated written, which has no host copy.
@@ -1176,9 +1214,7 @@ static STATED_LATE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::A
 /// stated written before the slot was waiting: that statement found no slot
 /// (`host::HostHeap::mirror_by`).
 pub(crate) fn stated_late(resource: usize) {
-    let mut stated = STATED_LATE.lock().unwrap_or_else(|e| e.into_inner());
-    stated.push(resource);
-    STATED_LATE_PENDING.store(true, std::sync::atomic::Ordering::Release);
+    STATED_LATE.push(resource);
 }
 
 /// Whether slots wait for the host copy of texture `resource` ([`WAITING`]).
@@ -1223,9 +1259,7 @@ pub(crate) fn makings_line() {
 /// Title texture `resource` was given its host copy (called under that
 /// texture's own lock: nothing else is locked here).
 pub(crate) fn texture_made(resource: usize) {
-    let mut made = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
-    made.push(resource);
-    MADE_LATE_PENDING.store(true, std::sync::atomic::Ordering::Release);
+    MADE_LATE.push(resource);
 }
 
 /// The slot at `handle` was written with a view of texture `resource`,
@@ -1256,27 +1290,9 @@ fn wait_for(resource: usize, handle: u64) {
 /// textures made since the last call. Called before a submission runs, by
 /// the thread that submits: a slot is read when a list runs.
 pub(crate) fn make_waiting() {
-    use std::sync::atomic::Ordering::{Acquire, Release};
-    // The copies a drain left to this submission ([`stated_late`]), first:
-    // each making notes its texture made, for the slots below.
-    if STATED_LATE_PENDING.load(Acquire) {
-        let stated = {
-            let mut guard = STATED_LATE.lock().unwrap_or_else(|e| e.into_inner());
-            STATED_LATE_PENDING.store(false, Release);
-            std::mem::take(&mut *guard)
-        };
-        for resource in stated {
-            crate::resource::host_copy_stated(resource as This);
-        }
-    }
-    if !MADE_LATE_PENDING.load(Acquire) {
-        return;
-    }
-    let made = {
-        let mut guard = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
-        MADE_LATE_PENDING.store(false, Release);
-        std::mem::take(&mut *guard)
-    };
+    let made = take_late_copies(&STATED_LATE, &MADE_LATE, |resource| {
+        crate::resource::host_copy_stated(resource as This);
+    });
     for resource in made {
         let handles = WAITING
             .lock()
@@ -2360,6 +2376,39 @@ mod placed_view_tests {
             }
             writer.join().unwrap();
         });
+    }
+
+    #[test]
+    fn late_copies_drain_in_order_and_rearm_after_a_submission() {
+        use std::sync::atomic::Ordering::Acquire;
+        let stated = LateQueue::new();
+        let made = LateQueue::new();
+        assert!(take_late_copies(&stated, &made, |_| unreachable!()).is_empty());
+
+        // No made copies yet. A stated texture can create the first one.
+        stated.push(11);
+        assert!(stated.pending.load(Acquire));
+        let first = take_late_copies(&stated, &made, |resource| {
+            assert_eq!(resource, 11);
+            assert!(!stated.pending.load(Acquire));
+            assert!(stated.resources.try_lock().is_ok());
+            made.push(resource);
+            assert!(made.pending.load(Acquire));
+            stated.push(22);
+        });
+        assert_eq!(first, [11]);
+        assert!(!made.pending.load(Acquire));
+        assert!(stated.pending.load(Acquire));
+
+        made.push(33);
+        assert_eq!(take_late_copies(&stated, &made, |r| made.push(r)), [33, 22]);
+        assert!(!stated.pending.load(Acquire));
+        assert!(!made.pending.load(Acquire));
+
+        // A copy made directly still needs its slots, with no statements.
+        made.push(44);
+        assert_eq!(take_late_copies(&stated, &made, |_| unreachable!()), [44]);
+        assert!(take_late_copies(&stated, &made, |_| unreachable!()).is_empty());
     }
 
     #[test]
