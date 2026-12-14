@@ -1121,5 +1121,6 @@ export default {
   "Gyro activation": "Jiroskop etkinleştirme",
   "Always active": "Her zaman etkin",
   "Only while touching": "Yalnızca dokunulduğunda",
-  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "Dokunma modunda, herhangi bir dokunmatik yüzeye veya sağ çubuğa dokunulduğu sürece jiroskop kamerayı kontrol eder.",
+  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "Dokunma modunda, herhangi bir dokunmatik yüzeye veya sağ çubuğa dokunulduğu sürece jiroskop kamerayı kontrol eder.",,
+  "Right-stick touch requires SDL 3.6 or newer; trackpad touch works on all supported runtimes.": "Sağ çubuk dokunma algılaması SDL 3.6 veya üzerini gerektirir; dokunmatik yüzey algılaması desteklenen tüm runtime sürümlerinde çalışır.",
 } satisfies Record<string, string>
