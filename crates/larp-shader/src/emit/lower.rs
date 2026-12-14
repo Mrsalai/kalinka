@@ -5971,8 +5971,6 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// A dword of a lane mask as a number: the ballot of the lanes' bits,
-    /// taken in the block that writes the mask (see [`MaskData`]).
     /// Whether basic block `b`'s start offset falls inside this program's
     /// `LOCAL_WAVE_BODY` range on a Wave32 host (`exchange.is_some()` and not
     /// already `self.local`). Every cross-lane site checks the block's start
@@ -5985,6 +5983,8 @@ impl<'a> Lower<'a> {
                 .is_some_and(|(from, to)| (from..to).contains(&self.x.p.blocks[b].offset))
     }
 
+    /// A dword of a lane mask as a number: the ballot of the lanes' bits,
+    /// taken in the block that writes the mask (see [`MaskData`]).
     fn mask_dword(&mut self, v: Value) -> Result<V, Why> {
         let (lo, high) = match self.x.st.highs.get(&v) {
             Some(&lo) => (lo, true),
