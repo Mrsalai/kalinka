@@ -304,7 +304,10 @@ fn loader_path(
 
 #[test]
 fn cli_fsr_respects_overrides_and_only_probes_the_adjacent_package() {
+    // A run that failed before cleaning up can leave this folder behind,
+    // and a later process may get the same id: start from an empty one.
     let dir = std::env::temp_dir().join(format!("vodka-fsr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
     let exe = || Some(dir.join("vodka.exe"));
     assert_eq!(loader_path(None, || None), None);
