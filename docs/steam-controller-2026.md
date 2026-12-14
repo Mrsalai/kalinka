@@ -9,10 +9,10 @@ not use Steamworks, Steam Input, or a running Steam client.
 - USB-C and the Steam Controller Puck are handled by SDL's HIDAPI driver.
 - Bluetooth support is enabled by the `SDL_JOYSTICK_HIDAPI_STEAM=1` hint set
   by VODKA before SDL initialization.
-- SDL 3.6 or newer additionally exposes grip and thumbstick capacitive sensors;
-  VODKA loads those APIs optionally, so older SDL3 runtimes still work. Grip
-  sensing gates gyro activation; thumbstick-touch state is read but has no
-  equivalent in the title's XInput input ABI.
+- SDL 3.6 or newer additionally exposes thumbstick capacitive sensors;
+  VODKA loads those APIs optionally, so older SDL3 runtimes still work. The
+  right-stick touch sensor can activate gyro camera control in touch mode.
+  Trackpad contact is available independently through SDL's touchpad API.
 
 ## Input mapping
 
@@ -24,9 +24,10 @@ not use Steamworks, Steam Input, or a running Steam client.
 - Four rear paddles are exposed through the available XInput buttons as aliases:
   right/left paddle 1 -> right/left bumper; right/left paddle 2 -> right/left
   stick click. The QAM and both trackpad clicks map to View.
-- Gyroscope data is available as an opt-in right-stick camera input. On SDL 3.6+
-  it activates while either grip sensor is touched; on older SDL3 versions
-  (which do not expose grip state) it is continuously available when enabled.
+- Gyroscope data is available as a configurable right-stick camera input.
+  Activation can be continuous or gated by contact with either trackpad or the
+  right stick. Right-stick touch gating requires SDL 3.6+; trackpad gating also
+  works with older SDL3 versions.
 
 ## Haptics
 
@@ -53,11 +54,16 @@ after changing settings.
 - Four rear paddles: each can be assigned independently to an XInput-compatible
   gamepad button, or set to Unassigned.
 - Gyroscope: camera input can be enabled or disabled, with sensitivity from
-  0.1 to 10. When supported, grip touch gates gyro camera input.
+  0.1 to 10. Activation can be set to Always or Only while touching. Touch mode
+  activates while either trackpad is touched, or while the right stick's
+  capacitive sensor is active (SDL 3.6+).
 - Trackpad haptics: enables or disables the short independent tactile pulse
   sent when either trackpad is pressed.
 
-The right trackpad takes precedence over gyro camera input while touched.
+In Always mode, the right trackpad keeps precedence over gyro camera input.
+In Only while touching mode, right-trackpad camera movement and gyro input are
+combined while the pad is touched. Touching the left trackpad or right stick
+activates gyro input without changing their normal stick/D-pad behavior.
 The legacy environment variables `LARP_STEAM_GYRO` and
 `LARP_STEAM_GYRO_SENSITIVITY` can still override the gyro settings for a
 process.
@@ -65,7 +71,8 @@ process.
 ## Launcher configuration
 
 Open **Settings → Steam Controller**. The simplified page contains only the
-front trackpad modes, rear paddle assignments, gyro camera settings, the
+front trackpad modes, rear paddle assignments, gyro camera settings (including
+  its activation condition), the
 trackpad haptics toggle, and the verified SDL3 runtime installer. Ordinary
 front buttons and unrelated controller remapping are intentionally not
 exposed in this editor; keyboard and mouse bindings remain in
