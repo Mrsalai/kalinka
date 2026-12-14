@@ -19722,6 +19722,56 @@ mod pr3145_tests {
     }
 
     #[test]
+    fn uniform_broadcast_without_lane_first_respects_stage_and_mode() {
+        for (strict, pixel, folds) in [(true, false, true), (true, true, false), (false, false, false)] {
+            let Kit { mut m, b, writes, .. } = kit();
+            m.set_wave_uniform(strict, false);
+            if pixel {
+                m.set_pixel_stage();
+            }
+            let i32t = m.int(32);
+            let zero = m.i32(0);
+            let gid = m.emit_dx_op(b, "groupId.i32", Attr::ReadNone, i32t, 94, &[zero]);
+            let read = m.emit_dx_op(b, "waveReadLaneAt.i32", Attr::NoUnwind, i32t, 117, &[gid, zero]);
+            let V::Inst(user) = m.call(b, writes, vec![read, zero]) else { unreachable!() };
+            m.terminate(b, Term::Ret);
+
+            let tree = m.dominator_tree();
+            assert_eq!(m.fold_uniform_wave_reads(&tree, true), folds);
+            let Op::Call(_, args) = &m.insts[user as usize].op else { unreachable!() };
+            assert_eq!(args[0], if folds { gid } else { read });
+            assert!(!m.fold_uniform_wave_reads(&tree, true));
+        }
+    }
+
+    #[test]
+    fn uniform_binding_without_heap_calls_clears_only_the_uniform_index_flag() {
+        let Kit { mut m, b, .. } = kit();
+        m.set_wave_uniform(true, false);
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let handle = m.named_struct("dx.types.Handle", vec![i32t]);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let zero = m.i32(0);
+        let class = m.i8(0);
+        let bind = m.aggregate(bind_ty, &[zero, zero, zero, class]);
+        let yes = m.bool(true);
+        let no = m.bool(false);
+        let lane = m.emit_dx_op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+        let calls = [zero, lane].map(|idx| {
+            m.emit_dx_op(b, "createHandleFromBinding", Attr::ReadNone, handle, 217, &[bind, idx, yes])
+        });
+        m.terminate(b, Term::Ret);
+
+        let tree = m.dominator_tree();
+        assert!(m.fold_uniform_wave_reads(&tree, true));
+        for (call, expected) in calls.into_iter().zip([no, yes]) {
+            assert_eq!(m.call_args(call, "dx.op.createHandleFromBinding").unwrap()[3], expected);
+        }
+        assert!(!m.fold_uniform_wave_reads(&tree, true));
+    }
+
+    #[test]
     fn fold_only_preserves_wave_read_call_and_is_idempotent() {
         // Under FOLD-only (`LARP_SHADER_OPT=2`, DEAD disabled), uses of a folded
         // `waveReadLaneFirst.i32` must be redirected to the uniform operand while
