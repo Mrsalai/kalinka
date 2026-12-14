@@ -15,6 +15,8 @@ DEFAULT = "Inherit"
 SCALES = {
     "Native": "1.0", "Ultra quality": "0.77", "Quality": "0.6666666666666666",
     "Balanced": "0.58", "Performance": "0.5", "Ultra performance": "0.3333333333333333",
+    # At 98% the runtime switches to native handling. Use Native for 100%.
+    **{f"{percent}%": str(percent / 100) for percent in range(33, 98)},
 }
 OPTIONS = {
     "runner": ("Proton", "Wine"),

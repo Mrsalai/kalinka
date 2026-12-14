@@ -62,6 +62,8 @@ Then use the same setup and run commands above. The wrapper requests native D3D1
 
 ## Graphics and optional libraries
 
+In the Tk launcher, **Game → Render scale** offers named presets and whole percentages from 33% to 97%. Choose **Native** for 100%. The runtime treats 98% and above as native and may fall back to Quality on Series S. For example, select **DLSS** and **42%** to request `LARP_UPSCALER_SCALE=0.42` on the next launch. Select **Inherit** to keep the environment setting. Check the runtime log for the actual render dimensions.
+
 Neither portable archive includes the optional GPU runtimes. Auto uses DLSS where available, then FSR, then the game's own upscaler. For FSR, use a trusted matching pair of Windows x64 files named `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_upscaler_dx12.dll`. Point to their folder before starting the wrapper.
 
 ```bash

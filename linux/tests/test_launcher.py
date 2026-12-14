@@ -19,6 +19,18 @@ class SettingsTests(unittest.TestCase):
         self.values = launcher.settings(self.path)
         self.values.update(game="/media/My drive/$(example) ; test", runner="Proton")
 
+    def test_render_scale_percentages(self):
+        for percent in (33, 40, 41, 42, 97):
+            launcher.save(self.path, dict(self.values, upscaler="DLSS", upscaler_scale=f"{percent}%"))
+            restored = launcher.settings(self.path)
+            for runner in ("Proton", "Wine"):
+                env = launcher.commands("play", dict(restored, runner=runner))[1]
+                self.assertEqual(env["LARP_UPSCALER_SCALE"], str(percent / 100))
+        for invalid in ("32%", "98%", "99%", "101%"):
+            launcher.save(self.path, dict(self.values, upscaler_scale=invalid))
+            with self.assertRaises(ValueError):
+                launcher.settings(self.path)
+
     def test_atomic_settings(self):
         launcher.save(self.path, self.values)
         self.assertEqual(launcher.settings(self.path), self.values)
