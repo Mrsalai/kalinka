@@ -152,6 +152,29 @@ fn ops(dxil: &[u8]) -> Vec<String> {
     names
 }
 
+/// The integer constants a translation's DXIL holds.
+fn int_constants(dxil: &[u8]) -> std::collections::BTreeSet<i64> {
+    let mut seen = std::collections::BTreeSet::new();
+    lower::int_image_load_tests::dxil_records(dxil, |block, code, ops| {
+        // CONSTANTS_BLOCK, CST_CODE_INTEGER: a signed VBR (sign in bit 0).
+        if block == 11 && code == 4 && let Some(&v) = ops.first() {
+            let magnitude = (v >> 1) as i64;
+            seen.insert(if v & 1 != 0 { -magnitude } else { magnitude });
+        }
+    });
+    seen
+}
+
+/// The lowering's `first_of` on a host wave of 64 lanes, as its instructions compute it: of
+/// the ballot `here`, the 32-bit word holding lane `base` (`base < 32`: the low one), shifted
+/// down by `base & 31`, the low `n` bits (`u32::MAX >> (32 - n)`), their lowest set bit
+/// (`firstbitlo`) past `base`; `None` (the value +0) where none is set.
+fn first_here(here: u64, base: u32, n: u32) -> Option<usize> {
+    let word = if base < 32 { here as u32 } else { (here >> 32) as u32 };
+    let run = word >> (base & 31) & u32::MAX >> (32 - n);
+    (run != 0).then(|| (base + run.trailing_zeros()) as usize)
+}
+
 /// A model of the console's tree (`wave::buddies`: lanes 2k and 2k+1, then pairs of those,
 /// ... then the two halves) over 64 terms, the lanes outside `here` +0, and of the lowering:
 /// each lane here adds, step by step, the partial sum of the first lane here of its
@@ -189,17 +212,15 @@ fn a_sum_read_from_the_first_lane_here_of_each_run_is_the_console_tree() {
         let mut sum: Vec<f32> = (0..64).map(term).collect();
         for step in 0..6 {
             let before = sum.clone();
-            for lane in (0..64).filter(|&l| here >> l & 1 != 0) {
+            for lane in (0..64u32).filter(|&l| here >> l & 1 != 0) {
                 let base = (lane ^ 1 << step) & !((1 << step) - 1);
-                let run = here >> base & ((1u64 << (1 << step)) - 1);
-                let theirs = if run == 0 {
-                    0.0
-                } else {
-                    before[base + run.trailing_zeros() as usize]
-                };
-                sum[lane] = add(before[lane], theirs);
+                let theirs = first_here(here, base, 1 << step).map_or(0.0, |from| before[from]);
+                sum[lane as usize] = add(before[lane as usize], theirs);
             }
         }
+        // The result's high half is lane 0's term, +0 where lane 0 is elsewhere (the
+        // console masks it to +0 before the sum): `first_of(x, zero, 1)`.
+        assert_eq!(first_here(here, 0, 1).map_or(0.0, |from| terms[from]), term(0), "lanes {here:#x}");
         for lane in (0..64).filter(|&l| here >> l & 1 != 0) {
             assert_eq!(
                 sum[lane].to_bits(),
@@ -257,3 +278,30 @@ fn a_16_bit_wave_sum_where_not_every_lane_runs_translates_on_a_64_lane_host() {
         "{bounded:?}"
     );
 }
+
+/// The masked sum's DXIL carries `first_of`'s run masks (`u32::MAX >> (32 - n)` for the runs
+/// of 2, 4 and 8 lanes), so a lowering that looked for a lane here past its partner's run
+/// does not pass (the other tests pass with every run mask all ones). The plain sum needs
+/// none. (The partner masks, `!(2^step - 1)`, are constants the DXIL holds anyway.)
+#[test]
+fn a_16_bit_wave_sum_where_not_every_lane_runs_masks_each_run() {
+    let mut bounded = vec![
+        vop1(0x01, 7, 256),
+        BOUND,
+        s_cbranch_execz(TITLE_HALF_SUM.len() as u32 + 1),
+    ];
+    bounded.extend_from_slice(&TITLE_HALF_SUM);
+    bounded.push(vop1(0x01, 1, 7)); // v_mov_b32 v1, s7
+    let bounded = int_constants(&translated(&bounded).expect("behind the bound check").dxil);
+    for mask in [3, 15, 255] {
+        assert!(bounded.contains(&mask), "{mask:#x} missing from {bounded:?}");
+    }
+    let mut every = vec![vop1(0x01, 7, 256)];
+    every.extend_from_slice(&TITLE_HALF_SUM);
+    every.push(vop1(0x01, 1, 7));
+    let every = int_constants(&translated(&every).expect("every lane runs").dxil);
+    for mask in [3, 15, 255] {
+        assert!(!every.contains(&mask), "{mask:#x} in the plain sum: {every:?}");
+    }
+}
+

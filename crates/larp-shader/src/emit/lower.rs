@@ -16836,7 +16836,7 @@ pub(super) mod int_image_load_tests {
     }
 
     /// Visit the unabbreviated LLVM 3.7 records produced by emit::bitcode::Module.
-    pub(super) fn dxil_records(dxil: &[u8], mut visit: impl FnMut(u64, u64, &[u64])) {
+    pub(in crate::emit) fn dxil_records(dxil: &[u8], mut visit: impl FnMut(u64, u64, &[u64])) {
         // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
         let start = dxil
             .windows(4)
