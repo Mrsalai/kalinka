@@ -44,34 +44,32 @@ not use Steamworks, Steam Input, or a running Steam client.
 
 ## Configuration
 
-Set these variables before starting VODKA:
+The launcher stores the Steam Controller profile in `steam-controller.ini`
+beside `vodka.exe`. The game process reads it at startup; restart the game
+after changing settings.
 
-- Gyro-to-camera mapping is enabled by default when the controller exposes an SDL gyro sensor. Set `LARP_STEAM_GYRO=0` to disable it; `1`, `on`, `true` or `yes` explicitly enable it.
-- Gyro sensitivity defaults to `1.5`. `LARP_STEAM_GYRO_SENSITIVITY` can override the multiplier (accepted range greater than 0 and up to 20).
+- Left trackpad: optional virtual left stick, four-way D-pad, or disabled.
+- Right trackpad: camera stick with sensitivity from 0.1 to 10, or disabled.
+- Four rear paddles: each can be assigned independently to an XInput-compatible
+  gamepad button, or set to Unassigned.
+- Gyroscope: camera input can be enabled or disabled, with sensitivity from
+  0.1 to 10. When supported, grip touch gates gyro camera input.
+- Trackpad haptics: enables or disables the short independent tactile pulse
+  sent when either trackpad is pressed.
 
-Trackpads take precedence over the corresponding physical stick while touched.
-The right trackpad takes precedence over gyro camera input.
-
+The right trackpad takes precedence over gyro camera input while touched.
+The legacy environment variables `LARP_STEAM_GYRO` and
+`LARP_STEAM_GYRO_SENSITIVITY` can still override the gyro settings for a
+process.
 
 ## Launcher configuration
 
-Open **Settings → Steam Controller** in the launcher. The page has a vector
-controller diagram with selectable front and rear controls. Each physical
-button, D-pad direction, trackpad click and rear paddle can be assigned to an
-XInput-compatible virtual button, or set to `None`. This is a physical-controller-to-gamepad mapping; keyboard and
-mouse key bindings remain in **Settings → Controls**.
-
-The page also configures:
-
-- Left and right trackpads as virtual sticks, or disabled (the corresponding
-  physical thumbstick is then used instead).
-- Gyroscope camera input, sensitivity (0.1–10), and horizontal/vertical
-  inversion.
-
-The launcher saves this profile as `steam-controller.ini` beside `vodka.exe`. SDL reads it at process start, so close and relaunch the
-game after changing the profile. Environment variables `LARP_STEAM_GYRO` and
-`LARP_STEAM_GYRO_SENSITIVITY` still override the corresponding gyro
-settings for that process.
+Open **Settings → Steam Controller**. The simplified page contains only the
+front trackpad modes, rear paddle assignments, gyro camera settings, the
+trackpad haptics toggle, and the verified SDL3 runtime installer. Ordinary
+front buttons and unrelated controller remapping are intentionally not
+exposed in this editor; keyboard and mouse bindings remain in
+**Settings → Controls**.
 
 ### Install SDL3 from the launcher
 
