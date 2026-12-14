@@ -2723,6 +2723,23 @@ fn repeated_draw_requests_skip_only_an_already_requested_entry() {
     assert!(queue.pop(0).is_none());
 }
 
+#[test]
+fn repeated_requests_and_completed_failures_do_not_requeue_work() {
+    let p = Arc::new(Pending::new(Vec::new(), None));
+    p.asked.store(1, Ordering::Relaxed);
+    p.queue_state.store(REQUESTED, Ordering::Relaxed);
+    start(&p, REQUESTED);
+    assert_eq!(p.queue_state.load(Ordering::Relaxed), REQUESTED);
+    // Simulate the worker claiming before a draw tries to bump the entry.
+    assert!(claim(&p));
+    bump(&p);
+    assert!(!claim(&p));
+    assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+    assert!(p.made.set(None).is_ok());
+    assert!(ready(&p).is_none());
+    assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+}
+
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
