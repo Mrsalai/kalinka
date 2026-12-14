@@ -2,7 +2,21 @@
 
 VODKA uses NVIDIA NGX directly for Frame Warp. It looks for the optional `nvngx_latewarp.dll` at startup. The Streamline Latewarp bridge is unnecessary. These changes include no runtime binaries or downloader.
 
-The camera controls, mirrored margins and field experiment adapt [tomk134's fw4 patch](https://github.com/tomk134/vodka-fw/tree/02792df2492a711c77b4903384f251dcb30741f6) for VODKA's presentation path. Frame Warp stays off by default. In an isolated test profile, select `frame_warp = on` in `settings.ini`. Set environment overrides before starting the process. Remove them and restart to restore defaults.
+The camera controls, mirrored margins and field experiment adapt [tomk134's fw4 patch](https://github.com/tomk134/vodka-fw/tree/02792df2492a711c77b4903384f251dcb30741f6) for VODKA's presentation path.
+
+## Enable NVIDIA Reflex 2 Frame Warp
+
+Frame Warp defaults to off. The launcher, F10 menu and generated settings file omit this experimental option, so you need to add the key yourself.
+
+1. In the Windows launcher, find **Settings → Game & Paths → Data Directory**. Close the game and open `settings.ini` in that directory.
+2. In your test profile, add `frame_warp = on` under `[picture]`. If the key already exists, edit that line. Leave frame generation off for the first test.
+3. Start the game. Look for `frame warp: mode changed` with `Reflex 2` in the log to confirm the setting was read. A separate `frame warp (Reflex 2): NGX feature 15 created` message confirms feature creation. If the DLL is missing, VODKA checks the `dlss/` and `streamline/` folders beside `vodka.exe` as well as the folder specified by `LARP_LATEWARP_PATH`.
+
+To turn Frame Warp off, remove the line or set `frame_warp = off` and restart the game.
+
+## Optional tuning
+
+Set environment overrides before starting the process. Remove them and restart to restore the tuning defaults.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
