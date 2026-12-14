@@ -199,6 +199,11 @@ grep -Fxq 'C:\native\dlss' "$RECORD.paths"
 grep -Fxq "Z:${scratch//\//\\}\\my keys.ini" "$RECORD.paths"
 grep -Fq '/run/media/deck/External Drive/fsr' "$RECORD.env"
 
+LARP_DLSS_PATH='/media/DLSS models' LARP_STREAMLINE_DIR='/media/Streamline plugins' \
+    bash "$run" --print-env --config > "$scratch/preview"
+grep -Fxq 'LARP_DLSS_PATH=Z:\media\DLSS models' "$scratch/preview"
+grep -Fxq 'LARP_STREAMLINE_DIR=Z:\media\Streamline plugins' "$scratch/preview"
+
 # Also exercise a Linux source checkout with a custom Cargo target directory.
 touch "$package/.larp-root"
 ln -s "$package" "$scratch/checkout"
