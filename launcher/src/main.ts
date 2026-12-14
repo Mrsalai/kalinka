@@ -135,6 +135,7 @@ const TITLE_CASE: Values = {
 
 const DEFAULT_STEAM_CONTROLLER_CONFIG: SteamControllerConfig = {
   gyroEnabled: true,
+  gyroActivation: 'always',
   gyroSensitivity: 1.5,
   gyroInvertX: false,
   gyroInvertY: false,
@@ -2608,6 +2609,11 @@ function renderSteamControllerTab(): string {
         <div class="steam-motion-head"><div><h3 class="card-title">${tx('Gyroscope camera')}</h3><p class="card-subtitle">${tx('Use gyro movement to control the camera. Applies at next game launch.')}</p></div>
           ${toggle('gyroEnabled',profile.gyroEnabled,'Enabled')}
         </div>
+        <div class="steam-field">
+          <label class="setting-label" for="steam-gyro-activation">${tx('Gyro activation')}</label>
+          <select id="steam-gyro-activation" class="select-native" data-steam-field="gyroActivation" ${noPath ? 'disabled' : ''}>${trackpadOptions(profile.gyroActivation,[['always','Always active'],['touch','Only while touching']])}</select>
+          <p class="setting-desc">${tx('In touch mode, gyro camera control is active while either trackpad or the right stick is touched.')}</p>
+        </div>
         ${slider('steam-gyro-sensitivity','gyroSensitivity',profile.gyroSensitivity,'Gyroscope sensitivity')}
       </section>
       <section class="steam-motion-card">
@@ -4836,6 +4842,7 @@ function wireEvents(): void {
         ? target.checked
         : target.value
       if (field === 'gyroEnabled') steamConfig.gyroEnabled = Boolean(value)
+      else if (field === 'gyroActivation') steamConfig.gyroActivation = value === 'touch' ? 'touch' : 'always'
       else if (field === 'hapticsEnabled') steamConfig.hapticsEnabled = Boolean(value)
       else if (field === 'leftTrackpadMode') steamConfig.leftTrackpadMode = value === 'dpad' ? 'dpad' : value === 'off' ? 'off' : 'stick'
       else if (field === 'rightTrackpadMode') steamConfig.rightTrackpadMode = value === 'off' ? 'off' : 'camera'
