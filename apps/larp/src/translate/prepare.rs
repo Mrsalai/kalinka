@@ -427,6 +427,15 @@ fn preparation_device<H>(
 }
 
 pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usize>) -> Result<()> {
+    // `LARP_HOST=vulkan`: the Vulkan host's SPIR-V translations are warmed (its
+    // own cache entries); the pipeline checks here are D3D12's, and the Vulkan
+    // host's engine compiles and keeps its pipelines itself at run time.
+    let mode = if d3d12x::vulkan_host() && mode != PrepareMode::Fast {
+        println!("prepare      LARP_HOST=vulkan: SPIR-V translations only (pipeline checks are D3D12's)");
+        PrepareMode::Fast
+    } else {
+        mode
+    };
     let failures_before = larp_gpu::shader_cache::store_failures();
     let pipelines = mode != PrepareMode::Fast;
     let paths = crate::default_paths(paths)?;

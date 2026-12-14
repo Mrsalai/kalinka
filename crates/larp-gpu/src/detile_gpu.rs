@@ -163,7 +163,12 @@ fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
 /// here is an internal FXC `cs_5_1` helper, not a title pipeline).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::enabled_by_default("LARP_GPU_DETILE"))
+    // Its pass is DXBC, with no SPIR-V build: on the Vulkan host textures
+    // are detiled on the CPU, as with `LARP_GPU_DETILE=0`.
+    *ON.get_or_init(|| {
+        crate::enabled_by_default("LARP_GPU_DETILE")
+            && crate::host::off_on_vulkan("GPU detile (LARP_GPU_DETILE; the CPU detiles)").is_none()
+    })
 }
 
 /// The source upload and scratch output must live until the mip send finishes.

@@ -205,6 +205,10 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
 /// XeSS is not used. Calling again returns the first answer.
 pub fn prepare() -> Result<String, String> {
     static ANSWER: OnceLock<Result<String, String>> = OnceLock::new();
+    // Intel's runtime here is its D3D12 one: off on the Vulkan host.
+    if let Some(why) = crate::host::off_on_vulkan("XeSS") {
+        return Err(why);
+    }
     // (asked before the host device is made: not answered for good, as
     // the next ask may come once it is)
     if ANSWER.get().is_none() && crate::host::host().is_none() {

@@ -170,6 +170,30 @@ struct Checks<'a> {
     stubs: VertexStubs,
 }
 
+/// With `--spirv`: SPIR-V for the Vulkan host in place of DXIL, and the
+/// Vulkan SDK's `spirv-val` where `--validate` asks for it.
+static SPIRV: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// The SDK's `spirv-val`: in the SDK `VULKAN_SDK` names, else the newest
+/// under `C:\VulkanSDK`.
+fn spirv_val() -> Result<PathBuf> {
+    let sdk = std::env::var_os("VULKAN_SDK").map(PathBuf::from).or_else(|| {
+        std::fs::read_dir(r"C:\VulkanSDK").ok()?.filter_map(Result::ok).map(|e| e.path()).max()
+    });
+    let exe = sdk.map(|d| d.join("Bin").join("spirv-val.exe")).filter(|p| p.is_file());
+    exe.ok_or_else(|| anyhow::anyhow!("no spirv-val (set VULKAN_SDK to the Vulkan SDK's folder)"))
+}
+
+/// What a translation is written as: SPIR-V with `--spirv` (for a host whose
+/// subgroups are at most `LARP_HOST_MAX_WAVE` lanes, 64 unset), else DXIL.
+fn target() -> emit::Target {
+    if SPIRV.get().is_none() {
+        return emit::Target::Dxil;
+    }
+    let max_subgroup = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64);
+    emit::Target::Spirv(emit::SpirvOptions { max_subgroup, ..Default::default() })
+}
+
 #[derive(Default)]
 struct VertexStubs(VecDeque<(Box<[u8]>, emit::HostShader)>);
 
@@ -213,6 +237,28 @@ fn check_pipeline(
 }
 
 pub fn run(
+    paths: Vec<PathBuf>,
+    validate: bool,
+    pipelines: bool,
+    list: bool,
+    jobs: Option<usize>,
+    spirv: bool,
+) -> Result<()> {
+    if spirv {
+        // The pipelines this command makes are D3D12's (`--pipelines`), and
+        // DXIL's validator (`--validate`) is replaced by spirv-val.
+        anyhow::ensure!(!pipelines, "--pipelines makes D3D12 pipelines of DXIL; not with --spirv");
+        let val = if validate { Some(spirv_val()?) } else { None };
+        if let Some(v) = &val {
+            println!("validator    {}", v.display());
+        }
+        let _ = SPIRV.set(val);
+        return run_inner(paths, false, false, list, jobs);
+    }
+    run_inner(paths, validate, pipelines, list, jobs)
+}
+
+fn run_inner(
     paths: Vec<PathBuf>,
     validate: bool,
     pipelines: bool,
@@ -520,7 +566,7 @@ fn translate_program(
             if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
-                match emit::emit(container, p, &program, &s, &i, &r) {
+                match emit::emit_for(&target(), container, p, &program, &s, &i, &r) {
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;
@@ -548,7 +594,10 @@ fn translate_program(
                         }
                         // As the layer does, our own code in place of
                         // the translation's; the checks below are then of it.
+                        // (Not with --spirv: a replacement is DXIL, which the
+                        // Vulkan host does not apply either.)
                         let replaced = shader_replace::stage_name(shader.stage)
+                            .filter(|_| SPIRV.get().is_none())
                             .and_then(|stage| shader_replace::apply(hash, stage, &mut shader));
                         if let Some(file) = replaced {
                             t.replaced += 1;
@@ -574,7 +623,10 @@ fn translate_program(
             t.fail(reason, || format!("{} {:?}", example(), p.stage));
         }
     }
-    if !emitted && let Some(stage) = shader_replace::stage_name(p.stage) {
+    if !emitted
+        && SPIRV.get().is_none()
+        && let Some(stage) = shader_replace::stage_name(p.stage)
+    {
         // As the layer does: a replacement with an interface of its own made from the layout.
         let replaced = shader_replace::without_translation(hash, stage, p).and_then(|mut shader| {
             shader_replace::apply(hash, stage, &mut shader).map(|file| (shader, file))
@@ -628,10 +680,15 @@ fn check(
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
+        // (`.spv` with --spirv)
+        let ext = if shader.spirv().is_some() { "spv" } else { "dxil" };
         let _ = std::fs::write(
-            format!("{dir}/{}.dxil", &name[name.len().saturating_sub(100)..]),
+            format!("{dir}/{}.{ext}", &name[name.len().saturating_sub(100)..]),
             &shader.dxil,
         );
+    }
+    if let Some(words) = shader.spirv() {
+        return check_spirv(&words, shader.stage, t, label);
     }
     if let Some(device) = checks.host
         && !larp_gpu::pipeline::left_out_on_amd(hash)
@@ -682,6 +739,49 @@ fn check(
             }
             t.fail(format!("validator: {first}"), label);
         }
+    }
+}
+
+/// Checks a SPIR-V module with spirv-val, where `--validate` asks for it:
+/// the module goes to a file under the temporary directory and back out.
+fn check_spirv(words: &[u32], stage: HwStage, t: &mut Tally, label: impl Fn() -> String) {
+    let Some(Some(val)) = SPIRV.get() else { return };
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let dir = std::env::temp_dir().join("larp-spirv");
+    let _ = std::fs::create_dir_all(&dir);
+    // (one file per check: two threads may check the same module at once)
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let file = dir.join(format!("{}-{n}.spv", &blake3::hash(&bytes).to_hex()[..16]));
+    if std::fs::write(&file, &bytes).is_err() {
+        return t.fail("spirv-val: no temporary file".into(), &label);
+    }
+    let out = std::process::Command::new(val).args(["--target-env", "vulkan1.3"]).arg(&file).output();
+    match out {
+        Ok(o) if o.status.success() => {
+            *counter(t, stage, 2) += 1;
+            if t.list {
+                t.lines.push(format!("{}  validated (spirv-val)", label()));
+            }
+            let _ = std::fs::remove_file(&file);
+        }
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stderr).into_owned() + &String::from_utf8_lossy(&o.stdout);
+            let first = text.lines().find(|l| l.contains("error")).unwrap_or("").to_owned();
+            // (ids and names differ between modules: one reason for all)
+            let reason: String = first
+                .split(['\'', '%'])
+                .enumerate()
+                .filter(|(k, _)| k % 2 == 0)
+                .map(|(_, s)| s)
+                .collect::<Vec<_>>()
+                .join("_")
+                .chars()
+                .map(|c| if c.is_ascii_digit() { 'N' } else { c })
+                .collect();
+            t.fail(format!("spirv-val: {reason}"), || format!("{} {}", label(), file.display()));
+        }
+        Err(e) => t.fail(format!("spirv-val: {e}"), &label),
     }
 }
 

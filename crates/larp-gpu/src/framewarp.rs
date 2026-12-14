@@ -150,8 +150,16 @@ fn camera_tuning() -> &'static CameraTuning {
 }
 
 /// Selected only by the manual frame_warp entry in settings.ini.
+///
+/// Off on the Vulkan host, whatever is asked: Reflex 2 Frame Warp goes
+/// through NGX on a D3D12 device, and its passes are DXBC.
 pub fn set_mode(mode: Mode) {
     init_from_env();
+    let mode = if mode != Mode::Off && crate::host::off_on_vulkan("Frame Warp (Reflex 2)").is_some() {
+        Mode::Off
+    } else {
+        mode
+    };
     let prev = MODE.swap(mode as u8, Ordering::AcqRel);
     if prev != mode as u8 {
         GENERATION.fetch_add(1, Ordering::AcqRel);

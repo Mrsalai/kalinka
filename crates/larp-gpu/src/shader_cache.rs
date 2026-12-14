@@ -12,6 +12,14 @@
 //! atomically. An unreadable entry is translated again, and a failed
 //! write leaves the translation usable by its caller.
 //!
+//! On the Vulkan host (`crate::host::on_vulkan`) a translation is SPIR-V
+//! (`larp_shader::emit::Target::Spirv`): its entries are a converter of
+//! their own (`shader.spv`, `shader-quad-mask.spv`) with the SPIR-V options
+//! (the device's largest and smallest subgroup, the per-primitive rows) in
+//! the key ([`spirv_key`]), so a D3D12 run and a Vulkan run that share a
+//! cache folder never serve each other's entries. A D3D12 entry's key is
+//! what it was.
+//!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
@@ -21,7 +29,7 @@ use std::sync::{Once, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, CacheKey};
-use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
+use larp_shader::emit::{HostShader, SpirvOptions, StaticSampler, Strips, Target, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -304,46 +312,89 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    if let Some(options) = spirv() {
+        let key = spirv_key(&options);
+        let target = Target::Spirv(options);
+        let translate = move |c: &[u8]| larp_shader::emit::translate_for(c, &target).map_err(|e| e.to_string());
+        return translation(container, false, &key, translate);
+    }
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, false, translate)
+    translation(container, false, &[], translate)
 }
 
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
+    if let Some(options) = spirv() {
+        let key = spirv_key(&options);
+        let target = Target::Spirv(options);
+        let translate =
+            move |c: &[u8]| larp_shader::emit::translate_quad_masked_for(c, &target).map_err(|e| e.to_string());
+        return translation(container, true, &key, translate);
+    }
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, true, translate)
+    translation(container, true, &[], translate)
 }
 
-fn variant_id(quad: bool) -> &'static str {
-    if quad {
-        "shader-quad-mask.dxil"
-    } else {
-        "shader.dxil"
+/// The SPIR-V options of this run's translations: `None` on D3D12, whose
+/// translations are DXIL.
+pub(crate) fn spirv() -> Option<SpirvOptions> {
+    crate::host::on_vulkan().then(crate::host::spirv_options)
+}
+
+/// What a SPIR-V entry's key holds beyond a DXIL entry's: a tag, the
+/// largest and smallest subgroup size (upstream `8a522f00`: a device that
+/// runs both gets the 32-lane retry) and the per-primitive rows, each a
+/// word.
+fn spirv_key(options: &SpirvOptions) -> Vec<u8> {
+    let mut key = b"spirv".to_vec();
+    key.extend(options.max_subgroup.to_le_bytes());
+    key.extend(options.min_subgroup.to_le_bytes());
+    key.extend((options.per_primitive_rows.len() as u32).to_le_bytes());
+    for row in &options.per_primitive_rows {
+        key.extend(row.to_le_bytes());
+    }
+    key
+}
+
+/// The entry's converter name: the translation or its quad mask variant,
+/// for DXIL or (with a SPIR-V key, `spirv`) SPIR-V.
+fn variant_id(quad: bool, spirv: bool) -> &'static str {
+    match (quad, spirv) {
+        (true, false) => "shader-quad-mask.dxil",
+        (false, false) => "shader.dxil",
+        (true, true) => "shader-quad-mask.spv",
+        (false, true) => "shader.spv",
     }
 }
 
-fn translation_key(container: &[u8], quad: bool, strips: Strips) -> CacheKey {
+/// `extra`: what the key holds besides a DXIL entry's ([`spirv_key`]; empty
+/// for DXIL, whose key is unchanged).
+fn translation_key(container: &[u8], quad: bool, strips: Strips, extra: &[u8]) -> CacheKey {
     cache_key(
-        variant_id(quad),
+        variant_id(quad, !extra.is_empty()),
         build(),
         larp_shader::emit::host_uses_wave32(),
         larp_shader::emit::differs_by_diagnostics(container),
         &postfx_key(larp_shader::emit::rules_for(container), strips),
+        extra,
         container,
     )
 }
 
-/// Probe persistence before shedding DXIL. A miss must never translate,
-/// repair an entry or contribute to gameplay hit/miss counts.
+/// Probe persistence before shedding DXIL (SPIR-V on the Vulkan host: the
+/// code of this run's entry). A miss must never translate, repair an entry
+/// or contribute to gameplay hit/miss counts.
 pub(crate) fn cached_dxil(container: &[u8], quad: bool) -> Option<Vec<u8>> {
-    CACHE.cached_dxil(|| translation_key(container, quad, postfx_strips(container)))
+    let extra = spirv().map(|options| spirv_key(&options)).unwrap_or_default();
+    CACHE.cached_dxil(|| translation_key(container, quad, postfx_strips(container), &extra))
 }
 
 fn translation(
     container: &[u8],
     quad: bool,
+    extra: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     // Use the same strips for the key and for translation on a miss,
@@ -352,11 +403,11 @@ fn translation(
     let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
     let out = CACHE.cached(
         container,
-        || translation_key(container, quad, strips),
+        || translation_key(container, quad, strips, extra),
         translate,
     );
     if strips.any() {
-        stripped(container, variant_id(quad), strips, &out);
+        stripped(container, variant_id(quad, !extra.is_empty()), strips, &out);
     }
     out
 }
@@ -510,6 +561,7 @@ fn cache_key(
     wave32: bool,
     diagnostics: bool,
     rules: &[u8; 32],
+    extra: &[u8],
     container: &[u8],
 ) -> CacheKey {
     let _zone = larp_tracy::zone!("cache: look up");
@@ -518,6 +570,7 @@ fn cache_key(
         &[u8::from(wave32)],
         &[u8::from(diagnostics)],
         &rules[..],
+        extra,
         container,
     ]
     .concat();
@@ -840,7 +893,7 @@ mod tests {
         }
 
         fn key() -> CacheKey {
-            cache_key(variant_id(false), &[3; 32], true, false, &[7; 32], b"container")
+            cache_key(variant_id(false, false), &[3; 32], true, false, &[7; 32], &[], b"container")
         }
 
         fn failures(&self) -> u64 {
@@ -884,6 +937,40 @@ mod tests {
     }
 
     #[test]
+    fn dxil_and_spirv_translations_of_a_container_are_entries_apart() {
+        let fixture = Fixture::new("targets");
+        let cache = &fixture.cache;
+        let options = |max_subgroup, min_subgroup| SpirvOptions { max_subgroup, min_subgroup, per_primitive_rows: Vec::new() };
+        let key = |quad: bool, extra: Vec<u8>| {
+            move || cache_key(variant_id(quad, !extra.is_empty()), &[3; 32], true, false, &[7; 32], &extra, b"container")
+        };
+        let code = |bytes: &[u8]| {
+            let mut s = shader();
+            s.dxil = bytes.to_vec();
+            s
+        };
+        // A D3D12 entry's key is what it was before SPIR-V entries existed.
+        assert_eq!(key(false, Vec::new())().as_bytes(), Fixture::key().as_bytes());
+        let entries = [
+            (key(false, Vec::new()), code(b"dxil")),
+            (key(false, spirv_key(&options(64, 32))), code(b"s643")),
+            (key(false, spirv_key(&options(64, 64))), code(b"s646")),
+            (key(false, spirv_key(&options(32, 32))), code(b"s323")),
+            (key(true, spirv_key(&options(64, 32))), code(b"q643")),
+        ];
+        for (k, made) in &entries {
+            assert_eq!(cache.cached(b"container", k.clone(), |_| Ok(made.clone())).unwrap(), *made);
+        }
+        // Each again: served its own entry, whatever a translation would say;
+        // the smallest subgroup (`SpirvOptions::min_subgroup`) keys apart too.
+        for (k, made) in &entries {
+            assert_eq!(cache.cached(b"container", k.clone(), |_| panic!("expected a hit")).unwrap(), *made);
+        }
+        assert_eq!(variant_id(false, true), "shader.spv");
+        assert_eq!(variant_id(true, true), "shader-quad-mask.spv");
+    }
+
+    #[test]
     fn unopened_cache_skips_probes_and_counts_only_requested_open_failure_once() {
         let fixture = Fixture::new("unavailable");
         let blocked = fixture.root.join("blocked");
@@ -908,8 +995,8 @@ mod tests {
         assert!(!fixture.path.exists());
         assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
         assert_eq!(cache.cached_dxil(Fixture::key), Some(shader().dxil));
-        let normal = variant_id(false);
-        let quad = variant_id(true);
+        let normal = variant_id(false, false);
+        let quad = variant_id(true, false);
         let stripped = postfx_key([7; 32], Strips { dof: true, ..Strips::default() });
         for (id, wave, diagnostics, rules) in [
             (quad, true, false, [7; 32]),
@@ -918,10 +1005,10 @@ mod tests {
             (normal, true, false, [8; 32]),
             (normal, true, false, stripped),
         ] {
-            let key = || cache_key(id, &[3; 32], wave, diagnostics, &rules, b"container");
+            let key = || cache_key(id, &[3; 32], wave, diagnostics, &rules, &[], b"container");
             assert_eq!(cache.cached_dxil(key), None);
         }
-        let quad_key = || cache_key(quad, &[3; 32], true, false, &[7; 32], b"container");
+        let quad_key = || cache_key(quad, &[3; 32], true, false, &[7; 32], &[], b"container");
         let mut masked = shader();
         masked.dxil = vec![8, 9];
         let disk = cache.disk.get().unwrap();
@@ -952,7 +1039,7 @@ mod tests {
         let cache = &fixture.cache;
         // A loop barrier can require pairing even when no rule by hash applies.
         let key = |build, wave32| {
-            cache_key(variant_id(false), &[build; 32], wave32, false, &[0; 32], b"container")
+            cache_key(variant_id(false, false), &[build; 32], wave32, false, &[0; 32], &[], b"container")
         };
         let previous = || key(1, true);
         let wave64 = || key(2, false);
@@ -1005,7 +1092,7 @@ mod tests {
         let fixture = Fixture::new("swapped");
         let cache = &fixture.cache;
         let disk = cache.disk.get().unwrap();
-        let quad = || cache_key(variant_id(true), &[3; 32], true, false, &[7; 32], b"container");
+        let quad = || cache_key(variant_id(true, false), &[3; 32], true, false, &[7; 32], &[], b"container");
         let mut masked = shader();
         masked.dxil[0] ^= 1;
         let base_bytes = encode(&Fixture::key(), &shader());

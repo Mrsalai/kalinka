@@ -361,6 +361,11 @@ pub fn prepare() -> Result<String, String> {
 
 fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+    // The runtime here is the D3D12 one, handed the host's device: on the
+    // Vulkan host FSR upscaling and frame generation are off, said once.
+    if let Some(why) = crate::host::off_on_vulkan("FidelityFX (FSR upscaling and frame generation)") {
+        return Err(why);
+    }
     crate::host::host().ok_or("no host D3D12 device")?;
     let folder = std::env::var("LARP_FSR_PATH")
         .ok()
@@ -400,4 +405,36 @@ fn load() -> Result<String, String> {
     let upscaler = names(CREATE_UPSCALE);
     let framegeneration = names(CREATE_FRAMEGENERATION);
     Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+}
+
+/// Whether this run's FidelityFX setting serves the Vulkan host as well as
+/// it serves D3D12, asked before the host is chosen (`crate::host`'s default
+/// by the card): `Err` where `LARP_FSR_PATH` names the D3D12 runtime, which
+/// this build loads only on D3D12, so taking the Vulkan host would take FSR
+/// away. Unset, FSR is off on either host.
+pub(crate) fn serves_vulkan() -> Result<(), String> {
+    serves_vulkan_with(std::env::var("LARP_FSR_PATH").ok().as_deref())
+}
+
+/// [`serves_vulkan`] of `LARP_FSR_PATH`'s value.
+fn serves_vulkan_with(path: Option<&str>) -> Result<(), String> {
+    match path.map(str::trim).filter(|p| !p.is_empty()) {
+        None => Ok(()),
+        Some(folder) => Err(format!(
+            "LARP_FSR_PATH names FidelityFX's D3D12 runtime ({folder}), which has no Vulkan path in this build"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod vulkan_tests {
+    use super::serves_vulkan_with;
+
+    #[test]
+    fn fsr_set_up_for_d3d12_keeps_an_amd_card_on_d3d12() {
+        assert_eq!(serves_vulkan_with(None), Ok(()));
+        assert_eq!(serves_vulkan_with(Some("  ")), Ok(()));
+        let why = serves_vulkan_with(Some(r"C:\fsr")).unwrap_err();
+        assert!(why.contains("LARP_FSR_PATH") && why.contains("Vulkan"), "{why}");
+    }
 }

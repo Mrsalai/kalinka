@@ -193,6 +193,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ALIAS_WHOLE",
     "LARP_ALIAS_SHARE_MIN",
     "LARP_LATEWARP_PATH",
+    // The Vulkan host's validation layer and lost-device breadcrumbs
+    // (`crate::host::vk_validation_on`, `vk_breadcrumbs`) change no
+    // description. `LARP_HOST` is not here: it picks the backend and the
+    // pipeline store, so it stays in the identity (and on the Vulkan host
+    // there is no manifest, [`load`]).
+    "LARP_VK_VALIDATION",
+    "LARP_VK_BREADCRUMBS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -294,6 +301,13 @@ pub(crate) fn load() {
     let mode = parse_mode(std::env::var_os("LARP_WARM_MANIFEST").as_deref());
     if mode == Mode::Off {
         tracing::info!("pipeline warm manifest: off (LARP_WARM_MANIFEST)");
+        return;
+    }
+    if crate::host::on_vulkan() {
+        // Its names are of D3D12 blobs; the Vulkan host keeps none
+        // (`super::blobs::vulkan_keeps_its_own`): its warm-up passes over
+        // what its engine has compiled already (`larp_vk::d3d12::pso::warm_only`).
+        tracing::info!("pipeline warm manifest: off on the Vulkan host, its engine keeps compiled pipelines itself");
         return;
     }
     let Some(dir) = super::blobs::entries_dir() else {
@@ -908,7 +922,8 @@ mod tests {
 
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
+        let inputs =
+            larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS", "LARP_HOST"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
@@ -916,6 +931,11 @@ mod tests {
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
+        // The Vulkan host's diagnostics are runtime only; its choice is not.
+        for knob in ["LARP_VK_VALIDATION", "LARP_VK_BREADCRUMBS"] {
+            assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+        }
+        assert!(affects_blobs(OsStr::new("LARP_HOST")));
     }
 
     fn name(n: u8) -> [u8; 16] {

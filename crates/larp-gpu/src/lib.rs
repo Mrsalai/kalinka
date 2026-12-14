@@ -112,6 +112,8 @@ pub mod root;
 pub mod rootsize;
 mod renderopt;
 mod rt;
+/// The layer's own passes, as DXBC for D3D12 or the SPIR-V built in for the Vulkan host.
+mod shaders;
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
@@ -145,8 +147,14 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+/// Whether this run's host is Vulkan (`LARP_HOST=vulkan`, or in `larp run`
+/// the card's default): its translations are SPIR-V, its pipelines larp-vk's.
+pub fn vulkan_host() -> bool {
+    host::on_vulkan()
+}
+
 pub use host::{
-    alt_enter, ask_display_mode, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
+    alt_enter, ask_display_mode, choose_host_by_card, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
     on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
     require_gameplay_device, set_frame_threads, window_input,
 };

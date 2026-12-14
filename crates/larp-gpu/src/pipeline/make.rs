@@ -1701,6 +1701,18 @@ fn listed(drawn_only: bool) {
                 let (_, variant) = drawn_history(p.key(), drawn_keys, with_variant);
                 enqueue(p, variant);
             }
+        } else if crate::host::on_vulkan() {
+            // The compute pipelines in the list's order, then the graphics
+            // ones in key order ([`queued_in_key_order`]), once the whole
+            // list is read.
+            let (mut later, now): (Vec<_>, Vec<_>) =
+                resolved.partition(|p: &Arc<Pending>| queued_in_key_order(true, p.computes()));
+            in_key_order(&mut later);
+            for p in now.into_iter().chain(later) {
+                let variant = !target_sets.is_empty()
+                    && p.graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+                enqueue(p, variant);
+            }
         } else if with_variant.is_empty() {
             resolved.for_each(|p| enqueue(p, false));
         } else {
@@ -1732,6 +1744,26 @@ fn listed(drawn_only: bool) {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
     }
     progress();
+}
+
+/// Whether [`listed`] queues a listed pipeline only once the whole list is
+/// read, in key order ([`in_key_order`]), rather than in the list's: the
+/// graphics ones on the Vulkan host. The list is in the order the title
+/// created them, and neighbours there share shaders: on the Vulkan host a
+/// graphics pipeline is linked from driver libraries made once by key, and
+/// workers handed neighbours at once made the same library, one compiling
+/// and the others waiting for it (upstream measured 491 s with 8.5 of 12
+/// workers busy in list order, 435 s with 11.1 busy in key order; a key is
+/// a hash, so its order spreads the sharers out). Compute pipelines share
+/// no libraries and keep the list's order; on D3D12, where the driver
+/// compiles each pipeline whole, the order is as before.
+fn queued_in_key_order(vulkan: bool, computes: bool) -> bool {
+    vulkan && !computes
+}
+
+/// Sorts pipelines by key ([`queued_in_key_order`]).
+fn in_key_order(pipelines: &mut [Arc<Pending>]) {
+    pipelines.sort_by(|a, b| a.key.cmp(&b.key));
 }
 
 /// The once-only reader can still be resolving its first job when the
@@ -2703,7 +2735,11 @@ impl GlassPolicy {
 }
 
 pub(crate) fn left_out_on_amd(hash: &str) -> bool {
-    GLASS.skip(hash, larp_shader::emit::host_is_amd(), || std::env::var("LARP_AMD_GLASS_PREPASS"))
+    // The prepass hangs AMD's D3D12 compiler (amdxc64); on the Vulkan host
+    // the Vulkan driver compiles it and it is kept, as on any other card.
+    GLASS.skip(hash, larp_shader::emit::host_is_amd() && !crate::host::on_vulkan(), || {
+        std::env::var("LARP_AMD_GLASS_PREPASS")
+    })
 }
 
 /// The most pipeline workers a PC's physical memory lets compile concurrently
@@ -2787,6 +2823,16 @@ fn worker_plan(
     }
 }
 
+/// Whether AMD's default of at most 8 workers ([`worker_limits`]) holds: on
+/// an AMD card whose pipelines its D3D12 driver compiles. The crashes it is
+/// for (larp #208) are in that driver's compiler (amdxc64); on the Vulkan
+/// host the pipelines are compiled by the Vulkan driver's, which that
+/// compiler has no part in, so the count is the one every other card has.
+/// An explicit count still wins either way.
+fn amd_cap_holds(amd: bool, vulkan: bool) -> bool {
+    amd && !vulkan
+}
+
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
 fn worker_count() -> WorkerPlan {
@@ -2810,7 +2856,8 @@ fn worker_count() -> WorkerPlan {
     let recover = startup_active()
         && std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1")
         && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
-    let plan = worker_plan(logical, ram_gib, asked, larp_shader::emit::host_is_amd(), avail_phys, in_world, recover);
+    let amd_cap = amd_cap_holds(larp_shader::emit::host_is_amd(), crate::host::on_vulkan());
+    let plan = worker_plan(logical, ram_gib, asked, amd_cap, avail_phys, in_world, recover);
     tracing::info!(
         workers = plan.steady, while_held = plan.initial, logical,
         ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
@@ -4020,6 +4067,28 @@ mod tests {
             assert!(!queue.pause_for_memory(0, || panic!("last worker cannot pause")));
             assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
         }
+    }
+
+    #[test]
+    fn listed_graphics_pipelines_are_queued_by_key_on_vulkan_only() {
+        assert!(queued_in_key_order(true, false));
+        // Compute pipelines keep the list's order on either host, and D3D12
+        // queues every pipeline in the list's order.
+        assert!(!queued_in_key_order(true, true));
+        assert!(!queued_in_key_order(false, false));
+        assert!(!queued_in_key_order(false, true));
+    }
+
+    #[test]
+    fn amds_cap_of_eight_workers_holds_only_where_its_d3d12_compiler_runs() {
+        assert!(amd_cap_holds(true, false), "AMD on D3D12");
+        assert!(!amd_cap_holds(true, true), "AMD on the Vulkan host");
+        assert!(!amd_cap_holds(false, false), "another vendor's card");
+        assert!(!amd_cap_holds(false, true));
+        // The cap applies through worker_limits only where it holds; a count asked for wins.
+        assert_eq!(worker_limits(32, Some(64), None, amd_cap_holds(true, false)).0.min(8), worker_limits(32, Some(64), None, true).0);
+        assert!(worker_limits(32, Some(64), None, true).0 <= 8);
+        assert_eq!(worker_limits(32, Some(64), Some(12), true), (12, 12));
     }
 
     #[test]

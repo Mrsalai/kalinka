@@ -236,6 +236,9 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
+/// Programs with a replacement that the Vulkan host ran as translated
+/// ([`apply`]): a replacement is DXIL, which a Vulkan host cannot take.
+static NOT_ON_VULKAN: AtomicU64 = AtomicU64::new(0);
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
 static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
@@ -267,8 +270,49 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 /// Reads the folder, once. Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
+///
+/// On the Vulkan host no replacement is applied (they are DXIL, [`apply`]),
+/// so a run there needs no folder: the files are still read where there is
+/// one, to name the programs that run as translated.
 pub fn open() -> Result<(), String> {
-    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
+    FOLDER
+        .get_or_init(|| {
+            let read = folder().and_then(|dir| read(&dir));
+            if !crate::host::on_vulkan() {
+                return read;
+            }
+            let files = read.unwrap_or_else(|_| Replacements { files: HashMap::new(), shadow_od: OnceLock::new() });
+            tracing::warn!(
+                files = files.files.len(),
+                "shader replacements: none applied on the Vulkan host (they are DXIL), those programs run as translated"
+            );
+            Ok(files)
+        })
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)
+}
+
+/// Whether this run's replacements serve the Vulkan host, asked before the
+/// host is chosen (`crate::host`'s default by the card): yes with a folder
+/// that holds SPIR-V ones (`<hash>.<stage>.spv`). A folder of DXIL alone (an
+/// install made for D3D12, as this build's own) says so by name: on the
+/// Vulkan host none of its replacements would apply, so an AMD card that
+/// names no host stays on D3D12 and keeps them.
+pub(crate) fn serves_vulkan() -> Result<(), String> {
+    has_spirv(&folder()?)
+}
+
+/// [`serves_vulkan`] of the folder `dir`: `Ok` when a file of it is a
+/// SPIR-V replacement (`<hash>.<stage>.spv`).
+fn has_spirv(dir: &Path) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
+    if entries.flatten().any(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("spv"))) {
+        Ok(())
+    } else {
+        Err(format!("{} holds no SPIR-V replacement shaders (.spv)", dir.display()))
+    }
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -796,6 +840,11 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
+    if crate::host::on_vulkan() {
+        NOT_ON_VULKAN.fetch_add(1, Relaxed);
+        tracing::info!(hash, stage, "shader replacement: not applied on the Vulkan host (it is DXIL), the translation runs");
+        return None;
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -880,6 +929,15 @@ pub fn untranslated(hash: &str, stage: &str) {
     let Some(file) = file(hash, stage) else {
         return;
     };
+    if crate::host::on_vulkan() {
+        UNTRANSLATED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            "shader replacement not used on the Vulkan host (it is DXIL), and the program does not translate"
+        );
+        return;
+    }
     if file.interface.is_some() {
         // Its interface from the layout was refused: said there.
         return;
@@ -910,6 +968,10 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// dwords are not where the layout says), as is a layout parameter of another
 /// kind.
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
+    // A replacement is DXIL, which the Vulkan host cannot take ([`untranslated`] says so).
+    if crate::host::on_vulkan() {
+        return None;
+    }
     let file = file(hash, stage)?;
     let f = file.interface.as_ref()?;
     let refuse = |why: String| {
@@ -1021,15 +1083,37 @@ pub fn counts() -> [u64; 3] {
 pub(crate) fn report() {
     let [replaced, refused, untranslated] = counts();
     let without_translation = WITHOUT.load(Relaxed);
+    let not_on_vulkan = NOT_ON_VULKAN.load(Relaxed);
     tracing::debug!(
         replaced,
         without_translation,
         refused,
         untranslated,
+        not_on_vulkan,
         "shader replacements since the start: programs replaced, of which without a translation (an interface \
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(test)]
+mod vulkan_folder_tests {
+    use super::has_spirv;
+
+    #[test]
+    fn a_folder_of_dxil_alone_does_not_serve_the_vulkan_host() {
+        let dir = std::env::temp_dir().join(format!("vodka-replace-serves-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0123456789abcdef.pixel.dxil"), b"x").unwrap();
+        let dxil_only = has_spirv(&dir);
+        std::fs::write(dir.join("0123456789abcdef.pixel.spv"), b"x").unwrap();
+        let with_spirv = has_spirv(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let why = dxil_only.unwrap_err();
+        assert!(why.contains("no SPIR-V replacement"), "{why}");
+        assert_eq!(with_spirv, Ok(()));
+        assert!(has_spirv(&dir).is_err(), "a folder that cannot be read serves nothing");
+    }
 }
 
 #[cfg(test)]

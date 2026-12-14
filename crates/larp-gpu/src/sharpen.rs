@@ -505,6 +505,10 @@ impl Pass {
         tile_opt_in: bool,
     ) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
+        // DXBC only (it follows DLSS, which is off there too).
+        if let Some(why) = crate::host::off_on_vulkan("DLSS sharpening (RCAS/CAS)") {
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_NOTIMPL, why));
+        }
         let code = crate::host::compile(&source(mode, hdr, tile_opt_in), s!("main"), s!("cs_5_1"))?;
         let pipeline = self.pipeline_from_code(device, &code)?;
         #[cfg(feature = "replay")]

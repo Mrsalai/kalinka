@@ -419,6 +419,10 @@ mod tests {
         fn larp_d3d12ma_fail_growths(count: i32);
     }
 
+    /// Held by the tests that place through the shim: its injected failures
+    /// (`larp_d3d12ma_fail_growths`) count for the whole process.
+    pub(super) static SHIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The shim's counts of its heaps grow a map and a list, which throw where
     /// memory is short: the shim answers a failure and gives the allocator's
     /// piece back, and nothing is thrown across to Rust (which would end the
@@ -426,6 +430,7 @@ mod tests {
     /// (LarpCity PR #5691.)
     #[test]
     fn a_failed_growth_of_the_shims_counts_is_an_answer_and_gives_the_piece_back() {
+        let _shim = SHIM.lock().unwrap_or_else(|e| e.into_inner());
         use windows::Win32::Foundation::E_OUTOFMEMORY;
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Direct3D12::*;
@@ -535,5 +540,110 @@ mod tests {
         assert_eq!(select_block_size(Some("auto"), None), BLOCK);
         assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
         assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
+    }
+}
+
+/// D3D12 Memory Allocator calls the device it is given through COM
+/// (`d3d12ma/`): on the Vulkan host that device is `larp_vk`'s, and every
+/// method the allocator and the shim call must be one it implements,
+/// including this fork's placing with the info cache and narrow search and
+/// the compaction worker's steps (where a texture lies, its move), which
+/// must answer as they do on the system's D3D12 device of the same adapter.
+#[cfg(test)]
+mod vulkan_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    /// On `device`: three textures placed, where the second lies, and its move
+    /// (with every texture in one heap, there is no denser heap to move it to).
+    fn placed_and_moved(device: &ID3D12Device) -> (Vec<bool>, bool, i32) {
+        const BLOCK: u64 = 64 << 20;
+        // SAFETY: plain queries and object creation on live objects; the
+        // out pointers are ours, and every reference given is released.
+        unsafe {
+            let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .unwrap()
+                .EnumAdapterByLuid(device.GetAdapterLuid())
+                .expect("DXGI names the device's adapter by its LUID");
+            let mut heaps = std::ptr::null_mut();
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK, INFO_CACHE | NARROW_SEARCH, &mut heaps)
+                .ok()
+                .unwrap();
+            let mut kept = Vec::new();
+            let mut placed = Vec::new();
+            for (width, flags) in [
+                (64, D3D12_RESOURCE_FLAG_NONE),
+                (1024, D3D12_RESOURCE_FLAG_NONE),
+                (512, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            ] {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: width,
+                    Height: width as u32,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let mut texture = std::ptr::null_mut();
+                let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+                let made = larp_d3d12ma_texture(
+                    heaps,
+                    device.as_raw(),
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON.0,
+                    1,
+                    &mut texture,
+                    &mut bytes,
+                    &mut how,
+                    &mut saved,
+                );
+                made.ok().unwrap_or_else(|e| panic!("a {width}x{width} texture: {e}"));
+                placed.push(!texture.is_null() && bytes > 0);
+                kept.push(ID3D12Resource::from_raw(texture));
+            }
+            let (mut heap, mut taken, mut size) = (0u64, 0u64, 0u64);
+            larp_d3d12ma_where(heaps, kept[1].as_raw(), &mut heap, &mut taken, &mut size);
+            let mut moved = std::ptr::null_mut();
+            let mut bytes = 0u64;
+            let relocated = larp_d3d12ma_relocate(
+                heaps,
+                device.as_raw(),
+                kept[1].as_raw(),
+                D3D12_RESOURCE_STATE_COMMON.0,
+                &mut moved,
+                &mut bytes,
+            );
+            if !moved.is_null() {
+                drop(ID3D12Resource::from_raw(moved));
+            }
+            let (mut all, mut taken_all) = (0u64, 0u64);
+            larp_d3d12ma_bytes(heaps, &mut all, &mut taken_all);
+            assert!(all >= BLOCK && taken_all > 0, "the pools made a heap: {all} bytes, {taken_all} taken");
+            drop(kept);
+            (placed, heap != 0 && size > 0, relocated.0)
+        }
+    }
+
+    #[test]
+    fn the_allocator_places_and_moves_textures_on_the_vulkan_host_device_as_on_d3d12() {
+        let _shim = super::tests::SHIM.lock().unwrap_or_else(|e| e.into_inner());
+        // The system's D3D12 and the Vulkan host on the same adapter, one at a
+        // time, by the passes' harness (a host it cannot make is skipped, said).
+        use crate::shaders::tests::d3d12_common::{Host, run};
+        let results = run(|_, device| placed_and_moved(device));
+        let vulkan = results.iter().find(|(host, _)| *host == Host::Vulkan).map(|(_, r)| r.clone());
+        let Some(vulkan) = vulkan else {
+            eprintln!("skipped: no Vulkan host device");
+            return;
+        };
+        assert_eq!(vulkan.0, [true, true, true], "every texture placed on the Vulkan host");
+        assert!(vulkan.1, "the compaction worker finds where a texture lies on the Vulkan host");
+        for (host, r) in &results {
+            assert_eq!(*r, vulkan, "{host:?} and the Vulkan host answer alike");
+        }
     }
 }

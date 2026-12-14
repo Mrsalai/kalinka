@@ -21,6 +21,10 @@ pub fn run(
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // Before anything asks which host this run is on: with none named
+    // (`LARP_HOST`), it is the one the card runs best on (Vulkan on an AMD
+    // card on Windows that is ready for it, D3D12 on NVIDIA and every other).
+    larp_hle::modules::d3d12x::choose_host_by_card();
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;

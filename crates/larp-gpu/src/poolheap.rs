@@ -1205,8 +1205,11 @@ fn alias_tiled() -> bool {
             .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
         if !on {
             tracing::info!("alias pool: tiled layout disabled (LARP_ALIAS_TILED=0); using placed heaps");
+            return false;
         }
-        on
+        // The Vulkan host does not lay out reserved resources' tiles
+        // (`GetResourceTiling`): placed heaps there, as with `LARP_ALIAS_TILED=0`.
+        crate::host::off_on_vulkan("alias pool tiled layout (LARP_ALIAS_TILED; placed heaps)").is_none()
     })
 }
 

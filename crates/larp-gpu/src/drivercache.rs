@@ -93,6 +93,11 @@ fn is_driver_cache(path: &str) -> bool {
 pub(crate) fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
+        // It trims the NVIDIA D3D12 driver's shader cache (`DXCache`); the
+        // Vulkan host's pipelines are its engine's and the Vulkan driver's.
+        if crate::host::off_on_vulkan("NVIDIA DXCache trimmer (LARP_DRIVER_CACHE_TRIM)").is_some() {
+            return;
+        }
         let value = std::env::var("LARP_DRIVER_CACHE_TRIM").ok();
         let Some(schedule) = Schedule::parse(value.as_deref()) else {
             return;

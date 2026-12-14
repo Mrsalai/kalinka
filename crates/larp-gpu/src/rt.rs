@@ -266,8 +266,8 @@ fn make_ready() -> Option<Ready> {
         return None;
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
-    let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
-    let positions = pass(&host.device, "quantised positions", POSITIONS, &POSITIONS_ROOT)?;
+    let decode = pass(&host.device, "packed indices", ("rt_decode", DECODE), &DECODE_ROOT)?;
+    let positions = pass(&host.device, "quantised positions", ("rt_positions", POSITIONS), &POSITIONS_ROOT)?;
     let size = pool_bytes();
     let Some(copies) = make_copies(&host.device, size) else {
         tracing::warn!(
@@ -309,9 +309,9 @@ fn make_ready() -> Option<Ready> {
 /// triangles need of it, and its offsets stay where they are. Where one cannot be made it is
 /// made whole.
 fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
-    let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
-    let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
-    let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
+    let triangles = pass(device, "triangle positions", ("rt_triangles", TRIANGLES), &TRIANGLES_ROOT)?;
+    let copy = pass(device, "copies of positions", ("rt_copy", COPY), &COPY_ROOT)?;
+    let instances = pass(device, "instances with their copies", ("rt_instances", INSTANCES), &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = if off() {
         None
@@ -5338,9 +5338,9 @@ mod pre_copy_uav_targets_tests {
 // ---- our passes ----
 
 /// A compute pass of ours.
-struct Pass {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
+pub(crate) struct Pass {
+    pub(crate) root: ID3D12RootSignature,
+    pub(crate) pso: ID3D12PipelineState,
 }
 
 impl Pass {
@@ -5354,21 +5354,44 @@ impl Pass {
 }
 
 /// Root parameters: `constants` constants at b0, then root SRVs and UAVs from register 0 each.
-struct RootShape {
+pub(crate) struct RootShape {
     constants: u32,
     srvs: u32,
     uavs: u32,
 }
 
-const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
-const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
+pub(crate) const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
+pub(crate) const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
-const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
-const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
-const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
+pub(crate) const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
+pub(crate) const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
+pub(crate) const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
-/// One of our passes, `source` compiled for a root signature of `shape`.
-fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
+/// One of our passes, `source` compiled for a root signature of `shape`: on the Vulkan host the SPIR-V built in
+/// (`crate::shaders`) as `name`.
+fn pass(device: &ID3D12Device, what: &str, named: (&str, &str), shape: &RootShape) -> Option<Pass> {
+    pass_on(device, crate::host::on_vulkan(), what, named, shape)
+}
+
+/// [`pass`] on `device`, a Vulkan host's (`vulkan`) or D3D12's.
+pub(crate) fn pass_on(
+    device: &ID3D12Device,
+    vulkan: bool,
+    what: &str,
+    (name, source): (&str, &str),
+    shape: &RootShape,
+) -> Option<Pass> {
+    // On the Vulkan host the SPIR-V built in from the same source (`crate::shaders`).
+    if vulkan {
+        let code = match crate::shaders::spirv(name) {
+            Ok(code) => code,
+            Err(e) => {
+                tracing::warn!(what, error = %e, "host ray tracing: a pass of ours has no SPIR-V for the Vulkan host");
+                return None;
+            }
+        };
+        return pass_of(device, what, code, shape);
+    }
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -5397,13 +5420,19 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
         return None;
     }
     let code = code?;
+    // SAFETY: the blob's own bytes, used before it is released.
+    let bytes = unsafe { std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()) };
+    pass_of(device, what, bytes, shape)
+}
+
+/// The pass of `bytes` (DXBC, or SPIR-V on the Vulkan host) for a root signature of `shape`.
+fn pass_of(device: &ID3D12Device, what: &str, bytes: &[u8], shape: &RootShape) -> Option<Pass> {
     let mut params = vec![crate::host::root_param_constants(0, shape.constants)];
     params.extend((0..shape.srvs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, r)));
     params.extend((0..shape.uavs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, r)));
     let root = crate::host::root_signature_from_params(device, &params).ok()?;
-    // SAFETY: the blob's own bytes; the root signature outlives the call.
+    // SAFETY: the code outlives the call; so does the root signature.
     let pso = unsafe {
-        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
         device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
@@ -5435,53 +5464,7 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// block's base in indices is its record's dword 0 bit 14 << 16 | dword 1 bits 15:0. A triangle
 /// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
 /// stride bit 15).
-const DECODE: &str = r"
-cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint vertex_count; uint ib_bytes; };
-ByteAddressBuffer ib : register(t0);
-RWByteAddressBuffer outb : register(u0);
-uint u16at(uint o) {
-    uint a = bias + o;
-    uint w = ib.Load(a & ~3u);
-    return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
-}
-uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {
-    if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
-    uint tri = ib.Load(bias + first + 4u * t);
-    uint id = tri >> 21;
-    if (id >= blocks) return uint3(0u, 0u, 0u);
-    uint2 rec = ib.Load2(bias + 12u + 16u * id);
-    uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
-    uint c0 = tri & 0x7Fu;
-    uint c1 = (tri >> 7) & 0x7Fu;
-    uint c2 = (tri >> 14) & 0x7Fu;
-    if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
-    uint max_c = max(c0, max(c1, c2));
-    uint max_off = 2u * (base + max_c);
-    uint stream_bytes = ib_bytes - at;
-    if (stream_bytes < 4u || (max_off & ~3u) > stream_bytes - 4u) return uint3(0u, 0u, 0u);
-    uint3 v = uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
-    if (v.x >= vertex_count || v.y >= vertex_count || v.z >= vertex_count) {
-        return uint3(0u, 0u, 0u);
-    }
-    return v;
-}
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    uint p = id.x;
-    if (2u * p >= triangles) return;
-    uint blocks = ib.Load(bias) & 0x1FFFFu;
-    uint words = ib.Load(bias + 4u);
-    uint first = 12u + 16u * blocks;
-    if (vertex_count == 0u || first > ib_bytes || words > ((ib_bytes - first) >> 2)) {
-        outb.Store3(12u * p, uint3(0u, 0u, 0u));
-        return;
-    }
-    uint at = first + 4u * words;
-    uint3 a = corners(2u * p, first, words, blocks, at);
-    uint3 b = corners(2u * p + 1u, first, words, blocks, at);
-    outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
-}
-";
+pub(crate) const DECODE: &str = concat!(include_str!("hlsl/larp.hlsli"), include_str!("hlsl/rt_decode.hlsl"));
 
 /// Bytes of vertex format 16's header before the vertex buffer ([`POSITIONS`]).
 const HEADER: u64 = 32;
@@ -5508,30 +5491,7 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// bits 15:0 << 8 | d0 bits 7:0, c = d1 bits 31:16, as unsigned integers;
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
 /// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
-const POSITIONS: &str = r"
-cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
-ByteAddressBuffer vb : register(t0);
-RWByteAddressBuffer outb : register(u0);
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    uint v = id.x;
-    if (v >= vertices) return;
-    uint4 head = vb.Load4(bias);
-    float3 offset = asfloat(head.xyz);
-    float3 scale = asfloat(vb.Load3(bias + 16u));
-    uint2 d = vb.Load2(bias + 32u + stride * v);
-    float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
-    float3 p = q * scale + offset;
-    float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
-    uint3 u = asuint(o);
-    uint3 m = u & 0x7FFFFFFFu;
-    // Map NaN, +/-Inf, or |coord| > 1e10 (0x501502F9) to quiet NaN (DXR inactive triangle).
-    if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
-        u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
-    }
-    outb.Store3(12u * v, u);
-}
-";
+pub(crate) const POSITIONS: &str = concat!(include_str!("hlsl/larp.hlsli"), include_str!("hlsl/rt_positions.hlsl"));
 
 /// The title's instance descriptions (64 bytes, the bottom level's title address at +56) with
 /// that address replaced by its host structure's, found in the table of (title, host) pairs
@@ -5542,59 +5502,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
-const INSTANCES: &str = r"
-cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
-ByteAddressBuffer src : register(t0);
-ByteAddressBuffer table : register(t1);
-RWByteAddressBuffer outb : register(u0);
-RWByteAddressBuffer misses : register(u1);
-ByteAddressBuffer copies : register(t2);
-RWByteAddressBuffer arrayb : register(u2);
-bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    uint i = id.x;
-    if (i >= count) return;
-    uint at = bias + 64u * i;
-    uint4 d0 = src.Load4(at);
-    uint4 d1 = src.Load4(at + 16u);
-    uint4 d2 = src.Load4(at + 32u);
-    uint4 d3 = src.Load4(at + 48u);
-    // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
-    d3.y &= 0x0FFFFFFFu;
-    uint2 blas = d3.zw;
-    uint copy = 4294967295u;
-    if (blas.x != 0u || blas.y != 0u) {
-        uint lo = 0u;
-        uint hi = entries;
-        while (lo < hi) {
-            uint mid = (lo + hi) / 2u;
-            if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
-        }
-        bool found = false;
-        uint2 found_gpu = uint2(0u, 0u);
-        if (lo < entries) {
-            uint4 entry = table.Load4(16u * lo);
-            found = entry.x == blas.x && entry.y == blas.y;
-            found_gpu = entry.zw;
-        }
-        if (found) {
-            d3.zw = found_gpu;
-            copy = copies.Load(4u * lo);
-        } else {
-            d3.x &= 0x00FFFFFFu;
-            d3.zw = uint2(0u, 0u);
-            uint was;
-            misses.InterlockedAdd(0, 1u, was);
-        }
-    }
-    outb.Store4(64u * i, d0);
-    outb.Store4(64u * i + 16u, d1);
-    outb.Store4(64u * i + 32u, d2);
-    outb.Store4(64u * i + 48u, d3);
-    arrayb.Store(4u * i, copy);
-}
-";
+pub(crate) const INSTANCES: &str = concat!(include_str!("hlsl/larp.hlsli"), include_str!("hlsl/rt_instances.hlsl"));
 
 /// A bottom level's copy of its triangles' positions ([`Range`]), one geometry a dispatch,
 /// from the inputs its build reads: vertices at `vbias` bytes into t0 (stride, count, the DXGI
@@ -5605,108 +5513,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// fourth component not read. An index past the vertices reads the last vertex (a root view
 /// has no bounds). Thread 0 writes the geometry's dword of the header (and the first
 /// geometry's the count, the last's the total); the threads step by `threads`.
-const TRIANGLES: &str = r"
-cbuffer C : register(b0) {
-    uint triangles; uint first; uint geometry; uint geometries;
-    uint format; uint stride; uint vertices; uint vbias;
-    uint index_size; uint ibias; uint transform; uint tbias;
-    uint threads; uint unused0; uint unused1; uint unused2;
-};
-ByteAddressBuffer vb : register(t0);
-ByteAddressBuffer ib : register(t1);
-ByteAddressBuffer tf : register(t2);
-RWByteAddressBuffer outb : register(u0);
-uint byte_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }
-uint half_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu; }
-// Three consecutive halfwords always touch exactly two aligned dwords.
-// Keep both addresses in 32-bit byte arithmetic, as in the scalar loads.
-uint3 halves3(uint a, uint lo, uint hi) {
-    return (a & 2u) == 0u
-        ? uint3(lo & 0xFFFFu, lo >> 16u, hi & 0xFFFFu)
-        : uint3(lo >> 16u, hi & 0xFFFFu, hi >> 16u);
-}
-float unorm16(uint h) { return float(h) / 65535.0; }
-float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) / 32767.0, -1.0); }
-float unorm8(uint b) { return float(b) / 255.0; }
-float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) / 127.0, -1.0); }
-float3 vertex(uint v) {
-    uint a = vbias + stride * min(v, vertices - 1u);
-    if (format == 6u) return asfloat(vb.Load3(a));
-    if (format == 10u || format == 13u || format == 11u) {
-        uint aligned = a & ~3u;
-        uint3 h = halves3(a, vb.Load(aligned), vb.Load(aligned + 4u));
-        if (format == 10u) return f16tof32(h);
-        if (format == 13u) return float3(snorm16(h.x), snorm16(h.y), snorm16(h.z));
-        return float3(unorm16(h.x), unorm16(h.y), unorm16(h.z));
-    }
-    if (format == 34u) return float3(f16tof32(uint2(half_at(a), half_at(a + 2u))), 0.0);
-    if (format == 37u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), 0.0);
-    if (format == 35u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), 0.0);
-    if (format == 24u) {
-        uint w = vb.Load(a);
-        return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0;
-    }
-    if (format == 28u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), unorm8(byte_at(a + 2u)));
-    if (format == 31u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), snorm8(byte_at(a + 2u)));
-    if (format == 49u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), 0.0);
-    if (format == 51u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), 0.0);
-    return float3(0.0, 0.0, 0.0);
-}
-uint3 indices_of(uint k) {
-    if (index_size == 0u) return uint3(k, k + 1u, k + 2u);
-    if (index_size == 2u) {
-        uint a = ibias + 2u * k;
-        uint aligned = a & ~3u;
-        return halves3(a, ib.Load(aligned), ib.Load(aligned + 4u));
-    }
-    uint start = ibias + 4u * k;
-    return uint3(ib.Load(start), ib.Load(start + 4u), ib.Load(start + 8u));
-}
-float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
-    if (transform == 0u) return p;
-    return float3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
-}
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x == 0u) {
-        if (geometry == 0u) outb.Store(0u, geometries);
-        outb.Store(4u + 4u * geometry, first);
-        if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
-    }
-    float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
-    float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
-    float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
-    if (transform != 0u && id.x < triangles) {
-        r0 = asfloat(tf.Load4(tbias));
-        r1 = asfloat(tf.Load4(tbias + 16u));
-        r2 = asfloat(tf.Load4(tbias + 32u));
-    }
-    uint area = 4u * (geometries + 2u);
-    for (uint t = id.x; t < triangles; t += threads) {
-        uint3 idx = indices_of(3u * t);
-        float3 p0 = placed(vertex(idx.x), r0, r1, r2);
-        float3 p1 = placed(vertex(idx.y), r0, r1, r2);
-        float3 p2 = placed(vertex(idx.z), r0, r1, r2);
-        uint at = area + 36u * (first + t);
-        outb.Store3(at, asuint(p0));
-        outb.Store3(at + 12u, asuint(p1));
-        outb.Store3(at + 24u, asuint(p2));
-    }
-}
-";
+pub(crate) const TRIANGLES: &str = concat!(include_str!("hlsl/larp.hlsli"), include_str!("hlsl/rt_triangles.hlsl"));
 
 /// A range of the pool copied to another: `quads` 16-byte units from byte `source` to byte
 /// `dest` of u0, the threads stepping by `threads`.
-const COPY: &str = r"
-cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
-RWByteAddressBuffer pool : register(u0);
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    for (uint q = id.x; q < quads; q += threads) {
-        pool.Store4(dest + 16u * q, pool.Load4(source + 16u * q));
-    }
-}
-";
+pub(crate) const COPY: &str = concat!(include_str!("hlsl/larp.hlsli"), include_str!("hlsl/rt_copy.hlsl"));
 
 // ---- what the report says of the structures the committed hits' samples name ----
 
@@ -6824,9 +6635,9 @@ mod meshlet_bounds_tests {
             eprintln!("skipped: no host GPU here");
             return;
         };
-        let decode = pass(&host.device, "test decode", DECODE, &DECODE_ROOT)
+        let decode = pass(&host.device, "test decode", ("rt_decode", DECODE), &DECODE_ROOT)
             .expect("DECODE PSO");
-        let positions = pass(&host.device, "test positions", POSITIONS, &POSITIONS_ROOT)
+        let positions = pass(&host.device, "test positions", ("rt_positions", POSITIONS), &POSITIONS_ROOT)
             .expect("POSITIONS PSO");
 
         let queue_desc = D3D12_COMMAND_QUEUE_DESC {
@@ -7141,7 +6952,7 @@ mod meshlet_bounds_tests {
         // The two triangles alternate halfword alignment. Poison the unused fourth
         // component and include an out-of-range index (clamped to the last vertex).
         use super::{TRIANGLES, TRIANGLES_ROOT};
-        let triangles = pass(&host.device, "test triangle copies", TRIANGLES, &TRIANGLES_ROOT).expect("TRIANGLES PSO");
+        let triangles = pass(&host.device, "test triangle copies", ("rt_triangles", TRIANGLES), &TRIANGLES_ROOT).expect("TRIANGLES PSO");
         for (format, one) in [(10, 0x3c00u16), (11, 0xffff), (13, 0x7fff)] {
             for (vbias, ibias, index_size) in [(0, 0, 2), (2, 2, 2), (2, 4, 4), (0, 0, 0)] {
                 let mut input = [0xa5u8; 96];

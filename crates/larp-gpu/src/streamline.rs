@@ -368,6 +368,11 @@ pub fn status() -> Option<String> {
 /// Sets Streamline up for `device`: right after the host device is made,
 /// before any swap chain.
 pub(crate) fn init(device: &ID3D12Device) {
+    // Its proxies wrap a D3D12 device and DXGI's swap chain (the host makes
+    // neither on Vulkan and never calls this there; said if it ever does).
+    if crate::host::off_on_vulkan("Streamline").is_some() {
+        return;
+    }
     load_mfg_unlocker();
     load_dlss_int8();
     let found = API.get_or_init(|| load(device));

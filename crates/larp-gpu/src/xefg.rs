@@ -158,8 +158,12 @@ fn asked() -> u32 {
 }
 
 /// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
+///
+/// Never on the Vulkan host: Intel's swap chain and runtime take a D3D12
+/// device (said once, where it was asked for).
 pub(crate) fn on() -> bool {
-    asked() > 0
+    static OFF_ON_VULKAN: OnceLock<bool> = OnceLock::new();
+    asked() > 0 && !*OFF_ON_VULKAN.get_or_init(|| crate::host::off_on_vulkan("XeSS frame generation").is_some())
 }
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the

@@ -2227,15 +2227,25 @@ fn adapter_filter_rejects_software_and_accepts_both_hardware_vendors() {
 }
 
 fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
-    // Before the device: vkd3d-proton reads its options when it is made.
-    crate::pipeline::prepare_host();
-    // And PIX's capture libraries hook its making.
-    crate::pix::load();
+    // What only means something for the system's D3D12 is not done on the
+    // Vulkan host, each said once where it was asked for
+    // ([`vulkan_leaves_out`]): vkd3d-proton's options, PIX, Aftermath, the
+    // debug layer and device-removed data settings, Streamline.
+    let vulkan = on_vulkan();
+    if vulkan {
+        vulkan_leaves_out();
+    } else {
+        // Before the device: vkd3d-proton reads its options when it is made.
+        crate::pipeline::prepare_host();
+        // And PIX's capture libraries hook its making.
+        crate::pix::load();
+    }
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer under its switch, in every build: a fault that
         // shows only at a release build's frame times is looked for there.
-        let debug = std::env::var_os("LARP_D3D12_DEBUG").is_some();
+        // (Never on the Vulkan host: no D3D12 runtime is there to have it.)
+        let debug = !vulkan && std::env::var_os("LARP_D3D12_DEBUG").is_some();
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
@@ -2263,7 +2273,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         // Device-removed data (the command that faulted, the faulting
         // address), read when the device is removed. Said in the log either
         // way it goes, so a crash report shows whether it was on.
-        if dred_hw_on() {
+        if !vulkan && dred_hw_on() {
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
             match D3D12GetDebugInterface(&mut dred).map(|()| dred) {
                 Ok(Some(dred)) => {
@@ -2285,7 +2295,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
                 ),
             }
         }
-        let (device, selected, desc) = select_device(usage)?;
+        let (device, selected, desc) = if vulkan { create_vulkan_device()? } else { select_device(usage)? };
         let adapter = selected.cast::<IDXGIAdapter3>().ok();
         let nvidia = desc.VendorId == 0x10de;
         let amd = desc.VendorId == 0x1002;
@@ -2313,7 +2323,8 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             rdna2,
             "host device: selected hardware adapter"
         );
-        if nvidia {
+        // (Not on the Vulkan host: Streamline and Aftermath take a D3D12 device.)
+        if nvidia && !vulkan {
             if usage.needs_streamline(crate::xefg::on()) {
                 crate::streamline::init(&device);
             }
@@ -2334,7 +2345,15 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             .is_ok()
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
-            larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            if vulkan {
+                // Each SPIR-V translation is told the subgroup sizes itself
+                // (`SpirvOptions`, [`spirv_options`]); the process-wide
+                // setting stays the DXIL path's.
+                VK_MAX_SUBGROUP.store(o1.WaveLaneCountMax, Ordering::Relaxed);
+                VK_MIN_SUBGROUP.store(o1.WaveLaneCountMin, Ordering::Relaxed);
+            } else {
+                larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -2397,7 +2416,11 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
                 "LARP_KILLS_GO_ON: entries that are no 16-digit shader hash (nor all, nor 0); the value is read as unset unless all is in it"
             );
         }
-        tracing::info!("host device: D3D12 device made");
+        if vulkan {
+            tracing::info!("host device: Vulkan device made (larp-vk)");
+        } else {
+            tracing::info!("host device: D3D12 device made");
+        }
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
         crate::pipeline::samplers::prime(&device);
         Ok(Host {
@@ -2809,23 +2832,15 @@ const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000 | 0x2_0000 |
 /// the host turns the same float into the same 24 bits. The step divided
 /// by 65535 is another float for 512 of the 65,536 steps (none under 257),
 /// and lands in another 24-bit step for 127 of them (none under 385).
-pub(crate) const PLANE_CORNERS: &str = r#"
-float4 corner(uint i : SV_VertexID) : SV_Position {
-    return float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, 0.0, 1.0);
+///
+/// The source (`hlsl/depth_plane.hlsl`, after the header `crate::shaders` describes): the vertex shader `corner`,
+/// and the pixel shader `plane` for a twin of steps (`STEPS` 1) or of floats ([`depth_plane_pixel`]).
+pub(crate) const DEPTH_PLANE: &str = concat!(include_str!("hlsl/larp.hlsli"), include_str!("hlsl/depth_plane.hlsl"));
+
+/// The pixel shader's source for a twin of steps (`steps`) or of floats.
+pub(crate) fn depth_plane_pixel(steps: bool) -> String {
+    format!("#define STEPS {}\n{DEPTH_PLANE}", u8::from(steps))
 }
-"#;
-pub(crate) const PLANE_STEPS: &str = r#"
-Texture2DArray<uint> twin : register(t0);
-float plane(float4 p : SV_Position) : SV_Depth {
-    return float(twin.Load(int4(int2(p.xy), 0, 0))) * asfloat(0x37800080);
-}
-"#;
-pub(crate) const PLANE_FLOATS: &str = r#"
-Texture2DArray<float> twin : register(t0);
-float plane(float4 p : SV_Position) : SV_Depth {
-    return twin.Load(int4(int2(p.xy), 0, 0));
-}
-"#;
 
 /// Views of twins the pass reads, in a heap of ours used as a ring.
 /// shortcut: a view must last until its list has run; with a pass for
@@ -2885,12 +2900,22 @@ fn plane_pass() -> Option<&'static PlanePass> {
 
 /// Compiles function `entry` of `source` for `target` with the system's
 /// compiler, as the indirect-argument clamp is (`crate::indirect`).
+///
+/// DXBC, which the Vulkan host does not take: there this refuses, so a pass
+/// of ours with no SPIR-V build (`crate::shaders`) is not made and its
+/// caller goes on without it, as when its pipeline fails on D3D12.
 pub(crate) fn compile(
     source: &str,
     entry: windows::core::PCSTR,
     target: windows::core::PCSTR,
 ) -> windows::core::Result<Vec<u8>> {
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    if on_vulkan() {
+        return Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_NOTIMPL,
+            "a pass of the layer's with no SPIR-V build (DXBC only): not made on the Vulkan host",
+        ));
+    }
     use windows::Win32::Graphics::Direct3D::ID3DBlob;
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
@@ -2956,65 +2981,78 @@ impl PlanePass {
     }
 
     fn make(steps: bool, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
-        use windows::core::s;
         let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-        let vs = compile(PLANE_CORNERS, s!("corner"), s!("vs_5_1"))?;
-        let source = if steps { PLANE_STEPS } else { PLANE_FLOATS };
-        let ps = compile(source, s!("plane"), s!("ps_5_1"))?;
-        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
-            pShaderBytecode: bytes.as_ptr().cast(),
-            BytecodeLength: bytes.len(),
+        plane_pipeline(device, on_vulkan(), steps, format)
+    }
+}
+
+/// The depth plane pass's root signature and pipeline on `device` for a twin
+/// of 16-bit steps (`steps`) or of floats and the depth format `format`: from
+/// the SPIR-V built in on the Vulkan host (`vulkan`), else from DXBC compiled
+/// now (`crate::shaders::code`).
+pub(crate) fn plane_pipeline(
+    device: &ID3D12Device,
+    vulkan: bool,
+    steps: bool,
+    format: DXGI_FORMAT,
+) -> windows::core::Result<PlanePipeline> {
+    use windows::core::s;
+    let vs = crate::shaders::code(vulkan, "depth_plane_vs", || compile(DEPTH_PLANE, s!("corner"), s!("vs_5_1")))?;
+    let ps_name = if steps { "depth_plane_steps_ps" } else { "depth_plane_floats_ps" };
+    let ps = crate::shaders::code(vulkan, ps_name, || compile(&depth_plane_pixel(steps), s!("plane"), s!("ps_5_1")))?;
+    let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+        pShaderBytecode: bytes.as_ptr().cast(),
+        BytecodeLength: bytes.len(),
+    };
+    // SAFETY: `range` lives through serialization inside
+    // `root_signature_from_params`; the PSO points at live data.
+    unsafe {
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
         };
-        // SAFETY: `range` lives through serialization inside
-        // `root_signature_from_params`; the PSO points at live data.
-        unsafe {
-            let range = D3D12_DESCRIPTOR_RANGE {
-                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                NumDescriptors: 1,
-                BaseShaderRegister: 0,
-                RegisterSpace: 0,
-                OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
-            };
-            let param = D3D12_ROOT_PARAMETER {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
-                        NumDescriptorRanges: 1,
-                        pDescriptorRanges: &range,
-                    },
+        let param = D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: &range,
                 },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
-            };
-            let root = root_signature_from_params(device, &[param])?;
-            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                VS: code(&vs[..]),
-                PS: code(&ps[..]),
-                SampleMask: u32::MAX,
-                RasterizerState: D3D12_RASTERIZER_DESC {
-                    FillMode: D3D12_FILL_MODE_SOLID,
-                    CullMode: D3D12_CULL_MODE_NONE,
-                    DepthClipEnable: true.into(),
-                    ..Default::default()
-                },
-                // Every texel is written; stencil stays off.
-                DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
-                    DepthEnable: true.into(),
-                    DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
-                    DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
-                    ..Default::default()
-                },
-                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                DSVFormat: format,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let root = root_signature_from_params(device, &[param])?;
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            VS: code(&vs[..]),
+            PS: code(&ps[..]),
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                DepthClipEnable: true.into(),
                 ..Default::default()
-            };
-            let pipeline: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
-            Ok((root, pipeline))
-        }
+            },
+            // Every texel is written; stencil stays off.
+            DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                DepthEnable: true.into(),
+                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+                DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+                ..Default::default()
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            DSVFormat: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        let pipeline: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
+        Ok((root, pipeline))
     }
 }
 
@@ -3360,7 +3398,12 @@ fn aftermath_wanted() -> bool {
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        dred_hw_on() || aftermath_wanted() || std::env::var_os("LARP_NAME_OBJECTS").is_some()
+        dred_hw_on()
+            || aftermath_wanted()
+            || std::env::var_os("LARP_NAME_OBJECTS").is_some()
+            // On the Vulkan host with its breadcrumbs on: they name the
+            // pipelines and resources of a lost device's commands by these.
+            || (on_vulkan() && vk_breadcrumbs() != larp_vk::d3d12::crumbs::Level::Off)
     })
 }
 
@@ -3863,6 +3906,51 @@ pub(crate) fn card_compare_root_signature(
 
 /// [`CARD_FETCH`]'s root signature: 8 constants, the copy, the tickets'
 /// table, the slots and the compare's results.
+/// The card compare's root signature and pipeline on `device`: from the
+/// SPIR-V built in on the Vulkan host (`vulkan`), else from [`CARD_COMPARE_WIDE`]
+/// compiled now (`crate::shaders::code`).
+pub(crate) fn card_compare_pipeline(
+    device: &ID3D12Device,
+    vulkan: bool,
+) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let code = crate::shaders::code(vulkan, "card_compare", || {
+        crate::shaders::d3d_compile(CARD_COMPARE_WIDE, windows::core::s!("card compare"), "card compare")
+    })?;
+    let root = card_compare_root_signature(device)?;
+    let pso = compute_pipeline(device, &root, &code)?;
+    Ok((root, pso))
+}
+
+/// The fetch inside flights' root signature and pipeline on `device`, as
+/// [`card_compare_pipeline`] makes the compare's, from [`CARD_FETCH`].
+pub(crate) fn card_fetch_pipeline(
+    device: &ID3D12Device,
+    vulkan: bool,
+) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let code = crate::shaders::code(vulkan, "card_fetch", || {
+        crate::shaders::d3d_compile(CARD_FETCH, windows::core::s!("card fetch in flight"), "")
+    })?;
+    let root = card_fetch_root_signature(device)?;
+    let pso = compute_pipeline(device, &root, &code)?;
+    Ok((root, pso))
+}
+
+/// A compute pipeline of `code` (DXBC, or SPIR-V on the Vulkan host) on `root`.
+fn compute_pipeline(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    code: &[u8],
+) -> windows::core::Result<ID3D12PipelineState> {
+    // SAFETY: the code and root signature outlive the call.
+    unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        })
+    }
+}
+
 pub(crate) fn card_fetch_root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
     root_signature_from_params(
         device,
@@ -3971,6 +4059,8 @@ fn heap_scatter_on() -> bool {
     *ON.get_or_init(|| {
         std::env::var("LARP_HEAP_SCATTER")
             .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            // Its pass is DXBC, with no SPIR-V build: the copies feed the heap.
+            && off_on_vulkan("heap scatter pass (LARP_HEAP_SCATTER; copies feed the heap)").is_none()
     })
 }
 
@@ -4100,67 +4190,9 @@ impl HeapScatter {
 /// shortcut: the final mixing is not one-to-one, so a change in one thread's
 /// steps changes its hash before that mixing, not certainly after it.
 
-pub(crate) const CARD_COMPARE_WIDE: &str = r#"
-cbuffer Span : register(b0) {
-    uint first;
-    uint skew;
-    uint size;
-    uint pieces;
-    uint out_at;
-    uint compare;
-};
-StructuredBuffer<uint> now : register(t0);
-RWStructuredBuffer<uint> hashes : register(u0);
-RWStructuredBuffer<uint> differs : register(u1);
-groupshared uint4 part[64];
-[numthreads(64, 1, 1)]
-void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
-    uint piece = first + group.x;
-    uint lo = piece * 65536u;
-    lo = lo > skew ? lo - skew : 0u;
-    uint hi = min((piece + 1u) * 65536u - skew, size);
-    lo = lo & ~15u;
-    hi = (hi + 15u) & ~15u;
-    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) ^ ((t + 1u) * 0x9E3779B1u);
-    [loop]
-    for (uint at = lo + t * 16u; at < hi; at += 1024u) {
-        uint w = at / 4u;
-        uint4 v = uint4(now[w], now[w + 1u], now[w + 2u], now[w + 3u]);
-        h = (h ^ v) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-    }
-    // Two rounds in which every word goes into every other.
-    h = (h ^ (h >> 16)) * 0x85EBCA6Bu;
-    h += h.yzwx;
-    h = (h ^ (h >> 13)) * 0xC2B2AE35u;
-    h += h.zwxy;
-    h ^= h >> 16;
-    part[t] = h;
-    GroupMemoryBarrierWithGroupSync();
-    if (t != 0u || group.x >= pieces) return;
-    uint4 all = uint4(0u, 0u, 0u, 0u);
-    [loop]
-    for (uint i = 0u; i < 64u; i++) {
-        all += part[i];
-    }
-    uint hw = piece * 4u;
-    if (compare != 0u) {
-        uint4 old = uint4(hashes[hw], hashes[hw + 1u], hashes[hw + 2u], hashes[hw + 3u]);
-        differs[(out_at / 4u) + group.x] = any(all != old) ? 1u : 0u;
-        if (compare == 2u) {
-            hashes[hw] = all.x;
-            hashes[hw + 1u] = all.y;
-            hashes[hw + 2u] = all.z;
-            hashes[hw + 3u] = all.w;
-        }
-    } else {
-        hashes[hw] = all.x;
-        hashes[hw + 1u] = all.y;
-        hashes[hw + 2u] = all.z;
-        hashes[hw + 3u] = all.w;
-    }
-}
-"#;
+/// The source: `hlsl/card_compare.hlsl`, after the header `crate::shaders` describes.
+pub(crate) const CARD_COMPARE_WIDE: &str =
+    concat!(include_str!("hlsl/larp.hlsli"), include_str!("hlsl/card_compare.hlsl"));
 
 /// Whether the pieces a flight's compare flags come down to the PC inside
 /// the flight itself: with [`late`].
@@ -4255,62 +4287,8 @@ pub(crate) fn inflight_gets_slot(k: u32, floor: u32, slots: u32) -> bool {
 /// signature [`card_fetch_root_signature`]'s), not as the author's
 /// `ByteAddressBuffer` form with an embedded root signature, which Wine's
 /// own compiler does not take.
-pub(crate) const CARD_FETCH: &str = r#"
-#define SLOT 65552u
-#define NONE 0xffffffffu
-cbuffer Span : register(b0) {
-    uint first;    // the first piece
-    uint skew;     // where the copy starts in its piece 0
-    uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
-    uint pieces;
-    uint out_at;   // the first piece's dword in `differs`, in bytes
-    uint landed;   // every ticket below it is landed
-    uint slots;    // slots of `fetched`
-    uint groups;   // groups dispatched
-};
-StructuredBuffer<uint> now : register(t0);
-RWStructuredBuffer<uint> differs : register(u0);
-RWStructuredBuffer<uint> table : register(u1);
-RWStructuredBuffer<uint> fetched : register(u2);
-groupshared uint ticket;
-[numthreads(64, 1, 1)]
-void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
-    [loop]
-    for (uint i = group.x; i < pieces; i += groups) {
-        if (t == 0u) {
-            uint entry = NONE;
-            if (differs[(out_at / 4u) + i] != 0u) {
-                uint k;
-                InterlockedAdd(table[0], 1u, k);
-                entry = k;
-            }
-            table[1u + (out_at / 4u) + i] = entry;
-            ticket = entry;
-        }
-        GroupMemoryBarrierWithGroupSync();
-        uint k = ticket;
-        GroupMemoryBarrierWithGroupSync();
-        if (k != NONE && (k - landed) < slots) {
-            uint piece = first + i;
-            uint lo = piece * 65536u;
-            lo = lo > skew ? lo - skew : 0u;
-            uint hi = min((piece + 1u) * 65536u - skew, size);
-            lo = lo & ~15u;
-            hi = (hi + 15u) & ~15u;
-            uint into = (k % slots) * (SLOT / 4u);
-            [loop]
-            for (uint at = lo + t * 16u; at < hi; at += 1024u) {
-                uint w = at / 4u;
-                uint d = into + (at - lo) / 4u;
-                fetched[d] = now[w];
-                fetched[d + 1u] = now[w + 1u];
-                fetched[d + 2u] = now[w + 2u];
-                fetched[d + 3u] = now[w + 3u];
-            }
-        }
-    }
-}
-"#;
+/// The source: `hlsl/card_fetch.hlsl`, after the header `crate::shaders` describes.
+pub(crate) const CARD_FETCH: &str = concat!(include_str!("hlsl/larp.hlsli"), include_str!("hlsl/card_fetch.hlsl"));
 
 /// Since the last frame-rate line, of our own passes over copies in the
 /// card's memory: hash passes after ranges were sent up, the pieces they
@@ -7822,8 +7800,12 @@ impl Host {
             (None, crate::allocators::closed_list(kind, &self.device)?)
         };
         {
+            // (Not on the Vulkan host: it rewrites the list's table of
+            // methods, which there is larp-vk's own.)
             #[cfg(feature = "diagnostics")]
-            crate::passes::watch(&list);
+            if !on_vulkan() {
+                crate::passes::watch(&list);
+            }
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
             Ok(HostList {
                 list,
@@ -9105,99 +9087,31 @@ impl Host {
     }
 
     fn make_card_work(&self) -> windows::core::Result<CardWork> {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
-        let mut code: Option<ID3DBlob> = None;
-        let mut errors: Option<ID3DBlob> = None;
-        let source = CARD_COMPARE_WIDE;
-        // SAFETY: the source and names live through the call; the out
-        // pointer is ours.
-        let compiled = unsafe {
-            D3DCompile(
-                source.as_ptr().cast(),
-                source.len(),
-                windows::core::s!("card compare"),
-                None,
-                None,
-                windows::core::s!("main"),
-                windows::core::s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                Some(&mut errors),
-            )
-        };
-        if let Err(e) = compiled {
-            if let Some(errors) = errors {
-                let text = unsafe {
-                    std::slice::from_raw_parts(
-                        errors.GetBufferPointer().cast::<u8>(),
-                        errors.GetBufferSize(),
-                    )
-                };
-                tracing::warn!("card compare: its shader did not compile: {}", String::from_utf8_lossy(text));
-            }
-            return Err(e);
-        }
-        let code = code.ok_or_else(windows::core::Error::empty)?;
+        let (root, pso) = card_compare_pipeline(&self.device, on_vulkan())?;
         let list = || self.own_pair().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
         const RESULTS: u64 = 1 << 20;
         let (differs, data) = self.shared_buffer(Pool::ReadBack, RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
-        let root = card_compare_root_signature(&self.device)?;
-        // SAFETY: the blob's own bytes.
-        unsafe {
-            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-            let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: bytes.as_ptr().cast(),
-                    BytecodeLength: bytes.len(),
-                },
-                ..Default::default()
-            })?;
-            Ok(CardWork {
-                sync: vec![list()?],
-                check: vec![list()?],
-                fetch: list()?,
-                root,
-                pso,
-                differs: (differs, data as usize, RESULTS),
-                fetched: None,
-                taken: 0,
-                out: 0,
-                inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
-            })
-        }
+        Ok(CardWork {
+            sync: vec![list()?],
+            check: vec![list()?],
+            fetch: list()?,
+            root,
+            pso,
+            differs: (differs, data as usize, RESULTS),
+            fetched: None,
+            taken: 0,
+            out: 0,
+            inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
+        })
     }
 
     /// [`CardInflight`] for `results` bytes of the compare's results; `None`
     /// (and the old fetch) if the shader or the memory cannot be had.
     fn make_card_inflight(&self, results: u64) -> Option<CardInflight> {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let made = (|| -> windows::core::Result<CardInflight> {
-            let mut code: Option<ID3DBlob> = None;
-            // SAFETY: the source and names live through the call; the out
-            // pointer is ours.
-            unsafe {
-                D3DCompile(
-                    CARD_FETCH.as_ptr().cast(),
-                    CARD_FETCH.len(),
-                    windows::core::s!("card fetch in flight"),
-                    None,
-                    None,
-                    windows::core::s!("main"),
-                    windows::core::s!("cs_5_1"),
-                    0,
-                    0,
-                    &mut code,
-                    None,
-                )?;
-            }
-            let code = code.ok_or_else(windows::core::Error::empty)?;
             let slots = inflight_slots(INFLIGHT_FETCH_BYTES);
             let (table, table_data) =
                 self.shared_buffer(Pool::ReadBack, 4 + results).ok_or_else(windows::core::Error::empty)?;
@@ -9209,27 +9123,15 @@ impl Host {
             // SAFETY: the mapping holds the counter; nothing of ours ran
             // on the card with it yet.
             unsafe { table_data.cast::<u32>().write_volatile(0) };
-            let root = card_fetch_root_signature(&self.device)?;
-            // SAFETY: the blob's own bytes.
-            unsafe {
-                let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-                let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: bytes.as_ptr().cast(),
-                        BytecodeLength: bytes.len(),
-                    },
-                    ..Default::default()
-                })?;
-                Ok(CardInflight {
-                    root,
-                    pso,
-                    table: (table, table_data as usize, 4 + results),
-                    fetched: (fetched, fetched_data as usize, slots),
-                    landed: 0,
-                    brought: Vec::new(),
-                })
-            }
+            let (root, pso) = card_fetch_pipeline(&self.device, on_vulkan())?;
+            Ok(CardInflight {
+                root,
+                pso,
+                table: (table, table_data as usize, 4 + results),
+                fetched: (fetched, fetched_data as usize, slots),
+                landed: 0,
+                brought: Vec::new(),
+            })
         })();
         match made {
             Ok(inflight) => {
@@ -11897,6 +11799,10 @@ impl Host {
     /// "unsupported" (0x887A0004) for the breadcrumbs then means only that
     /// none were recorded.
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        // The Vulkan host's own account of a lost device, in place of D3D12's.
+        if let Some(report) = larp_vk::d3d12::crumbs::loss_report(&self.device) {
+            return format!("; device-removed data (VK_EXT_device_fault and the host's breadcrumbs): {report}");
+        }
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
             return if dred_hw_on() { "; no device-removed data from this D3D12".to_owned() } else { DRED_OFF.to_owned() };
@@ -14740,6 +14646,380 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// The host graphics API the layer runs the title's commands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostApi {
+    /// The system's D3D12 (or vkd3d-proton's under Wine).
+    D3d12,
+    /// Vulkan, through `larp_vk`'s D3D12 objects.
+    Vulkan,
+}
+
+/// `LARP_HOST`'s value as a host: `vulkan` is Vulkan, `d3d12` is D3D12 (case
+/// and surrounding whitespace ignored), unset or empty names none (`None`:
+/// [`host_api`] decides). Any other value is an `Err` that carries it for
+/// the warning, and D3D12 is used.
+fn host_api_from(value: Option<&str>) -> Result<Option<HostApi>, String> {
+    let Some(value) = value else { return Ok(None) };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "d3d12" => Ok(Some(HostApi::D3d12)),
+        "vulkan" => Ok(Some(HostApi::Vulkan)),
+        _ => Err(value.to_owned()),
+    }
+}
+
+/// Whether a run with no host named takes the one its card runs best on
+/// ([`host_by_card`]) rather than D3D12: set by `larp run` at its start
+/// ([`choose_host_by_card`]). The offline tools and the tests, which never
+/// set it, stay on D3D12 on every machine.
+static BY_CARD: AtomicBool = AtomicBool::new(false);
+
+/// For `larp run`, before anything asks for the host: with `LARP_HOST` unset
+/// the host is chosen by the card ([`host_by_card`]).
+pub fn choose_host_by_card() {
+    BY_CARD.store(true, Ordering::Relaxed);
+}
+
+/// The host of a run that named none, by its card: Vulkan on an AMD card
+/// on Windows where the run has everything the Vulkan host needs (`ready`:
+/// the card runs it, and the install's replacement shaders and FSR runtime
+/// serve it), D3D12 everywhere else. With the host, why an AMD card stays on
+/// D3D12, for the log. `ready` is asked only for an AMD card on Windows.
+///
+/// NVIDIA (and every other vendor) stays on D3D12: DLSS, DLSS ray
+/// reconstruction and frame generation, Streamline, Reflex, XeSS and NVAPI
+/// take a D3D12 device and have no Vulkan path here. Under Wine D3D12 is
+/// Vulkan already (vkd3d-proton).
+fn default_host(amd: bool, wine: bool, ready: impl FnOnce() -> Result<(), String>) -> (HostApi, Option<String>) {
+    if !amd {
+        return (HostApi::D3d12, None);
+    }
+    if wine {
+        return (HostApi::D3d12, Some("under Wine".to_owned()));
+    }
+    match ready() {
+        Ok(()) => (HostApi::Vulkan, None),
+        Err(why) => (HostApi::D3d12, Some(why)),
+    }
+}
+
+/// The vendor and LUID of the adapter a host device is looked for on first:
+/// DXGI's first high-performance hardware one, as [`select_device`] and
+/// [`create_vulkan_device`] enumerate them.
+fn first_adapter() -> Option<(u32, [u8; 8])> {
+    // SAFETY: plain DXGI enumeration.
+    unsafe {
+        let factory = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let mut idx = 0u32;
+        while let Ok(adapter) =
+            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+        {
+            idx += 1;
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if !hardware_adapter(&desc) {
+                continue;
+            }
+            return Some((desc.VendorId, luid_bytes(desc.AdapterLuid)));
+        }
+        None
+    }
+}
+
+/// A LUID as the 8 bytes Vulkan names an adapter's by (`deviceLUID`).
+fn luid_bytes(luid: windows::Win32::Foundation::LUID) -> [u8; 8] {
+    let mut bytes = [0u8; 8];
+    bytes[..4].copy_from_slice(&luid.LowPart.to_le_bytes());
+    bytes[4..].copy_from_slice(&luid.HighPart.to_le_bytes());
+    bytes
+}
+
+/// AMD's PCI vendor id.
+const VENDOR_AMD: u32 = 0x1002;
+
+/// [`default_host`] for this machine and run, said in the log.
+fn host_by_card() -> HostApi {
+    let first = first_adapter();
+    let amd = first.is_some_and(|(vendor, _)| vendor == VENDOR_AMD);
+    let (api, why) = default_host(amd, on_wine(), || {
+        crate::shader_replace::serves_vulkan()?;
+        crate::ffx::serves_vulkan()?;
+        let (_, luid) = first.ok_or("no adapter")?;
+        larp_vk::d3d12::runs_on(luid, &larp_vk::vendor::amd::all()).map_err(|e| format!("{e:#}"))
+    });
+    match (api, why) {
+        (HostApi::Vulkan, _) => {
+            tracing::info!("host API: Vulkan (the default on an AMD card; LARP_HOST=d3d12 for D3D12)")
+        }
+        (HostApi::D3d12, Some(why)) => tracing::info!(
+            "host API: D3D12 (an AMD card, but not on the Vulkan host: {why}; LARP_HOST=vulkan for Vulkan all the same)"
+        ),
+        (HostApi::D3d12, None) => tracing::info!("host API: D3D12 (the default; LARP_HOST=vulkan for Vulkan)"),
+    }
+    api
+}
+
+/// Which host API this run uses, settled once and said once: the one
+/// `LARP_HOST` names, else, in `larp run`, the card's ([`host_by_card`]),
+/// else D3D12. Every choice that differs between the hosts asks this (or
+/// [`on_vulkan`]), so the whole run sees one answer, settled before the host
+/// device is made.
+pub(crate) fn host_api() -> HostApi {
+    static API: OnceLock<HostApi> = OnceLock::new();
+    *API.get_or_init(|| match host_api_from(std::env::var("LARP_HOST").ok().as_deref()) {
+        Ok(Some(HostApi::D3d12)) => {
+            tracing::info!("host API: D3D12 (LARP_HOST=d3d12)");
+            HostApi::D3d12
+        }
+        Ok(Some(HostApi::Vulkan)) => {
+            tracing::info!("host API: Vulkan (LARP_HOST=vulkan)");
+            HostApi::Vulkan
+        }
+        Ok(None) if BY_CARD.load(Ordering::Relaxed) => host_by_card(),
+        Ok(None) => HostApi::D3d12,
+        Err(value) => {
+            tracing::warn!("LARP_HOST: {value:?} is no host (d3d12 or vulkan), D3D12 is used");
+            HostApi::D3d12
+        }
+    })
+}
+
+/// Whether the host is Vulkan ([`host_api`]): the host device is
+/// `larp_vk`'s, its pipelines take SPIR-V, its swap chain is its own, and
+/// what is handed a real D3D12 device (vendor SDKs, PIX, the debug layer)
+/// is off.
+pub(crate) fn on_vulkan() -> bool {
+    host_api() == HostApi::Vulkan
+}
+
+/// For a feature that is handed a real D3D12 device or DXBC/DXIL code of the
+/// layer's own (DLSS, DLSS ray reconstruction and frame generation,
+/// Streamline, XeSS and its frame generation, NVAPI, Aftermath, FidelityFX,
+/// Reflex, the MFG unlocker, the layer's passes that have no SPIR-V build):
+/// `Some(why)` on the Vulkan host, where it is off, said once by name;
+/// `None` on D3D12. Chosen by the host, never by the card's vendor.
+pub(crate) fn off_on_vulkan(what: &'static str) -> Option<String> {
+    if !on_vulkan() {
+        return None;
+    }
+    static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&what) {
+        said.push(what);
+        tracing::info!("{what}: off on the Vulkan host");
+    }
+    Some("off on the Vulkan host".to_owned())
+}
+
+#[cfg(test)]
+mod host_api_tests {
+    use super::{HostApi, default_host, host_api_from};
+
+    #[test]
+    fn host_api_is_the_one_named_and_none_when_none_is() {
+        assert_eq!(host_api_from(None), Ok(None));
+        assert_eq!(host_api_from(Some("")), Ok(None));
+        assert_eq!(host_api_from(Some("  ")), Ok(None));
+        assert_eq!(host_api_from(Some("d3d12")), Ok(Some(HostApi::D3d12)));
+        assert_eq!(host_api_from(Some(" D3D12 ")), Ok(Some(HostApi::D3d12)));
+        assert_eq!(host_api_from(Some("vulkan")), Ok(Some(HostApi::Vulkan)));
+        assert_eq!(host_api_from(Some("Vulkan ")), Ok(Some(HostApi::Vulkan)));
+        assert_eq!(host_api_from(Some("vk")), Err("vk".to_owned()));
+    }
+
+    #[test]
+    fn the_default_host_is_vulkan_only_on_an_amd_card_on_windows_that_is_ready_for_it() {
+        let ready = || Ok(());
+        assert_eq!(default_host(true, false, ready), (HostApi::Vulkan, None));
+        // Another vendor's card (NVIDIA: DLSS, Streamline, Reflex) stays on
+        // D3D12, and is never asked whether it is ready.
+        let never = || -> Result<(), String> { panic!("asked of a card that is not AMD's") };
+        assert_eq!(default_host(false, false, never), (HostApi::D3d12, None));
+        assert_eq!(default_host(false, true, never), (HostApi::D3d12, None));
+        // Under Wine D3D12 is Vulkan already.
+        let never = || -> Result<(), String> { panic!("asked under Wine") };
+        assert_eq!(default_host(true, true, never), (HostApi::D3d12, Some("under Wine".to_owned())));
+        // An AMD card whose run lacks something stays on D3D12 and says what.
+        let lacks = || Err("no SPIR-V replacement shaders".to_owned());
+        assert_eq!(
+            default_host(true, false, lacks),
+            (HostApi::D3d12, Some("no SPIR-V replacement shaders".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_run_that_did_not_ask_for_the_card_s_host_is_not_given_it() {
+        // Only `larp run` sets it: the offline tools and these tests stay on D3D12.
+        assert!(!super::BY_CARD.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!super::on_vulkan() || std::env::var_os("LARP_HOST").is_some());
+    }
+
+    #[test]
+    fn vulkan_breadcrumbs_are_off_unless_asked_for() {
+        use larp_vk::d3d12::crumbs::Level;
+        use super::breadcrumbs_level;
+        assert_eq!(breadcrumbs_level(None), Level::Off);
+        assert_eq!(breadcrumbs_level(Some("bogus")), Level::Off);
+        assert_eq!(breadcrumbs_level(Some("0")), Level::Off);
+        assert_eq!(breadcrumbs_level(Some("1")), Level::Commands);
+        assert_eq!(breadcrumbs_level(Some("args")), Level::Arguments);
+        assert_eq!(breadcrumbs_level(Some("serial")), Level::Serial);
+    }
+}
+
+/// `LARP_VK_VALIDATION`: whether the Vulkan host is made with the Khronos
+/// validation layer. Its own switch: the D3D12 debug-layer switches name a
+/// layer of the system's D3D12, which a Vulkan run never loads. Runtime
+/// only: no effect on what is translated or kept.
+pub(crate) fn vk_validation_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_VK_VALIDATION"))
+}
+
+/// `LARP_VK_BREADCRUMBS`: how much the Vulkan host keeps of what its lists
+/// did, for the report of a lost device (`larp_vk::d3d12::crumbs`): off by
+/// default, as D3D12's DRED is ([`breadcrumbs_level`]). Read once per run;
+/// no effect on D3D12.
+pub(crate) fn vk_breadcrumbs() -> larp_vk::d3d12::crumbs::Level {
+    static LEVEL: OnceLock<larp_vk::d3d12::crumbs::Level> = OnceLock::new();
+    *LEVEL.get_or_init(|| breadcrumbs_level(std::env::var("LARP_VK_BREADCRUMBS").ok().as_deref()))
+}
+
+/// The breadcrumbs `LARP_VK_BREADCRUMBS` asks for: unset or not a known
+/// value (said) none; `1` the commands, `args` with each draw's and
+/// dispatch's root arguments, `serial` also one command at a time in
+/// flight. Off by default: a marker written before every draw, dispatch,
+/// copy and clear and after every barrier costs the card time every frame.
+fn breadcrumbs_level(var: Option<&str>) -> larp_vk::d3d12::crumbs::Level {
+    use larp_vk::d3d12::crumbs::Level;
+    match var {
+        None => Level::Off,
+        Some(text) => Level::parse(text).unwrap_or_else(|| {
+            tracing::warn!(value = %text, "LARP_VK_BREADCRUMBS: not a known value (0, 1, args, each, serial): off");
+            Level::Off
+        }),
+    }
+}
+
+/// The largest subgroup of the Vulkan host's device (its D3D12
+/// `WaveLaneCountMax`), 0 before it is made and on D3D12: what each SPIR-V
+/// translation is told ([`spirv_options`]).
+static VK_MAX_SUBGROUP: AtomicU32 = AtomicU32::new(0);
+/// The Vulkan host's smallest subgroup size (`SpirvOptions::min_subgroup`).
+static VK_MIN_SUBGROUP: AtomicU32 = AtomicU32::new(0);
+
+/// What a SPIR-V translation for this run's Vulkan host is asked for: the
+/// device's largest and smallest subgroup. The host is made first if it is
+/// not yet, as the DXIL path's wave setting is known once it is.
+pub(crate) fn spirv_options() -> larp_shader::emit::SpirvOptions {
+    let _ = host();
+    larp_shader::emit::SpirvOptions {
+        max_subgroup: VK_MAX_SUBGROUP.load(Ordering::Relaxed),
+        min_subgroup: VK_MIN_SUBGROUP.load(Ordering::Relaxed),
+        per_primitive_rows: Vec::new(),
+    }
+}
+
+/// Says once each thing a D3D12 run would do around making the device that
+/// the Vulkan host leaves out, where the run asked for it.
+fn vulkan_leaves_out() {
+    let asked = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    for (name, what) in [
+        ("LARP_D3D12_DEBUG", "the D3D12 debug layer (LARP_VK_VALIDATION is the Vulkan host's validation)"),
+        ("LARP_D3D12_GBV", "D3D12 GPU-based validation"),
+        ("LARP_PIX", "PIX's capture library (a capture tool for Vulkan is RenderDoc)"),
+        ("LARP_D3D12_DRED", "D3D12 device-removed data (a lost Vulkan device is reported from VK_EXT_device_fault and LARP_VK_BREADCRUMBS)"),
+    ] {
+        if asked(name) {
+            tracing::warn!("{name}: not on the Vulkan host: {what}");
+        }
+    }
+    if aftermath_wanted() {
+        tracing::warn!("Aftermath: off on the Vulkan host (it takes a D3D12 device)");
+    }
+}
+
+/// The Vulkan host's device (`larp_vk::d3d12::create_device`): on the
+/// adapter the D3D12 path would take, found as [`select_device`] finds it
+/// (high-performance first, no software adapter) and named by its LUID, the
+/// first the Vulkan host can run on; its compiled pipelines in the pipelines
+/// folder (in a scope folder of the engine's own beside the D3D12 blob
+/// folders, which it never reads); with what AMD's FidelityFX and Anti-Lag
+/// need of it, each where offered. It must have what the layer's barriers
+/// need, as a D3D12 device must ([`enhanced_barriers`]). With the device,
+/// the system's DXGI adapter of the same LUID and its description, which
+/// the host's budgets, outputs and vendor checks read as on D3D12.
+fn create_vulkan_device() -> Result<SelectedDevice, DeviceFailure> {
+    // SAFETY: plain DXGI enumeration.
+    let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0))? };
+    let mut adapters = Vec::new();
+    let mut idx = 0u32;
+    // SAFETY: as above.
+    while let Ok(adapter) =
+        unsafe { factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }
+    {
+        idx += 1;
+        // SAFETY: as above.
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
+        if hardware_adapter(&desc) {
+            adapters.push((adapter, desc));
+        }
+    }
+    // Set when the run starts (`use_pipeline_cache`), before any device.
+    let pipelines_dir = crate::pipeline::pipelines_dir().cloned();
+    // A run under RenderDoc keeps its pipelines apart, as one under PIX
+    // does on D3D12.
+    // SAFETY: a lookup by name.
+    let capture = unsafe { GetModuleHandleW(w!("renderdoc.dll")) }.is_ok();
+    let validation = vk_validation_on();
+    let mut last: Option<String> = None;
+    for (adapter, desc) in adapters {
+        let options = larp_vk::d3d12::Options {
+            validation,
+            luid: Some(luid_bytes(desc.AdapterLuid)),
+            pipelines_dir: pipelines_dir.clone(),
+            capture,
+            requirements: larp_vk::vendor::amd::all(),
+            breadcrumbs: vk_breadcrumbs(),
+            // The title's window answers while the driver's first present is made.
+            warm_presentation: true,
+        };
+        let device = match larp_vk::d3d12::create_device(&options) {
+            Ok(device) => device,
+            Err(e) => {
+                let e = format!("{e:#}");
+                tracing::info!(luid = ?options.luid, error = %e, "host device: no Vulkan device on this adapter");
+                last = Some(e);
+                continue;
+            }
+        };
+        if let Err(e) = enhanced_barriers(&device) {
+            tracing::info!(luid = ?options.luid, error = %e.error, "host device: skipping a Vulkan adapter without what the barriers need");
+            last = Some(e.error.to_string());
+            continue;
+        }
+        if let Some(vk) = larp_vk::vendor::vulkan_device(&device) {
+            let a = &vk.adapter;
+            tracing::info!(
+                adapter = %a.name,
+                driver = %a.driver_name,
+                driver_info = %a.driver_info,
+                vram_mb = a.dedicated_memory >> 20,
+                validation,
+                capture,
+                pipelines = ?pipelines_dir.as_ref().map(|d| d.display().to_string()),
+                "host device: Vulkan adapter selected"
+            );
+        }
+        return Ok((device, adapter, desc));
+    }
+    Err(windows::core::Error::new(
+        DXGI_ERROR_UNSUPPORTED,
+        format!("no Vulkan host device: {}", last.as_deref().unwrap_or("no adapter")),
+    )
+    .into())
+}
+
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
@@ -16015,7 +16295,8 @@ impl Host {
             let mut factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             // Intel's XeSS frame generation swap chain when requested (`LARP_XESS_FG=2..4`);
             // otherwise Streamline's factory proxy, else our plain swap chain.
-            if !crate::xefg::on() {
+            // Neither on the Vulkan host, whose swap chain is larp-vk's own.
+            if !on_vulkan() && !crate::xefg::on() {
                 if let Some(proxy) = crate::streamline::upgrade_factory(&factory) {
                     factory = proxy;
                 }
@@ -16069,7 +16350,13 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let swap_chain = if let Some(intel) =
+            let swap_chain = if on_vulkan() {
+                // The Vulkan host's own: DXGI cannot make one for its queue.
+                // Its parent is a real DXGI factory, so the association,
+                // tearing support and HDR colour space below go through the
+                // system's DXGI as before.
+                larp_vk::d3d12::create_swap_chain(&self.queues[crate::queues::GRAPHICS], hwnd, &desc)?
+            } else if let Some(intel) =
                 crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
             {
                 intel

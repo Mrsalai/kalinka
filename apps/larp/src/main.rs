@@ -176,6 +176,10 @@ enum Command {
         /// 3/4 of them, 2 to 24, fewer on low commit headroom).
         #[arg(long)]
         jobs: Option<usize>,
+        /// SPIR-V for the Vulkan host (`LARP_HOST=vulkan`) in place of
+        /// DXIL; with --validate, check it with the Vulkan SDK's spirv-val.
+        #[arg(long)]
+        spirv: bool,
     },
     /// Pre-warm the gameplay disk shader cache (`LARP_CACHE_DIR/shaders`)
     /// using the exact same host device limits and cache key as `larp run`.
@@ -304,6 +308,7 @@ fn main() -> Result<()> {
             pipelines,
             list,
             jobs,
+            spirv,
         } => {
             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
@@ -313,7 +318,7 @@ fn main() -> Result<()> {
             if pipelines {
                 larp_loader::report_unhandled_crashes();
             }
-            translate::run(paths, validate, pipelines, list, jobs)
+            translate::run(paths, validate, pipelines, list, jobs, spirv)
         }
         Command::PrepareShaders {
             paths,

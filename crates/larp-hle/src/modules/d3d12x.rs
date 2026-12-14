@@ -51,6 +51,10 @@ pub use larp_gpu::shader_cache::{
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use larp_gpu::shader_replace;
+/// For `larp run`, at its start: a run that names no host (`LARP_HOST`) takes
+/// the one its card runs best on (Vulkan on an AMD card on Windows that is
+/// ready for it, D3D12 everywhere else).
+pub use larp_gpu::{choose_host_by_card, vulkan_host};
 
 /// The title's watchdog heartbeat is at `at`: it is fed while the title's
 /// threads wait for pipelines.

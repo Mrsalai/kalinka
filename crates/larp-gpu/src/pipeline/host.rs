@@ -954,8 +954,13 @@ impl HostPipeline {
                 || slot == larp_shader::emit::SLOT_STRIDES
                 || slot == larp_shader::emit::SLOT_MEMORY
         };
+        // On the Vulkan host each stage's SPIR-V reads its root arguments
+        // from a block laid out from its own parameters alone
+        // (`larp_bind::block`): no parameter is shared between stages there.
+        let vulkan = crate::host::on_vulkan();
         let both_use_sys_srv = |slot: u8| -> bool {
-            compute.is_none()
+            !vulkan
+                && compute.is_none()
                 && stages.len() >= 2
                 && is_shared_sys_srv(slot)
                 && stages.iter().all(|&(s, _, q)| {
@@ -991,6 +996,7 @@ impl HostPipeline {
                 plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();
+            let first_param = params.len();
             if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
                 params.push(D3D12_ROOT_PARAMETER1 {
@@ -1033,13 +1039,15 @@ impl HostPipeline {
                     // (`crate::draw`), and ours (the tables of strides and
                     // of raw view shifts, the directory of title memory by
                     // address and its fault notes, ray tracing's).
-                    let tabled = if uav {
-                        !(slot == larp_shader::emit::SLOT_FAULTS
-                            || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
-                            || crate::rt::is_positions_slot(slot))
-                    } else {
-                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+                    // The rule is the translator's (`root_view_is_table`),
+                    // which a SPIR-V translation's push constants follow.
+                    use larp_shader::emit::RootView;
+                    let view = match kind {
+                        D3D12_ROOT_PARAMETER_TYPE_UAV => RootView::Uav,
+                        D3D12_ROOT_PARAMETER_TYPE_SRV => RootView::Srv,
+                        _ => RootView::Cbv,
                     };
+                    let tabled = larp_shader::emit::root_view_is_table(view, slot, crate::rt::is_positions_slot);
                     if tabled {
                         // Descriptors for both `SLOT_TABLES` and root UAV
                         // one-view tables are written before
@@ -1127,6 +1135,27 @@ impl HostPipeline {
                         },
                         ShaderVisibility: visibility,
                     });
+                }
+            }
+            // A SPIR-V translation reads its root arguments from a block of
+            // push constants laid out from the root signature; the stage's
+            // parameters must be what the translator laid the module out for.
+            if t.spirv().is_some() {
+                let made: Vec<larp_bind::Arg> = params[first_param..]
+                    .iter()
+                    .map(|p| match p.ParameterType {
+                        // SAFETY: the union's member of the parameter's type.
+                        D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                            larp_bind::Arg::Constants(unsafe { p.Anonymous.Constants.Num32BitValues })
+                        }
+                        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => larp_bind::Arg::Table,
+                        _ => larp_bind::Arg::Address,
+                    })
+                    .collect();
+                let laid = t.root_args(crate::rt::is_positions_slot);
+                if made != laid {
+                    tracing::warn!(?shaders, ?made, ?laid, "host root signature: not the one the SPIR-V stage was laid out for");
+                    return None;
                 }
             }
             places.extend(super::samplers::places(&host.device, &t.static_samplers));
@@ -1358,8 +1387,21 @@ impl HostPipeline {
         // vertices), eliminating NVIDIA Ampere's GS VPC/serializer overhead.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES && !zero_gs_rect {
-            let vs = dxils[0].as_deref()?;
-            match larp_shader::emit::rect_list_gs(vs, dxils.get(1).and_then(|o| o.as_deref())) {
+            // The stages' signatures: in their translations' DXIL containers,
+            // or for SPIR-V translations (which carry none) in the title's
+            // own containers, whose signatures the translations keep.
+            let made = match crate::shader_cache::spirv() {
+                Some(options) => larp_shader::emit::rect_list_gs_for(
+                    stages[0].0.container(),
+                    stages.get(1).map(|&(s, _, _)| s.container()),
+                    &larp_shader::emit::Target::Spirv(options),
+                ),
+                None => {
+                    let vs = dxils[0].as_deref()?;
+                    larp_shader::emit::rect_list_gs(vs, dxils.get(1).and_then(|o| o.as_deref()))
+                }
+            };
+            match made {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }

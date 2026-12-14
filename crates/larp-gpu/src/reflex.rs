@@ -343,6 +343,10 @@ pub(crate) fn interface() -> Result<Query, String> {
 }
 
 fn load() -> Result<Api, String> {
+    // NVAPI's latency calls take a D3D12 device: none on the Vulkan host.
+    if let Some(why) = crate::host::off_on_vulkan("NVIDIA Reflex (NVAPI)") {
+        return Err(why);
+    }
     let host = crate::host::host().ok_or("no host device")?;
     if !larp_shader::emit::host_nvidia() {
         return Err("Reflex requires an NVIDIA adapter".to_owned());

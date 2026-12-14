@@ -78,6 +78,9 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 fn entries() -> Option<&'static Path> {
     static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
     let dir = DIR.get()?;
+    if vulkan_keeps_its_own() {
+        return None;
+    }
     Some(
         ENTRIES
             .get_or_init(|| {
@@ -91,6 +94,27 @@ fn entries() -> Option<&'static Path> {
             })
             .as_path(),
     )
+}
+
+/// Whether the host is Vulkan, whose pipeline engine keeps what it compiles
+/// itself (`larp_vk::pipeline`, in a scope folder of its own under [`DIR`],
+/// `crate::host::create_vulkan_device`): a pipeline's cached blob there is a
+/// small record of the description it was made from, which makes nothing
+/// faster, so no blob is kept, read or handed back, and every pipeline is
+/// created as if it had none (its libraries come from the engine's store).
+/// The D3D12 folders are untouched: a Vulkan run never reads or writes
+/// them. Said once.
+fn vulkan_keeps_its_own() -> bool {
+    static SAID: OnceLock<bool> = OnceLock::new();
+    *SAID.get_or_init(|| {
+        let vulkan = crate::host::on_vulkan();
+        if vulkan {
+            tracing::info!(
+                "pipeline blobs: none on the Vulkan host, its engine keeps compiled pipeline libraries itself"
+            );
+        }
+        vulkan
+    })
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -786,10 +810,25 @@ pub(super) fn pipeline(
             ("its blob damaged".to_owned(), true)
         }
     };
+    // On the Vulkan host (no blobs, [`vulkan_keeps_its_own`]) the engine
+    // knows itself whether it has a pipeline's compiled parts: made only for
+    // them, a graphics pipeline whose parts are all kept is passed over there.
+    let vulkan_warming = WARMING.get().0 && kind != 0 && vulkan_keeps_its_own();
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(Attempt { name, cached: None })?
+        if vulkan_warming {
+            match larp_vk::d3d12::pso::warm_only(|| create(Attempt { name, cached: None })) {
+                Err(e) if e.code() == windows::Win32::Foundation::E_ABORT => {
+                    // Counted by the caller (`super::make`), as a blob on disk is.
+                    WARMING.set((true, true));
+                    return Err(e);
+                }
+                made => made?,
+            }
+        } else {
+            create(Attempt { name, cached: None })?
+        }
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
@@ -800,7 +839,7 @@ pub(super) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    if DIR.get().is_none() {
+    if DIR.get().is_none() || vulkan_keeps_its_own() {
         return Ok(pso);
     }
     let asked = Instant::now();

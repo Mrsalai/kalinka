@@ -17,6 +17,13 @@ smallvec = "1.16"
 larp-formats.workspace = true
 larp-pipeline.workspace = true
 larp-shader = { workspace = true, features = ["host"] }
+larp-core.workspace = true
+# The Vulkan host (`LARP_HOST=vulkan`, `crate::host::on_vulkan`): its D3D12
+# objects stand in for the system's.
+larp-vk.workspace = true
+# The layout a SPIR-V translation's root signature is checked against
+# (`pipeline::host`).
+larp-bind.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",
@@ -31,9 +38,17 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
+# D3D12 Memory Allocator (`d3d12ma/`, `build.rs`); the layer's own passes
+# compiled to SPIR-V where DXC is found, laid out as `larp-bind` says.
 [build-dependencies]
 cc = "1"
+larp-bind.workspace = true
+
+[dev-dependencies]
+# The passes' differential tests (`src/shaders/tests.rs`): the host's tests'
+# harness (`larp-vk/tests/d3d12_common`, which uses naga and windows-core).
+naga = { version = "31", features = ["wgsl-in", "glsl-in", "spv-out"] }
+windows-core.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).

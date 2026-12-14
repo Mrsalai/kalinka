@@ -59,6 +59,11 @@ pub(crate) fn texture_heap_flag(device: &ID3D12Device) -> D3D12_HEAP_FLAGS {
         if !crate::perf_flags::async_resident() {
             return None;
         }
+        // The Vulkan host has no paging queue (`EnqueueMakeResident`): its
+        // textures are made resident at creation, as on a D3D12 without it.
+        if crate::host::off_on_vulkan("asynchronous texture residency (LARP_ASYNC_RESIDENT)").is_some() {
+            return None;
+        }
         device
             .cast::<ID3D12Device3>()
             .map_err(|err| {

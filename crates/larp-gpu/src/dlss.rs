@@ -773,6 +773,11 @@ fn rr_runtime_present(model: Option<&str>) -> bool {
 /// Err: why DLSS is not used.
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
+    // NGX takes a D3D12 device: DLSS and its ray reconstruction (which
+    // reads this NGX) are off on the Vulkan host.
+    if let Some(why) = crate::host::off_on_vulkan("DLSS and DLSS ray reconstruction (NGX)") {
+        return Err(why);
+    }
     let host = crate::host::host().ok_or("no host D3D12 device")?;
     if !larp_shader::emit::host_nvidia() {
         return Err("DLSS requires an NVIDIA adapter".to_owned());

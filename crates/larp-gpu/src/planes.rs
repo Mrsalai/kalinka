@@ -27,46 +27,9 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-const SOURCE: &str = r#"
-Texture2D<float4> plane : register(t0);
-SamplerState stretch : register(s0);
-cbuffer Params : register(b0) {
-    float paper_white_nits;
-    uint flags;
-};
-struct Corner {
-    float4 at : SV_Position;
-    float2 uv : TEXCOORD0;
-};
-Corner corner(uint i : SV_VertexID) {
-    Corner c;
-    c.uv = float2(float(i & 1), float(i >> 1)) * 2.0;
-    c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
-    return c;
-}
-float3 linear_to_pq(float3 nits) {
-    float3 y = saturate(nits / 10000.0);
-    float3 p = pow(y, 0.1593017578125);
-    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
-}
-float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
-    if ((flags & 2u) != 0u) {
-        float alpha = saturate(col.a);
-        float3 straight = col.rgb / max(alpha, 1e-4);
-        float3 lin709 = pow(saturate(straight), 2.2);
-        float3 lin2020 = float3(
-            0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
-            0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
-            0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
-        );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
-        col.a = alpha;
-    }
-    return col;
-}
-"#;
+/// The pass's source (`hlsl/planes.hlsl`, after the header `crate::shaders` describes): the vertex shader `corner`
+/// and the pixel shader `texel`.
+pub(crate) const SOURCE: &str = concat!(include_str!("hlsl/larp.hlsli"), include_str!("hlsl/planes.hlsl"));
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records one for each plane it draws.
@@ -75,7 +38,7 @@ const VIEWS: u32 = 64;
 /// What the planes are drawn with: the heap of their views, the root
 /// signature, and a pipeline for each back buffer format, blending or not
 /// (`None`: the host refused).
-struct Pass {
+pub(crate) struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -103,7 +66,7 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 }
 
 impl Pass {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
+    pub(crate) fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -197,9 +160,21 @@ impl Pass {
     }
 
     fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+        self.make_on(device, crate::host::on_vulkan(), format, blend)
+    }
+
+    /// [`Pass::make`] on `device`, a Vulkan host's (`vulkan`: the SPIR-V
+    /// built in) or D3D12's (DXBC compiled now, `crate::shaders::code`).
+    pub(crate) fn make_on(
+        &self,
+        device: &ID3D12Device,
+        vulkan: bool,
+        format: DXGI_FORMAT,
+        blend: bool,
+    ) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
-        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        let vs = crate::shaders::code(vulkan, "planes_vs", || crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")))?;
+        let ps = crate::shaders::code(vulkan, "planes_ps", || crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
