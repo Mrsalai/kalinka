@@ -400,6 +400,17 @@ mod tests {
     }
 
     #[test]
+    fn nvprofile_mb_is_optional_and_bounded() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["vodka", "nvprofile"].into_iter().chain(args.iter().copied()));
+        assert!(matches!(parse(&[]).unwrap().command, Command::Nvprofile { mb: None }));
+        assert!(matches!(parse(&["--mb", "2048"]).unwrap().command, Command::Nvprofile { mb: Some(2048) }));
+        assert!(matches!(parse(&["--mb=512"]).unwrap().command, Command::Nvprofile { mb: Some(512) }));
+        for size in ["255", "4096", "two"] {
+            assert!(parse(&["--mb", size]).is_err(), "--mb {size}");
+        }
+    }
+
+    #[test]
     fn nvprofile_alias_is_visible_in_help() {
         let help = Cli::try_parse_from(["vodka", "--help"]).err().expect("top-level help");
         assert_eq!(help.kind(), ErrorKind::DisplayHelp);

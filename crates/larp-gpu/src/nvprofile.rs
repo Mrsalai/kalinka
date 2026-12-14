@@ -355,7 +355,16 @@ pub fn ensure() -> Outcome {
     if cfg!(test) {
         return Outcome::NotHere("driver profile changes disabled in GPU tests".to_owned());
     }
-    ensure_with(|before| before.max(NEEDED))
+    ensure_with(|before| heap_wanted(before, None))
+}
+
+/// The heap the profile is given for the value `before` it has: the size
+/// `--mb` names, else the larger of that value and [`NEEDED`].
+fn heap_wanted(before: u32, mb: Option<u32>) -> u32 {
+    match mb {
+        Some(mb) => mb << 20,
+        None => before.max(NEEDED),
+    }
 }
 
 /// [`ensure`] with the heap `wanted` names for the value the profile has.
@@ -377,6 +386,28 @@ fn ensure_with(wanted: impl FnOnce(u32) -> u32) -> Outcome {
 #[test]
 fn gpu_tests_leave_the_driver_profile_alone() {
     assert!(matches!(ensure(), Outcome::NotHere(why) if why == "driver profile changes disabled in GPU tests"));
+}
+
+#[test]
+fn without_mb_a_small_heap_is_raised_and_a_larger_one_kept() {
+    // Not set, and the driver's default of 512 MiB.
+    assert_eq!(heap_wanted(0, None), NEEDED);
+    assert_eq!(heap_wanted(512 << 20, None), NEEDED);
+    // What is needed stays as it is.
+    assert_eq!(heap_wanted(NEEDED, None), NEEDED);
+    // A larger heap is kept as it is: larp's `nv-profile --mb 2048`, and one in between.
+    assert_eq!(heap_wanted(0x8000_0000, None), 0x8000_0000);
+    assert_eq!(heap_wanted(1536 << 20, None), 1536 << 20);
+}
+
+#[test]
+fn with_mb_the_heap_is_that_size_whatever_it_was() {
+    assert_eq!(heap_wanted(0, Some(2048)), 0x8000_0000);
+    // A larger heap is lowered to the size named.
+    assert_eq!(heap_wanted(0x8000_0000, Some(1024)), NEEDED);
+    // The ends of the range the command takes.
+    assert_eq!(heap_wanted(0, Some(256)), 256 << 20);
+    assert_eq!(heap_wanted(0, Some(4095)), 0xFFF0_0000);
 }
 
 /// Before the host device is made: the setting is in this program's driver
@@ -422,8 +453,7 @@ pub(crate) fn apply() {
 /// 3 nothing to do here (no NVIDIA driver settings).
 pub fn command(mb: Option<u32>) -> i32 {
     let path = std::env::current_exe().map_or_else(|_| "this program".to_owned(), |p| p.display().to_string());
-    let asked = mb.map(|mb| mb << 20);
-    match ensure_with(|before| asked.unwrap_or_else(|| before.max(NEEDED))) {
+    match ensure_with(|before| heap_wanted(before, mb)) {
         Outcome::NotHere(why) => {
             println!("NVIDIA driver profile: nothing to set here ({why})");
             3
