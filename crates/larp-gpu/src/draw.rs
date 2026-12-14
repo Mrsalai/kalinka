@@ -41,10 +41,52 @@ enum Root {
     None,
     /// A descriptor table's first descriptor (an address in a heap).
     Table(u64),
+    // Three dwords fit beside the discriminant without enlarging a root.
+    Inline { words: [u32; 3], len: u8 },
     Constants(Vec<u32>),
     /// A root view's GPU address, and the size the engine's setter stored
     /// for it right before the bind (`crate::rootsize`; 0: none).
     View(u64, u64),
+}
+
+impl Root {
+    fn write_constants(&mut self, offset: usize, values: &[u32]) {
+        let end = offset + values.len();
+        if let Self::Constants(words) = self {
+            if words.len() < end {
+                words.resize(end, 0);
+            }
+            words[offset..end].copy_from_slice(values);
+            return;
+        }
+        if end <= 3 {
+            let (mut words, len) = match *self {
+                Self::Inline { words, len } => (words, len),
+                _ => ([0; 3], 0),
+            };
+            // These are at most three dwords. Avoid a variable-size memcpy
+            // in the single-value setter and simple whole-block updates.
+            match values {
+                [x] => words[offset] = *x,
+                [x, y] => {
+                    words[offset] = *x;
+                    words[offset + 1] = *y;
+                }
+                [x, y, z] => words = [*x, *y, *z],
+                _ => debug_assert!(values.is_empty()),
+            }
+            *self = Self::Inline { words, len: len.max(end as u8) };
+            return;
+        }
+        // Preserve the prefix and any unwritten gap when a partial update
+        // first reaches beyond the inline block.
+        let mut larger = vec![0; end];
+        if let Self::Inline { words, .. } = self {
+            larger[..words.len()].copy_from_slice(words);
+        }
+        larger[offset..].copy_from_slice(values);
+        *self = Self::Constants(larger);
+    }
 }
 
 #[repr(C)]
@@ -4246,16 +4288,10 @@ impl State {
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
         let roots = self.roots(compute);
         let s = slot as usize;
-        if !matches!(roots.get(s), Some(Root::Constants(_))) {
-            set(roots, slot, Root::Constants(Vec::new()));
+        if roots.len() <= s {
+            roots.resize(s + 1, Root::None);
         }
-        if let Root::Constants(c) = &mut roots[s] {
-            let end = offset as usize + values.len();
-            if c.len() < end {
-                c.resize(end, 0);
-            }
-            c[offset as usize..end].copy_from_slice(values);
-        }
+        roots[s].write_constants(offset as usize, values);
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
@@ -4579,6 +4615,10 @@ impl State {
                     0
                 }
             },
+            (Some(Root::Inline { words, .. }), RootType::Constants) => {
+                // All unused words are zero, as for a missing dword below.
+                words.get(dword as usize).copied().unwrap_or(0)
+            }
             (Some(Root::Constants(c)), RootType::Constants) => {
                 c.get(dword as usize).copied().unwrap_or(0)
             }
@@ -4694,6 +4734,7 @@ impl State {
         for root in self.roots_ref(compute) {
             match root {
                 Root::View(address, _) => addresses.push(*address),
+                Root::Inline { words, len } => constants.extend_from_slice(&words[..usize::from(*len)]),
                 Root::Constants(values) => constants.extend_from_slice(values),
                 _ => {}
             }
@@ -5977,6 +6018,9 @@ impl State {
                     Root::None => {}
                     Root::Table(a) => {
                         let _ = write!(text, " {slot}=table {a:#x}");
+                    }
+                    Root::Inline { words, len } => {
+                        let _ = write!(text, " {slot}=constants {:x?}", &words[..usize::from(*len)]);
                     }
                     Root::Constants(v) => {
                         let _ = write!(text, " {slot}=constants {:x?}", &v[..v.len().min(48)]);
@@ -11278,6 +11322,47 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn short_constants_match_vector_updates_and_preserve_slot_size() {
+        use super::Root;
+        assert!(size_of::<Root>() <= size_of::<Vec<u32>>());
+        for mut root in [Root::None, Root::View(42, 8), Root::Table(42)] {
+            let mut reference = Vec::new();
+            for (offset, values) in [
+                (0, &[][..]),
+                (1, &[7]),
+                (2, &[9]),
+                (0, &[1, 2]),
+                (2, &[]),
+                (0, &[1, 2, 3]),
+                (1, &[4, 5]),
+                (6, &[4]),
+                (0, &[5]),
+                (3, &[6, 8]),
+                (9, &[]),
+            ] {
+                let end = offset + values.len();
+                reference.resize(reference.len().max(end), 0);
+                reference[offset..end].copy_from_slice(values);
+                root.write_constants(offset, values);
+                match &root {
+                    Root::Inline { words, len } => {
+                        assert_eq!(&words[..usize::from(*len)], reference);
+                        assert!(words[usize::from(*len)..].iter().all(|&x| x == 0));
+                    }
+                    Root::Constants(v) => {
+                        assert!(reference.len() > 3);
+                        assert_eq!(v, &reference);
+                    }
+                    _ => panic!("missing constants"),
+                }
+            }
+        }
+        let mut direct = Root::Table(42);
+        direct.write_constants(0, &[1, 2, 3, 4, 5]);
+        assert!(matches!(direct, Root::Constants(v) if v == [1, 2, 3, 4, 5]));
+    }
+
     use super::*;
 
     #[test]
