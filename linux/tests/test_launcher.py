@@ -69,6 +69,12 @@ class SettingsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "absolute path"):
                 launcher.commands("play", dict(values, streamline="relative"))
 
+    def test_runtime_paths_stay_on_one_line(self):
+        for key in ("dlss", "streamline", "fsr"):
+            for path in ("/models\n", "/models\rplugins"):
+                with self.subTest(key=key, path=path), self.assertRaisesRegex(ValueError, "single line"):
+                    launcher.commands("check", dict(self.values, **{key: path}))
+
     def test_prefix_is_scoped_to_original_runner(self):
         for current, other in (("wine", "Proton"), ("proton", "Wine")):
             with patch.dict(os.environ, {"VODKA_RUNNER": current, "WINEPREFIX": "/prefix"}):

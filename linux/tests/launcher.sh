@@ -204,6 +204,9 @@ LARP_DLSS_PATH='/media/DLSS models' LARP_STREAMLINE_DIR='/media/Streamline plugi
 grep -Fxq 'LARP_DLSS_PATH=Z:\media\DLSS models' "$scratch/preview"
 grep -Fxq 'LARP_STREAMLINE_DIR=Z:\media\Streamline plugins' "$scratch/preview"
 
+reject 'single line' env LARP_DLSS_PATH=$'/media/models\n' bash "$run" --print-env --config
+reject 'single line' env LARP_STREAMLINE_DIR=$'C:\\plugins\rpreview' bash "$run" --print-env --config
+
 # Also exercise a Linux source checkout with a custom Cargo target directory.
 touch "$package/.larp-root"
 ln -s "$package" "$scratch/checkout"

@@ -94,6 +94,8 @@ def commands(action, values):
              runner + "_prefix": "WINEPREFIX", runner: "WINE" if runner == "wine" else "PROTONPATH"}
     for key, variable in paths.items():
         if values[key]:
+            if any(c in values[key] for c in "\r\n"):
+                raise ValueError(f"Keep {PATHS[key]} on a single line.")
             env[variable] = os.path.expanduser(values[key])
     setup = ["bash", str(HERE / "setup.sh")]
     run = ["bash", str(HERE / "run.sh")]

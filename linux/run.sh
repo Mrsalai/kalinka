@@ -78,6 +78,8 @@ LARP_SHADER_REPLACE=$(wine_path "$shaders")
 extra_paths=()
 for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_STREAMLINE_DIR LARP_XESS_PATH LARP_SDL_PATH LARP_MODS_DIR LARP_MNK_BINDINGS; do
     value=${!key:-}
+    # Command substitution would silently strip trailing newlines from realpath.
+    [[ $value != *$'\r'* && $value != *$'\n'* ]] || die "$key must fit on a single line."
     [[ $value == /* ]] || continue
     path=$(linux_path "$value")
     if [[ $key == LARP_MNK_BINDINGS ]]; then
