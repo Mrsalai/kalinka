@@ -452,8 +452,8 @@ KeyboardDriving = 1
 VehicleAutoCenter = auto
 NativeActions = 1
 WheelWeaponSwitch = 1
-# 0 sends the keys as bound instead of following the title's controller layout.
-AutoPadLayout = 1
+# 0 (default) sends the keys as bound, as up to 0.6.3; 1 follows the title's controller layout.
+AutoPadLayout = 0
 Headlights = H
 QuickThrow = G
 SwitchShoulder = X
@@ -562,7 +562,8 @@ struct Bindings {
     aim: AimSettings,
     vehicle: VehicleSettings,
     native_actions: NativeActionSettings,
-    /// Follow the title's controller layout on foot and in vehicles (#1202).
+    /// Follow the title's controller layout on foot and in vehicles (#1202). Off by
+    /// default: following it changed keycaps and keys in prompts (#1473, #1569, #1638).
     auto_pad_layout: bool,
     prompts: PromptMode,
     /// 1-button Focus / Special (`LS + RS` simultaneously; default CapsLock).
@@ -897,7 +898,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool), String> {
         aim: AimSettings::default(),
         vehicle: VehicleSettings::default(),
         native_actions: NativeActionSettings::default(),
-        auto_pad_layout: true,
+        auto_pad_layout: false,
         prompts: PromptMode::default(),
         focus: vec![0x14],
         handbrake: 0x20,
@@ -4515,7 +4516,8 @@ mod tests {
         assert_eq!(walk_x.buttons & X, X);
 
         // When NativeActions = 0, aiming + X keeps Xbox X untouched.
-        assert!(parse("").unwrap().auto_pad_layout);
+        assert!(!parse("").unwrap().auto_pad_layout);
+        assert!(parse("AutoPadLayout = 1").unwrap().auto_pad_layout);
         assert!(!parse("AutoPadLayout = 0").unwrap().auto_pad_layout);
         assert!(parse("AutoPadLayout = maybe").is_err());
         let off = parse("NativeActions = 0\nWheelWeaponSwitch = 0\nLT = Mouse2\nX = Space, X\n")
