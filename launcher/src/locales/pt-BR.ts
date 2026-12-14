@@ -1108,4 +1108,15 @@ export default {
   "{0}/{1} runtimes verified": "{0}/{1} runtimes verificados",
   "−1 Level": "−1 nível",
   "−2 Levels": "−2 níveis"
+,
+  "Front: touchpads · Back: four rear paddles": "Frente: touchpads · Traseira: quatro botões traseiros",
+  "Front trackpads": "Touchpads frontais",
+  "Optional: use the left pad as a virtual left stick or D-pad.": "Opcional: use o touchpad esquerdo como analógico esquerdo virtual ou direcional.",
+  "Rear paddles": "Botões traseiros",
+  "Assign to gamepad button": "Atribuir a um botão do controle",
+  "Select a rear paddle in the diagram to configure it. The four paddles remain independently assignable.": "Selecione um botão traseiro no diagrama para configurá-lo. Os quatro botões podem ser atribuídos individualmente.",
+  "Gyroscope camera": "Câmera com giroscópio",
+  "Use gyro movement to control the camera. Applies at next game launch.": "Use o movimento do giroscópio para controlar a câmera. A alteração será aplicada na próxima inicialização do jogo.",
+  "Trackpad haptics": "Resposta tátil dos touchpads",
+  "Enable or disable the short tactile pulse when pressing either trackpad.": "Ative ou desative o pulso tátil curto ao pressionar qualquer um dos touchpads.",
 } satisfies Record<string, string>
