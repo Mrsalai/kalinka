@@ -135,7 +135,7 @@ const TITLE_CASE: Values = {
 
 const DEFAULT_STEAM_CONTROLLER_CONFIG: SteamControllerConfig = {
   gyroEnabled: true,
-  gyroActivation: 'always',
+  gyroActivation: 'touch',
   gyroSensitivity: 1.5,
   gyroInvertX: false,
   gyroInvertY: false,
