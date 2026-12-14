@@ -73,6 +73,36 @@ fn raw_heap_load_guard(s: &mut Shader, c: usize, stride: V, active: Option<V>) -
     }
 }
 
+/// The handle, row and guard stay the same. A known column lets the
+/// driver consume a single extract instead of a four-way dynamic choice.
+pub(in crate::emit) fn load_cbuffer_dword(
+    s: &mut Shader, c: usize, h: V, byte: V, stage: HwStage, passes: u32,
+) -> V {
+    let fixed = if stage == HwStage::Cs && passes & super::bitcode::opt::CBUFFER_ROWS != 0 {
+        s.m.cbuffer_row(c, byte)
+    } else {
+        None
+    };
+    let four = s.m.i32(4);
+    let ri = s.m.bin(c, Bin::LShr, fixed.map_or(byte, |(a, _)| a), four);
+    let r = s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, ri]);
+    if let Some((_, col)) = fixed {
+        return s.m.extract(c, r, col);
+    }
+    let two = s.m.i32(2);
+    let three = s.m.i32(3);
+    let comp = s.m.bin(c, Bin::LShr, byte, two);
+    let comp = s.m.bin(c, Bin::And, comp, three);
+    let mut x = s.m.extract(c, r, 0);
+    for j in 1..4 {
+        let e = s.m.extract(c, r, j);
+        let jc = s.m.i32(j);
+        let is = s.m.cmp(c, pred::EQ, comp, jc);
+        x = s.m.select(c, is, e, x);
+    }
+    x
+}
+
 /// Round to nearest, breaking ties toward positive infinity. Adding 0.5 in
 /// f32 first would round 0.5.next_down() up to 1 and shift odd integers
 /// between 2^23 and 2^24. Keep the original floor for NaN and infinities.
@@ -9947,29 +9977,7 @@ impl<'a> Lower<'a> {
 
     /// The dword at a computed byte address of a constant buffer.
     fn cbuffer_dword(&mut self, h: V, a: V) -> V {
-        let c = self.cur;
-        let four = self.s.m.i32(4);
-        let ri = self.s.m.bin(c, Bin::LShr, a, four);
-        let r = self.s.op(
-            c,
-            "cbufferLoadLegacy.i32",
-            Attr::ReadOnly,
-            self.s.t.cbuf_ret,
-            59,
-            &[h, ri],
-        );
-        let two = self.s.m.i32(2);
-        let three = self.s.m.i32(3);
-        let comp = self.s.m.bin(c, Bin::LShr, a, two);
-        let comp = self.s.m.bin(c, Bin::And, comp, three);
-        let mut x = self.s.m.extract(c, r, 0);
-        for j in 1..4 {
-            let e = self.s.m.extract(c, r, j);
-            let jc = self.s.m.i32(j);
-            let is = self.s.m.cmp(c, pred::EQ, comp, jc);
-            x = self.s.m.select(c, is, e, x);
-        }
-        x
+        load_cbuffer_dword(&mut self.s, self.cur, h, a, self.x.native.stage, super::shader_opt())
     }
 
     /// `channels` channels of the element at byte `off` of raw buffer `h`,

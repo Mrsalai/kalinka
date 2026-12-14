@@ -356,10 +356,19 @@ pub(crate) fn mode() -> Mode {
 
 /// The blob's name the manifest has for the title pipeline with `key`.
 pub(crate) fn expected(key: &str) -> Option<String> {
+    expected_key(key).map(|name| to_hex(&name))
+}
+
+fn expected_key(key: &str) -> Option<[u8; 16]> {
     let loaded = MANIFEST.get()?;
     let key = hex16(key)?;
-    let name = *state(loaded).entries.get(&key)?;
-    Some(to_hex(&name))
+    state(loaded).entries.get(&key).copied()
+}
+
+/// Restrict the reader's shortcut to the normal skip policy. Verification
+/// runs must describe each pipeline and compare the resulting name.
+pub(super) fn indexed_hit(key: &str) -> bool {
+    mode() == Mode::On && expected_key(key).is_some_and(|name| super::blobs::indexed(&name))
 }
 
 /// The title pipeline with `key` was made, loaded or passed over under the

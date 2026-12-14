@@ -141,13 +141,54 @@ pub(crate) fn shed_dxil() {
     if !shed_dxil_enabled() {
         return;
     }
+    // The final worker, render-phase fence and progress thread can observe
+    // the same drain. Serialize snapshots so a completed sweep leaves empty
+    // slots for the next caller instead of three concurrent disk probes.
+    static SWEEP: Mutex<()> = Mutex::new(());
+    let _sweep = SWEEP.lock().unwrap_or_else(|e| e.into_inner());
     let snapshot: Vec<Arc<Shader>> = {
         let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
     };
+    let workers = if snapshot.len() >= 512 && make::bulk_building() {
+        compile_slots(std::thread::available_parallelism().map_or(1, |n| n.get()).min(6))
+    } else {
+        1
+    };
+    let (count, freed) = if workers == 1 {
+        shed_batch(&snapshot)
+    } else {
+        // Claim small batches so uneven disk latency can't strand a worker.
+        // The caller drains any remaining work even if all spawns fail.
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+        let next = AtomicUsize::new(0);
+        let count = AtomicU64::new(0);
+        let freed = AtomicU64::new(0);
+        let sweep = || {
+            const BATCH: usize = 32;
+            while let Some(rest) = snapshot.get(next.fetch_add(BATCH, Relaxed)..) {
+                let (n, bytes) = shed_batch(&rest[..rest.len().min(BATCH)]);
+                count.fetch_add(n, Relaxed);
+                freed.fetch_add(bytes, Relaxed);
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..workers {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, sweep);
+            }
+            sweep();
+        });
+        (count.into_inner(), freed.into_inner())
+    };
+    if count > 0 {
+        tracing::info!(count, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)), "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
+    }
+}
+
+fn shed_batch(snapshot: &[Arc<Shader>]) -> (u64, u64) {
     let mut count = 0u64;
     let mut freed = 0u64;
-    for s in &snapshot {
+    for s in snapshot {
         for quad in [false, true] {
             if let Some(bytes) = s.shed_dxil_if_safe(quad) {
                 count += 1;
@@ -159,9 +200,7 @@ pub(crate) fn shed_dxil() {
             freed += bytes;
         }
     }
-    if count > 0 {
-        tracing::info!(count, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)), "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
-    }
+    (count, freed)
 }
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
@@ -308,10 +347,11 @@ impl Shader {
     fn translated_slow(&self) -> Option<&Translated> {
         timed(
             &self.translated,
+            self.stage == "compute",
             || {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false, spill_cell);
+                let mut done = translate(&self.container, spill_cell);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -433,13 +473,13 @@ impl Shader {
     #[cold]
     #[inline(never)]
     fn unreplaced_translated_slow(&self) -> Option<&Translated> {
-        timed(&self.unreplaced, || {
+        timed(&self.unreplaced, self.stage == "compute", || {
             if self.container.is_empty() {
                 return None;
             }
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, false, spill_cell);
+            let done = translate(&self.container, spill_cell);
             drop(zone);
             match done {
                 Ok(mut t) => { t.store_dxil(); Some(t) },
@@ -476,32 +516,51 @@ impl Shader {
     fn quad_translated_slow(&self) -> Option<&Translated> {
         timed(
             &self.quad,
+            false,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
-                    }
+                if self.stage != "pixel" {
+                    return None;
+                }
+                let base = self.translated()?;
+                if base.replaced {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
+                         mask are drawn whole"
+                    );
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, None);
+                // The quad mask changes only the emitted host program. Both
+                // translations use the exact same native container metadata.
+                let done = crate::shader_cache::host_shader_quad_masked(&self.container);
                 drop(zone);
                 match done {
-                    Ok(mut t) => { t.store_dxil();
-                        let first = depth_first(&self.container);
-                        let stores = t.stores || t.stores_images;
-                        tracing::trace!(
-                            hash = %self.hash,
-                            depth_tested_first_on_the_console = first,
-                            stores,
-                            "quad mask variant: translated"
-                        );
-                        #[cfg(feature = "diagnostics")]
-                        crate::draw::quad_variant_translated(first, stores);
+                    Ok(host) => {
+                        let mut t = Translated {
+                            host,
+                            used: base.used.clone(),
+                            stores: base.stores,
+                            stores_by_address: base.stores_by_address,
+                            stores_images: base.stores_images,
+                            threads: base.threads,
+                            replaced: false,
+                            dxil: Mutex::new(None),
+                            plan: OnceLock::new(),
+                        };
+                        t.store_dxil();
+                        if cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::TRACE) {
+                            let first = depth_first(&self.container);
+                            let stores = t.stores || t.stores_images;
+                            tracing::trace!(
+                                hash = %self.hash,
+                                depth_tested_first_on_the_console = first,
+                                stores,
+                                "quad mask variant: translated"
+                            );
+                            #[cfg(feature = "diagnostics")]
+                            crate::draw::quad_variant_translated(first, stores);
+                        }
                         Some(t)
                     }
                     Err(e) => {
@@ -546,10 +605,12 @@ fn shed_slot(
 /// waited for another's to be made. Read by the "host pipelines: all made" line.
 pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Subset of maker time above. Includes translation-cache reads on a warm start.
+pub(crate) static COMPUTE_TRANSLATION_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
-fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+fn timed(cell: &OnceLock<Option<Translated>>, compute: bool, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
     if let Some(t) = cell.get() {
         return t.as_ref();
     }
@@ -561,6 +622,9 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    if compute && made_here {
+        COMPUTE_TRANSLATION_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    }
     t.as_ref()
 }
 
@@ -717,7 +781,6 @@ fn untranslated(
 /// (`larp_shader::emit::translate_quad_masked`).
 fn translate(
     container: &[u8],
-    quad_masked: bool,
     builder_spilled: Option<&OnceLock<bool>>,
 ) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
@@ -731,11 +794,11 @@ fn translate(
     if let Some(cell) = builder_spilled {
         let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
     }
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
-    };
+    // Deriving the disk key used to inflate these same native programs
+    // again, even for a cache hit.
+    let host = crate::shader_cache::host_shader_with_rules(container, || {
+        larp_shader::emit::rules_for_decoded(&c, &programs)
+    })?;
     Ok(native_half(host, programs))
 }
 
@@ -918,11 +981,16 @@ pub(crate) fn making() -> u64 {
 }
 
 /// Host pipelines, for the performance panel: made (compiled by the
-/// driver) and loaded from the library since the start; being made now (our
+/// driver) and reused (from a blob or another job) since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.
 pub(crate) fn host_counts() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
-    [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
+    [
+        blobs::MADE.load(Relaxed),
+        blobs::LOADED.load(Relaxed) + blobs::SHARED.load(Relaxed),
+        make::making_now(),
+        make::waiting(),
+    ]
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -1232,8 +1300,10 @@ pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
 mod manifest;
+mod prepared;
 
 pub use host::compiler_guard::with_offline_shader;
+pub use prepared::PreparedPipelines;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1292,6 +1362,7 @@ pub(crate) use make::{
     avail_memory_headroom, drawn_preload_floor, recovering_preloads, resample_drawn_preloads,
 };
 pub use make::with_render_phase_preloads;
+pub use make::prepare_recorded;
 
 #[test]
 fn only_a_working_render_phase_barrier_allows_input_during_startup() {

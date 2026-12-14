@@ -1207,7 +1207,7 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let made = super::blobs::pipeline(
+            let made = super::blobs::gameplay_pipeline(
                 &name,
                 "compute",
                 // SAFETY: the description points at live data; the cached
@@ -1428,7 +1428,7 @@ impl HostPipeline {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
-            super::blobs::pipeline(
+            super::blobs::gameplay_pipeline(
                 name,
                 "graphics",
                 // SAFETY: the description points at live data; the cached
@@ -1592,7 +1592,7 @@ fn stream_pipeline<S>(
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
     let device = device.cast::<ID3D12Device2>()?;
-    super::blobs::pipeline(
+    super::blobs::gameplay_pipeline(
         name,
         kind,
         |attempt| match attempt.cached {
@@ -2313,6 +2313,30 @@ mod tests {
         };
         let subobject = InputLayoutSubobject { kind: 12, _pad: 0, layout };
         unsafe { g.read(12, std::ptr::from_ref(&subobject).cast()) }
+    }
+
+    #[test]
+    fn gameplay_names_separate_effective_pipeline_variants() {
+        use super::super::blobs::name;
+
+        let g = GraphicsState::default();
+        let code: &[&[u8]] = &[b"vertex", b"pixel"];
+        let graphics = name("graphics", b"root", code, g.describe());
+        let depth = GraphicsState { depth_bounds: true, ..Default::default() };
+        let mut input = GraphicsState::default();
+        push_input(&mut input, "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0);
+        for other in [
+            name("graphics", b"root+places", code, g.describe()),
+            name("graphics", b"root", &[b"vertex", b"replacement"], g.describe()),
+            name("graphics", b"root", code, depth.describe()),
+            name("graphics", b"root", code, input.describe()),
+            name("graphics", b"root", code, &format!("{} quad mask", g.describe())),
+            name("graphics rectangles", b"root", &[b"vertex", b"pixel", b"gs"], g.describe()),
+            name("graphics rectangles zero-gs", b"root", code, g.describe()),
+            name("mesh triangles", b"root", code, g.describe()),
+        ] {
+            assert_ne!(graphics, other);
+        }
     }
 
     #[test]

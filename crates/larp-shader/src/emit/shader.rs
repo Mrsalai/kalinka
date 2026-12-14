@@ -899,7 +899,11 @@ impl Shader {
             .collect();
         self.m.set_strict_outputs(strict_outputs);
         self.m.set_allow_fmad_contract(fast_fp);
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let options = super::shader_opt();
+        let mut passes = options & super::bitcode::opt::MODULE;
+        if self.threads.is_some() && self.mesh.is_none() && passes & super::bitcode::opt::FOLD != 0 {
+            passes |= options & super::bitcode::opt::COMPUTE_FIELDS;
+        }
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();

@@ -304,8 +304,15 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_with_rules(container, || larp_shader::emit::rules_for(container))
+}
+
+pub(crate) fn host_shader_with_rules(
+    container: &[u8],
+    rules: impl FnOnce() -> [u8; 32],
+) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, false, translate)
+    translation(container, false, rules, translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -313,7 +320,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, true, translate)
+    translation(container, true, || larp_shader::emit::rules_for(container), translate)
 }
 
 fn variant_id(quad: bool) -> &'static str {
@@ -324,13 +331,13 @@ fn variant_id(quad: bool) -> &'static str {
     }
 }
 
-fn translation_key(container: &[u8], quad: bool, strips: Strips) -> CacheKey {
+fn translation_key(container: &[u8], quad: bool, strips: Strips, rules: [u8; 32]) -> CacheKey {
     cache_key(
         variant_id(quad),
         build(),
         larp_shader::emit::host_uses_wave32(),
         larp_shader::emit::differs_by_diagnostics(container),
-        &postfx_key(larp_shader::emit::rules_for(container), strips),
+        &postfx_key(rules, strips),
         container,
     )
 }
@@ -338,12 +345,15 @@ fn translation_key(container: &[u8], quad: bool, strips: Strips) -> CacheKey {
 /// Probe persistence before shedding DXIL. A miss must never translate,
 /// repair an entry or contribute to gameplay hit/miss counts.
 pub(crate) fn cached_dxil(container: &[u8], quad: bool) -> Option<Vec<u8>> {
-    CACHE.cached_dxil(|| translation_key(container, quad, postfx_strips(container)))
+    CACHE.cached_dxil(|| {
+        translation_key(container, quad, postfx_strips(container), larp_shader::emit::rules_for(container))
+    })
 }
 
 fn translation(
     container: &[u8],
     quad: bool,
+    rules: impl FnOnce() -> [u8; 32],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     // Use the same strips for the key and for translation on a miss,
@@ -352,7 +362,7 @@ fn translation(
     let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
     let out = CACHE.cached(
         container,
-        || translation_key(container, quad, strips),
+        || translation_key(container, quad, strips, rules()),
         translate,
     );
     if strips.any() {
@@ -632,6 +642,14 @@ fn entry_digest(key: &CacheKey, body: &[u8]) -> blake3::Hash {
 
 /// Little-endian words and length-prefixed lists followed by the digest.
 fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
+    let mut out = shader_body(s);
+    let digest = entry_digest(key, &out);
+    out.extend_from_slice(digest.as_bytes());
+    out
+}
+
+/// Complete stage, bytecode and binding metadata after any replacements.
+pub(crate) fn shader_body(s: &HostShader) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
@@ -705,8 +723,6 @@ fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
-    let digest = entry_digest(key, &out);
-    out.extend_from_slice(digest.as_bytes());
     out
 }
 
@@ -815,6 +831,49 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Read the results of an isolated Play run. Validate copies of all
+    /// compute programs, including their DXIL metadata, without editing the cache.
+    #[test]
+    #[ignore = "set LARP_TEST_SHADER_CACHE to an isolated shaders directory and install the DXIL validator"]
+    fn recorded_compute_dxil_validates() {
+        use larp_shader::emit::validator::Validator;
+        let mut validator = Validator::load(Validator::default_path().as_deref()).unwrap();
+        let root = std::env::var_os("LARP_TEST_SHADER_CACHE").expect("shaders directory");
+        let compute = STAGES.iter().position(|s| *s == HwStage::Cs).unwrap() as u32;
+        let mut checked = 0;
+        let mut rejected = 0;
+        for subdir in std::fs::read_dir(root).unwrap() {
+            let subdir = subdir.unwrap();
+            if !subdir.file_type().unwrap().is_dir() || subdir.file_name().len() != 2 {
+                continue;
+            }
+            for entry in std::fs::read_dir(subdir.path()).unwrap() {
+                let entry = entry.unwrap();
+                let hex = format!("{}{}", subdir.file_name().to_string_lossy(), entry.file_name().to_string_lossy());
+                let Ok(key) = blake3::Hash::from_hex(&hex) else { continue };
+                let mut bytes = std::fs::read(entry.path()).unwrap();
+                assert!(bytes.starts_with(MAGIC), "{hex}");
+                if bytes[4..8] != compute.to_le_bytes() {
+                    continue;
+                }
+                let (body, digest) = bytes.split_last_chunk_mut::<{ blake3::OUT_LEN }>().unwrap();
+                let actual = blake3::Hasher::new().update(key.as_bytes()).update(body).finalize();
+                assert_eq!(actual.as_bytes(), digest, "{hex}");
+                let len = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
+                if let Err(reason) = validator.validate(&mut body[12..12 + len]) {
+                    rejected += 1;
+                    if rejected <= 5 {
+                        eprintln!("{hex} rejected: {reason}");
+                    }
+                }
+                checked += 1;
+            }
+        }
+        eprintln!("compute validation checked={checked} rejected={rejected}");
+        assert!(checked > 0);
+        assert_eq!(rejected, 0);
+    }
 
     struct Fixture {
         root: PathBuf,
