@@ -231,6 +231,7 @@ export interface Bindings {
   vehicleAutoCenter: AutoCenterMode
   nativeActions: boolean
   aircraftBumperYaw: boolean
+  aircraftTenkeyless: boolean
   autoPadLayout: boolean
   wheelWeaponSwitch: boolean
   sprintMode: SprintMode
