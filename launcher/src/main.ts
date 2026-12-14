@@ -933,6 +933,11 @@ function updateChrome(): void {
     btn.tabIndex = selected ? 0 : -1
   }
 
+  const steamInstallButton = document.querySelector<HTMLButtonElement>('[data-action="steam-install-sdl"]')
+  if (steamInstallButton) {
+    steamInstallButton.disabled = !config.paths.larpExe || runtimeBusy || isBusyProcess() || updateInstalling
+  }
+
   const runtimesBadge = el('nav-badge-runtimes')
   if (runtimesBadge) {
     const missing = selectedRuntimes().pending.length
@@ -2501,7 +2506,7 @@ function renderSteamControllerSvg(): string {
     const selected = steamSelectedControl === control.id
     const radius = control.radius ?? 18
     const mapped = config.buttonMap[control.id] ?? 'None'
-    return `<g class="steam-hit${selected ? ' selected' : ''}" role="button" tabindex="0"
+    return `<g id="steam-control-${esc(control.id)}" class="steam-hit${selected ? ' selected' : ''}" role="button" tabindex="0"
       data-steam-control="${esc(control.id)}" aria-label="${tx(control.label)} — ${tx(mapped)}">
       <circle class="steam-hit-ring" cx="${control.x}" cy="${control.y}" r="${radius}"></circle>
       <text class="steam-hit-label" x="${control.x}" y="${control.y + 3}">${esc(control.label)}</text>
