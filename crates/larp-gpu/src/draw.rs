@@ -10340,6 +10340,36 @@ impl State {
         out
     }
 
+    fn before_shown_target(&self, list: &HostList, triangle: bool) {
+        let (has_depth, target) = if self.pending_replay {
+            if !self.targets_set {
+                return;
+            }
+            let has_depth = self
+                .depth_view
+                .is_some_and(|r| crate::resource::host_resource(r.resource).is_some());
+            let &[record] = self.target_views.as_slice() else {
+                return;
+            };
+            (has_depth, record.resource)
+        } else {
+            let &[target] = self.targets.as_slice() else {
+                return;
+            };
+            (self.depth != 0, target as This)
+        };
+        if has_depth {
+            return;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        if p.compute || p.mesh {
+            return;
+        }
+        crate::hudless::before_target_draw(list, target, p, triangle);
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -10355,6 +10385,11 @@ impl State {
         self.trace("draw", vertices, first);
         let prepared = self.prepare_for(list, false);
         let ready = prepared.is_some();
+        // After prepare_for: the composite's target is bound as a render target
+        // in this list, so its layout is known (VODKA #1631, Rainmaker33).
+        if ready && crate::hudless::wanted() {
+            self.before_shown_target(list, vertices == 3 && instances == 1);
+        }
         // Zero-GS rectangle pipelines expand counts `3 -> 6` directly into a
         // triangle list without VB expansion; GS rectangle pipelines draw the
         // title's 3 vertices as they are; others fall back to CPU VB expansion.
@@ -10535,6 +10570,8 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
+        // The interface composite is a plain three-vertex draw (`draw`), whose
+        // hook runs after its preparation; an indexed draw is never it.
         let draw = resolve_indexed(self.topology, || {
             Self::direct_pipeline(self.pipeline as This, false).map(|p| (p, p.rects))
         });
