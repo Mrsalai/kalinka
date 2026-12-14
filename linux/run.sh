@@ -4,21 +4,34 @@ set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
 mode=play
+prepare_mode=
 print_env=0
 game=
+game_dir=
 while (($#)); do
     case $1 in
-        --dry-run|--config|--prepare-shaders|--translate)
-            [[ $mode == play ]] || die 'Choose only one of --dry-run, --config, --prepare-shaders, or --translate.'
-            mode=${1#--} ;;
+        --dry-run|--config|--prepare|--prepare-shaders|--translate)
+            [[ $mode == play ]] || die 'Choose only one of --dry-run, --config, --prepare, --prepare-shaders, or --translate.'
+            mode=${1#--}
+            if [[ $mode == prepare ]]; then
+                shift
+                case ${1:-} in
+                    full|balanced|fast) prepare_mode=$1 ;;
+                    *) die '--prepare requires full, balanced or fast.' ;;
+                esac
+            fi ;;
         --print-env) print_env=1 ;;
         -h|--help)
             echo 'Usage: bash linux/run.sh [--print-env] [--dry-run] GAME_EXE_OR_DIR [-- vodka run options...]'
+            echo '       bash linux/run.sh [--print-env] --prepare full|balanced|fast GAME_EXE_OR_DIR'
             echo '       bash linux/run.sh [--print-env] --prepare-shaders|--translate GAME_DIR [-- options...]'
             echo '       bash linux/run.sh [--print-env] --config'
+            echo 'Preparation scans the game directory without starting gameplay.'
             echo 'Only --print-env skips Wine/Proton. --dry-run loads the title and stops after import binding.'
             exit 0 ;;
-        --) shift; break ;;
+        --)
+            [[ $mode != prepare ]] || die '--prepare takes no additional arguments.'
+            shift; break ;;
         -*) die "Unknown option $1. Put vodka run options after --." ;;
         *) [[ -z $game ]] || die 'Pass one game path.'; game=$1 ;;
     esac
@@ -36,14 +49,9 @@ elif [[ $mode == prepare-shaders || $mode == translate ]]; then
     fi
     [[ -d $game && -r $game ]] || die "Game folder missing or unreadable: $game"
     game=$(linux_path "$game")
+    game_dir=$game
     args=("$mode" "$(wine_path "$game")" "$@")
 else
-    # Only the wrapper controls execution. The second separator belongs to
-    # clap and everything beyond it is a literal argument for the title.
-    for arg in "$@"; do
-        [[ $arg != -- ]] || break
-        [[ $arg != --execute && $arg != --execute=* ]] || die 'Do not forward --execute. Omit --dry-run to play.'
-    done
     game=${game:-${LARP_GAME_EXE:-}}
     [[ -n $game ]] || die 'Pass the game executable or folder, or set LARP_GAME_EXE.'
     if [[ -d $game ]]; then
@@ -51,10 +59,24 @@ else
         game=$game/game_scarlett_master.exe
     fi
     [[ -f $game && -r $game ]] || die "Game executable missing or unreadable: $game"
+    [[ ${game,,} == *.exe ]] || die 'Choose the game executable (.exe) or its folder.'
     game=$(linux_path "$game")
-    args=(run "$(wine_path "$game")")
-    if [[ $mode == play ]]; then args+=(--execute); fi
-    args+=("$@")
+    game_dir=$(dirname -- "$game")
+    if [[ $mode == prepare ]]; then
+        # Scan the same directory the Windows launcher uses, including archives
+        # alongside the executable, even when passed a parent or the file itself.
+        args=(prepare-shaders "$(wine_path "$game_dir")" --prepare-mode "$prepare_mode")
+    else
+        # Only the wrapper controls execution. The second separator belongs to
+        # clap and everything beyond it is a literal argument for the title.
+        for arg in "$@"; do
+            [[ $arg != -- ]] || break
+            [[ $arg != --execute && $arg != --execute=* ]] || die 'Do not forward --execute. Omit --dry-run to play.'
+        done
+        args=(run "$(wine_path "$game")")
+        if [[ $mode == play ]]; then args+=(--execute); fi
+        args+=("$@")
+    fi
 fi
 
 preflight
@@ -81,9 +103,7 @@ export VKD3D_CONFIG=${VKD3D_CONFIG-pipeline_library_app_cache}
 if [[ $runner == proton ]]; then
     export STEAM_COMPAT_INSTALL_PATH=${STEAM_COMPAT_INSTALL_PATH:-$bin}
     expose_paths "$bin" "$shaders" "$data" "$cache" "$WINEPREFIX" "${extra_paths[@]}"
-    if [[ -n $game ]]; then
-        if [[ -d $game ]]; then expose_paths "$game"; else expose_paths "$(dirname -- "$game")"; fi
-    fi
+    if [[ -n $game_dir ]]; then expose_paths "$game_dir"; fi
 else
     export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}d3d12,d3d12core,dxgi=n"
 fi
