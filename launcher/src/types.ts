@@ -90,6 +90,7 @@ export interface Definition {
   choices: string[]
   defaultDetail: string | null
   advanced: boolean
+  group: string | null
   launchOnly: boolean
 }
 

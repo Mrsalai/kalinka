@@ -12,7 +12,6 @@ import {
   advancedEngineFields,
   allowsNative,
   renderDimensions,
-  advancedGroup,
   advancedGroups,
   advancedOverrideFields,
   autoCenterOptions,
@@ -2497,7 +2496,7 @@ function drawSettingsTabContent(): void {
     .map(group => {
       const defs = advancedDefs.filter(
         def =>
-          advancedGroup(def) === group &&
+          def.group === group &&
           matches('Untested Title Graphics', 'untested engine graphics', group, def.key, def.label, def.description, ...def.choices, ...def.choices.map(formatChoiceLabel)),
       )
       if (!defs.length) return ''
