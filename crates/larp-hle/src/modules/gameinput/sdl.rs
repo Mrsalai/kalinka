@@ -170,6 +170,11 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    num_gamepad_touchpads: c"SDL_GetNumGamepadTouchpads" => unsafe extern "C" fn(Gamepad) -> c_int,
+    gamepad_touchpad_finger: c"SDL_GetGamepadTouchpadFinger" => unsafe extern "C" fn(Gamepad, c_int, c_int, *mut bool, *mut f32, *mut f32, *mut f32) -> bool,
+    gamepad_has_sensor: c"SDL_GamepadHasSensor" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
+    set_gamepad_sensor_enabled: c"SDL_SetGamepadSensorEnabled" => unsafe extern "C" fn(Gamepad, c_int, bool) -> bool,
+    get_gamepad_sensor_data: c"SDL_GetGamepadSensorData" => unsafe extern "C" fn(Gamepad, c_int, *mut f32, c_int) -> bool,
 }
 
 impl Api {
@@ -386,6 +391,31 @@ struct Pad {
 struct Raw {
     buttons: u32,
     axes: [i16; AXES],
+    /// Right trackpad finger 0; normalized coordinates and pressure from SDL.
+    trackpad: [f32; 3],
+    /// Gyroscope angular velocity in radians/second (pitch, yaw, roll).
+    gyro: [f32; 3],
+}
+
+
+/// Opt-in gyro-to-camera mapping. SDL exposes Steam Controller 2026 gyro
+/// through SDL_SENSOR_GYRO without requiring Steam or Steam Input.
+fn gyro_camera_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_STEAM_GYRO").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    });
+    *ENABLED
+}
+
+/// Multiplier converting angular velocity (rad/s) to the game's right-stick range.
+fn gyro_sensitivity() -> f32 {
+    static GAIN: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_STEAM_GYRO_SENSITIVITY").ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 20.0)
+            .unwrap_or(1.5)
+    });
+    *GAIN
 }
 
 fn buttons_from(mut pressed: impl FnMut(c_int) -> bool) -> u32 {
@@ -397,11 +427,28 @@ fn buttons_from(mut pressed: impl FnMut(c_int) -> bool) -> u32 {
 
 impl Raw {
     fn read(api: &Api, gamepad: Gamepad) -> Raw {
-        // SAFETY: an open gamepad and SDL's button and axis numbers.
+        // SAFETY: an open gamepad and SDL's button, axis, touchpad and sensor APIs.
         unsafe {
+            let mut down = false;
+            let mut x = 0.5;
+            let mut y = 0.5;
+            let mut pressure = 0.0;
+            // SDL 3.4.10 exposes both Steam Controller (2026) trackpads.
+            // Touchpad 1 is the right pad on dual-trackpad devices.
+            if (api.num_gamepad_touchpads)(gamepad) > 1 {
+                let _ = (api.gamepad_touchpad_finger)(
+                    gamepad, 1, 0, &mut down, &mut x, &mut y, &mut pressure,
+                );
+            }
+            let mut gyro = [0.0f32; 3];
+            if (api.gamepad_has_sensor)(gamepad, 2) {
+                let _ = (api.get_gamepad_sensor_data)(gamepad, 2, gyro.as_mut_ptr(), 3);
+            }
             Raw {
                 buttons: buttons_from(|button| (api.get_gamepad_button)(gamepad, button)),
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
+                trackpad: if down { [x, y, pressure] } else { [0.5, 0.5, 0.0] },
+                gyro,
             }
         }
     }
@@ -419,14 +466,26 @@ impl Raw {
         ] = self.axes.map(f32::from);
         let stick = |v: f32| (v / 32767.0).clamp(-1.0, 1.0);
         let trigger = |v: f32| (v / 32767.0).clamp(0.0, 1.0);
+        // Prefer a touched right trackpad as a direct, absolute camera stick.
+        // Otherwise optionally expose gyro angular velocity as a virtual stick.
+        let (right_x, right_y) = if self.trackpad[2] > 0.05 {
+            ((self.trackpad[0] * 2.0 - 1.0).clamp(-1.0, 1.0),
+             (0.5 - self.trackpad[1]).mul_add(2.0, 0.0).clamp(-1.0, 1.0))
+        } else if gyro_camera_enabled() {
+            let gain = gyro_sensitivity();
+            ((self.gyro[1] * gain).clamp(-1.0, 1.0),
+             (-self.gyro[0] * gain).clamp(-1.0, 1.0))
+        } else {
+            (stick(right_x), stick(-right_y))
+        };
         PadState {
             buttons: self.buttons,
             left_trigger: trigger(left_trigger),
             right_trigger: trigger(right_trigger),
             left_x: stick(left_x),
             left_y: stick(-left_y),
-            right_x: stick(right_x),
-            right_y: stick(-right_y),
+            right_x,
+            right_y,
         }
     }
 
@@ -533,6 +592,11 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
+            // SDL owns sensor state on this thread. Enable the gyro when
+            // present; it remains inert unless LARP_STEAM_GYRO=1 is set.
+            if unsafe { (self.api.gamepad_has_sensor)(gamepad, 2) } {
+                let _ = unsafe { (self.api.set_gamepad_sensor_enabled)(gamepad, 2, true) };
+            }
             let is_playstation = is_playstation_name(&name);
             tracing::info!(slot, is_playstation, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
