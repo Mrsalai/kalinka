@@ -1332,5 +1332,9 @@ export default {
   "Gyroscope camera": "자이로 카메라",
   "Use gyro movement to control the camera. Applies at next game launch.": "자이로 움직임으로 카메라를 조작합니다. 다음 게임 실행부터 적용됩니다.",
   "Trackpad haptics": "터치패드 햅틱",
-  "Enable or disable the short tactile pulse when pressing either trackpad.": "터치패드 중 하나를 누를 때 짧은 촉각 펄스를 켜거나 끕니다.",
+  "Enable or disable the short tactile pulse when pressing either trackpad.": "터치패드 중 하나를 누를 때 짧은 촉각 펄스를 켜거나 끕니다.",,
+  "Gyro activation": "자이로 활성화",
+  "Always active": "항상 활성화",
+  "Only while touching": "터치할 때만",
+  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "터치 모드에서는 터치패드 또는 오른쪽 스틱을 터치하는 동안 자이로로 카메라를 조작합니다.",
 } satisfies Record<string, string>
