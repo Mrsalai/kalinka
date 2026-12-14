@@ -380,3 +380,132 @@ fn single_returning_lds_counter_atomic_keeps_two_host_waves() {
     ];
     check_selection(&body, 64, false);
 }
+
+/// `LARP_HOST_FLOAT` (larpcity/larp #484, `lower::host_float_bits`): each bit changes only its
+/// own instruction's lowering, and nothing changes off NVIDIA. Ported from that PR's
+/// `bitmask_isolates_each_fast_path_in_emitted_dxil` and
+/// `wave32_non_nvidia_keeps_host_float_disabled_while_nvidia_enables_it`; its runs on a device
+/// (hardware and WARP) need the D3D12 test harness this tree does not have.
+mod host_float_tests {
+    use super::*;
+
+    fn with_float_bits<R>(bits: u32, f: impl FnOnce() -> R) -> R {
+        struct Reset(Option<u32>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                lower::set_test_host_float_bits(self.0);
+            }
+        }
+        let _reset = Reset(lower::set_test_host_float_bits(Some(bits)));
+        f()
+    }
+
+    const fn vgpr(n: u8) -> u16 {
+        256 + n as u16
+    }
+
+    const fn vop1(op: u32, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | op << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn vop2(op: u32, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+        (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+    }
+
+    const fn v_mov_lit(vdst: u8, lit: u32) -> [u32; 2] {
+        [vop1(0x01, vdst, 0xFF), lit]
+    }
+
+    /// VOP3 `v_med3_f32 vdst, src0, src1, src2`.
+    const fn vop3_med3(vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [(0x35 << 26) | (0x157 << 16) | (vdst as u32), ((src2 as u32) << 18) | ((src1 as u32) << 9) | (src0 as u32)]
+    }
+
+    /// `body` (reading v1..v4, writing v0) as [`super::super::emit`] translates it.
+    fn build_valu_cs(body: &[u32]) -> HostShader {
+        let native = compute(body, 0);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+        let io = io::raise(&p, &native).expect("IO");
+        let shader = super::super::emit(&EMPTY, &native, &p, &st, &io, &res).expect("emit");
+        validate(&shader);
+        shader
+    }
+
+    /// The DXIL of `body` with `LARP_HOST_FLOAT` bits `bits`, under the passes of
+    /// `LARP_SHADER_OPT` without the fast float forms (`FAST_FP`, `FAST_MUL_LEGACY`), which are
+    /// on by default off AMD and already give `FMax`/`FMin` and the med3 clamp: the host float
+    /// bits are what gives them then.
+    fn dxil(bits: u32, body: &[u32]) -> Vec<u8> {
+        let exact = super::super::bitcode::opt::ALL;
+        with_translation_setting(&super::super::TEST_SHADER_OPT, Some(exact), || {
+            with_float_bits(bits, || build_valu_cs(body).dxil)
+        })
+    }
+
+    #[test]
+    fn bitmask_isolates_each_fast_path_in_emitted_dxil() {
+        // 1. FMax/FMin: only bit 0 changes emitted DXIL.
+        let max_body = [vop2(0x10, 0, 2, vgpr(1))];
+        let d0 = dxil(0, &max_body);
+        assert_ne!(d0, dxil(1, &max_body), "bit 0 must affect v_max_f32 lowering");
+        assert_eq!(d0, dxil(2, &max_body), "bit 1 must not affect v_max_f32 lowering");
+        assert_eq!(d0, dxil(4, &max_body), "bit 2 must not affect v_max_f32 lowering");
+
+        // 2. legacy_mul of two dynamic operands is unchanged by every bit.
+        let mul_body = [vop2(0x07, 0, 2, vgpr(1))];
+        let m0 = dxil(0, &mul_body);
+        for bits in [1, 2, 4] {
+            assert_eq!(m0, dxil(bits, &mul_body), "bit {bits} must leave dynamic v_mul_legacy_f32 unchanged");
+        }
+
+        // 3. legacy_mul with a normal constant skips its own zero check; a subnormal literal
+        // does not.
+        let sub_const_body = [vop2(0x07, 0, 1, 0xFF), 0x0000_0001];
+        let norm_const_body = [vop2(0x07, 0, 1, 244)]; // 2.0 inline float
+        let sub_dxil = dxil(2, &sub_const_body);
+        let norm_base = dxil(0, &norm_const_body);
+        let norm_dxil = dxil(2, &norm_const_body);
+        assert_ne!(sub_dxil, norm_dxil, "a subnormal constant must not take the normal-constant shortcut");
+        assert_eq!(sub_dxil, dxil(0, &sub_const_body), "a subnormal constant keeps the baseline");
+        assert!(norm_dxil.len() <= norm_base.len(), "the constant shortcut must not grow the DXIL");
+
+        // 4. med3 with two non-NaN constants in each position: only bit 2 changes it.
+        for perm in [
+            [vgpr(1), 128u16, 242u16], // (v, 0.0, 1.0)
+            [128u16, vgpr(1), 242u16], // (0.0, v, 1.0)
+            [128u16, 242u16, vgpr(1)], // (0.0, 1.0, v)
+        ] {
+            let med_body = vop3_med3(0, perm[0], perm[1], perm[2]);
+            let d0 = dxil(0, &med_body);
+            assert_eq!(d0, dxil(1, &med_body), "bit 0 must not affect med3 lowering");
+            assert_eq!(d0, dxil(2, &med_body), "bit 1 must not affect med3 lowering");
+            assert_ne!(d0, dxil(4, &med_body), "bit 2 must affect two-constant med3 lowering");
+        }
+
+        // 5. med3 with a NaN constant, or of three dynamic operands, keeps the baseline.
+        let mut nan_med = v_mov_lit(2, 0x7FC0_0000).to_vec();
+        nan_med.extend_from_slice(&v_mov_lit(3, 1.0f32.to_bits()));
+        nan_med.extend_from_slice(&vop3_med3(0, vgpr(1), vgpr(2), vgpr(3)));
+        assert_eq!(dxil(0, &nan_med), dxil(4, &nan_med), "a NaN constant in med3 keeps the baseline");
+        let dyn_med = vop3_med3(0, vgpr(1), vgpr(2), vgpr(3));
+        assert_eq!(dxil(0, &dyn_med), dxil(4, &dyn_med), "a dynamic med3 keeps the baseline");
+    }
+
+    #[test]
+    fn wave32_non_nvidia_keeps_host_float_disabled_while_nvidia_enables_it() {
+        assert_eq!(lower::resolve_host_float_bits(0b111, false), 0);
+        assert_eq!(lower::resolve_host_float_bits(0b111, true), 0b111);
+        assert_eq!(lower::resolve_host_float_bits(0b101, true), 0b101);
+
+        let max_body = [vop2(0x10, 0, 2, vgpr(1))];
+        with_translation_setting(&lower::TEST_HOST_WAVE32, Some(true), || {
+            let base = dxil(0, &max_body);
+            let non_nvidia = dxil(lower::resolve_host_float_bits(0b111, false), &max_body);
+            let nvidia = dxil(lower::resolve_host_float_bits(0b111, true), &max_body);
+            assert_eq!(base, non_nvidia, "a Wave32 host that is not NVIDIA's keeps the baseline");
+            assert_ne!(base, nvidia, "an NVIDIA host with LARP_HOST_FLOAT takes the native forms");
+        });
+    }
+}

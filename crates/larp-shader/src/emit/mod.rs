@@ -114,6 +114,7 @@ mod f16native;
 #[cfg(feature = "host")]
 pub mod host;
 mod interphigh;
+mod local_wave;
 mod lower;
 mod made;
 mod meshexact;
@@ -135,6 +136,7 @@ pub use sampler::StaticSampler;
 pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia, set_host_nvidia};
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
 pub use lower::{host_is_rdna2, set_host_rdna2};
+pub use local_wave::{Mode as LocalWaveMode, mode as local_wave_mode};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -218,6 +220,12 @@ pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {
     selected
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`shader_opt`] whatever the environment and the host say.
+    pub(super) static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// The lowering and clean-up passes that run before DXIL is written.
 /// `LARP_SHADER_OPT`:
 /// - unset: every pass except fast floating-point math on AMD devices
@@ -247,6 +255,10 @@ pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(mask) = TEST_SHADER_OPT.get() {
+        return mask;
+    }
     // A tool may ask before a device is selected. Cache the parsed options,
     // then choose the effective mask for both translation and the cache key.
     static PASSES: std::sync::OnceLock<ShaderPasses> = std::sync::OnceLock::new();

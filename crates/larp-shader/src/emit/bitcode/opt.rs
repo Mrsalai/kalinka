@@ -626,6 +626,19 @@ fn integer_compare(p: u8, x: u64, y: u64, bits: u32) -> bool {
 }
 
 /// What `v` stands for after the replacements so far.
+/// Whether two operations are the same but for their operands.
+fn same_operation(a: &Op, b: &Op) -> bool {
+    match (a, b) {
+        (Op::Bin(x, ..), Op::Bin(y, ..)) => x == y,
+        (Op::Cast(x, _), Op::Cast(y, _)) => x == y,
+        (Op::Cmp(x, ..), Op::Cmp(y, ..)) => x == y,
+        (Op::Select(..), Op::Select(..)) => true,
+        (Op::Extract(_, x), Op::Extract(_, y)) => x == y,
+        (Op::Call(f, x), Op::Call(g, y)) => f == g && x.len() == y.len(),
+        _ => false,
+    }
+}
+
 fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
         match repl[i as usize] {
@@ -737,6 +750,7 @@ impl Module {
                 if passes & REUSE != 0 {
                     changed |= self.hoist_loop_invariant();
                     changed |= self.hoist_heap_handles();
+                    changed |= self.merge_congruent_joins();
                 }
                 if passes & FOLD != 0 {
                     changed |= self.fold_uniform_wave_reads();
@@ -803,6 +817,120 @@ impl Module {
             // declaration is invalid even when instruction DCE is disabled.
             self.drop_unused_functions();
         }
+    }
+
+    /// [`REUSE`]: two joins of one block that carry the same value under two names, round a
+    /// loop as well (`h1 = phi(x, f(h1))`, `h2 = phi(x, f(h2))`), are one. The lowering keeps
+    /// every console register a value of its own, and a wave64 program widened for a host of
+    /// 32-lane waves selects each one per lane, so a loop carries copies that `merge`'s
+    /// syntactic test (the same values from the same blocks) cannot see as one: each takes a
+    /// register for the whole loop. The test is optimistic (Alpern, Wegman and Zadeck): the
+    /// pair is assumed equal, and so is every pair met on the way, while their operands match
+    /// edge by edge and operation by operation. Only joins of one block and lane-local
+    /// operations without an effect of one block are paired: two such values are computed in
+    /// the same visit of their block from the values their operands hold then, so a relation
+    /// closed under that rule holds on every path. Returns whether a join went.
+    fn merge_congruent_joins(&mut self) -> bool {
+        if self.blocks.is_empty() || self.blocks.iter().all(|b| b.phis.len() < 2) {
+            return false;
+        }
+        let mut block_of = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                block_of[i as usize] = b;
+            }
+        }
+        // (as in `merge`: a view index and a sampler index stay apart)
+        let kinds = self.heap_index_kinds();
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let phis = self.blocks[b].phis.clone();
+            for (n, &p) in phis.iter().enumerate() {
+                if repl[p as usize].is_some() {
+                    continue;
+                }
+                for &q in &phis[n + 1..] {
+                    let (kp, kq) = (kinds[p as usize], kinds[q as usize]);
+                    if repl[q as usize].is_none()
+                        && (kp == 0 || kq == 0 || kp == kq)
+                        && self.insts[p as usize].ty == self.insts[q as usize].ty
+                        && self.congruent(&block_of, &repl, p, q)
+                    {
+                        repl[q as usize] = Some(V::Inst(p));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.rewrite_values(&repl);
+        }
+        changed
+    }
+
+    /// Whether joins `p` and `q` (of one block, of one type) are one value: see
+    /// [`Self::merge_congruent_joins`].
+    fn congruent(&self, block_of: &[usize], repl: &[Option<V>], p: u32, q: u32) -> bool {
+        // (a large loop is checked pair by pair: a bound keeps each pair cheap)
+        let mut budget = 512u32;
+        let mut assumed: HashSet<(u32, u32)> = HashSet::new();
+        let mut work = vec![(V::Inst(p), V::Inst(q))];
+        while let Some((a, b)) = work.pop() {
+            let (a, b) = (resolve(repl, a), resolve(repl, b));
+            if a == b {
+                continue;
+            }
+            let (V::Inst(x), V::Inst(y)) = (a, b) else {
+                return false;
+            };
+            let pair = (x.min(y), x.max(y));
+            if assumed.contains(&pair) {
+                continue;
+            }
+            budget = budget.saturating_sub(1);
+            if budget == 0 {
+                return false;
+            }
+            let (ix, iy) = (&self.insts[x as usize], &self.insts[y as usize]);
+            if ix.ty != iy.ty || block_of[x as usize] != block_of[y as usize] || block_of[x as usize] == usize::MAX {
+                return false;
+            }
+            match (&ix.op, &iy.op) {
+                (Op::Phi(ia), Op::Phi(ib)) => {
+                    if ia.len() != ib.len() {
+                        return false;
+                    }
+                    // edge by edge: the values each block hands on
+                    let (mut ia, mut ib) = (ia.clone(), ib.clone());
+                    ia.sort_by_key(|e| e.1);
+                    ib.sort_by_key(|e| e.1);
+                    if ia.iter().zip(&ib).any(|(ea, eb)| ea.1 != eb.1) {
+                        return false;
+                    }
+                    assumed.insert(pair);
+                    work.extend(ia.iter().zip(&ib).map(|(ea, eb)| (ea.0, eb.0)));
+                }
+                (oa, ob) if self.lane_local_pure(oa) && same_operation(oa, ob) => {
+                    assumed.insert(pair);
+                    let (mut va, mut vb) = (Vec::new(), Vec::new());
+                    for_each_operand(oa, |v| va.push(v));
+                    for_each_operand(ob, |v| vb.push(v));
+                    if va.len() != vb.len() {
+                        return false;
+                    }
+                    work.extend(va.into_iter().zip(vb));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// An operation whose result is a function of its operands alone: no memory, no effect,
+    /// no other lane.
+    fn lane_local_pure(&self, op: &Op) -> bool {
+        matches!(op, Op::Select(..) | Op::Extract(..)) || self.propagates_demand(op)
     }
 
     fn barrier_mode(&self, inst_idx: u32) -> Option<u32> {
@@ -11944,6 +12072,58 @@ mod pr3145_tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    /// [`Module::merge_congruent_joins`]: two loop joins that carry one value under two names
+    /// (`h1 = phi(x, h1 + 1)`, `h2 = phi(x, h2 + 1)`) become one, and the loop holds one
+    /// register for them; joins whose steps differ, or whose steps stand in different blocks,
+    /// stay apart. What the program stores is the same either way.
+    #[test]
+    fn congruent_loop_joins_become_one_and_different_ones_stay() {
+        let make = |step: u32, same_block: bool| {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+            let input = k.m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
+            let entry = k.b;
+            let (head, latch, exit) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+            let (z0, one) = (k.m.i32(0), k.m.i32(1));
+            let x = k.m.call(entry, input, vec![z0, one]);
+            k.m.terminate(entry, Term::Br(head));
+            let h1 = k.m.phi(head, i32t);
+            let h2 = k.m.phi(head, i32t);
+            let n = k.m.phi(head, i32t);
+            let f1 = k.m.bin(head, Bin::Add, h1, one);
+            let k2 = k.m.i32(step);
+            let f2 = k.m.bin(if same_block { head } else { latch }, Bin::Add, h2, k2);
+            k.m.terminate(head, Term::Br(latch));
+            let next = k.m.bin(latch, Bin::Add, n, one);
+            let four = k.m.i32(4);
+            let more = k.m.cmp(latch, pred::IULT, next, four);
+            k.m.terminate(latch, Term::CondBr(more, head, exit));
+            k.m.set_phi(h1, vec![(x, entry), (f1, latch)]);
+            k.m.set_phi(h2, vec![(x, entry), (f2, latch)]);
+            k.m.set_phi(n, vec![(z0, entry), (next, latch)]);
+            k.m.call(exit, k.writes, vec![z0, h1]);
+            k.m.call(exit, k.writes, vec![one, h2]);
+            k.m.terminate(exit, Term::Ret);
+            k.m
+        };
+        let inputs = [7u32, 9, 11];
+        for (step, same_block, merged) in [(1u32, true, true), (2, true, false), (1, false, false)] {
+            let want = run(&make(step, same_block), &inputs);
+            for passes in [REUSE, ALL] {
+                let mut m = make(step, same_block);
+                m.optimise(passes);
+                assert_eq!(run(&m, &inputs), want, "step {step}, same block {same_block}, passes {passes}");
+                let joins: usize = m.blocks.iter().map(|b| b.phis.len()).sum();
+                // (with every pass the two blocks of the loop become one first, and then the
+                // steps stand in one block)
+                let one_value = merged || (passes == ALL && step == 1);
+                assert_eq!(joins, if one_value { 2 } else { 3 }, "step {step}, same block {same_block}, passes {passes}");
+                m.write();
+            }
+        }
     }
 
     #[test]
