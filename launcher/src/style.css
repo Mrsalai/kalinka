@@ -2968,6 +2968,11 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
   stroke-width: 12;
   stroke-linecap: round;
 }
+.steam-trigger-surface {
+  fill: #202832;
+  stroke: #687480;
+  stroke-width: 2;
+}
 .steam-analog-label {
   fill: #c6d0d9;
   font: 700 9px var(--font-mono);
