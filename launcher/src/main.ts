@@ -172,24 +172,26 @@ type SteamControlMeta = {
   height?: number
 }
 const STEAM_FRONT_CONTROLS: SteamControlMeta[] = [
-  { id: 'left_bumper', label: 'LB', x: 178, y: 111, radius: 22 },
-  { id: 'right_bumper', label: 'RB', x: 502, y: 111, radius: 22 },
-  { id: 'left_trackpad_click', label: 'LEFT PAD', x: 250, y: 294, shape: 'rect', width: 78, height: 82 },
-  { id: 'right_trackpad_click', label: 'RIGHT PAD', x: 430, y: 294, shape: 'rect', width: 78, height: 82 },
-  { id: 'left_stick_click', label: 'LS', x: 250, y: 198, radius: 29 },
-  { id: 'right_stick_click', label: 'RS', x: 430, y: 198, radius: 29 },
-  { id: 'dpad_up', label: '↑', x: 132, y: 216, radius: 15 },
-  { id: 'dpad_down', label: '↓', x: 132, y: 252, radius: 15 },
-  { id: 'dpad_left', label: '←', x: 114, y: 234, radius: 15 },
-  { id: 'dpad_right', label: '→', x: 150, y: 234, radius: 15 },
-  { id: 'a', label: 'A', x: 557, y: 250, radius: 18 },
-  { id: 'b', label: 'B', x: 584, y: 223, radius: 18 },
-  { id: 'x', label: 'X', x: 530, y: 223, radius: 18 },
-  { id: 'y', label: 'Y', x: 557, y: 196, radius: 18 },
-  { id: 'back', label: 'VIEW', x: 294, y: 139, radius: 12 },
-  { id: 'guide', label: 'STEAM', x: 340, y: 203, radius: 16 },
-  { id: 'start', label: 'START', x: 386, y: 139, radius: 12 },
-  { id: 'qam', label: 'QAM', x: 340, y: 335, radius: 12 },
+  { id: 'left_trigger', label: 'LT', x: 158, y: 91, shape: 'rect', width: 66, height: 24 },
+  { id: 'right_trigger', label: 'RT', x: 522, y: 91, shape: 'rect', width: 66, height: 24 },
+  { id: 'left_bumper', label: 'LB', x: 190, y: 125, radius: 19 },
+  { id: 'right_bumper', label: 'RB', x: 490, y: 125, radius: 19 },
+  { id: 'left_stick_click', label: 'LS', x: 270, y: 177, radius: 27 },
+  { id: 'right_stick_click', label: 'RS', x: 410, y: 177, radius: 27 },
+  { id: 'left_trackpad_click', label: 'LEFT PAD', x: 238, y: 286, shape: 'rect', width: 112, height: 116 },
+  { id: 'right_trackpad_click', label: 'RIGHT PAD', x: 442, y: 286, shape: 'rect', width: 112, height: 116 },
+  { id: 'dpad_up', label: '↑', x: 132, y: 205, radius: 14 },
+  { id: 'dpad_down', label: '↓', x: 132, y: 239, radius: 14 },
+  { id: 'dpad_left', label: '←', x: 115, y: 222, radius: 14 },
+  { id: 'dpad_right', label: '→', x: 149, y: 222, radius: 14 },
+  { id: 'a', label: 'A', x: 558, y: 254, radius: 17 },
+  { id: 'b', label: 'B', x: 585, y: 224, radius: 17 },
+  { id: 'x', label: 'X', x: 531, y: 224, radius: 17 },
+  { id: 'y', label: 'Y', x: 558, y: 194, radius: 17 },
+  { id: 'back', label: 'VIEW', x: 307, y: 151, radius: 11 },
+  { id: 'guide', label: 'STEAM', x: 340, y: 213, radius: 15 },
+  { id: 'start', label: 'START', x: 373, y: 151, radius: 11 },
+  { id: 'qam', label: 'QAM', x: 340, y: 333, radius: 12 },
 ]
 const STEAM_BACK_CONTROLS: SteamControlMeta[] = [
   { id: 'left_paddle_1', label: 'L1', x: 188, y: 152, radius: 27 },
@@ -2517,18 +2519,18 @@ function renderSteamControllerSvg(): string {
     </g>`
   }).join('')
   const shell = steamControllerSide === 'front'
-    ? `<path class="steam-shell-shape" d="M86 118 C99 65 145 48 205 66 L278 88 Q340 66 402 88 L475 66 C535 48 581 65 594 118 L626 284 C638 344 600 382 548 365 L478 342 Q410 322 340 345 Q270 322 202 342 L132 365 C80 382 42 344 54 284 Z"></path>
-       <path class="steam-trigger-detail" d="M143 78 Q178 53 214 75 M466 75 Q502 53 537 78"></path>
-       <rect class="steam-pad-well" x="211" y="253" width="78" height="82" rx="18"></rect>
-       <rect class="steam-pad-well" x="391" y="253" width="78" height="82" rx="18"></rect>
-       <circle class="steam-stick-well" cx="250" cy="198" r="34"></circle><circle class="steam-stick-cap" cx="250" cy="198" r="25"></circle>
-       <circle class="steam-stick-well" cx="430" cy="198" r="34"></circle><circle class="steam-stick-cap" cx="430" cy="198" r="25"></circle>
-       <path class="steam-dpad-base" d="M132 198 L150 216 L168 234 L150 252 L132 270 L114 252 L96 234 L114 216 Z"></path>
+    ? `<path class="steam-shell-shape" d="M82 124 C94 70 143 49 204 67 L270 88 Q340 65 410 88 L476 67 C537 49 586 70 598 124 L628 284 C638 345 602 382 548 366 L478 343 Q410 321 340 345 Q270 321 202 343 L132 366 C78 382 42 345 52 284 Z"></path>
+       <path class="steam-trigger-detail" d="M126 94 Q155 58 205 72 M475 72 Q525 58 554 94"></path>
+       <path class="steam-trigger-detail" d="M137 119 Q165 103 195 119 M485 119 Q515 103 543 119"></path>
+       <rect class="steam-pad-well" x="182" y="226" width="112" height="120" rx="19"></rect>
+       <rect class="steam-pad-well" x="386" y="226" width="112" height="120" rx="19"></rect>
+       <circle class="steam-stick-well" cx="270" cy="177" r="34"></circle><circle class="steam-stick-cap" cx="270" cy="177" r="25"></circle>
+       <circle class="steam-stick-well" cx="410" cy="177" r="34"></circle><circle class="steam-stick-cap" cx="410" cy="177" r="25"></circle>
+       <path class="steam-dpad-base" d="M132 189 L149 206 L166 223 L149 240 L132 257 L115 240 L98 223 L115 206 Z"></path>
        <path class="steam-face-detail" d="M543 174 Q584 153 604 191 M543 278 Q584 300 604 264"></path>
-       <rect class="steam-center-button" x="323" y="186" width="34" height="34" rx="17"></rect>
-       <rect class="steam-center-button" x="278" y="127" width="32" height="22" rx="8"></rect><rect class="steam-center-button" x="370" y="127" width="32" height="22" rx="8"></rect>
-       <rect class="steam-center-button" x="326" y="320" width="28" height="22" rx="8"></rect>
-       <text class="steam-analog-label" x="178" y="82">LT</text><text class="steam-analog-label" x="502" y="82">RT</text>`
+       <rect class="steam-center-button" x="323" y="196" width="34" height="34" rx="17"></rect>
+       <rect class="steam-center-button" x="291" y="139" width="32" height="22" rx="8"></rect><rect class="steam-center-button" x="357" y="139" width="32" height="22" rx="8"></rect>
+       <rect class="steam-center-button" x="326" y="320" width="28" height="22" rx="8"></rect>`
     : `<path class="steam-shell-shape" d="M86 118 C99 65 145 48 205 66 L278 88 Q340 66 402 88 L475 66 C535 48 581 65 594 118 L626 284 C638 344 600 382 548 365 L478 342 Q410 322 340 345 Q270 322 202 342 L132 365 C80 382 42 344 54 284 Z"></path>
        <path class="steam-back-spine" d="M250 104 Q340 72 430 104 L466 293 Q340 344 214 293 Z"></path>
        <path class="steam-grip-line" d="M135 156 Q98 210 137 298 M545 156 Q582 210 543 298"></path>`;
