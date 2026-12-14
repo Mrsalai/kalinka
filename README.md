@@ -44,10 +44,6 @@ To watch the opening videos, turn off **Settings → Game & Paths → Skip Intro
 
 **Go back to an older version** in **Settings → Game & Paths → Previous versions**. Select an eligible stable release from v0.4.15 onward, then confirm **Install and restart**. This changes the VODKA launcher and runtime together. Game files, saves and caches stay in place. Older launchers may ignore newer settings, so keep a copy of custom settings and shaders. Use **Check updates** to return to the latest release.
 
-### Nintendo Switch prompts
-
-Choose **Settings → Controls → On-Screen Button Prompts → Nintendo Switch** and restart the game. This changes the labels only. It assumes a controller mapped by position (B at the bottom, A on the right, Y on the left, X at the top). If your input software already swaps the face buttons to match Xbox letters, use **Xbox** instead. This option does not pair Joy-Con or change bindings.
-
 ### First-person camera
 
 First-person FOV requires the supported 1.0.2.1 game executable. Open **Settings → Graphics → First-person FOV** or use **F10 → Picture** in the game. Select **Default** to keep the original camera, or choose 70° to 120°. The number is the base horizontal angle on a 16:9 screen. Zoom and camera effects can change the visible angle. **F7** switches camera mode on supported builds.
@@ -118,6 +114,10 @@ For command-line use, `LARP_MODS_DIR` adds a search folder and `LARP_NO_MODS=1` 
 Turn on **Ultrawide** in the launcher's Graphics page (or set `LARP_ULTRAWIDE=1`) to play at your monitor's own resolution: 21:9, 32:9 or any other shape, with the HUD and menus laid out for it and the loading art fitted. It is [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) by **outcome**, built into `vodka.exe` (no `dxgi.dll` needed). Its options (a fixed `res_x`/`res_y` instead of the monitor's, `fov_scale`, `hud_scale`, `disable_upscaling`, ...) are in `ultrawide\uw-options.ini` beside `vodka.exe`, created on the first start with it on. Off by default; 16:9 players need nothing.
 
 **Ultrawide and 16:10 monitors** — Choose **3440×1440** or a 16:10 size under **Resolution**, or set `LARP_RESOLUTION` to a preset such as `3440x1440`. These presets use VI-Ultrawide’s resolution, aspect ratio and UI fixes automatically, even with the Ultrawide toggle off. They ignore `uw-options.ini`. To return to a standard mode, turn off Ultrawide and choose Default or a 16:9 resolution.
+
+### Nintendo Switch prompts
+
+Choose **Settings → Controls → On-Screen Button Prompts → Nintendo Switch** and restart the game. This changes the labels only. It assumes a controller mapped by position (B at the bottom, A on the right, Y on the left, X at the top). If your input software already swaps the face buttons to match Xbox letters, use **Xbox** instead. This option does not pair Joy-Con or change bindings.
 
 ### Native PC Keyboard & Mouse Controls
 
