@@ -1108,4 +1108,15 @@ export default {
   "{0}/{1} runtimes verified": "مكونات التشغيل التي تم التحقق منها: {0}/{1}",
   "−1 Level": "خفض مستوى واحد",
   "−2 Levels": "خفض مستويين"
+,
+  "Front: touchpads · Back: four rear paddles": "الأمام: لوحتا لمس · الخلف: أربعة أزرار خلفية",
+  "Front trackpads": "لوحتا اللمس الأماميتان",
+  "Optional: use the left pad as a virtual left stick or D-pad.": "اختياري: استخدم لوحة اللمس اليسرى كعصا تحكم يسرى افتراضية أو لوحة اتجاهات.",
+  "Rear paddles": "الأزرار الخلفية",
+  "Assign to gamepad button": "تعيين إلى زر في وحدة التحكم",
+  "Select a rear paddle in the diagram to configure it. The four paddles remain independently assignable.": "حدد زرًا خلفيًا في الرسم لضبطه. يمكن تعيين الأزرار الأربعة بشكل مستقل.",
+  "Gyroscope camera": "كاميرا الجيروسكوب",
+  "Use gyro movement to control the camera. Applies at next game launch.": "استخدم حركة الجيروسكوب للتحكم بالكاميرا. يُطبّق ذلك عند تشغيل اللعبة التالية.",
+  "Trackpad haptics": "الاستجابة اللمسية للوحة اللمس",
+  "Enable or disable the short tactile pulse when pressing either trackpad.": "فعّل أو عطّل النبضة اللمسية القصيرة عند الضغط على أي من لوحتي اللمس.",
 } satisfies Record<string, string>
