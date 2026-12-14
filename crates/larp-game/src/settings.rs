@@ -397,7 +397,7 @@ pub const SETTINGS: &[Setting] = &[
         // setting as it is). rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
         // buffers again for a changed size. For unlisted sizes (16:10
-        // and 3440x1440), `apps/larp` starts `larp-ultrawide`'s any-resolution
+        // and ultrawide), `apps/larp` starts `larp-ultrawide`'s any-resolution
         // patches for them, which put the size in the list and give the
         // camera, the UI and the render pools its aspect.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
@@ -407,6 +407,7 @@ pub const SETTINGS: &[Setting] = &[
             c("3440x1440", size(3440, 1440)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
+            c("2560x1080", size(2560, 1080)),
             c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
             c("1680x1050", size(1680, 1050)),
@@ -944,6 +945,10 @@ mod tests {
         assert_eq!((w, h), (3440, 1440));
         assert!(!title_lists(w, h));
         assert_eq!(ui_plane(w, h), (5160, 2160));
+        let (w, h) = output_choice("2560x1080").unwrap();
+        assert_eq!((w, h), (2560, 1080));
+        assert!(!title_lists(w, h));
+        assert_eq!(ui_plane(w, h), (5120, 2160));
     }
 
     #[test]
