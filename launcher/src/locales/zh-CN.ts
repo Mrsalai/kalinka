@@ -1322,5 +1322,6 @@ export default {
   "Gyro activation": "陀螺仪启用方式",
   "Always active": "始终启用",
   "Only while touching": "仅触摸时启用",
-  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "触摸模式下，触摸任一触控板或右摇杆时，陀螺仪才会控制镜头。",
+  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "触摸模式下，触摸任一触控板或右摇杆时，陀螺仪才会控制镜头。",,
+  "Right-stick touch requires SDL 3.6 or newer; trackpad touch works on all supported runtimes.": "检测右摇杆触摸需要 SDL 3.6 或更高版本；触控板触摸在所有受支持的运行时版本中均可使用。",
 } satisfies Record<string, string>
