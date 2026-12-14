@@ -1122,5 +1122,6 @@ export default {
   "Gyro activation": "تفعيل الجيروسكوب",
   "Always active": "نشط دائمًا",
   "Only while touching": "فقط عند اللمس",
-  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "في وضع اللمس، يعمل تحكم الكاميرا بالجيروسكوب أثناء لمس أي من لوحتي اللمس أو العصا اليمنى.",
+  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "في وضع اللمس، يعمل تحكم الكاميرا بالجيروسكوب أثناء لمس أي من لوحتي اللمس أو العصا اليمنى.",,
+  "Right-stick touch requires SDL 3.6 or newer; trackpad touch works on all supported runtimes.": "يتطلب لمس العصا اليمنى SDL 3.6 أو أحدث؛ ويعمل لمس لوحتي اللمس مع جميع إصدارات التشغيل المدعومة.",
 } satisfies Record<string, string>
