@@ -8,7 +8,7 @@ import ts from 'typescript'
 // Run the actual event handlers without booting Tauri, making network calls,
 // opening native dialogs, or starting a process. Replace only their host APIs.
 const src = ts.createSourceFile('main.ts', readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
-const names = ['showPreviousVersions', 'installUpdate', 'isBusyProcess', 'checkForUpdates', 'updateLocksClose',
+const names = ['drawUpdateUi', 'runAction', 'showPreviousVersions', 'installUpdate', 'isBusyProcess', 'checkForUpdates', 'updateLocksClose',
   'setUpdateEditingLocked', 'pickPath', 'changePath', 'savePath', 'flushPendingWrites', 'saveConfig', 'reportSaveFailure']
 const handlers = src.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
@@ -28,7 +28,7 @@ function fixture() {
     config: { paths: { larpExe: core } }, notices, requests, icons: { chevron: '' },
     t: (text, arg) => text.replace('{0}', arg), tx: text => text, formatBytes: String,
     setNotice: error => notices.push(String(error)),
-    updateChrome() {}, drawUpdateUi() {}, colorSaveTimer: undefined, bindingsSaveTimer: undefined,
+    updateChrome() {}, boot: {}, updateInfo: null, updateDismissed: false, esc: String, colorSaveTimer: undefined, bindingsSaveTimer: undefined,
     settingFlushTimer: undefined, configQueue: Promise.resolve(), settingsQueue: Promise.resolve(),
     bindingsQueue: Promise.resolve(), lastSaveFailure: null, flushSettingWrites() {},
     structuredClone, savingCount: 0, updateSyncPill() {},
@@ -79,6 +79,35 @@ async function open(state, list = releases) {
   await ready
   return state.dialog
 }
+
+test('the rail checks, reopens a dismissed banner, then uses the guarded installer', async () => {
+  const s = fixture()
+  const rail = { dataset: { action: 'check-update' }, classList: { toggle() {} } }
+  const banner = {}
+  s.el = id => id === 'rail-update-btn' ? rail : id === 'update-banner' ? banner : null
+  s.drawUpdateUi()
+  const check = s.runAction(rail.dataset.action)
+  assert.equal(s.requests[0].command, 'check_update')
+  s.requests[0].resolve({ updateAvailable: true, latestVersion: '0.7.0' })
+  await check
+  assert.equal(rail.dataset.action, 'install-update')
+  s.runtimeBusy = true
+  s.drawUpdateUi()
+  assert.equal(rail.disabled, true)
+  s.runtimeBusy = false
+  await s.runAction('dismiss-update')
+  assert.equal(banner.hidden, true)
+  assert.doesNotMatch(rail.title, /click to install/)
+  await s.runAction(rail.dataset.action)
+  assert.equal(banner.hidden, false)
+  assert.equal(s.requests.length, 1)
+  assert.equal(rail.disabled, false)
+  const install = s.runAction(rail.dataset.action)
+  await tick()
+  assert.equal(s.requests[1].command, 'install_update')
+  s.requests[1].resolve()
+  await install
+})
 
 test('closing before a deferred reply leaves a fresh picker untouched', async () => {
   const s = fixture()

@@ -4179,9 +4179,12 @@ function drawUpdateUi(): void {
   const close = document.querySelector<HTMLButtonElement>('[data-action="win-close"]')
   if (close) close.disabled = updateLocksClose()
   const version = boot?.appVersion || '0.2.0'
+  const offerInstall = Boolean(updateInfo?.updateAvailable) && !updateDismissed
+  const busy = isBusyProcess() || runtimeBusy || modsBusy || !!setupBusy
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
-    railBtn.disabled = updateChecking || updateInstalling
+    railBtn.dataset.action = offerInstall ? 'install-update' : 'check-update'
+    railBtn.disabled = updateChecking || updateInstalling || (offerInstall && busy)
     railBtn.classList.toggle('has-update', Boolean(updateInfo?.updateAvailable))
     if (updateInstalling) {
       railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${tx('Updating…')}</span>`
@@ -4189,7 +4192,9 @@ function drawUpdateUi(): void {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${tx('Checking…')}</span>`
     } else if (updateInfo?.updateAvailable) {
       railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${tx('Update v{0}', updateInfo.latestVersion)}</span>`
-      railBtn.title = t('VODKA v{0} is available — click to install', updateInfo.latestVersion)
+      railBtn.title = offerInstall
+        ? t('VODKA v{0} is available — click to install', updateInfo.latestVersion)
+        : t('VODKA v{0} is available', updateInfo.latestVersion)
     } else {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${tx('Check updates')}</span>`
       railBtn.title = t('VODKA v{0} — check for updates (GitHub, mirror git.gtahub.st)', version)
@@ -4198,7 +4203,7 @@ function drawUpdateUi(): void {
 
   const banner = el('update-banner')
   if (!banner) return
-  const show = updateInstalling || (Boolean(updateInfo?.updateAvailable) && !updateDismissed)
+  const show = updateInstalling || offerInstall
   banner.hidden = !show
   if (!show) return
 
@@ -4228,7 +4233,6 @@ function drawUpdateUi(): void {
 
   if (updateInfo?.updateAvailable) {
     const sizeText = updateInfo.assetSize ? ` · ${formatBytes(updateInfo.assetSize)}` : ''
-    const busy = isBusyProcess() || runtimeBusy || modsBusy || !!setupBusy
     banner.innerHTML = `
       <div class="update-banner-head">
         <div class="update-banner-copy">
