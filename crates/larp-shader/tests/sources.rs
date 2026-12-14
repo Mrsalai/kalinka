@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 const DATA_ENTRIES: &str = "// The entries of ";
 
 /// Whether `name` (relative to `src`, `/`-separated) is a module its parent
-/// declares only for tests: `#[cfg(test)]` on the line before `mod <stem>;`.
+/// declares only for tests: `#[cfg(test)]` on the line before `mod <stem>;`
+/// (or `pub mod`, `pub(crate) mod`, `pub(super) mod`).
 /// Such a file is never compiled into the translator, so editing it must not
 /// change every kept translation's key. Nothing else is exempt: a file the
 /// translator compiles, `#[cfg(test)]` blocks inside it included, stays listed.
@@ -29,17 +30,21 @@ fn test_only(src: &Path, name: &str) -> bool {
     } else {
         vec![src.join(dir).join("mod.rs"), src.join(dir.with_extension("rs"))]
     };
-    let decl = format!("#[cfg(test)]\nmod {stem};");
+    let decls: Vec<String> = ["", "pub ", "pub(crate) ", "pub(super) "]
+        .iter()
+        .map(|vis| format!("#[cfg(test)]\n{vis}mod {stem};"))
+        .collect();
     parents
         .iter()
         .filter_map(|p| std::fs::read_to_string(p).ok())
         .any(|t| {
-            t.replace("\r\n", "\n")
+            let t = t
+                .replace("\r\n", "\n")
                 .lines()
                 .map(str::trim)
                 .collect::<Vec<_>>()
-                .join("\n")
-                .contains(&decl)
+                .join("\n");
+            decls.iter().any(|d| t.contains(d.as_str()))
         })
 }
 
@@ -112,6 +117,9 @@ fn only_modules_declared_for_tests_are_left_out() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     assert!(test_only(&src, "emit/widen_tests.rs"));
     assert!(test_only(&src, "ir/tests.rs"));
+    // (with a visibility: the SPIR-V writer's GPU runner, `pub(crate)`)
+    assert!(test_only(&src, "emit/spirv/vulkan.rs"));
+    assert!(!test_only(&src, "emit/spirv/function.rs"));
     for name in ["emit/lower.rs", "emit/mod.rs", "lib.rs", "emit/bitcode/opt.rs"] {
         assert!(!test_only(&src, name), "{name}");
     }

@@ -2923,8 +2923,15 @@ pub fn bvh_fences_enabled() -> bool {
 /// read from the first lane before its clamp. On Windows `amdxc64.dll` (RDNA 2 to 4, larp
 /// #151, #636) can otherwise make an address outside the view heap of it and lose the device
 /// (`0x887A0006`). From iceboerg00/larp-amd `5d7f95f`.
+///
+/// A workaround of the D3D12 driver's compiler: a SPIR-V translation (the
+/// Vulkan host, another compiler) takes it only where the switch asks.
 pub fn heap_first_lane_enabled() -> bool {
-    amd_switch("LARP_HEAP_FIRST_LANE")
+    match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => host_is_amd() && super::bitcode::spirv::options().is_none(),
+    }
 }
 
 /// Tells the translator that the host GPU is NVIDIA (enables opt-in bit-exact NVIDIA
@@ -3197,6 +3204,11 @@ pub fn host_uses_wave32() -> bool {
     if LANE_PAIRS.get() {
         return false;
     }
+    // (a SPIR-V translation: the device's subgroup sizes, for this call alone)
+    // (with the retry's forms for 32 lanes on a device that also runs them, `with_forced_wave32`)
+    if let Some(wave32) = super::bitcode::spirv::host_wave32() {
+        return wave32 || FORCED_WAVE32.get();
+    }
     #[cfg(test)]
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return wave32;
@@ -3211,6 +3223,10 @@ thread_local! {
 
 /// Whether the host's widest waves are 64 lanes, and so (AMD RDNA) it runs waves of 32 too.
 pub(super) fn host_runs_wave64() -> bool {
+    // (a SPIR-V translation: the device's subgroup sizes, for this call alone)
+    if let Some(wave64) = super::bitcode::spirv::host_runs_wave64() {
+        return wave64;
+    }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 64
 }
 
@@ -4739,7 +4755,7 @@ impl<'a> Lower<'a> {
         let wave_size = self.s.wave_size;
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish()
+            self.s.finish_target().map_err(Stop::Fail)?
         };
         Ok(Lowered {
             loop_barriers,

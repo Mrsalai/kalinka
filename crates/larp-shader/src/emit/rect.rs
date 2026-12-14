@@ -295,7 +295,7 @@ fn build(
         s.m.terminate(block, Term::Br(end));
         s.m.terminate(end, Term::Ret);
     }
-    Ok(s.finish())
+    s.finish_target()
 }
 
 /// D3D orders a strip as (0, 1, 2), (1, 3, 2). Keep the same

@@ -138,6 +138,7 @@ pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enab
 pub use lower::{host_is_rdna2, set_host_rdna2};
 pub use local_wave::{Mode as LocalWaveMode, mode as local_wave_mode};
 pub use rect::rect_list_gs;
+pub use bitcode::spirv::{RootView, SpirvOptions, root_args, root_view_is_table};
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
@@ -491,6 +492,75 @@ impl HostShader {
             .unwrap_or(0);
         n.next_multiple_of(4)
     }
+
+    /// The translation's SPIR-V module, if it was translated for a Vulkan
+    /// host ([`Target::Spirv`]): [`Self::dxil`] then holds the module's
+    /// words, little-endian, in place of a DXIL container.
+    pub fn spirv(&self) -> Option<Vec<u32>> {
+        if !self.dxil.len().is_multiple_of(4) || self.dxil.get(..4) != Some(&larp_bind::SPIRV_MAGIC.to_le_bytes()) {
+            return None;
+        }
+        Some(self.dxil.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    }
+
+    /// The notes of a SPIR-V translation ([`larp_bind::Notes`]).
+    pub fn notes(&self) -> Option<larp_bind::Notes> {
+        larp_bind::Notes::read(&self.spirv()?)
+    }
+
+    /// The root arguments the stage sees on a Vulkan host, in the root
+    /// signature's order ([`root_args`]): what its block of push constants
+    /// holds ([`larp_bind::block`]). `positions` is the host's
+    /// `rt::is_positions_slot` (no translated shader reads those slots).
+    pub fn root_args(&self, positions: impl Fn(u8) -> bool) -> Vec<larp_bind::Arg> {
+        root_args(self.user_data_dwords(), &self.root_cbvs, &self.root_srvs, &self.root_uavs, positions)
+    }
+}
+
+/// What a translation is written as.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Target {
+    /// A DXIL container for host D3D12 ([`translate`]).
+    #[default]
+    Dxil,
+    /// A SPIR-V 1.6 module for a Vulkan 1.3 host, its bindings those of
+    /// `larp_bind` ([`bitcode::spirv`]).
+    Spirv(SpirvOptions),
+}
+
+/// Runs `f` with what it finishes written for `target`.
+fn for_target<R>(target: &Target, f: impl FnOnce() -> R) -> R {
+    match target {
+        Target::Dxil => f(),
+        Target::Spirv(options) => bitcode::spirv::with_spirv(options.clone(), f),
+    }
+}
+
+/// [`translate`] for `target`: the same program, written as DXIL or as
+/// SPIR-V. [`HostShader::dxil`] holds the code either way
+/// ([`HostShader::spirv`]).
+pub fn translate_for(container: &[u8], target: &Target) -> Result<HostShader, ShaderError> {
+    for_target(target, || translate(container))
+}
+
+/// [`translate_quad_masked`] for `target`.
+pub fn translate_quad_masked_for(container: &[u8], target: &Target) -> Result<HostShader, ShaderError> {
+    for_target(target, || translate_quad_masked(container))
+}
+
+/// [`quad_mask_ps`] for `target`. `first` is a container with the first
+/// stage's output signature: its translation's DXIL container, or (for a
+/// SPIR-V target, whose translations carry none) the title's own container
+/// of that stage, whose output signature the translation keeps.
+pub fn quad_mask_ps_for(first: &[u8], target: &Target) -> Result<HostShader, ShaderError> {
+    for_target(target, || quad_mask_ps(first))
+}
+
+/// [`rect_list_gs`] for `target`. `vs` and `ps` are containers with the
+/// stages' signatures: their translations' DXIL containers, or (for a
+/// SPIR-V target) the title's own containers of those stages.
+pub fn rect_list_gs_for(vs: &[u8], ps: Option<&[u8]>, target: &Target) -> Result<Vec<u8>, ShaderError> {
+    for_target(target, || rect_list_gs(vs, ps))
 }
 
 /// One dword of user data and the root parameter that fills it.
@@ -579,7 +649,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     s.m.terminate(b, bitcode::Term::Ret);
     Ok(HostShader {
         stage: HwStage::Ps,
-        dxil: s.finish(),
+        dxil: s.finish_target()?,
         user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
         samplers: Vec::new(),
         static_samplers: Vec::new(),
@@ -665,11 +735,14 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
 /// Whether killed pixels leave at the kill rather than go on with their quad: on AMD hosts,
 /// where the other form lost the device seconds into the world (larp #353, #430; why AMD's
 /// driver faults on it is not known). `LARP_NO_LIVE_QUADS`: `1` on, `0` off.
+///
+/// A SPIR-V translation (the Vulkan host, whose driver is not `amdxc64`) is not taken by host:
+/// only `1` takes its programs.
 pub fn no_live_quads() -> bool {
     match std::env::var("LARP_NO_LIVE_QUADS").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => lower::host_is_amd(),
+        _ => lower::host_is_amd() && bitcode::spirv::options().is_none(),
     }
 }
 
@@ -924,6 +997,19 @@ fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) 
     let io = io::raise(p, native)?;
     let st = st?;
     emit(c, native, p, &st, &io, &res)
+}
+
+/// [`emit`] for `target`.
+pub fn emit_for(
+    target: &Target,
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    for_target(target, || emit(c, native, p, st, io, res))
 }
 
 /// Emits a program whose earlier stages already ran.
