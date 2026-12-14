@@ -121,8 +121,6 @@ VODKA ships with native 1:1 raw mouse aiming, context-aware per-seat driving/boa
 
 Keep your current controller scheme. With the default keyboard bindings, use **Shift** to run, **Space** to jump or use the handbrake, **Ctrl** to crouch or lean, **N** for the horn, and **Enter** to confirm menus. For automatic repeated taps, assign **Shift** to **Auto-Sprint Key** and choose **Tap A** under **Sprint Mode**. To mute controller feedback, set **Vibration & Haptics Strength** to **0** in the game's controller settings.
 
-**Optional Ctrl horn** — Set `Horn = Ctrl` in the active `bindings.ini` or edit **Horn** under **F10 → Controls** or **Settings → Keybinds → Vehicles & Aircraft** in the launcher. While driving, the Horn action uses that key in the current controller layout. A vehicle boost that shares that input can use the same key. The default horn key remains **N**, and `LS = Ctrl` continues to handle the ordinary left-stick click in other contexts.
-
 **Partial trigger pressure** — For a minigame that needs a steady trigger, hold **U** for LT or **O** for RT. Each starts at 50%. For a single-trigger prompt, a vehicle interaction, or a minigame that doesn't detect these keys, hold **Alt** as well (the default **RightStickMouse** modifier).
 
 | Hold | Decrease | Increase |
