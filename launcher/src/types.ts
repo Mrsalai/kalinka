@@ -208,6 +208,7 @@ export interface BindingsPayload {
 
 export interface SteamControllerConfig {
   gyroEnabled: boolean
+  gyroActivation: 'always' | 'touch'
   gyroSensitivity: number
   gyroInvertX: boolean
   gyroInvertY: boolean
