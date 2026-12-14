@@ -116,6 +116,7 @@ const STEAM_CONTROLLER_FILE: &str = "steam-controller.ini";
 struct ControllerSettings {
     button_map: BTreeMap<String, String>,
     gyro_enabled: bool,
+    gyro_activation: String,
     gyro_sensitivity: f32,
     gyro_invert_x: bool,
     gyro_invert_y: bool,
@@ -143,6 +144,7 @@ impl Default for ControllerSettings {
             .map(|(id, target)| (id.to_owned(), target.to_owned()))
             .collect(),
             gyro_enabled: true,
+            gyro_activation: "always".into(),
             gyro_sensitivity: 1.5,
             gyro_invert_x: false,
             gyro_invert_y: false,
@@ -201,6 +203,7 @@ impl ControllerSettings {
                 }
                 "gyro" => match key.to_ascii_lowercase().as_str() {
                     "enabled" => if let Some(value) = parse_bool(value) { settings.gyro_enabled = value; },
+                    "activation" if matches!(value, "always" | "touch") => settings.gyro_activation = value.to_owned(),
                     "sensitivity" => if let Ok(value) = value.parse::<f32>() {
                         if value.is_finite() && (0.1..=10.0).contains(&value) { settings.gyro_sensitivity = value; }
                     },
@@ -735,7 +738,7 @@ struct Raw {
     trackpads: [[f32; 3]; 2],
     /// Gyroscope angular velocity in radians/second (pitch, yaw, roll).
     gyro: [f32; 3],
-    /// SDL 3.6+ capsense: left/right stick touch, left/right grip touch.
+    /// SDL 3.6+ capsense: left/right stick touch, left/right grip touch. The support flag tracks right-stick touch.
     capsense: [bool; 4],
     capsense_supported: bool,
     /// Apply the launcher profile only to Steam Controller devices.
@@ -821,12 +824,10 @@ impl Raw {
             if !gyro.iter().all(|v| v.is_finite()) {
                 gyro = [0.0; 3];
             }
-            // Only grip capsense gates gyro activation; stick-touch sensors
-            // are read too, but have no equivalent in the title's XInput ABI.
+            // SDL 3.6+ exposes right-stick capacitive touch at capsense index 1.
             let capsense_supported = api.gamepad_has_capsense.is_some()
                 && api.get_gamepad_capsense.is_some()
-                && ((api.gamepad_has_capsense.unwrap())(gamepad, 2)
-                    || (api.gamepad_has_capsense.unwrap())(gamepad, 3));
+                && (api.gamepad_has_capsense.unwrap())(gamepad, 1);
             let capsense = if capsense_supported {
                 std::array::from_fn(|i| (api.get_gamepad_capsense.unwrap())(gamepad, i as c_int))
             } else {
@@ -907,18 +908,31 @@ impl Raw {
             }
             (stick(left_x), stick(-left_y))
         };
-        let (right_x, right_y) = if settings.right_trackpad_mode == "camera" && self.trackpads[1][2] > 0.05 {
-            let (x, y) = pad_stick(self.trackpads[1]);
-            scale_stick(x, y, settings.right_trackpad_sensitivity)
-        } else if gyro_camera_enabled(settings)
-            && (!self.capsense_supported || self.capsense[2] || self.capsense[3])
-        {
+        let right_pad_touched = settings.right_trackpad_mode == "camera" && self.trackpads[1][2] > 0.05;
+        let any_trackpad_touched = self.trackpads.iter().any(|pad| pad[2] > 0.05);
+        let gyro_touch_active = any_trackpad_touched || (self.capsense_supported && self.capsense[1]);
+        let gyro_active = gyro_camera_enabled(settings)
+            && (settings.gyro_activation != "touch" || gyro_touch_active);
+        let gyro_output = if gyro_active {
             let gain = gyro_sensitivity(settings);
             let invert_x = settings.gyro_invert_x;
             let invert_y = settings.gyro_invert_y;
             let x = self.gyro[1] * gain * if invert_x { -1.0 } else { 1.0 };
             let y = -self.gyro[0] * gain * if invert_y { -1.0 } else { 1.0 };
             (x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0))
+        } else {
+            (0.0, 0.0)
+        };
+        let (right_x, right_y) = if right_pad_touched {
+            let (x, y) = pad_stick(self.trackpads[1]);
+            let (pad_x, pad_y) = scale_stick(x, y, settings.right_trackpad_sensitivity);
+            if settings.gyro_activation == "touch" && gyro_active {
+                ((pad_x + gyro_output.0).clamp(-1.0, 1.0), (pad_y + gyro_output.1).clamp(-1.0, 1.0))
+            } else {
+                (pad_x, pad_y)
+            }
+        } else if gyro_active {
+            gyro_output
         } else {
             (stick(right_x), stick(-right_y))
         };
