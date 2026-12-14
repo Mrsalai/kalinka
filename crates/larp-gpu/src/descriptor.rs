@@ -547,9 +547,10 @@ struct Views {
     shapes: usize,
     /// Table entries that have no resource to release them, oldest first.
     ownerless: std::collections::VecDeque<(u32, u32)>,
-    /// Mirror mutations to lock-free [`VIEW_PAGES`] (true for global [`VIEWS`],
-    /// false for isolated unit-test tables).
-    publish: bool,
+    /// The lock-free pages this table mirrors its entries to (the global
+    /// [`VIEW_PAGES`], or an isolated set for a unit test; `None` for a test
+    /// table with no mirror).
+    mirror: Option<&'static ViewPages>,
 }
 
 /// Bound constant and placed views that do not fit in a compact record.
@@ -565,7 +566,7 @@ static VIEWS: std::sync::LazyLock<std::sync::Mutex<Views>> = std::sync::LazyLock
         free: Vec::new(),
         shapes: 0,
         ownerless: std::collections::VecDeque::new(),
-        publish: true,
+        mirror: Some(&VIEW_PAGES),
     })
 });
 
@@ -767,13 +768,18 @@ impl ViewSlot {
         }
     }
 
+    /// Reads the view at `generation`, or `None` when the slot holds none at
+    /// that generation. A writer holds the slot only for a few stores, so a
+    /// short spin is enough; the backoff yields after it so a preempted
+    /// writer cannot stall a reader of higher priority.
     #[inline]
     fn read(&self, generation: u32) -> Option<View> {
         use std::sync::atomic::{Ordering, fence};
+        let mut spins = 0u32;
         loop {
             let seq1 = self.seq.load(Ordering::Acquire);
             if (seq1 & 1) != 0 {
-                std::hint::spin_loop();
+                backoff(&mut spins);
                 continue;
             }
             let cur_gen = ((seq1 >> 1) & u64::from(GENERATIONS)) as u32;
@@ -786,33 +792,71 @@ impl ViewSlot {
             if seq1 == seq2 {
                 return decoded;
             }
-            std::hint::spin_loop();
+            backoff(&mut spins);
         }
     }
 }
 
-static VIEW_PAGES: [std::sync::OnceLock<Box<[ViewSlot]>>; VIEW_MAX_PAGES] =
-    [const { std::sync::OnceLock::new() }; VIEW_MAX_PAGES];
+/// Waits a little for a slot's writer: spin, then yield, then sleep briefly
+/// (as `crate::watch::bounded_spin` does for its stripes).
+#[inline]
+fn backoff(spins: &mut u32) {
+    let n = *spins;
+    *spins = n.saturating_add(1);
+    if n < 64 {
+        std::hint::spin_loop();
+    } else if n < 256 {
+        std::thread::yield_now();
+    } else {
+        std::thread::sleep(std::time::Duration::from_micros(50));
+    }
+}
 
-fn publish_view(i: u32, view: &View, generation: u32) {
+/// The lazily allocated pages of [`ViewSlot`]s. A page (1,024 slots, 136 KiB)
+/// is made when the first entry of its range is published and stays for the
+/// run; [`ViewPages::new`] also lets a test mirror a table to pages of its own.
+struct ViewPages {
+    pages: [std::sync::OnceLock<Box<[ViewSlot]>>; VIEW_MAX_PAGES],
+}
+
+impl ViewPages {
+    const fn new() -> Self {
+        Self {
+            pages: [const { std::sync::OnceLock::new() }; VIEW_MAX_PAGES],
+        }
+    }
+}
+
+static VIEW_PAGES: ViewPages = ViewPages::new();
+
+fn publish_view(pages: &ViewPages, i: u32, view: &View, generation: u32) {
     let idx = i as usize;
     let page_idx = idx / VIEW_PAGE;
     if page_idx >= VIEW_MAX_PAGES {
         return;
     }
-    let page = VIEW_PAGES[page_idx].get_or_init(|| (0..VIEW_PAGE).map(|_| ViewSlot::new()).collect());
+    let page = pages.pages[page_idx].get_or_init(|| (0..VIEW_PAGE).map(|_| ViewSlot::new()).collect());
     page[idx % VIEW_PAGE].write(view, generation);
 }
 
-fn unpublish_view(i: u32) {
+fn unpublish_view(pages: &ViewPages, i: u32) {
     let idx = i as usize;
     let page_idx = idx / VIEW_PAGE;
     if page_idx >= VIEW_MAX_PAGES {
         return;
     }
-    if let Some(page) = VIEW_PAGES[page_idx].get() {
+    if let Some(page) = pages.pages[page_idx].get() {
         page[idx % VIEW_PAGE].clear_generation();
     }
+}
+
+/// The view of table entry `i` at `generation` from `pages`, with no lock.
+fn view_at_pages(pages: &ViewPages, i: u32, generation: u32) -> Option<View> {
+    if generation == 0 {
+        return None;
+    }
+    let idx = i as usize;
+    pages.pages.get(idx / VIEW_PAGE)?.get()?[idx % VIEW_PAGE].read(generation)
 }
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -1159,16 +1203,16 @@ impl Views {
                     Some(i) => {
                         let gen_now = self.list[i as usize].1;
                         self.list[i as usize].0 = view.clone();
-                        if self.publish {
-                            publish_view(i, &view, gen_now);
+                        if let Some(pages) = self.mirror {
+                            publish_view(pages, i, &view, gen_now);
                         }
                         i
                     }
                     None => {
                         let i = self.list.len() as u32;
                         self.list.push((view.clone(), 1));
-                        if self.publish {
-                            publish_view(i, &view, 1);
+                        if let Some(pages) = self.mirror {
+                            publish_view(pages, i, &view, 1);
                         }
                         i
                     }
@@ -1198,10 +1242,12 @@ impl Views {
             return;
         }
         self.index.remove(view);
-        *current = ((generation + 1) & GENERATIONS).max(1);
-        if self.publish {
-            unpublish_view(i);
+        // The mirror is cleared before the generation moves: a lock-free
+        // reader that sees the moved generation finds no slot at either.
+        if let Some(pages) = self.mirror {
+            unpublish_view(pages, i);
         }
+        *current = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);
         let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
         if ended.len() == ENDED_LOG {
@@ -1209,6 +1255,34 @@ impl Views {
         }
         ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
         stage::forgot(i, generation);
+    }
+
+    /// The title released `resource`: the entries naming it go stale, each
+    /// unpublished from the mirror before its generation moves. `freed` is
+    /// called under the table's lock for each entry freed, with the
+    /// generation it had.
+    fn forget_resource(&mut self, resource: usize, mut freed: impl FnMut(u32, u32)) {
+        let Some(entries) = self.by_resource.remove(&resource) else {
+            return;
+        };
+        for i in entries {
+            let (view, generation) = self.list[i as usize].clone();
+            // Entries freed through a view's other resource may hold another
+            // view by now.
+            if self.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
+                continue;
+            }
+            self.index.remove(&view);
+            if let Some(pages) = self.mirror {
+                unpublish_view(pages, i);
+            }
+            // (Below the bits that say a record is no table entry.)
+            self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+            // The view's other resource (a counter) keeps a stale entry, which
+            // `forget` of that resource skips.
+            self.free.push(i);
+            freed(i, generation);
+        }
     }
 }
 
@@ -1817,28 +1891,11 @@ pub(crate) fn forget(resource: usize) {
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
     let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(entries) = views.by_resource.remove(&resource) else {
-        return;
-    };
-    // Under the views' lock, after the generation is changed: a record read
-    // after a count names no view this release ended at or before it.
-    let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-    for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
-        }
-        views.index.remove(&view);
-        // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        if views.publish {
-            unpublish_view(i);
-        }
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
+    let mut ended = None;
+    views.forget_resource(resource, |i, generation| {
+        // Under the views' lock, after the generation is changed: a record read
+        // after a count names no view this release ended at or before it.
+        let ended = ended.get_or_insert_with(|| ENDED.lock().unwrap_or_else(|e| e.into_inner()));
         if ended.len() == ENDED_LOG {
             ended.pop_front();
         }
@@ -1847,7 +1904,7 @@ pub(crate) fn forget(resource: usize) {
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
         stage::forgot(i, generation);
-    }
+    });
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -1859,9 +1916,8 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
                 return None;
             }
             let idx = i as usize;
-            let page_idx = idx / VIEW_PAGE;
-            if page_idx < VIEW_MAX_PAGES {
-                return VIEW_PAGES[page_idx].get()?[idx % VIEW_PAGE].read(generation);
+            if idx / VIEW_PAGE < VIEW_MAX_PAGES {
+                return view_at_pages(&VIEW_PAGES, i, generation);
             }
             let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(idx)?;
@@ -2432,7 +2488,7 @@ mod placed_view_tests {
             free: Default::default(),
             shapes: 0,
             ownerless: Default::default(),
-            publish: false,
+            mirror: None,
         }
     }
 
@@ -2505,6 +2561,57 @@ mod placed_view_tests {
         for r in readers {
             r.join().unwrap();
         }
+    }
+
+    #[test]
+    fn table_mutations_keep_the_lock_free_mirror_in_sync() {
+        static PAGES: ViewPages = ViewPages::new();
+        let mut views = Views {
+            list: Default::default(),
+            index: Default::default(),
+            by_resource: Default::default(),
+            free: Default::default(),
+            shapes: 0,
+            ownerless: Default::default(),
+            mirror: Some(&PAGES),
+        };
+
+        // A new entry is published at its generation; another generation is not it.
+        let a = View::Constant(0x1000, 16);
+        let [i_a, g_a] = views.entry_kept(a.clone(), 1);
+        assert_eq!((i_a, g_a), (0, 1));
+        assert_eq!(view_at_pages(&PAGES, i_a, g_a), Some(a));
+        assert_eq!(view_at_pages(&PAGES, i_a, g_a + 1), None);
+
+        // A second ownerless entry evicts the first: its slot is cleared, and
+        // the next entry reuses the slot at the bumped generation.
+        let b = View::Constant(0x2000, 16);
+        let [i_b, g_b] = views.entry_kept(b.clone(), 1);
+        assert_eq!((i_b, g_b), (1, 1));
+        assert_eq!(view_at_pages(&PAGES, i_a, g_a), None);
+        assert_eq!(view_at_pages(&PAGES, i_b, g_b), Some(b));
+        let c = View::Constant(0x3000, 16);
+        let [i_c, g_c] = views.entry_kept(c.clone(), 1);
+        assert_eq!((i_c, g_c), (i_a, g_a + 1));
+        assert_eq!(view_at_pages(&PAGES, i_c, g_c), Some(c));
+        assert_eq!(view_at_pages(&PAGES, i_c, g_a), None);
+        assert_eq!(view_at_pages(&PAGES, i_b, g_b), None);
+
+        // A resource view is published, then cleared when its resource is
+        // forgotten; reusing the entry publishes the new view at a new generation.
+        let d = View::Shader(0x5000, None);
+        let [i_d, g_d] = views.entry_kept(d.clone(), 1);
+        assert_eq!((i_d, g_d), (i_b, g_b + 1));
+        assert_eq!(view_at_pages(&PAGES, i_d, g_d), Some(d));
+        let mut freed = Vec::new();
+        views.forget_resource(0x5000, |i, generation| freed.push((i, generation)));
+        assert_eq!(freed, [(i_d, g_d)]);
+        assert_eq!(view_at_pages(&PAGES, i_d, g_d), None);
+        let e = View::Shader(0x6000, None);
+        let [i_e, g_e] = views.entry_kept(e.clone(), 1);
+        assert_eq!((i_e, g_e), (i_d, g_d + 1));
+        assert_eq!(view_at_pages(&PAGES, i_e, g_e), Some(e));
+        assert_eq!(view_at_pages(&PAGES, i_e, g_d), None);
     }
 
     #[test]
