@@ -24,7 +24,7 @@ not use Steamworks, Steam Input, or a running Steam client.
 - Four rear paddles are exposed through the available XInput buttons as aliases:
   right/left paddle 1 -> right/left bumper; right/left paddle 2 -> right/left
   stick click. The QAM and both trackpad clicks map to View.
-- Gyroscope data is available as a configurable right-stick camera input.
+- Gyroscope data is available as a configurable camera input on the right stick.
   Activation can be continuous or gated by contact with either trackpad or the
   right stick. Right-stick touch gating requires SDL 3.6+; trackpad gating also
   works with older SDL3 versions.
