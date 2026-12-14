@@ -242,6 +242,13 @@ fn discards_to_shaders(flags: u32, after: u32) -> bool {
     flags & BARRIER_FLAG_DISCARD != 0 && after == LAYOUT_UNORDERED_ACCESS
 }
 
+/// Retain an explicit comparison switch without disabling the title's water
+/// pass, ray tracing or reflections. This changes only discard initialization.
+fn shore_discard_clear() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_SHORE_DISCARD_CLEAR", "initialize discarded pooled R11 targets")
+}
+
 impl Texture {
     /// Splits the barrier in two around a copy into the texture: this one
     /// now ends where a copy writes it (a discard stays with it), the one
@@ -1140,6 +1147,7 @@ impl Read {
         // Only a single colour subresource. Never split a D3D12 split
         // barrier, or a barrier not actually issued with DISCARD.
         if self.copies[at].shore_target
+            && shore_discard_clear()
             && discards_to_shaders(r.flags, after.0)
             && !r.sync.contains(&SYNC_SPLIT)
             && (r.sub == WHOLE || r.sub[0] == 0 && (r.sub[1] == 0 || (r.sub[2] == 0 && r.sub[4] == 0)))

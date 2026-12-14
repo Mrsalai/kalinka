@@ -18366,7 +18366,11 @@ impl HostList {
             // SAFETY: an open list, a live texture the list holds
             // (`HostList::stated`) and a buffer that is never let go.
             unsafe { self.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
-
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::info!(
+                width = desc.Width, height = desc.Height, bytes,
+                "discarded pooled R11 target initialized before unordered access"
+            ));
         }
     }
 
