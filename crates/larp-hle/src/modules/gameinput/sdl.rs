@@ -574,27 +574,24 @@ struct Raw {
 }
 
 
-/// Gyro-to-camera mapping defaults to the value saved in steam-controller.ini.
-/// The environment variable remains an explicit per-process override.
-fn gyro_camera_enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("LARP_STEAM_GYRO")
-            .ok()
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-            .unwrap_or_else(|| controller_settings().gyro_enabled)
+/// A process environment override takes precedence over the per-device profile.
+fn gyro_camera_enabled(settings: &ControllerSettings) -> bool {
+    static OVERRIDE: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_STEAM_GYRO").ok().map(|value| {
+            matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
     });
-    *ENABLED
+    OVERRIDE.unwrap_or(settings.gyro_enabled)
 }
 
 /// Multiplier converting angular velocity (rad/s) to the game's right-stick range.
-fn gyro_sensitivity() -> f32 {
-    static GAIN: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+fn gyro_sensitivity(settings: &ControllerSettings) -> f32 {
+    static OVERRIDE: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| {
         std::env::var("LARP_STEAM_GYRO_SENSITIVITY").ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 20.0)
-            .unwrap_or_else(|| controller_settings().gyro_sensitivity)
+            .and_then(|value| value.trim().parse::<f32>().ok())
+            .filter(|value| value.is_finite() && *value > 0.0 && *value <= 20.0)
     });
-    *GAIN
+    OVERRIDE.unwrap_or(settings.gyro_sensitivity)
 }
 
 fn mapped_buttons_from(
@@ -719,10 +716,10 @@ impl Raw {
         };
         let (right_x, right_y) = if settings.right_trackpad_mode == "stick" && self.trackpads[1][2] > 0.05 {
             pad_stick(self.trackpads[1])
-        } else if gyro_camera_enabled()
+        } else if gyro_camera_enabled(settings)
             && (!self.capsense_supported || self.capsense[2] || self.capsense[3])
         {
-            let gain = gyro_sensitivity();
+            let gain = gyro_sensitivity(settings);
             let invert_x = settings.gyro_invert_x;
             let invert_y = settings.gyro_invert_y;
             let x = self.gyro[1] * gain * if invert_x { -1.0 } else { 1.0 };
@@ -1089,6 +1086,7 @@ mod tests {
             gyro: [0.0; 3],
             capsense: [false; 4],
             capsense_supported: false,
+            steam_controller: true,
         };
         let mapped = raw.state_with(&settings);
         assert_eq!((mapped.left_x, mapped.left_y), (0.0, 0.0));
