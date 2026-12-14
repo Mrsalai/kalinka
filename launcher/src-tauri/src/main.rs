@@ -344,6 +344,8 @@ struct SteamControllerConfig {
     gyro_invert_y: bool,
     left_trackpad_mode: String,
     right_trackpad_mode: String,
+    right_trackpad_sensitivity: f32,
+    haptics_enabled: bool,
     button_map: BTreeMap<String, String>,
 }
 
@@ -369,7 +371,9 @@ impl Default for SteamControllerConfig {
             gyro_invert_x: false,
             gyro_invert_y: false,
             left_trackpad_mode: "stick".into(),
-            right_trackpad_mode: "stick".into(),
+            right_trackpad_mode: "camera".into(),
+            right_trackpad_sensitivity: 1.5,
+            haptics_enabled: true,
             button_map,
         }
     }
@@ -382,9 +386,14 @@ impl SteamControllerConfig {
             "Gyro sensitivity must be between 0.1 and 10"
         );
         ensure!(
-            matches!(self.left_trackpad_mode.as_str(), "stick" | "off")
-                && matches!(self.right_trackpad_mode.as_str(), "stick" | "off"),
-            "Trackpad mode must be stick or off"
+            matches!(self.left_trackpad_mode.as_str(), "stick" | "dpad" | "off")
+                && matches!(self.right_trackpad_mode.as_str(), "camera" | "off"),
+            "Unsupported trackpad mode"
+        );
+        ensure!(
+            self.right_trackpad_sensitivity.is_finite()
+                && (0.1..=10.0).contains(&self.right_trackpad_sensitivity),
+            "Right trackpad sensitivity must be between 0.1 and 10"
         );
         let defaults = Self::default();
         for (id, target) in defaults.button_map {
@@ -429,9 +438,13 @@ impl SteamControllerConfig {
                     _ => {}
                 },
                 "trackpads" => match key.to_ascii_lowercase().as_str() {
-                    "left" if matches!(value, "stick" | "off") => config.left_trackpad_mode = value.to_owned(),
-                    "right" if matches!(value, "stick" | "off") => config.right_trackpad_mode = value.to_owned(),
+                    "left" if matches!(value, "stick" | "dpad" | "off") => config.left_trackpad_mode = value.to_owned(),
+                    "right" if matches!(value, "camera" | "off") => config.right_trackpad_mode = value.to_owned(),
+                    "right_sensitivity" => if let Ok(value) = value.parse() { config.right_trackpad_sensitivity = value; },
                     _ => {}
+                },
+                "haptics" if key.eq_ignore_ascii_case("enabled") => {
+                    if let Some(value) = parse_steam_bool(value) { config.haptics_enabled = value; }
                 },
                 _ => {}
             }
@@ -457,9 +470,10 @@ impl SteamControllerConfig {
             self.gyro_enabled, self.gyro_sensitivity, self.gyro_invert_x, self.gyro_invert_y
         ));
         text.push_str(&format!(
-            "\n[trackpads]\nleft={}\nright={}\n",
-            self.left_trackpad_mode, self.right_trackpad_mode
+            "\n[trackpads]\nleft={}\nright={}\nright_sensitivity={}\n",
+            self.left_trackpad_mode, self.right_trackpad_mode, self.right_trackpad_sensitivity
         ));
+        text.push_str(&format!("\n[haptics]\nenabled={}\n", self.haptics_enabled));
         text
     }
 }
