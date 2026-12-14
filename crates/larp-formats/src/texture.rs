@@ -245,6 +245,10 @@ impl SwizzleTable {
     fn build(kind: usize, element_log2: u32, block_log2: u32) -> Self {
         let axes =
             pattern(kind, element_log2, block_log2).map(|bits| spread(&bits).into_boxed_slice());
+        Self::from_axes(axes, element_log2)
+    }
+
+    fn from_axes(axes: [Box<[u32]>; 3], element_log2: u32) -> Self {
         let elem_bytes = 1usize << element_log2;
         let bw = axes[0].len();
         let bh = axes[1].len();
@@ -2144,6 +2148,37 @@ mod tests {
             assert_eq!(SWIZZLE_TABLES[1][3][block_idx].strip, StripKind::Rows2x16);
             assert_eq!(SWIZZLE_TABLES[1][4][block_idx].strip, StripKind::Rows2x32);
         }
+    }
+
+    #[test]
+    fn thick_tables_pair_only_four_byte_elements() {
+        for (elem_log2, blocks) in SWIZZLE_TABLES[2].iter().enumerate() {
+            let expected = if elem_log2 == 2 {
+                StripKind::Rows2x8
+            } else {
+                StripKind::SingleRow
+            };
+            for table in blocks {
+                assert_eq!(table.strip, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_slice_aligned_to_a_run_but_not_a_pair_prevents_strips() {
+        let table = &SWIZZLE_TABLES[2][2][1];
+        assert_eq!(table.strip, StripKind::Rows2x8);
+        assert_eq!(table.run_bytes, 8);
+
+        // No built-in pattern has this offset. Keep the X and Y runs valid
+        // but shift a later slice by one row within its 16-byte pair.
+        let mut axes = table.axes.clone();
+        axes[2][1] += 8;
+        let shifted = SwizzleTable::from_axes(axes, 2);
+        assert_eq!(shifted.run_bytes, table.run_bytes);
+        assert_eq!(shifted.col_runs, table.col_runs);
+        assert_eq!(shifted.strip, StripKind::SingleRow);
+        assert!(shifted.col_strips.is_empty());
     }
 
     #[test]
