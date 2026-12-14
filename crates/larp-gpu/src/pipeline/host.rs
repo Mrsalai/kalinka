@@ -8,9 +8,11 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+use larp_shader::emit::host::PipelineDesc;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -18,6 +20,9 @@ use windows::core::{Interface, PCSTR};
 
 use super::{Shader, Translated};
 use crate::host::host;
+
+#[path = "compiler_guard.rs"]
+pub(crate) mod compiler_guard;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
@@ -35,7 +40,7 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
-    described: OnceLock<String>,
+    described: OnceLock<Box<str>>,
 }
 
 impl Default for GraphicsState {
@@ -138,13 +143,27 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
     )
 }
 
-/// The title's blend state as the host takes it: blending off on integer
-/// render targets. The console ignores blending there, and titles leave it
-/// on (the world sets it on an `R8_UINT` target), but D3D12 does not allow
-/// it: vkd3d-proton refuses such a pipeline with `E_INVALIDARG` ("using
-/// integer format is not supported"), and its draws are lost. With one
-/// description for every target, each target gets its own copy so the
-/// others keep theirs.
+// Adapted from hodenbaer #1498 (8ebc2323) and TokyoMkt #1043 via CGBJ/VIctory.
+/// Both pixel outputs feed RT0 when a blend factor uses source 1.
+fn dual_source(t: &D3D12_RENDER_TARGET_BLEND_DESC) -> bool {
+    t.BlendEnable.as_bool()
+        && [t.SrcBlend, t.DestBlend, t.SrcBlendAlpha, t.DestBlendAlpha]
+            .into_iter()
+            .any(|factor| {
+                matches!(
+                    factor,
+                    D3D12_BLEND_SRC1_COLOR
+                        | D3D12_BLEND_INV_SRC1_COLOR
+                        | D3D12_BLEND_SRC1_ALPHA
+                        | D3D12_BLEND_INV_SRC1_ALPHA
+                )
+            })
+}
+
+/// The console ignores blending on integer targets. The world enables it
+/// on an `R8_UINT` target, which causes vkd3d-proton to reject the pipeline
+/// with `E_INVALIDARG`. Expand shared blend descriptions so we can disable
+/// blending on those targets while preserving the other targets' settings.
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
@@ -153,17 +172,22 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
             .BlendEnable
             .as_bool()
     };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
-        return *blend;
-    }
     let mut host = *blend;
-    if !per_target {
-        host.IndependentBlendEnable = true.into();
-        host.RenderTarget = [blend.RenderTarget[0]; 8];
-    }
-    for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
-            host.RenderTarget[i].BlendEnable = false.into();
+    if (0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
+        if !per_target {
+            host.IndependentBlendEnable = true.into();
+            host.RenderTarget = [blend.RenderTarget[0]; 8];
+        }
+        for i in 0..count {
+            if integer_format(targets.RTFormats[i]) {
+                host.RenderTarget[i].BlendEnable = false.into();
+            }
+        }
+    } else if count == 1 && per_target && dual_source(&blend.RenderTarget[0]) {
+        // D3D12 can reject a dual-source PSO if even an unbound target
+        // still enables blending. Keep RT0 and the title's cache key intact.
+        for target in &mut host.RenderTarget[1..] {
+            target.BlendEnable = false.into();
         }
     }
     host
@@ -260,7 +284,7 @@ impl GraphicsState {
     /// its blob on disk and of the key a title pipeline has across runs.
     /// Cached across calls for the current state.
     pub(crate) fn describe(&self) -> &str {
-        self.described.get_or_init(|| self.format_description())
+        self.described.get_or_init(|| self.format_description().into_boxed_str())
     }
 
     fn format_description(&self) -> String {
@@ -728,7 +752,64 @@ impl Stage {
     }
 }
 
+/// Allocated once per host PSO only when tracing is enabled. First use is
+/// scoped to State::bind, independent of any prebind during creation.
+pub(crate) struct BindTrace {
+    pub(crate) blob: String,
+    pub(crate) threshold_us: u64,
+    pub(crate) prewarmed: bool,
+    first: AtomicU8,
+}
+
+fn parse_bind_trace_us(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+}
+
+impl BindTrace {
+    fn new(blob: String) -> Option<Box<Self>> {
+        static US: OnceLock<u64> = OnceLock::new();
+        let us = *US.get_or_init(|| parse_bind_trace_us(std::env::var("LARP_PSO_BIND_TRACE_US").ok().as_deref()));
+        Self::with_threshold(blob, us)
+    }
+
+    fn with_threshold(blob: String, threshold_us: u64) -> Option<Box<Self>> {
+        (threshold_us != 0).then(|| Box::new(Self {
+            blob,
+            threshold_us,
+            prewarmed: false,
+            first: AtomicU8::new(0),
+        }))
+    }
+
+    /// Only the first caller marks completion. A shorter overlapping bind
+    /// must not cause later callers to report a repeat while it is still in
+    /// progress. This byte publishes no other data, so relaxed ordering suffices.
+    pub(crate) fn measure(&self, set_pipeline: impl FnOnce()) -> (&'static str, u64) {
+        const UNSEEN: u8 = 0;
+        const BINDING: u8 = 1;
+        const DONE: u8 = 2;
+        let previous = if self.first.load(Relaxed) == DONE {
+            DONE
+        } else {
+            self.first.compare_exchange(UNSEEN, BINDING, Relaxed, Relaxed).unwrap_or_else(|state| state)
+        };
+        let start = std::time::Instant::now();
+        set_pipeline();
+        let elapsed_us = start.elapsed().as_micros() as u64;
+        let class = match previous {
+            UNSEEN => {
+                self.first.store(DONE, Relaxed);
+                "first"
+            }
+            BINDING => "concurrent_first",
+            _ => "repeat",
+        };
+        (class, elapsed_us)
+    }
+}
+
 pub(crate) struct HostPipeline {
+    pub(crate) bind_trace: Option<Box<BindTrace>>,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -1131,8 +1212,9 @@ impl HostPipeline {
                 "compute",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                |attempt| unsafe {
+                    let desc = with_cached(&desc, attempt.cached, |d, c| d.CachedPSO = c);
+                    attempt.create(PipelineDesc::Compute(&host.device, &desc))
                 },
             );
             let pso = match made {
@@ -1165,6 +1247,7 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                bind_trace: BindTrace::new(name),
                 compute: true,
                 mesh: false,
                 pso,
@@ -1246,6 +1329,7 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                bind_trace: BindTrace::new(name),
                 compute: false,
                 mesh: true,
                 pso,
@@ -1349,15 +1433,17 @@ impl HostPipeline {
                 "graphics",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                |attempt| unsafe {
+                    let desc = with_cached(desc, attempt.cached, |d, c| d.CachedPSO = c);
+                    attempt.create(PipelineDesc::Graphics(&host.device, &desc))
                 },
             )
         };
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut blob = name(rect_gs.as_ref());
+        let mut made = make(&desc, &blob);
         if made.is_err() && super::blobs::passed_over() {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             return None;
@@ -1368,7 +1454,8 @@ impl HostPipeline {
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            made = make(&desc, &name(None));
+            blob = name(None);
+            made = make(&desc, &blob);
         }
         let pso = match made {
             Ok(pso) => pso,
@@ -1403,6 +1490,7 @@ impl HostPipeline {
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
+            bind_trace: BindTrace::new(blob),
             compute: false,
             mesh: false,
             pso,
@@ -1507,22 +1595,22 @@ fn stream_pipeline<S>(
     super::blobs::pipeline(
         name,
         kind,
-        |cached| match cached {
+        |attempt| match attempt.cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
+            None => unsafe { attempt.create(PipelineDesc::Stream(&device, &desc)) },
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
                     // pointers, copied bit for bit and never dropped.
                     stream: std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&*stream) }),
-                    cached: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cached_pso(cached)),
+                    cached: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cached_pso(attempt.cached)),
                 };
                 let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
                     SizeInBytes: size_of::<Cached<S>>(),
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
+                unsafe { attempt.create(PipelineDesc::Stream(&device, &desc)) }
             }
         },
     )
@@ -1869,6 +1957,104 @@ fn root_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // hodenbaer's #1498 controls for TokyoMkt's #1043 (CGBJ/VIctory).
+    #[test]
+    fn dual_source_blending_disables_only_unused_independent_targets() {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.blend.IndependentBlendEnable = true.into();
+        for target in &mut g.blend.RenderTarget {
+            target.BlendEnable = true.into();
+        }
+        assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        for (field, factor) in [
+            (0, D3D12_BLEND_SRC1_COLOR),
+            (1, D3D12_BLEND_INV_SRC1_COLOR),
+            (2, D3D12_BLEND_SRC1_ALPHA),
+            (3, D3D12_BLEND_INV_SRC1_ALPHA),
+        ] {
+            let mut blend = g.blend;
+            let t = &mut blend.RenderTarget[0];
+            match field {
+                0 => t.SrcBlend = factor,
+                1 => t.DestBlend = factor,
+                2 => t.SrcBlendAlpha = factor,
+                _ => t.DestBlendAlpha = factor,
+            }
+            let mut expected = blend;
+            for target in &mut expected.RenderTarget[1..] {
+                target.BlendEnable = false.into();
+            }
+            let host = host_blend(&blend, &g.targets);
+            assert_eq!(host, expected);
+            assert_eq!(host_blend(&host, &g.targets), host);
+        }
+    }
+
+    #[test]
+    fn dual_source_blending_preserves_other_states_and_integer_rules() {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC1_COLOR;
+        g.blend.RenderTarget[1].BlendEnable = true.into();
+        g.blend.IndependentBlendEnable = true.into();
+        assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        g.blend.IndependentBlendEnable = false.into();
+        assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        g.blend.IndependentBlendEnable = true.into();
+        g.targets.RTFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        for n in [0, 2] {
+            g.targets.NumRenderTargets = n;
+            assert_eq!(host_blend(&g.blend, &g.targets), g.blend);
+        }
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8_UINT;
+        let mut expected = g.blend;
+        expected.RenderTarget[0].BlendEnable = false.into();
+        assert_eq!(host_blend(&g.blend, &g.targets), expected);
+
+        // A shared blend for mixed integer and normalized targets on vkd3d-proton.
+        g.targets.NumRenderTargets = 2;
+        g.blend.IndependentBlendEnable = false.into();
+        g.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        let host = host_blend(&g.blend, &g.targets);
+        assert!(host.IndependentBlendEnable.as_bool());
+        assert!(!host.RenderTarget[0].BlendEnable.as_bool());
+        assert_eq!(host.RenderTarget[1], g.blend.RenderTarget[0]);
+    }
+
+    #[test]
+    fn pso_bind_trace_requires_a_positive_microsecond_threshold() {
+        for raw in [None, Some(""), Some("  "), Some("0"), Some("-1"), Some("1.5"), Some("18446744073709551616")] {
+            assert!(BindTrace::with_threshold(String::new(), parse_bind_trace_us(raw)).is_none(), "{raw:?}");
+        }
+        let trace = BindTrace::with_threshold("blob".into(), parse_bind_trace_us(Some(" 123\r"))).unwrap();
+        assert_eq!(trace.threshold_us, 123);
+        assert_eq!(trace.blob, "blob");
+        assert!(!trace.prewarmed);
+    }
+
+    #[test]
+    fn pso_bind_trace_distinguishes_first_overlap_and_repeat_per_object() {
+        let mut trace = BindTrace::with_threshold("same".into(), u64::MAX).unwrap();
+        trace.prewarmed = true;
+        let (class, _) = trace.measure(|| {
+            std::thread::scope(|scope| {
+                let other = scope.spawn(|| trace.measure(|| {}).0);
+                assert_eq!(other.join().unwrap(), "concurrent_first");
+            });
+            assert_eq!(trace.measure(|| {}).0, "concurrent_first");
+        });
+        assert_eq!(class, "first");
+        // Even an unreported first bind counts, including on a prewarmed PSO.
+        assert_eq!(trace.measure(|| {}).0, "repeat");
+        let recreated = BindTrace::with_threshold("same".into(), 1).unwrap();
+        assert_eq!(recreated.measure(|| {}).0, "first");
+    }
 
     #[test]
     fn root_flags_deny_unused_stages() {
