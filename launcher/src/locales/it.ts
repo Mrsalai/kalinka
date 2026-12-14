@@ -1,4 +1,12 @@
 export default {
+  "Extra strong": "Molto forte",
+  "Gentle": "Lieve",
+  "Original": "Base",
+  "Strong": "Forte",
+  "Grip haptics": "Feedback impugnature",
+  "Controller speaker volume": "Volume altoparlante controller",
+  "Adjusts both grips independently of the triggers. Applies on the next launch.": "Regola entrambe le impugnature senza cambiare i grilletti. Si applica al prossimo avvio.",
+  "Applies on the next launch. Windows volume stays unchanged.": "Si applica al prossimo avvio. Il volume di Windows resta invariato.",
   "Sound settings": "Impostazioni audio",
   "No DualSense detected.": "Nessun DualSense rilevato.",
   "Could not check controller audio.": "Impossibile verificare l’audio del controller.",

@@ -1,6 +1,14 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Extra strong": "매우 강하게",
+  "Gentle": "약하게",
+  "Original": "기존",
+  "Strong": "강하게",
+  "Grip haptics": "손잡이 햅틱 강도",
+  "Controller speaker volume": "컨트롤러 스피커 음량",
+  "Adjusts both grips independently of the triggers. Applies on the next launch.": "트리거와 별도로 양쪽 손잡이를 조절합니다. 다음 게임 시작 시 적용됩니다.",
+  "Applies on the next launch. Windows volume stays unchanged.": "다음 게임 시작 시 적용되며 Windows 음량은 유지됩니다.",
   "Sound settings": "소리 설정",
   "No DualSense detected.": "DualSense를 찾을 수 없습니다.",
   "Could not check controller audio.": "컨트롤러 오디오를 확인할 수 없습니다.",

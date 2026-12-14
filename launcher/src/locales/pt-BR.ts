@@ -1,4 +1,12 @@
 export default {
+  "Extra strong": "Muito forte",
+  "Gentle": "Suave",
+  "Original": "Original",
+  "Strong": "Forte",
+  "Grip haptics": "Resposta nas mãos",
+  "Controller speaker volume": "Volume do alto-falante do controle",
+  "Adjusts both grips independently of the triggers. Applies on the next launch.": "Ajusta os dois lados sem alterar os gatilhos. Vale ao iniciar o jogo de novo.",
+  "Applies on the next launch. Windows volume stays unchanged.": "Vale no próximo início. O volume do Windows não muda.",
   "Sound settings": "Configurações de som",
   "No DualSense detected.": "Nenhum DualSense detectado.",
   "Could not check controller audio.": "Não foi possível verificar o áudio do controle.",

@@ -75,6 +75,40 @@ mod ds_input {
     }
 }
 
+/// Defaults match the runtime when neither gain override is set.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum PadLevel {
+    Gentle,
+    #[default]
+    Original,
+    Boost,
+    Strong,
+    Max,
+}
+
+impl PadLevel {
+    pub(crate) fn grip_db(self) -> i8 {
+        match self {
+            Self::Gentle => 6,
+            Self::Original => 8,
+            Self::Boost => 14,
+            Self::Strong => 16,
+            Self::Max => 20,
+        }
+    }
+
+    pub(crate) fn speaker_db(self) -> i8 {
+        match self {
+            Self::Gentle => -6,
+            Self::Original => 0,
+            Self::Boost => 3,
+            Self::Strong => 5,
+            Self::Max => 9,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LaunchOptions {
@@ -110,6 +144,8 @@ pub struct LaunchOptions {
     pub ds_trigger_strength: String,
     pub ds_lightbar: String,
     pub ds_haptics: bool,
+    pub ds_haptic_level: PadLevel,
+    pub ds_speaker_level: PadLevel,
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
@@ -149,6 +185,8 @@ impl Default for LaunchOptions {
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
+            ds_haptic_level: PadLevel::Original,
+            ds_speaker_level: PadLevel::Original,
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),

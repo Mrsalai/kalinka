@@ -1,4 +1,12 @@
 export default {
+  "Extra strong": "Bardzo mocno",
+  "Gentle": "Lekko",
+  "Original": "Domyślnie",
+  "Strong": "Mocno",
+  "Grip haptics": "Haptyka uchwytów",
+  "Controller speaker volume": "Głośność głośnika kontrolera",
+  "Adjusts both grips independently of the triggers. Applies on the next launch.": "Reguluje oba uchwyty niezależnie od spustów. Działa od następnego uruchomienia.",
+  "Applies on the next launch. Windows volume stays unchanged.": "Działa od następnego uruchomienia. Głośność Windows się nie zmieni.",
   "Sound settings": "Ustawienia dźwięku",
   "No DualSense detected.": "Nie wykryto kontrolera DualSense.",
   "Could not check controller audio.": "Nie można sprawdzić dźwięku kontrolera.",

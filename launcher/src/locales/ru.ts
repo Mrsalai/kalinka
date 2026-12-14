@@ -1,5 +1,13 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Extra strong": "Максимум",
+  "Gentle": "Мягко",
+  "Original": "Исходно",
+  "Strong": "Сильно",
+  "Grip haptics": "Вибрация рукояток",
+  "Controller speaker volume": "Громкость динамика контроллера",
+  "Adjusts both grips independently of the triggers. Applies on the next launch.": "Меняет обе рукоятки независимо от курков. Действует со следующего запуска.",
+  "Applies on the next launch. Windows volume stays unchanged.": "Действует со следующего запуска. Громкость Windows не меняется.",
   "Sound settings": "Параметры звука",
   "No DualSense detected.": "DualSense не обнаружен.",
   "Could not check controller audio.": "Не удалось проверить звук контроллера.",

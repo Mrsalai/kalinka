@@ -1,5 +1,13 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Extra strong": "极强",
+  "Gentle": "轻柔",
+  "Original": "原档",
+  "Strong": "强劲",
+  "Grip haptics": "握把触觉强度",
+  "Controller speaker volume": "手柄扬声器音量",
+  "Adjusts both grips independently of the triggers. Applies on the next launch.": "左右握把同时调节，不影响扳机。下次启动游戏生效。",
+  "Applies on the next launch. Windows volume stays unchanged.": "下次启动游戏生效，Windows 音量保持不变。",
   "Sound settings": "声音设置",
   "No DualSense detected.": "未检测到 DualSense 手柄。",
   "Could not check controller audio.": "暂时无法检查手柄音频。",

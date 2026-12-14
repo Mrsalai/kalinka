@@ -1,6 +1,14 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Extra strong": "極強",
+  "Gentle": "輕柔",
+  "Original": "原始",
+  "Strong": "強勁",
+  "Grip haptics": "握把觸覺強度",
+  "Controller speaker volume": "控制器喇叭音量",
+  "Adjusts both grips independently of the triggers. Applies on the next launch.": "同時調整兩側握把，不影響扳機。下次啟動遊戲時生效。",
+  "Applies on the next launch. Windows volume stays unchanged.": "下次啟動遊戲時生效，Windows 音量不變。",
   "Sound settings": "音效設定",
   "No DualSense detected.": "未偵測到 DualSense 控制器。",
   "Could not check controller audio.": "暫時無法檢查控制器音訊。",

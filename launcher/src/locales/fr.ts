@@ -1,6 +1,14 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Extra strong": "Très fort",
+  "Gentle": "Doux",
+  "Original": "Initial",
+  "Strong": "Fort",
+  "Grip haptics": "Retour des poignées",
+  "Controller speaker volume": "Volume de la manette",
+  "Adjusts both grips independently of the triggers. Applies on the next launch.": "Règle les deux poignées sans modifier les gâchettes. Effet au prochain lancement.",
+  "Applies on the next launch. Windows volume stays unchanged.": "Effet au prochain lancement. Le volume de Windows reste inchangé.",
   "Sound settings": "Paramètres audio",
   "No DualSense detected.": "Aucune DualSense détectée.",
   "Could not check controller audio.": "Impossible de vérifier le son de la manette.",

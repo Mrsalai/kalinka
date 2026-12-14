@@ -461,6 +461,7 @@ const MANAGED: &str = "
     DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
     WEATHER_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
+    HAPTICS_GAIN_DB DS_SPEAKER_GAIN_DB
     KEPT_MIPS_MB DSTORAGE_CACHE_GB RESOLUTION DISPLAY_MODE HDR FRAME_RATE UPSCALER
     UPSCALER_SCALE SHARPENING SHARPENER RR FRAME_GENERATION FRAME_GENERATOR REFLEX
     TEXTURE_DETAIL DEPTH_OF_FIELD FIRST_PERSON VIGNETTE AIM_VIGNETTE DARK_EDGES
@@ -604,4 +605,39 @@ fn process_status_and_batched_log_payloads() {
             {"source": "stderr", "text": "warning"}
         ])
     );
+}
+
+#[test]
+fn dualsense_levels_apply_independently_and_only_to_play() {
+    use crate::config::PadLevel;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = fixture(root);
+    let gains = |config: &Config, kind| {
+        let child = action(config, root, kind, false);
+        ["LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB"].map(|key| {
+            child.get_envs().find(|(name, _)| *name == key)
+                .and_then(|(_, value)| value)
+                .map(|v| v.to_str().unwrap().parse::<i8>().unwrap())
+        })
+    };
+    assert_eq!(gains(&config, Kind::Play), [None, None]);
+    for (level, grip, speaker) in [
+        (PadLevel::Gentle, 6, -6),
+        (PadLevel::Boost, 14, 3),
+        (PadLevel::Strong, 16, 5),
+        (PadLevel::Max, 20, 9),
+    ] {
+        config.launch.ds_haptic_level = PadLevel::Original;
+        config.launch.ds_speaker_level = level;
+        assert_eq!(gains(&config, Kind::Play), [None, Some(speaker)]);
+        config.launch.ds_haptic_level = level;
+        assert_eq!(gains(&config, Kind::Play), [Some(grip), Some(speaker)]);
+        assert_eq!(gains(&config, Kind::Shaders), [None, None]);
+        config.launch.ds_speaker_level = PadLevel::Original;
+        assert_eq!(gains(&config, Kind::Play), [Some(grip), None]);
+    }
+    config.launch.ds_speaker_level = PadLevel::Max;
+    config.launch.ds_haptics = false;
+    assert_eq!(gains(&config, Kind::Play), [None, None]);
 }

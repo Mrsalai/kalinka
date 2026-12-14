@@ -1,4 +1,12 @@
 export default {
+  "Extra strong": "Çok güçlü",
+  "Gentle": "Hafif",
+  "Original": "Özgün",
+  "Strong": "Güçlü",
+  "Grip haptics": "Tutma yeri titreşimi",
+  "Controller speaker volume": "Kontrolcü hoparlör sesi",
+  "Adjusts both grips independently of the triggers. Applies on the next launch.": "Tetiklerden bağımsız olarak iki tarafı da ayarlar. Sonraki başlatmada uygulanır.",
+  "Applies on the next launch. Windows volume stays unchanged.": "Sonraki başlatmada uygulanır. Windows ses düzeyi değişmez.",
   "Sound settings": "Ses ayarları",
   "No DualSense detected.": "DualSense algılanmadı.",
   "Could not check controller audio.": "Kontrol cihazının sesi denetlenemedi.",

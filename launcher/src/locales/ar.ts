@@ -1,4 +1,12 @@
 export default {
+  "Extra strong": "قوي جدًا",
+  "Gentle": "خفيف",
+  "Original": "أصلي",
+  "Strong": "قوي",
+  "Grip haptics": "استجابة المقبضين",
+  "Controller speaker volume": "صوت مكبر وحدة التحكم",
+  "Adjusts both grips independently of the triggers. Applies on the next launch.": "يضبط المقبضين دون تغيير الزنادين. يسري عند تشغيل اللعبة مجددًا.",
+  "Applies on the next launch. Windows volume stays unchanged.": "يسري عند تشغيل اللعبة مجددًا. يظل صوت Windows كما هو.",
   "Sound settings": "إعدادات الصوت",
   "No DualSense detected.": "لم يتم اكتشاف وحدة DualSense.",
   "Could not check controller audio.": "تعذر فحص صوت وحدة التحكم.",
