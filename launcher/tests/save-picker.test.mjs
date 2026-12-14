@@ -7,7 +7,7 @@ import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the launcher handlers with deferred IPC and no native dialogs or file access.
 const names = ['clearSaveSourcesNotice', 'redrawSaves', 'saveError', 'saveReason', 'backupRow', 'saveDate', 'slotCount', 'saveChangesBlocked', 'changeSaves',
-  'rememberBackup', 'importSaveSource', 'isBusyProcess', 'refreshSetup', 'refreshPcChecks', 'refreshSaveSources', 'renderSaves', 'setNotice', 'runAction', 'runSaveAction', 'changePath', 'savePath']
+  'rememberBackup', 'importSaveSource', 'isBusyProcess', 'refreshSetup', 'refreshPcChecks', 'refreshRuntimes', 'installRuntimeIds', 'runRuntimeAction', 'refreshSaveSources', 'renderSaves', 'setNotice', 'runAction', 'runSaveAction', 'changePath', 'savePath']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
 const script = new Script(launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n')), { filename: 'launcher:save-picker' })
@@ -27,6 +27,7 @@ function fixture() {
     bindingsLoading: false, capturingBind: null, bindingsReloads: 0,
     document: {}, getLanguage: () => 'en', settingValue: () => '', t: key => 'translated ' + key, tx: key => key, esc: String, backendText: String,
     el() {}, renderNotice() {}, updateSetupBadge() {}, updateSystemBadge() {}, flushPendingWrites() {}, saveConfig() {},
+    updateChrome() {}, drawRuntimeProgress() {}, updateQuickGraphics() {}, updateFactsBar() {}, drawSettingsTabContent() {},
     refreshSettings() {}, refreshReady() {}, renderPane() { state.html = state.renderSaves() },
     refreshBindings() { state.bindingsReloads++ },
     open: async () => state.pick,
@@ -352,4 +353,45 @@ test('concurrent refreshPcChecks queues one follow-up probe instead of dropping 
   await Promise.all([first, second])
   assert.deepEqual(s.setupChecks, [{ id: 'pagefile', status: 'ok' }])
   assert.equal(s.setupLoading, false)
+})
+
+test('concurrent refreshRuntimes does not drop a completed runtime install, while changing larpExe does', async () => {
+  const s = fixture()
+  s.config.paths.larpExe = '/core-a/vodka.exe'
+  s.runtimeBusy = false
+  s.runtimeRequest = 0
+  s.runtimeLoading = false
+  s.runtimesChecked = false
+  s.packages = [{ id: 'fsr', status: 'missing' }]
+
+  // 1. Mid-install refreshRuntimes on the same larpExe must not drop the install result or notice,
+  //    and a late stale runtime_status response must not overwrite the installed packages.
+  const install = s.runRuntimeAction('fsr')
+  const installReq = s.requests.at(-1)
+  assert.equal(installReq.command, 'install_runtimes')
+  const midRefresh = s.refreshRuntimes(false)
+  const refreshReq = s.requests.at(-1)
+  assert.equal(refreshReq.command, 'runtime_status')
+
+  installReq.resolve([{ id: 'fsr', status: 'installed' }])
+  await install
+  assert.deepEqual(s.packages, [{ id: 'fsr', status: 'installed' }])
+  assert.equal(s.runtimesChecked, true)
+  assert.match(s.notice?.text ?? '', /Runtime installation complete/)
+
+  refreshReq.resolve([{ id: 'fsr', status: 'missing' }])
+  await midRefresh
+  assert.deepEqual(s.packages, [{ id: 'fsr', status: 'installed' }])
+
+  // 2. Switching larpExe mid-install must discard the old core's result without overwriting the new core.
+  s.notice = undefined
+  s.packages = [{ id: 'dlss', status: 'missing' }]
+  const staleInstall = s.installRuntimeIds(['dlss'])
+  const staleReq = s.requests.at(-1)
+  s.config.paths.larpExe = '/core-b/vodka.exe'
+  s.packages = [{ id: 'dlss', status: 'core-b' }]
+  staleReq.resolve([{ id: 'dlss', status: 'core-a-installed' }])
+  await staleInstall
+  assert.deepEqual(s.packages, [{ id: 'dlss', status: 'core-b' }])
+  assert.equal(s.notice, undefined)
 })

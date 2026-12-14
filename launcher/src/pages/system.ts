@@ -213,25 +213,30 @@ async function refreshRuntimes(rerender = true): Promise<void> {
 async function installRuntimeIds(ids: string[]): Promise<void> {
   if (state.runtimeBusy || state.setupBusy || state.updateInstalling || isBusyProcess() || !state.config.paths.larpExe || !ids.length) return
   state.runtimeBusy = true
-  const request = ++state.runtimeRequest
+  state.runtimeRequest++
   state.runtimeLoading = false
   setNotice()
   views.updateChrome()
 
+  const larpExe = state.config.paths.larpExe
   try {
-    const larpExe = state.config.paths.larpExe
     for (const id of ids) {
-      if (request !== state.runtimeRequest || larpExe !== state.config.paths.larpExe) return
+      if (larpExe !== state.config.paths.larpExe) return
       state.runtimeProgress = { id, message: t('Installing {0}…', id), bytes: 0, total: null }
       views.updateChrome()
       drawRuntimeProgress()
       const packages = await invoke<Package[]>('install_runtimes', { larpExe, id })
-      if (request !== state.runtimeRequest || larpExe !== state.config.paths.larpExe) return
+      if (larpExe !== state.config.paths.larpExe) return
+      // Supersede any concurrent refreshRuntimes() started while this install was in flight.
+      state.runtimeRequest++
+      state.runtimeLoading = false
       state.packages = packages
     }
+    if (larpExe !== state.config.paths.larpExe) return
     state.runtimesChecked = true
     setNotice(t('Runtime installation complete.'))
   } catch (error) {
+    if (larpExe !== state.config.paths.larpExe) return
     setNotice(error, true)
     await refreshRuntimes(false)
   } finally {
@@ -268,7 +273,7 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
   }
 
   state.runtimeBusy = true
-  const request = ++state.runtimeRequest
+  state.runtimeRequest++
   state.runtimeLoading = false
   state.runtimeProgress = {
     id: id ?? act,
@@ -280,17 +285,21 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
   drawRuntimeProgress()
   setNotice()
 
+  const larpExe = state.config.paths.larpExe
   try {
-    const larpExe = state.config.paths.larpExe
     const packages =
       act === 'import'
         ? await invoke<Package[]>('import_runtime', { larpExe, id, files })
         : await invoke<Package[]>('install_runtimes', { larpExe, id: act })
-    if (request !== state.runtimeRequest || larpExe !== state.config.paths.larpExe) return
+    if (larpExe !== state.config.paths.larpExe) return
+    // Supersede any concurrent refreshRuntimes() started while this action was in flight.
+    state.runtimeRequest++
+    state.runtimeLoading = false
     state.packages = packages
     state.runtimesChecked = true
     setNotice(act === 'import' ? t('Verified and imported runtime files.') : t('Runtime installation complete.'))
   } catch (error) {
+    if (larpExe !== state.config.paths.larpExe) return
     setNotice(error, true)
     await refreshRuntimes(false)
   } finally {
