@@ -772,6 +772,14 @@ fn mapped_buttons_from(
         .fold(0, |all, (_, id)| all | settings.target_bit(id))
 }
 
+fn trackpad_dpad_bits(pad: [f32; 3]) -> u32 {
+    if pad[2] <= 0.05 { return 0; }
+    let x = (pad[0] - 0.5) * 2.0;
+    let y = (0.5 - pad[1]) * 2.0;
+    (if x < -0.28 { LEFT } else if x > 0.28 { RIGHT } else { 0 })
+        | (if y < -0.28 { DOWN } else if y > 0.28 { UP } else { 0 })
+}
+
 impl Raw {
     fn read(api: &Api, gamepad: Gamepad) -> Raw {
         // SAFETY: an open gamepad and SDL's button, axis, touchpad and sensor APIs.
@@ -880,11 +888,8 @@ impl Raw {
         let (left_x, left_y) = if settings.left_trackpad_mode == "stick" && self.trackpads[0][2] > 0.05 {
             pad_stick(self.trackpads[0])
         } else {
-            if settings.left_trackpad_mode == "dpad" && self.trackpads[0][2] > 0.05 {
-                let x = (self.trackpads[0][0] - 0.5) * 2.0;
-                let y = (0.5 - self.trackpads[0][1]) * 2.0;
-                if x.abs() > 0.28 { buttons |= if x < 0.0 { LEFT } else { RIGHT }; }
-                if y.abs() > 0.28 { buttons |= if y < 0.0 { DOWN } else { UP }; }
+            if settings.left_trackpad_mode == "dpad" {
+                buttons |= trackpad_dpad_bits(self.trackpads[0]);
             }
             (stick(left_x), stick(-left_y))
         };
@@ -918,7 +923,12 @@ impl Raw {
     /// What is down, in [`Packets`]' layout: XInput's button bits, the
     /// triggers past half way above them.
     fn down(&self) -> u32 {
-        u32::from(host::xinput_buttons(self.buttons))
+        let pad_dpad = if self.steam_controller && controller_settings().left_trackpad_mode == "dpad" {
+            trackpad_dpad_bits(self.trackpads[0])
+        } else {
+            0
+        };
+        u32::from(host::xinput_buttons(self.buttons | pad_dpad))
             | u32::from(self.axes[4] >= TRIGGER_DOWN) << 16
             | u32::from(self.axes[5] >= TRIGGER_DOWN) << 17
     }
