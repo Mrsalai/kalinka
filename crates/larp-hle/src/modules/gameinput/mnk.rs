@@ -5254,4 +5254,75 @@ mod tests {
         *STEER.lock().unwrap_or_else(|e| e.into_inner()) = prev;
     }
 
+    #[test]
+    fn smooth_steering_ini_key_sets_the_explicit_flag() {
+        let b = parse("SmoothSteering = 1\n").expect("smooth steering parses");
+        assert!(b.vehicle.smooth_steering_set);
+        assert_eq!(b.vehicle.smooth_steering_ms, Some(DEFAULT_STEERING_RAMP_MS));
+
+        let b = parse("SmoothSteering = 250\n").expect("smooth steering parses");
+        assert!(b.vehicle.smooth_steering_set);
+        assert_eq!(b.vehicle.smooth_steering_ms, Some(250.0));
+
+        // An explicit off in the ini wins over an enabling env var.
+        let b = parse("SmoothSteering = 0\n").expect("smooth steering parses");
+        assert!(b.vehicle.smooth_steering_set);
+        assert_eq!(b.vehicle.smooth_steering_ms, None);
+        assert_eq!(
+            resolved_smooth_steering_ms(
+                b.vehicle.smooth_steering_set,
+                b.vehicle.smooth_steering_ms,
+                Some("1"),
+            ),
+            None
+        );
+
+        // Without the key the flag stays clear and the env var applies.
+        let b = parse("KeyboardDriving = 1\n").expect("bindings parse");
+        assert!(!b.vehicle.smooth_steering_set);
+        assert_eq!(b.vehicle.smooth_steering_ms, None);
+        assert_eq!(
+            resolved_smooth_steering_ms(
+                b.vehicle.smooth_steering_set,
+                b.vehicle.smooth_steering_ms,
+                Some("1"),
+            ),
+            Some(DEFAULT_STEERING_RAMP_MS)
+        );
+    }
+
+    #[test]
+    fn smooth_steering_eval_pad_hook_ramps_keyboard_left_x() {
+        let _guard = STEER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_bits = SMOOTH_STEERING_MS_BITS.load(Ordering::Relaxed);
+        let prev_steer = *STEER.lock().unwrap_or_else(|e| e.into_inner());
+
+        set_smooth_steering_ms(Some(DEFAULT_STEERING_RAMP_MS));
+        reset_smooth_steering();
+        let b = parse("MoveLeft = A\nMoveRight = D\n").expect("bindings parse");
+        let pad = eval_pad(
+            &b,
+            |vk| vk == b'D',
+            &[ks(b'D')],
+            Seat::Driver,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+            GameplayControls::default(),
+        );
+        // The eval_pad hook ramps the raw 1.0 keyboard deflection instead of
+        // passing it straight through at full lock.
+        assert!(
+            pad.left_x > STEER_DEAD_ZONE && pad.left_x < 0.45,
+            "first poll should be ramped, got {}",
+            pad.left_x
+        );
+
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = prev_steer;
+        SMOOTH_STEERING_MS_BITS.store(prev_bits, Ordering::Release);
+    }
+
 }
