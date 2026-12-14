@@ -144,7 +144,7 @@ impl Default for ControllerSettings {
             .map(|(id, target)| (id.to_owned(), target.to_owned()))
             .collect(),
             gyro_enabled: true,
-            gyro_activation: "always".into(),
+            gyro_activation: "touch".into(),
             gyro_sensitivity: 1.5,
             gyro_invert_x: false,
             gyro_invert_y: false,
