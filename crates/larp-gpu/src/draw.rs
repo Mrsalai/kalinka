@@ -2122,6 +2122,21 @@ enum Steady {
     Texture,
 }
 
+fn prepare_cached_view(
+    view: Option<&View>,
+    base_shape: u8,
+    already_readable: bool,
+    prepare: impl FnOnce(&View) -> Lookup<Steady>,
+) -> Result<(), UploadUnavailable> {
+    // The slot survives texture writes on this list. Re-establish shader
+    // reads even on a hit, including alias copies that never become steady.
+    // Only typed and raw buffer SRVs can skip this. UAV shapes carry UAV_SHAPE.
+    if !already_readable && !matches!(base_shape, 10 | 11) && let Some(view) = view {
+        prepare(view)?;
+    }
+    Ok(())
+}
+
 impl Steady {
     fn lasts(self) -> Lasts {
         match self {
@@ -7983,10 +7998,9 @@ impl State {
         // cached per list.
         let slot_key = (heap_key, r.i, r.generation, if uav { base_shape } else { encoded_shape });
         if let Some(&(slot, bias)) = self.table_srv_slot_cache.get(&slot_key) {
-            // (What is written through the view is declared at every bind.)
-            if uav && !already_readable && let Some(view) = &fallback_view {
-                readable(list, kind, view, None).ok()?;
-            }
+            prepare_cached_view(fallback_view.as_ref(), base_shape, already_readable, |view| {
+                readable(list, kind, view, None)
+            }).ok()?;
             inc_promoted_table_srv(if is_raw_srv { 9 } else { 6 });
             return Some((slot, bias));
         }
@@ -11159,6 +11173,31 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_promoted_texture_rechecks_readiness() {
+        let mut desc = [0; 14];
+        desc[0] = 3; // TEXTURE2D
+        let texture = View::Placed(false, desc, [0; 16]);
+        let mut readable = false;
+        for _ in 0..2 {
+            prepare_cached_view(Some(&texture), 2, false, |_| {
+                readable = true;
+                Ok(Some(Steady::Texture))
+            }).unwrap();
+            assert!(readable);
+            readable = false; // intervening render-target write
+        }
+        assert!(prepare_cached_view(Some(&texture), 2, false, |_| Err(UploadUnavailable)).is_err());
+        prepare_cached_view(Some(&texture), 2, true, |_| panic!("already prepared")).unwrap();
+
+        let buffer = View::Constant(0, 256);
+        for shape in [10, 11] {
+            prepare_cached_view(Some(&buffer), shape, false, |_| panic!("buffer read")).unwrap();
+            let uav = crate::descriptor::host::UAV_SHAPE | shape;
+            assert!(prepare_cached_view(Some(&buffer), uav, false, |_| Err(UploadUnavailable)).is_err());
+        }
+    }
 
     #[test]
     fn resolved_quad_mask_suppresses_only_empty_draws_without_stage_stores() {
