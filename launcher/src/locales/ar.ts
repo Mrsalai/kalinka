@@ -1118,10 +1118,10 @@ export default {
   "Gyroscope camera": "كاميرا الجيروسكوب",
   "Use gyro movement to control the camera. Applies at next game launch.": "استخدم حركة الجيروسكوب للتحكم بالكاميرا. يُطبّق ذلك عند تشغيل اللعبة التالية.",
   "Trackpad haptics": "الاستجابة اللمسية للوحة اللمس",
-  "Enable or disable the short tactile pulse when pressing either trackpad.": "فعّل أو عطّل النبضة اللمسية القصيرة عند الضغط على أي من لوحتي اللمس.",,
+  "Enable or disable the short tactile pulse when pressing either trackpad.": "فعّل أو عطّل النبضة اللمسية القصيرة عند الضغط على أي من لوحتي اللمس.",
   "Gyro activation": "تفعيل الجيروسكوب",
   "Always active": "نشط دائمًا",
   "Only while touching": "فقط عند اللمس",
-  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "في وضع اللمس، يعمل تحكم الكاميرا بالجيروسكوب أثناء لمس أي من لوحتي اللمس أو العصا اليمنى.",,
+  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "في وضع اللمس، يعمل تحكم الكاميرا بالجيروسكوب أثناء لمس أي من لوحتي اللمس أو العصا اليمنى.",
   "Right-stick touch requires SDL 3.6 or newer; trackpad touch works on all supported runtimes.": "يتطلب لمس العصا اليمنى SDL 3.6 أو أحدث؛ ويعمل لمس لوحتي اللمس مع جميع إصدارات التشغيل المدعومة.",
 } satisfies Record<string, string>
