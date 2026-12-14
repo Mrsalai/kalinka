@@ -325,8 +325,10 @@ impl MenuTouch {
             }
             self.pending -= 1;
         }
-        let gain = gain.min(1.0);
-        pad.map(|v| soft_limit(v * gain + pulse))
+        // Preserve the timing of a menu tap, including its immediate stop.
+        // Only the extra gain beyond the old Strong preset applies here.
+        let extra = extra_grip_scale(gain);
+        pad.map(|v| soft_limit((v * gain.min(1.0) + pulse) * extra))
     }
 }
 
@@ -432,6 +434,15 @@ pub(super) fn soft_limit(x: f32) -> f32 {
     }
 }
 
+/// Authored haptics already get the full gain. Motor-only and menu effects
+/// used to be independent of it. Keep the old range identical, then add at
+/// most 4 dB to those effects as well. Zero rumble mix always stays silent.
+fn extra_grip_scale(gain: f32) -> f32 {
+    const STRONG: f32 = 6.309_574; // +16 dB
+    const MAX_EXTRA: f32 = 1.584_893_2; // +4 dB
+    (gain / STRONG).clamp(1.0, MAX_EXTRA)
+}
+
 /// Band-limited stereo VCM waveform synthesizer that fuses `SetRumbleState`
 /// scalar levels into the 48 kHz DualSense audio haptics stream, sidechain-ducked
 /// when native `PadHaptics` is loud so both play simultaneously without touching
@@ -533,7 +544,7 @@ impl RumbleSynth {
 
         let s_low = self.env_low * w_low;
         let s_high = self.env_high * w_high;
-        let scale = mix * duck;
+        let scale = mix * duck * extra_grip_scale(pad_gain);
         // Left-weighted low motor, right-weighted high motor.
         let synth_l = (s_low * 1.0 + s_high * 0.80) * scale;
         let synth_r = (s_low * 0.85 + s_high * 1.0) * scale;
@@ -692,6 +703,27 @@ fn clear_rings() {
     }
 }
 
+/// The extra speaker boost needs headroom for loud phone effects. Above the
+/// previous +5 dB range use a smooth knee with a common scale for both
+/// channels. A loud side must not change the stereo balance or the grips.
+#[cfg(any(windows, test))]
+fn speaker_frame(frame: [f32; 2], gain: f32) -> [f32; 2] {
+    let scaled = frame.map(|v| v * gain);
+    if !scaled.iter().all(|v| v.is_finite()) {
+        return [0.0; 2];
+    }
+    if gain <= 1.778_28 {
+        return scaled.map(|v| v.clamp(-1.0, 1.0));
+    }
+    let peak = scaled[0].abs().max(scaled[1].abs());
+    if peak <= LIMITER_KNEE {
+        return scaled;
+    }
+    let over = peak - LIMITER_KNEE;
+    let limited = LIMITER_KNEE + LIMITER_HEADROOM * (over / (LIMITER_HEADROOM + over));
+    scaled.map(|v| v * (limited / peak))
+}
+
 /// Fills `out`, an interleaved buffer of `channels` channels: `haptics`
 /// (stereo, before gain) on channels 3 and 4 (the actuators) at `gain` with
 /// soft-knee limiting, `speaker` on channels 1 and 2 (the pad's speaker, or a
@@ -712,8 +744,7 @@ fn interleave(
     }
     for (i, o) in out.chunks_exact_mut(channels).enumerate() {
         if let Some(frame) = speaker.get(i) {
-            o[0] = (frame[0] * speaker_gain).clamp(-1.0, 1.0);
-            o[1] = (frame[1] * speaker_gain).clamp(-1.0, 1.0);
+            o[..2].copy_from_slice(&speaker_frame(*frame, speaker_gain));
         }
         if let Some(frame) = haptics.get(i) {
             o[2] = soft_limit(frame[0] * gain);
@@ -739,8 +770,7 @@ fn interleave_limited_with_speaker(
     }
     for (i, o) in out.chunks_exact_mut(channels).enumerate() {
         if let Some(frame) = speaker.get(i) {
-            o[0] = (frame[0] * speaker_gain).clamp(-1.0, 1.0);
-            o[1] = (frame[1] * speaker_gain).clamp(-1.0, 1.0);
+            o[..2].copy_from_slice(&speaker_frame(*frame, speaker_gain));
         }
         if let Some(frame) = haptics.get(i) {
             o[2] = frame[0];
@@ -781,13 +811,14 @@ fn gain_from_env() -> f32 {
 /// Linear gain for the pad's speaker channels. Default unity: the submix
 /// already peaks near -5 dBFS, so the actuator default (+8 dB) would clip the
 /// loudest events on the speaker.
+fn speaker_gain_from_text(text: Option<&str>) -> f32 {
+    text.and_then(|s| s.trim().parse().ok())
+        .and_then(linear_gain)
+        .unwrap_or(1.0)
+}
+
 fn speaker_gain_from_env() -> f32 {
-    let db = std::env::var("LARP_DS_SPEAKER_GAIN_DB")
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|db| db.is_finite())
-        .unwrap_or(0.0);
-    10f32.powf(db / 20.0)
+    speaker_gain_from_text(std::env::var("LARP_DS_SPEAKER_GAIN_DB").ok().as_deref())
 }
 
 /// The `PadHaptics` group, once the title has made it.
@@ -1136,6 +1167,10 @@ fn start_player() {
             20.0 * f32::from_bits(GAIN.load(Ordering::Relaxed)).log10()
         ),
         speaker = SPEAKER.load(Ordering::Relaxed),
+        speaker_gain_db = format_args!(
+            "{:.1}",
+            20.0 * f32::from_bits(SPK_GAIN.load(Ordering::Relaxed)).log10()
+        ),
         police_radio = RADIO.load(Ordering::Relaxed),
         log = LOG.load(Ordering::Relaxed),
         "haptics: PadHaptics goes to the DualSense's actuators, the Pad group (route 6) to its speaker (LARP_DS_HAPTICS, LARP_DS_SPEAKER, LARP_HAPTICS_GAIN_DB, LARP_DS_SPEAKER_GAIN_DB, LARP_HAPTICS_LOG)"
@@ -2267,6 +2302,58 @@ mod tests {
             assert!(!menu_screen(false, Some(screen)));
         }
         assert!(!menu_screen(true, None));
+    }
+
+    #[test]
+    fn max_grip_strength_keeps_old_levels_and_the_menu_tap_duration() {
+        for db in [-6.0, 0.0, 6.0, 10.0, 14.0, 16.0] {
+            assert_eq!(extra_grip_scale(linear_gain(db).unwrap()), 1.0);
+        }
+        let max = linear_gain(20.0).unwrap();
+        assert!((extra_grip_scale(max) - 1.58489).abs() < 0.0001);
+        assert!(extra_grip_scale(linear_gain(24.0).unwrap()) < 1.586);
+        let mut strong = MenuTouch::default();
+        let mut boosted = MenuTouch::default();
+        for tap in [&mut strong, &mut boosted] {
+            tap.begin(0.8, DEFAULT_RUMBLE_MIX, &[]);
+        }
+        let mut active = 0;
+        for _ in 0..4800 {
+            let old = strong.sample([0.0; 2], linear_gain(16.0).unwrap())[0];
+            let new = boosted.sample([0.0; 2], max)[0];
+            assert!((new - old * 1.58489).abs() < 0.0001);
+            active += usize::from(new != 0.0);
+        }
+        assert_eq!(active, MenuTouch::WIDTH);
+        let stereo = boosted.sample([0.1, -0.2], max);
+        assert!(stereo[0] > 0.15 && stereo[1] == -2.0 * stereo[0]);
+    }
+
+    #[test]
+    fn speaker_gain_is_independent_and_bounded_at_startup() {
+        for invalid in [None, Some(""), Some("NaN"), Some("inf"), Some("x")] {
+            assert_eq!(speaker_gain_from_text(invalid), 1.0);
+        }
+        for db in [-100, -6, 0, 3, 5, 9, 100] {
+            assert_eq!(speaker_gain_from_text(Some(&db.to_string())), linear_gain(db as f32).unwrap());
+        }
+        assert_eq!(speaker_frame([f32::NAN, 0.0], 1.0), [0.0; 2]);
+    }
+
+    #[test]
+    fn speaker_boost_preserves_quiet_detail_and_limits_loud_stereo_together() {
+        let old = linear_gain(5.0).unwrap();
+        let max = linear_gain(9.0).unwrap();
+        assert_eq!(speaker_frame([0.5, -0.1], old), [0.5 * old, -0.1 * old]);
+        assert_eq!(speaker_frame([0.1, -0.2], max), [0.1 * max, -0.2 * max]);
+        let mut last = 0.0;
+        for n in 1..=1000 {
+            let v = n as f32 / 1000.0;
+            let [l, r] = speaker_frame([v, -v * 0.5], max);
+            assert!(l > last && l < 1.0 && r == -l * 0.5);
+            last = l;
+        }
+        assert_eq!(speaker_frame([f32::NAN, 0.0], max), [0.0; 2]);
     }
 
     #[test]
