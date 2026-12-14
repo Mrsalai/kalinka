@@ -1108,4 +1108,15 @@ export default {
   "{0}/{1} runtimes verified": "Zweryfikowane komponenty: {0}/{1}",
   "−1 Level": "−1 poziom",
   "−2 Levels": "−2 poziomy"
+,
+  "Front: touchpads · Back: four rear paddles": "Przód: gładziki · Tył: cztery łopatki",
+  "Front trackpads": "Przednie gładziki",
+  "Optional: use the left pad as a virtual left stick or D-pad.": "Opcjonalnie: użyj lewego gładzika jako wirtualnego lewego drążka lub krzyżaka.",
+  "Rear paddles": "Tylne łopatki",
+  "Assign to gamepad button": "Przypisz do przycisku kontrolera",
+  "Select a rear paddle in the diagram to configure it. The four paddles remain independently assignable.": "Wybierz tylną łopatkę na diagramie, aby ją skonfigurować. Wszystkie cztery można przypisywać niezależnie.",
+  "Gyroscope camera": "Kamera sterowana żyroskopem",
+  "Use gyro movement to control the camera. Applies at next game launch.": "Użyj ruchu żyroskopu do sterowania kamerą. Zmiana zacznie działać przy następnym uruchomieniu gry.",
+  "Trackpad haptics": "Wibracje gładzików",
+  "Enable or disable the short tactile pulse when pressing either trackpad.": "Włącz lub wyłącz krótki impuls haptyczny po naciśnięciu dowolnego gładzika.",
 } satisfies Record<string, string>
