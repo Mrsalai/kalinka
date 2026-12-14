@@ -13,6 +13,7 @@ mod settings;
 mod updater;
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -20,7 +21,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use config::{Config, LaunchOptions, validate_path};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use settings::Values;
 use tauri::{AppHandle, Manager, State, WindowEvent, async_runtime};
 
@@ -319,6 +320,215 @@ fn reset_bindings(
         &bindings_path, &game_dir, &data_dir, &state.base, Some(&expected),
         |path| bindings::edit(path, &expected, None),
     ))
+}
+
+const STEAM_CONTROLLER_FILE: &str = "steam-controller.ini";
+const STEAM_BUTTON_IDS: &[&str] = &[
+    "a", "b", "x", "y", "back", "guide", "start",
+    "left_stick_click", "right_stick_click", "left_bumper", "right_bumper",
+    "dpad_up", "dpad_down", "dpad_left", "dpad_right",
+    "qam", "left_paddle_1", "right_paddle_1", "left_paddle_2", "right_paddle_2",
+    "left_trackpad_click", "right_trackpad_click",
+];
+const STEAM_BUTTON_TARGETS: &[&str] = &[
+    "None", "A", "B", "X", "Y", "LB", "RB", "LS", "RS", "Menu", "View",
+    "DpadUp", "DpadDown", "DpadLeft", "DpadRight",
+];
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+struct SteamControllerConfig {
+    gyro_enabled: bool,
+    gyro_sensitivity: f32,
+    gyro_invert_x: bool,
+    gyro_invert_y: bool,
+    left_trackpad_mode: String,
+    right_trackpad_mode: String,
+    button_map: BTreeMap<String, String>,
+}
+
+impl Default for SteamControllerConfig {
+    fn default() -> Self {
+        let button_map = [
+            ("a", "A"), ("b", "B"), ("x", "X"), ("y", "Y"),
+            ("back", "View"), ("guide", "Menu"), ("start", "Menu"),
+            ("left_stick_click", "LS"), ("right_stick_click", "RS"),
+            ("left_bumper", "LB"), ("right_bumper", "RB"),
+            ("dpad_up", "DpadUp"), ("dpad_down", "DpadDown"),
+            ("dpad_left", "DpadLeft"), ("dpad_right", "DpadRight"),
+            ("qam", "View"), ("left_paddle_1", "LB"), ("right_paddle_1", "RB"),
+            ("left_paddle_2", "LS"), ("right_paddle_2", "RS"),
+            ("left_trackpad_click", "View"), ("right_trackpad_click", "View"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+        Self {
+            gyro_enabled: true,
+            gyro_sensitivity: 1.5,
+            gyro_invert_x: false,
+            gyro_invert_y: false,
+            left_trackpad_mode: "stick".into(),
+            right_trackpad_mode: "stick".into(),
+            button_map,
+        }
+    }
+}
+
+impl SteamControllerConfig {
+    fn normalized(mut self) -> anyhow::Result<Self> {
+        ensure!(
+            self.gyro_sensitivity.is_finite() && (0.1..=10.0).contains(&self.gyro_sensitivity),
+            "Gyro sensitivity must be between 0.1 and 10"
+        );
+        ensure!(
+            matches!(self.left_trackpad_mode.as_str(), "stick" | "off")
+                && matches!(self.right_trackpad_mode.as_str(), "stick" | "off"),
+            "Trackpad mode must be stick or off"
+        );
+        let defaults = Self::default();
+        for (id, target) in defaults.button_map {
+            self.button_map.entry(id).or_insert(target);
+        }
+        self.button_map.retain(|id, _| STEAM_BUTTON_IDS.contains(&id.as_str()));
+        for (id, target) in &self.button_map {
+            ensure!(STEAM_BUTTON_IDS.contains(&id.as_str()), "Unknown Steam Controller input: {id}");
+            ensure!(
+                STEAM_BUTTON_TARGETS.contains(&target.as_str()),
+                "Unsupported virtual controller button for {id}: {target}"
+            );
+        }
+        Ok(self)
+    }
+
+    fn from_ini(text: &str) -> anyhow::Result<Self> {
+        let mut config = Self::default();
+        let mut section = "";
+        for raw in text.trim_start_matches('\u{feff}').lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with([';', '#']) {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = &line[1..line.len() - 1];
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let (key, value) = (key.trim(), value.trim());
+            match section.to_ascii_lowercase().as_str() {
+                "buttons" if STEAM_BUTTON_IDS.contains(&key) => {
+                    config.button_map.insert(key.to_owned(), value.to_owned());
+                }
+                "gyro" => match key.to_ascii_lowercase().as_str() {
+                    "enabled" => if let Some(value) = parse_steam_bool(value) { config.gyro_enabled = value; },
+                    "sensitivity" => if let Ok(value) = value.parse() { config.gyro_sensitivity = value; },
+                    "invert_x" => if let Some(value) = parse_steam_bool(value) { config.gyro_invert_x = value; },
+                    "invert_y" => if let Some(value) = parse_steam_bool(value) { config.gyro_invert_y = value; },
+                    _ => {}
+                },
+                "trackpads" => match key.to_ascii_lowercase().as_str() {
+                    "left" if matches!(value, "stick" | "off") => config.left_trackpad_mode = value.to_owned(),
+                    "right" if matches!(value, "stick" | "off") => config.right_trackpad_mode = value.to_owned(),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        config.normalized()
+    }
+
+    fn load(path: &Path) -> anyhow::Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(text) => Self::from_ini(&text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn to_ini(&self) -> String {
+        let mut text = String::from("[buttons]\n");
+        for (id, target) in &self.button_map {
+            text.push_str(&format!("{id}={target}\n"));
+        }
+        text.push_str(&format!(
+            "\n[gyro]\nenabled={}\nsensitivity={}\ninvert_x={}\ninvert_y={}\n",
+            self.gyro_enabled, self.gyro_sensitivity, self.gyro_invert_x, self.gyro_invert_y
+        ));
+        text.push_str(&format!(
+            "\n[trackpads]\nleft={}\nright={}\n",
+            self.left_trackpad_mode, self.right_trackpad_mode
+        ));
+        text
+    }
+}
+
+fn parse_steam_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+#[tauri::command]
+fn load_steam_controller(
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+) -> Reply<SteamControllerConfig> {
+    let _lock = state.settings_io.lock().unwrap();
+    if larp_exe.as_os_str().is_empty() {
+        return Ok(SteamControllerConfig::default());
+    }
+    let path = process::runtime_dir(&larp_exe)
+        .map_err(|error| format!("{error:#}"))?
+        .join(STEAM_CONTROLLER_FILE);
+    reply(SteamControllerConfig::load(&path))
+}
+
+#[tauri::command]
+fn save_steam_controller(
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    config: SteamControllerConfig,
+) -> Reply<SteamControllerConfig> {
+    let _lock = settings_write(&state.settings_io)?;
+    if larp_exe.as_os_str().is_empty() {
+        return Err("Choose vodka.exe in Settings → Game & Paths before saving controller settings.".into());
+    }
+    let path = process::runtime_dir(&larp_exe)
+        .map_err(|error| format!("{error:#}"))?
+        .join(STEAM_CONTROLLER_FILE);
+    let config = config.normalized().map_err(|error| format!("{error:#}"))?;
+    reply(settings::atomic_write(&path, config.to_ini().as_bytes()).map(|()| config))
+}
+
+#[cfg(test)]
+mod steam_controller_config_tests {
+    use super::*;
+
+    #[test]
+    fn steam_controller_ini_round_trips_defaults_and_custom_mappings() {
+        let mut config = SteamControllerConfig::default();
+        config.button_map.insert("a".into(), "B".into());
+        config.button_map.insert("right_paddle_1".into(), "None".into());
+        config.gyro_sensitivity = 2.25;
+        config.gyro_invert_y = true;
+        config.right_trackpad_mode = "off".into();
+        let parsed = SteamControllerConfig::from_ini(&config.to_ini()).unwrap();
+        assert_eq!(parsed, config);
+    }
+
+    #[test]
+    fn steam_controller_config_rejects_unsupported_controls_and_values() {
+        let mut config = SteamControllerConfig::default();
+        config.button_map.insert("a".into(), "KeyboardW".into());
+        assert!(config.normalized().is_err());
+        let mut config = SteamControllerConfig::default();
+        config.gyro_sensitivity = f32::NAN;
+        assert!(config.normalized().is_err());
+    }
 }
 
 #[tauri::command]
@@ -692,6 +902,8 @@ fn main() {
             load_bindings,
             save_bindings,
             reset_bindings,
+            load_steam_controller,
+            save_steam_controller,
             start_process,
             stop_process,
             runtime_status,
