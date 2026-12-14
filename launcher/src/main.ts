@@ -3495,7 +3495,7 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
   let saved = false
   try {
     await invoke<void>('check_path', { key, path: value })
-    if (revision === updateRevision && (key === 'dataDir' || key === 'bindings' || key === 'gameDir')) {
+    if (revision === updateRevision && (key === 'dataDir' || key === 'bindings' || key === 'gameDir' || key === 'larpExe')) {
       await flushPendingWrites()
     }
     if (edit && edit !== cacheEdit) return false
