@@ -12,17 +12,18 @@ use std::time::Instant;
 use windows_sys::Win32::Foundation::{FILETIME, GetLastError, HANDLE, SetLastError};
 use windows_sys::Win32::System::Threading;
 
+use super::apu::workers;
 use crate::{HleExport, HleModule, hle_export, runtime};
 
 /// `Sleep(ms)`: the return address is the place, and it is on the stack
 /// only here, before any frame of ours.
 #[unsafe(naked)]
-extern "system" fn Sleep<const PROFILE: bool>(_ms: u32) {
-    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym sleep_from::<PROFILE>)
+extern "system" fn Sleep<const PROFILE: bool, const TIMED: bool>(_ms: u32) {
+    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym sleep_from::<PROFILE, TIMED>)
 }
 
 /// `Sleep(ms)` called from `caller`.
-extern "system" fn sleep_from<const PROFILE: bool>(ms: u32, caller: usize) {
+extern "system" fn sleep_from<const PROFILE: bool, const TIMED: bool>(ms: u32, caller: usize) {
     let mut error = if PROFILE {
         unsafe { GetLastError() }
     } else {
@@ -34,7 +35,14 @@ extern "system" fn sleep_from<const PROFILE: bool>(ms: u32, caller: usize) {
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
     larp_gpu::framewaits::title_sleep(place, ms, || {
-        let sleep = || unsafe { Threading::Sleep(ms) };
+        let sleep = || {
+            let host_sleep = || unsafe { Threading::Sleep(ms) };
+            if TIMED {
+                workers::timed_sleep(place, ms, host_sleep);
+            } else {
+                host_sleep();
+            }
+        };
         if PROFILE {
             unsafe { SetLastError(error) };
             let call = if ms == 0 {
@@ -74,10 +82,11 @@ pub fn simulation_tick<T>(tick: impl FnOnce() -> T) -> T {
 fn module_with_profile(profile: bool) -> HleModule {
     let mut exports = vec![HleExport {
         name: "Sleep",
-        address: if profile {
-            Sleep::<true> as *const () as usize
-        } else {
-            Sleep::<false> as *const () as usize
+        address: match (profile, workers::timing_enabled()) {
+            (false, false) => Sleep::<false, false> as *const () as usize,
+            (false, true) => Sleep::<false, true> as *const () as usize,
+            (true, false) => Sleep::<true, false> as *const () as usize,
+            (true, true) => Sleep::<true, true> as *const () as usize,
         },
     }];
     if profile {
