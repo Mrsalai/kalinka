@@ -54,9 +54,11 @@ after changing settings.
 - Four rear paddles: each can be assigned independently to an XInput-compatible
   gamepad button, or set to Unassigned.
 - Gyroscope: camera input can be enabled or disabled, with sensitivity from
-  0.1 to 10. Activation can be set to Always or Only while touching. Touch mode
-  activates while either trackpad is touched, or while the right stick's
-  capacitive sensor is active (SDL 3.6+).
+  0.1 to 10. Activation can be set to Always or Only while touching (the
+  default). Touch mode activates while either trackpad is touched, or while the
+  right stick's capacitive sensor is active (SDL 3.6+). With the pinned SDL 3.4.22
+  runtime, trackpad activation is available; right-stick touch requires a runtime
+  that exports SDL's optional capsense API.
 - Trackpad haptics: enables or disables the short independent tactile pulse
   sent when either trackpad is pressed.
 
