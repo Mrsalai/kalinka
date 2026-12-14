@@ -140,6 +140,15 @@ fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
 const SHED_GROUPS: usize = 32;
 static SHEDDING: [Mutex<()>; SHED_GROUPS] = [const { Mutex::new(()) }; SHED_GROUPS];
 
+fn shed_snapshot(shaders: &HashMap<[u8; 32], Arc<Shader>>) -> [Vec<Arc<Shader>>; SHED_GROUPS] {
+    let mut groups = std::array::from_fn(|_| Vec::new());
+    // The hash stays put even if the table grows between snapshots.
+    for (hash, shader) in shaders {
+        groups[usize::from(hash[0]) % SHED_GROUPS].push(Arc::clone(shader));
+    }
+    groups
+}
+
 fn visit_shed_groups(locks: &[Mutex<()>], mut visit: impl FnMut(usize)) {
     let mut busy = Vec::new();
     for (i, lock) in locks.iter().enumerate() {
@@ -163,15 +172,10 @@ pub(crate) fn shed_dxil() {
     if !shed_dxil_enabled() {
         return;
     }
-    let snapshot: [Vec<Arc<Shader>>; SHED_GROUPS] = {
+    let snapshot = {
         let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(shaders) = guard.as_ref() else { return };
-        let mut groups = std::array::from_fn(|_| Vec::new());
-        // The hash stays put even if the table grows between snapshots.
-        for (hash, shader) in shaders {
-            groups[usize::from(hash[0]) % SHED_GROUPS].push(Arc::clone(shader));
-        }
-        groups
+        shed_snapshot(shaders)
     };
     let mut count = 0u64;
     let mut freed = 0u64;
@@ -1579,10 +1583,19 @@ mod shed_tests {
     fn overlapping_sweeps_probe_each_persisted_slot_once() {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let locks = [const { Mutex::new(()) }; 4];
-        let shaders: [_; 4] = std::array::from_fn(|_| {
-            shader("pixel", b"container", Some(translated(vec![1], false)), Some(translated(vec![2], false)))
-        });
+        let locks = [const { Mutex::new(()) }; SHED_GROUPS];
+        let mut shaders = HashMap::new();
+        for prefix in 0..=u8::MAX {
+            let mut key = [0; 32];
+            key[0] = prefix;
+            let s = shader("pixel", &[prefix], Some(translated(vec![1], false)), Some(translated(vec![2], false)));
+            shaders.insert(key, Arc::new(s));
+        }
+        let groups = shed_snapshot(&shaders);
+        for (i, group) in groups.iter().enumerate() {
+            assert_eq!(group.len(), 256 / SHED_GROUPS);
+            assert!(group.iter().all(|s| usize::from(s.container[0]) % SHED_GROUPS == i));
+        }
         let probes = AtomicUsize::new(0);
         let start = std::sync::Barrier::new(3);
         std::thread::scope(|scope| {
@@ -1590,18 +1603,20 @@ mod shed_tests {
                 scope.spawn(|| {
                     start.wait();
                     visit_shed_groups(&locks, |i| {
-                        for quad in [false, true] {
-                            shaders[i].shed_dxil_if_safe_with(quad, true, &|_, quad| {
-                                probes.fetch_add(1, Relaxed);
-                                Some(vec![if quad { 2 } else { 1 }])
-                            });
+                        for s in &groups[i] {
+                            for quad in [false, true] {
+                                s.shed_dxil_if_safe_with(quad, true, &|_, quad| {
+                                    probes.fetch_add(1, Relaxed);
+                                    Some(vec![if quad { 2 } else { 1 }])
+                                });
+                            }
                         }
                     });
                 });
             }
         });
-        assert_eq!(probes.load(Relaxed), 8);
-        for s in shaders {
+        assert_eq!(probes.load(Relaxed), 2 * shaders.len());
+        for s in shaders.values() {
             for slot in [&s.translated, &s.quad] {
                 assert!(slot.get().unwrap().as_ref().unwrap().dxil.lock().unwrap().is_none());
             }
