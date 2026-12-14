@@ -10,7 +10,9 @@ not use Steamworks, Steam Input, or a running Steam client.
 - Bluetooth support is enabled by the `SDL_JOYSTICK_HIDAPI_STEAM=1` hint set
   by VODKA before SDL initialization.
 - SDL 3.6 or newer additionally exposes grip and thumbstick capacitive sensors;
-  VODKA loads those two functions optionally, so older SDL3 runtimes still work.
+  VODKA loads those APIs optionally, so older SDL3 runtimes still work. Grip
+  sensing gates gyro activation; thumbstick-touch state is read but has no
+  equivalent in the title's XInput input ABI.
 
 ## Input mapping
 
