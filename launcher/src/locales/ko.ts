@@ -1276,5 +1276,9 @@ export default {
   "{0}/{1} Verified": "{0}/{1} 검증됨",
   "{0}/{1} runtimes verified": "런타임 {0}/{1} 검증됨",
   "−1 Level": "−1단계",
-  "−2 Levels": "−2단계"
+  "−2 Levels": "−2단계",
+  "DLSS 5 (neural rendering)": "DLSS 5 (뉴럴 렌더링)",
+  "VODKA does not include DLSS 5. Install your own DLSS 5 redistributable with DLSS 5 Swapper, pointed at the folder with vodka.exe, then turn it on here.": "VODKA에는 DLSS 5가 포함되어 있지 않습니다. DLSS 5 Swapper로 vodka.exe가 있는 폴더에 직접 DLSS 5 재배포 파일을 설치한 다음 여기에서 켜세요.",
+  "Turn DLSS 5 off": "DLSS 5 끄기",
+  "Turn DLSS 5 on": "DLSS 5 켜기"
 } satisfies Record<string, string>

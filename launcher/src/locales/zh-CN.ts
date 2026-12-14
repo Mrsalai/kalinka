@@ -1261,5 +1261,9 @@ export default {
   "{0}/{1} runtimes verified": "已校验 {0}/{1} 项运行库",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0}：「电脑检查」中还有 {1} 项修复{2}尚未应用（{3}）。请在下方应用后重试。",
   "−1 Level": "降低 1 级",
-  "−2 Levels": "降低 2 级"
+  "−2 Levels": "降低 2 级",
+  "DLSS 5 (neural rendering)": "DLSS 5（神经渲染）",
+  "VODKA does not include DLSS 5. Install your own DLSS 5 redistributable with DLSS 5 Swapper, pointed at the folder with vodka.exe, then turn it on here.": "VODKA 不包含 DLSS 5。请使用 DLSS 5 Swapper 将你自己的 DLSS 5 可再发行组件安装到 vodka.exe 所在的文件夹，然后在此开启。",
+  "Turn DLSS 5 off": "关闭 DLSS 5",
+  "Turn DLSS 5 on": "开启 DLSS 5"
 } satisfies Record<string, string>

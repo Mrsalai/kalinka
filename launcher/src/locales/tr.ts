@@ -1061,5 +1061,9 @@ export default {
   "{0}/{1} Verified": "{0}/{1} doğrulandı",
   "{0}/{1} runtimes verified": "{0}/{1} bileşen doğrulandı",
   "−1 Level": "−1 seviye",
-  "−2 Levels": "−2 seviye"
+  "−2 Levels": "−2 seviye",
+  "DLSS 5 (neural rendering)": "DLSS 5 (nöral işleme)",
+  "VODKA does not include DLSS 5. Install your own DLSS 5 redistributable with DLSS 5 Swapper, pointed at the folder with vodka.exe, then turn it on here.": "VODKA, DLSS 5 içermez. Kendi DLSS 5 yeniden dağıtılabilir paketinizi DLSS 5 Swapper ile vodka.exe'nin bulunduğu klasöre kurun, ardından buradan açın.",
+  "Turn DLSS 5 off": "DLSS 5'i kapat",
+  "Turn DLSS 5 on": "DLSS 5'i aç"
 } satisfies Record<string, string>

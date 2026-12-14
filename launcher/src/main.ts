@@ -156,6 +156,9 @@ let updateProgress: UpdateProgress | undefined
 let updateDismissed = false
 let packages: Package[] = []
 let runtimesChecked = false
+/** A DLSS 5 Swapper install beside vodka.exe (VODKA ships none of it). */
+let dlss5: { installed: boolean; enabled: boolean } | null = null
+let dlss5Busy = false
 let runtimeRequest = 0
 let settingsRequest = 0
 type CacheEdit = { value: string; saved?: Promise<boolean> }
@@ -1757,6 +1760,31 @@ function renderDlssRuntimeCallouts(): string {
     .join('')
 }
 
+// DLSS 5 is not part of VODKA: each player brings their own DLSS 5 redistributable through
+// DLSS 5 Swapper, installed beside vodka.exe. The launcher only reports it and turns it on or off.
+function renderDlss5(): string {
+  if (!runtimesChecked || !config.paths.larpExe) return ''
+  const installed = !!dlss5?.installed
+  const enabled = !!dlss5?.enabled
+  const disabled = dlss5Busy || isBusyProcess() || updateInstalling
+  return `
+    <div class="adv-section">
+      <h3 class="adv-section-title">${esc(t('DLSS 5 (neural rendering)'))}</h3>
+      <div class="callout" role="note">
+        <div class="callout-body">
+          <span class="callout-icon">${icons.info}</span>
+          <p class="callout-text">${tx('VODKA does not include DLSS 5. Install your own DLSS 5 redistributable with DLSS 5 Swapper, pointed at the folder with vodka.exe, then turn it on here.')}</p>
+        </div>
+        ${installed ? `
+        <div class="callout-actions">
+          <button type="button" class="btn sm${enabled ? '' : ' primary'}" data-action="dlss5-toggle" data-enable="${!enabled}"${disabled ? ' disabled' : ''}>
+            <span>${enabled ? tx('Turn DLSS 5 off') : tx('Turn DLSS 5 on')}</span>
+          </button>
+        </div>` : ''}
+      </div>
+    </div>`
+}
+
 function formatKeyLabel(token: string): string {
   const map: Record<string, string> = {
     Mouse1: t('LMB'),
@@ -2338,7 +2366,8 @@ function drawSettingsTabContent(): void {
     replaceContent(host, `
       ${renderUpscalingCallout()}
       ${renderDlssRuntimeCallouts()}
-      <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`)
+      <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>
+      ${renderDlss5()}`)
     return
   }
 
@@ -3326,6 +3355,16 @@ async function refreshRuntimes(rerender = true): Promise<void> {
   }
 }
 
+/** The DLSS 5 row's state; redrawn only where that row shows. */
+async function refreshDlss5(): Promise<void> {
+  const larpExe = config.paths.larpExe
+  if (!larpExe) return
+  const next = await invoke<{ installed: boolean; enabled: boolean }>('dlss5_status', { larpExe }).catch(() => null)
+  if (larpExe !== config.paths.larpExe) return
+  dlss5 = next
+  if (tab === 'Settings' && settingsTab === 'upscaling') drawSettingsTabContent()
+}
+
 async function installRuntimeIds(ids: string[]): Promise<void> {
   if (runtimeBusy || isBusyProcess() || !config.paths.larpExe || !ids.length) return
   runtimeBusy = true
@@ -4039,6 +4078,23 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         el('saves-heading')?.scrollIntoView({ block: 'start' })
       }
       break
+    case 'dlss5-toggle': {
+      if (dlss5Busy || !config.paths.larpExe || !dlss5?.installed) break
+      dlss5Busy = true
+      drawSettingsTabContent()
+      try {
+        dlss5 = await invoke<{ installed: boolean; enabled: boolean }>('set_dlss5', {
+          larpExe: config.paths.larpExe,
+          enabled: triggerBtn?.dataset.enable === 'true',
+        })
+      } catch (error) {
+        setNotice(error, true)
+      } finally {
+        dlss5Busy = false
+        drawSettingsTabContent()
+      }
+      break
+    }
     case 'saves-browse': {
       const chosen = await open({ title: t('Select your LarpCity folder'), directory: true, multiple: false })
       if (typeof chosen === 'string') {
@@ -4370,6 +4426,7 @@ function wireEvents(): void {
         capturingBind = null
         settingsTab = button.dataset.jumpSettings as SettingsTab
         selectTab('Settings')
+        if (settingsTab === 'upscaling') void refreshDlss5()
         if (button.dataset.focusPath) focusPath(button.dataset.focusPath)
         else el('category-' + settingsTab)?.focus()
       } else if (button.dataset.tab) {
@@ -4379,6 +4436,7 @@ function wireEvents(): void {
         capturingBind = null
         settingsTab = button.dataset.settingsTab as SettingsTab
         drawSettingsTabContent()
+        if (settingsTab === 'upscaling') void refreshDlss5()
         const canvas = el('canvas')
         if (canvas) canvas.scrollTop = 0
       } else if (button.dataset.action) {

@@ -12,6 +12,7 @@ Built on 0.7.0 with the open community fixes below merged and reviewed. None of 
 - Build: two shaders compile on newer DXC (#1323).
 - Further fixes from reported issues: a `LARP_RT` set before starting the launcher now reaches the game (#1570); DualSense adaptive triggers keep working with Vibration & Haptics Strength at 0, which now mutes only vibration (#1691); `VehicleAutoCenter` applies to a controller when mouse and keyboard is off (#1751); Import saves asks before replacing the current saves (#1516); a DLSS mode change releases the old feature before making the new one instead of holding both in VRAM (#1656); and the shader compile memory throttle counts a System Managed pagefile's growth room, so it no longer sticks at 1-2 workers (#1657).
 - Keyboard and mouse: `AutoPadLayout` now defaults to `0`, so keys are sent as bound, as up to 0.6.3, instead of following the in-game controller layout. That layout following repainted prompt keycaps and moved keys in prompts, brawls, conversations and cars (#1473, #1569, #1638, #1564, #1791, #1701, #1611). Set `AutoPadLayout = 1` in `bindings.ini` to follow the layout again.
+- Launcher: **Settings → Upscaling → DLSS 5** turns a DLSS 5 install beside `vodka.exe` on or off. VODKA does not include DLSS 5: bring your own DLSS 5 redistributable, installed with DLSS 5 Swapper (see the README).
 - `ISSUE_VERDICTS.md` lists a verdict for every open issue at the time.
 
 ## Unreleased

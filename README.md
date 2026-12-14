@@ -95,6 +95,14 @@ Choose **Performance overlay size** in **Graphics** or **F10 → Picture** to re
 
 FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
 
+### DLSS 5 (neural rendering, bring your own)
+
+VODKA does **not** include DLSS 5 and never downloads it. To use it, install your own DLSS 5 redistributable with DLSS 5 Swapper, pointed at the folder with `vodka.exe` (not the GTA VI folder: the game renders inside `vodka.exe`). That puts ReShade (`dxgi.dll`), the RenoDX DLSS 5 add-on and `nvngx_dlssnr.dll` beside `vodka.exe`.
+
+Once it is there, **Settings → Upscaling → DLSS 5** in the launcher turns it on or off (it renames `renodx-dlss5.addon64`, so DLSS 5 Swapper's Restore still works). Remove it with DLSS 5 Swapper's Restore.
+
+![DLSS 5 in VODKA](docs/dlss5/dlss5-vodka.webp)
+
 ### PC Setup
 
 The launcher's **PC Setup** page checks the usual causes of crashes and low frame rates: pagefile, NVIDIA shader cache profile, which GPU runs `vodka.exe` on PCs with two GPUs, hardware-accelerated GPU scheduling, driver version, game files, controller remappers, overlays, RAM and disk space, plus settings for your card's VRAM. **Apply all recommended** fixes them in one go (pagefile and GPU scheduling ask for administrator approval and a restart). Coming from LarpCity? The same page finds your LarpCity saves and imports them, backing up VODKA's own saves first.

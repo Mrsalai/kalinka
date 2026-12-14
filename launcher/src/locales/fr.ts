@@ -1307,5 +1307,9 @@ export default {
   "{0}/{1} runtimes verified": "{0}/{1} composants vérifiés",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0} : {1} correctif(s) de Configuration PC {2} pas encore appliqué(s) ({3}). Appliquez-les ci-dessous puis réessayez.",
   "−1 Level": "−1 niveau",
-  "−2 Levels": "−2 niveaux"
+  "−2 Levels": "−2 niveaux",
+  "DLSS 5 (neural rendering)": "DLSS 5 (rendu neuronal)",
+  "VODKA does not include DLSS 5. Install your own DLSS 5 redistributable with DLSS 5 Swapper, pointed at the folder with vodka.exe, then turn it on here.": "VODKA n'inclut pas DLSS 5. Installez votre propre redistribuable DLSS 5 avec DLSS 5 Swapper dans le dossier de vodka.exe, puis activez-le ici.",
+  "Turn DLSS 5 off": "Désactiver DLSS 5",
+  "Turn DLSS 5 on": "Activer DLSS 5"
 } satisfies Record<string, string>

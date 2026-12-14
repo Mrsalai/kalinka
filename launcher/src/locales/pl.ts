@@ -1061,5 +1061,9 @@ export default {
   "{0}/{1} Verified": "Zweryfikowano {0}/{1}",
   "{0}/{1} runtimes verified": "Zweryfikowane komponenty: {0}/{1}",
   "−1 Level": "−1 poziom",
-  "−2 Levels": "−2 poziomy"
+  "−2 Levels": "−2 poziomy",
+  "DLSS 5 (neural rendering)": "DLSS 5 (renderowanie neuronowe)",
+  "VODKA does not include DLSS 5. Install your own DLSS 5 redistributable with DLSS 5 Swapper, pointed at the folder with vodka.exe, then turn it on here.": "VODKA nie zawiera DLSS 5. Zainstaluj własny pakiet redystrybucyjny DLSS 5 za pomocą DLSS 5 Swapper w folderze z vodka.exe, a następnie włącz go tutaj.",
+  "Turn DLSS 5 off": "Wyłącz DLSS 5",
+  "Turn DLSS 5 on": "Włącz DLSS 5"
 } satisfies Record<string, string>

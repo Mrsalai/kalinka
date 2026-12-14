@@ -1305,5 +1305,9 @@ export default {
   "{0}: {1} PC Setup fixes are not applied yet ({2}). Apply them below and try again.": "{0}：還有 {1} 項電腦檢查修復尚未應用（{2}）。請在下方應用後重試。",
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0}：「電腦設定」中還有 {1} 項修復{2}尚未套用（{3}）。請在下方套用後再試一次。",
   "−1 Level": "降低 1 級",
-  "−2 Levels": "降低 2 級"
+  "−2 Levels": "降低 2 級",
+  "DLSS 5 (neural rendering)": "DLSS 5（神經渲染）",
+  "VODKA does not include DLSS 5. Install your own DLSS 5 redistributable with DLSS 5 Swapper, pointed at the folder with vodka.exe, then turn it on here.": "VODKA 不包含 DLSS 5。請使用 DLSS 5 Swapper 將你自己的 DLSS 5 可轉散發套件安裝到 vodka.exe 所在的資料夾，然後在此開啟。",
+  "Turn DLSS 5 off": "關閉 DLSS 5",
+  "Turn DLSS 5 on": "開啟 DLSS 5"
 } satisfies Record<string, string>
