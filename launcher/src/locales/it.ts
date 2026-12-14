@@ -1,4 +1,6 @@
 export default {
+  "Aircraft Tenkeyless": "Comandi di volo senza tastierino",
+  "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "Durante il volo, usa i tasti della visuale per il beccheggio e il rollio (I/K e J/L per impostazione predefinita).",
   "Aircraft Bumper Yaw": "Imbardata con i dorsali",
   "Xbox-compatible pads while piloting. LB/RB control yaw. Hold X to open the weapon wheel. A fires and confirms. B cancels. Requires Native PC Actions.": "Mentre piloti con un controller compatibile con Xbox, LB/RB controllano l’imbardata. Tieni premuto X per aprire la ruota delle armi. A spara e conferma. B annulla. Richiede le azioni PC native.",
   "Aircraft Roll Left": "Rollio a sinistra",

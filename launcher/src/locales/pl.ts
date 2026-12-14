@@ -1,4 +1,6 @@
 export default {
+  "Aircraft Tenkeyless": "Sterowanie lotem bez klawiatury numerycznej",
+  "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "Podczas pilotowania klawisze kamery sterują pochyleniem i przechyleniem (domyślnie I/K i J/L).",
   "Aircraft Bumper Yaw": "Odchylenie samolotu przyciskami LB i RB",
   "Xbox-compatible pads while piloting. LB/RB control yaw. Hold X to open the weapon wheel. A fires and confirms. B cancels. Requires Native PC Actions.": "Podczas pilotowania padem zgodnym z Xbox przyciski LB/RB sterują odchyleniem. Przytrzymaj X, aby otworzyć koło broni. A strzela i zatwierdza. B anuluje. Wymaga natywnych akcji PC.",
   "Aircraft Roll Left": "Przechylenie w lewo",

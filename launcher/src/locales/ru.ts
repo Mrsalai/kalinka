@@ -1,5 +1,7 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Aircraft Tenkeyless": "Управление полётом без цифрового блока",
+  "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "При пилотировании клавиши обзора управляют тангажом и креном (по умолчанию I/K и J/L).",
   "Aircraft Bumper Yaw": "Рыскание бамперами",
   "Xbox-compatible pads while piloting. LB/RB control yaw. Hold X to open the weapon wheel. A fires and confirms. B cancels. Requires Native PC Actions.": "При пилотировании с Xbox-совместимого геймпада LB/RB управляют рысканием. Удерживайте X, чтобы открыть колесо оружия. A стреляет и подтверждает. B отменяет. Требуются нативные действия ПК.",
   "Aircraft Roll Left": "Крен влево",

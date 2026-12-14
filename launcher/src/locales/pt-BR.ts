@@ -1,4 +1,6 @@
 export default {
+  "Aircraft Tenkeyless": "Pilotagem sem teclado numérico",
+  "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "Ao pilotar, use as teclas da câmera para controlar a arfagem e a rolagem (I/K e J/L por padrão).",
   "Aircraft Bumper Yaw": "Guinada com os botões superiores",
   "Xbox-compatible pads while piloting. LB/RB control yaw. Hold X to open the weapon wheel. A fires and confirms. B cancels. Requires Native PC Actions.": "Ao pilotar com um controle compatível com Xbox, use LB/RB para guinar. Segure X para abrir a roda de armas. A dispara e confirma. B cancela. Requer ações nativas de PC.",
   "Aircraft Roll Left": "Rolagem para a esquerda",

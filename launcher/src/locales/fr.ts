@@ -1,6 +1,8 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Aircraft Tenkeyless": "Pilotage sans pavé numérique",
+  "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "En pilotant, utilisez les touches de caméra pour le tangage et le roulis (I/K et J/L par défaut).",
   "Aircraft Bumper Yaw": "Lacet avec les gâchettes supérieures",
   "Xbox-compatible pads while piloting. LB/RB control yaw. Hold X to open the weapon wheel. A fires and confirms. B cancels. Requires Native PC Actions.": "En pilotant avec une manette compatible Xbox, LB/RB contrôlent le lacet. Maintenez X pour ouvrir la roue des armes. A tire et confirme. B annule. Nécessite les actions PC natives.",
   "Aircraft Roll Left": "Roulis à gauche",

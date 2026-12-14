@@ -1,6 +1,8 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Aircraft Tenkeyless": "無數字鍵盤飛行操控",
+  "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "駕駛飛行器時，使用鍵盤視角鍵控制俯仰和橫滾（預設為 I/K 和 J/L）。",
   "Aircraft Bumper Yaw": "肩鍵控制飛行器偏航",
   "Xbox-compatible pads while piloting. LB/RB control yaw. Hold X to open the weapon wheel. A fires and confirms. B cancels. Requires Native PC Actions.": "使用相容 Xbox 的控制器駕駛飛行器時，LB/RB 控制偏航。按住 X 開啟武器輪盤。A 開火並確認，B 取消。需要啟用原生 PC 動作。",
   "Aircraft Roll Left": "飛行器向左滾轉",

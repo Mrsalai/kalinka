@@ -1,4 +1,6 @@
 export default {
+  "Aircraft Tenkeyless": "تحكم الطائرة دون لوحة الأرقام",
+  "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "أثناء قيادة الطائرة، استخدم مفاتيح النظر على لوحة المفاتيح للتحكم في الميل الطولي والجانبي (I/K وJ/L افتراضياً).",
   "Aircraft Bumper Yaw": "انعراج الطائرة بأزرار الكتف",
   "Xbox-compatible pads while piloting. LB/RB control yaw. Hold X to open the weapon wheel. A fires and confirms. B cancels. Requires Native PC Actions.": "أثناء قيادة الطائرة بوحدة تحكم متوافقة مع Xbox، يتحكم LB/RB في الانعراج. اضغط مطولاً على X لفتح عجلة الأسلحة. يطلق A النار ويؤكد، ويلغي B. يتطلب إجراءات الحاسوب الأصلية.",
   "Aircraft Roll Left": "إمالة الطائرة يسارًا",

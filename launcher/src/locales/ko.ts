@@ -1,6 +1,8 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Aircraft Tenkeyless": "항공기 텐키리스",
+  "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "항공기 조종 중 키보드 시점 키로 피치와 롤을 조작합니다. 기본값은 I/K와 J/L입니다.",
   "Aircraft Bumper Yaw": "항공기 범퍼 요 조작",
   "Xbox-compatible pads while piloting. LB/RB control yaw. Hold X to open the weapon wheel. A fires and confirms. B cancels. Requires Native PC Actions.": "Xbox 호환 패드로 조종할 때 LB/RB로 기수를 좌우로 돌립니다. X를 길게 누르면 무기 선택창이 열립니다. A는 발사와 수락, B는 취소입니다. 네이티브 PC 동작이 필요합니다.",
   "Aircraft Roll Left": "항공기 왼쪽 롤",

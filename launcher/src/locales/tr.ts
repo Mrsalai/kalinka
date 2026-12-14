@@ -1,4 +1,6 @@
 export default {
+  "Aircraft Tenkeyless": "Sayısal tuş takımı olmadan uçuş",
+  "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).": "Pilot koltuğundayken kamera tuşları yunuslama ve yatışı kontrol eder (varsayılan olarak I/K ve J/L).",
   "Aircraft Bumper Yaw": "Omuz düğmeleriyle sapma",
   "Xbox-compatible pads while piloting. LB/RB control yaw. Hold X to open the weapon wheel. A fires and confirms. B cancels. Requires Native PC Actions.": "Xbox uyumlu kumandayla pilotluk yaparken LB/RB sapmayı kontrol eder. Silah çarkını açmak için X tuşunu basılı tutun. A ateş eder ve onaylar. B iptal eder. Yerel PC eylemleri gerekir.",
   "Aircraft Roll Left": "Hava aracını sola yatır",
