@@ -2068,6 +2068,8 @@ mod host {
         // pad's own default, until a report selects the speaker; and whether
         // headphones are in it (from its input reports).
         let mut sent_path = AudioPath::Jack;
+        let mut route = super::super::haptics::PadRoute::default();
+        let mut retry_path = Instant::now();
         let mut headphones = false;
         let wired_dualsense = kind == Sony::DualSense && !bluetooth;
         let mut sent_audio_haptics = false;
@@ -2129,11 +2131,11 @@ mod host {
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
             let wanted_path = if wired_dualsense {
-                audio_path(super::super::haptics::speaker_live(), headphones)
+                audio_path(super::super::haptics::speaker_requested(), headphones)
             } else {
                 AudioPath::Jack
             };
-            let need_path = wanted_path != sent_path;
+            let need_path = wanted_path != sent_path && Instant::now() >= retry_path;
             let streaming = audio();
             if let Some(shared) = &bt {
                 shared.rumble.store(
@@ -2174,6 +2176,12 @@ mod host {
                 );
                 if need_path {
                     with_audio_path(&mut report, kind, bluetooth, wanted_path);
+                }
+                if let Some(shared) = streaming {
+                    super::super::bt_haptics::for_audio_haptics(&mut report, shared.next_seq());
+                }
+                let success = write(handle, wrote, &report);
+                if need_path && success {
                     sent_path = wanted_path;
                     tracing::info!(
                         speaker = wanted_path == AudioPath::Speaker,
@@ -2184,11 +2192,9 @@ mod host {
                             AudioPath::Jack => "headphone jack",
                         }
                     );
+                } else if need_path {
+                    retry_path = Instant::now() + Duration::from_millis(250);
                 }
-                if let Some(shared) = streaming {
-                    super::super::bt_haptics::for_audio_haptics(&mut report, shared.next_seq());
-                }
-                let success = write(handle, wrote, &report);
                 #[cfg(test)]
                 if success && usb_haptics && report[1] & 3 == 0 && report[39] & 4 == 0 {
                     let mut flags = 0;
@@ -2215,6 +2221,13 @@ mod host {
                     );
                 }
             }
+            route.confirm(
+                usb_haptics
+                    && reports.output >= 48
+                    && !wrote.is_null()
+                    && sent_path == wanted_path
+                    && (headphones || sent_path == AudioPath::Speaker),
+            );
             if RELEASING.load(Ordering::Acquire) {
                 break 'pad "exiting";
             }
@@ -2333,6 +2346,7 @@ mod host {
                 request = asked;
             }
         };
+        drop(route);
         if wired_dualsense {
             super::super::haptics::set_rumble(0.0, 0.0);
         }

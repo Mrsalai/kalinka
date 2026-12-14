@@ -949,7 +949,9 @@ unsafe fn take(
             (&stereo[0][..], &stereo[1][..])
         } else {
             let Some(left) = channel(0) else { return };
-            let right = if channels == 1 { left } else {
+            let right = if channels == 1 {
+                left
+            } else {
                 let Some(right) = channel(1) else { return };
                 right
             };
@@ -1036,8 +1038,40 @@ unsafe fn make_pad_group(base: usize, manager: usize) {
     }
 }
 
-/// Whether the pad speaker plays the `Pad` group now.
-pub(super) fn speaker_live() -> bool {
+/// WASAPI can open before the HID reader, or without one under SDL.
+/// Route 6 must stay on the primary mix until a native reader has selected
+/// the speaker (or seen a headset on the jack). Never guess between pads.
+static PAD_ROUTES: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Default)]
+pub(super) struct PadRoute(bool);
+
+impl PadRoute {
+    pub(super) fn confirm(&mut self, ready: bool) {
+        if self.0 == ready {
+            return;
+        }
+        self.0 = ready;
+        if ready {
+            PAD_ROUTES.fetch_add(1, Ordering::AcqRel);
+        } else {
+            PAD_ROUTES.fetch_sub(1, Ordering::AcqRel);
+        }
+        refresh_route_six();
+    }
+}
+
+impl Drop for PadRoute {
+    fn drop(&mut self) {
+        self.confirm(false);
+    }
+}
+
+fn speaker_live() -> bool {
+    speaker_requested() && PAD_ROUTES.load(Ordering::Acquire) == 1
+}
+
+pub(super) fn speaker_requested() -> bool {
     ACTIVE.load(Ordering::Relaxed)
         && PLAYING.load(Ordering::Relaxed)
         && SPEAKER.load(Ordering::Relaxed)
@@ -2377,7 +2411,10 @@ mod tests {
             assert_eq!(speaker_gain_from_text(invalid), 1.0);
         }
         for db in [-100, -6, 0, 3, 5, 9, 100] {
-            assert_eq!(speaker_gain_from_text(Some(&db.to_string())), linear_gain(db as f32).unwrap());
+            assert_eq!(
+                speaker_gain_from_text(Some(&db.to_string())),
+                linear_gain(db as f32).unwrap()
+            );
         }
         assert_eq!(speaker_frame([f32::NAN, 0.0], 1.0), [0.0; 2]);
     }
@@ -2728,6 +2765,8 @@ mod tests {
     #[test]
     fn pulling_the_pad_out_sends_its_sounds_back_and_plugging_it_in_brings_them() {
         let _one = ROUTE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut path = PadRoute::default();
+        path.confirm(true);
         RADIO.store(true, Ordering::Relaxed);
         SPEAKER.store(true, Ordering::Relaxed);
         PAD_GROUP.store(0x1000, Ordering::Release);
@@ -2775,6 +2814,8 @@ mod tests {
     #[test]
     fn turning_the_speaker_off_sends_route_six_to_the_tv() {
         let _one = ROUTE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut path = PadRoute::default();
+        path.confirm(true);
         RADIO.store(true, Ordering::Relaxed);
         PAD_GROUP.store(0x1000, Ordering::Release);
         PAD_ID.store(23, Ordering::Relaxed);
@@ -2825,6 +2866,8 @@ mod tests {
     #[test]
     fn police_radio_only_while_the_speaker_plays() {
         let _one = ROUTE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut path = PadRoute::default();
+        path.confirm(true);
         RADIO.store(true, Ordering::Relaxed);
         PAD_GROUP.store(0x1000, Ordering::Release);
         ACTIVE.store(true, Ordering::Release);
@@ -2850,8 +2893,35 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_alone_does_not_take_sound_from_the_main_mix() {
+        let _one = ROUTE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        SPEAKER.store(true, Ordering::Relaxed);
+        ACTIVE.store(true, Ordering::Relaxed);
+        PLAYING.store(true, Ordering::Release);
+        PAD_GROUP.store(0x1000, Ordering::Release);
+        assert!(speaker_requested());
+        assert_eq!(route_six(), 2, "no HID route yet");
+        let mut first = PadRoute::default();
+        first.confirm(true);
+        first.confirm(true);
+        assert_eq!(route_six(), 6);
+        let mut second = PadRoute::default();
+        second.confirm(true);
+        assert_eq!(route_six(), 2, "ambiguous route");
+        drop(second);
+        assert_eq!(route_six(), 6);
+        drop(first);
+        assert_eq!(route_six(), 2, "USB unplug before the endpoint disappears");
+        PAD_GROUP.store(0, Ordering::Release);
+        PLAYING.store(false, Ordering::Release);
+        ACTIVE.store(false, Ordering::Release);
+    }
+
+    #[test]
     fn route_six_stays_on_the_tv_unless_the_speaker_plays() {
         let _one = ROUTE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut path = PadRoute::default();
+        path.confirm(true);
         PAD_GROUP.store(0, Ordering::Release);
         PLAYING.store(true, Ordering::Release);
         ACTIVE.store(true, Ordering::Release);
