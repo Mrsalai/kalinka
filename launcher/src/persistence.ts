@@ -105,12 +105,12 @@ function flushSettingWrites(flashLabel?: string, requireSuccess = false): Promis
   const request = ++state.settingsRequest
   updateSyncPill()
   const dataDir = state.config.paths.dataDir
-  const profileSave = state.config.active_profile === 'Default' && Object.values(batch).some(value => value !== 'default') && forkDefaultProfile()
-    ? saveConfig()
-    : Promise.resolve()
-  const write = state.settingsQueue.then(async () => {
-    await profileSave
-    return invoke<Values>('save_settings', { dataDir, changes: batch })
+  const write = state.settingsQueue.then(() => {
+    const save = () => invoke<Values>('save_settings', { dataDir, changes: batch })
+    if (state.config.active_profile === 'Default' && Object.values(batch).some(value => value !== 'default') && forkDefaultProfile()) {
+      return saveConfig().then(save)
+    }
+    return save()
   })
   let failed = false
   state.settingsQueue = write
