@@ -1209,6 +1209,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn left_trackpad_dpad_maps_touch_position_to_xinput_directions() {
+        assert_eq!(trackpad_dpad_bits([0.5, 0.5, 1.0]), 0);
+        assert_eq!(trackpad_dpad_bits([0.0, 0.5, 1.0]), LEFT);
+        assert_eq!(trackpad_dpad_bits([1.0, 0.5, 1.0]), RIGHT);
+        assert_eq!(trackpad_dpad_bits([0.5, 0.0, 1.0]), UP);
+        assert_eq!(trackpad_dpad_bits([0.5, 1.0, 1.0]), DOWN);
+        assert_eq!(trackpad_dpad_bits([0.0, 0.0, 1.0]), LEFT | UP);
+        assert_eq!(trackpad_dpad_bits([0.0, 0.5, 0.0]), 0);
+    }
+
+    #[test]
     fn explicit_native_wins_over_sdl_without_changing_other_modes() {
         use super::super::playstation::Mode;
         for sdl in [false, true] {
