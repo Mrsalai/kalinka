@@ -501,7 +501,6 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
         if was {
             // SAFETY: releases the clip.
             unsafe { ClipCursor(std::ptr::null()) };
-            refresh_client_cursor(hwnd);
         }
         return;
     }
@@ -518,26 +517,6 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
         }
         let clip = RECT { left: tl.x + 1, top: tl.y + 1, right: br.x - 1, bottom: br.y - 1 };
         ClipCursor(&clip);
-    }
-    if !was {
-        refresh_client_cursor(hwnd);
-    }
-}
-
-/// Cursor visibility is decided by the window thread. Ask it to reevaluate
-/// the arrow on capture transitions even if the pointer did not move.
-fn refresh_client_cursor(hwnd: *mut std::ffi::c_void) {
-    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
-    if hwnd.is_null() {
-        return;
-    }
-    // SAFETY: plain Win32 queries; post only to our foreground window.
-    unsafe {
-        let mut pid = 0;
-        wm::GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == std::process::id() && wm::GetForegroundWindow() == hwnd {
-            wm::PostMessageW(hwnd, wm::WM_SETCURSOR, hwnd as usize, wm::HTCLIENT as isize);
-        }
     }
 }
 
@@ -1086,20 +1065,10 @@ pub fn ui_mode() -> UiMode {
     if !MENUS_ON.load(Ordering::Relaxed) || crate::modules::gameinput::f10_open() {
         return UiMode::None;
     }
-    ui_from_title_state(menu_or_paused())
-}
-
-/// Convert the same pause/UI snapshot used by the input poll to a menu mouse
-/// mode. Do not sample the title twice while a HUD or menu is changing state.
-pub(crate) fn ui_from_title_state(title_block: Option<&'static str>) -> UiMode {
-    if !MENUS_ON.load(Ordering::Relaxed) || crate::modules::gameinput::f10_open() {
-        return UiMode::None;
+    if map_active() {
+        return UiMode::Map;
     }
-    match title_block {
-        Some("map") => UiMode::Map,
-        Some(_) => UiMode::Menu,
-        None => UiMode::None,
-    }
+    if menu_or_paused().is_some() { UiMode::Menu } else { UiMode::None }
 }
 
 /// The wheel zooms the map about the cursor (else the triggers zoom it).
