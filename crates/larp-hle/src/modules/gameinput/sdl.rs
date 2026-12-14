@@ -429,11 +429,14 @@ struct Raw {
 }
 
 
-/// Opt-in gyro-to-camera mapping. SDL exposes Steam Controller 2026 gyro
-/// through SDL_SENSOR_GYRO without requiring Steam or Steam Input.
+/// Gyro-to-camera mapping is enabled by default for controllers that expose
+/// SDL_SENSOR_GYRO. LARP_STEAM_GYRO can explicitly override the default.
 fn gyro_camera_enabled() -> bool {
     static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("LARP_STEAM_GYRO").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        std::env::var("LARP_STEAM_GYRO")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            .unwrap_or(true)
     });
     *ENABLED
 }
