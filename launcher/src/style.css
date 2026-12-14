@@ -2847,3 +2847,209 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 .kb-sens-control .input.num {
   width: 108px;
 }
+
+
+/* ========================================================================== *
+ * Steam Controller visual editor
+ * ========================================================================== */
+.steam-controller-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-top: 8px;
+}
+.steam-runtime-card,
+.steam-controller-card,
+.steam-editor-card,
+.steam-motion-card {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  padding: 14px 16px;
+}
+.steam-runtime-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.steam-runtime-copy { min-width: 0; flex: 1; }
+.steam-runtime-progress {
+  min-height: 16px;
+  margin-top: 5px;
+  color: var(--fg-muted);
+  font-size: 11.5px;
+}
+.steam-warning {
+  padding: 9px 12px;
+  border: 1px solid var(--border-strong);
+  border-inline-start: 2px solid var(--warn);
+  border-radius: var(--radius-sm);
+  color: var(--fg-muted);
+  background: var(--surface);
+  font-size: 12px;
+}
+.steam-editor-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.65fr) minmax(250px, 0.85fr);
+  gap: 14px;
+  align-items: stretch;
+}
+.steam-controller-card,
+.steam-editor-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.steam-controller-toolbar,
+.steam-motion-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.steam-side-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.steam-svg-stage {
+  display: grid;
+  place-items: center;
+  min-height: 250px;
+  padding: 4px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background:
+    radial-gradient(ellipse at 50% 48%, color-mix(in srgb, var(--surface) 80%, transparent), transparent 70%),
+    var(--bg);
+  overflow: hidden;
+}
+.steam-controller-svg {
+  display: block;
+  width: 100%;
+  max-width: 740px;
+  height: auto;
+  overflow: visible;
+  --steam-body-top: #333a43;
+  --steam-body-bottom: #171c23;
+}
+.steam-shell-shape {
+  fill: url(#steam-body-gradient);
+  stroke: #626c78;
+  stroke-width: 2.2;
+  filter: drop-shadow(0 10px 12px rgb(0 0 0 / 24%));
+}
+.steam-pad-well {
+  fill: #202832;
+  stroke: #64707b;
+  stroke-width: 2;
+}
+.steam-stick-well {
+  fill: #121820;
+  stroke: #72808d;
+  stroke-width: 3;
+}
+.steam-dpad-base {
+  fill: #111820;
+  stroke: #75808a;
+  stroke-width: 1.5;
+}
+.steam-face-detail,
+.steam-grip-line {
+  fill: none;
+  stroke: #85909b;
+  stroke-width: 3;
+  opacity: .35;
+}
+.steam-back-spine {
+  fill: #222b35;
+  stroke: #687480;
+  stroke-width: 2;
+}
+.steam-hit {
+  cursor: pointer;
+  outline: none;
+}
+.steam-hit-ring {
+  fill: #45515e;
+  fill-opacity: .92;
+  stroke: #8d99a5;
+  stroke-width: 1.7;
+  transition: fill var(--dur) var(--ease), stroke var(--dur) var(--ease), stroke-width var(--dur) var(--ease);
+}
+.steam-hit:hover .steam-hit-ring,
+.steam-hit:focus-visible .steam-hit-ring {
+  fill: #596a7a;
+  stroke: var(--accent);
+  stroke-width: 3;
+}
+.steam-hit.selected .steam-hit-ring {
+  fill: color-mix(in srgb, var(--accent) 72%, #28333d);
+  stroke: var(--accent);
+  stroke-width: 3.5;
+}
+.steam-hit-label {
+  fill: #f5f7fa;
+  font: 700 11px var(--font-sans);
+  text-anchor: middle;
+  pointer-events: none;
+}
+.steam-hit-map {
+  fill: #c6d0d9;
+  font: 600 8px var(--font-mono);
+  text-anchor: middle;
+  pointer-events: none;
+}
+.steam-hit.selected .steam-hit-map { fill: #fff; }
+.steam-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+.steam-field:last-child { border-bottom: 0; }
+.steam-field .select-native { width: 100%; }
+.steam-motion-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.steam-motion-grid {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.5fr) repeat(2, minmax(150px, 1fr));
+  align-items: center;
+  gap: 14px;
+}
+.steam-motion-grid input[type="range"] { width: 100%; }
+.steam-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.steam-toggle input { accent-color: var(--accent); }
+.steam-motion-head .steam-toggle { flex: none; }
+.steam-editor-card .card-title,
+.steam-controller-card .card-title,
+.steam-motion-card .card-title { font-size: 13px; }
+@media (max-width: 980px) {
+  .steam-editor-grid { grid-template-columns: minmax(0, 1fr); }
+  .steam-svg-stage { min-height: 220px; }
+  .steam-motion-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 640px) {
+  .steam-runtime-card,
+  .steam-controller-toolbar,
+  .steam-motion-head { align-items: flex-start; flex-direction: column; }
+  .steam-runtime-card > button { align-self: flex-start; }
+  .steam-controller-svg { min-width: 540px; }
+  .steam-svg-stage { justify-content: flex-start; overflow-x: auto; }
+}
