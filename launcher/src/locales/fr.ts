@@ -1,6 +1,17 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Sound settings": "Paramètres audio",
+  "No DualSense detected.": "Aucune DualSense détectée.",
+  "Could not check controller audio.": "Impossible de vérifier le son de la manette.",
+  "Windows sends audio to the controller. Choose your speakers or headphones and keep the controller enabled.": "Windows envoie le son à la manette. Choisissez vos enceintes ou votre casque et laissez la manette activée.",
+  "USB haptics are off.": "Retour haptique USB désactivé.",
+  "Enable the controller playback device in Windows.": "Activez la manette comme périphérique de lecture dans Windows.",
+  "Unmute the controller and raise its volume above zero.": "Réactivez le son de la manette et réglez le volume au-dessus de zéro.",
+  "USB haptics need four channels at 48 kHz.": "Le retour haptique USB nécessite quatre canaux à 48 kHz.",
+  "Waiting for controller audio. Check the USB data cable.": "En attente du son de la manette. Vérifiez le câble de données USB.",
+  "{0} ch · {1} kHz · {2}%": "{0} canaux · {1} kHz · {2}%",
+  "USB audio ready": "Audio USB prêt",
   "Apply FSR preset": "Appliquer le préréglage FSR",
   "Check setup again after changing the runner or paths.": "Vérifiez de nouveau la configuration après avoir changé la couche de compatibilité ou les chemins.",
   "Check the runner in System before playing.": "Vérifiez la couche de compatibilité dans Système avant de jouer.",

@@ -1,6 +1,17 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Sound settings": "소리 설정",
+  "No DualSense detected.": "DualSense를 찾을 수 없습니다.",
+  "Could not check controller audio.": "컨트롤러 오디오를 확인할 수 없습니다.",
+  "Windows sends audio to the controller. Choose your speakers or headphones and keep the controller enabled.": "Windows가 컨트롤러로 소리를 출력하고 있습니다. 스피커나 헤드폰을 선택하고 컨트롤러 재생 장치는 활성화해 두세요.",
+  "USB haptics are off.": "USB 햅틱 피드백이 꺼져 있습니다.",
+  "Enable the controller playback device in Windows.": "Windows에서 컨트롤러 재생 장치를 활성화하세요.",
+  "Unmute the controller and raise its volume above zero.": "컨트롤러 음소거를 해제하고 볼륨을 0보다 높게 설정하세요.",
+  "USB haptics need four channels at 48 kHz.": "USB 햅틱 피드백에는 48kHz 4채널 오디오가 필요합니다.",
+  "Waiting for controller audio. Check the USB data cable.": "컨트롤러 오디오를 기다리는 중입니다. USB 데이터 케이블을 확인하세요.",
+  "{0} ch · {1} kHz · {2}%": "{0}채널 · {1} kHz · {2}%",
+  "USB audio ready": "USB 오디오 준비 완료",
   "Apply FSR preset": "FSR 프리셋 적용",
   "Check setup again after changing the runner or paths.": "호환성 계층이나 경로를 변경한 후 설정을 다시 확인하세요.",
   "Check the runner in System before playing.": "플레이하기 전에 시스템에서 호환성 계층을 확인하세요.",

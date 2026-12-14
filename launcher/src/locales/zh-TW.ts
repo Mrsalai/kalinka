@@ -1,6 +1,17 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Sound settings": "音效設定",
+  "No DualSense detected.": "未偵測到 DualSense 控制器。",
+  "Could not check controller audio.": "暫時無法檢查控制器音訊。",
+  "Windows sends audio to the controller. Choose your speakers or headphones and keep the controller enabled.": "Windows 正透過控制器播放音訊。請將預設輸出改為喇叭或耳機，並保持控制器播放裝置啟用。",
+  "USB haptics are off.": "USB 觸覺回饋已關閉。",
+  "Enable the controller playback device in Windows.": "請在 Windows 中啟用控制器播放裝置。",
+  "Unmute the controller and raise its volume above zero.": "請解除控制器播放裝置的靜音，並將音量調高至零以上。",
+  "USB haptics need four channels at 48 kHz.": "USB 觸覺回饋需要 4 聲道、48 kHz 音訊。",
+  "Waiting for controller audio. Check the USB data cable.": "正在等候控制器音訊裝置就緒，請檢查 USB 傳輸線。",
+  "{0} ch · {1} kHz · {2}%": "{0} 聲道 · {1} kHz · 音量 {2}%",
+  "USB audio ready": "USB 音訊已就緒",
   "Apply FSR preset": "套用 FSR 預設",
   "Check setup again after changing the runner or paths.": "變更相容層或路徑後請重新檢查設定。",
   "Check the runner in System before playing.": "開始遊戲前請在「系統」中檢查相容層。",

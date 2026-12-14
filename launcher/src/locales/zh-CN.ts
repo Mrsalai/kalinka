@@ -1,5 +1,16 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Sound settings": "声音设置",
+  "No DualSense detected.": "未检测到 DualSense 手柄。",
+  "Could not check controller audio.": "暂时无法检查手柄音频。",
+  "Windows sends audio to the controller. Choose your speakers or headphones and keep the controller enabled.": "Windows 正在通过手柄播放声音。请将默认输出切回音箱或耳机，并保持手柄播放设备启用。",
+  "USB haptics are off.": "USB 触觉反馈已关闭。",
+  "Enable the controller playback device in Windows.": "请在 Windows 中启用手柄播放设备。",
+  "Unmute the controller and raise its volume above zero.": "请取消手柄播放设备的静音，并将音量调至零以上。",
+  "USB haptics need four channels at 48 kHz.": "USB 触觉反馈需要 4 声道、48 kHz 音频。",
+  "Waiting for controller audio. Check the USB data cable.": "正在等待手柄音频设备就绪，请检查 USB 数据线。",
+  "{0} ch · {1} kHz · {2}%": "{0} 声道 · {1} kHz · 音量 {2}%",
+  "USB audio ready": "USB 音频已就绪",
   "Apply FSR preset": "应用 FSR 预设",
   "Check setup again after changing the runner or paths.": "更改兼容层或路径后请重新检查配置。",
   "Check the runner in System before playing.": "开始游戏前请在“系统”中检查兼容层。",

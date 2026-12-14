@@ -1,5 +1,16 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Sound settings": "Параметры звука",
+  "No DualSense detected.": "DualSense не обнаружен.",
+  "Could not check controller audio.": "Не удалось проверить звук контроллера.",
+  "Windows sends audio to the controller. Choose your speakers or headphones and keep the controller enabled.": "Windows выводит звук через контроллер. Выберите динамики или наушники и оставьте контроллер включённым.",
+  "USB haptics are off.": "Тактильная отдача по USB отключена.",
+  "Enable the controller playback device in Windows.": "Включите контроллер как устройство воспроизведения в Windows.",
+  "Unmute the controller and raise its volume above zero.": "Включите звук контроллера и установите громкость выше нуля.",
+  "USB haptics need four channels at 48 kHz.": "Для тактильной отдачи по USB нужны четыре канала с частотой 48 кГц.",
+  "Waiting for controller audio. Check the USB data cable.": "Ожидание аудиоустройства контроллера. Проверьте USB-кабель передачи данных.",
+  "{0} ch · {1} kHz · {2}%": "{0} кан. · {1} кГц · {2}%",
+  "USB audio ready": "Звук по USB готов",
   "Apply FSR preset": "Применить профиль FSR",
   "Check setup again after changing the runner or paths.": "Проверьте конфигурацию снова после смены слоя совместимости или путей.",
   "Check the runner in System before playing.": "Проверьте слой совместимости в разделе «Система» перед игрой.",

@@ -10,6 +10,7 @@ import { updateCrashCard } from './pages/crash-card'
 import { refreshBindings } from './pages/keybinds'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
+import { dismissPadAudio, refreshPadAudio } from './pages/pad-audio'
 import { playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
 import { refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
 import {
@@ -446,6 +447,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'dismiss-notice':
       setNotice()
+      break
+    case 'dismiss-pad-audio':
+      dismissPadAudio()
+      break
+    case 'recheck-pad-audio':
+      await refreshPadAudio(true)
       break
     case 'view-crash':
       state.capturingBind = null

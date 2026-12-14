@@ -94,6 +94,7 @@ export interface PlatformFacts {
   profile: boolean
   agility: boolean
   shortcut: boolean
+  padAudio: boolean
   requiredChecks: string[]
   actions: string[]
   runtimeDir: string | null

@@ -495,8 +495,10 @@ async fn install_update(
     .map_err(|error| error.to_string())?
 }
 
-/// Community links the launcher may open. Only these fixed URLs are accepted.
+/// Only these fixed destinations may be opened from the launcher.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
+    #[cfg(windows)]
+    ("sound-settings", "ms-settings:sound"),
     ("sdk-license", "https://learn.microsoft.com/legal/windows-sdk/license"),
     ("releases", "https://github.com/skuza-oss/vodka/releases"),
     ("report-issue", diagnostics::ISSUE_URL),
@@ -699,6 +701,8 @@ fn main() {
             platform::install_compiler_ipc,
             platform::import_launcher_settings,
             hardware_info,
+            #[cfg(windows)]
+            platform::pad_audio::dualsense_audio,
             check_path,
             first_run::inspect_game_dir,
             save_config,
