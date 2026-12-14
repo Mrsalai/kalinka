@@ -4829,11 +4829,11 @@ function wireEvents(): void {
       const value = target instanceof HTMLInputElement && target.type === 'checkbox'
         ? target.checked
         : target.value
-      if (field === 'gyroEnabled' || field === 'gyroInvertX' || field === 'gyroInvertY') {
-        steamConfig[field] = Boolean(value)
-      } else if (field === 'leftTrackpadMode' || field === 'rightTrackpadMode') {
-        steamConfig[field] = value === 'off' ? 'off' : 'stick'
-      }
+      if (field === 'gyroEnabled') steamConfig.gyroEnabled = Boolean(value)
+      else if (field === 'gyroInvertX') steamConfig.gyroInvertX = Boolean(value)
+      else if (field === 'gyroInvertY') steamConfig.gyroInvertY = Boolean(value)
+      else if (field === 'leftTrackpadMode') steamConfig.leftTrackpadMode = value === 'off' ? 'off' : 'stick'
+      else if (field === 'rightTrackpadMode') steamConfig.rightTrackpadMode = value === 'off' ? 'off' : 'stick'
       scheduleSteamControllerSave()
       drawSettingsTabContent()
     } else if (target.dataset.kbBool && bindingsState) {
