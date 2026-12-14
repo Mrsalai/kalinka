@@ -83,7 +83,7 @@ const AXES: usize = 6;
 
 /// SDL's hints for a process that is not SDL's app, set before it starts
 /// (`SDL_hints.h`).
-const HINTS: [(&CStr, &CStr); 3] = [
+const HINTS: [(&CStr, &CStr); 4] = [
     // SDL would set the system timer to 1 ms for the process: the title's
     // timing would then differ with SDL3.dll there or not.
     (c"SDL_TIMER_RESOLUTION", c"0"),
@@ -93,6 +93,7 @@ const HINTS: [(&CStr, &CStr); 3] = [
     // The pads are read whatever window has focus, as XInput reads them;
     // focus is the layer's to judge (the keyboard's).
     (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),
+    (c"SDL_JOYSTICK_HIDAPI_STEAM", c"1"),
 ];
 
 /// Hints that keep SDL away from Sony's pads (its HIDAPI drivers and its
@@ -170,6 +171,7 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
     num_gamepad_touchpads: c"SDL_GetNumGamepadTouchpads" => unsafe extern "C" fn(Gamepad) -> c_int,
     gamepad_touchpad_finger: c"SDL_GetGamepadTouchpadFinger" => unsafe extern "C" fn(Gamepad, c_int, c_int, *mut bool, *mut f32, *mut f32, *mut f32) -> bool,
     gamepad_has_sensor: c"SDL_GamepadHasSensor" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
@@ -391,8 +393,8 @@ struct Pad {
 struct Raw {
     buttons: u32,
     axes: [i16; AXES],
-    /// Right trackpad finger 0; normalized coordinates and pressure from SDL.
-    trackpad: [f32; 3],
+    /// Left and right trackpad finger 0: normalized x/y and pressure.
+    trackpads: [[f32; 3]; 2],
     /// Gyroscope angular velocity in radians/second (pitch, yaw, roll).
     gyro: [f32; 3],
 }
@@ -429,16 +431,20 @@ impl Raw {
     fn read(api: &Api, gamepad: Gamepad) -> Raw {
         // SAFETY: an open gamepad and SDL's button, axis, touchpad and sensor APIs.
         unsafe {
-            let mut down = false;
-            let mut x = 0.5;
-            let mut y = 0.5;
-            let mut pressure = 0.0;
-            // SDL 3.4.10 exposes both Steam Controller (2026) trackpads.
-            // Touchpad 1 is the right pad on dual-trackpad devices.
-            if (api.num_gamepad_touchpads)(gamepad) > 1 {
-                let _ = (api.gamepad_touchpad_finger)(
-                    gamepad, 1, 0, &mut down, &mut x, &mut y, &mut pressure,
-                );
+            let mut trackpads = [[0.5, 0.5, 0.0]; 2];
+            if (api.num_gamepad_touchpads)(gamepad) >= 2 {
+                for (touchpad, state) in trackpads.iter_mut().enumerate() {
+                    let mut down = false;
+                    let mut x = 0.5;
+                    let mut y = 0.5;
+                    let mut pressure = 0.0;
+                    let _ = (api.gamepad_touchpad_finger)(
+                        gamepad, touchpad as c_int, 0, &mut down, &mut x, &mut y, &mut pressure,
+                    );
+                    if down && x.is_finite() && y.is_finite() && pressure.is_finite() {
+                        *state = [x.clamp(0.0, 1.0), y.clamp(0.0, 1.0), pressure.clamp(0.0, 1.0)];
+                    }
+                }
             }
             let mut gyro = [0.0f32; 3];
             if (api.gamepad_has_sensor)(gamepad, 2) {
@@ -451,7 +457,7 @@ impl Raw {
             Raw {
                 buttons: buttons_from(|button| (api.get_gamepad_button)(gamepad, button)),
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
-                trackpad: if down { [x, y, pressure] } else { [0.5, 0.5, 0.0] },
+                trackpads,
                 gyro,
             }
         }
@@ -470,11 +476,25 @@ impl Raw {
         ] = self.axes.map(f32::from);
         let stick = |v: f32| (v / 32767.0).clamp(-1.0, 1.0);
         let trigger = |v: f32| (v / 32767.0).clamp(0.0, 1.0);
-        // Prefer a touched right trackpad as a direct, absolute camera stick.
-        // Otherwise optionally expose gyro angular velocity as a virtual stick.
-        let (right_x, right_y) = if self.trackpad[2] > 0.05 {
-            ((self.trackpad[0] * 2.0 - 1.0).clamp(-1.0, 1.0),
-             (0.5 - self.trackpad[1]).mul_add(2.0, 0.0).clamp(-1.0, 1.0))
+        // A touched pad acts as a virtual stick around its center.
+        let pad_stick = |pad: [f32; 3]| {
+            let x = (pad[0] - 0.5) * 2.0;
+            let y = (0.5 - pad[1]) * 2.0;
+            let magnitude = x.hypot(y);
+            if pad[2] <= 0.05 || magnitude <= 0.12 {
+                (0.0, 0.0)
+            } else {
+                let scale = ((magnitude - 0.12) / 0.88).clamp(0.0, 1.0) / magnitude;
+                (x * scale, y * scale)
+            }
+        };
+        let (left_x, left_y) = if self.trackpads[0][2] > 0.05 {
+            pad_stick(self.trackpads[0])
+        } else {
+            (stick(left_x), stick(-left_y))
+        };
+        let (right_x, right_y) = if self.trackpads[1][2] > 0.05 {
+            pad_stick(self.trackpads[1])
         } else if gyro_camera_enabled() {
             let gain = gyro_sensitivity();
             ((self.gyro[1] * gain).clamp(-1.0, 1.0),
@@ -486,8 +506,8 @@ impl Raw {
             buttons: self.buttons,
             left_trigger: trigger(left_trigger),
             right_trigger: trigger(right_trigger),
-            left_x: stick(left_x),
-            left_y: stick(-left_y),
+            left_x,
+            left_y,
             right_x,
             right_y,
         }
@@ -514,6 +534,7 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    trackpad_pressed: [[bool; 2]; PADS],
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -533,6 +554,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
+        trackpad_pressed: [[false; 2]; PADS],
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -553,6 +575,7 @@ impl Thread<'_> {
         unsafe { (self.api.update_gamepads)() };
         self.plug();
         self.read();
+        self.trackpad_haptics();
         self.rumble();
     }
 
@@ -647,6 +670,33 @@ impl Thread<'_> {
             for (slot, pad) in changed.into_iter().enumerate() {
                 if pad.is_some() {
                     snapshot[slot] = pad;
+                }
+            }
+        }
+    }
+
+    /// Send an independent HD haptic pulse on a trackpad pressure click.
+    fn trackpad_haptics(&mut self) {
+        for (slot, pad) in self.pads.iter().enumerate() {
+            let Some(pad) = pad else {
+                self.trackpad_pressed[slot] = [false; 2];
+                continue;
+            };
+            for side in 0..2 {
+                let pressed = pad.raw.trackpads[side][2] >= 0.62;
+                let rising = pressed && !self.trackpad_pressed[slot][side];
+                self.trackpad_pressed[slot][side] = pressed;
+                if !rising { continue; }
+                // Valve Triton output report 0x81: side, on/off microseconds, repeats.
+                let report = [0x81, (side + 1) as u8, 0xD0, 0x07, 0, 0, 1, 0];
+                // SAFETY: this packed report matches SDL's Steam Triton HID driver.
+                let sent = unsafe {
+                    (self.api.send_gamepad_effect)(
+                        pad.gamepad, report.as_ptr().cast(), report.len() as c_int,
+                    )
+                };
+                if !sent {
+                    tracing::debug!(slot, side, "host pads: trackpad haptic pulse unavailable: {}", self.api.error());
                 }
             }
         }
