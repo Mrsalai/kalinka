@@ -147,6 +147,28 @@ pub const NEEDS: &[(&str, &[Need])] = &[
             words: "the upscaler is DLSS",
         }],
     ),
+    // larp_gpu::dlss::nr: its guides are the depth and motion vectors
+    // gathered at the title's upscaler dispatch (a present without them is
+    // shown as it is), and its own description: "Needs RTX 50 and DLSS, FSR
+    // or XeSS upscaling." The card is not an option: nothing for it here.
+    (
+        "neural_rendering",
+        &[Need {
+            parent: "upscaler",
+            rule: Rule::Not(&[0.0]),
+            words: "the upscaler is DLSS, FSR or XeSS",
+        }],
+    ),
+    // larp_gpu::dlss::nr: `present` returns at once while neural rendering
+    // is not asked for; the model's size is read only past that.
+    (
+        "neural_rendering_scale",
+        &[Need {
+            parent: "neural_rendering",
+            rule: Rule::Not(&[0.0]),
+            words: "neural rendering is on",
+        }],
+    ),
     // larp_gpu::dlssfg: frame generation is offered only where the layer
     // answers the title's upscaler ("Needs DLSS, FSR or XeSS upscaling.").
     (
@@ -520,14 +542,14 @@ mod tests {
         let needing = plan.rows.iter().filter(|r| !r.needs.is_empty()).count();
         assert_eq!(
             (entries(Widget::Stepper), entries(Widget::Dropdown), needing),
-            (221, 41, 8)
+            (221, 41, 10)
         );
         assert_eq!(
             3 + 2 * plan.rows.len()
                 + entries(Widget::Stepper)
                 + 2 * entries(Widget::Dropdown)
                 + needing,
-            540
+            542
         );
     }
 
@@ -806,6 +828,8 @@ mod tests {
                 ("upscaler_sharpening", true),
                 ("upscaler_sharpener", true),
                 ("ray_reconstruction", true),
+                ("neural_rendering", true),
+                ("neural_rendering_scale", true),
                 ("frame_generation", true),
                 ("frame_generator", true),
                 ("first_person_fov", true),
@@ -862,6 +886,16 @@ mod tests {
             &[("upscaler", Some(2.0)), ("upscaler_sharpening", Some(0.5))]
         ));
         assert!(!of("ray_reconstruction", &[("upscaler", Some(2.0))]));
+        assert!(!of("neural_rendering", &[("upscaler", Some(0.0))]));
+        assert!(of("neural_rendering", &[("upscaler", Some(3.0))]));
+        assert!(!of(
+            "neural_rendering_scale",
+            &[("neural_rendering", Some(0.0))]
+        ));
+        assert!(of(
+            "neural_rendering_scale",
+            &[("neural_rendering", Some(1.0))]
+        ));
         assert!(!of("frame_generator", &[("frame_generation", Some(0.0))]));
         assert!(of("frame_generator", &[("frame_generation", Some(2.0))]));
         assert!(!of("first_person_fov", &[("first_person", Some(0.0))]));
