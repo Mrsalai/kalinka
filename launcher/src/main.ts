@@ -260,7 +260,7 @@ let steamConfigError: string | undefined
 let steamConfigRevision = 0
 let steamConfigQueue: Promise<void> = Promise.resolve()
 let steamSaveTimer: number | undefined
-let steamSelectedControl = 'a'
+let steamSelectedControl = 'left_trackpad_click'
 let steamControllerSide: 'front' | 'back' = 'front'
 
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
