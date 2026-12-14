@@ -7,7 +7,8 @@
 
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 use larp_game::truekeys::Offsets;
 
@@ -106,10 +107,37 @@ pub fn start(image_base: usize) {
     truekeys_runtime::truekeys_start(image_base);
 }
 
+/// How long the pad keeps the prompts after its last input. TrueKeys' own
+/// keyboard device reports keys while it runs, so a single key event must not
+/// take the prompts back the instant the pad is pressed.
+const PAD_HOLD_MS: u64 = 5_000;
+
+/// When the pad last sent input, as [`now_ms`] + 1 (0: never).
+static PAD_SEEN_MS: AtomicU64 = AtomicU64::new(0);
+static PAD_PROMPTS: AtomicBool = AtomicBool::new(false);
+
+fn now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
 /// Follows the device used last: a pad keeps the game's own controls and
-/// prompts, the keyboard goes to TrueKeys.
-pub fn set_pad_in_use(on: bool) {
-    truekeys_runtime::set_pad_in_use(on);
+/// prompts for a moment, the keyboard goes to TrueKeys.
+pub fn note_device(pad: bool) {
+    let now = now_ms();
+    if pad {
+        PAD_SEEN_MS.store(now + 1, Ordering::Relaxed);
+    }
+    let seen = PAD_SEEN_MS.load(Ordering::Relaxed);
+    let in_use = pad || (seen != 0 && now < seen.saturating_add(PAD_HOLD_MS));
+    if PAD_PROMPTS.swap(in_use, Ordering::Relaxed) != in_use {
+        tracing::info!(
+            pad = in_use,
+            "truekeys: {}",
+            if in_use { "pad prompts" } else { "keyboard prompts" }
+        );
+    }
+    truekeys_runtime::set_pad_in_use(in_use);
 }
 
 #[cfg(test)]

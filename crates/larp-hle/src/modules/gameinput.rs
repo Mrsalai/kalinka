@@ -227,7 +227,7 @@ pub fn shutdown() {
 pub(crate) fn note_input(input: LastInput) {
     LAST_INPUT.store(input.code(), Ordering::Relaxed);
     // TrueKeys leaves the pad's controls and prompts alone while it is in use.
-    crate::truekeys::set_pad_in_use(matches!(input, LastInput::Pad | LastInput::PlayStationPad));
+    crate::truekeys::note_device(matches!(input, LastInput::Pad | LastInput::PlayStationPad));
 }
 
 /// The kind of device the player used last; `None` until any input is seen.
