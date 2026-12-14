@@ -167,12 +167,15 @@ type SteamControlMeta = {
   x: number
   y: number
   radius?: number
+  shape?: 'rect'
+  width?: number
+  height?: number
 }
 const STEAM_FRONT_CONTROLS: SteamControlMeta[] = [
   { id: 'left_bumper', label: 'LB', x: 178, y: 111, radius: 22 },
   { id: 'right_bumper', label: 'RB', x: 502, y: 111, radius: 22 },
-  { id: 'left_trackpad_click', label: 'LEFT PAD', x: 250, y: 294, radius: 43 },
-  { id: 'right_trackpad_click', label: 'RIGHT PAD', x: 430, y: 294, radius: 43 },
+  { id: 'left_trackpad_click', label: 'LEFT PAD', x: 250, y: 294, shape: 'rect', width: 78, height: 82 },
+  { id: 'right_trackpad_click', label: 'RIGHT PAD', x: 430, y: 294, shape: 'rect', width: 78, height: 82 },
   { id: 'left_stick_click', label: 'LS', x: 250, y: 198, radius: 29 },
   { id: 'right_stick_click', label: 'RS', x: 430, y: 198, radius: 29 },
   { id: 'dpad_up', label: '↑', x: 132, y: 216, radius: 15 },
@@ -2508,9 +2511,9 @@ function renderSteamControllerSvg(): string {
     const mapped = config.buttonMap[control.id] ?? 'None'
     return `<g id="steam-control-${esc(control.id)}" class="steam-hit${selected ? ' selected' : ''}" role="button" tabindex="0"
       data-steam-control="${esc(control.id)}" aria-label="${tx(control.label)} — ${tx(mapped)}">
-      <circle class="steam-hit-ring" cx="${control.x}" cy="${control.y}" r="${radius}"></circle>
+      ${control.shape === 'rect' ? `<rect class="steam-hit-ring" x="${control.x - (control.width ?? 70) / 2}" y="${control.y - (control.height ?? 70) / 2}" width="${control.width ?? 70}" height="${control.height ?? 70}" rx="15"></rect>` : `<circle class="steam-hit-ring" cx="${control.x}" cy="${control.y}" r="${radius}"></circle>`}
       <text class="steam-hit-label" x="${control.x}" y="${control.y + 3}">${esc(control.label)}</text>
-      <text class="steam-hit-map" x="${control.x}" y="${control.y + radius + 14}">${esc(mapped)}</text>
+      <text class="steam-hit-map" x="${control.x}" y="${control.y + (control.shape === 'rect' ? (control.height ?? 70) / 2 + 13 : radius + 14)}">${esc(mapped)}</text>
     </g>`
   }).join('')
   const shell = steamControllerSide === 'front'
