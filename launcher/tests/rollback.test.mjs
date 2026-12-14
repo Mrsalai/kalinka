@@ -29,6 +29,8 @@ function fixture() {
     t: (text, arg) => text.replace('{0}', arg), tx: text => text, formatBytes: String,
     setNotice: error => notices.push(String(error)),
     updateChrome() {}, drawUpdateUi() {}, colorSaveTimer: undefined, bindingsSaveTimer: undefined,
+    // Keep every queue/timer read by flushPendingWrites() in this isolated VM.
+    steamSaveTimer: undefined, steamConfigQueue: Promise.resolve(),
     settingFlushTimer: undefined, configQueue: Promise.resolve(), settingsQueue: Promise.resolve(),
     bindingsQueue: Promise.resolve(), lastSaveFailure: null, flushSettingWrites() {},
     structuredClone, savingCount: 0, updateSyncPill() {},
