@@ -3036,12 +3036,28 @@ fn fast_trace_flags(top: bool, flags: u32) -> u32 {
 }
 
 /// Whether a structure stays eligible for `COMPACT` copies after a build or in-place update.
-/// An in-place update's D3D12 call has `ALLOW_COMPACTION` stripped (no post-build query on an
-/// update, avoiding NVIDIA hangs), but the structure keeps the compactability and compacted
-/// size record of the full build it stands on: else the title's later compaction copy is
-/// refused as unflagged and, made as a full-size copy, larger than its range (#66).
+/// On NVIDIA an in-place update's D3D12 call has `ALLOW_COMPACTION` stripped (avoiding Xid
+/// 109 hangs); elsewhere it keeps the flags of the build it updates ([`update_flags`]). Either
+/// way no update emits a post-build query, and the structure keeps the compactability and
+/// compacted size record of the full build it stands on: else the title's later compaction
+/// copy is refused as unflagged and, made as a full-size copy, larger than its range (#66).
 fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -> bool {
     flags & ALLOW_COMPACTION != 0 || (updating && prev_compactable)
+}
+
+/// The flags of a build's D3D12 call and those its post-build query is chosen by. In-place
+/// AS updates must not re-flag `ALLOW_COMPACTION` on NVIDIA, avoiding Xid 109 / CardWait
+/// hangs on updated/compacted BLASes. Elsewhere an update keeps the flags of the build it
+/// updates, as D3D12 requires: on AMD (RX 7800 XT), dropping `ALLOW_COMPACTION` caused
+/// compacting copies of updated structures to be rejected as oversized and rays missed those
+/// structures (iceboerg00/larp-amd 5414ec2). Only a full build can emit a compacted size
+/// post-build query.
+fn update_flags(flags: u32, updating: bool, nvidia: bool) -> (u32, u32) {
+    if !updating {
+        return (flags, flags);
+    }
+    let call = if nvidia { flags & !ALLOW_COMPACTION } else { flags };
+    (call, flags & !ALLOW_COMPACTION)
 }
 
 // Tequila v0.2.0 (vaststudios, VODKA #669). Only a full build can emit a compacted size.
@@ -3059,7 +3075,7 @@ fn compaction_buffer<T>(
 
 #[cfg(test)]
 mod compaction_tests {
-    use super::{ALLOW_COMPACTION, compactable_after_build, compaction_buffer};
+    use super::{ALLOW_COMPACTION, compactable_after_build, compaction_buffer, update_flags};
 
     #[test]
     fn refits_skip_compaction_storage_and_full_builds_share_it() {
@@ -3078,6 +3094,18 @@ mod compaction_tests {
         let post = std::cell::OnceCell::<Option<u32>>::new();
         assert_eq!(compaction_buffer(&post, ALLOW_COMPACTION, || None), None);
         assert_eq!(compaction_buffer(&post, ALLOW_COMPACTION, || panic!()), None);
+    }
+
+    #[test]
+    fn updates_keep_allow_compaction_except_on_nvidia_and_never_query() {
+        let f = ALLOW_COMPACTION | 0x20;
+        // A full build: as asked, on any host.
+        assert_eq!(update_flags(ALLOW_COMPACTION, false, true), (ALLOW_COMPACTION, ALLOW_COMPACTION));
+        assert_eq!(update_flags(ALLOW_COMPACTION, false, false), (ALLOW_COMPACTION, ALLOW_COMPACTION));
+        // An update on NVIDIA: the flag is stripped from the call.
+        assert_eq!(update_flags(f, true, true), (0x20, 0x20));
+        // An update elsewhere: the call keeps the build's flags; still no post-build query.
+        assert_eq!(update_flags(f, true, false), (f, 0x20));
     }
 
     #[test]
@@ -3711,21 +3739,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 flags &= !0x20;
             }
             let updating = flags & 0x20 != 0;
-            if updating && larp_shader::emit::host_nvidia() {
-                // In-place AS updates must not re-flag ALLOW_COMPACTION or emit post-build
-                // compacted-size queries on NVIDIA, avoiding Xid 109 / CardWait hangs on
-                // updated/compacted BLASes. Elsewhere an update keeps the flags of the build it
-                // updates, as D3D12 requires: on AMD (RX 7800 XT), dropping ALLOW_COMPACTION
-                // caused compacting copies of updated structures to be rejected as oversized
-                // and rays missed those structures (iceboerg00/larp-amd 5414ec2).
-                flags &= !ALLOW_COMPACTION;
-            }
+            let (call_flags, post_flags) = update_flags(flags, updating, larp_shader::emit::host_nvidia());
+            flags = call_flags;
             let instance_descs = instances.map_or(0, |t| t.0);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             // Keep the driver allocation outside the structure map's write lock.
-            // Only a full build can emit a compacted size post-build query.
-            let post_flags = if updating { flags & !ALLOW_COMPACTION } else { flags };
             let post_for_job = compaction_buffer(&post, post_flags, || post_build(max_slots));
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
