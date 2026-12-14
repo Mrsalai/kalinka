@@ -936,7 +936,14 @@ impl Raw {
                 (pad_x, pad_y)
             }
         } else if gyro_active {
-            gyro_output
+            if settings.gyro_activation == "touch" {
+                (
+                    (stick(right_x) + gyro_output.0).clamp(-1.0, 1.0),
+                    (stick(-right_y) + gyro_output.1).clamp(-1.0, 1.0),
+                )
+            } else {
+                gyro_output
+            }
         } else {
             (stick(right_x), stick(-right_y))
         };
@@ -1328,10 +1335,11 @@ mod tests {
         assert!((0.74..0.76).contains(&left_pad_touch.right_x));
 
         let right_stick_touch = Raw {
+            axes: [0, 0, 6553, 0, 0, 0],
             capsense: [false, true, false, false],
             ..resting
         }.state_with(&settings);
-        assert!((0.74..0.76).contains(&right_stick_touch.right_x));
+        assert!((0.94..0.96).contains(&right_stick_touch.right_x));
 
         let no_right_stick_sensor = Raw {
             capsense: [false, true, false, false],
