@@ -190,6 +190,21 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PIPELINE_SKIP_NEW_MS",
     // Frame generation's depth without wire meshes (fgwires), our own compute passes.
     "LARP_FG_WIRES",
+    // The DLSS road speckle filter, also our own compute pass (asphalt).
+    "LARP_DLSS_ROAD_FILTER",
+    // Card memory figures, piece sizes and render target placement: where
+    // resources go, not what a pipeline is.
+    "LARP_CARD_BUDGET_MB",
+    "LARP_CARD_RESERVE_MB",
+    "LARP_PIECES_WHOLE_MB",
+    "LARP_PLACED_RT",
+    // Streaming: storage thread priority and texture request limits.
+    "LARP_DSTORAGE_PRIORITY",
+    "LARP_TEX_JOB_LIMITS",
+    "LARP_TEX_SPEED_DEMOTE",
+    // Input and rumble.
+    "LARP_MAP_CLICK",
+    "LARP_DS_GENTLE_RUMBLE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -909,12 +924,17 @@ mod tests {
             "LARP_REPLAY_CAPTURE", "LARP_REPLAY_AFTER", "LARP_REPLAY_LIVE", "LARP_REPLAY_UNPACED",
             "LARP_TABLE_REPLAY_CAPTURE", "LARP_TABLE_REPLAY_AFTER",
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
+            "LARP_DLSS_ROAD_FILTER", "LARP_CARD_BUDGET_MB", "LARP_CARD_RESERVE_MB", "LARP_PIECES_WHOLE_MB",
+            "LARP_PLACED_RT", "LARP_DSTORAGE_PRIORITY", "LARP_TEX_JOB_LIMITS", "LARP_TEX_SPEED_DEMOTE",
+            "LARP_MAP_CLICK", "LARP_DS_GENTLE_RUMBLE",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
         for key in [
             "LARP_INPUT_SCRIPT_2", "LARP_DS_UNKNOWN", "LARP_MIP_BIAS", "LARP_SHADER_REPLACE", "LARP_DLSS_INT8",
+            // Translation switches and the unlocker DLL stay in the identity.
+            "LARP_FMA_SPLIT", "LARP_RT_STUB", "LARP_RT_STUB_HIT", "LARP_MFG_UNLOCKER_NATIVE",
             "LARP_MODS_DIR", "LARP_NO_MODS", "LARP_MNK",
             "LARP_CAPTURE_UNKNOWN", "LARP_CAPTURE_WORLD_UNKNOWN", "LARP_CAPTUREX",
             "LARP_REPLAY_UNKNOWN", "LARP_TABLE_REPLAY_UNKNOWN",

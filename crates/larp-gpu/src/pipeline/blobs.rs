@@ -130,6 +130,7 @@ fn windows_host() -> Option<WindowsHost> {
     let adapter = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) }
         .and_then(|factory| unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter3>(luid) })
         .ok()?;
+    // SAFETY: plain DXGI queries on the adapter just enumerated, which is live.
     let desc = unsafe { adapter.GetDesc1() }.ok()?;
     let Ok(umd_ver) = (unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }) else {
         return None;
