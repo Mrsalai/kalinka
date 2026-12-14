@@ -1,9 +1,9 @@
 //! The settings menu over the game: toggled with F10, driven by a pad's
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
-//! gives the buttons held at each of its polls). While open the menu owns
-//! input. On closing, only the button or key used to close it is withheld
-//! until released. Drawn by `larp_gpu::overlay`.
+//! gives the buttons held at each of its polls). The menu takes the input
+//! while open and through release of the closing press. Other held inputs
+//! can delay handoff only briefly. Drawn by `larp_gpu::overlay`.
 
 mod fov;
 
@@ -46,6 +46,8 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
+/// Bound the wait for neutral input after closing (#1078, @oVolkra's #1118).
+const SWALLOW_MAX: Duration = Duration::from_secs(2);
 
 const COLUMNS: u16 = 76;
 /// Options shown at once; the list scrolls past them.
@@ -132,16 +134,10 @@ impl Rebind {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct MenuInput {
-    pub open: bool,
-    pub closing: u32,
-}
-
-impl MenuInput {
-    pub(crate) fn blocks_key(&self, vk: u8) -> bool {
-        (vk == 0x79 && self.closing & TOGGLE != 0) || (vk == 0x1b && self.closing & BACK != 0)
-    }
+struct CloseHold {
+    /// Only closing buttons held continuously since close can outlast the deadline.
+    sources: u32,
+    deadline: Instant,
 }
 
 #[derive(Default)]
@@ -163,16 +159,9 @@ pub(super) struct Menu {
     back_ids: [u64; BACK_PADS],
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// Presses withheld individually after the menu closes.
-    closing: u32,
+    swallow: Option<CloseHold>,
     /// A line for the next panel (status / feedback note).
     note: Option<String>,
-}
-
-impl Menu {
-    fn input(&self) -> MenuInput {
-        MenuInput { open: self.open, closing: self.closing }
-    }
 }
 
 /// The options of settings page `page`, by index into the state's: not one given
@@ -212,31 +201,44 @@ fn step_choice(def: &larp_game::settings::Setting, from: usize, step: usize, n: 
     at
 }
 
-/// Poll the menu without physical pad identities or raw keys.
-pub fn input(held: u32, _anything: bool) -> bool {
-    input_with_pad_ids(held, &[], [0; BACK_PADS]).open
+/// The menu's share of a poll of the input (without raw keyboard keys).
+pub fn input(held: u32, anything: bool) -> bool {
+    input_with_keys(held, anything, &[])
 }
 
-pub(crate) fn input_with_pad_ids(held: u32, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> MenuInput {
+/// The menu's share of a poll of the input: `held` actions, `anything` pressed,
+/// and `raw_vks` (currently held keyboard virtual keys for live key rebinding).
+/// Returns true if the title is to get no input from this poll.
+pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+    input_with_pad_ids(held, anything, raw_vks, [0; BACK_PADS]).0
+}
+
+/// Return full capture and the individual closing presses still hidden
+/// from gameplay together, using the same poll and connection identities.
+pub(crate) fn input_with_pad_ids(held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> (bool, u32) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
-        return MenuInput::default();
+        return (false, 0);
     };
-    poll_with_pad_ids(s, held, raw_vks, ids)
+    let taken = poll_with_pad_ids(s, held, anything, raw_vks, ids);
+    (taken, s.menu.swallow.as_ref().map_or(0, |hold| hold.sources))
 }
 
-fn poll_with_pad_ids(s: &mut State, held: u32, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> MenuInput {
-    // A replacement pad must not inherit the old pad's closing press.
-    for (slot, (&old, &new)) in s.menu.back_ids.iter().zip(&ids).enumerate() {
-        if old != new {
-            s.menu.closing &= !(PAD_BACK << slot);
+fn poll_with_pad_ids(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> bool {
+    // Retire a replaced connection permanently, even if it returns during grace.
+    // Leave the navigation mask alone so uninterrupted B is still one Back edge.
+    if let Some(hold) = &mut s.menu.swallow {
+        for (slot, (&old, &new)) in s.menu.back_ids.iter().zip(&ids).enumerate() {
+            if old != new {
+                hold.sources &= !(PAD_BACK << slot);
+            }
         }
     }
     s.menu.back_ids = ids;
-    poll_state(s, held, raw_vks)
+    poll(s, held, anything, raw_vks)
 }
 
-fn poll_state(s: &mut State, held: u32, raw_vks: &[u8]) -> MenuInput {
+fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     // Switching between Escape and B without releasing both is still one
     // Back action, but a different button must not prolong the closing press.
     let escape_pressed = held & BACK != 0 && s.menu.held & BACK == 0;
@@ -253,10 +255,10 @@ fn poll_state(s: &mut State, held: u32, raw_vks: &[u8]) -> MenuInput {
             close_with(s, TOGGLE);
         } else {
             s.menu.open = true;
-            s.menu.closing = 0;
+            s.menu.swallow = None;
             show(s);
         }
-        return s.menu.input();
+        return true;
     }
 
     // While listening for a rebind, capture the next keyboard key or Mouse1..Mouse5 click.
@@ -274,7 +276,7 @@ fn poll_state(s: &mut State, held: u32, raw_vks: &[u8]) -> MenuInput {
                 rb.ignored.extend_from_slice(raw_vks);
                 mnk::set_capturing_rebind(true);
             }
-            return s.menu.input();
+            return true;
         }
         let mouse = mnk::take_rebind_mouse_vk();
         let key_vk = if escape_pressed { Some(0x1b) } else { mouse.or_else(|| rb.next_key(raw_vks)) };
@@ -309,7 +311,7 @@ fn poll_state(s: &mut State, held: u32, raw_vks: &[u8]) -> MenuInput {
             }
             show(s);
         }
-        return s.menu.input();
+        return true;
     }
 
     if pressed & FIRST_PERSON != 0
@@ -321,8 +323,18 @@ fn poll_state(s: &mut State, held: u32, raw_vks: &[u8]) -> MenuInput {
         }
     }
     if !s.menu.open {
-        s.menu.closing &= held;
-        return s.menu.input();
+        if let Some(hold) = &mut s.menu.swallow {
+            hold.sources &= held;
+            if anything && Instant::now() < hold.deadline {
+                return true;
+            }
+            // The grace period is bounded even if Escape, F10 or a single
+            // pad's B never comes up. GameInput filters just those sources.
+            if hold.sources == 0 {
+                s.menu.swallow = None;
+            }
+        }
+        return false;
     }
     let now = Instant::now();
     let mut act = pressed;
@@ -346,7 +358,7 @@ fn poll_state(s: &mut State, held: u32, raw_vks: &[u8]) -> MenuInput {
     } else if fov::mouse(s) {
         show(s);
     }
-    s.menu.input()
+    true
 }
 
 fn close(s: &mut State) {
@@ -362,7 +374,10 @@ fn close_with(s: &mut State, sources: u32) {
     s.menu.rebind = None;
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.closing = s.menu.held & sources;
+    s.menu.swallow = Some(CloseHold {
+        sources: s.menu.held & sources,
+        deadline: Instant::now() + SWALLOW_MAX,
+    });
     overlay::hide();
 }
 
@@ -1113,53 +1128,25 @@ mod tests {
         assert!(!mnk::CONTROLS.iter().any(|m| m.key == "AutoPadLayout"));
     }
 
-    fn poll(s: &mut State, held: u32, _anything: bool, keys: &[u8]) -> bool {
-        poll_with_pad_ids(s, held, keys, [0; BACK_PADS]).open
-    }
-
-    fn poll_back(s: &mut State, sources: u32) -> bool {
-        let keys: &[u8] = if sources & BACK != 0 { &[0x1b] } else { &[] };
-        poll(s, sources, sources != 0, keys)
-    }
-
     #[test]
-    fn closing_filters_only_the_continuous_closing_presses() {
-        for (first, second) in [(BACK, PAD_BACK), (PAD_BACK, BACK), (PAD_BACK << 4, PAD_BACK << 1)] {
+    fn close_returns_gameplay_at_the_deadline_and_tracks_only_the_original_press() {
+        for (action, keys) in [(TOGGLE, &[0x79][..]), (BACK, &[0x1b][..]), (PAD_BACK, &[][..])] {
             let mut s = open_menu();
+            // Controls accepts Back without a settings file or picture rows.
             s.menu.page = CONTROLS_PAGE;
-            assert!(!poll_back(&mut s, first));
-            assert_eq!(s.menu.closing, first);
-            assert!(!poll_back(&mut s, first | second));
-            assert_eq!(s.menu.closing, first);
-            assert!(!poll_back(&mut s, second));
-            assert_eq!(s.menu.closing, 0);
-
-            let mut s = open_menu();
-            s.menu.page = CONTROLS_PAGE;
-            assert!(!poll_back(&mut s, first | second));
-            assert_eq!(s.menu.closing, first | second);
-            assert!(!poll_back(&mut s, second));
-            assert!(!poll_back(&mut s, first | second));
-            assert_eq!(s.menu.closing, second);
-            assert!(!poll_back(&mut s, first));
-            assert_eq!(s.menu.closing, 0);
+            assert!(poll(&mut s, action, true, keys));
+            assert!(!s.menu.open);
+            assert!(poll(&mut s, action, true, keys));
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            let mut moving = keys.to_vec();
+            moving.push(b'W');
+            assert!(!poll(&mut s, action | UP, true, &moving));
+            assert_eq!(s.menu.swallow.as_ref().unwrap().sources, action);
+            assert!(!poll(&mut s, UP, true, b"W"));
+            assert!(s.menu.swallow.is_none());
+            assert!(!poll(&mut s, 0, false, &[]));
+            assert!(!poll(&mut s, BACK, true, &[0x1b]));
         }
-    }
-
-    #[test]
-    fn f10_close_returns_other_controls_to_the_game_immediately() {
-        let mut s = open_menu();
-        for _ in 0..2 {
-            let input = poll_with_pad_ids(&mut s, TOGGLE | PREV_PAGE | PAD_BACK, &[b'W', 0x79], [0; BACK_PADS]);
-            assert!(!input.open);
-            assert_eq!(input.closing, TOGGLE);
-            assert!(input.blocks_key(0x79));
-            assert!(!input.blocks_key(b'W'));
-        }
-        assert!(!poll(&mut s, PREV_PAGE | PAD_BACK, true, b"W"));
-        assert_eq!(s.menu.closing, 0);
-        assert!(poll(&mut s, TOGGLE, true, &[0x79]));
-        assert_eq!(s.menu.closing, 0);
     }
 
     #[test]
@@ -1179,7 +1166,7 @@ mod tests {
         assert_eq!(sample(&[(7, false), (8, true)]).held, 0);
         assert_eq!(both.held, PAD_BACK | SCRIPT_BACK);
         assert_eq!(overlap.held, PAD_BACK | (PAD_BACK << 4));
-        let read = |s: &mut State, b: BackPads| poll_with_pad_ids(s, b.held, &[], b.ids);
+        let read = |s: &mut State, b: BackPads| poll_with_pad_ids(s, b.held, b.held != 0, &[], b.ids);
         for (first, next, last, taken) in [
             (hid, hid, hid, true),
             (hid, replaced, replaced, false),
@@ -1196,13 +1183,58 @@ mod tests {
         ] {
             let mut s = open_menu();
             s.menu.page = CONTROLS_PAGE;
-            let closed = read(&mut s, first);
-            assert!(!closed.open);
-            assert_eq!(closed.closing, first.held);
-            assert!(!read(&mut s, next).open);
-            let final_read = read(&mut s, last);
-            assert!(!final_read.open);
-            assert_eq!(final_read.closing != 0, taken, "{first:?} -> {next:?} -> {last:?}");
+            assert!(read(&mut s, first));
+            assert!(!s.menu.open);
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now() + Duration::from_secs(3600);
+            assert!(read(&mut s, next));
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert!(!read(&mut s, last));
+            assert_eq!(s.menu.swallow.is_some(), taken, "{first:?} -> {next:?} -> {last:?}");
+        }
+    }
+
+    fn poll_back(s: &mut State, sources: u32) -> bool {
+        let keys: &[u8] = if sources & BACK != 0 { &[0x1b] } else { &[] };
+        poll(s, sources, sources != 0, keys)
+    }
+
+    #[test]
+    fn back_handoff_without_a_neutral_poll_keeps_only_the_grace_period() {
+        for (first, second) in [(BACK, PAD_BACK), (PAD_BACK, BACK), (PAD_BACK, PAD_BACK << 1)] {
+            let mut s = open_menu();
+            s.menu.page = CONTROLS_PAGE;
+            assert!(poll_back(&mut s, first));
+            assert!(!s.menu.open);
+            assert!(poll_back(&mut s, second));
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert!(!poll_back(&mut s, second));
+            assert!(s.menu.swallow.is_none());
+        }
+    }
+
+    #[test]
+    fn back_handoff_during_overlap_waits_only_for_continuous_closing_presses() {
+        for (first, second) in [(BACK, PAD_BACK), (PAD_BACK, BACK), (PAD_BACK << 4, PAD_BACK << 1)] {
+            let mut s = open_menu();
+            s.menu.page = CONTROLS_PAGE;
+            assert!(poll_back(&mut s, first));
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert!(!poll_back(&mut s, first | second));
+            assert_eq!(s.menu.swallow.as_ref().unwrap().sources, first);
+            assert!(!poll_back(&mut s, second));
+            assert!(s.menu.swallow.is_none());
+
+            // Both closed together. Once released, the first button cannot
+            // take over again when the second is finally released.
+            let mut s = open_menu();
+            s.menu.page = CONTROLS_PAGE;
+            assert!(poll_back(&mut s, first | second));
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert!(!poll_back(&mut s, second));
+            assert!(!poll_back(&mut s, first | second));
+            assert_eq!(s.menu.swallow.as_ref().unwrap().sources, second);
+            assert!(!poll_back(&mut s, first));
+            assert!(s.menu.swallow.is_none());
         }
     }
 
@@ -1218,14 +1250,49 @@ mod tests {
         assert!(s.menu.open && s.menu.edit.is_none());
         let mut ids = [0; BACK_PADS];
         ids[0] = 7;
-        assert!(poll_with_pad_ids(&mut s, PAD_BACK, &[], ids).open);
+        assert!(poll_with_pad_ids(&mut s, PAD_BACK, true, &[], ids));
         assert!(s.menu.open);
         assert!(poll_back(&mut s, PAD_BACK | BACK));
         assert!(poll_back(&mut s, BACK));
         assert!(s.menu.open);
         assert!(poll_back(&mut s, 0));
-        assert!(!poll_back(&mut s, BACK));
-        assert_eq!(s.menu.closing, BACK);
+        assert!(poll_back(&mut s, BACK));
+        assert!(!s.menu.open);
+    }
+
+    #[test]
+    fn a_neutral_poll_releases_immediately_but_drift_and_unrelated_holds_are_bounded() {
+        let mut s = open_menu();
+        assert!(poll(&mut s, TOGGLE, true, &[0x79]));
+        assert!(!poll(&mut s, 0, false, &[]));
+        assert!(!poll(&mut s, 0, true, b"W"));
+
+        // A trigger or mild drift contributes only to "anything". Larger
+        // left-stick drift also contributes a menu direction.
+        for (held, keys) in [(0, &[][..]), (UP, &[][..]), (0, &b"W"[..]), (BACK, &[0x1b][..])] {
+            let mut s = open_menu();
+            assert!(poll(&mut s, TOGGLE | held, true, &[0x79]));
+            assert!(poll(&mut s, held, true, keys));
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+            assert!(!poll(&mut s, held, true, keys));
+            assert!(s.menu.swallow.is_none());
+            assert!(!poll(&mut s, held, true, keys));
+        }
+    }
+
+    #[test]
+    fn reopening_cancels_the_previous_hold_and_a_new_back_press_is_not_the_old_one() {
+        let mut s = open_menu();
+        assert!(poll(&mut s, TOGGLE, true, &[0x79]));
+        assert!(poll(&mut s, 0, true, &[]));
+        assert!(poll(&mut s, TOGGLE, true, &[0x79]));
+        assert!(s.menu.open && s.menu.swallow.is_none());
+        assert!(poll(&mut s, 0, false, &[]));
+        s.menu.page = CONTROLS_PAGE;
+        assert!(poll(&mut s, PAD_BACK, true, &[]));
+        assert!(poll(&mut s, 0, true, &[]));
+        s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
+        assert!(!poll(&mut s, PAD_BACK, true, &[]));
     }
 
     #[test]
@@ -1338,17 +1405,17 @@ mod tests {
         assert!(s.menu.open && s.menu.rebind.is_none());
         assert!(poll(&mut s, BACK, true, &[0x1b]));
         assert!(s.menu.open);
-        assert!(!poll(&mut s, BACK | TOGGLE, true, &[0x1b, 0x79]));
+        assert!(poll(&mut s, BACK | TOGGLE, true, &[0x1b, 0x79]));
         assert!(!s.menu.open);
         for wait_release in [false, true] {
             let mut s = open_menu();
             s.menu.rebind = Some(Rebind { control_idx: 0, wait_release, ignored: Vec::new() });
-            assert!(!poll(&mut s, CONFIRM | TOGGLE, true, &[0x0d, 0x79]));
+            assert!(poll(&mut s, CONFIRM | TOGGLE, true, &[0x0d, 0x79]));
             assert!(!s.menu.open && s.menu.rebind.is_none());
+            s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
             assert!(!poll(&mut s, TOGGLE, true, &[0x79]));
-            assert_eq!(s.menu.closing, TOGGLE);
+            assert_eq!(s.menu.swallow.as_ref().unwrap().sources, TOGGLE);
             assert!(!poll(&mut s, CONFIRM, true, &[0x0d]));
-            assert_eq!(s.menu.closing, 0);
         }
     }
 
@@ -1434,6 +1501,47 @@ mod tests {
         }
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn neural_rendering_round_trips_launcher_and_f10_choices() {
+        use crate::settings::options;
+        use larp_gpu::dlss::nr;
+
+        let mut s = open_menu();
+        s.path = std::env::temp_dir().join(format!("larp-nr-menu-{}.ini", std::process::id()));
+        let launcher = "[picture]\nneural_rendering = off\nneural_rendering_scale = 75%\n; keep\n";
+        std::fs::write(&s.path, launcher).unwrap();
+        s.file = file::File::parse(launcher);
+        s.opts = options(&s.path, &s.file);
+        let find = |target| s.opts.iter().position(|o| o.def.target == target).unwrap();
+        let on = find(Target::NeuralRendering);
+        let scale = find(Target::NeuralRenderingScale);
+        for index in [on, scale] {
+            let opt = &s.opts[index];
+            assert!(on_page(&s, 0).contains(&index));
+            assert!(wrap(opt.def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
+            assert!(opt.def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT));
+            assert_eq!(opt.when(false), When::Now);
+            crate::settings::ours(opt.def.target, opt.written());
+        }
+        assert!(!nr::asked());
+        assert_eq!(nr::scale(), 0.75);
+        change(&mut s, on, Some(1));
+        change(&mut s, scale, Some(2));
+        assert!(nr::asked());
+        assert_eq!(nr::scale(), 0.5);
+        assert!(nr::status().chars().count() <= usize::from(COLUMNS - 2));
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        assert!(saved.contains("; keep"));
+        let reread = options(&s.path, &file::File::parse(&saved));
+        assert_eq!(reread[on].written(), Some(1.0));
+        assert_eq!(reread[scale].written(), Some(0.5));
+        change(&mut s, on, None);
+        change(&mut s, scale, None);
+        assert!(!nr::asked());
+        assert_eq!(nr::scale(), 1.0);
+        std::fs::remove_file(s.path).unwrap();
     }
 
     /// The screen effects' help texts carry their warnings: each is shown whole in the

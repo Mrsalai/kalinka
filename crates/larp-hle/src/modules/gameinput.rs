@@ -543,19 +543,28 @@ fn menu_back_sources_remain_distinct() {
     assert_eq!(menu_back_buttons(&pads, None), menu::PAD_BACK << 2);
 }
 
+// B is joined across devices. Leave it down if any visible source is a
+// fresh press, including a script sharing slot zero with a physical pad.
+fn filter_menu_input(pad: &mut PadState, keys: &mut Vec<KeyState>, back: u32, closing: u32) -> u32 {
+    keys.retain(|key| key.virtual_key != 0x76 && !mnk::closing_key(key.virtual_key, closing));
+    let pad_block = if back != 0 && back & !closing == 0 { B } else { 0 };
+    pad.buttons &= !pad_block;
+    pad_block
+}
+
 /// While the settings menu takes the input the title gets a pad at rest and no keys.
 fn menu_input(mut pad: PadState, mut keys: Vec<KeyState>, back: crate::settings::BackPads) -> (PadState, Vec<KeyState>, u32) {
     let held = menu_held(&pad, &keys, back.held);
+    let anything = !keys.is_empty() || pad.pressed();
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
-    let input = crate::settings::input_with_pad_ids(held, &raw_vks, back.ids);
-    keys.retain(|key| key.virtual_key != 0x76 && !input.blocks_key(key.virtual_key));
-    let pad_block = if back.held != 0 && back.held & !input.closing == 0 { B } else { 0 };
-    pad.buttons &= !pad_block;
-    mnk::MENU_OPEN.store(input.open, Ordering::Relaxed);
+    let (taken, closing) = crate::settings::input_with_pad_ids(held, anything, &raw_vks, back.ids);
+    let pad_block = filter_menu_input(&mut pad, &mut keys, back.held, closing);
+    mnk::CLOSING_INPUTS.store(closing, Ordering::Release);
+    mnk::MENU_OPEN.store(taken, Ordering::Release);
     mnk::update_pad_cursor(pad.pressed(), !raw_vks.is_empty());
     let holding = larp_gpu::pipeline::holding_input();
-    larp_gpu::framewarp::set_menu_locked(input.open || holding);
-    if input.open {
+    larp_gpu::framewarp::set_menu_locked(taken || holding);
+    if taken {
         (PadState::default(), Vec::new(), pad_block)
     } else {
         if !holding {
@@ -566,6 +575,29 @@ fn menu_input(mut pad: PadState, mut keys: Vec<KeyState>, back: crate::settings:
         }
         (pad, keys, pad_block)
     }
+}
+
+#[test]
+fn closing_menu_filters_only_continuous_closing_inputs() {
+    use crate::settings::{BACK, PAD_BACK, SCRIPT_BACK, TOGGLE};
+    let filter = |back, closing| {
+        let mut keys = [0x79, 0x1b, b'W', 0x76].map(|virtual_key| KeyState {
+            virtual_key, ..Default::default()
+        }).to_vec();
+        let mut pad = PadState { buttons: A | B, left_y: 0.8, ..Default::default() };
+        let block = filter_menu_input(&mut pad, &mut keys, back, closing);
+        assert_eq!(pad.left_y, 0.8);
+        assert_eq!((A | B) & !block, pad.buttons);
+        (pad.buttons, keys.into_iter().map(|key| key.virtual_key).collect::<Vec<_>>())
+    };
+    assert_eq!(filter(PAD_BACK, TOGGLE), (A | B, vec![0x1b, b'W']));
+    assert_eq!(filter(PAD_BACK, BACK), (A | B, vec![0x79, b'W']));
+    assert_eq!(filter(PAD_BACK, BACK | PAD_BACK), (A, vec![0x79, b'W']));
+    for other in [PAD_BACK << 1, PAD_BACK << 4, SCRIPT_BACK] {
+        assert_eq!(filter(PAD_BACK | other, PAD_BACK).0, A | B);
+        assert_eq!(filter(PAD_BACK | other, PAD_BACK | other).0, A);
+    }
+    assert_eq!(filter(PAD_BACK, 0), (A | B, vec![0x79, 0x1b, b'W']));
 }
 
 /// A virtual Xbox pad may translate A to B or to a trigger (#309). Keep
