@@ -587,7 +587,6 @@ impl Map {
 
 /// The core's functions and what init gave.
 pub(crate) struct Ngx {
-    pub(crate) capability: GetParams,
     pub(crate) allocate: GetParams,
     /// `NVSDK_NGX_D3D12_GetCapabilityParameters`: a map of the caller's own
     /// with the core's capabilities in it ([`crate::dlss::nr`] makes its
@@ -900,7 +899,6 @@ pub fn prepare() -> Result<String, String> {
     let preset = preset();
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
-        capability: get_capability,
         allocate,
         capability: get_capability,
         search_dirs,
