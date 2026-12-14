@@ -1427,9 +1427,11 @@ pub(crate) fn prepare_host() {
 }
 
 /// `LARP_EXIT_AFTER=<seconds>`: the run ends itself that long after the
-/// host is prepared, with the blobs written ([`save_pipeline_cache`]) and
-/// through `std::process::exit`, so the host driver's own exit runs. A run
-/// ended by SIGKILL instead (the bench scripts' timers) can leave NVIDIA's
+/// host is prepared, as closing its window ends it (the title suspended,
+/// saves drained, the blobs written, the process ended without the DLL
+/// teardown of issue #267). Before the runtime has set that ending, the
+/// blobs are written ([`save_pipeline_cache`]) and the run ends through
+/// `std::process::exit`. A run ended by SIGKILL instead (the bench scripts' timers) can leave NVIDIA's
 /// shader disk cache unreadable to the next run: it then compiled every
 /// pipeline again (89% of its time in libnvidia-gpucomp) from a cache
 /// folder that had served a warm run.
@@ -1456,6 +1458,9 @@ fn exit_after() {
                 tracing::info!(timed, asked, "LARP_EXIT_AFTER / LARP_EXIT_FILE: ending the run");
                 if let Some(f) = &file {
                     let _ = std::fs::remove_file(f);
+                }
+                if crate::host::end_as_closed() {
+                    return;
                 }
                 save_pipeline_cache();
                 std::process::exit(0);

@@ -2610,6 +2610,9 @@ mod host {
     /// through `LARP_KEYS_FILE` ([`live`]), focus or not.
     pub(super) fn keys() -> Vec<KeyState> {
         let mut down = live();
+        // A key the file lists twice is down once.
+        let mut seen = [false; 256];
+        down.retain(|&vk| !std::mem::replace(&mut seen[usize::from(vk)], true));
         if focused() {
             // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
             let held: Vec<u8> = (0x08..=0xFE_u8)
