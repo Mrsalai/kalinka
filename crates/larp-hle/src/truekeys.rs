@@ -7,6 +7,7 @@
 
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_game::truekeys::Offsets;
 
@@ -39,22 +40,47 @@ pub fn configure(offsets: Option<Offsets>) {
     let _ = OFFSETS.set(offsets);
 }
 
-/// Whether the launcher asked TrueKeys to drive keyboard & mouse.
+/// The launcher asked for TrueKeys and this build and folder can run it.
+/// Without its offsets (another build) or with an external TrueKeys installed,
+/// VODKA's own keyboard & mouse must stay on.
 pub fn active() -> bool {
-    static ACTIVE: OnceLock<bool> = OnceLock::new();
-    *ACTIVE.get_or_init(|| {
+    static REQUESTED: OnceLock<bool> = OnceLock::new();
+    let requested = *REQUESTED.get_or_init(|| {
         std::env::var("LARP_TRUEKEYS").is_ok_and(|value| {
             matches!(
                 value.trim().to_ascii_lowercase().as_str(),
                 "1" | "on" | "true" | "yes"
             )
         })
-    })
+    });
+    requested && AVAILABLE.load(Ordering::Relaxed) && OFFSETS.get().is_some_and(|offsets| offsets.is_some())
+}
+
+/// Cleared when TrueKeys cannot run here (an external copy is installed).
+static AVAILABLE: AtomicBool = AtomicBool::new(true);
+
+/// TrueKeys installed beside the game exe by its own installer: its runtime
+/// shadows the FidelityFX loader and would hook the same code a second time.
+fn external_install(game_dir: &Path) -> bool {
+    game_dir.join("truekeys.ini").is_file()
+        && game_dir
+            .join("amd_fidelityfx_loader_xbox_original.dll")
+            .is_file()
 }
 
 /// Starts TrueKeys on the mapped title image, before the title runs.
 pub fn start(image_base: usize) {
     if !active() {
+        return;
+    }
+    if let Some(game_dir) = crate::runtime::image_path(image_base).and_then(|exe| exe.parent().map(Path::to_owned))
+        && external_install(&game_dir)
+    {
+        tracing::warn!(
+            folder = %game_dir.display(),
+            "TrueKeys is installed in the game folder: remove it (its installer's Uninstall) to use the built-in one"
+        );
+        AVAILABLE.store(false, Ordering::Relaxed);
         return;
     }
     let Some(offsets) = OFFSETS.get().and_then(|offsets| *offsets) else {
