@@ -139,7 +139,9 @@ const DEFAULT_STEAM_CONTROLLER_CONFIG: SteamControllerConfig = {
   gyroInvertX: false,
   gyroInvertY: false,
   leftTrackpadMode: 'stick',
-  rightTrackpadMode: 'stick',
+  rightTrackpadMode: 'camera',
+  rightTrackpadSensitivity: 1.5,
+  hapticsEnabled: true,
   buttonMap: {
     a: 'A', b: 'B', x: 'X', y: 'Y',
     back: 'View', guide: 'Menu', start: 'Menu',
@@ -172,24 +174,8 @@ type SteamControlMeta = {
   height?: number
 }
 const STEAM_FRONT_CONTROLS: SteamControlMeta[] = [
-  { id: 'left_bumper', label: 'LB', x: 190, y: 125, radius: 19 },
-  { id: 'right_bumper', label: 'RB', x: 490, y: 125, radius: 19 },
-  { id: 'left_stick_click', label: 'LS', x: 270, y: 177, radius: 27 },
-  { id: 'right_stick_click', label: 'RS', x: 410, y: 177, radius: 27 },
   { id: 'left_trackpad_click', label: 'LEFT PAD', x: 238, y: 286, shape: 'rect', width: 112, height: 116 },
   { id: 'right_trackpad_click', label: 'RIGHT PAD', x: 442, y: 286, shape: 'rect', width: 112, height: 116 },
-  { id: 'dpad_up', label: '↑', x: 132, y: 205, radius: 14 },
-  { id: 'dpad_down', label: '↓', x: 132, y: 239, radius: 14 },
-  { id: 'dpad_left', label: '←', x: 115, y: 222, radius: 14 },
-  { id: 'dpad_right', label: '→', x: 149, y: 222, radius: 14 },
-  { id: 'a', label: 'A', x: 558, y: 254, radius: 17 },
-  { id: 'b', label: 'B', x: 585, y: 224, radius: 17 },
-  { id: 'x', label: 'X', x: 531, y: 224, radius: 17 },
-  { id: 'y', label: 'Y', x: 558, y: 194, radius: 17 },
-  { id: 'back', label: 'VIEW', x: 307, y: 151, radius: 11 },
-  { id: 'guide', label: 'STEAM', x: 340, y: 213, radius: 15 },
-  { id: 'start', label: 'START', x: 373, y: 151, radius: 11 },
-  { id: 'qam', label: 'QAM', x: 340, y: 333, radius: 12 },
 ]
 const STEAM_BACK_CONTROLS: SteamControlMeta[] = [
   { id: 'left_paddle_1', label: 'L1', x: 188, y: 152, radius: 27 },
@@ -2550,9 +2536,7 @@ function renderSteamControllerSvg(): string {
 function renderSteamControllerTab(): string {
   if (steamConfigLoading && !steamConfig) return `<div class="empty-state">${tx('Loading Steam Controller settings…')}</div>`
   const profile = steamConfig ?? DEFAULT_STEAM_CONTROLLER_CONFIG
-  const selected = (steamControllerSide === 'front' ? STEAM_FRONT_CONTROLS : STEAM_BACK_CONTROLS)
-    .find(control => control.id === steamSelectedControl)
-    ?? STEAM_FRONT_CONTROLS.find(control => control.id === 'a')!
+  const selected = STEAM_BACK_CONTROLS.find(control => control.id === steamSelectedControl) ?? STEAM_BACK_CONTROLS[0]
   const target = profile.buttonMap[selected.id] ?? 'None'
   const sdl = packages.find(pkg => pkg.id === 'sdl')
   const sdlStatus = !config.paths.larpExe ? 'Set vodka.exe path' : !runtimesChecked || runtimeLoading ? 'Checking…'
@@ -2564,8 +2548,12 @@ function renderSteamControllerTab(): string {
   const noPath = !config.paths.larpExe
   const selectOptions = STEAM_BUTTON_TARGETS.map(([value, label]) =>
     `<option value="${value}"${target === value ? ' selected' : ''}>${esc(label)}</option>`).join('')
-  const trackpadOptions = (value: string) => ['stick', 'off'].map(option =>
-    `<option value="${option}"${value === option ? ' selected' : ''}>${tx(option === 'stick' ? 'Virtual stick' : 'Disabled')}</option>`).join('')
+  const trackpadOptions = (value: string, options: [string, string][]) => options.map(([key, label]) =>
+    `<option value="${key}"${value === key ? ' selected' : ''}>${tx(label)}</option>`).join('')
+  const toggle = (field: string, checked: boolean, label: string) =>
+    `<label class="steam-toggle"><input type="checkbox" data-steam-field="${field}" ${checked ? 'checked' : ''} ${noPath ? 'disabled' : ''}><span>${tx(label)}</span></label>`
+  const slider = (id: string, field: string, value: number, label: string) =>
+    `<div class="steam-field"><label class="setting-label" for="${id}">${tx(label)} <output id="${id}-value" class="mono">${value.toFixed(1)}</output></label><input id="${id}" type="range" min="0.1" max="10" step="0.1" value="${value}" data-steam-sensitivity="${field}" ${noPath ? 'disabled' : ''}></div>`
   return `
     <div class="steam-controller-stack">
       <section class="steam-runtime-card">
@@ -2584,48 +2572,49 @@ function renderSteamControllerTab(): string {
       <div class="steam-editor-grid">
         <section class="steam-controller-card">
           <div class="steam-controller-toolbar">
-            <div><h3 class="card-title">${tx('Steam Controller')}</h3><p class="card-subtitle">${tx('Select a physical control to assign its virtual gamepad output.')}</p></div>
+            <div><h3 class="card-title">${tx('Steam Controller')}</h3><p class="card-subtitle">${tx('Front: touchpads · Back: four rear paddles')}</p></div>
             <div class="steam-side-tabs">
               <button type="button" class="btn sm ${steamControllerSide === 'front' ? 'primary' : 'ghost'}" data-steam-side="front" aria-pressed="${steamControllerSide === 'front'}">${tx('Front')}</button>
               <button type="button" class="btn sm ${steamControllerSide === 'back' ? 'primary' : 'ghost'}" data-steam-side="back" aria-pressed="${steamControllerSide === 'back'}">${tx('Back')}</button>
             </div>
           </div>
           <div class="steam-svg-stage">${renderSteamControllerSvg()}</div>
-          <p class="kb-toolbar-hint">${tx('Highlighted control is selected. Use Tab and Enter to navigate the vector controls.')}</p>
         </section>
         <section class="steam-editor-card">
-          <h3 class="card-title">${tx('Button assignment')}</h3>
-          <p class="card-subtitle">${tx(selected.label)} · ${esc(selected.id.replaceAll('_', ' '))}</p>
-          <div class="steam-field">
-            <label class="setting-label" for="steam-map-select">${tx('Virtual XInput control')}</label>
-            <select id="steam-map-select" class="select-native" data-steam-map="${esc(selected.id)}" ${noPath ? 'disabled' : ''}>${selectOptions}</select>
-            <p class="setting-desc">${tx('Choose which gamepad button this physical control produces. Select Unassigned to ignore it. LT and RT remain analog triggers.')}</p>
-          </div>
-          <div class="steam-field">
-            <label class="setting-label" for="steam-left-trackpad">${tx('Left trackpad')}</label>
-            <select id="steam-left-trackpad" class="select-native" data-steam-field="leftTrackpadMode" ${noPath ? 'disabled' : ''}>${trackpadOptions(profile.leftTrackpadMode)}</select>
-          </div>
-          <div class="steam-field">
-            <label class="setting-label" for="steam-right-trackpad">${tx('Right trackpad')}</label>
-            <select id="steam-right-trackpad" class="select-native" data-steam-field="rightTrackpadMode" ${noPath ? 'disabled' : ''}>${trackpadOptions(profile.rightTrackpadMode)}</select>
-          </div>
-          <p class="setting-desc">${tx('Virtual-stick mode uses touch position while the pad is touched. Disabled mode always uses the physical thumbstick.')}</p>
+          ${steamControllerSide === 'front' ? `
+            <h3 class="card-title">${tx('Front trackpads')}</h3>
+            <div class="steam-field">
+              <label class="setting-label" for="steam-left-trackpad">${tx('Left trackpad')}</label>
+              <select id="steam-left-trackpad" class="select-native" data-steam-field="leftTrackpadMode" ${noPath ? 'disabled' : ''}>${trackpadOptions(profile.leftTrackpadMode, [['stick','Left stick'],['dpad','D-pad'],['off','Disabled']])}</select>
+              <p class="setting-desc">${tx('Optional: use the left pad as a virtual left stick or D-pad.')}</p>
+            </div>
+            <div class="steam-field">
+              <label class="setting-label" for="steam-right-trackpad">${tx('Right trackpad')}</label>
+              <select id="steam-right-trackpad" class="select-native" data-steam-field="rightTrackpadMode" ${noPath ? 'disabled' : ''}>${trackpadOptions(profile.rightTrackpadMode, [['camera','Camera'],['off','Disabled']])}</select>
+            </div>
+            ${slider('steam-pad-sensitivity','rightTrackpadSensitivity',profile.rightTrackpadSensitivity, 'Right trackpad camera sensitivity')}
+          ` : `
+            <h3 class="card-title">${tx('Rear paddles')}</h3>
+            <p class="card-subtitle">${tx(selected.label)} · ${esc(selected.id.replaceAll('_', ' '))}</p>
+            <div class="steam-field">
+              <label class="setting-label" for="steam-map-select">${tx('Assign to gamepad button')}</label>
+              <select id="steam-map-select" class="select-native" data-steam-map="${esc(selected.id)}" ${noPath ? 'disabled' : ''}>${selectOptions}</select>
+            </div>
+            <p class="setting-desc">${tx('Select a rear paddle in the diagram to configure it. The four paddles remain independently assignable.')}</p>
+          `}
         </section>
       </div>
       <section class="steam-motion-card">
-        <div class="steam-motion-head"><div><h3 class="card-title">${tx('Gyroscope')}</h3><p class="card-subtitle">${tx('Use the controller gyro as the right camera stick. Applies at the next game launch.')}</p></div>
-          <label class="steam-toggle"><input type="checkbox" data-steam-field="gyroEnabled" ${profile.gyroEnabled ? 'checked' : ''} ${noPath ? 'disabled' : ''}><span>${tx('Enabled')}</span></label>
+        <div class="steam-motion-head"><div><h3 class="card-title">${tx('Gyroscope camera')}</h3><p class="card-subtitle">${tx('Use gyro movement to control the camera. Applies at next game launch.')}</p></div>
+          ${toggle('gyroEnabled',profile.gyroEnabled,'Enabled')}
         </div>
-        <div class="steam-motion-grid">
-          <div class="steam-field">
-            <label class="setting-label" for="steam-gyro-sensitivity">${tx('Sensitivity')} <output id="steam-gyro-value" class="mono">${profile.gyroSensitivity.toFixed(1)}</output></label>
-            <input id="steam-gyro-sensitivity" type="range" min="0.1" max="10" step="0.1" value="${profile.gyroSensitivity}" data-steam-sensitivity ${noPath ? 'disabled' : ''}>
-          </div>
-          <label class="steam-toggle"><input type="checkbox" data-steam-field="gyroInvertX" ${profile.gyroInvertX ? 'checked' : ''} ${noPath ? 'disabled' : ''}><span>${tx('Invert horizontal axis')}</span></label>
-          <label class="steam-toggle"><input type="checkbox" data-steam-field="gyroInvertY" ${profile.gyroInvertY ? 'checked' : ''} ${noPath ? 'disabled' : ''}><span>${tx('Invert vertical axis')}</span></label>
+        ${slider('steam-gyro-sensitivity','gyroSensitivity',profile.gyroSensitivity,'Gyroscope sensitivity')}
+      </section>
+      <section class="steam-motion-card">
+        <div class="steam-motion-head"><div><h3 class="card-title">${tx('Trackpad haptics')}</h3><p class="card-subtitle">${tx('Enable or disable the short tactile pulse when pressing either trackpad.')}</p></div>
+          ${toggle('hapticsEnabled',profile.hapticsEnabled,'Enabled')}
         </div>
       </section>
-      <p class="kb-toolbar-hint">${tx('These assignments target the virtual XInput buttons. Keyboard and mouse actions remain configurable in Settings → Controls.')}</p>
     </div>`
 }
 
@@ -4847,10 +4836,9 @@ function wireEvents(): void {
         ? target.checked
         : target.value
       if (field === 'gyroEnabled') steamConfig.gyroEnabled = Boolean(value)
-      else if (field === 'gyroInvertX') steamConfig.gyroInvertX = Boolean(value)
-      else if (field === 'gyroInvertY') steamConfig.gyroInvertY = Boolean(value)
-      else if (field === 'leftTrackpadMode') steamConfig.leftTrackpadMode = value === 'off' ? 'off' : 'stick'
-      else if (field === 'rightTrackpadMode') steamConfig.rightTrackpadMode = value === 'off' ? 'off' : 'stick'
+      else if (field === 'hapticsEnabled') steamConfig.hapticsEnabled = Boolean(value)
+      else if (field === 'leftTrackpadMode') steamConfig.leftTrackpadMode = value === 'dpad' ? 'dpad' : value === 'off' ? 'off' : 'stick'
+      else if (field === 'rightTrackpadMode') steamConfig.rightTrackpadMode = value === 'off' ? 'off' : 'camera'
       scheduleSteamControllerSave()
       drawSettingsTabContent()
     } else if (target.dataset.kbBool && bindingsState) {
@@ -4921,13 +4909,14 @@ function wireEvents(): void {
         saveTitleSetting(key, String(idx), undefined, 180)
         syncSliderInPlace(key)
       }
-    } else if (target.hasAttribute('data-steam-sensitivity') && steamConfig) {
+    } else if (target.dataset.steamSensitivity && steamConfig) {
       const parsed = Number.parseFloat(target.value)
-      if (Number.isFinite(parsed)) {
-        steamConfig.gyroSensitivity = Math.min(10, Math.max(0.1, parsed))
-        target.value = steamConfig.gyroSensitivity.toFixed(1)
-        const output = el('steam-gyro-value')
-        if (output) output.textContent = steamConfig.gyroSensitivity.toFixed(1)
+      const field = target.dataset.steamSensitivity
+      if (Number.isFinite(parsed) && (field === 'gyroSensitivity' || field === 'rightTrackpadSensitivity')) {
+        steamConfig[field] = Math.min(10, Math.max(0.1, parsed))
+        target.value = steamConfig[field].toFixed(1)
+        const output = el(target.id + '-value')
+        if (output) output.textContent = steamConfig[field].toFixed(1)
         scheduleSteamControllerSave()
       }
     } else if (target.dataset.kbRange && bindingsState) {
