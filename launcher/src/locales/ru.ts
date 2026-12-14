@@ -1380,10 +1380,10 @@ export default {
   "Use gyro movement to control the camera. Applies at next game launch.": "Управление камерой движением геймпада. Изменения применятся при следующем запуске игры.",
   "Gyroscope sensitivity": "Чувствительность гироскопа",
   "Trackpad haptics": "Тактильная отдача тачпадов",
-  "Enable or disable the short tactile pulse when pressing either trackpad.": "Включает или отключает короткий тактильный отклик при нажатии на любой тачпад.",,
+  "Enable or disable the short tactile pulse when pressing either trackpad.": "Включает или отключает короткий тактильный отклик при нажатии на любой тачпад.",
   "Gyro activation": "Активация гироскопа",
   "Always active": "Всегда активен",
   "Only while touching": "Только при касании",
-  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "В режиме касания гироскоп управляет камерой, пока вы касаетесь любого тачпада или правого стика.",,
+  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "В режиме касания гироскоп управляет камерой, пока вы касаетесь любого тачпада или правого стика.",
   "Right-stick touch requires SDL 3.6 or newer; trackpad touch works on all supported runtimes.": "Для распознавания касания правого стика требуется SDL 3.6 или новее; касание тачпадов работает во всех поддерживаемых версиях runtime.",
 } satisfies Record<string, string>
