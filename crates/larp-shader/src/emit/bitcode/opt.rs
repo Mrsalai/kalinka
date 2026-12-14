@@ -10608,6 +10608,59 @@ mod pr3145_tests {
     }
 
     #[test]
+    fn branch_on_negated_condition_swaps_targets() {
+        let Diamond {
+            k: Kit { mut m, b, writes, .. },
+            x,
+            y,
+            c,
+            then,
+            other,
+            ..
+        } = diamond();
+        m.call(then, writes, vec![x, x]);
+        m.call(other, writes, vec![y, y]);
+        let i1t = m.int(1);
+        let one = m.int_const(i1t, 1);
+
+        // Single negation: br (xor c, true), then, other -> br c, other, then.
+        let not_c = m.bin(b, Bin::Xor, c, one);
+        m.blocks[b].term = Some(Term::CondBr(not_c, then, other));
+        assert!(m.branch_on_plain_conditions());
+        assert!(matches!(
+            m.blocks[b].term,
+            Some(Term::CondBr(cond, t, f)) if cond == c && t == other && f == then
+        ));
+        assert!(!m.branch_on_plain_conditions());
+
+        // Stacked negation: br (xor (xor c, true), true), then, other -> br c, then, other.
+        let not_not_c = m.bin(b, Bin::Xor, one, not_c);
+        m.blocks[b].term = Some(Term::CondBr(not_not_c, then, other));
+        assert!(m.branch_on_plain_conditions());
+        assert!(matches!(
+            m.blocks[b].term,
+            Some(Term::CondBr(cond, t, f)) if cond == c && t == then && f == other
+        ));
+
+        // Identical targets (t == f) are skipped.
+        m.blocks[b].term = Some(Term::CondBr(not_c, then, then));
+        assert!(!m.branch_on_plain_conditions());
+        assert!(matches!(
+            m.blocks[b].term,
+            Some(Term::CondBr(cond, t, f)) if cond == not_c && t == then && f == then
+        ));
+
+        // End-to-end under FOLD | DEAD: branch uses plain `c` with swapped targets.
+        m.blocks[b].term = Some(Term::CondBr(not_c, then, other));
+        m.optimise(FOLD | DEAD);
+        assert!(matches!(
+            m.blocks[b].term,
+            Some(Term::CondBr(cond, t, f)) if cond == c && t == other && f == then
+        ));
+        m.write();
+    }
+
+    #[test]
     fn a_read_is_reused_within_its_block_until_a_store() {
         let Diamond {
             k:
