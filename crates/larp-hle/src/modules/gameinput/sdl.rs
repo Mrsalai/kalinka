@@ -254,8 +254,12 @@ fn controller_settings() -> &'static ControllerSettings {
 }
 
 fn default_controller_settings() -> &'static ControllerSettings {
-    static SETTINGS: std::sync::LazyLock<ControllerSettings> =
-        std::sync::LazyLock::new(ControllerSettings::default);
+    static SETTINGS: std::sync::LazyLock<ControllerSettings> = std::sync::LazyLock::new(|| {
+        let mut settings = ControllerSettings::default();
+        // Non-Steam gamepads retain their previous ungated gyro behavior.
+        settings.gyro_activation = "always".into();
+        settings
+    });
     &SETTINGS
 }
 
