@@ -1118,5 +1118,9 @@ export default {
   "Gyroscope camera": "Câmera com giroscópio",
   "Use gyro movement to control the camera. Applies at next game launch.": "Use o movimento do giroscópio para controlar a câmera. A alteração será aplicada na próxima inicialização do jogo.",
   "Trackpad haptics": "Resposta tátil dos touchpads",
-  "Enable or disable the short tactile pulse when pressing either trackpad.": "Ative ou desative o pulso tátil curto ao pressionar qualquer um dos touchpads.",
+  "Enable or disable the short tactile pulse when pressing either trackpad.": "Ative ou desative o pulso tátil curto ao pressionar qualquer um dos touchpads.",,
+  "Gyro activation": "Ativação do giroscópio",
+  "Always active": "Sempre ativo",
+  "Only while touching": "Somente ao tocar",
+  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "No modo por toque, o giroscópio controla a câmera enquanto qualquer touchpad ou o analógico direito estiver sendo tocado.",
 } satisfies Record<string, string>
