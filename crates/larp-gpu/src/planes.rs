@@ -305,3 +305,11 @@ pub(crate) fn record(
     }
     true
 }
+
+#[test]
+fn compile_ui_mask_and_composite() {
+    use windows::core::s;
+    for entry in [s!("ui_alpha"), s!("texel")] {
+        crate::host::compile(SOURCE, entry, s!("ps_5_1")).unwrap();
+    }
+}

@@ -284,16 +284,17 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
         let mut pool_s = (((rx as u64 * ry as u64 + uw as u64 * uh as u64) * 12 + 0x200000 + 0xffff) & !0xffff).max(0x5200000) as u32;
         // Stock Series X has 64 MiB for its output pair. Padding on both axes
         // can exceed the old 2 MiB allowance (5440x1440 takes 64.5 MiB, #940).
-        // The title can enable the separate UI pair after the mod settles,
-        // even on Series X with a small output. Cover both pairs in each
-        // pool using the same tile and block boundaries as backbuffer_budget_for.
+        // When growing the block, cover the UI pair too, using the same tile
+        // and block boundaries as the hosted backbuffer_budget_for.
         let pair = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 2 * 0x10000;
         let output = pair(rx, ry);
         let old = (u64::from(rx) * u64::from(ry) * 8 + 0x200000).next_multiple_of(0x10000);
-        let combined = (output + pair(uw, uh)).next_multiple_of(0x200000);
-        pool_s = pool_s.max(u32::try_from(combined).ok()?);
-        let floor = if old.max(output) > 0x4000000 { 0x5200000 } else { 0x4000000 };
-        let mut pool_x = u32::try_from(combined.max(old).max(floor)).ok()?;
+        let mut pool_x = if old.max(output) > 0x4000000 {
+            let combined = (output + pair(uw, uh)).next_multiple_of(0x200000);
+            u32::try_from(combined.max(old).max(0x5200000)).ok()?
+        } else {
+            0x4000000
+        };
         // A fork may have sized these already (Dar***'s Series X 1440 output: 94 MB): take its `mov eax/ecx` as the
         // expected bytes and never shrink either pool. A grown Series X pool also holds the UI plane's two buffers, as
         // Series S's does (2560x1080 with its 5120x2160 UI: int3 at +0x56a2afd in 94 MB), so size it by the same rule.
@@ -1416,9 +1417,8 @@ mod pool_tests {
         let new = pool_after("b800002005b90000e005").unwrap();
         let (s, x) = (u32::from_le_bytes(new[1..5].try_into().unwrap()), u32::from_le_bytes(new[6..10].try_into().unwrap()));
         assert!(s > 0x5e00000 && x == s, "{s:#x} {x:#x}");
-        // A stock Series X budget must also fit the separate 5120x2160 UI
-        // when FG is enabled. Two pairs use (20*9 + 40*17)/8 MiB.
-        assert_eq!(pool_after("b800002005b900000004").unwrap()[6..], (108u32 << 20).to_le_bytes());
+        // Stock Series X (64 MB, UI plane elsewhere) stays as it was.
+        assert_eq!(pool_after("b800002005b900000004").unwrap()[6..], 0x4000000u32.to_le_bytes());
     }
 
     #[test]

@@ -24,6 +24,9 @@ fn opt_fence_wait_enabled() -> bool {
 /// Installs the native WaitOnAddress fence wait on the supported retail build
 /// unless disabled via `LARP_OPT_FENCE_WAIT=0` (`larpcity/larp#4477`).
 pub fn fence_wait(blake3_hex: &str, base: usize) {
+    // Cache the switch before title threads run, even with the detour off.
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::fence::waits::enabled();
     if !opt_fence_wait_enabled() {
         return;
     }
@@ -152,6 +155,9 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
+    // One sample across wakes and retries, excluding spins and the original call.
+    #[cfg(feature = "diagnostics")]
+    let finish_wait = larp_gpu::fence::waits::start_title();
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {
@@ -159,9 +165,13 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
+            #[cfg(feature = "diagnostics")]
+            finish_wait();
             return fallback();
         }
         if fence_reached(observed, expected) {
+            #[cfg(feature = "diagnostics")]
+            finish_wait();
             let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
             let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
             if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {
@@ -279,11 +289,15 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     // Native and oversized ini runs can write these same capacity sites.
     // Settle those before touching any site. A rejected patch falls back
     // to the ordinary title path, a successful one owns all three pools.
-    if target.is_some_and(|t| !t.hosted) && larp_ultrawide::settle() {
-        // The mod sized both pairs before the settings hook. The title may
-        // still report its saved 4K mode here, even on an ultrawide display.
-        let fg = larp_gpu::dlssfg::requested();
-        larp_hle::settings::on_output(move |_, _| fg);
+    if let Some(t) = target.filter(|t| !t.hosted) && larp_ultrawide::settle() {
+        // The mod ran before settings loaded. Leave its pools alone unless
+        // FG needs the UI pair and the saved mode would otherwise omit it.
+        if larp_gpu::dlssfg::ui_requested() {
+            let sites = c.backbuffer_budget;
+            larp_hle::settings::on_output(move |w, h| {
+                (w, h) == (3840, 2160) && reserve_ultrawide_ui(&sites, base, t)
+            });
+        }
         tracing::info!("hook: VI-Ultrawide owns the render pools and back-buffer budget");
         return;
     }
@@ -441,7 +455,7 @@ fn backbuffer_budget(
     let sites = c.backbuffer_budget;
     // Settings have loaded. Freeze the choice before either budget patch:
     // the title allocates its back buffers only once, even if FG changes.
-    let fg = larp_gpu::dlssfg::requested();
+    let fg = larp_gpu::dlssfg::ui_requested();
     let early = budget_now(larp_hle::settings::output_size(), target.is_some())
         .map(|(w, h)| {
             let ui = framegen_ui((w, h), None, fg);
@@ -501,6 +515,33 @@ fn backbuffer_budget_for(w: u32, h: u32, ui: Option<(u32, u32)>) -> Option<u32> 
         2 * surface(ui_w, ui_h)
     };
     u32::try_from((ui_plane + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
+}
+
+/// VI-Ultrawide may have enlarged either budget already. Only grow a
+/// stock instruction and never lower a larger reservation.
+fn reserve_ultrawide_ui(sites: &[(usize, u8, u32); 2], base: usize, t: crate::mods::UltrawideTarget) -> bool {
+    let (w, h) = t.output;
+    let Some(required) = backbuffer_budget_for(w, h, Some(t.ui)) else { return false };
+    for &(rva, opcode, stock) in sites {
+        // SAFETY: the sites belong to this mapped build, the mod has settled
+        // and the title has not yet executed the allocation instructions.
+        let current = unsafe { std::ptr::read((base + rva) as *const [u8; 5]) };
+        let Some(grow) = budget_growth(current, opcode, stock, required) else { return false };
+        if grow {
+            let mut next = current;
+            next[1..].copy_from_slice(&required.to_le_bytes());
+            // SAFETY: verified stock instruction, as in patch_backbuffer_budget.
+            if unsafe { larp_loader::patch(base + rva, &current, &next) }.is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn budget_growth([op, a, b, c, d]: [u8; 5], opcode: u8, stock: u32, required: u32) -> Option<bool> {
+    let size = u32::from_le_bytes([a, b, c, d]);
+    (op == opcode && (size == stock || size >= required)).then_some(size < required)
 }
 
 /// The back-buffer block's budget patched for a `w` x `h` output, once a run.
@@ -1144,35 +1185,50 @@ static PHASE_INVOKE: AtomicUsize = AtomicUsize::new(0);
 static PHASE_ID: AtomicUsize = AtomicUsize::new(0);
 static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
 
-/// In place of the title's call of a render phase: the same call, with the
-/// phase named to the layer for as long as it records
-/// (`larp_hle::cardzones::title_records`), and a zone on this thread.
+/// Both serial and parallel recording go through here. Raise priority only
+/// for the call itself when requested, leaving deferred replay workers alone.
 extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
+    let record = || larp_hle::modules::placement::with_recording_priority(|| original(phase));
+    if !larp_tracy::ON {
+        return record();
+    }
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
-    let result = original(phase);
+    let result = record();
     larp_hle::cardzones::title_records(before);
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// Install the phase hook for profiling or opt-in recording priority.
+/// Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    let priority = larp_hle::modules::placement::recording_priority_enabled();
+    if !larp_tracy::ON && !priority {
         return;
     }
-    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
-        tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
+        tracing::warn!(priority, "hook: no render phase hook for this build");
         return;
     };
+    if larp_tracy::ON {
+        name_phases(phases);
+    }
+    let f = phases.invoke;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
+        Ok(()) => tracing::info!(priority, "hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
+        Err(e) => tracing::warn!(priority, "hook: frame_render_phase_invoke at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
+/// Group profiler zones by the title's render phase.
+fn name_phases(phases: larp_game::hooks::RenderPhases) {
     PHASE_ID.store(phases.id, Ordering::Relaxed);
     let _ = PHASE_NAMES.set(
         (0..256u32)
@@ -1186,13 +1242,6 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
             })
             .collect(),
     );
-    let f = phases.invoke;
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`, and no title code runs yet.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
-        Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
-    }
 }
 
 /// `frame_render_phases_create` as it was.
@@ -1205,9 +1254,11 @@ static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
-    let result = original();
-    larp_hle::modules::d3d12x::wait_until_all_made();
-    result
+    larp_gpu::pipeline::with_render_phase_preloads(|| {
+        let result = original();
+        larp_hle::modules::d3d12x::wait_until_all_made();
+        result
+    })
 }
 
 /// Detours the routine that builds the title's render phases in the image
@@ -1241,8 +1292,14 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::ticks::entered();
     larp_hle::reflex::tick_begin();
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::ticks::calling();
     let result = original(state);
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::ticks::returned();
     larp_hle::reflex::tick_end();
     result
 }
@@ -1288,6 +1345,10 @@ pub fn reflex(blake3_hex: &str, base: usize) {
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, replacement, original) } {
             Ok(()) => {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
+                #[cfg(feature = "diagnostics")]
+                if std::ptr::eq(original, &INGAME_TICK) {
+                    larp_gpu::ticks::configure();
+                }
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     larp_hle::dlss::render_thread_hooked();
                 }
@@ -3039,6 +3100,15 @@ mod backbuffer_budget_tests {
         assert_eq!(budget_now(None, false), None);
         assert_eq!(budget_now(Some((1920, 1080)), true), None);
         assert_eq!(budget_now(Some((3840, 2160)), true), None);
+    }
+
+    #[test]
+    fn ultrawide_keeps_larger_pools_and_only_grows_recognised_stock_sites() {
+        let growth = |op, mib: u8| super::budget_growth([op, 0, 0, 0, mib / 16], 0xb9, 64 << 20, 108 << 20);
+        assert_eq!(growth(0xb9, 64), Some(true));
+        assert_eq!(growth(0xb9, 128), Some(false));
+        assert_eq!(growth(0xb9, 80), None);
+        assert_eq!(growth(0xb8, 128), None);
     }
 
     #[test]
