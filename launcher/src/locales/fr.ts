@@ -2,6 +2,7 @@
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
   "Automatic controller layout": "Configuration automatique de la manette",
+  "Nintendo Switch": "Nintendo Switch",
   "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "Adapte les touches du clavier à pied à la configuration de la manette dans le jeu. Désactivez cette option pour utiliser directement vos raccourcis.",
   "Bindings changed on disk. Your edit was not saved. Reload and try again.": "Les commandes ont été modifiées sur le disque. Votre modification n’a pas été enregistrée. Rechargez les commandes et réessayez.",
   "Aircraft Pitch Forward": "Piquer",
