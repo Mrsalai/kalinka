@@ -454,6 +454,13 @@ fn buttons_from(mut pressed: impl FnMut(c_int) -> bool) -> u32 {
         .fold(0, |all, (_, bit)| all | bit)
 }
 
+fn triton_buttons_from(mut pressed: impl FnMut(c_int) -> bool) -> u32 {
+    TRITON_BUTTONS
+        .iter()
+        .filter(|&&(button, _)| pressed(button))
+        .fold(0, |all, (_, bit)| all | bit)
+}
+
 impl Raw {
     fn read(api: &Api, gamepad: Gamepad) -> Raw {
         // SAFETY: an open gamepad and SDL's button, axis, touchpad and sensor APIs.
@@ -495,9 +502,7 @@ impl Raw {
             let joystick = (api.get_gamepad_joystick)(gamepad);
             let mut buttons = buttons_from(|button| (api.get_gamepad_button)(gamepad, button));
             if !joystick.is_null() {
-                buttons |= TRITON_BUTTONS.iter()
-                    .filter(|&&(button, _)| (api.get_joystick_button)(joystick, button))
-                    .fold(0, |all, (_, bit)| all | bit);
+                buttons |= triton_buttons_from(|button| (api.get_joystick_button)(joystick, button));
             }
             Raw {
                 buttons,
@@ -833,17 +838,15 @@ mod tests {
     #[test]
     fn touchpad_click_and_back_both_map_to_view() {
         const SDL_GAMEPAD_BUTTON_BACK: c_int = 4;
-        const SDL_GAMEPAD_BUTTON_TOUCHPAD: c_int = 20;
+        const TRITON_RIGHT_TOUCHPAD_CLICK: c_int = 16;
+        const TRITON_LEFT_TOUCHPAD_CLICK: c_int = 17;
 
-        assert_eq!(buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD), VIEW);
         assert_eq!(buttons_from(|b| b == SDL_GAMEPAD_BUTTON_BACK), VIEW);
-        assert_eq!(
-            buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD || b == SDL_GAMEPAD_BUTTON_BACK),
-            VIEW
-        );
+        assert_eq!(triton_buttons_from(|b| b == TRITON_RIGHT_TOUCHPAD_CLICK), VIEW);
+        assert_eq!(triton_buttons_from(|b| b == TRITON_LEFT_TOUCHPAD_CLICK), VIEW);
 
         let raw = Raw {
-            buttons: buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD),
+            buttons: triton_buttons_from(|b| b == TRITON_RIGHT_TOUCHPAD_CLICK),
             axes: [0; AXES],
             trackpads: [[0.5, 0.5, 0.0]; 2],
             gyro: [0.0; 3],
@@ -862,6 +865,8 @@ mod tests {
             axes: [0; AXES],
             trackpads: [[0.5, 0.5, 0.0], [0.5, 0.5, 0.0]],
             gyro: [0.0; 3],
+            capsense: [false; 4],
+            capsense_supported: false,
         };
         let state = raw.state();
         assert_eq!((state.left_x, state.left_y), (0.0, 0.0));
