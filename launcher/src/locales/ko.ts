@@ -1323,4 +1323,15 @@ export default {
   "{0}/{1} runtimes verified": "런타임 {0}/{1} 검증됨",
   "−1 Level": "−1단계",
   "−2 Levels": "−2단계"
+,
+  "Front: touchpads · Back: four rear paddles": "전면: 터치패드 · 후면: 후면 패들 4개",
+  "Front trackpads": "전면 터치패드",
+  "Optional: use the left pad as a virtual left stick or D-pad.": "선택 사항: 왼쪽 패드를 가상 왼쪽 스틱 또는 방향 패드로 사용합니다.",
+  "Rear paddles": "후면 패들",
+  "Assign to gamepad button": "게임패드 버튼에 할당",
+  "Select a rear paddle in the diagram to configure it. The four paddles remain independently assignable.": "도표에서 후면 패들을 선택해 설정하세요. 네 개의 패들을 각각 따로 할당할 수 있습니다.",
+  "Gyroscope camera": "자이로 카메라",
+  "Use gyro movement to control the camera. Applies at next game launch.": "자이로 움직임으로 카메라를 조작합니다. 다음 게임 실행부터 적용됩니다.",
+  "Trackpad haptics": "터치패드 햅틱",
+  "Enable or disable the short tactile pulse when pressing either trackpad.": "터치패드 중 하나를 누를 때 짧은 촉각 펄스를 켜거나 끕니다.",
 } satisfies Record<string, string>
