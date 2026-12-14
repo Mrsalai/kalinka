@@ -175,8 +175,13 @@ fn dump_container(stage: &str, hash: &str, bytes: &[u8]) {
     let dir = dir.join(stage);
     let path = dir.join(format!("{hash}.bin"));
     if !path.exists() {
+        // Written aside and renamed, so a run that ends mid-write leaves no
+        // short file under the name that later runs skip.
+        let part = dir.join(format!("{hash}.part"));
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(&path, bytes);
+        if std::fs::write(&part, bytes).is_ok() {
+            let _ = std::fs::rename(&part, &path);
+        }
     }
 }
 
