@@ -198,6 +198,8 @@ grep -Fxq 'Z:\run\media\deck\External Drive\fsr' "$RECORD.paths"
 grep -Fxq 'C:\native\dlss' "$RECORD.paths"
 grep -Fxq "Z:${scratch//\//\\}\\my keys.ini" "$RECORD.paths"
 grep -Fq '/run/media/deck/External Drive/fsr' "$RECORD.env"
+LARP_FSR_PATH='/var/home/deck/fsr' bash "$run" --config
+! grep -Fq '/var/home/deck/fsr' "$RECORD.env"
 
 # Also exercise a Linux source checkout with a custom Cargo target directory.
 touch "$package/.larp-root"
