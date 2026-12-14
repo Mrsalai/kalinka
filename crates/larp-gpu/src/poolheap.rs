@@ -1040,21 +1040,32 @@ pub(crate) fn report() {
     );
 }
 
+fn parse_alias_tiled(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim) {
+        Some("0" | "off" | "false") => Some(false),
+        Some("force") => Some(true),
+        _ => None,
+    }
+}
+
 /// Whether the alias pool uses 64 KiB reserved/tiled resources (`#5693`) on
-/// supported GPUs (`LARP_ALIAS_TILED`: unset = auto on Windows NVIDIA; `0` = off;
-/// `force` / `1` = also allow on Wine NVIDIA).
+/// supported GPUs (`LARP_ALIAS_TILED`: unset or `1` = auto on Windows NVIDIA;
+/// `0` / `off` / `false` = disabled; `force` = also allow on Wine NVIDIA).
 fn alias_tiled() -> Option<bool> {
     static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("LARP_ALIAS_TILED").ok().as_deref().map(str::trim) {
-        Some("0" | "off" | "false") => {
-            tracing::info!("alias pool: tiled layout disabled (LARP_ALIAS_TILED=0); using placed heaps");
-            Some(false)
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_ALIAS_TILED").ok();
+        let mode = parse_alias_tiled(raw.as_deref());
+        match mode {
+            Some(false) => {
+                tracing::info!("alias pool: tiled layout disabled (LARP_ALIAS_TILED=0); using placed heaps");
+            }
+            Some(true) => {
+                tracing::info!("alias pool: tiled layout forced on (LARP_ALIAS_TILED=force)");
+            }
+            None => {}
         }
-        Some("1" | "force" | "on" | "true") => {
-            tracing::info!("alias pool: tiled layout forced on (LARP_ALIAS_TILED)");
-            Some(true)
-        }
-        _ => None,
+        mode
     })
 }
 
@@ -1302,6 +1313,18 @@ mod overlap_tests {
 mod tiled_layout_tests {
     // Ported from larpcity/larp#5693.
     use super::*;
+
+    #[test]
+    fn alias_tiled_flag_only_forces_wine_when_asked() {
+        assert_eq!(parse_alias_tiled(None), None);
+        assert_eq!(parse_alias_tiled(Some("1")), None);
+        assert_eq!(parse_alias_tiled(Some("on")), None);
+        assert_eq!(parse_alias_tiled(Some("true")), None);
+        assert_eq!(parse_alias_tiled(Some("0")), Some(false));
+        assert_eq!(parse_alias_tiled(Some(" off ")), Some(false));
+        assert_eq!(parse_alias_tiled(Some("false")), Some(false));
+        assert_eq!(parse_alias_tiled(Some(" force ")), Some(true));
+    }
 
     #[test]
     fn a_resources_tiles_go_to_the_heap_in_runs() {

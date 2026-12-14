@@ -316,16 +316,17 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
-/// A buffer of `size` bytes in the card's memory for a title buffer's
-/// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
-/// and below 1 GiB (the compare counts in 32 bits), and the
-/// host has what it takes (`Host::card_ready`).
+/// Parses a MiB cap from `raw`, returning bytes (`saturating_mul(1 << 20)` so
+/// huge values never wrap) or `default` when unset or invalid.
+fn parse_mb_cap(raw: Option<&str>, default: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mb| mb.saturating_mul(1 << 20))
+        .unwrap_or(default)
+}
+
 fn env_mb_cap(var: &str, default: u64, label: &str) -> u64 {
-    let val = std::env::var(var)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(|mb| mb << 20)
-        .unwrap_or(default);
+    let raw = std::env::var(var).ok();
+    let val = parse_mb_cap(raw.as_deref(), default);
     if val != default {
         tracing::info!(mb = val >> 20, "shadow: {label} VRAM cap set ({var})");
     }
@@ -337,6 +338,10 @@ fn card_most() -> u64 {
     *MOST.get_or_init(|| env_mb_cap("LARP_CARD_COPIES_MB", CARD_MOST, "card copies"))
 }
 
+/// A buffer of `size` bytes in the card's memory for a title buffer's
+/// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
+/// and below 1 GiB (the compare counts in 32 bits), and the
+/// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
     let (least, most) = (CARD_LEAST, card_most());
     if size < least || size >= 1 << 30 {
@@ -5884,12 +5889,12 @@ fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
 pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
     let (start, len) = copy.span();
     let replacement = if copy.window {
-        if MAPPED[0].load(Ordering::Relaxed) + bytes > WINDOW_MAPPED_MOST {
+        if MAPPED[0].load(Ordering::Relaxed) + bytes > window_mapped_most() {
             return false;
         }
         window_mirror(start, len, true)
     } else {
-        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > CARD_MOST {
+        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > card_most() {
             return false;
         }
         mirrored(start, len, true)
@@ -6912,5 +6917,16 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn mb_cap_override_parses_bounds_zero_and_saturates_overflow() {
+        use super::{CARD_MOST, WINDOW_MAPPED_MOST, parse_mb_cap};
+        assert_eq!(parse_mb_cap(None, CARD_MOST), CARD_MOST);
+        assert_eq!(parse_mb_cap(Some(""), CARD_MOST), CARD_MOST);
+        assert_eq!(parse_mb_cap(Some("not-a-number"), CARD_MOST), CARD_MOST);
+        assert_eq!(parse_mb_cap(Some(" 512 "), CARD_MOST), 512 << 20);
+        assert_eq!(parse_mb_cap(Some("0"), WINDOW_MAPPED_MOST), 0);
+        assert_eq!(parse_mb_cap(Some(&u64::MAX.to_string()), CARD_MOST), u64::MAX);
     }
 }
