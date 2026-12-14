@@ -2134,7 +2134,7 @@ pub fn prepare_recorded() -> RecordedCounts {
     LISTED_TOTAL.store(0, Ordering::Relaxed);
     QUEUED_TOTAL.store(0, Ordering::Relaxed);
     MISSING_SHADERS.store(0, Ordering::Relaxed);
-    listed(false);
+    listed(false, false, predictions());
     wait_until_all_made();
     super::save_pipeline_cache();
     let after = Counters::now();
