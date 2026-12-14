@@ -81,6 +81,7 @@ enum ControlRow {
     VehicleAutoCenter,
     NativeActions,
     AircraftBumperYaw,
+    AircraftTenkeyless,
     WheelWeaponSwitch,
     AutoPadLayout,
     PromptStyle,
@@ -98,6 +99,7 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::VehicleAutoCenter,
         ControlRow::NativeActions,
         ControlRow::AircraftBumperYaw,
+        ControlRow::AircraftTenkeyless,
         ControlRow::WheelWeaponSwitch,
         ControlRow::AutoPadLayout,
         ControlRow::PromptStyle,
@@ -389,6 +391,7 @@ fn control_choice_count(row: ControlRow) -> usize {
         | ControlRow::KeyboardDriving
         | ControlRow::NativeActions
         | ControlRow::AircraftBumperYaw
+        | ControlRow::AircraftTenkeyless
         | ControlRow::AutoPadLayout
         | ControlRow::WheelWeaponSwitch => 2,
         ControlRow::SprintMode => mnk::SprintMode::ALL.len(),
@@ -415,6 +418,7 @@ fn control_current_idx(row: ControlRow) -> usize {
         },
         ControlRow::NativeActions => usize::from(mnk::native_actions_enabled()),
         ControlRow::AircraftBumperYaw => usize::from(mnk::aircraft_bumper_yaw_enabled()),
+        ControlRow::AircraftTenkeyless => usize::from(mnk::aircraft_tenkeyless_enabled()),
         ControlRow::WheelWeaponSwitch => usize::from(mnk::wheel_weapon_switch_enabled()),
         ControlRow::AutoPadLayout => usize::from(mnk::auto_pad_layout_enabled()),
         ControlRow::PromptStyle => mnk::PromptMode::ALL
@@ -437,6 +441,7 @@ fn control_choice_text(row: ControlRow, idx: usize) -> String {
         | ControlRow::KeyboardDriving
         | ControlRow::NativeActions
         | ControlRow::AircraftBumperYaw
+        | ControlRow::AircraftTenkeyless
         | ControlRow::AutoPadLayout
         | ControlRow::WheelWeaponSwitch => {
             if idx != 0 { "on" } else { "off" }.to_owned()
@@ -515,6 +520,12 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
             let on = idx != 0;
             mnk::set_aircraft_bumper_yaw_enabled(on).map(|p| {
                 format!("AircraftBumperYaw -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
+            })
+        }
+        ControlRow::AircraftTenkeyless => {
+            let on = idx != 0;
+            mnk::set_aircraft_tenkeyless_enabled(on).map(|p| {
+                format!("AircraftTenkeyless -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
             })
         }
         ControlRow::WheelWeaponSwitch => {
@@ -834,6 +845,12 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             if mnk::aircraft_bumper_yaw_enabled() { "on" } else { "off" }.to_owned(),
             "now",
             "Pilot controls: LB/RB yaw, hold X for the weapon wheel, A fire and confirm, B cancel. Requires Native PC actions.",
+        ),
+        ControlRow::AircraftTenkeyless => (
+            "Aircraft tenkeyless",
+            if mnk::aircraft_tenkeyless_enabled() { "on" } else { "off" }.to_owned(),
+            "now",
+            "While piloting, use keyboard look keys for pitch and roll (I/K and J/L by default).",
         ),
         ControlRow::WheelWeaponSwitch => (
             "Wheel weapon switch",
