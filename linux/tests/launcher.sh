@@ -43,6 +43,7 @@ printf '%s\0' "$@" > "$RECORD"
 printf '%s\n' "$PWD" "$WINEDLLOVERRIDES" "$LARP_DATA_DIR" "$LARP_CACHE_DIR" \
     "$LARP_SHADER_REPLACE" "${PRESSURE_VESSEL_FILESYSTEMS_RW:-}" "${PROTONPATH:-}" "$WINEPREFIX" > "$RECORD.env"
 printf '%s\n' "${LARP_FSR_PATH:-}" "${LARP_DLSS_PATH:-}" "${LARP_MNK_BINDINGS:-}" > "$RECORD.paths"
+printf '%s\n' "${LARP_LOG_FILE:-}" > "$RECORD.log-path"
 exit "${STATUS:-0}"
 STUB
 cp "$scratch/bin/umu-run" "$scratch/bin/wine"
@@ -51,7 +52,7 @@ export HOME="$scratch/home" PATH="$scratch/bin:/usr/bin:/bin" RECORD="$scratch/a
 export PROTONPATH="$scratch/Proton" VODKA_RUNNER=proton WINEPREFIX="$scratch/prefix"
 export LARP_LINUX_DATA="$scratch/saves" LARP_LINUX_CACHE="$scratch/cache"
 export WINEDLLOVERRIDES='test=n' PRESSURE_VESSEL_FILESYSTEMS_RW='/existing'
-unset CARGO_TARGET_DIR WINE LARP_GAME_EXE
+unset CARGO_TARGET_DIR WINE LARP_GAME_EXE LARP_LOG_FILE
 cd -- "$scratch"
 
 reject() {
@@ -190,6 +191,21 @@ bash "$run" --prepare full "$literal"
 check_prepare "$package" "$literal" full
 [[ ! -e $scratch/injected && ! -e $LARP_LINUX_DATA/injected ]]
 
+# Proton can lose stderr. Keep the host path visible and pass a Windows path to the CLI.
+bash "$run" --config 2> "$scratch/notice"
+grep -Fq "$LARP_LINUX_CACHE/last-run.log" "$scratch/notice"
+grep -Fxq "Z:${LARP_LINUX_CACHE//\//\\}\\last-run.log" "$RECORD.log-path"
+bash "$run" --print-env --config > "$scratch/preview"
+grep -Fxq "LARP_LOG_FILE=$(< "$RECORD.log-path")" "$scratch/preview"
+LARP_LOG_FILE= bash "$run" --config 2> "$scratch/notice"
+grep -Fxq '' "$RECORD.log-path"
+[[ $(< "$scratch/notice") != *last-run.log* ]]
+LARP_LOG_FILE='/run/media/deck/My Logs/session.log' bash "$run" --config
+grep -Fxq 'Z:\run\media\deck\My Logs\session.log' "$RECORD.log-path"
+grep -Fq '/run/media/deck/My Logs' "$RECORD.env"
+LARP_LOG_FILE='C:\logs\session.log' bash "$run" --config
+grep -Fxq 'C:\logs\session.log' "$RECORD.log-path"
+
 # Absolute Linux overrides pass through the same Z: mapping as the game.
 # The paths need not exist for --print-env. No access to /run/media is needed.
 LARP_FSR_PATH='/run/media/deck/External Drive/fsr' LARP_DLSS_PATH='C:\native\dlss' \
@@ -228,6 +244,7 @@ fake_pe 'Wine builtin DLL' '\x64\x86' > "$bin/d3d12.dll"
 reject 'Missing native d3d12.dll' bash "$setup"
 for dll in d3d12 d3d12core dxgi; do fake_pe '' '\x64\x86' > "$bin/$dll.dll"; done
 bash "$run" --config
+grep -Fxq '' "$RECORD.log-path"
 grep -Fxq 'test=n;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n' "$RECORD.env"
 bash "$run" "$game"
 cp "$RECORD.env" "$scratch/wine-play.env"

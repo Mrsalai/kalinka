@@ -66,6 +66,20 @@ pub fn init() {
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+    // Proton may not forward stderr. Keep the same filters for both outputs.
+    let file_layer = std::env::var_os("LARP_LOG_FILE")
+        .filter(|path| !path.is_empty())
+        .and_then(|path| match std::fs::File::create(&path) {
+            Ok(file) => Some(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(std::sync::Mutex::new(file)),
+            ),
+            Err(error) => {
+                eprintln!("logging: cannot open {path:?}: {error}, continuing with stderr");
+                None
+            }
+        });
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
@@ -74,5 +88,6 @@ pub fn init() {
                 .with_target(true)
                 .with_writer(std::io::stderr),
         )
+        .with(file_layer)
         .try_init();
 }
