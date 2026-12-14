@@ -1362,5 +1362,9 @@ export default {
   "Gyroscope camera": "陀螺儀攝影機控制",
   "Use gyro movement to control the camera. Applies at next game launch.": "使用陀螺儀動作控制鏡頭。下次啟動遊戲時生效。",
   "Trackpad haptics": "觸控板觸覺回饋",
-  "Enable or disable the short tactile pulse when pressing either trackpad.": "啟用或停用按下任一觸控板時的短促觸覺脈衝。",
+  "Enable or disable the short tactile pulse when pressing either trackpad.": "啟用或停用按下任一觸控板時的短促觸覺脈衝。",,
+  "Gyro activation": "陀螺儀啟用方式",
+  "Always active": "一律啟用",
+  "Only while touching": "僅觸摸時啟用",
+  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "觸摸模式下，觸摸任一觸控板或右搖桿時，陀螺儀才會控制鏡頭。",
 } satisfies Record<string, string>
