@@ -83,7 +83,7 @@ const _: () = assert!(std::mem::offset_of!(Movie, open_flags) == 0x20);
 const WILL_LOOP: u32 = 0x80;
 
 /// The wrapped exports, in the order of [`WRAPPERS`].
-const NAMES: [&str; 9] = [
+const NAMES: [&str; 11] = [
     "BinkClose",
     "BinkWait",
     "BinkShouldSkip",
@@ -93,12 +93,18 @@ const NAMES: [&str; 9] = [
     "BinkDoFrameAsyncWait",
     "BinkNextFrame",
     "BinkGoto",
+    "BinkPause",
+    "BinkSetVolume",
 ];
 const CLOSE: usize = 0;
+/// `BinkPause(movie, pause)`.
+const PAUSE: usize = 9;
+/// `BinkSetVolume(movie, track, volume)`.
+const SET_VOLUME: usize = 10;
 
 type Export = extern "system" fn(*mut Movie, usize, usize, usize) -> usize;
 
-const WRAPPERS: [Export; 9] = [
+const WRAPPERS: [Export; 11] = [
     close,
     wait,
     should_skip,
@@ -108,10 +114,15 @@ const WRAPPERS: [Export; 9] = [
     do_frame_async_wait,
     next_frame,
     goto,
+    pause,
+    set_volume,
 ];
 
 /// The DLL's own address of each wrapped export (0 until bound).
-static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
+static ORIGINALS: [AtomicUsize; 11] = [const { AtomicUsize::new(0) }; 11];
+/// The sound tracks whose volume the title set on a movie not yet looked at:
+/// muted if the movie turns out to be skipped.
+static VOLUMES: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
 /// The [`Mode`] the wrappers were bound with.
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 /// Open movies seen so far, and whether each is skipped ([`PLAY`], [`FIRST`], [`SKIP`]).
@@ -172,8 +183,40 @@ fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
     original(movie, a, b, c)
 }
 
+/// Calls the DLL's own export `i` if the title imports it (bound), else nothing.
+fn forward_if_bound(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) {
+    if ORIGINALS[i].load(Ordering::Acquire) != 0 {
+        forward(i, movie, a, b, c);
+    }
+}
+
 fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, u8>>> {
     MOVIES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn volumes() -> std::sync::MutexGuard<'static, Option<HashMap<usize, Vec<usize>>>> {
+    VOLUMES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The state of a movie already looked at.
+fn state_of(movie: *mut Movie) -> Option<u8> {
+    movies().as_ref().and_then(|m| m.get(&(movie as usize)).copied())
+}
+
+/// Silences a skipped movie: the intro's first decoded frame starts
+/// its sound, which would otherwise go on under the menu. Track 0 and every
+/// track the title set a volume on.
+fn mute(movie: *mut Movie) {
+    let mut tracks = volumes()
+        .as_mut()
+        .and_then(|v| v.remove(&(movie as usize)))
+        .unwrap_or_default();
+    if !tracks.contains(&0) {
+        tracks.push(0);
+    }
+    for track in tracks {
+        forward_if_bound(SET_VOLUME, movie, track, 0, 0);
+    }
 }
 
 /// Whether `movie` is skipped, deciding it the first time; a skipped movie
@@ -182,9 +225,11 @@ fn skipped(movie: *mut Movie) -> bool {
     if movie.is_null() {
         return false;
     }
-    let mut movies = movies();
-    let movies = movies.get_or_insert_with(HashMap::new);
+    let mut decided = false;
+    let mut guard = movies();
+    let movies = guard.get_or_insert_with(HashMap::new);
     let skip = *movies.entry(movie as usize).or_insert_with(|| {
+        decided = true;
         // SAFETY: the title passes the handle the DLL opened; it points at
         // the movie structure, which starts with `Movie`.
         let m = unsafe { &*movie };
@@ -212,6 +257,14 @@ fn skipped(movie: *mut Movie) -> bool {
         );
         state
     });
+    drop(guard);
+    if decided && skip != PLAY {
+        mute(movie);
+    } else if decided {
+        if let Some(v) = volumes().as_mut() {
+            v.remove(&(movie as usize));
+        }
+    }
     let skip = skip == SKIP;
     if skip {
         // SAFETY: as above; the title reads these fields, the DLL does not
@@ -227,11 +280,20 @@ fn skipped(movie: *mut Movie) -> bool {
 
 /// The intro's first frame is decoded: from now on it is skipped.
 fn decoded(movie: *mut Movie) {
-    let mut movies = movies();
-    if let Some(state) = movies.as_mut().and_then(|m| m.get_mut(&(movie as usize))) {
-        if *state == FIRST {
-            *state = SKIP;
+    let mut ended = false;
+    {
+        let mut movies = movies();
+        if let Some(state) = movies.as_mut().and_then(|m| m.get_mut(&(movie as usize))) {
+            if *state == FIRST {
+                *state = SKIP;
+                ended = true;
+            }
         }
+    }
+    if ended {
+        // Its sound stops with it: paused and kept muted.
+        forward_if_bound(PAUSE, movie, 1, 0, 0);
+        mute(movie);
     }
 }
 
@@ -239,7 +301,29 @@ extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usi
     if let Some(movies) = movies().as_mut() {
         movies.remove(&(movie as usize));
     }
+    if let Some(v) = volumes().as_mut() {
+        v.remove(&(movie as usize));
+    }
     forward(CLOSE, movie, a, b, c)
+}
+
+/// The title's volume for a skipped movie is 0; for one not yet
+/// looked at, the track is remembered so it can be muted then.
+extern "system" fn set_volume(movie: *mut Movie, track: usize, volume: usize, c: usize) -> usize {
+    match state_of(movie) {
+        Some(PLAY) => forward(SET_VOLUME, movie, track, volume, c),
+        Some(_) => forward(SET_VOLUME, movie, track, 0, c),
+        None => {
+            if !movie.is_null() {
+                let mut v = volumes();
+                let tracks = v.get_or_insert_with(HashMap::new).entry(movie as usize).or_default();
+                if !tracks.contains(&track) {
+                    tracks.push(track);
+                }
+            }
+            forward(SET_VOLUME, movie, track, volume, c)
+        }
+    }
 }
 
 /// Generates the wrapper of export `$i` (in [`NAMES`]): it answers
@@ -285,6 +369,8 @@ extern "system" fn do_frame_async_wait(movie: *mut Movie, a: usize, b: usize, c:
     r
 }
 wrapper!(goto, 8, 0);
+// A skipped movie stays paused: reported paused, not unpaused.
+wrapper!(pause, 9, 1);
 
 /// Resolves through `inner`, binding the title's Bink exports to the
 /// wrappers above when `LARP_SKIP_BINK` asks for it.
@@ -338,6 +424,20 @@ mod tests {
         // SAFETY: the test's own movie.
         unsafe { (*movie).frame_num += 1 };
         0
+    }
+    static VOLUME: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static MUTED: AtomicUsize = AtomicUsize::new(0);
+    static PAUSED: AtomicUsize = AtomicUsize::new(0);
+    extern "system" fn dll_volume(_: *mut Movie, track: usize, volume: usize, _: usize) -> usize {
+        VOLUME.store(volume, Ordering::Relaxed);
+        if track == 5 && volume == 0 {
+            MUTED.fetch_add(1, Ordering::Relaxed);
+        }
+        0
+    }
+    extern "system" fn dll_pause(_: *mut Movie, pause: usize, _: usize, _: usize) -> usize {
+        PAUSED.store(pause, Ordering::Relaxed);
+        pause
     }
     extern "system" fn dll_close(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
         CLOSED.fetch_add(1, Ordering::Relaxed);
@@ -422,6 +522,8 @@ mod tests {
         // frames; not another movie, nor a later one like the intro.
         bind(Mode::Intro, dll, "BinkWait", dll_wait);
         let frame = bind(Mode::Intro, dll, "BinkDoFrame", dll_wait);
+        let volume = bind(Mode::Intro, dll, "BinkSetVolume", dll_volume);
+        let pause = bind(Mode::Intro, dll, "BinkPause", dll_pause);
         let intro = || {
             let mut m = movie(450, 0);
             (m.width, m.height) = (3840, 2160);
@@ -433,12 +535,24 @@ mod tests {
         let again_ptr: *mut Movie = &mut *again;
         let mut logo = movie(450, 0);
         let logo_ptr: *mut Movie = &mut *logo;
-        // Its first frame is decoded (no green flash), then it is skipped.
+        // A volume set before it is looked at goes through as it is.
+        volume(first_ptr, 5, 32768, 0);
+        assert_eq!(VOLUME.load(Ordering::Relaxed), 32768);
+        // Its first frame is decoded (no green flash), then it is skipped;
+        // its sound is muted from the start and paused when it ends.
         assert_eq!(wait(first_ptr, 0, 0, 0), 7);
         assert_eq!(first.frame_num, 1);
+        assert_eq!(MUTED.load(Ordering::Relaxed), 1);
+        assert_eq!(PAUSED.load(Ordering::Relaxed), 0);
         assert_eq!(frame(first_ptr, 0, 0, 0), 7);
+        assert_eq!(PAUSED.load(Ordering::Relaxed), 1);
         assert_eq!(wait(first_ptr, 0, 0, 0), 0);
         assert_eq!(first.frame_num, 450);
+        // The title's own volume and unpausing do not bring it back.
+        volume(first_ptr, 5, 32768, 0);
+        assert_eq!(VOLUME.load(Ordering::Relaxed), 0);
+        assert_eq!(pause(first_ptr, 0, 0, 0), 1);
+        assert_eq!(PAUSED.load(Ordering::Relaxed), 1);
         assert_eq!(wait(again_ptr, 0, 0, 0), 7);
         assert_eq!(wait(logo_ptr, 0, 0, 0), 7);
         for m in [first_ptr, again_ptr, logo_ptr] {
