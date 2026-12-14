@@ -3140,6 +3140,13 @@ mod tests {
         cfg.launch.prepare_mode = "balanced".into();
         let check = |cfg: &Config, keys: &[&str]| {
             let prep = prepare_command_for_adapter(cfg, root, Kind::Shaders, None).unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                let args: Vec<_> = prep.get_args().collect();
+                assert_eq!(args.len(), 1);
+                assert!(args[0].to_string_lossy().ends_with("run.sh"));
+            }
+            #[cfg(not(target_os = "linux"))]
             assert!(prep.get_args().next().is_none());
             assert!(child_env(&prep, "LARP_MNK_BINDINGS").is_none());
             assert!(!root.join(MFG_UI_INI).exists());
