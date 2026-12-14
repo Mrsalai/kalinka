@@ -4688,7 +4688,7 @@ function wireEvents(): void {
         return
       } else if (button.dataset.steamSide) {
         steamControllerSide = button.dataset.steamSide === 'back' ? 'back' : 'front'
-        steamSelectedControl = steamControllerSide === 'front' ? 'a' : 'left_paddle_1'
+        steamSelectedControl = steamControllerSide === 'front' ? 'left_trackpad_click' : 'left_paddle_1'
         drawSettingsTabContent()
         return
       } else if (button.dataset.kbCancel) {
