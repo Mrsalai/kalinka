@@ -2,7 +2,7 @@
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
   "Aircraft Bumper Yaw": "항공기 범퍼 요 조작",
-  "Use LB/RB for yaw while piloting with an Xbox-compatible pad. Hold A first for normal bumper actions. Requires Native PC Actions.": "Xbox 호환 패드로 조종할 때 LB/RB로 기수를 돌립니다. 기존 범퍼 동작을 쓰려면 A를 먼저 누른 채 범퍼를 누르세요. 네이티브 PC 동작이 필요합니다.",
+  "Xbox-compatible pads while piloting. LB/RB control yaw. Hold X to open the weapon wheel. A fires and confirms. B cancels. Requires Native PC Actions.": "Xbox 호환 패드로 조종할 때 LB/RB로 기수를 좌우로 돌립니다. X를 길게 누르면 무기 선택창이 열립니다. A는 발사와 수락, B는 취소입니다. 네이티브 PC 동작이 필요합니다.",
   "Aircraft Roll Left": "항공기 왼쪽 롤",
   "Aircraft Roll Right": "항공기 오른쪽 롤",
   "Aircraft Fire Override": "항공기 발사 별도 지정",

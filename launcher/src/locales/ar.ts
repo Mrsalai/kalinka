@@ -1,6 +1,6 @@
 export default {
   "Aircraft Bumper Yaw": "انعراج الطائرة بأزرار الكتف",
-  "Use LB/RB for yaw while piloting with an Xbox-compatible pad. Hold A first for normal bumper actions. Requires Native PC Actions.": "استخدم LB وRB للانعراج أثناء قيادة الطائرة بوحدة تحكم متوافقة مع Xbox. اضغط مطولًا على A أولًا لاستخدام وظائف أزرار الكتف العادية. يتطلب تفعيل إجراءات الحاسوب الأصلية.",
+  "Xbox-compatible pads while piloting. LB/RB control yaw. Hold X to open the weapon wheel. A fires and confirms. B cancels. Requires Native PC Actions.": "أثناء قيادة الطائرة بوحدة تحكم متوافقة مع Xbox، يتحكم LB/RB في الانعراج. اضغط مطولاً على X لفتح عجلة الأسلحة. يطلق A النار ويؤكد، ويلغي B. يتطلب إجراءات الحاسوب الأصلية.",
   "Aircraft Roll Left": "إمالة الطائرة يسارًا",
   "Aircraft Roll Right": "إمالة الطائرة يمينًا",
   "Aircraft Fire Override": "إطلاق مستقل للطائرة",

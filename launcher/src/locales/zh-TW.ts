@@ -2,7 +2,7 @@
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
   "Aircraft Bumper Yaw": "肩鍵控制飛行器偏航",
-  "Use LB/RB for yaw while piloting with an Xbox-compatible pad. Hold A first for normal bumper actions. Requires Native PC Actions.": "使用相容 Xbox 的控制器駕駛飛行器時，按 LB/RB 控制偏航。先按住 A 再按肩鍵可使用原有功能。需要啟用原生 PC 動作。",
+  "Xbox-compatible pads while piloting. LB/RB control yaw. Hold X to open the weapon wheel. A fires and confirms. B cancels. Requires Native PC Actions.": "使用相容 Xbox 的控制器駕駛飛行器時，LB/RB 控制偏航。按住 X 開啟武器輪盤。A 開火並確認，B 取消。需要啟用原生 PC 動作。",
   "Aircraft Roll Left": "飛行器向左滾轉",
   "Aircraft Roll Right": "飛行器向右滾轉",
   "Aircraft Fire Override": "飛行器獨立開火",

@@ -1,6 +1,6 @@
 export default {
   "Aircraft Bumper Yaw": "Odchylenie samolotu przyciskami LB i RB",
-  "Use LB/RB for yaw while piloting with an Xbox-compatible pad. Hold A first for normal bumper actions. Requires Native PC Actions.": "Podczas pilotowania używaj LB/RB do odchylania na kontrolerze zgodnym z Xbox. Przytrzymaj najpierw A, aby użyć zwykłych funkcji tych przycisków. Wymaga natywnych akcji PC.",
+  "Xbox-compatible pads while piloting. LB/RB control yaw. Hold X to open the weapon wheel. A fires and confirms. B cancels. Requires Native PC Actions.": "Podczas pilotowania padem zgodnym z Xbox przyciski LB/RB sterują odchyleniem. Przytrzymaj X, aby otworzyć koło broni. A strzela i zatwierdza. B anuluje. Wymaga natywnych akcji PC.",
   "Aircraft Roll Left": "Przechylenie w lewo",
   "Aircraft Roll Right": "Przechylenie w prawo",
   "Aircraft Fire Override": "Osobny ostrzał w powietrzu",

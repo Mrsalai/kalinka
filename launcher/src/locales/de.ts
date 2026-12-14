@@ -1,6 +1,6 @@
 export default {
   "Aircraft Bumper Yaw": "Gieren mit Schultertasten",
-  "Use LB/RB for yaw while piloting with an Xbox-compatible pad. Hold A first for normal bumper actions. Requires Native PC Actions.": "Beim Steuern mit einem Xbox-kompatiblen Controller mit LB/RB gieren. Für normale Schulterfunktionen zuerst A gedrückt halten. Erfordert native PC-Aktionen.",
+  "Xbox-compatible pads while piloting. LB/RB control yaw. Hold X to open the weapon wheel. A fires and confirms. B cancels. Requires Native PC Actions.": "Beim Fliegen mit einem Xbox-kompatiblen Controller steuern LB/RB das Gieren. X gedrückt halten, um das Waffenrad zu öffnen. A feuert und bestätigt. B bricht ab. Erfordert native PC-Aktionen.",
   "Aircraft Roll Left": "Flugzeug nach links rollen",
   "Aircraft Roll Right": "Flugzeug nach rechts rollen",
   "Aircraft Fire Override": "Separate Flugzeug-Feuertaste",

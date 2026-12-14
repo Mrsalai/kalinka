@@ -1,6 +1,6 @@
 export default {
   "Aircraft Bumper Yaw": "Guinada com os botões superiores",
-  "Use LB/RB for yaw while piloting with an Xbox-compatible pad. Hold A first for normal bumper actions. Requires Native PC Actions.": "Use LB/RB para guinar ao pilotar com um controle compatível com Xbox. Segure A primeiro para acessar as funções normais desses botões. Requer ações nativas de PC.",
+  "Xbox-compatible pads while piloting. LB/RB control yaw. Hold X to open the weapon wheel. A fires and confirms. B cancels. Requires Native PC Actions.": "Ao pilotar com um controle compatível com Xbox, use LB/RB para guinar. Segure X para abrir a roda de armas. A dispara e confirma. B cancela. Requer ações nativas de PC.",
   "Aircraft Roll Left": "Rolagem para a esquerda",
   "Aircraft Roll Right": "Rolagem para a direita",
   "Aircraft Fire Override": "Disparo aéreo separado",
