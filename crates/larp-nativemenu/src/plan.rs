@@ -241,9 +241,9 @@ mod tests {
     #[test]
     fn every_option_is_a_row_or_left_out_for_a_reason() {
         let plan = plan();
-        assert_eq!(SETTINGS.len(), 113);
+        assert_eq!(SETTINGS.len(), 115);
         assert_eq!(plan.rows.len() + plan.left_out.len(), SETTINGS.len());
-        assert_eq!(plan.rows.len(), 111);
+        assert_eq!(plan.rows.len(), 113);
         let left: Vec<(&str, LeftOut)> = plan.left_out.iter().map(|(d, w)| (d.key, *w)).collect();
         assert_eq!(
             left,
@@ -252,7 +252,7 @@ mod tests {
                 ("frame_warp", LeftOut::IniOnly),
             ]
         );
-        assert_eq!(count(&plan, |r| r.section == Section::Picture), 30);
+        assert_eq!(count(&plan, |r| r.section == Section::Picture), 32);
         // The options that take effect at the next start are rows, as in F10.
         for key in [
             "hdr",
@@ -284,7 +284,7 @@ mod tests {
             .filter(|r| r.widget == Widget::Stepper)
             .map(Row::entries)
             .sum();
-        assert_eq!(3 + 2 * plan.rows.len() + entries, 483);
+        assert_eq!(3 + 2 * plan.rows.len() + entries, 491);
     }
 
     #[test]
@@ -296,9 +296,11 @@ mod tests {
             .filter(|r| r.widget == Widget::Toggle)
             .map(|r| r.def.key)
             .collect();
-        assert_eq!(toggles.len(), 22);
+        assert_eq!(toggles.len(), 23);
         for key in [
             "ray_reconstruction",
+            // 0.7.2's.
+            "neural_rendering",
             "first_person",
             "motion_blur",
             "async_compute_enabled",
@@ -397,7 +399,7 @@ mod tests {
                 step: 25.0
             }
         );
-        assert_eq!(count(&plan, |r| r.widget == Widget::Stepper), 111 - 22 - 38);
+        assert_eq!(count(&plan, |r| r.widget == Widget::Stepper), 113 - 23 - 38);
         // Not switches although two-valued: their words are not off and on.
         assert_eq!(widget("display_mode"), Widget::Stepper);
         // Words, fractions as text, or fewer than four: steppers.
