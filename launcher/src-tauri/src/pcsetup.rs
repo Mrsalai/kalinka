@@ -1200,11 +1200,16 @@ mod tests {
         header[..2].copy_from_slice(b"MZ");
         fs::write(exe, header).unwrap();
         assert_eq!(check_game_files(temp.path()).status, Status::Ok);
+        let dll = temp.path().join("XboxBvhBuilder.dll");
+        fs::remove_file(&dll).unwrap();
+        let missing = check_game_files(temp.path());
+        assert_eq!(missing.status, Status::Bad);
+        assert!(missing.detail.contains("XboxBvhBuilder.dll"));
+        fs::write(dll, b"fixture").unwrap();
         fs::remove_file(temp.path().join(GAME_FILES[0].0)).unwrap();
         let missing = check_game_files(temp.path());
         assert_eq!(missing.status, Status::Bad);
         assert!(missing.detail.contains(GAME_FILES[0].1));
-        assert!(GAME_FILES.iter().any(|(path, _)| *path == "XboxBvhBuilder.dll"));
     }
 
     #[test]

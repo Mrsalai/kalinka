@@ -100,7 +100,9 @@ pub fn run(
     println!("console        {}", larp_hle::console::current().name());
     larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let host = HostPolicy::default();
-    let names = image.info().imports.iter().map(|m| m.dll.as_str());
+    // The same two lists the loader walks.
+    let info = image.info();
+    let names = info.imports.iter().chain(&info.delay_imports).map(|m| m.dll.as_str());
     for dll in missing_title_dlls(names, title_dir, &|dll| title_dll(&host, dll)) {
         println!(
             "missing dll    {dll} is not in {}: copy your game dump again",
