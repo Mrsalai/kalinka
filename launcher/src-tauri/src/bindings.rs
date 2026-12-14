@@ -754,7 +754,9 @@ pub fn format_ini(b: &Bindings) -> String {
     out.push_str(&format!("KeyboardDriving = {}\n", u8::from(b.keyboard_driving)));
     out.push_str(&format!("VehicleAutoCenter = {}\n", b.vehicle_auto_center));
     out.push_str(&format!("NativeActions = {}\n", u8::from(b.native_actions)));
-    out.push_str(&format!("AircraftBumperYaw = {}\n", u8::from(b.aircraft_bumper_yaw)));
+    if b.aircraft_bumper_yaw {
+        out.push_str("AircraftBumperYaw = 1\n");
+    }
     out.push_str(&format!("AutoPadLayout = {}\n", u8::from(b.auto_pad_layout)));
     out.push_str(&format!("WheelWeaponSwitch = {}\n", u8::from(b.wheel_weapon_switch)));
 
@@ -1090,8 +1092,12 @@ mod tests {
         assert!(!load(&path).unwrap().bindings.unwrap().aircraft_bumper_yaw);
         fs::write(&path, "MoveLeft = A\nAircraftYawLeft = Q\n").unwrap();
         let BindingsPayload { source, bindings, .. } = load(&path).unwrap();
-        let mut b = bindings.unwrap();
+        let b = bindings.unwrap();
         assert!(!b.aircraft_bumper_yaw);
+        edit(&path, &source, Some(b)).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("AircraftBumperYaw"));
+        let BindingsPayload { source, bindings, .. } = load(&path).unwrap();
+        let mut b = bindings.unwrap();
         b.aircraft_bumper_yaw = true;
         let payload = serde_json::to_value(&b).unwrap();
         assert_eq!(payload["aircraftBumperYaw"], true);
@@ -1101,6 +1107,12 @@ mod tests {
         assert!(reloaded.aircraft_bumper_yaw);
         assert_eq!(reloaded.keys["AircraftYawLeft"], ["Q"]);
         assert_eq!(reloaded.keys["MoveLeft"], ["A"]);
+        assert!(fs::read_to_string(&path).unwrap().contains("AircraftBumperYaw = 1\n"));
+        let BindingsPayload { source, bindings, .. } = load(&path).unwrap();
+        let mut b = bindings.unwrap();
+        b.aircraft_bumper_yaw = false;
+        edit(&path, &source, Some(b)).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("AircraftBumperYaw"));
         assert!(!reset(&path).unwrap().bindings.unwrap().aircraft_bumper_yaw);
         assert!(!load(&path).unwrap().bindings.unwrap().aircraft_bumper_yaw);
     }
