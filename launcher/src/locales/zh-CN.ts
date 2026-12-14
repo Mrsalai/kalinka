@@ -1308,4 +1308,15 @@ export default {
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0}：「电脑检查」中还有 {1} 项修复{2}尚未应用（{3}）。请在下方应用后重试。",
   "−1 Level": "降低 1 级",
   "−2 Levels": "降低 2 级"
+,
+  "Front: touchpads · Back: four rear paddles": "正面：触控板 · 背面：四个背部拨片",
+  "Front trackpads": "正面触控板",
+  "Optional: use the left pad as a virtual left stick or D-pad.": "可选：将左侧触控板用作虚拟左摇杆或方向键。",
+  "Rear paddles": "背部拨片",
+  "Assign to gamepad button": "分配到手柄按键",
+  "Select a rear paddle in the diagram to configure it. The four paddles remain independently assignable.": "在示意图中选择一个背部拨片进行设置。四个拨片均可单独分配。",
+  "Gyroscope camera": "陀螺仪摄像机控制",
+  "Use gyro movement to control the camera. Applies at next game launch.": "使用陀螺仪动作控制镜头。下次启动游戏时生效。",
+  "Trackpad haptics": "触控板触觉反馈",
+  "Enable or disable the short tactile pulse when pressing either trackpad.": "启用或禁用按下任一触控板时的短促触觉脉冲。",
 } satisfies Record<string, string>
