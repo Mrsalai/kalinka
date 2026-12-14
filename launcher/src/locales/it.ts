@@ -1118,10 +1118,10 @@ export default {
   "Gyroscope camera": "Fotocamera con giroscopio",
   "Use gyro movement to control the camera. Applies at next game launch.": "Usa il movimento del giroscopio per controllare la fotocamera. La modifica si applica al prossimo avvio del gioco.",
   "Trackpad haptics": "Feedback aptico dei trackpad",
-  "Enable or disable the short tactile pulse when pressing either trackpad.": "Attiva o disattiva il breve impulso aptico quando premi uno dei trackpad.",,
+  "Enable or disable the short tactile pulse when pressing either trackpad.": "Attiva o disattiva il breve impulso aptico quando premi uno dei trackpad.",
   "Gyro activation": "Attivazione del giroscopio",
   "Always active": "Sempre attivo",
   "Only while touching": "Solo al tocco",
-  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "In modalità tocco, il giroscopio controlla la visuale mentre tocchi uno dei trackpad o lo stick destro.",,
+  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "In modalità tocco, il giroscopio controlla la visuale mentre tocchi uno dei trackpad o lo stick destro.",
   "Right-stick touch requires SDL 3.6 or newer; trackpad touch works on all supported runtimes.": "Il rilevamento del tocco sullo stick destro richiede SDL 3.6 o successivo; il tocco dei trackpad funziona con tutte le versioni runtime supportate.",
 } satisfies Record<string, string>
