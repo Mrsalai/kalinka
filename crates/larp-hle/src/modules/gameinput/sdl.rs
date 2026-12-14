@@ -24,7 +24,7 @@
 //! windows lists.
 
 use std::collections::BTreeMap;
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, OsStr, c_char, c_int, c_void};
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -32,7 +32,21 @@ use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::Devices::HumanInterfaceDevice::{
+    HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData, HidD_GetPreparsedData, HidP_GetCaps,
+};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, WriteFile,
+};
+use windows_sys::Win32::System::IO::{
+    CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Threading::CreateEventW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
@@ -336,7 +350,7 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
-    send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
+    get_gamepad_path: c"SDL_GetGamepadPath" => unsafe extern "C" fn(Gamepad) -> *const c_char,
     num_gamepad_touchpads: c"SDL_GetNumGamepadTouchpads" => unsafe extern "C" fn(Gamepad) -> c_int,
     gamepad_touchpad_finger: c"SDL_GetGamepadTouchpadFinger" => unsafe extern "C" fn(Gamepad, c_int, c_int, *mut bool, *mut f32, *mut f32, *mut f32) -> bool,
     gamepad_has_sensor: c"SDL_GamepadHasSensor" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
@@ -547,12 +561,154 @@ fn sdl() -> Result<(Api, String), String> {
     Ok((api, what))
 }
 
+/// A second, shared HID handle used only for Steam Triton output reports.
+/// SDL 3.4.x exposes SDL_SendGamepadEffect, but its stable Steam driver rejects
+/// short haptic output reports. A shared handle lets VODKA send report 0x81
+/// without replacing SDL's controller discovery, input, or grip-rumble path.
+struct HapticOutput {
+    handle: HANDLE,
+    event: HANDLE,
+    report_len: usize,
+}
+
+const HAPTIC_WRITE_TIMEOUT_MS: u32 = 100;
+
+impl HapticOutput {
+    fn open(path: &str) -> Result<Self, u32> {
+        if path.is_empty() {
+            return Err(0);
+        }
+        let wide: Vec<u16> = OsStr::new(path).encode_wide().chain([0]).collect();
+        // SAFETY: a terminated SDL HID path; the handle is shared with SDL's HIDAPI handle.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(unsafe { GetLastError() });
+        }
+
+        let mut preparsed = std::ptr::null_mut();
+        // SAFETY: the HID handle is open and preparsed receives the device data.
+        if unsafe { HidD_GetPreparsedData(handle, &mut preparsed) } == 0 {
+            let error = unsafe { GetLastError() };
+            unsafe { CloseHandle(handle) };
+            return Err(error);
+        }
+        let mut caps = HIDP_CAPS::default();
+        // SAFETY: preparsed data was returned by HidD_GetPreparsedData.
+        let status = unsafe { HidP_GetCaps(preparsed, &mut caps) };
+        // SAFETY: release preparsed data after reading the capabilities.
+        unsafe { HidD_FreePreparsedData(preparsed) };
+        let report_len = usize::from(caps.OutputReportByteLength);
+        if status != HIDP_STATUS_SUCCESS || report_len < 8 {
+            unsafe { CloseHandle(handle) };
+            return Err(status as u32);
+        }
+
+        // Auto-reset event; the SDL owner thread is the only writer on this handle.
+        // SAFETY: no name or security attributes are required.
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if event.is_null() {
+            let error = unsafe { GetLastError() };
+            unsafe { CloseHandle(handle) };
+            return Err(error);
+        }
+        Ok(Self {
+            handle,
+            event,
+            report_len,
+        })
+    }
+
+    /// Sends one short HID output report, padded to the device's declared
+    /// output-report length as HIDAPI's Windows backend does.
+    fn send(&self, report: &[u8]) -> Result<(), u32> {
+        if report.is_empty() || report.len() > self.report_len {
+            return Err(0);
+        }
+        let mut buffer = vec![0u8; self.report_len];
+        buffer[..report.len()].copy_from_slice(report);
+
+        // SAFETY: initialize the OVERLAPPED structure before assigning its event.
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.hEvent = self.event;
+        // SAFETY: buffer and OVERLAPPED remain alive until the operation completes.
+        let started = unsafe {
+            WriteFile(
+                self.handle,
+                buffer.as_ptr(),
+                buffer.len() as u32,
+                std::ptr::null_mut(),
+                &mut overlapped,
+            )
+        };
+        if started == 0 {
+            let error = unsafe { GetLastError() };
+            if error != ERROR_IO_PENDING {
+                return Err(error);
+            }
+        }
+
+        let mut written = 0u32;
+        // SAFETY: the overlapped write was started above; buffer and OVERLAPPED remain alive.
+        if unsafe {
+            GetOverlappedResultEx(
+                self.handle,
+                &overlapped,
+                &mut written,
+                HAPTIC_WRITE_TIMEOUT_MS,
+                0,
+            )
+        } != 0
+        {
+            return if written as usize == buffer.len() {
+                Ok(())
+            } else {
+                Err(0)
+            };
+        }
+
+        let error = unsafe { GetLastError() };
+        // SAFETY: cancel and drain the outstanding operation before dropping its buffer.
+        unsafe {
+            CancelIoEx(self.handle, &overlapped);
+            GetOverlappedResult(self.handle, &overlapped, &mut written, 1);
+        }
+        Err(error)
+    }
+}
+
+impl Drop for HapticOutput {
+    fn drop(&mut self) {
+        // SAFETY: both handles are owned by this value and closed exactly once.
+        unsafe {
+            CloseHandle(self.event);
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Triton HID report 0x81: side (1 left / 2 right), 2 ms on-time,
+/// no off-time and one pulse.
+fn trackpad_haptic_pulse(side: usize) -> [u8; 8] {
+    [0x81, (side + 1) as u8, 0xD0, 0x07, 0, 0, 1, 0]
+}
+
 /// A pad SDL opened, in a slot.
 struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
     raw: Raw,
+    haptic: Option<HapticOutput>,
     /// The speeds being held, and when they were last sent.
     rumble: Option<(Motors, Instant)>,
 }
@@ -851,6 +1007,23 @@ impl Thread<'_> {
                 let _ = unsafe { (self.api.set_gamepad_sensor_enabled)(gamepad, 2, true) };
             }
             let is_playstation = is_playstation_name(&name);
+            let haptic = if is_steam_controller_name(&name) {
+                // SAFETY: the gamepad is open; SDL returns its HID device path.
+                let path = unsafe { text((self.api.get_gamepad_path)(gamepad)) };
+                match HapticOutput::open(&path) {
+                    Ok(output) => Some(output),
+                    Err(error) => {
+                        tracing::warn!(
+                            slot,
+                            error,
+                            "host pads: Steam Controller connected, but its shared HID haptic handle could not be opened"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             tracing::info!(slot, is_playstation, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
@@ -858,6 +1031,7 @@ impl Thread<'_> {
                 gamepad,
                 name,
                 raw,
+                haptic,
                 rumble: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
@@ -908,21 +1082,29 @@ impl Thread<'_> {
                 self.trackpad_pressed[slot] = [false; 2];
                 continue;
             };
+            if !pad.raw.steam_controller {
+                self.trackpad_pressed[slot] = [false; 2];
+                continue;
+            }
+            let Some(haptic) = pad.haptic.as_ref() else {
+                self.trackpad_pressed[slot] = [false; 2];
+                continue;
+            };
             for side in 0..2 {
                 let pressed = pad.raw.trackpads[side][2] >= 0.62;
                 let rising = pressed && !self.trackpad_pressed[slot][side];
                 self.trackpad_pressed[slot][side] = pressed;
-                if !rising { continue; }
-                // Valve Triton output report 0x81: side, on/off microseconds, repeats.
-                let report = [0x81, (side + 1) as u8, 0xD0, 0x07, 0, 0, 1, 0];
-                // SAFETY: this packed report matches SDL's Steam Triton HID driver.
-                let sent = unsafe {
-                    (self.api.send_gamepad_effect)(
-                        pad.gamepad, report.as_ptr().cast(), report.len() as c_int,
-                    )
-                };
-                if !sent {
-                    tracing::debug!(slot, side, "host pads: trackpad haptic pulse unavailable: {}", self.api.error());
+                if !rising {
+                    continue;
+                }
+                let report = trackpad_haptic_pulse(side);
+                if let Err(error) = haptic.send(&report) {
+                    tracing::debug!(
+                        slot,
+                        side,
+                        error,
+                        "host pads: Steam Controller trackpad haptic pulse could not be sent"
+                    );
                 }
             }
         }
@@ -1091,6 +1273,12 @@ mod tests {
         let mapped = raw.state_with(&settings);
         assert_eq!((mapped.left_x, mapped.left_y), (0.0, 0.0));
         assert!(mapped.right_x > 0.9);
+    }
+
+    #[test]
+    fn trackpad_haptic_reports_target_each_side_and_use_the_triton_pulse_format() {
+        assert_eq!(trackpad_haptic_pulse(0), [0x81, 1, 0xD0, 0x07, 0, 0, 1, 0]);
+        assert_eq!(trackpad_haptic_pulse(1), [0x81, 2, 0xD0, 0x07, 0, 0, 1, 0]);
     }
 
     #[test]
