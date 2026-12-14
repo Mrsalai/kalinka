@@ -2588,7 +2588,7 @@ function renderSteamControllerTab(): string {
           <div class="steam-field">
             <label class="setting-label" for="steam-map-select">${tx('Virtual XInput control')}</label>
             <select id="steam-map-select" class="select-native" data-steam-map="${esc(selected.id)}" ${noPath ? 'disabled' : ''}>${selectOptions}</select>
-            <p class="setting-desc">${tx('Choose which gamepad button this physical control produces. Select Unassigned to ignore it.')}</p>
+            <p class="setting-desc">${tx('Choose which gamepad button this physical control produces. Select Unassigned to ignore it. LT and RT remain analog triggers.')}</p>
           </div>
           <div class="steam-field">
             <label class="setting-label" for="steam-left-trackpad">${tx('Left trackpad')}</label>
@@ -4987,6 +4987,7 @@ function wireEvents(): void {
         event.preventDefault()
         steamSelectedControl = steamHotspot.dataset.steamControl ?? steamSelectedControl
         drawSettingsTabContent()
+        document.getElementById(`steam-control-${steamSelectedControl}`)?.focus({ preventScroll: true })
         return
       }
       if (paletteOpen) {
