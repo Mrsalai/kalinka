@@ -89,6 +89,7 @@ const ROWS: &[(&str, &str, Option<usize>, &[&str])] = &[
     ("Switch shoulder", COMBAT, None, &["INPUT_SWITCH_SHOULDER"]),
     ("Scope zoom in", COMBAT, None, &["INPUT_SNIPER_ZOOM_IN_SECONDARY"]),
     ("Scope zoom out", COMBAT, None, &["INPUT_SNIPER_ZOOM_OUT_SECONDARY"]),
+    ("Tag target  (binoculars)", COMBAT, None, &["INPUT_TAG_TARGET"]),
     ("Weapon wheel", COMBAT, None, &["LB"]),
     ("Weapon wheel tab", COMBAT, None, &["INPUT_HUD_QUICK_SELECT_NEXT_WHEEL"]),
     ("Swap items in hands", COMBAT, None, &["INPUT_ITEM_HAND_SWAP"]),
