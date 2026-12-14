@@ -2364,6 +2364,12 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
                 "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
             );
         }
+        // Which per-host-wave exchange lowering translated shaders use
+        // (`LARP_LOCAL_WAVE_BODY`): logged once so a run's log says it.
+        tracing::info!(
+            mode = ?larp_shader::emit::local_wave_mode(),
+            "shader translation: per-host-wave local exchanges (LARP_LOCAL_WAVE_BODY)"
+        );
         if amd {
             tracing::info!(
                 rdna2,
