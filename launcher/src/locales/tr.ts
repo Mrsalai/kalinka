@@ -1107,8 +1107,7 @@ export default {
   "{0}/{1} Verified": "{0}/{1} doğrulandı",
   "{0}/{1} runtimes verified": "{0}/{1} bileşen doğrulandı",
   "−1 Level": "−1 seviye",
-  "−2 Levels": "−2 seviye"
-,
+  "−2 Levels": "−2 seviye",
   "Front: touchpads · Back: four rear paddles": "Ön: dokunmatik yüzeyler · Arka: dört arka palet",
   "Front trackpads": "Ön dokunmatik yüzeyler",
   "Optional: use the left pad as a virtual left stick or D-pad.": "İsteğe bağlı: sol yüzeyi sanal sol çubuk veya yön tuş takımı olarak kullanın.",
