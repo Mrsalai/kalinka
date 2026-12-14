@@ -366,6 +366,8 @@ pub struct Group {
 }
 
 const LEVELS: Option<[u8; 4]> = Some([0, 1, 2, 3]);
+/// Ultra draws black shade on global illumination (seen on 0.7.0): stay at high.
+const NO_ULTRA: Option<[u8; 4]> = Some([0, 1, 2, 2]);
 const ON_FROM_MEDIUM: Option<[u8; 4]> = Some([0, 1, 1, 1]);
 const ON_FROM_HIGH: Option<[u8; 4]> = Some([0, 0, 1, 1]);
 const ON_AT_ULTRA: Option<[u8; 4]> = Some([0, 0, 0, 1]);
@@ -405,7 +407,7 @@ pub const GROUPS: &[Group] = &[
         preset: "preset_lighting",
         rows: &[
             ("lighting_quality", LEVELS),
-            ("global_illumination_quality", LEVELS),
+            ("global_illumination_quality", NO_ULTRA),
             ("reflection_quality", None),
             ("mirror_quality", LEVELS),
             ("ssro_sample_count", LEVELS),
