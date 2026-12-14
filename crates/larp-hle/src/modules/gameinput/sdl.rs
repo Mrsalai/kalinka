@@ -886,14 +886,19 @@ mod tests {
             capsense_supported: false,
         };
         let state = raw.state();
-        assert!(state.right_x > 0.9);
-        assert!(state.right_y > 0.9);
+        // A diagonal touch is normalized to unit length, so each component
+        // is approximately 1/sqrt(2), not independently clamped to 1.
+        assert!((0.70..0.72).contains(&state.right_x));
+        assert!((0.70..0.72).contains(&state.right_y));
     }
 
     #[test]
     fn unmapped_sdl_buttons_do_not_leak_bits() {
         // Unmapped standard buttons do not leak bits into the XInput layout.
-        assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=25)), 0);
+        // SDL's Guide button (5) is intentionally mapped to XInput MENU.
+        assert_eq!(buttons_from(|b| b == 5), MENU);
+        // Miscellaneous buttons outside the mapped XInput layout are ignored.
+        assert_eq!(buttons_from(|b| matches!(b, 15..=25)), 0);
         assert_eq!(buttons_from(|b| b == 0 || b == 6), A | MENU);
         assert_eq!(
             TRITON_BUTTONS.iter().filter(|(index, _)| matches!(*index, 12..=15)).count(),
