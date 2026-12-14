@@ -1065,5 +1065,17 @@ export default {
   "DLSS 5 (neural rendering)": "DLSS 5 (العرض العصبي)",
   "VODKA does not include DLSS 5. Install your own DLSS 5 redistributable with DLSS 5 Swapper, pointed at the folder with vodka.exe, then turn it on here.": "لا يتضمن VODKA تقنية DLSS 5. ثبّت حزمة DLSS 5 القابلة لإعادة التوزيع الخاصة بك باستخدام DLSS 5 Swapper، موجّهًا إلى المجلد الذي يحتوي على vodka.exe، ثم فعّلها هنا.",
   "Turn DLSS 5 off": "إيقاف DLSS 5",
-  "Turn DLSS 5 on": "تشغيل DLSS 5"
+  "Turn DLSS 5 on": "تشغيل DLSS 5",
+  "Lower the nose (left stick up) while piloting.": "اخفض مقدمة الطائرة (العصا اليسرى للأعلى) أثناء القيادة.",
+  "Raise the nose (left stick down) while piloting.": "ارفع مقدمة الطائرة (العصا اليسرى للأسفل) أثناء القيادة.",
+  "Aircraft Roll Left": "الطائرة: ميل لليسار",
+  "Bank left (left stick left) while piloting.": "مِل إلى اليسار (العصا اليسرى لليسار) أثناء القيادة.",
+  "Aircraft Roll Right": "الطائرة: ميل لليمين",
+  "Bank right (left stick right) while piloting.": "مِل إلى اليمين (العصا اليسرى لليمين) أثناء القيادة.",
+  "Aircraft Throttle Up": "الطائرة: زيادة الدفع",
+  "Speed up or climb while piloting.": "زِد السرعة أو اصعد أثناء القيادة.",
+  "Aircraft Throttle Down": "الطائرة: خفض الدفع",
+  "Slow down or descend while piloting.": "خفّف السرعة أو اهبط أثناء القيادة.",
+  "Aircraft Fire": "الطائرة: إطلاق النار",
+  "Fire the aircraft's weapon while piloting.": "أطلق سلاح الطائرة أثناء القيادة."
 } satisfies Record<string, string>

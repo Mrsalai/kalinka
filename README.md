@@ -138,7 +138,7 @@ Keep your current controller scheme. With the default keyboard bindings, use **S
 
 Use the top row of number keys. Release the number to keep that pressure, then release **U** or **O** to let go of the trigger. You can hold both triggers at different levels. For example, to steady engine RPM, hold **Alt + O**, tap **9** or **0** until the gauge is in range, then keep holding **Alt + O**. Existing key assignments take priority. In detected two-trigger minigames, the mouse buttons also raise pressure gradually while held and lower it on release.
 
-**Aircraft** — With keyboard driving enabled, pilots use **W/S** for throttle, **Shift/Ctrl** for pitch, **Q/E** for yaw and **G** for landing gear. Throttle follows the forward and back bindings. Choose two non-conflicting pitch keys under **Vehicles & Aircraft** to keep those keys on throttle. If either direction has no usable key, forward and back control pitch instead.
+**Aircraft** — With keyboard driving enabled, pilots use **W/S** to pitch, **A/D** to roll, **Q/E** to yaw, **Shift/Ctrl** for throttle, **Space** or **left mouse** to fire and **G** for landing gear. Every one of these is its own row under **Vehicles & Aircraft** (launcher Keybinds and **F10 → Controls**) and only applies in the pilot seat, so on-foot keys are unchanged. Clearing a row falls back to the on-foot key it replaces; a `bindings.ini` that set pitch to Shift/Ctrl before these rows existed keeps W/S as throttle.
 
 - **Live hotkeys:** `F5` Force On-Foot toggle · `F6` cursor lock/unlock · `F7` First-Person View · `F8` cycle vehicle camera auto-center (`auto` 1.5 s / `off` / `on`) · `[` / `]` live AimSensitivity · `F9` performance HUD · `F10` settings & live Controls · `Alt+Enter` borderless fullscreen toggle.
 

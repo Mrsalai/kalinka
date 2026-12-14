@@ -479,8 +479,13 @@ test('aircraft bindings match F10 defaults and have translated controls', async 
   const runtime = read('../../crates/larp-hle/src/modules/gameinput/mnk.rs').replaceAll('\r\n', '\n')
   const aircraft = keybindGroups.find(group => group.title === 'Vehicles & Aircraft').actions
   for (const [key, pad, binding] of [
-    ['AircraftPitchForward', 'LS Up', 'none'],
-    ['AircraftPitchBack', 'LS Down', 'none'],
+    ['AircraftPitchForward', 'LS Up', 'W'],
+    ['AircraftPitchBack', 'LS Down', 'S'],
+    ['AircraftRollLeft', 'LS Left', 'A'],
+    ['AircraftRollRight', 'LS Right', 'D'],
+    ['AircraftThrottleUp', 'RT', 'Shift'],
+    ['AircraftThrottleDown', 'LT', 'Ctrl'],
+    ['AircraftFire', 'RB', 'Space, Mouse1'],
     ['AircraftGear', 'LS', 'G'],
   ]) {
     const rows = aircraft.filter(action => action.key === key)

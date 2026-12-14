@@ -1280,5 +1280,17 @@ export default {
   "DLSS 5 (neural rendering)": "DLSS 5 (뉴럴 렌더링)",
   "VODKA does not include DLSS 5. Install your own DLSS 5 redistributable with DLSS 5 Swapper, pointed at the folder with vodka.exe, then turn it on here.": "VODKA에는 DLSS 5가 포함되어 있지 않습니다. DLSS 5 Swapper로 vodka.exe가 있는 폴더에 직접 DLSS 5 재배포 파일을 설치한 다음 여기에서 켜세요.",
   "Turn DLSS 5 off": "DLSS 5 끄기",
-  "Turn DLSS 5 on": "DLSS 5 켜기"
+  "Turn DLSS 5 on": "DLSS 5 켜기",
+  "Lower the nose (left stick up) while piloting.": "비행 중 기수를 내립니다(왼쪽 스틱 위).",
+  "Raise the nose (left stick down) while piloting.": "비행 중 기수를 올립니다(왼쪽 스틱 아래).",
+  "Aircraft Roll Left": "항공기 왼쪽 롤",
+  "Bank left (left stick left) while piloting.": "비행 중 왼쪽으로 기울입니다(왼쪽 스틱 왼쪽).",
+  "Aircraft Roll Right": "항공기 오른쪽 롤",
+  "Bank right (left stick right) while piloting.": "비행 중 오른쪽으로 기울입니다(왼쪽 스틱 오른쪽).",
+  "Aircraft Throttle Up": "항공기 스로틀 올리기",
+  "Speed up or climb while piloting.": "비행 중 가속하거나 상승합니다.",
+  "Aircraft Throttle Down": "항공기 스로틀 내리기",
+  "Slow down or descend while piloting.": "비행 중 감속하거나 하강합니다.",
+  "Aircraft Fire": "항공기 발사",
+  "Fire the aircraft's weapon while piloting.": "비행 중 항공기 무기를 발사합니다."
 } satisfies Record<string, string>

@@ -1065,5 +1065,17 @@ export default {
   "DLSS 5 (neural rendering)": "DLSS 5 (nöral işleme)",
   "VODKA does not include DLSS 5. Install your own DLSS 5 redistributable with DLSS 5 Swapper, pointed at the folder with vodka.exe, then turn it on here.": "VODKA, DLSS 5 içermez. Kendi DLSS 5 yeniden dağıtılabilir paketinizi DLSS 5 Swapper ile vodka.exe'nin bulunduğu klasöre kurun, ardından buradan açın.",
   "Turn DLSS 5 off": "DLSS 5'i kapat",
-  "Turn DLSS 5 on": "DLSS 5'i aç"
+  "Turn DLSS 5 on": "DLSS 5'i aç",
+  "Lower the nose (left stick up) while piloting.": "Uçarken burnu indirir (sol çubuk yukarı).",
+  "Raise the nose (left stick down) while piloting.": "Uçarken burnu kaldırır (sol çubuk aşağı).",
+  "Aircraft Roll Left": "Uçak sola yatış",
+  "Bank left (left stick left) while piloting.": "Uçarken sola yatırır (sol çubuk sola).",
+  "Aircraft Roll Right": "Uçak sağa yatış",
+  "Bank right (left stick right) while piloting.": "Uçarken sağa yatırır (sol çubuk sağa).",
+  "Aircraft Throttle Up": "Uçak gazı artır",
+  "Speed up or climb while piloting.": "Uçarken hızlanır veya tırmanır.",
+  "Aircraft Throttle Down": "Uçak gazı azalt",
+  "Slow down or descend while piloting.": "Uçarken yavaşlar veya alçalır.",
+  "Aircraft Fire": "Uçak ateş",
+  "Fire the aircraft's weapon while piloting.": "Uçarken hava aracının silahını ateşler."
 } satisfies Record<string, string>

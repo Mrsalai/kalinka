@@ -1065,5 +1065,17 @@ export default {
   "DLSS 5 (neural rendering)": "DLSS 5 (neuronales Rendering)",
   "VODKA does not include DLSS 5. Install your own DLSS 5 redistributable with DLSS 5 Swapper, pointed at the folder with vodka.exe, then turn it on here.": "VODKA enthält kein DLSS 5. Installiere dein eigenes DLSS-5-Redistributable mit DLSS 5 Swapper im Ordner mit vodka.exe und schalte es dann hier ein.",
   "Turn DLSS 5 off": "DLSS 5 ausschalten",
-  "Turn DLSS 5 on": "DLSS 5 einschalten"
+  "Turn DLSS 5 on": "DLSS 5 einschalten",
+  "Lower the nose (left stick up) while piloting.": "Senkt die Nase (linker Stick hoch) beim Fliegen.",
+  "Raise the nose (left stick down) while piloting.": "Hebt die Nase (linker Stick runter) beim Fliegen.",
+  "Aircraft Roll Left": "Flugzeug nach links rollen",
+  "Bank left (left stick left) while piloting.": "Nach links neigen (linker Stick links) beim Fliegen.",
+  "Aircraft Roll Right": "Flugzeug nach rechts rollen",
+  "Bank right (left stick right) while piloting.": "Nach rechts neigen (linker Stick rechts) beim Fliegen.",
+  "Aircraft Throttle Up": "Flugzeug Schub erhöhen",
+  "Speed up or climb while piloting.": "Beschleunigen oder steigen beim Fliegen.",
+  "Aircraft Throttle Down": "Flugzeug Schub verringern",
+  "Slow down or descend while piloting.": "Abbremsen oder sinken beim Fliegen.",
+  "Aircraft Fire": "Flugzeug feuern",
+  "Fire the aircraft's weapon while piloting.": "Feuert die Waffe des Fluggeräts beim Fliegen."
 } satisfies Record<string, string>
