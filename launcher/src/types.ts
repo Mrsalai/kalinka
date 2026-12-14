@@ -211,7 +211,6 @@ export interface SteamControllerConfig {
   gyroSensitivity: number
   gyroInvertX: boolean
   gyroInvertY: boolean
-  gyroSensitivity: number
   leftTrackpadMode: 'stick' | 'dpad' | 'off'
   rightTrackpadMode: 'camera' | 'off'
   rightTrackpadSensitivity: number
