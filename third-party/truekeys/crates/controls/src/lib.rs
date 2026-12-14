@@ -1306,7 +1306,9 @@ mod game {
                     let l = alloc::format!("KEYBIND {} back to its controller binding", table_name(id));
                     k.log.line(&l);
                 }
-                if !rebind_pending && !pad_in_use {
+                // In a menu the game rebuilds its mappings; VODKA re-installs
+                // TrueKeys' key sources after it, on the next gameplay frame.
+                if !rebind_pending && !pad_in_use && k.state != "menu" {
                     for (&id, &key) in &want {
                         let maps = mappings(base_now, id);
                         if maps.is_empty() {
@@ -1368,7 +1370,7 @@ mod game {
                     let (_, lists) = k.axisbound.remove(&id).unwrap();
                     changed |= restore_lists(base_now, id, &lists);
                 }
-                if !rebind_pending && !pad_in_use {
+                if !rebind_pending && !pad_in_use && k.state != "menu" {
                     for (&id, halves) in &want_axis {
                         let maps = mappings(base_now, id);
                         if maps.is_empty() {
