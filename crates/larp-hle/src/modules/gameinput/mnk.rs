@@ -335,7 +335,12 @@ pub enum PromptMode {
 }
 
 impl PromptMode {
-    pub(crate) const ALL: [Self; 4] = [Self::Auto, Self::Keys, Self::Xbox, Self::PlayStation];
+    pub(crate) const ALL: &[Self] = &[
+        Self::Auto,
+        Self::Keys,
+        Self::Xbox,
+        Self::PlayStation,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
