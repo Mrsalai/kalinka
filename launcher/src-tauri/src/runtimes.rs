@@ -76,18 +76,18 @@ const PACKAGES: &[Package] = &[
     },
     Package {
         id: "sdl",
-        title: "SDL3 3.4.20",
+        title: "SDL3 3.4.22",
         detail: "Window and controller support.",
         folder: "",
         source: Source::Archive {
-            url: "https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20-win32-x64.zip",
-            pin: None,
+            url: "https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22-win32-x64.zip",
+            pin: Some("274a51d063f1e66dc4a529af80e52e5f9de382be3f045b84f0560d76b277f417"),
         },
         members: &[
             Member::new(
                 "SDL3.dll",
                 "SDL3.dll",
-                "66844F10251CC1C10619ED5D8E4E3224F564900EE6D69BA87D63DE782ADDAE40",
+                "6cffcf8abea2d0368ac7685e1e9bdf02a4f8d02bc33f623801f5898de70c9aa1",
             ),
             Member::new(
                 "sdl3-license.txt",
@@ -673,6 +673,29 @@ mod tests {
         assert_eq!(transfer_problem(&Error::other("DNS error for private-host")), "DNS lookup failed.");
         assert_eq!(transfer_problem(&Error::from(ErrorKind::TimedOut)), "Connection timed out.");
         assert_eq!(transfer_problem(&Error::other("transport details")), "Network request failed.");
+    }
+
+    #[test]
+    fn sdl_runtime_is_pinned_to_official_3422_x64_and_verified_dll() {
+        let sdl = lookup("sdl").unwrap();
+        match &sdl.source {
+            Source::Archive { url, pin } => {
+                assert_eq!(
+                    *url,
+                    "https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22-win32-x64.zip"
+                );
+                assert_eq!(
+                    *pin,
+                    Some("274a51d063f1e66dc4a529af80e52e5f9de382be3f045b84f0560d76b277f417")
+                );
+            }
+            Source::Files { .. } => panic!("SDL must come from the pinned official archive"),
+        }
+        let dll = sdl.members.iter().find(|m| m.name == "SDL3.dll").unwrap();
+        assert_eq!(
+            dll.sha256,
+            "6cffcf8abea2d0368ac7685e1e9bdf02a4f8d02bc33f623801f5898de70c9aa1"
+        );
     }
 
     #[test]
