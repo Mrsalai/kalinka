@@ -420,7 +420,10 @@ pub(super) fn triggers() -> Triggers {
         return Triggers::default();
     }
     let mut raw = per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS));
-    match trigger_style() {
+    let style = trigger_style();
+    // The weapon in hand is read only for the Enhanced style.
+    larp_loader::weapon_key::set_enabled(style == super::ps5_trigger::Style::Enhanced);
+    match style {
         super::ps5_trigger::Style::Off => return Triggers::default(),
         super::ps5_trigger::Style::Enhanced => enhance(&mut raw),
         super::ps5_trigger::Style::Game => {}

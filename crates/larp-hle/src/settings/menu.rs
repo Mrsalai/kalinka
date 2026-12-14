@@ -757,8 +757,11 @@ fn when_text(when: When) -> (&'static str, Tone) {
 
 fn title_bar(page: usize) -> Row {
     let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 12;
-    for (i, name) in ["Picture", "Untested", "Controls", "Triggers"].iter().enumerate() {
+    const NAMES: [&str; PAGE_COUNT] = ["Picture", "Untested", "Controls", "Triggers"];
+    // The page names end where they always did, at the panel's right edge.
+    let names_width: u16 = NAMES.iter().map(|name| name.len() as u16 + 3).sum();
+    let mut column = COLUMNS - 2 - names_width;
+    for (i, name) in NAMES.iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")

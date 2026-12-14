@@ -173,11 +173,10 @@ unsafe fn notch(owner: usize, player: usize) {
             return;
         }
         IN_VEHICLE.store(true, Ordering::Relaxed);
-        let class = u32::from(*((vehicle + 250) as *const u8));
-        if CLASS.swap(class, Ordering::Relaxed) != class {
+        let class = *((vehicle + 250) as *const u8);
+        if CLASS.swap(u32::from(class), Ordering::Relaxed) != u32::from(class) {
             tracing::info!(class, "vehicle: the player's vehicle class");
         }
-        let class = *((vehicle + 250) as *const u8);
         if class == 8 {
             return;
         }

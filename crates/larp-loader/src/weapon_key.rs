@@ -34,10 +34,31 @@ type GroupOf = extern "system" fn(u32) -> u32;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static LOG: AtomicBool = AtomicBool::new(false);
+/// Whether anything reads the weapon (the Enhanced trigger style). Off: the
+/// wrapper only calls the title's function and returns its result.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Lowest address taken for a pointer in the chain below.
+const MIN_PTR: usize = 0x1_0000;
 /// The hash of the weapon in the player's hands (0: none).
 static HASH: AtomicU32 = AtomicU32::new(0);
 /// Its group (0: none, or not known).
 static GROUP: AtomicU32 = AtomicU32::new(0);
+
+/// Turns the weapon reading on (the Enhanced trigger style) or off. Off, the
+/// hash and group go back to 0 and the wrapped call does nothing more than
+/// the title's own.
+pub fn set_enabled(on: bool) {
+    if ENABLED.swap(on, Ordering::Relaxed) && !on {
+        HASH.store(0, Ordering::Relaxed);
+        GROUP.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Whether `p` may be one of the title's heap pointers: not null or near it,
+/// and aligned for what is read through it.
+fn plausible(p: usize, align: usize) -> bool {
+    p >= MIN_PTR && p % align == 0
+}
 
 /// The hash of the weapon in the player's hands, 0 when none (or before the
 /// title's weapon producer has run).
@@ -59,18 +80,23 @@ extern "system" fn key_of(out: *mut u32, held: usize) -> u32 {
     // passes it at this call.
     let original: KeyOf = unsafe { std::mem::transmute_copy(&addr) };
     let result = original(out, held);
-    // SAFETY: the chain the title's key function follows from `held`, one
-    // step short of it, each pointer checked.
+    if !ENABLED.load(Ordering::Relaxed) {
+        return result;
+    }
+    // SAFETY: `held` is the weapon the title just passed its own key function,
+    // which follows this same chain (`+0x28`, then the definition) on this
+    // thread a moment before; each step is checked to be a plausible,
+    // aligned pointer before it is read.
     let hash = unsafe {
-        let definition = if held == 0 {
-            0
-        } else {
+        let definition = if plausible(held, 8) {
             ((held + 0x28) as *const usize).read()
-        };
-        if definition == 0 {
-            0
         } else {
+            0
+        };
+        if plausible(definition, 4) {
             ((definition + 0x20) as *const u32).read()
+        } else {
+            0
         }
     };
     if HASH.swap(hash, Ordering::Relaxed) != hash {
@@ -106,6 +132,9 @@ pub unsafe fn install(base: usize, size: usize, log: bool) {
     LOG.store(log, Ordering::Relaxed);
     // SAFETY: inside the mapped image, `key_of` has the key function's
     // signature and lives for the process, and nothing of the image runs yet.
+    // `call_site` compares the five bytes first: on another build nothing is
+    // written. The wrapper always calls the title's function and returns its
+    // result unchanged; it reads the weapon only while `set_enabled(true)`.
     if let Err(error) = unsafe {
         crate::detour::call_site(
             base + CALL_SITE,
