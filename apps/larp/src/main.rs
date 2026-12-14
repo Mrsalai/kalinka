@@ -250,6 +250,10 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
+    larp_gpu::shader_replace::register_cascade_grid(
+        include_bytes!(concat!(env!("OUT_DIR"), "/cascade.digest")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/amd-cascade.dxil")),
+    );
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(

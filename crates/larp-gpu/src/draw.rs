@@ -8855,7 +8855,26 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached on `self.last_sig`.
         let signature = &self.last_sig.2.as_ref().unwrap().0;
-        if let Some((param, dword)) = parts {
+        if let Some((param, dword)) = based
+            && stride == 12 && parts.is_none() && p.stages[0].translated().cascade_grid
+        {
+            // Console table offsets in dwords. Query both UAVs without GPU readback.
+            let extent = |offset| {
+                let r = self.resolve_table_resource(true, 0, offset)?;
+                let texture = crate::resource::host_made(r as This)?;
+                // SAFETY: the live texture is retained for this list.
+                let d = unsafe { texture.GetDesc() };
+                Some((d.Width, d.Height))
+            };
+            let (x, y) = cascade_grid(extent(496), extent(504));
+            // SAFETY: open list with the cascade pipeline and its bindings prepared.
+            unsafe {
+                list.list.SetComputeRoot32BitConstant(param, 0x8000_0000, dword);
+                list.list.Dispatch(x, y, 1);
+                list.list.SetComputeRoot32BitConstant(param, 0, dword);
+            }
+            self.sent.forget(true, param);
+        } else if let Some((param, dword)) = parts {
             unsafe {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
@@ -11096,5 +11115,31 @@ mod lasts_tests {
         built.lasts_mask = mask;
         assert_matches_owe(&built);
         assert!(built.owes(5));
+    }
+}
+
+// Tiles are 16x16, with eight bits per coordinate. If the views disagree,
+// dispatch the representable grid and let the shader check its own bounds.
+fn cascade_grid(a: Option<(u64, u32)>, b: Option<(u64, u32)>) -> (u32, u32) {
+    match (a, b) {
+        (Some((w, h)), Some(other)) if (w, h) == other && (1..=4096).contains(&w) && (1..=4096).contains(&h) => {
+            ((w as u32).div_ceil(16), h.div_ceil(16))
+        }
+        _ => (256, 256),
+    }
+}
+
+#[test]
+fn cascade_grid_covers_partial_tiles_and_missing_views() {
+    for n in 1..=4096u32 {
+        let size = Some((u64::from(n), 4097 - n));
+        let (x, y) = cascade_grid(size, size);
+        assert!((x - 1) * 16 < n && x * 16 >= n);
+        assert!((y - 1) * 16 < 4097 - n && y * 16 >= 4097 - n);
+    }
+    let size = Some((1712, 960));
+    assert_eq!(cascade_grid(size, size), (107, 60));
+    for other in [None, Some((0, 0)), Some((4097, 1)), Some((1920, 1080))] {
+        assert_eq!(cascade_grid(size, other), (256, 256));
     }
 }

@@ -385,12 +385,30 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     // ---- 0x00-0x110: Tile metadata ----
     uint tile_x, tile_y, tile_flags;
     {
-        uint group = group_id.x + ud[1].w;
-        uint k = (view_dword(cbv_at(e_1_c0, 0u), 0u) & 31u) << 3u;
-        uint tile = typed_rw_x(e_0_780, view_dword(raw_const(e_1_20, sh_1_20, k), 0u) + group);
-        tile_x = (tile & 0xffu) << 4u;
-        tile_y = ((tile >> 8u) & 0xffu) << 4u;
-        tile_flags = tile >> 16u;
+#ifdef AMD_CASCADE_GRID
+        if ((ud[1].w & 0x80000000u) != 0u)
+        {
+            // Every lane agrees before the first group barrier. The two
+            // tile lists occupy 2*N words, followed by one flag word per tile.
+            uint2 dims = raw_const(e_1_80, sh_1_80, 68u);
+            uint nx = (uint(view_float(dims, 0u)) + 15u) >> 4u;
+            uint ny = (uint(view_float(dims, 1u)) + 15u) >> 4u;
+            if (!(group_id.x < nx && group_id.y < ny)) return;
+            tile_x = group_id.x << 4u;
+            tile_y = group_id.y << 4u;
+            uint index = 2u * nx * ny + group_id.y * nx + group_id.x;
+            tile_flags = typed_rw_x(e_0_780, index) & 0xffffu;
+        }
+        else
+#endif
+        {
+            uint group = group_id.x + ud[1].w;
+            uint k = (view_dword(cbv_at(e_1_c0, 0u), 0u) & 31u) << 3u;
+            uint tile = typed_rw_x(e_0_780, view_dword(raw_const(e_1_20, sh_1_20, k), 0u) + group);
+            tile_x = (tile & 0xffu) << 4u;
+            tile_y = ((tile >> 8u) & 0xffu) << 4u;
+            tile_flags = tile >> 16u;
+        }
     }
 
     // Clear console-wave exchange flags for both paths before Barrier 1.

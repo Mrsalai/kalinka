@@ -220,6 +220,42 @@ pub(crate) fn needs_shadow_od(vendor: u32, wine: bool, name: &str, umd: impl FnO
     })
 }
 
+static CASCADE_GRID: OnceLock<([u8; 16], File)> = OnceLock::new();
+
+/// Register before adapter selection. Use the same validation as an external replacement.
+pub fn register_cascade_grid(base: &[u8; 16], bytes: &[u8]) {
+    let path = Path::new("embedded/amd/191ecaed66eea3b1.compute.dxil");
+    match parse_file(path, bytes.to_vec()) {
+        Ok((_, file)) => { let _ = CASCADE_GRID.set((*base, file)); }
+        Err(why) => tracing::warn!(%why, "AMD cascade grid unavailable"),
+    }
+}
+
+pub(crate) fn is_cascade_grid(bytes: &[u8]) -> bool {
+    CASCADE_GRID.get().is_some_and(|(_, grid)| {
+        file("191ecaed66eea3b1", "compute").is_some_and(|active| std::ptr::eq(active, grid))
+            && grid.bytes == bytes
+    })
+}
+
+fn use_grid(amd: bool, rdna2: bool, wine: bool, setting: Option<&str>) -> bool {
+    amd && !wine && match setting {
+        Some("0") => false,
+        Some("1") => true,
+        _ => rdna2,
+    }
+}
+
+#[test]
+fn cascade_grid_adapter_policy() {
+    assert!(use_grid(true, true, false, None));
+    assert!(!use_grid(true, true, false, Some("0")));
+    assert!(!use_grid(true, false, false, None));
+    assert!(use_grid(true, false, false, Some("1")));
+    assert!(!use_grid(false, false, false, Some("1")));
+    assert!(!use_grid(true, true, true, None));
+}
+
 struct Replacements {
     files: HashMap<ReplacementKey, File>,
     // The folder opens before adapter selection. Only the affected host reads this file.
@@ -294,6 +330,14 @@ impl Replacements {
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
+        if key == SHADOW && !use_od
+            && let Some((digest, grid)) = CASCADE_GRID.get()
+            && base.bytes.get(4..20) == Some(digest.as_slice())
+            && use_grid(larp_shader::emit::host_is_amd(), larp_shader::emit::host_is_rdna2(),
+                crate::host::on_wine(), std::env::var("LARP_AMD_CASCADE_GRID").ok().as_deref())
+        {
+            return Some(grid);
+        }
         if key == FACE_RIG && !face_rig_supported(
             larp_shader::emit::host_is_amd(),
             crate::host::on_wine(),
@@ -608,13 +652,16 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
 fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
+    parse_file(path, std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?)
+}
+
+fn parse_file(path: &Path, mut bytes: Vec<u8>) -> Result<(ReplacementKey, File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
     };
-    let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));

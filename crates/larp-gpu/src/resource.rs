@@ -1637,8 +1637,7 @@ pub(crate) fn host_copy_stated(resource: This) -> bool {
 }
 
 /// The host copy of title texture `this` if it is made, without making it
-/// (for diagnostics, which must not count as a use).
-#[cfg(feature = "diagnostics")]
+/// (querying its extent must not count as a use).
 pub(crate) fn host_made<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {

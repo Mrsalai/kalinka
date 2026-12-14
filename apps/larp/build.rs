@@ -247,5 +247,12 @@ fn replacements() {
     }
     compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    // Pair the embedded variant with the stock shader built by this DXC.
+    // Custom packs must keep their own dispatch protocol.
+    let dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let base = std::fs::read(out.join("191ecaed66eea3b1.compute.dxil")).unwrap();
+    std::fs::write(dir.join("cascade.digest"), &base[4..20]).unwrap();
+    compile(&dxc(), &shaders.join("amd-cascade.hlsl"), &dir.join("amd-cascade.dxil"), "cs_6_6", "-O3")
+        .expect("compile AMD cascade grid");
     stage_replacements(&out, &built);
 }
