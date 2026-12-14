@@ -54,7 +54,8 @@ test('busy state prevents changes but leaves browsing and refresh available', ()
   assert.match(html, /data-action="mods-clear" disabled/)
   assert.match(html, /data-action="mods-browse" disabled/)
   assert.match(html, /data-action="mods-refresh">/)
-  assert.match(renderMods({ ...list, vise: null, mods: [] }, '', false, false), /No native mods found/)
+  const emptyHtml = renderMods({ ...list, vise: null, mods: [] }, '', false, false)
+  assert.ok(emptyHtml.includes(t('No native mods found.')))
 })
 
 const packages = ['agility', 'sdl', 'dlss', 'dlss-int8', 'dlss-rr', 'streamline', 'mfg', 'fsr', 'xess']
