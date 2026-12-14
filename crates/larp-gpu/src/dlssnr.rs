@@ -520,9 +520,8 @@ fn create_nr_feature(
     for pass_idx in 0..passes {
         let _held = crate::dlss::lock();
         let map = runtime.allocate_params()?;
-        // Every key is populated BEFORE create: `nvngx_dlssnr.dll` 310.9.16 is treated as
-        // latching the tuning parameters at CreateFeature(18) (see OptiScaler DlssNr_Proxy.cpp),
-        // except `Style` and `LocalToneStrength`, which it reads at each EvaluateFeature.
+        // Populate every key before create; appearance tuning is also refreshed before
+        // each EvaluateFeature by `set_model_tuning` below.
         map.set_u32(c"CreationNodeMask", 1);
         map.set_u32(c"VisibilityNodeMask", 1);
         map.set_u32(c"Width", size[0]);

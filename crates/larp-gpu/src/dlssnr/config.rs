@@ -305,28 +305,17 @@ impl Default for Config {
 
 /// Fields whose change requires rebuilding the NGX feature handle.
 ///
-/// `nvngx_dlssnr.dll` `310.9.16` reads `Style` and `LocalToneStrength` at each
-/// `EvaluateFeature`, so those two are not here: a change takes effect on the
-/// next frame (with the one-frame reset of [`Config::eval_changed`]). The other
-/// tuning parameters (`Intensity`, `LocalStructureStrength`,
-/// `SkinStructureStrength`, `UseAutoMask`) are still treated as latched at
-/// `CreateFeature(18)`.
+/// The model reads its appearance tuning at each `EvaluateFeature`, so these
+/// values take effect on the next frame with the one-frame reset of
+/// [`Config::eval_changed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BuildKey {
     pub preset: Preset,
-    pub intensity_q: u16,
-    pub local_structure_q: u16,
-    pub auto_mask: bool,
-    pub skin_structure_q: i16,
     pub passes: u32,
     pub color_format: ColorFormat,
     /// `scale` x 1000 (250..1000): a new size makes the feature and its
     /// surfaces again, so it waits out the same debounce.
     pub scale_q: u16,
-}
-
-fn quantize_u16(v: f32) -> u16 {
-    (v.clamp(0.0, 2.0) * 1000.0).round() as u16
 }
 
 fn quantize_scale(v: f32) -> u16 {
@@ -340,22 +329,10 @@ impl BuildKey {
     }
 }
 
-fn quantize_skin(v: f32) -> i16 {
-    if v < 0.0 {
-        -1
-    } else {
-        (v.clamp(0.0, 2.0) * 1000.0).round() as i16
-    }
-}
-
 impl Config {
     pub(crate) fn build_key(&self) -> BuildKey {
         BuildKey {
             preset: self.preset,
-            intensity_q: quantize_u16(self.intensity),
-            local_structure_q: quantize_u16(self.local_structure),
-            auto_mask: self.auto_mask,
-            skin_structure_q: quantize_skin(self.skin_structure),
             passes: self.passes.clamp(1, 2),
             color_format: self.color_format,
             scale_q: quantize_scale(self.scale),
@@ -677,7 +654,7 @@ pub(crate) const INI_TEMPLATE: &str = "\
 # passes = 1                 # 1 | 2
 # color_format = fp16        # fp16 | rgba8
 
-# Appearance (style and local_tone apply on the next frame; the rest rebuild after a 250ms debounce)
+# Appearance tuning applies on the next frame with a one-frame reset.
 # style = natural            # default | natural | cinematic
 # intensity = 1.00           # 0.00..2.00
 # local_tone = 0.00          # 0.00..2.00
@@ -1019,20 +996,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_latched_change_asks_for_a_rebuild_and_a_blend_change_does_not() {
+    fn evaluate_time_tuning_resets_without_a_rebuild() {
         let mut store = Store::new();
         let t0 = Instant::now();
-        store.update(t0, |c| c.intensity = 1.25);
-        assert!(
-            store.pending_rebuild_at.is_some(),
-            "intensity is treated as latched at CreateFeature: rebuild"
-        );
-        store.poll(t0 + REBUILD_DEBOUNCE);
-        assert_eq!(
-            store.applied_build,
-            store.snapshot().build_key(),
-            "the rebuild takes the new value"
-        );
+
+        for change in [
+            (|c: &mut Config| c.intensity = 1.25) as fn(&mut Config),
+            |c| c.local_structure = 1.25,
+            |c| c.auto_mask = false,
+            |c| c.skin_structure = 1.25,
+        ] {
+            let eval = store.eval_epoch;
+            store.update(t0, change);
+            assert_eq!(store.eval_epoch, eval.wrapping_add(1), "a one-frame reset");
+            assert!(
+                store.pending_rebuild_at.is_none(),
+                "read at evaluate: no rebuild"
+            );
+            assert_eq!(store.applied_build, store.snapshot().build_key());
+        }
+
         let epoch = store.rebuild_epoch;
         store.update(t0, |c| c.mix_amount = 0.85);
         assert!(
@@ -1290,7 +1273,7 @@ mod tests {
     }
 
     #[test]
-    fn preset_and_model_tuning_are_debounced_while_guide_change_resets_immediately() {
+    fn create_time_changes_are_debounced_while_guide_and_tuning_reset_immediately() {
         let mut s = Store::new();
         let t0 = Instant::now();
 
@@ -1300,7 +1283,7 @@ mod tests {
         assert_eq!(s.rebuild_epoch, 0);
         assert!(s.pending_rebuild_at.is_none());
 
-        // Rapid create-time/tuning changes reset the 250ms debounce window.
+        // Create-time changes reset the 250ms debounce window.
         s.update(t0 + Duration::from_millis(10), |c| c.preset = Preset::A);
         s.poll(t0 + Duration::from_millis(200));
         assert_eq!(s.rebuild_epoch, 0);
@@ -1317,7 +1300,7 @@ mod tests {
         assert_eq!(s.rebuild_epoch, 1);
         assert_eq!(s.applied_build.preset, Preset::A);
         assert_eq!(s.applied_build.passes, 2);
-        assert_eq!(s.applied_build.intensity_q, 1250);
+        assert_eq!(s.applied_build, s.snapshot().build_key());
     }
 
     #[test]
@@ -1325,6 +1308,7 @@ mod tests {
         let mut s = Store::new();
         let t0 = Instant::now();
         let before = s.config.clone();
+        s.config.passes = 2;
         s.config.intensity = 1.25;
         s.record_diff(&before, t0, true, false);
         assert!(s.force_rebuild);
@@ -1332,7 +1316,7 @@ mod tests {
             s.pending_rebuild_at.is_none(),
             "no second, debounced rebuild"
         );
-        assert_eq!(s.applied_build.intensity_q, 1250);
+        assert_eq!(s.applied_build, s.snapshot().build_key());
         s.poll(t0 + REBUILD_DEBOUNCE);
         assert_eq!(
             s.rebuild_epoch, 0,
