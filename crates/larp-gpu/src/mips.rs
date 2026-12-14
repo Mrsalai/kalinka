@@ -2434,10 +2434,14 @@ fn try_trim(mips: &Mutex<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
 // (`object_asked`: the object has the texture itself) and its upload has
 // gone. Textures of several planes are left where they are.
 //
-// By default, submit places textures under pressure, outside the handles
-// lock. LARP_COMPACT_TEXTURES=worker tests background placement under the
-// same pressure policy. Both publish on submit. 0 disables compaction,
-// and always forces fragmentation checks even without pressure.
+// By default a background worker places textures under pressure, outside
+// the handles lock, off the submission thread (the relocations' placed
+// resources are made there). LARP_COMPACT_TEXTURES=sync places them on the
+// submission thread instead, under the same pressure policy. Both publish
+// on submit. 0 or off disables compaction, and always forces fragmentation
+// checks even without pressure. Pressure must hold for
+// [`COMPACT_SUSTAIN_FRAMES`] looks in a row before a scan, so a one-frame
+// spike of the card's use (a burst of streaming while driving) starts none.
 
 /// The most bytes and textures moved at one look.
 const COMPACT_MOST_BYTES: u64 = 32 << 20;
@@ -2461,14 +2465,23 @@ enum CompactionMode {
     Worker,
 }
 
+/// `LARP_COMPACT_TEXTURES`: unset or `worker` the background worker;
+/// `sync` (or `1`) on the submission thread; `0` or `off` none; `always`
+/// on the submission thread without waiting for pressure. Anything else is
+/// the default.
 fn compaction_mode(value: Option<&str>) -> CompactionMode {
-    match value {
-        Some("0") => CompactionMode::Off,
-        Some(v) if v.trim().eq_ignore_ascii_case("worker") => CompactionMode::Worker,
-        Some(v) if v.trim().eq_ignore_ascii_case("always") => CompactionMode::Always,
-        _ => CompactionMode::UnderPressure,
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off") => CompactionMode::Off,
+        Some("sync" | "1") => CompactionMode::UnderPressure,
+        Some("always") => CompactionMode::Always,
+        _ => CompactionMode::Worker,
     }
 }
+
+/// Looks in a row the card must be past the compaction threshold before a
+/// heap scan ([`sparse_heaps`]).
+const COMPACT_SUSTAIN_FRAMES: u32 = 4;
+static COMPACT_SUSTAIN: Mutex<crate::cardmem::Sustain> = Mutex::new(crate::cardmem::Sustain::NEW);
 
 /// The subresources of a texture of `desc` with one plane; none for a format
 /// of several planes (depth with stencil, video).
@@ -2510,7 +2523,16 @@ fn sparse_heaps() -> Option<Vec<u64>> {
         CompactionMode::Always => true,
     };
     let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
-    let card_over = compaction_pressure(figures, always)?;
+    let pressure = compaction_pressure(figures, always);
+    let sustained = COMPACT_SUSTAIN.lock().unwrap_or_else(|e| e.into_inner()).observe(
+        crate::frame::current(),
+        pressure.is_some(),
+        COMPACT_SUSTAIN_FRAMES,
+    );
+    if !always && !sustained {
+        return None;
+    }
+    let card_over = pressure?;
     let [_, pooled, all, taken_all] = crate::texheap::block_usage()?;
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
     if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
@@ -3972,12 +3994,16 @@ mod kept_limit_tests {
 
     #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {
-        assert_eq!(compaction_mode(None), CompactionMode::UnderPressure);
-        for value in ["1", " SyNc ", "unknown"] {
+        // The worker places off the submission thread by default.
+        assert_eq!(compaction_mode(None), CompactionMode::Worker);
+        for value in [" WoRkEr ", "", "unknown"] {
+            assert_eq!(compaction_mode(Some(value)), CompactionMode::Worker);
+        }
+        for value in ["1", " SyNc "] {
             assert_eq!(compaction_mode(Some(value)), CompactionMode::UnderPressure);
         }
-        assert_eq!(compaction_mode(Some(" WoRkEr ")), CompactionMode::Worker);
         assert_eq!(compaction_mode(Some("0")), CompactionMode::Off);
+        assert_eq!(compaction_mode(Some(" OFF ")), CompactionMode::Off);
         assert_eq!(compaction_mode(Some(" Always ")), CompactionMode::Always);
         assert_eq!(compaction_pressure(None, false), None);
         assert_eq!(compaction_pressure(None, true), Some(false));

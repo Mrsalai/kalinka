@@ -645,6 +645,35 @@ pub struct MipCounts {
     pub scales: usize,
     pub mip_bias: usize,
     pub motion: usize,
+    /// `tex_stream_budget_fit` and the owner tables it walks, for the
+    /// opt-in ped mip-cap protection and world mip hysteresis
+    /// (`LARP_MIP_CAP_MODE`). Adapted from VODKA #1854.
+    pub budget_fit: Option<MipBudgetFit>,
+}
+
+/// `tex_stream_budget_fit(ctx) -> u64` and the image offsets of the tables
+/// its owners are read through. Each offset holds what its field says (a
+/// count or a pointer the title fills in at run time).
+#[derive(Debug, Clone, Copy)]
+pub struct MipBudgetFit {
+    /// `tex_stream_budget_fit(ctx) -> u64`: one register argument.
+    pub fit: Function,
+    /// `u32`: the active owners (the length of `owner_order`).
+    pub owner_count: usize,
+    /// `*const u32`: owner ids by priority (`id = word & 0xFFFF`, 1-based).
+    pub owner_order: usize,
+    /// `*mut u8`: 16-byte owner records (+0xD the desired band in bits
+    /// 1-3, +0xE the cap byte, the cap in bits 1-3).
+    pub owners: usize,
+    /// `usize`: the 16-byte owner-entry table (`slot_id` to `tex_key` at +4).
+    pub owner_entries: usize,
+    /// `usize`: the 48-byte owner-node chain (+0x20 / +0x24 the next
+    /// record, +0x26 the slot id).
+    pub owner_nodes: usize,
+    /// `[usize; 256]`: texinfo pages by `(tex_key >> 15) & 0xFF`.
+    pub texinfo_tables: usize,
+    /// `[usize; 256]`: archive files (+36 the JOAAT hash of the path).
+    pub archive_files: usize,
 }
 
 /// The title's settings manager, through which the layer's settings
@@ -1818,6 +1847,17 @@ const HOOKS: &[Hooks] = &[Hooks {
         scales: 0x712_8834,
         mip_bias: 0x75B_3120,
         motion: 0x98D_7800,
+        budget_fit: Some(MipBudgetFit {
+            // push r15, r14, r12, rsi, rdi.
+            fit: Function { rva: 0x3E4_4840, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57], rip_relative: &[] },
+            owner_count: 0x98C_C2BC,
+            owner_order: 0x98C_C2C0,
+            owners: 0x98C_C2C8,
+            owner_entries: 0x98C_C2D0,
+            owner_nodes: 0x98C_C2D8,
+            texinfo_tables: 0x98D_4B40,
+            archive_files: 0x929_CF20,
+        }),
     }),
     video_planes: Some(VideoPlanes {
         // push rsi, rdi, rbx; sub rsp, 20h.
@@ -2456,5 +2496,28 @@ mod tests {
         assert_eq!(r.watermark, r.capacity + 0x12);
         assert_eq!(r.head_a, r.capacity + 0x14);
         assert_eq!(r.head_b, r.capacity + 0x16);
+    }
+
+    #[test]
+    fn mip_budget_fit_table_matches_retail_layout() {
+        let m = retail().mip_counts.unwrap();
+        let bf = m.budget_fit.unwrap();
+        assert_eq!(bf.fit.rva, 0x3E4_4840);
+        assert_eq!(bf.fit.entry, [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57]);
+        assert!(bf.fit.rip_relative.is_empty());
+        // The owner globals sit together: a u32 count, then four pointers.
+        assert_eq!(bf.owner_order, bf.owner_count + 4);
+        assert_eq!(bf.owners, bf.owner_order + 8);
+        assert_eq!(bf.owner_entries, bf.owners + 8);
+        assert_eq!(bf.owner_nodes, bf.owner_entries + 8);
+        // Not the budget's lowering function, which is hooked on its own.
+        assert_ne!(bf.fit.rva, m.lower_caps.rva);
+        // Every global the hook reads is in the image's data, past its code.
+        for at in [bf.owner_count, bf.texinfo_tables, bf.archive_files] {
+            assert!(at > bf.fit.rva, "{at:#x}");
+            assert_eq!(at % 4, 0, "{at:#x}");
+        }
+        assert_eq!(bf.texinfo_tables % 8, 0);
+        assert_eq!(bf.archive_files % 8, 0);
     }
 }

@@ -2174,6 +2174,411 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     }
 }
 
+// ---- Ped mip-cap protection and world mip hysteresis (VODKA #1854) ----
+
+/// `tex_stream_budget_fit` as it was.
+static BUDGET_FIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static BUDGET_FIT_STATE: std::sync::OnceLock<BudgetFitState> = std::sync::OnceLock::new();
+/// [`MipCapMode`] as a number: 0 off, 1 peds, 2 all, 3 band3.
+static BUDGET_FIT_MODE: AtomicUsize = AtomicUsize::new(0);
+/// The most a world (not ped) owner's cap may be in `peds` mode (1..=3).
+static WORLD_MAX_CAP: AtomicUsize = AtomicUsize::new(3);
+static BUDGET_FIT_LOG_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static BUDGET_FIT_TRACE: AtomicBool = AtomicBool::new(false);
+
+/// `LARP_MIP_CAP_MODE`: which texture owners `tex_stream_budget_fit` may
+/// not lower below full detail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MipCapMode {
+    /// The title's own fit (the default).
+    Off = 0,
+    /// Owners in the ped archives keep full detail; world owners are capped
+    /// by `LARP_WORLD_MAX_CAP` and their cap changes are paced.
+    Peds = 1,
+    /// Every owner keeps full detail.
+    All = 2,
+    /// Owners whose desired band is the finest keep full detail.
+    Band3 = 3,
+}
+
+struct BudgetFitState {
+    base: usize,
+    fit: larp_game::hooks::MipBudgetFit,
+    used: usize,
+    budget: usize,
+    starved: usize,
+}
+
+/// JOAAT path hashes of the character, ped and decoration `.ttpf` archives.
+const PED_TTPF_HASHES: [u32; 11] = [
+    0x88dc_8132, // platform:/ttdb/peds/decorations_0_3.ttpf
+    0xee05_3590, // platform:/ttdb/peds/decorations_1_3.ttpf
+    0x37c7_09bf, // platform:/ttdb/peds/decorations_2_3.ttpf
+    0xe225_2650, // platform:/ttdb/peds/decorations_3_3.ttpf
+    0x4054_13f2, // platform:/ttdb/peds/ttdb_peds_0_3.ttpf
+    0x5d03_373b, // platform:/ttdb/peds/ttdb_peds_1_3.ttpf
+    0xf64c_b6df, // platform:/ttdb/peds/ttdb_peds_2_3.ttpf
+    0xdd8f_bf3f, // platform:/ttdb/peds/ttdb_peds_3_3.ttpf
+    0x8204_0f10, // platform:/ttdb/peds/peds_loose.ttpf
+    0x23e7_f3fe, // platform:/ttdb/peds/ttdb_peds.ttpf
+    0xff0a_e9e3, // pack:/core_restofworld/data/ttdb/peds/ttdb_peds.ttpf
+];
+
+/// Whether `owner`'s texture comes from a ped archive: its first two node
+/// records' slots, through the texinfo and archive tables.
+///
+/// # Safety
+/// `owner` is a live owner record and the tables are the title's, as
+/// `tex_stream_budget_fit` left them on this thread.
+unsafe fn owner_is_ped(state: &BudgetFitState, nodes: usize, entries: usize, owner: *const u8) -> bool {
+    // SAFETY: the caller's.
+    unsafe {
+        let mut rec_id = owner.add(0x8).cast::<u32>().read_unaligned() & 0x3_FFFF;
+        if rec_id == 0 || nodes == 0 || entries == 0 {
+            return false;
+        }
+        for _ in 0..2 {
+            let node = nodes + (rec_id as usize - 1) * 48;
+            let slot_id = ((node + 0x26) as *const u16).read_unaligned() as usize;
+            if slot_id != 0 {
+                let tex_key = ((entries + (slot_id - 1) * 16 + 4) as *const u32).read_unaligned();
+                let table_idx = ((tex_key >> 15) & 0xFF) as usize;
+                let elem_idx = (tex_key & 0x7FFF) as usize;
+                let texinfo_arr = ((state.base + state.fit.texinfo_tables + table_idx * 8) as *const usize).read();
+                if texinfo_arr != 0 {
+                    let texinfo = texinfo_arr + elem_idx * 8;
+                    let file_idx = ((texinfo + 4) as *const u8).read() as usize;
+                    let file = ((state.base + state.fit.archive_files + file_idx * 8) as *const usize).read();
+                    if file != 0 {
+                        let path_hash = ((file + 36) as *const u32).read_unaligned();
+                        return PED_TTPF_HASHES.contains(&path_hash);
+                    }
+                }
+            }
+            let lo = u32::from(((node + 0x20) as *const u16).read_unaligned());
+            let hi = u32::from(((node + 0x24) as *const u8).read()) & 0x3;
+            rec_id = (hi << 16) | lo;
+            if rec_id == 0 {
+                break;
+            }
+        }
+        false
+    }
+}
+
+/// Per owner id: when its world cap last settled (ms since
+/// [`HYSTERESIS_EPOCH`], shifted left 3) and that cap plus one (0: none held).
+static WORLD_CAP_HOLD: std::sync::OnceLock<Box<[AtomicU64]>> = std::sync::OnceLock::new();
+static HYSTERESIS_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static LAST_UPGRADE_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_DOWNGRADE_MS: AtomicU64 = AtomicU64::new(0);
+/// How long a world owner's cap holds before the title may raise it again.
+const HYSTERESIS_MS: u64 = 1_200;
+const UPGRADE_INTERVAL_MS: u64 = 32;
+const UPGRADE_BURST_HEADROOM: u32 = 12;
+const UPGRADE_BURST_TIGHT: u32 = 4;
+const DOWNGRADE_INTERVAL_MS: u64 = 32;
+const DOWNGRADE_BURST: u32 = 4;
+
+fn world_cap_table() -> &'static [AtomicU64] {
+    WORLD_CAP_HOLD.get_or_init(|| (0..65536).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice())
+}
+
+fn hysteresis_now_ms() -> u64 {
+    let epoch = HYSTERESIS_EPOCH.get_or_init(std::time::Instant::now);
+    epoch.elapsed().as_millis() as u64 + 1
+}
+
+/// The cap bits (1-3) of an owner's cap byte set to `cap`, the others kept.
+fn with_cap(old: u8, cap: u64) -> u8 {
+    (old & 0xF1) | (((cap as u8) & 7) << 1)
+}
+
+/// The streaming pool's state at one fit, as the pacing reads it.
+#[derive(Clone, Copy, Debug)]
+struct FitState {
+    now_ms: u64,
+    used: u64,
+    budget: u64,
+    starved: bool,
+    /// `cardmem::pressure_level() >= 1`.
+    vram_pressure: bool,
+}
+
+impl FitState {
+    /// The pool holds enough for pacing to matter.
+    fn pool_active(&self) -> bool {
+        self.used >= (1024 << 20)
+    }
+
+    /// The most a world owner's cap may be: `LARP_WORLD_MAX_CAP`, and no
+    /// more than 2 under the card's streaming pressure.
+    fn world_max_cap(&self, configured: u64) -> u64 {
+        let cap = configured.clamp(1, 3);
+        if self.vram_pressure { cap.min(2) } else { cap }
+    }
+}
+
+/// How many world cap raises and lowerings one fit may let through.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Allowance {
+    upgrades_left: u32,
+    downgrades_left: u32,
+    did_upgrade: bool,
+    did_downgrade: bool,
+}
+
+impl Allowance {
+    /// Raises come in bursts at most every [`UPGRADE_INTERVAL_MS`], none
+    /// while starved or under pressure; lowerings every
+    /// [`DOWNGRADE_INTERVAL_MS`], more of them the fuller the pool.
+    fn new(s: &FitState, last_upgrade_ms: u64, last_downgrade_ms: u64) -> Self {
+        let has_headroom = !s.starved && !s.vram_pressure && s.used.saturating_add(128 << 20) < s.budget;
+        let upgrades_left = if !s.starved && !s.vram_pressure && s.now_ms.saturating_sub(last_upgrade_ms) >= UPGRADE_INTERVAL_MS
+        {
+            if has_headroom { UPGRADE_BURST_HEADROOM } else { UPGRADE_BURST_TIGHT }
+        } else {
+            0
+        };
+        let near_full = s.vram_pressure || s.used.saturating_add(160 << 20) >= s.budget;
+        let downgrades_left = if s.now_ms.saturating_sub(last_downgrade_ms) >= DOWNGRADE_INTERVAL_MS {
+            if s.starved {
+                DOWNGRADE_BURST * 6
+            } else if near_full {
+                DOWNGRADE_BURST * 2
+            } else {
+                DOWNGRADE_BURST
+            }
+        } else {
+            0
+        };
+        Self { upgrades_left, downgrades_left, did_upgrade: false, did_downgrade: false }
+    }
+}
+
+/// What one world owner's step decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorldStep {
+    /// The cap to write over the title's, if not the title's own.
+    cap: Option<u64>,
+    /// The owner's new hold, if it changes.
+    hold: Option<u64>,
+    /// The title's change was held back.
+    clamped: bool,
+}
+
+/// One world owner's cap after the title's fit (`cur_cap`), against its
+/// hold (`hold`, [`WORLD_CAP_HOLD`]): no more than `world_max_cap`; a
+/// lowering let through while the allowance lasts, else the held cap kept;
+/// a raise only once the hold is [`HYSTERESIS_MS`] old and the allowance
+/// lasts, except an urgent close-up (the finest band asked for an owner
+/// held at the coarsest, the pool not starved).
+fn world_step(cur_cap: u64, desired_band: u64, hold: u64, world_max_cap: u64, s: &FitState, a: &mut Allowance) -> WorldStep {
+    let mut step = WorldStep { cap: None, hold: None, clamped: false };
+    let mut cur = cur_cap;
+    if cur > world_max_cap {
+        step.cap = Some(world_max_cap);
+        cur = world_max_cap;
+    }
+    if !s.pool_active() {
+        return step;
+    }
+    let held_ms = hold >> 3;
+    let held_enc = hold & 7;
+    let prev_cap = held_enc.saturating_sub(1).min(world_max_cap);
+    let held_cap = if held_enc == 0 { world_max_cap } else { prev_cap };
+    let stamp = |cap: u64| (s.now_ms << 3) | (cap + 1);
+    if cur < held_cap {
+        if a.downgrades_left > 0 {
+            a.downgrades_left -= 1;
+            a.did_downgrade = true;
+            step.hold = Some(stamp(cur));
+        } else {
+            step.cap = Some(held_cap);
+            step.clamped = true;
+        }
+    } else if cur < world_max_cap && cur == held_cap {
+        step.hold = Some(stamp(cur));
+    } else if cur < world_max_cap || held_enc != 0 {
+        let urgent_closeup = !s.starved && desired_band >= 3 && prev_cap == 0;
+        if !urgent_closeup && (a.upgrades_left == 0 || s.now_ms.saturating_sub(held_ms) < HYSTERESIS_MS) {
+            step.cap = Some(prev_cap);
+            step.clamped = true;
+        } else {
+            if a.upgrades_left > 0 {
+                a.upgrades_left -= 1;
+                a.did_upgrade = true;
+            }
+            step.hold = Some(if cur < world_max_cap { stamp(cur) } else { 0 });
+        }
+    }
+    step
+}
+
+/// After `tex_stream_budget_fit(ctx)` (`MipCounts::budget_fit`): owners
+/// [`MipCapMode`] protects are put back at full detail (cap 3); in `peds`
+/// mode world owners are capped and their cap changes paced
+/// ([`world_step`]). One register argument; the result passed back.
+extern "system" fn budget_fit_hook(ctx: usize) -> u64 {
+    // SAFETY: the function as it was, with its own argument.
+    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(BUDGET_FIT_ORIG.load(Ordering::Acquire)) };
+    let ret = original(ctx);
+    let mode = BUDGET_FIT_MODE.load(Ordering::Relaxed);
+    let Some(state) = BUDGET_FIT_STATE.get().filter(|_| mode != MipCapMode::Off as usize) else { return ret };
+    let do_log = BUDGET_FIT_TRACE.load(Ordering::Relaxed)
+        && BUDGET_FIT_LOG_AT.try_lock().ok().is_some_and(|mut g| {
+            if g.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)) {
+                false
+            } else {
+                *g = Some(std::time::Instant::now());
+                true
+            }
+        });
+    // SAFETY: the title's globals at this build's offsets (`MipBudgetFit`),
+    // read on the thread that just ran the fit over them; the owner records
+    // they point to live while the fit's caller holds them.
+    unsafe {
+        let base = state.base;
+        let count = ((base + state.fit.owner_count) as *const u32).read() as usize;
+        let order = ((base + state.fit.owner_order) as *const *const u32).read();
+        let owners = ((base + state.fit.owners) as *const *mut u8).read();
+        let nodes = ((base + state.fit.owner_nodes) as *const usize).read();
+        let entries = ((base + state.fit.owner_entries) as *const usize).read();
+        if order.is_null() || owners.is_null() || count == 0 {
+            return ret;
+        }
+        let s = FitState {
+            now_ms: hysteresis_now_ms(),
+            used: ((base + state.used) as *const u64).read(),
+            budget: ((base + state.budget) as *const u64).read(),
+            starved: ((base + state.starved) as *const u8).read() != 0,
+            vram_pressure: larp_hle::cardmem::pressure_level() >= 1,
+        };
+        let mut a = Allowance::new(&s, LAST_UPGRADE_MS.load(Ordering::Relaxed), LAST_DOWNGRADE_MS.load(Ordering::Relaxed));
+        let world_max_cap = s.world_max_cap(WORLD_MAX_CAP.load(Ordering::Relaxed) as u64);
+        let table = world_cap_table();
+        let (mut protected, mut restored, mut clamped) = (0u32, 0u32, 0u32);
+        for idx in 0..count {
+            let id = (order.add(idx).read() & 0xFFFF) as usize;
+            if id == 0 {
+                continue;
+            }
+            let owner = owners.add((id - 1) * 16);
+            let desired_band = u64::from((owner.add(0xD).read() >> 1) & 7);
+            let keep = match mode {
+                1 => owner_is_ped(state, nodes, entries, owner),
+                2 => true,
+                3 => desired_band >= 3,
+                _ => false,
+            };
+            let cap_byte = owner.add(0xE);
+            let old = cap_byte.read();
+            let cur_cap = u64::from((old >> 1) & 7);
+            if keep {
+                protected += 1;
+                if cur_cap != 3 {
+                    cap_byte.write(with_cap(old, 3));
+                    restored += 1;
+                }
+                continue;
+            }
+            if mode != MipCapMode::Peds as usize {
+                continue;
+            }
+            let slot = &table[id];
+            let step = world_step(cur_cap, desired_band, slot.load(Ordering::Relaxed), world_max_cap, &s, &mut a);
+            if let Some(cap) = step.cap {
+                cap_byte.write(with_cap(old, cap));
+            }
+            if let Some(hold) = step.hold {
+                slot.store(hold, Ordering::Relaxed);
+            }
+            clamped += u32::from(step.clamped);
+        }
+        if a.did_upgrade {
+            LAST_UPGRADE_MS.store(s.now_ms, Ordering::Relaxed);
+        }
+        if a.did_downgrade {
+            LAST_DOWNGRADE_MS.store(s.now_ms, Ordering::Relaxed);
+        }
+        if do_log {
+            tracing::info!(
+                "mip cap: owners {count}, protected {protected}, restored {restored}, held back {clamped}, pool \
+                 {:.1}/{:.1} MB, starved {}",
+                s.used as f64 / 1048576.0,
+                s.budget as f64 / 1048576.0,
+                u8::from(s.starved),
+            );
+        }
+    }
+    ret
+}
+
+/// `LARP_MIP_CAP_MODE`: unset, empty, `off` or `0` leave the title's fit
+/// alone; `peds`, `all` or `band3` pick what keeps full detail. Anything
+/// else is off.
+fn parse_mip_cap_mode(raw: Option<&str>) -> MipCapMode {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("peds") => MipCapMode::Peds,
+        Some("all") => MipCapMode::All,
+        Some("band3") => MipCapMode::Band3,
+        _ => MipCapMode::Off,
+    }
+}
+
+/// `LARP_WORLD_MAX_CAP`: 1 to 3 (clamped), 3 when unset or not a number.
+fn parse_world_max_cap(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).map_or(3, |v| v.clamp(1, 3))
+}
+
+/// Detours `tex_stream_budget_fit` in the image at `base` when
+/// `LARP_MIP_CAP_MODE` asks for it and the build has
+/// `MipCounts::budget_fit`; nothing otherwise.
+///
+/// Off by default: the hook rewrites the title's texture caps every fit
+/// from tables read without bounds checks, keeping protected owners at full
+/// detail even when the title lowers them to fit its pool, so on a card
+/// short of memory it can starve the pool for everything else. The layer's
+/// own streaming pressure (`cardmem`) already thins far textures under
+/// pressure. Call before the title runs.
+pub fn mip_budget_cap(blake3_hex: &str, base: usize) {
+    let raw = std::env::var("LARP_MIP_CAP_MODE").ok();
+    let mode = parse_mip_cap_mode(raw.as_deref());
+    if mode == MipCapMode::Off {
+        if raw.as_deref().is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "off" | "0")) {
+            tracing::warn!(value = raw.as_deref(), "mip cap: LARP_MIP_CAP_MODE not peds, all, band3 or off; off");
+        }
+        return;
+    }
+    let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
+        tracing::info!("mip cap: LARP_MIP_CAP_MODE set, but this build has no texture owner tables; off");
+        return;
+    };
+    let Some(fit) = m.budget_fit else {
+        tracing::info!("mip cap: LARP_MIP_CAP_MODE set, but this build has no tex_stream_budget_fit; off");
+        return;
+    };
+    let world_max_cap = parse_world_max_cap(std::env::var("LARP_WORLD_MAX_CAP").ok().as_deref());
+    let _ = BUDGET_FIT_STATE.set(BudgetFitState { base, fit, used: m.used, budget: m.budget, starved: m.starved });
+    BUDGET_FIT_MODE.store(mode as usize, Ordering::Release);
+    WORLD_MAX_CAP.store(world_max_cap, Ordering::Release);
+    BUDGET_FIT_TRACE.store(std::env::var_os("LARP_TRACE_MIPS").is_some(), Ordering::Release);
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, its entry compared by the call; no title code runs yet.
+    match unsafe {
+        larp_loader::detour(base + fit.fit.rva, fit.fit.entry, fit.fit.rip_relative, budget_fit_hook as *const () as usize, &BUDGET_FIT_ORIG)
+    } {
+        Ok(()) => tracing::info!(
+            "mip cap: tex_stream_budget_fit at title+{:#x} hooked ({mode:?}, world cap at most {world_max_cap})",
+            fit.fit.rva
+        ),
+        Err(e) => {
+            BUDGET_FIT_MODE.store(MipCapMode::Off as usize, Ordering::Release);
+            tracing::warn!("mip cap: tex_stream_budget_fit at title+{:#x} not hooked: {e}", fit.fit.rva);
+        }
+    }
+}
+
 /// `frame_settings_mgr_apply` and `frame_settings_mgr_update` as they were.
 static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "diagnostics")]
@@ -3112,5 +3517,148 @@ mod backbuffer_budget_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod mip_budget_cap_tests {
+    use super::{
+        Allowance, FitState, HYSTERESIS_MS, MipCapMode, WorldStep, parse_mip_cap_mode, parse_world_max_cap, with_cap,
+        world_step,
+    };
+
+    const MB: u64 = 1 << 20;
+
+    fn state(now_ms: u64) -> FitState {
+        FitState { now_ms, used: 2048 * MB, budget: 4096 * MB, starved: false, vram_pressure: false }
+    }
+
+    fn hold(at_ms: u64, cap: u64) -> u64 {
+        (at_ms << 3) | (cap + 1)
+    }
+
+    #[test]
+    fn mode_and_world_cap_parse_with_off_the_default() {
+        for raw in [None, Some(""), Some("off"), Some(" OFF "), Some("0"), Some("bogus")] {
+            assert_eq!(parse_mip_cap_mode(raw), MipCapMode::Off, "{raw:?}");
+        }
+        assert_eq!(parse_mip_cap_mode(Some("peds")), MipCapMode::Peds);
+        assert_eq!(parse_mip_cap_mode(Some(" Peds ")), MipCapMode::Peds);
+        assert_eq!(parse_mip_cap_mode(Some("all")), MipCapMode::All);
+        assert_eq!(parse_mip_cap_mode(Some("BAND3")), MipCapMode::Band3);
+        assert_eq!(parse_world_max_cap(None), 3);
+        assert_eq!(parse_world_max_cap(Some("0")), 1);
+        assert_eq!(parse_world_max_cap(Some(" 2 ")), 2);
+        assert_eq!(parse_world_max_cap(Some("99")), 3);
+        assert_eq!(parse_world_max_cap(Some("bad")), 3);
+    }
+
+    #[test]
+    fn the_cap_bits_change_and_the_others_stay() {
+        assert_eq!(with_cap(0b1010_0001, 3), 0b1010_0111);
+        assert_eq!(with_cap(0b1010_0111, 1), 0b1010_0011);
+        assert_eq!(with_cap(0xFF, 0), 0xF1);
+        // Only three bits are ever written.
+        assert_eq!(with_cap(0, 9), 0b0000_0010);
+    }
+
+    #[test]
+    fn world_caps_stay_under_the_limit_and_pressure_lowers_it() {
+        let s = state(10_000);
+        assert_eq!(s.world_max_cap(3), 3);
+        assert_eq!(s.world_max_cap(0), 1);
+        let pressed = FitState { vram_pressure: true, ..s };
+        assert_eq!(pressed.world_max_cap(3), 2);
+        assert_eq!(pressed.world_max_cap(1), 1);
+        let mut a = Allowance::new(&s, 0, 0);
+        let step = world_step(3, 1, 0, 2, &s, &mut a);
+        assert_eq!(step.cap, Some(2));
+        // A small pool is left to the title past the limit.
+        let idle = FitState { used: 512 * MB, ..s };
+        let step = world_step(3, 1, hold(9_990, 0), 2, &idle, &mut a);
+        assert_eq!(step, WorldStep { cap: Some(2), hold: None, clamped: false });
+    }
+
+    #[test]
+    fn a_raise_waits_out_the_hold_then_goes_through() {
+        let held_at = 50_000;
+        let h = hold(held_at, 1);
+        // Within the hold: the title's raise to 3 is put back to 1.
+        let s = state(held_at + HYSTERESIS_MS - 1);
+        let mut a = Allowance::new(&s, 0, 0);
+        let step = world_step(3, 2, h, 3, &s, &mut a);
+        assert_eq!(step, WorldStep { cap: Some(1), hold: None, clamped: true });
+        assert!(!a.did_upgrade);
+        // Once the hold is old enough the raise goes through and clears it.
+        let s = state(held_at + HYSTERESIS_MS);
+        let mut a = Allowance::new(&s, 0, 0);
+        let step = world_step(3, 2, h, 3, &s, &mut a);
+        assert_eq!(step, WorldStep { cap: None, hold: Some(0), clamped: false });
+        assert!(a.did_upgrade);
+        // A raise to below the limit holds at its new cap.
+        let mut a = Allowance::new(&s, 0, 0);
+        let step = world_step(2, 2, h, 3, &s, &mut a);
+        assert_eq!(step.hold, Some(hold(s.now_ms, 2)));
+    }
+
+    #[test]
+    fn a_stable_cap_below_the_limit_restarts_its_hold() {
+        let s = state(70_000);
+        let mut a = Allowance::new(&s, 0, 0);
+        let step = world_step(1, 1, hold(60_000, 1), 3, &s, &mut a);
+        assert_eq!(step, WorldStep { cap: None, hold: Some(hold(70_000, 1)), clamped: false });
+    }
+
+    #[test]
+    fn an_urgent_close_up_skips_the_hold_unless_starved() {
+        let s = state(80_000);
+        let h = hold(s.now_ms - 10, 0);
+        let mut a = Allowance::new(&s, 0, 0);
+        let step = world_step(3, 3, h, 3, &s, &mut a);
+        assert!(!step.clamped);
+        assert_eq!(step.cap, None);
+        let starved = FitState { starved: true, ..s };
+        let mut a = Allowance::new(&starved, 0, 0);
+        let step = world_step(3, 3, h, 3, &starved, &mut a);
+        assert!(step.clamped);
+        assert_eq!(step.cap, Some(0));
+        // Band 2 is no close-up.
+        let mut a = Allowance::new(&s, 0, 0);
+        assert!(world_step(3, 2, h, 3, &s, &mut a).clamped);
+    }
+
+    #[test]
+    fn lowerings_are_rationed_and_the_rest_keep_their_held_cap() {
+        let s = state(90_000);
+        let mut a = Allowance::new(&s, 0, 0);
+        let first = a.downgrades_left;
+        assert!(first > 0);
+        for _ in 0..first {
+            let step = world_step(1, 1, 0, 3, &s, &mut a);
+            assert_eq!(step.hold, Some(hold(s.now_ms, 1)));
+            assert!(!step.clamped);
+        }
+        assert!(a.did_downgrade);
+        let step = world_step(1, 1, 0, 3, &s, &mut a);
+        assert_eq!(step, WorldStep { cap: Some(3), hold: None, clamped: true });
+    }
+
+    #[test]
+    fn the_allowance_follows_the_pool_and_the_intervals() {
+        let roomy = state(100_000);
+        assert_eq!(Allowance::new(&roomy, 0, 0).upgrades_left, super::UPGRADE_BURST_HEADROOM);
+        let tight = FitState { used: roomy.budget - 64 * MB, ..roomy };
+        let a = Allowance::new(&tight, 0, 0);
+        assert_eq!(a.upgrades_left, super::UPGRADE_BURST_TIGHT);
+        assert_eq!(a.downgrades_left, super::DOWNGRADE_BURST * 2);
+        let starved = FitState { starved: true, ..roomy };
+        let a = Allowance::new(&starved, 0, 0);
+        assert_eq!(a.upgrades_left, 0);
+        assert_eq!(a.downgrades_left, super::DOWNGRADE_BURST * 6);
+        let pressed = FitState { vram_pressure: true, ..roomy };
+        assert_eq!(Allowance::new(&pressed, 0, 0).upgrades_left, 0);
+        // Inside the intervals nothing changes.
+        let a = Allowance::new(&roomy, roomy.now_ms - 1, roomy.now_ms - 1);
+        assert_eq!((a.upgrades_left, a.downgrades_left), (0, 0));
     }
 }

@@ -35,7 +35,13 @@ impl Caller {
 
 /// At most one pending wake and one batch of unsubmitted destinations.
 /// A slow worker samples the current frame, never a backlog of old budgets.
-/// Worker placement is opt-in until it also improves slow frames.
+/// Worker placement is the default (`LARP_COMPACT_TEXTURES=sync` for the
+/// submission thread): the relocations' placed resources are made off the
+/// submission thread, which only publishes a ready batch (both locks taken
+/// by `try_lock`). Its drain of the handles' copies (`mips::take`) can
+/// still wait out a worker's scan of the handles, as it waits out the
+/// storage workers. The worker takes the handles lock alone and the ready
+/// batch alone, never both, so no lock order is added.
 pub(super) fn submit(frame: u64) {
     static WORKER: OnceLock<Option<Ahead<()>>> = OnceLock::new();
     if LAST_REQUEST.load(Relaxed) == frame {

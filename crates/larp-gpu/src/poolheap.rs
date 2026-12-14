@@ -448,14 +448,15 @@ pub(crate) fn map(resource: &ID3D12Resource, heap: &ID3D12Heap, tiles: &[u32]) -
 /// The mappings made since the last submission ([`map`]), on the graphics
 /// queue ahead of this one's lists (`Host::submit`, as `crate::sparse`'s):
 /// new mappings, which nothing sent before reaches.
+///
+/// Called at several points of every submission (before the texture sends,
+/// before the owned copies' uploads, with the reserved buffers' mappings):
+/// only a submission with new mappings ([`take_due`]) updates tiles or
+/// signals the tiles' fence, and the copy queue waits on that fence only
+/// while a signal is ahead of what it waited for and the fence has not
+/// reached it (`Host::copies_behind_tiles`). No queue waits for nothing.
 pub(crate) fn send(host: &crate::host::Host) {
-    if !MAPPINGS_DUE.swap(false, Acquire) {
-        return;
-    }
-    let mappings = std::mem::take(&mut *MAPPINGS.lock().unwrap_or_else(|e| e.into_inner()));
-    if mappings.is_empty() {
-        return;
-    }
+    let Some(mappings) = take_due(&MAPPINGS_DUE, &MAPPINGS) else { return };
     host.tiles_send(false, |queue| {
         for m in &mappings {
             let first = [D3D12_TILED_RESOURCE_COORDINATE::default()];
@@ -487,6 +488,18 @@ pub(crate) fn send(host: &crate::host::Host) {
     // waits for both the tile mappings and any earlier graphics flights using
     // those physical tiles before copying into a newly mapped tiled buffer.
     host.geometry_tiles_sent();
+}
+
+/// The mappings made since the last send, if any: the flag is looked at
+/// first, so a send with none takes no lock. A mapping pushed between the
+/// flag's clearing and the take goes with this send; its flag, set again
+/// after it, makes the next send find nothing and return.
+fn take_due<T>(due: &AtomicBool, pending: &Mutex<Vec<T>>) -> Option<Vec<T>> {
+    if !due.swap(false, Acquire) {
+        return None;
+    }
+    let taken = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
+    (!taken.is_empty()).then_some(taken)
 }
 
 enum Why {
@@ -1297,6 +1310,31 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
         (common.min(bytes) as u128 * size as u128 / bytes.max(1) as u128) as u64
     };
     scaled(bytes_a, size_a).min(scaled(bytes_b, size_b))
+}
+
+#[cfg(test)]
+mod send_tests {
+    use super::take_due;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn only_due_mappings_are_sent() {
+        let due = AtomicBool::new(false);
+        let pending = Mutex::new(vec![1u32]);
+        // Not flagged: nothing is taken, the pending list is left alone.
+        assert_eq!(take_due(&due, &pending), None);
+        assert_eq!(*pending.lock().unwrap(), [1]);
+        due.store(true, Ordering::Release);
+        assert_eq!(take_due(&due, &pending), Some(vec![1]));
+        assert!(!due.load(Ordering::Acquire));
+        assert!(pending.lock().unwrap().is_empty());
+        // Flagged with nothing pending (taken by an earlier send): no send.
+        due.store(true, Ordering::Release);
+        assert_eq!(take_due(&due, &pending), None);
+        assert!(!due.load(Ordering::Acquire));
+        assert_eq!(take_due(&due, &pending), None);
+    }
 }
 
 #[cfg(test)]

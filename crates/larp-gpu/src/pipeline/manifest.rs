@@ -113,6 +113,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
     "LARP_PIPELINE_HOLD_PRIORITY",
+    // Texture streaming caps and ray-tracing build pacing change what is
+    // resident or built when, never a pipeline description.
+    "LARP_MIP_CAP_MODE",
+    "LARP_WORLD_MAX_CAP",
+    "LARP_TRACE_MIPS",
+    "LARP_RT_REHYDRATE_BUDGET",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
@@ -883,6 +889,7 @@ mod tests {
             "LARP_REPLAY_CAPTURE", "LARP_REPLAY_AFTER", "LARP_REPLAY_LIVE", "LARP_REPLAY_UNPACED",
             "LARP_TABLE_REPLAY_CAPTURE", "LARP_TABLE_REPLAY_AFTER",
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
+            "LARP_MIP_CAP_MODE", "LARP_WORLD_MAX_CAP", "LARP_TRACE_MIPS", "LARP_RT_REHYDRATE_BUDGET",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));

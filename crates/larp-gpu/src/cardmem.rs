@@ -373,6 +373,37 @@ impl Pressure {
     }
 }
 
+/// A condition looked at once or more a frame (the card past the
+/// compaction threshold, `crate::mips`) that counts only once it has held
+/// for a number of looks in a row: a one-frame spike of the card's use, as
+/// a burst of streaming while driving makes, starts no compaction. The
+/// streaming pressure itself is stepped with its own hysteresis
+/// ([`Pressure`]: [`RAISE_FRAMES`] up, [`LOWER_FRAMES`] down).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Sustain {
+    /// The frame last looked in.
+    frame: Option<u64>,
+    /// Frames in a row the condition held, up to that one.
+    streak: u32,
+}
+
+impl Sustain {
+    pub(crate) const NEW: Sustain = Sustain { frame: None, streak: 0 };
+
+    /// Looks at the condition `held` in `frame`; whether it has held for
+    /// `need` frames in a row. A second look in a frame counts no frame
+    /// again, and one where the condition no longer holds ends the streak.
+    pub(crate) fn observe(&mut self, frame: u64, held: bool, need: u32) -> bool {
+        if !held {
+            self.streak = 0;
+        } else if self.frame != Some(frame) {
+            self.streak = self.streak.saturating_add(1);
+        }
+        self.frame = Some(frame);
+        self.streak >= need
+    }
+}
+
 /// [`Pressure::level`], read at every band.
 static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
 /// The frame the pressure was last stepped in.
@@ -975,5 +1006,28 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn a_one_frame_spike_does_not_count_as_sustained() {
+        let mut s = Sustain::NEW;
+        assert!(!s.observe(1, true, 4));
+        assert!(!s.observe(2, false, 4));
+        // Several looks in one frame count it once.
+        for _ in 0..8 {
+            assert!(!s.observe(3, true, 4));
+        }
+        assert!(!s.observe(4, true, 4));
+        assert!(!s.observe(5, true, 4));
+        assert!(s.observe(6, true, 4));
+        assert!(s.observe(6, true, 4));
+        // A look in the same frame that sees it gone ends the streak.
+        assert!(!s.observe(6, false, 4));
+        assert!(!s.observe(7, true, 4));
+        // A need of 0 or 1 passes at once.
+        let mut s = Sustain::NEW;
+        assert!(s.observe(1, true, 1));
+        let mut s = Sustain::NEW;
+        assert!(s.observe(9, false, 0));
     }
 }

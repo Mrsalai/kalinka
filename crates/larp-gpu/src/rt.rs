@@ -891,6 +891,10 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// A rehydrated bottom level: the key of the inputs it was built from
+    /// ([`content_key`]); 0 for any other. A rehydrate at its address with the same key
+    /// would build the same structure, and is skipped ([`rehydrated`]).
+    content: u64,
 }
 
 impl Structure {
@@ -1014,6 +1018,8 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
 
 /// Maps `s` at `at`.
 fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
+    // (the map's lock, then the pacing's: never the other way round)
+    superseded(at);
     let new = bottom(&s);
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
@@ -1350,9 +1356,10 @@ pub(crate) fn released(at: usize, len: usize) {
     let (from, to) = (at as u64, at as u64 + len as u64);
     let ended_here: Vec<(u64, Structure)> = {
         let mut m = map();
-        let Some(m) = m.as_mut() else { return };
-        let names: Vec<u64> = m.range(from..to).map(|(&a, _)| a).collect();
-        names.into_iter().filter_map(|a| gone(m, a).map(|s| (a, s))).collect()
+        m.as_mut().map_or_else(Vec::new, |m| {
+            let names: Vec<u64> = m.range(from..to).map(|(&a, _)| a).collect();
+            names.into_iter().filter_map(|a| gone(m, a).map(|s| (a, s))).collect()
+        })
     };
     for (name, s) in ended_here {
         C[C_ENDED_WITH_MEMORY].fetch_add(1, Ordering::Relaxed);
@@ -1363,6 +1370,8 @@ pub(crate) fn released(at: usize, len: usize) {
         with(&ENDED, |e| e.insert(name, ()));
         ended(name, Some(s));
     }
+    // (the map's lock is let go: the pacing's is taken alone)
+    cancel_released(from, to);
 }
 
 /// The host GPU address of the top level a structure view names, for a translated query
@@ -2333,6 +2342,8 @@ struct Job {
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
+    /// A rehydrate's key of its inputs ([`content_key`]); 0 for a build's.
+    content: u64,
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
@@ -2358,6 +2369,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     }
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
+    // Rehydrates paced from earlier frames go first, so this call's top levels can name them.
+    drain_paced(list);
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
@@ -2535,7 +2548,6 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
-    let mut jobs = Vec::new();
     // (the description's index, its address, its destination)
     let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(4096)))
         .filter_map(|i| {
@@ -2544,21 +2556,549 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         })
         .collect();
     // A rehydrate where a structure stands: the title rehydrates a blob again while its
-    // resource is loaded (or names one where its memory was not seen taken back).
-    let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
-    C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
+    // resource is loaded (or names one where its memory was not seen taken back). Its key
+    // ([`content_key`]), for those built from the same inputs.
+    let standing: HashMap<u64, u64> = map_read().as_ref().map_or_else(HashMap::new, |m| {
+        dests.iter().filter_map(|e| m.get(&e.2).map(|s| (e.2, if s.top || s.lease.is_none() { 0 } else { s.content }))).collect()
+    });
+    C[C_REHYDRATE_OVER].fetch_add(standing.len() as u64, Ordering::Relaxed);
+    // Each job with the host copies it reads (taken from [`COPIES`] after each).
+    let mut made: Vec<PacedJob> = Vec::new();
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
-        if let Some(mut job) = job(dest, d + 8) {
-            job.flags &= !PERFORM_UPDATE;
-            size_job(ready, &mut job);
-            #[cfg(feature = "diagnostics")]
-            leaf_flags(&job, d, cpu as u64, i);
-            jobs.push(job);
+        let job = job(dest, d + 8);
+        let copies = COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        let Some(mut job) = job else { continue };
+        job.flags &= !PERFORM_UPDATE;
+        job.content = content_key(&job, &copies);
+        if rehydrate_budget().is_some() && standing.get(&dest).is_some_and(|&key| key != 0 && key == job.content) {
+            // The structure standing there was built from these very inputs (with pacing off,
+            // `LARP_RT_REHYDRATE_BUDGET=off`, every rehydrate builds, as before).
+            PACING[PACE_SAME].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        size_job(ready, &mut job);
+        #[cfg(feature = "diagnostics")]
+        leaf_flags(&job, d, cpu as u64, i);
+        made.push(PacedJob { job, copies });
+    }
+    let now = paced_now(made);
+    record_paced(list, now);
+}
+
+/// A key of what a rehydrate builds from: its level's flags and layout, every geometry's
+/// description as the build reads it (the host copies' addresses), the packed indices and
+/// quantised positions to decode, the transforms' bytes, and the first and last 32 bytes of
+/// each title range it reads (a range written again in place, its memory not taken back, is
+/// seen). Never 0.
+fn content_key(job: &Job, copies: &[CopyRead]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (job.top, job.flags & !PERFORM_UPDATE, job.count, job.geometries.len()).hash(&mut h);
+    for d in &job.geometries {
+        // SAFETY: triangle descriptions (`geometry` makes only those).
+        let t = unsafe { d.Anonymous.Triangles };
+        (d.Flags.0, t.IndexFormat.0, t.VertexFormat.0, t.IndexCount, t.VertexCount).hash(&mut h);
+        (t.IndexBuffer, t.VertexBuffer.StartAddress, t.VertexBuffer.StrideInBytes).hash(&mut h);
+    }
+    job.decodes.hash(&mut h);
+    job.positions.hash(&mut h);
+    job.transforms.hash(&mut h);
+    for (_, at, len) in copies {
+        (at, len).hash(&mut h);
+        read::<[u64; 4]>(*at).hash(&mut h);
+        read::<[u64; 4]>(at + len.saturating_sub(32)).hash(&mut h);
+    }
+    h.finish().max(1)
+}
+
+// ---- rehydrate pacing ----
+//
+// A burst of streaming (driving fast through the city) brings dozens of prebuilt structures
+// in one frame, each a full build on the GPU ([`rehydrated`]). Past a budget of builds a frame
+// (`LARP_RT_REHYDRATE_BUDGET`, [`DEFAULT_REHYDRATE_BUDGET`]; `0` or `off` none) the rest wait,
+// in the order they came, for the next frames: recorded on the list of the title's next build
+// or rehydrate call ([`drain_paced`]), ahead of that call's own builds, within that frame's
+// budget. Until then no host structure stands at their address (or the one there before
+// stays), and a top level built meanwhile gives an instance naming one mask 0, as it does any
+// bottom level not built: what it adds appears a frame or two later instead of the frame
+// taking every build at once.
+//
+// Lifetimes: a waiting rehydrate holds the host copies it reads (each its own buffer) and the
+// transforms' bytes as read at the call; its inputs are read again from title memory when it is
+// recorded ([`record_with`] brings the copies up to date). Only a rehydrate into streamed
+// memory that reads only streamed memory waits ([`waits`]), and one whose destination or any range it reads is
+// taken back by the streaming allocator is dropped then ([`released`], [`cancel_released`]):
+// nothing builds from memory given back. One whose address a later build, copy or rehydrate
+// puts a structure at is dropped too ([`put`], [`superseded`]): the newest call wins.
+
+/// Rehydrates recorded a frame at most by default (`LARP_RT_REHYDRATE_BUDGET`).
+const DEFAULT_REHYDRATE_BUDGET: usize = 16;
+/// Rehydrates waiting at most; past it, one is recorded at its call (counted).
+const MOST_PACED: usize = 1024;
+
+/// `LARP_RT_REHYDRATE_BUDGET`: unset or empty the default; `0` or `off` no pacing; a
+/// count of rehydrates a frame; anything else the default.
+fn parse_rehydrate_budget(raw: Option<&str>) -> Option<usize> {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off") => None,
+        Some(v) if !v.is_empty() => Some(v.parse::<usize>().ok().filter(|&n| n > 0).unwrap_or_else(|| {
+            tracing::warn!(value = v, "host ray tracing: invalid LARP_RT_REHYDRATE_BUDGET, using {DEFAULT_REHYDRATE_BUDGET}");
+            DEFAULT_REHYDRATE_BUDGET
+        })),
+        _ => Some(DEFAULT_REHYDRATE_BUDGET),
+    }
+}
+
+/// The rehydrates a frame may record, `None` with no pacing.
+fn rehydrate_budget() -> Option<usize> {
+    static BUDGET: OnceLock<Option<usize>> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let budget = parse_rehydrate_budget(std::env::var("LARP_RT_REHYDRATE_BUDGET").ok().as_deref());
+        match budget {
+            Some(n) => tracing::info!("host ray tracing: rehydrates paced to {n} a frame (LARP_RT_REHYDRATE_BUDGET)"),
+            None => tracing::info!("host ray tracing: rehydrates not paced (LARP_RT_REHYDRATE_BUDGET=off)"),
+        }
+        budget
+    })
+}
+
+/// A rehydrate's job with the host copies it reads.
+struct PacedJob {
+    job: Job,
+    copies: Vec<CopyRead>,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the rest is plain data and `Arc`s of shared
+// records.
+unsafe impl Send for PacedJob {}
+
+/// One waiting item: the frame it came in, its destination and the title ranges it reads.
+struct Waiting<T> {
+    frame: u64,
+    dest: u64,
+    ranges: Vec<(u64, u64)>,
+    item: T,
+}
+
+/// The pacing's state: the rehydrates recorded in the frame counted, and those waiting, in
+/// the order they came.
+struct Paced<T> {
+    frame: Option<u64>,
+    used: usize,
+    queue: std::collections::VecDeque<Waiting<T>>,
+    /// Items dropped where nothing may be released (under the pager's locks, the map's),
+    /// let go at the next look outside them.
+    dropped: Vec<T>,
+}
+
+/// What [`Paced::admit`] decides for a call's new items.
+struct Admitted<T> {
+    /// Waiting items due now, first.
+    due: Vec<T>,
+    /// The new items recorded now, in their order.
+    now: Vec<T>,
+    /// New items that wait, and waiting ones they replaced (the same address).
+    deferred: usize,
+    superseded: usize,
+}
+
+impl<T> Paced<T> {
+    const fn new() -> Self {
+        Self { frame: None, used: 0, queue: std::collections::VecDeque::new(), dropped: Vec::new() }
+    }
+
+    fn roll(&mut self, frame: u64) {
+        if self.frame != Some(frame) {
+            self.frame = Some(frame);
+            self.used = 0;
         }
     }
-    record(list, jobs, true);
+
+    /// The waiting items of earlier frames the budget lets through now, oldest first.
+    fn take_due(&mut self, frame: u64, budget: usize) -> Vec<T> {
+        self.roll(frame);
+        let mut due = Vec::new();
+        while self.used < budget && self.queue.front().is_some_and(|w| w.frame < frame) {
+            due.extend(self.queue.pop_front().map(|w| w.item));
+            self.used += 1;
+        }
+        due
+    }
+
+    /// A call's new `items` (with their destination and the title ranges they read; `None`:
+    /// one that may not wait) in `frame`: the waiting ones due first, then as many new ones
+    /// as the budget leaves, then those that may not wait; the rest wait. Past
+    /// [`MOST_PACED`] waiting, a new one is recorded now (counted in `overflowed`).
+    fn admit(
+        &mut self,
+        frame: u64,
+        budget: usize,
+        items: Vec<(Option<(u64, Vec<(u64, u64)>)>, T)>,
+        overflowed: &mut usize,
+    ) -> Admitted<T> {
+        let due = self.take_due(frame, budget);
+        let (mut now, mut deferred, mut superseded) = (Vec::new(), 0, 0);
+        for (wait, item) in items {
+            let Some((dest, ranges)) = wait else {
+                now.push(item);
+                continue;
+            };
+            // (nothing waits ahead of it from an earlier frame once the budget has room)
+            if self.used < budget {
+                self.used += 1;
+                now.push(item);
+            } else if self.queue.len() >= MOST_PACED {
+                *overflowed += 1;
+                now.push(item);
+            } else {
+                superseded += self.supersede(dest);
+                self.queue.push_back(Waiting { frame, dest, ranges, item });
+                deferred += 1;
+            }
+        }
+        Admitted { due, now, deferred, superseded }
+    }
+
+    /// Drops the waiting item at `dest`, if any; how many.
+    fn supersede(&mut self, dest: u64) -> usize {
+        self.drop_where(|w| w.dest == dest)
+    }
+
+    /// Drops the waiting items whose destination or any range they read meets `[from, to)`;
+    /// how many.
+    fn cancel(&mut self, from: u64, to: u64) -> usize {
+        let meets = |at: u64, len: u64| at < to && from < at.saturating_add(len.max(1));
+        self.drop_where(|w| meets(w.dest, 1) || w.ranges.iter().any(|&(at, len)| meets(at, len)))
+    }
+
+    fn drop_where(&mut self, mut f: impl FnMut(&Waiting<T>) -> bool) -> usize {
+        let before = self.queue.len();
+        let mut kept = std::collections::VecDeque::with_capacity(before);
+        for w in self.queue.drain(..) {
+            if f(&w) {
+                self.dropped.push(w.item);
+            } else {
+                kept.push_back(w);
+            }
+        }
+        self.queue = kept;
+        before - self.queue.len()
+    }
+}
+
+static PACED: Mutex<Paced<PacedJob>> = Mutex::new(Paced::new());
+/// Rehydrates waiting ([`PACED`]'s queue), read without its lock.
+static PACED_WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// The pacing's counts since the last report: rehydrates that waited, recorded after waiting,
+/// dropped as their memory was taken back, dropped for a newer structure at their address,
+/// recorded at their call because too many waited, and skipped for a structure standing there
+/// from the same inputs ([`content_key`]).
+static PACING: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const PACE_DEFERRED: usize = 0;
+const PACE_DRAINED: usize = 1;
+const PACE_CANCELLED: usize = 2;
+const PACE_SUPERSEDED: usize = 3;
+const PACE_OVERFLOWED: usize = 4;
+const PACE_SAME: usize = 5;
+
+fn paced() -> std::sync::MutexGuard<'static, Paced<PacedJob>> {
+    PACED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The title ranges a rehydrate reads and its destination, when it may wait: one into
+/// streamed memory that reads only streamed memory, whose end [`released`] says, so a
+/// waiting one never builds from memory given back and used again. (A transform is read at
+/// the call, its bytes kept.) Any other is recorded at its call.
+fn waits(p: &PacedJob) -> Option<(u64, Vec<(u64, u64)>)> {
+    let dest = p.job.dest;
+    let streamed = |at: u64, len: u64| crate::pager::in_arena(at as usize, len.max(1) as usize);
+    (streamed(dest, 1) && p.copies.iter().all(|&(_, at, len)| streamed(at, len)))
+        .then(|| (dest, p.copies.iter().map(|&(_, at, len)| (at, len)).collect()))
+}
+
+/// The rehydrates of a call to record now: with pacing, the waiting ones due first, then the
+/// new ones the budget leaves room for; the others wait.
+fn paced_now(made: Vec<PacedJob>) -> Vec<PacedJob> {
+    let Some(budget) = rehydrate_budget() else { return made };
+    let frame = crate::frame::current();
+    let items: Vec<_> = made.into_iter().map(|p| (waits(&p), p)).collect();
+    let mut overflowed = 0;
+    let (admitted, dropped) = {
+        let mut q = paced();
+        let admitted = q.admit(frame, budget, items, &mut overflowed);
+        PACED_WAITING.store(q.queue.len() as u64, Ordering::Relaxed);
+        (admitted, std::mem::take(&mut q.dropped))
+    };
+    // (let go outside the pacing's lock)
+    drop(dropped);
+    PACING[PACE_DRAINED].fetch_add(admitted.due.len() as u64, Ordering::Relaxed);
+    PACING[PACE_OVERFLOWED].fetch_add(overflowed as u64, Ordering::Relaxed);
+    PACING[PACE_SUPERSEDED].fetch_add(admitted.superseded as u64, Ordering::Relaxed);
+    if admitted.deferred > 0 {
+        PACING[PACE_DEFERRED].fetch_add(admitted.deferred as u64, Ordering::Relaxed);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                deferred = admitted.deferred,
+                "host ray tracing: a frame's rehydrates passed their budget; the rest are built in the next frames \
+                 (LARP_RT_REHYDRATE_BUDGET, 0 or off for none)"
+            );
+        });
+    }
+    let mut now = admitted.due;
+    now.extend(admitted.now);
+    now
+}
+
+/// Records paced rehydrates on the title's list `list`.
+fn record_paced(list: usize, jobs: Vec<PacedJob>) {
+    if jobs.is_empty() {
+        return;
+    }
+    let mut copies = Vec::new();
+    let jobs: Vec<Job> = jobs
+        .into_iter()
+        .map(|p| {
+            copies.extend(p.copies);
+            p.job
+        })
+        .collect();
+    record_with(list, jobs, true, copies);
+}
+
+/// The waiting rehydrates of earlier frames the budget lets through now, recorded on the
+/// title's list `list` (at a build call, before its own builds).
+fn drain_paced(list: usize) {
+    if PACED_WAITING.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(budget) = rehydrate_budget() else { return };
+    let frame = crate::frame::current();
+    let (due, dropped) = {
+        let mut q = paced();
+        let due = q.take_due(frame, budget);
+        PACED_WAITING.store(q.queue.len() as u64, Ordering::Relaxed);
+        (due, std::mem::take(&mut q.dropped))
+    };
+    PACING[PACE_DRAINED].fetch_add(due.len() as u64, Ordering::Relaxed);
+    drop(dropped);
+    record_paced(list, due);
+}
+
+/// A structure is put at `at` ([`put`], under the map's lock): a rehydrate waiting there is
+/// dropped (let go at the next look).
+fn superseded(at: u64) {
+    if PACED_WAITING.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut q = paced();
+    let n = q.supersede(at);
+    if n > 0 {
+        PACED_WAITING.store(q.queue.len() as u64, Ordering::Relaxed);
+        PACING[PACE_SUPERSEDED].fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+/// Streamed memory `[from, to)` is taken back ([`released`], under the pager's locks): the
+/// rehydrates waiting into it, or reading it, are dropped (let go at the next look).
+fn cancel_released(from: u64, to: u64) {
+    if PACED_WAITING.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut q = paced();
+    let n = q.cancel(from, to);
+    if n > 0 {
+        PACED_WAITING.store(q.queue.len() as u64, Ordering::Relaxed);
+        PACING[PACE_CANCELLED].fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::{DEFAULT_REHYDRATE_BUDGET, Job, MOST_PACED, Paced, Placement, content_key, copy_len, parse_rehydrate_budget};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    fn triangles(vertices: u32, indices: u32, vb: u64, ib: u64) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+        D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(1),
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: 0,
+                    IndexFormat: if ib == 0 { DXGI_FORMAT_UNKNOWN } else { DXGI_FORMAT_R16_UINT },
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: indices,
+                    VertexCount: vertices,
+                    IndexBuffer: ib,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: vb, StrideInBytes: 12 },
+                },
+            },
+        }
+    }
+
+    fn job(geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>) -> Job {
+        Job {
+            dest: 0x1_0000,
+            top: false,
+            flags: 0,
+            count: geometries.len() as u32,
+            geometries,
+            decodes: Vec::new(),
+            positions: Vec::new(),
+            transforms: Vec::new(),
+            instances: None,
+            array: None,
+            info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+            geom_sig: 0,
+            placement: Placement::Slab,
+            scratch: None,
+            posts: Vec::new(),
+            content: 0,
+            #[cfg(feature = "diagnostics")]
+            described: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            sources: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn degenerate_geometries_need_no_position_copy() {
+        // No vertices, or no vertex buffer: no triangles, so no pool range and no pass.
+        let none = [triangles(0, 0, 0x2000, 0), triangles(9, 9, 0, 0x3000), triangles(0, 6, 0x2000, 0x3000)];
+        assert_eq!(copy_len(&none).1, 0);
+        let some = [triangles(9, 0, 0x2000, 0), triangles(4, 6, 0x2000, 0x3000)];
+        assert_eq!(copy_len(&some).1, 3 + 2);
+    }
+
+    #[test]
+    fn the_same_inputs_make_the_same_key_and_any_change_another() {
+        let base = job(vec![triangles(4, 6, 0x2000, 0x3000)]);
+        let key = content_key(&base, &[]);
+        assert_ne!(key, 0);
+        assert_eq!(key, content_key(&job(vec![triangles(4, 6, 0x2000, 0x3000)]), &[]));
+        for other in [
+            job(vec![triangles(4, 6, 0x2100, 0x3000)]),
+            job(vec![triangles(4, 6, 0x2000, 0x3100)]),
+            job(vec![triangles(5, 6, 0x2000, 0x3000)]),
+            job(vec![triangles(4, 6, 0x2000, 0x3000), triangles(3, 0, 0x4000, 0)]),
+        ] {
+            assert_ne!(content_key(&other, &[]), key);
+        }
+        let mut moved = job(vec![triangles(4, 6, 0x2000, 0x3000)]);
+        moved.transforms.push((0, 0x5000, [1; 12]));
+        assert_ne!(content_key(&moved, &[]), key);
+        let mut again = job(vec![triangles(4, 6, 0x2000, 0x3000)]);
+        again.transforms.push((0, 0x5000, [2; 12]));
+        assert_ne!(content_key(&again, &[]), content_key(&moved, &[]));
+        let mut packed = job(vec![triangles(4, 6, 0x2000, 0x3000)]);
+        packed.decodes.push((0, (0x6000, 4), 2, false, 64));
+        assert_ne!(content_key(&packed, &[]), key);
+    }
+
+    fn wait(dest: u64) -> Option<(u64, Vec<(u64, u64)>)> {
+        Some((dest, vec![(dest + 0x1000, 0x100)]))
+    }
+
+    fn items(dests: impl IntoIterator<Item = u64>) -> Vec<(Option<(u64, Vec<(u64, u64)>)>, u64)> {
+        dests.into_iter().map(|d| (wait(d), d)).collect()
+    }
+
+    #[test]
+    fn the_budget_parses_with_off_and_zero_bypassing() {
+        assert_eq!(parse_rehydrate_budget(None), Some(DEFAULT_REHYDRATE_BUDGET));
+        assert_eq!(parse_rehydrate_budget(Some("")), Some(DEFAULT_REHYDRATE_BUDGET));
+        assert_eq!(parse_rehydrate_budget(Some("0")), None);
+        assert_eq!(parse_rehydrate_budget(Some(" OFF ")), None);
+        assert_eq!(parse_rehydrate_budget(Some(" 4 ")), Some(4));
+        assert_eq!(parse_rehydrate_budget(Some("lots")), Some(DEFAULT_REHYDRATE_BUDGET));
+        assert_eq!(parse_rehydrate_budget(Some("-3")), Some(DEFAULT_REHYDRATE_BUDGET));
+    }
+
+    #[test]
+    fn a_burst_past_the_budget_drains_in_order_over_the_next_frames() {
+        let mut q = Paced::new();
+        let mut over = 0;
+        let a = q.admit(1, 4, items(0..10), &mut over);
+        assert!(a.due.is_empty());
+        assert_eq!(a.now, [0, 1, 2, 3]);
+        assert_eq!((a.deferred, a.superseded), (6, 0));
+        assert_eq!(q.queue.len(), 6);
+        // A second call in the same frame waits behind the first's.
+        let a = q.admit(1, 4, items([100]), &mut over);
+        assert!(a.due.is_empty() && a.now.is_empty());
+        // Nothing waiting from this frame drains in it.
+        assert!(q.take_due(1, 4).is_empty());
+        // Next frame: four of the oldest first.
+        assert_eq!(q.take_due(2, 4), [4, 5, 6, 7]);
+        // The budget is spent: a new call waits behind the rest.
+        let a = q.admit(2, 4, items([200]), &mut over);
+        assert!(a.due.is_empty() && a.now.is_empty());
+        // Everything waiting from earlier frames goes before a new call's.
+        let a = q.admit(3, 4, items([300]), &mut over);
+        assert_eq!(a.due, [8, 9, 100, 200]);
+        assert!(a.now.is_empty());
+        assert_eq!(q.take_due(4, 4), [300]);
+        assert!(q.queue.is_empty());
+        assert_eq!(over, 0);
+    }
+
+    #[test]
+    fn a_rehydrate_that_may_not_wait_is_recorded_at_its_call() {
+        let mut q = Paced::new();
+        let mut over = 0;
+        let mut it = items(0..3);
+        it.push((None, 99));
+        let a = q.admit(1, 2, it, &mut over);
+        assert_eq!(a.now, [0, 1, 99]);
+        assert_eq!(q.queue.len(), 1);
+    }
+
+    #[test]
+    fn taken_back_memory_drops_what_waits_into_or_reads_it() {
+        let mut q = Paced::new();
+        let mut over = 0;
+        q.admit(1, 0, items([0x10_000, 0x20_000, 0x30_000]), &mut over);
+        assert_eq!(q.queue.len(), 3);
+        // The destination's page.
+        assert_eq!(q.cancel(0x10_000, 0x10_001), 1);
+        // A range the second reads (its copy at dest + 0x1000).
+        assert_eq!(q.cancel(0x21_080, 0x22_000), 1);
+        // Next to, but not in, the third's.
+        assert_eq!(q.cancel(0x31_100, 0x32_000), 0);
+        assert_eq!(q.cancel(0x2F_000, 0x30_000), 0);
+        assert_eq!(q.queue.iter().map(|w| w.item).collect::<Vec<_>>(), [0x30_000]);
+        assert_eq!(std::mem::take(&mut q.dropped), [0x10_000, 0x20_000]);
+        assert_eq!(q.take_due(2, 8), [0x30_000]);
+    }
+
+    #[test]
+    fn a_newer_call_at_the_same_address_replaces_the_waiting_one() {
+        let mut q = Paced::new();
+        let mut over = 0;
+        q.admit(1, 0, vec![(wait(0x40_000), 1), (wait(0x50_000), 2)], &mut over);
+        let a = q.admit(1, 0, vec![(wait(0x40_000), 3)], &mut over);
+        assert_eq!((a.deferred, a.superseded), (1, 1));
+        assert_eq!(q.queue.iter().map(|w| w.item).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(q.dropped, [1]);
+        // A structure put there by a build or copy drops it too.
+        assert_eq!(q.supersede(0x40_000), 1);
+        assert_eq!(q.supersede(0x40_000), 0);
+        assert_eq!(q.take_due(2, 8), [2]);
+    }
+
+    #[test]
+    fn the_queue_is_bounded() {
+        let mut q = Paced::new();
+        let mut over = 0;
+        let a = q.admit(1, 0, items((0..MOST_PACED as u64 + 3).map(|i| i << 12)), &mut over);
+        assert_eq!(q.queue.len(), MOST_PACED);
+        assert_eq!(a.now.len(), 3);
+        assert_eq!(over, 3);
+    }
 }
 
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
@@ -2653,6 +3193,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
+        let content = from.content;
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
             return;
@@ -2754,6 +3295,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compactable,
                 compacted,
                 updated,
+                content,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -2804,6 +3346,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         placement: Placement::Slab,
         scratch: None,
         posts: Vec::new(),
+        content: 0,
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -2893,9 +3436,12 @@ fn size_job(ready: &Ready, job: &mut Job) {
 thread_local! {
     /// Host copies the jobs being made read, with the title range: brought up to date on the
     /// list the jobs are recorded on.
-    static COPIES: std::cell::RefCell<Vec<(Arc<crate::shadow::Shadow>, u64, u64)>> =
+    static COPIES: std::cell::RefCell<Vec<CopyRead>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
+
+/// A host copy a job reads, with the title range it copies (address, bytes).
+type CopyRead = (Arc<crate::shadow::Shadow>, u64, u64);
 
 /// The component bytes of a vertex format the host builds from (tier 1.1), `None` for
 /// others.
@@ -3520,6 +4066,16 @@ const T_UNREADABLE: usize = 2;
 /// passes, then the builds and the compacted sizes.
 fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     let copies = COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    record_with(list, jobs, rehydrate, copies);
+}
+
+/// [`record`] with the host copies the jobs read given. A call's builds share their
+/// barriers ([`BuildBatch`], one set before and after them; the positions' passes write
+/// disjoint ranges and take none between them), so paced rehydrates due now are recorded in
+/// one call with a rehydrate call's own ([`paced_now`]). At a build call they are recorded in a
+/// call of their own ahead of it ([`drain_paced`]): its top levels' instance tables are read
+/// before its own builds are mapped, and so name them only this way.
+fn record_with(list: usize, jobs: Vec<Job>, rehydrate: bool, copies: Vec<CopyRead>) {
     if jobs.is_empty() {
         return;
     }
@@ -4014,6 +4570,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compactable: stored_compactable,
                     compacted,
                     updated,
+                    content: if rehydrate { job.content } else { 0 },
                 },
             );
             descs.push((
@@ -5949,6 +6506,22 @@ pub(crate) fn report(frames: f64) {
             per(C_ENDED_UNLEASED),
             per(C_REHYDRATE_OVER),
             per(C_NAMED_ENDED),
+        );
+        let p: [u64; 6] = std::array::from_fn(|i| PACING[i].swap(0, Ordering::Relaxed));
+        let per_p = |i: usize| p[i] as f64 / frames;
+        tracing::debug!(
+            "  host ray tracing, rehydrate pacing ({}) per frame: waited {:.2}, built after waiting {:.2}, dropped as \
+             their memory was taken back {:.2}, dropped for a newer structure at their address {:.2}, built at their \
+             call with the queue full {:.2}, skipped for a structure standing there from the same inputs {:.2}; \
+             waiting now {}",
+            rehydrate_budget().map_or_else(|| "off".to_owned(), |n| format!("{n} a frame")),
+            per_p(PACE_DEFERRED),
+            per_p(PACE_DRAINED),
+            per_p(PACE_CANCELLED),
+            per_p(PACE_SUPERSEDED),
+            per_p(PACE_OVERFLOWED),
+            per_p(PACE_SAME),
+            PACED_WAITING.load(Ordering::Relaxed),
         );
     }
     {
