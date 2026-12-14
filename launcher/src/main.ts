@@ -2613,6 +2613,7 @@ function renderSteamControllerTab(): string {
           <label class="setting-label" for="steam-gyro-activation">${tx('Gyro activation')}</label>
           <select id="steam-gyro-activation" class="select-native" data-steam-field="gyroActivation" ${noPath ? 'disabled' : ''}>${trackpadOptions(profile.gyroActivation,[['always','Always active'],['touch','Only while touching']])}</select>
           <p class="setting-desc">${tx('In touch mode, gyro camera control is active while either trackpad or the right stick is touched.')}</p>
+          <p class="setting-desc">${tx("Right-stick touch requires SDL 3.6 or newer; trackpad touch works on all supported runtimes.")}</p>
         </div>
         ${slider('steam-gyro-sensitivity','gyroSensitivity',profile.gyroSensitivity,'Gyroscope sensitivity')}
       </section>
