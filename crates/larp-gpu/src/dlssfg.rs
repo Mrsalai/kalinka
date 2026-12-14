@@ -1504,6 +1504,11 @@ pub(crate) fn present(
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
         return false;
     }
+    // ANR failed to make Streamline's feature: given up for the run, as a
+    // generator that failed to start is (the status then says so).
+    if let Some(why) = crate::anrfg::failed() {
+        give_up(Generator::Anr, format_args!("{why}"));
+    }
     let target = wanted();
     // DLSS (or ANR in its place): Streamline generates, presents and paces.
     if target.0.through_streamline() {

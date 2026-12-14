@@ -151,14 +151,31 @@ static REAL_CREATE: AtomicUsize = AtomicUsize::new(0);
 static REAL_EVALUATE: AtomicUsize = AtomicUsize::new(0);
 static REAL_RELEASE: AtomicUsize = AtomicUsize::new(0);
 
+/// Why ANR could not make Streamline's frame generation feature, once it
+/// could not ([`crate::dlssfg`] gives ANR up for the run on it).
+static FAILED: OnceLock<String> = OnceLock::new();
+
+/// Why ANR failed to make its feature in this run, if it did.
+pub(crate) fn failed() -> Option<&'static str> {
+    FAILED.get().map(String::as_str)
+}
+
 /// `NVSDK_NGX_D3D12_CreateFeature` as Streamline calls it.
 unsafe extern "C" fn ngx_create(list: *mut c_void, feature: i32, params: *mut c_void, handle: *mut *mut c_void) -> u32 {
     if feature == FEATURE_FRAME_GENERATION && ROUTED.load(Relaxed) {
         // SAFETY: Streamline's own arguments, passed on.
-        match unsafe { create_anr(list, params, handle) } {
-            Ok(result) => return result,
-            Err(why) => tracing::error!("ANR frame generation: {why}; NVIDIA's DLSS-G makes the feature instead"),
-        }
+        return match unsafe { create_anr(list, params, handle) } {
+            Ok(result) => result,
+            // No fallback to NVIDIA's in this call: the provider may have
+            // written into Streamline's map already. The failure goes back to
+            // Streamline, and ANR is given up for the run.
+            Err((result, why)) => {
+                if FAILED.set(why.clone()).is_ok() {
+                    tracing::error!("ANR frame generation: {why}; Streamline's frame generation feature is not made");
+                }
+                result
+            }
+        };
     }
     let real = REAL_CREATE.load(Relaxed);
     if real == 0 {
@@ -172,11 +189,12 @@ unsafe extern "C" fn ngx_create(list: *mut c_void, feature: i32, params: *mut c_
     result
 }
 
-/// Makes Streamline's frame generation feature with the provider.
+/// Makes Streamline's frame generation feature with the provider; else the
+/// result to give Streamline and why.
 ///
 /// SAFETY: Streamline's arguments to `CreateFeature`.
-unsafe fn create_anr(list: *mut c_void, params: *mut c_void, handle: *mut *mut c_void) -> Result<u32, String> {
-    let api = api()?;
+unsafe fn create_anr(list: *mut c_void, params: *mut c_void, handle: *mut *mut c_void) -> Result<u32, (u32, String)> {
+    let api = api().map_err(|why| (NGX_FEATURE_NOT_FOUND, why))?;
     if let Some(populate) = api.populate {
         // The provider's own values and callbacks (the most frames it
         // generates, its settings callback) into Streamline's map, as its
@@ -192,7 +210,16 @@ unsafe fn create_anr(list: *mut c_void, params: *mut c_void, handle: *mut *mut c
     // SAFETY: Streamline's out pointer, just written or not.
     let made = if handle.is_null() { std::ptr::null_mut() } else { unsafe { *handle } };
     if !crate::dlss::succeeded(result) || made.is_null() {
-        return Err(format!("the provider's CreateFeature returned {result:#x}"));
+        if !made.is_null() {
+            // A handle written despite the failure is the provider's to let go.
+            // SAFETY: a handle the provider just gave, released once.
+            let released = unsafe { (api.release)(made) };
+            // SAFETY: Streamline's out pointer, not null here.
+            unsafe { *handle = std::ptr::null_mut() };
+            tracing::warn!(released = format_args!("{released:#x}"), "ANR frame generation: released the handle a failed CreateFeature wrote");
+        }
+        let why = format!("the provider's CreateFeature returned {result:#x} with handle {made:p}");
+        return Err((if crate::dlss::succeeded(result) { NGX_FEATURE_NOT_FOUND } else { result }, why));
     }
     held(&HANDLES).push(made as usize);
     tracing::info!(
