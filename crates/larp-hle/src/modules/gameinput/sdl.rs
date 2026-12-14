@@ -444,6 +444,10 @@ impl Raw {
             if (api.gamepad_has_sensor)(gamepad, 2) {
                 let _ = (api.get_gamepad_sensor_data)(gamepad, 2, gyro.as_mut_ptr(), 3);
             }
+            // SDL reports SI units; ignore transient invalid sensor samples.
+            if !gyro.iter().all(|v| v.is_finite()) {
+                gyro = [0.0; 3];
+            }
             Raw {
                 buttons: buttons_from(|button| (api.get_gamepad_button)(gamepad, button)),
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
