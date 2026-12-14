@@ -1401,11 +1401,12 @@ mod tests {
     #[test]
     fn launcher_controller_profile_changes_physical_button_targets_and_trackpad_modes() {
         let settings = ControllerSettings::from_ini(
-            "[buttons]\na=B\nright_paddle_1=None\n[gyro]\nenabled=false\nsensitivity=2.5\ninvert_y=true\n[trackpads]\nleft=off\nright=stick\n",
+            "[buttons]\na=B\nright_paddle_1=None\n[gyro]\nenabled=false\nactivation=touch\nsensitivity=2.5\ninvert_y=true\n[trackpads]\nleft=off\nright=stick\n",
         );
         assert_eq!(mapped_buttons_from(|b| b == 0, &settings, &BUTTONS), B);
         assert_eq!(mapped_buttons_from(|b| b == 12, &settings, &TRITON_BUTTONS), 0);
         assert!(!settings.gyro_enabled);
+        assert_eq!(settings.gyro_activation, "touch");
         assert_eq!(settings.gyro_sensitivity, 2.5);
         assert!(settings.gyro_invert_y);
         assert_eq!(settings.left_trackpad_mode, "off");
