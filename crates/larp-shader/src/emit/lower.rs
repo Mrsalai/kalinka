@@ -7954,6 +7954,12 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
+    /// Whether `first_thread_init` should run on this host: gated to AMD RDNA 2 to limit
+    /// the blast radius to RX 6000 GPUs.
+    fn first_thread_init_enabled(amd: bool, rdna2: bool) -> bool {
+        amd && rdna2
+    }
+
     /// Port of Darner `first_thread_init` (`water_shading:CS_TransmissionVolumetrics_Tiled`,
     /// Issue #24): ensures thread (0,0) of a compute group always initializes constant LDS
     /// setup writes even when its own pixel left early (e.g. next to boat hulls / horizon),
@@ -7966,6 +7972,9 @@ impl<'a> Lower<'a> {
         data: &[Operand],
         elements: &[(u32, u32)],
     ) -> Option<(V, Vec<(u32, u32)>)> {
+        if !Self::first_thread_init_enabled(host_is_amd(), host_is_rdna2()) {
+            return None;
+        }
         let StageIo::Cs(cs) = self.x.native.io else { return None };
         let p = self.x.p;
         let insts = &p.blocks[b].insts;
@@ -17177,5 +17186,39 @@ mod user_zero_tests {
         assert!(user_zero_for(true, HwStage::Vs));
         assert!(!user_zero_for(true, HwStage::Cs));
         assert!(!user_zero_for(false, HwStage::Ps));
+    }
+}
+
+#[cfg(test)]
+mod rdna2_mosaic_tests {
+    use super::{HeapNonuniform, Lower, RDNA2_NONUNIFORM, parse_heap_nonuniform};
+
+    #[test]
+    fn first_thread_init_is_gated_to_amd_rdna2() {
+        assert!(Lower::first_thread_init_enabled(true, true));
+        assert!(!Lower::first_thread_init_enabled(true, false));
+        assert!(!Lower::first_thread_init_enabled(false, true));
+        assert!(!Lower::first_thread_init_enabled(false, false));
+    }
+
+    #[test]
+    fn heap_nonuniform_parser_and_rdna2_defaults() {
+        assert!(RDNA2_NONUNIFORM.contains(&0x3e28_ebd6_128b_d351));
+        assert!(RDNA2_NONUNIFORM.contains(&0x3e7c_51f5_a390_d0f0));
+
+        assert_eq!(parse_heap_nonuniform("0"), Some(HeapNonuniform::None));
+        assert_eq!(parse_heap_nonuniform(" none "), Some(HeapNonuniform::None));
+        assert_eq!(parse_heap_nonuniform("compute"), Some(HeapNonuniform::Compute));
+        assert_eq!(parse_heap_nonuniform("all"), Some(HeapNonuniform::All));
+
+        let parsed = parse_heap_nonuniform("3e28ebd6128bd351, 3e7c51f5a390d0f0").unwrap();
+        assert_eq!(
+            parsed,
+            HeapNonuniform::Programs(&[0x3e28_ebd6_128b_d351, 0x3e7c_51f5_a390_d0f0])
+        );
+
+        assert_eq!(parse_heap_nonuniform(""), None);
+        assert_eq!(parse_heap_nonuniform("short"), None);
+        assert_eq!(parse_heap_nonuniform("zzzzzzzzzzzzzzzz"), None);
     }
 }
