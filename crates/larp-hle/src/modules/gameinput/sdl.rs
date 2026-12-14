@@ -23,7 +23,9 @@
 //! its joystick code makes message-only windows, which no enumeration of
 //! windows lists.
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
@@ -62,35 +64,165 @@ const SDL_INIT_GAMEPAD: u32 = 0x2000;
 /// our bit for it. Touchpad click (20) maps to `VIEW` alongside Back (4),
 /// matching native PlayStation HID (`super::playstation`). Not given to the
 /// title: guide, paddles, misc.
-const BUTTONS: [(c_int, u32); 15] = [
-    (0, A), // south
-    (1, B), // east
-    (2, X), // west
-    (3, Y), // north
-    (4, VIEW),
-    (5, MENU), // Steam / guide
-    (6, MENU), // start
-    (7, LEFT_STICK),
-    (8, RIGHT_STICK),
-    (9, LEFT_SHOULDER),
-    (10, RIGHT_SHOULDER),
-    (11, UP),
-    (12, DOWN),
-    (13, LEFT),
-    (14, RIGHT),
+/// SDL standard gamepad button index -> physical Steam Controller control ID.
+const BUTTONS: [(c_int, &str); 15] = [
+    (0, "a"),
+    (1, "b"),
+    (2, "x"),
+    (3, "y"),
+    (4, "back"),
+    (5, "guide"),
+    (6, "start"),
+    (7, "left_stick_click"),
+    (8, "right_stick_click"),
+    (9, "left_bumper"),
+    (10, "right_bumper"),
+    (11, "dpad_up"),
+    (12, "dpad_down"),
+    (13, "dpad_left"),
+    (14, "dpad_right"),
 ];
 
 /// Steam Triton-specific joystick button indices exposed by SDL's HIDAPI driver.
-/// Paddles are aliases because the emulated title exposes only XInput's 14 buttons.
-const TRITON_BUTTONS: [(c_int, u32); 7] = [
-    (11, VIEW),           // QAM
-    (12, RIGHT_SHOULDER), // right paddle 1
-    (13, LEFT_SHOULDER),  // left paddle 1
-    (14, RIGHT_STICK),    // right paddle 2
-    (15, LEFT_STICK),     // left paddle 2
-    (16, VIEW),           // right trackpad click
-    (17, VIEW),           // left trackpad click
+const TRITON_BUTTONS: [(c_int, &str); 7] = [
+    (11, "qam"),
+    (12, "right_paddle_1"),
+    (13, "left_paddle_1"),
+    (14, "right_paddle_2"),
+    (15, "left_paddle_2"),
+    (16, "right_trackpad_click"),
+    (17, "left_trackpad_click"),
 ];
+
+/// The launcher writes this file beside vodka.exe. It is read once per game
+/// process; changing it in the launcher takes effect on the next launch.
+const STEAM_CONTROLLER_FILE: &str = "steam-controller.ini";
+
+#[derive(Clone, Debug)]
+struct ControllerSettings {
+    button_map: BTreeMap<String, String>,
+    gyro_enabled: bool,
+    gyro_sensitivity: f32,
+    gyro_invert_x: bool,
+    gyro_invert_y: bool,
+    left_trackpad_mode: String,
+    right_trackpad_mode: String,
+}
+
+impl Default for ControllerSettings {
+    fn default() -> Self {
+        Self {
+            button_map: [
+                ("a", "A"), ("b", "B"), ("x", "X"), ("y", "Y"),
+                ("back", "View"), ("guide", "Menu"), ("start", "Menu"),
+                ("left_stick_click", "LS"), ("right_stick_click", "RS"),
+                ("left_bumper", "LB"), ("right_bumper", "RB"),
+                ("dpad_up", "DpadUp"), ("dpad_down", "DpadDown"),
+                ("dpad_left", "DpadLeft"), ("dpad_right", "DpadRight"),
+                ("qam", "View"), ("left_paddle_1", "LB"), ("right_paddle_1", "RB"),
+                ("left_paddle_2", "LS"), ("right_paddle_2", "RS"),
+                ("left_trackpad_click", "View"), ("right_trackpad_click", "View"),
+            ]
+            .into_iter()
+            .map(|(id, target)| (id.to_owned(), target.to_owned()))
+            .collect(),
+            gyro_enabled: true,
+            gyro_sensitivity: 1.5,
+            gyro_invert_x: false,
+            gyro_invert_y: false,
+            left_trackpad_mode: "stick".into(),
+            right_trackpad_mode: "stick".into(),
+        }
+    }
+}
+
+impl ControllerSettings {
+    fn target_bit(&self, id: &str) -> u32 {
+        match self.button_map.get(id).map(String::as_str).unwrap_or("None") {
+            "A" => A,
+            "B" => B,
+            "X" => X,
+            "Y" => Y,
+            "LB" => LEFT_SHOULDER,
+            "RB" => RIGHT_SHOULDER,
+            "LS" => LEFT_STICK,
+            "RS" => RIGHT_STICK,
+            "Menu" => MENU,
+            "View" => VIEW,
+            "DpadUp" => UP,
+            "DpadDown" => DOWN,
+            "DpadLeft" => LEFT,
+            "DpadRight" => RIGHT,
+            _ => 0,
+        }
+    }
+
+    fn from_ini(text: &str) -> Self {
+        let mut settings = Self::default();
+        let mut section = String::new();
+        for raw in text.trim_start_matches('\u{feff}').lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with([';', '#']) {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].to_ascii_lowercase();
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let (key, value) = (key.trim(), value.trim());
+            match section.as_str() {
+                "buttons" => {
+                    let valid_id = BUTTONS.iter().any(|(_, id)| *id == key)
+                        || TRITON_BUTTONS.iter().any(|(_, id)| *id == key);
+                    if valid_id && matches!(value, "None" | "A" | "B" | "X" | "Y" | "LB" | "RB" | "LS" | "RS" | "Menu" | "View" | "DpadUp" | "DpadDown" | "DpadLeft" | "DpadRight") {
+                        settings.button_map.insert(key.to_owned(), value.to_owned());
+                    }
+                }
+                "gyro" => match key.to_ascii_lowercase().as_str() {
+                    "enabled" => if let Some(value) = parse_bool(value) { settings.gyro_enabled = value; },
+                    "sensitivity" => if let Ok(value) = value.parse::<f32>() {
+                        if value.is_finite() && (0.1..=10.0).contains(&value) { settings.gyro_sensitivity = value; }
+                    },
+                    "invert_x" => if let Some(value) = parse_bool(value) { settings.gyro_invert_x = value; },
+                    "invert_y" => if let Some(value) = parse_bool(value) { settings.gyro_invert_y = value; },
+                    _ => {}
+                },
+                "trackpads" => match key.to_ascii_lowercase().as_str() {
+                    "left" if matches!(value, "stick" | "off") => settings.left_trackpad_mode = value.to_owned(),
+                    "right" if matches!(value, "stick" | "off") => settings.right_trackpad_mode = value.to_owned(),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        settings
+    }
+
+    fn load() -> Self {
+        let path = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join(STEAM_CONTROLLER_FILE)));
+        path.and_then(|path| fs::read_to_string(path).ok())
+            .map_or_else(Self::default, |text| Self::from_ini(&text))
+    }
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn controller_settings() -> &'static ControllerSettings {
+    static SETTINGS: std::sync::LazyLock<ControllerSettings> =
+        std::sync::LazyLock::new(ControllerSettings::load);
+    &SETTINGS
+}
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
 
@@ -429,14 +561,14 @@ struct Raw {
 }
 
 
-/// Gyro-to-camera mapping is enabled by default for controllers that expose
-/// SDL_SENSOR_GYRO. LARP_STEAM_GYRO can explicitly override the default.
+/// Gyro-to-camera mapping defaults to the value saved in steam-controller.ini.
+/// The environment variable remains an explicit per-process override.
 fn gyro_camera_enabled() -> bool {
     static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         std::env::var("LARP_STEAM_GYRO")
             .ok()
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-            .unwrap_or(true)
+            .unwrap_or_else(|| controller_settings().gyro_enabled)
     });
     *ENABLED
 }
@@ -447,23 +579,20 @@ fn gyro_sensitivity() -> f32 {
         std::env::var("LARP_STEAM_GYRO_SENSITIVITY").ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.0 && *v <= 20.0)
-            .unwrap_or(1.5)
+            .unwrap_or_else(|| controller_settings().gyro_sensitivity)
     });
     *GAIN
 }
 
-fn buttons_from(mut pressed: impl FnMut(c_int) -> bool) -> u32 {
-    BUTTONS
+fn mapped_buttons_from(
+    mut pressed: impl FnMut(c_int) -> bool,
+    settings: &ControllerSettings,
+    table: &[(c_int, &str)],
+) -> u32 {
+    table
         .iter()
         .filter(|&&(button, _)| pressed(button))
-        .fold(0, |all, (_, bit)| all | bit)
-}
-
-fn triton_buttons_from(mut pressed: impl FnMut(c_int) -> bool) -> u32 {
-    TRITON_BUTTONS
-        .iter()
-        .filter(|&&(button, _)| pressed(button))
-        .fold(0, |all, (_, bit)| all | bit)
+        .fold(0, |all, (_, id)| all | settings.target_bit(id))
 }
 
 impl Raw {
@@ -505,9 +634,18 @@ impl Raw {
                 [false; 4]
             };
             let joystick = (api.get_gamepad_joystick)(gamepad);
-            let mut buttons = buttons_from(|button| (api.get_gamepad_button)(gamepad, button));
+            let settings = controller_settings();
+            let mut buttons = mapped_buttons_from(
+                |button| (api.get_gamepad_button)(gamepad, button),
+                settings,
+                &BUTTONS,
+            );
             if !joystick.is_null() {
-                buttons |= triton_buttons_from(|button| (api.get_joystick_button)(joystick, button));
+                buttons |= mapped_buttons_from(
+                    |button| (api.get_joystick_button)(joystick, button),
+                    settings,
+                    &TRITON_BUTTONS,
+                );
             }
             Raw {
                 buttons,
@@ -523,6 +661,10 @@ impl Raw {
     /// Raw values, no dead zone, as XInput's (`host::convert`): sticks -1
     /// to 1 with up positive (SDL's y is positive down), triggers 0 to 1.
     fn state(&self) -> PadState {
+        self.state_with(controller_settings())
+    }
+
+    fn state_with(&self, settings: &ControllerSettings) -> PadState {
         let [
             left_x,
             left_y,
@@ -545,19 +687,22 @@ impl Raw {
                 (x * scale, y * scale)
             }
         };
-        let (left_x, left_y) = if self.trackpads[0][2] > 0.05 {
+        let (left_x, left_y) = if settings.left_trackpad_mode == "stick" && self.trackpads[0][2] > 0.05 {
             pad_stick(self.trackpads[0])
         } else {
             (stick(left_x), stick(-left_y))
         };
-        let (right_x, right_y) = if self.trackpads[1][2] > 0.05 {
+        let (right_x, right_y) = if settings.right_trackpad_mode == "stick" && self.trackpads[1][2] > 0.05 {
             pad_stick(self.trackpads[1])
         } else if gyro_camera_enabled()
             && (!self.capsense_supported || self.capsense[2] || self.capsense[3])
         {
             let gain = gyro_sensitivity();
-            ((self.gyro[1] * gain).clamp(-1.0, 1.0),
-             (-self.gyro[0] * gain).clamp(-1.0, 1.0))
+            let invert_x = settings.gyro_invert_x;
+            let invert_y = settings.gyro_invert_y;
+            let x = self.gyro[1] * gain * if invert_x { -1.0 } else { 1.0 };
+            let y = -self.gyro[0] * gain * if invert_y { -1.0 } else { 1.0 };
+            (x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0))
         } else {
             (stick(right_x), stick(-right_y))
         };
@@ -846,12 +991,13 @@ mod tests {
         const TRITON_RIGHT_TOUCHPAD_CLICK: c_int = 16;
         const TRITON_LEFT_TOUCHPAD_CLICK: c_int = 17;
 
-        assert_eq!(buttons_from(|b| b == SDL_GAMEPAD_BUTTON_BACK), VIEW);
-        assert_eq!(triton_buttons_from(|b| b == TRITON_RIGHT_TOUCHPAD_CLICK), VIEW);
-        assert_eq!(triton_buttons_from(|b| b == TRITON_LEFT_TOUCHPAD_CLICK), VIEW);
+        let settings = ControllerSettings::default();
+        assert_eq!(mapped_buttons_from(|b| b == SDL_GAMEPAD_BUTTON_BACK, &settings, &BUTTONS), VIEW);
+        assert_eq!(mapped_buttons_from(|b| b == TRITON_RIGHT_TOUCHPAD_CLICK, &settings, &TRITON_BUTTONS), VIEW);
+        assert_eq!(mapped_buttons_from(|b| b == TRITON_LEFT_TOUCHPAD_CLICK, &settings, &TRITON_BUTTONS), VIEW);
 
         let raw = Raw {
-            buttons: triton_buttons_from(|b| b == TRITON_RIGHT_TOUCHPAD_CLICK),
+            buttons: mapped_buttons_from(|b| b == TRITON_RIGHT_TOUCHPAD_CLICK, &settings, &TRITON_BUTTONS),
             axes: [0; AXES],
             trackpads: [[0.5, 0.5, 0.0]; 2],
             gyro: [0.0; 3],
@@ -896,13 +1042,40 @@ mod tests {
     }
 
     #[test]
+    fn launcher_controller_profile_changes_physical_button_targets_and_trackpad_modes() {
+        let settings = ControllerSettings::from_ini(
+            "[buttons]\na=B\nright_paddle_1=None\n[gyro]\nenabled=false\nsensitivity=2.5\ninvert_y=true\n[trackpads]\nleft=off\nright=stick\n",
+        );
+        assert_eq!(mapped_buttons_from(|b| b == 0, &settings, &BUTTONS), B);
+        assert_eq!(mapped_buttons_from(|b| b == 12, &settings, &TRITON_BUTTONS), 0);
+        assert!(!settings.gyro_enabled);
+        assert_eq!(settings.gyro_sensitivity, 2.5);
+        assert!(settings.gyro_invert_y);
+        assert_eq!(settings.left_trackpad_mode, "off");
+        assert_eq!(settings.right_trackpad_mode, "stick");
+
+        let raw = Raw {
+            buttons: 0,
+            axes: [0; AXES],
+            trackpads: [[1.0, 0.5, 1.0], [1.0, 0.5, 1.0]],
+            gyro: [0.0; 3],
+            capsense: [false; 4],
+            capsense_supported: false,
+        };
+        let mapped = raw.state_with(&settings);
+        assert_eq!((mapped.left_x, mapped.left_y), (0.0, 0.0));
+        assert!(mapped.right_x > 0.9);
+    }
+
+    #[test]
     fn unmapped_sdl_buttons_do_not_leak_bits() {
         // Unmapped standard buttons do not leak bits into the XInput layout.
         // SDL's Guide button (5) is intentionally mapped to XInput MENU.
-        assert_eq!(buttons_from(|b| b == 5), MENU);
-        // Miscellaneous buttons outside the mapped XInput layout are ignored.
-        assert_eq!(buttons_from(|b| matches!(b, 15..=25)), 0);
-        assert_eq!(buttons_from(|b| b == 0 || b == 6), A | MENU);
+        let settings = ControllerSettings::default();
+        assert_eq!(mapped_buttons_from(|b| b == 5, &settings, &BUTTONS), MENU);
+        // Miscellaneous standard buttons outside the mapped XInput layout are ignored.
+        assert_eq!(mapped_buttons_from(|b| matches!(b, 15..=25), &settings, &BUTTONS), 0);
+        assert_eq!(mapped_buttons_from(|b| b == 0 || b == 6, &settings, &BUTTONS), A | MENU);
         assert_eq!(
             TRITON_BUTTONS.iter().filter(|(index, _)| matches!(*index, 12..=15)).count(),
             4
