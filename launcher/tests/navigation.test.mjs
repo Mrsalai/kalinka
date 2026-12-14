@@ -50,6 +50,7 @@ function fixture() {
       return { focus: () => calls.push('focus ' + id), scrollIntoView: () => calls.push('scroll ' + id) }
     },
     updateChrome() {},
+    renderProfileControls: () => '',
     refreshPcChecks: async () => calls.push('checks'),
     selectedRuntimes: () => ({ pending: [] }), setupChecks: [], t: (text, ...args) => text.replace(/\{(\d+)\}/g, (_, i) => args[i]),
     refreshSettings() {},

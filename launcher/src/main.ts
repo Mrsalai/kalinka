@@ -221,7 +221,7 @@ function wireEvents(): void {
   app.addEventListener('change', event => {
     if (state.updateInstalling) return
     const target = event.target as HTMLInputElement | HTMLSelectElement
-    if (target.hasAttribute('data-profile-select')) {
+    if (target.dataset.profileSelect !== undefined) {
       const form = el('new-profile')
       if (target.value) {
         if (form) form.hidden = true

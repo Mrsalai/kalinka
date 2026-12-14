@@ -29,7 +29,7 @@ type ConfigEdit = { key: 'cacheDir' | 'larpExe' | 'gameDir', value: string, game
 
 function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Promise<void>): Promise<void> {
   if (state.boot?.platform?.importPath) return Promise.reject(t('Review the previous settings before saving or playing.'))
-  if (Object.keys(state.boot.defaultLaunch).some(key => isLaunchModified(key as keyof LaunchOptions))) forkDefaultProfile()
+  if (state.config.active_profile === 'Default' && Object.keys(state.boot.defaultLaunch).some(key => isLaunchModified(key as keyof LaunchOptions))) forkDefaultProfile()
   const snapshot = structuredClone(state.config)
   state.saveError = undefined
   state.savingCount++
