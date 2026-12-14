@@ -79,6 +79,7 @@ const RIGHT: u32 = 0x200;
 const LEFT_SHOULDER: u32 = 0x400;
 const RIGHT_SHOULDER: u32 = 0x800;
 const BUMPERS: u32 = LEFT_SHOULDER | RIGHT_SHOULDER;
+const AIRCRAFT_STYLE_BUTTONS: u32 = BUMPERS | X | A;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
@@ -420,7 +421,7 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads (joined) and keyboard. While the menu takes the
 /// input the title gets a pad at rest and no keys.
-fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
+fn menu_input(mut pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState>, u32) {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 11] = [
@@ -457,16 +458,17 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
             held |= action;
         }
     }
-    let anything = !keys.is_empty() || pad.pressed();
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
-    let taken = menu::input_with_keys(held, anything, &raw_vks);
-    keys.retain(|key| key.virtual_key != 0x76);
-    mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
+    let input = menu::input_with_keys(held, &raw_vks, pad.buttons & B != 0);
+    keys.retain(|key| key.virtual_key != 0x76 && !input.closing.blocks_key(key.virtual_key));
+    let pad_block = if input.closing.pad_back { B } else { 0 };
+    pad.buttons &= !pad_block;
+    mnk::MENU_OPEN.store(input.open, Ordering::Relaxed);
     mnk::update_pad_cursor(pad.pressed(), !raw_vks.is_empty());
     let holding = larp_gpu::pipeline::holding_input();
-    larp_gpu::framewarp::set_menu_locked(taken || holding);
-    if taken {
-        (PadState::default(), Vec::new())
+    larp_gpu::framewarp::set_menu_locked(input.open || holding);
+    if input.open {
+        (PadState::default(), Vec::new(), pad_block)
     } else {
         if !holding {
             if larp_gpu::framewarp::active() {
@@ -474,7 +476,7 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
             }
             larp_gpu::framewarp::record_stick(pad.right_x, pad.right_y);
         }
-        (pad, keys)
+        (pad, keys, pad_block)
     }
 }
 
@@ -691,54 +693,153 @@ fn joined_input(mode: playstation::Mode, pads: &[Option<PadState>; PADS], hid: O
     }
 }
 
-/// The current physical-pad yaw request for the title's input-update thread.
+/// The current physical-pad aircraft actions for the title's input-update thread.
 /// Publish zero on every poll outside the remap, including disconnects.
-static AIRCRAFT_BUMPER_YAW: AtomicU32 = AtomicU32::new(0);
+static AIRCRAFT_PAD_ACTIONS: AtomicU32 = AtomicU32::new(0);
 
-pub(crate) fn aircraft_bumper_yaw() -> [bool; 2] {
-    let buttons = AIRCRAFT_BUMPER_YAW.load(Ordering::Acquire);
-    [buttons & LEFT_SHOULDER != 0, buttons & RIGHT_SHOULDER != 0]
+#[derive(Default)]
+pub(crate) struct AircraftPadInput {
+    pub yaw_left: bool,
+    pub yaw_right: bool,
+    pub fire: bool,
 }
 
-/// Remove only the shoulders being routed to native flight actions. Leaving
-/// A/X/B alone keeps their original actions, including the phone controls.
-/// Hold A first to pass normal bumper actions through (e.g. aircraft fire).
-fn route_aircraft_bumpers(pads: &mut [Option<PadState>; PADS], ps_slots: &[bool; PADS]) -> u32 {
-    let mut yaw = 0;
-    for (pad, &playstation) in pads.iter_mut().zip(ps_slots) {
-        if let Some(pad) = pad.as_mut()
-            && !playstation && pad.buttons & A == 0
-        {
-            yaw |= pad.buttons & BUMPERS;
-            pad.buttons &= !BUMPERS;
+pub(crate) fn aircraft_pad_input() -> AircraftPadInput {
+    let buttons = AIRCRAFT_PAD_ACTIONS.load(Ordering::Acquire);
+    AircraftPadInput {
+        yaw_left: buttons & LEFT_SHOULDER != 0,
+        yaw_right: buttons & RIGHT_SHOULDER != 0,
+        fire: buttons & A != 0,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct AircraftPadWheel {
+    x_held: bool,
+    wheel_held_by_x: bool,
+    wheel_open: bool,
+    rb_held: bool,
+    rb_wait_release: bool,
+}
+
+/// Keep a hold that opened the wheel, and let the game's X/Y/RB controls work
+/// inside it. A held RB must be released before it changes role between yaw
+/// and the items tab. A/B continue to reach the game's confirm/cancel prompts.
+fn route_aircraft_pad(
+    pads: &mut [Option<PadState>; PADS],
+    ps_slots: &[bool; PADS],
+    wheel_states: &mut [AircraftPadWheel; PADS],
+    fire_ready: bool,
+    wheel_open: bool,
+) -> u32 {
+    let mut actions = 0;
+    for ((pad, &playstation), state) in pads.iter_mut().zip(ps_slots).zip(wheel_states) {
+        let Some(pad) = pad.as_mut().filter(|_| !playstation) else {
+            *state = AircraftPadWheel::default();
+            continue;
+        };
+        let x_held = pad.buttons & X != 0;
+        state.wheel_held_by_x = x_held && (state.wheel_held_by_x || (!wheel_open && !state.x_held));
+        state.x_held = x_held;
+
+        if state.wheel_open != wheel_open {
+            state.rb_wait_release |= state.rb_held;
+        }
+        state.rb_held = pad.buttons & RIGHT_SHOULDER != 0;
+        state.rb_wait_release &= state.rb_held;
+        state.wheel_open = wheel_open;
+        if state.rb_wait_release {
+            pad.buttons &= !RIGHT_SHOULDER;
+        }
+
+        if wheel_open {
+            pad.buttons &= !LEFT_SHOULDER;
+        } else {
+            actions |= pad.buttons & (BUMPERS | if fire_ready { A } else { 0 });
+            pad.buttons &= !(BUMPERS | X);
+        }
+        if state.wheel_held_by_x {
+            pad.buttons = (pad.buttons & !X) | LEFT_SHOULDER;
         }
     }
-    yaw
+    actions
 }
 
 #[cfg(test)]
 #[test]
-fn aircraft_bumpers_route_without_synthesizing_face_buttons() {
+fn aircraft_pad_can_fire_and_yaw_together_without_consuming_confirm_or_cancel() {
     let mut pads = [
-        Some(PadState { buttons: LEFT_SHOULDER | B | X, left_x: 0.5, ..PadState::default() }),
+        Some(PadState { buttons: LEFT_SHOULDER | X, left_x: 0.5, ..PadState::default() }),
         Some(PadState { buttons: RIGHT_SHOULDER, right_trigger: 0.75, ..PadState::default() }),
-        Some(PadState { buttons: A | RIGHT_SHOULDER, ..PadState::default() }),
-        Some(PadState { buttons: BUMPERS, ..PadState::default() }),
+        Some(PadState { buttons: A | B | RIGHT_SHOULDER, ..PadState::default() }),
+        Some(PadState { buttons: BUMPERS | A | X | B, ..PadState::default() }),
     ];
     let original = pads;
     let ps = [false, false, false, true];
-    assert_eq!(route_aircraft_bumpers(&mut pads, &ps), BUMPERS);
-    assert_eq!(pads[0].unwrap().buttons, B | X);
+    let mut wheel_states = [AircraftPadWheel::default(); PADS];
+    assert_eq!(route_aircraft_pad(&mut pads, &ps, &mut wheel_states, true, false), BUMPERS | A);
+    assert_eq!(pads[0].unwrap().buttons, LEFT_SHOULDER);
     assert_eq!(pads[0].unwrap().left_x, 0.5);
     assert_eq!(pads[1].unwrap().buttons, 0);
     assert_eq!(pads[1].unwrap().right_trigger, 0.75);
-    assert_eq!(pads[2..], original[2..]);
-    assert_eq!(route_aircraft_bumpers(&mut pads, &ps), 0);
+    assert_eq!(pads[2].unwrap().buttons, A | B);
+    assert_eq!(pads[3], original[3]);
+    pads[2] = Some(PadState { buttons: B, ..PadState::default() });
+    let mut pads = [None, None, pads[2], None];
+    assert_eq!(route_aircraft_pad(&mut pads, &ps, &mut wheel_states, true, false), 0);
+    assert_eq!(pads[2].unwrap().buttons, B);
 }
 
-fn aircraft_bumpers_in_context(pad: PadState, keys: &[KeyState]) -> bool {
+#[cfg(test)]
+#[test]
+fn aircraft_pad_keeps_confirm_and_cancel_when_native_fire_is_unavailable() {
+    let sample = Some(PadState { buttons: A | X | B, ..PadState::default() });
+    let mut pads = [sample, None, None, None];
+    let ps = [false; PADS];
+    let mut wheel_states = [AircraftPadWheel::default(); PADS];
+    assert_eq!(route_aircraft_pad(&mut pads, &ps, &mut wheel_states, false, false), 0);
+    assert_eq!(pads[0].unwrap().buttons, A | B | LEFT_SHOULDER);
+}
+
+#[cfg(test)]
+#[test]
+fn aircraft_x_holds_and_releases_the_weapon_wheel_even_with_lb_down() {
+    let mut poll = aircraft_wheel_test_poll();
+    assert_eq!(poll(X, false), (LEFT_SHOULDER, 0));
+    assert_eq!(poll(X | LEFT_SHOULDER | A | Y | RIGHT_SHOULDER, true), (LEFT_SHOULDER | A | Y | RIGHT_SHOULDER, 0));
+    assert_eq!(poll(LEFT_SHOULDER, true), (0, 0));
+    assert_eq!(poll(LEFT_SHOULDER, false), (0, LEFT_SHOULDER));
+}
+
+#[cfg(test)]
+#[test]
+fn aircraft_wheel_opened_by_tab_keeps_consumable_and_tab_inputs() {
+    let mut poll = aircraft_wheel_test_poll();
+    assert_eq!(poll(RIGHT_SHOULDER, false), (0, RIGHT_SHOULDER));
+    assert_eq!(poll(X | Y | RIGHT_SHOULDER, true), (X | Y, 0));
+    assert_eq!(poll(X | Y, true), (X | Y, 0));
+    assert_eq!(poll(X | RIGHT_SHOULDER, true), (X | RIGHT_SHOULDER, 0));
+    assert_eq!(poll(X | RIGHT_SHOULDER, false), (0, 0));
+    assert_eq!(poll(0, false), (0, 0));
+    assert_eq!(poll(X | RIGHT_SHOULDER, false), (LEFT_SHOULDER, RIGHT_SHOULDER));
+}
+
+#[cfg(test)]
+fn aircraft_wheel_test_poll() -> impl FnMut(u32, bool) -> (u32, u32) {
+    let mut wheel_states = [AircraftPadWheel::default(); PADS];
+    move |buttons, wheel_open| {
+        let pad = PadState { buttons, right_x: 0.6, ..PadState::default() };
+        let mut pads = [Some(pad), None, None, None];
+        let actions = route_aircraft_pad(&mut pads, &[false; PADS], &mut wheel_states, true, wheel_open);
+        let output = pads[0].unwrap();
+        assert_eq!(output.right_x, pad.right_x);
+        (output.buttons, actions)
+    }
+}
+
+fn aircraft_pad_in_context(pad: PadState, keys: &[KeyState], wheel_open: bool) -> bool {
     use crate::{mouselook, native_actions, vehicle::{self, Seat}};
-    pad.buttons & BUMPERS != 0
+    pad.buttons & AIRCRAFT_STYLE_BUTTONS != 0
         && pad.buttons & DOWN == 0
         && !f10_open()
         && !larp_gpu::pipeline::holding_input()
@@ -746,10 +847,9 @@ fn aircraft_bumpers_in_context(pad: PadState, keys: &[KeyState]) -> bool {
         && mnk::aircraft_bumper_yaw_requested(keys)
         && native_actions::our_window_in_front()
         && mouselook::menu_or_paused().is_none()
-        && !mouselook::radial_wheel_active()
         && vehicle::seat() == Seat::AircraftPilot
         && !vehicle::is_cinematic_camera_active()
-        && native_actions::right_stick_context(|| Seat::AircraftPilot) != native_actions::StickContext::Minigame
+        && (wheel_open || native_actions::right_stick_context(|| Seat::AircraftPilot) != native_actions::StickContext::Minigame)
 }
 
 fn host_activity(pads: &[Option<PadState>; PADS], ps_slots: &[bool; PADS]) -> Option<LastInput> {
@@ -1504,6 +1604,7 @@ struct Slot {
 }
 
 struct State {
+    aircraft_wheel: [AircraftPadWheel; PADS],
     slots: [Slot; DEVICES],
     taps: taps::Taps,
     callbacks: Vec<Registration>,
@@ -1559,6 +1660,7 @@ impl Hub {
             rumble: AtomicU64::new(0),
             source: Mutex::new(source),
             state: Mutex::new(State {
+                aircraft_wheel: Default::default(),
                 slots: Default::default(),
                 taps: Default::default(),
                 callbacks: Vec::new(),
@@ -1677,20 +1779,28 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let host_pad = joined_input(mode, &pads, hid_ps_pad);
-        let (mut pad, keys) = menu_input(host_pad, perf_key(keys));
+        let (mut pad, keys, menu_block) = menu_input(host_pad, perf_key(keys));
         // F10 sees the original host pad. Remap selected host slots before
         // merging mouse/keyboard or a directly connected PlayStation pad.
-        let yaw = if pads.iter().zip(ps_slots).any(|(pad, ps)| {
-            !ps && pad.is_some_and(|pad| pad.buttons & BUMPERS != 0 && pad.buttons & A == 0)
-        }) && aircraft_bumpers_in_context(pad, &keys) {
-            let yaw = route_aircraft_bumpers(&mut pads, &ps_slots);
+        let has_aircraft_buttons = pads.iter().zip(ps_slots).any(|(pad, ps)| {
+            !ps && pad.is_some_and(|pad| pad.buttons & AIRCRAFT_STYLE_BUTTONS != 0)
+        });
+        let wheel_open = has_aircraft_buttons && crate::mouselook::radial_wheel_active();
+        let in_context = has_aircraft_buttons && aircraft_pad_in_context(pad, &keys, wheel_open);
+        let mut state = self.state();
+        let actions = if in_context {
+            let fire_ready = crate::native_actions::aircraft_fire_ready();
+            let actions = route_aircraft_pad(&mut pads, &ps_slots, &mut state.aircraft_wheel, fire_ready, wheel_open);
             pad = joined_input(mode, &pads, hid_ps_pad);
-            yaw
+            pad.buttons &= !menu_block;
+            actions
         } else {
+            state.aircraft_wheel = Default::default();
             0
         };
-        AIRCRAFT_BUMPER_YAW.store(yaw, Ordering::Release);
-        let events = self.state().poll(&self.devices, pad, keys);
+        AIRCRAFT_PAD_ACTIONS.store(actions, Ordering::Release);
+        let events = state.poll(&self.devices, pad, keys);
+        drop(state);
         stats::polled();
         self.deliver(events);
     }
