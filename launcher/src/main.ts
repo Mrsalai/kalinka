@@ -172,8 +172,6 @@ type SteamControlMeta = {
   height?: number
 }
 const STEAM_FRONT_CONTROLS: SteamControlMeta[] = [
-  { id: 'left_trigger', label: 'LT', x: 158, y: 91, shape: 'rect', width: 66, height: 24 },
-  { id: 'right_trigger', label: 'RT', x: 522, y: 91, shape: 'rect', width: 66, height: 24 },
   { id: 'left_bumper', label: 'LB', x: 190, y: 125, radius: 19 },
   { id: 'right_bumper', label: 'RB', x: 490, y: 125, radius: 19 },
   { id: 'left_stick_click', label: 'LS', x: 270, y: 177, radius: 27 },
@@ -2522,6 +2520,9 @@ function renderSteamControllerSvg(): string {
     ? `<path class="steam-shell-shape" d="M82 124 C94 70 143 49 204 67 L270 88 Q340 65 410 88 L476 67 C537 49 586 70 598 124 L628 284 C638 345 602 382 548 366 L478 343 Q410 321 340 345 Q270 321 202 343 L132 366 C78 382 42 345 52 284 Z"></path>
        <path class="steam-trigger-detail" d="M126 94 Q155 58 205 72 M475 72 Q525 58 554 94"></path>
        <path class="steam-trigger-detail" d="M137 119 Q165 103 195 119 M485 119 Q515 103 543 119"></path>
+       <rect class="steam-trigger-surface" x="125" y="78" width="70" height="22" rx="11"></rect>
+       <rect class="steam-trigger-surface" x="485" y="78" width="70" height="22" rx="11"></rect>
+       <text class="steam-analog-label" x="160" y="73">LT</text><text class="steam-analog-label" x="520" y="73">RT</text>
        <rect class="steam-pad-well" x="182" y="226" width="112" height="120" rx="19"></rect>
        <rect class="steam-pad-well" x="386" y="226" width="112" height="120" rx="19"></rect>
        <circle class="steam-stick-well" cx="270" cy="177" r="34"></circle><circle class="steam-stick-cap" cx="270" cy="177" r="25"></circle>
