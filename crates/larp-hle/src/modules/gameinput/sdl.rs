@@ -1299,6 +1299,62 @@ mod tests {
     }
 
     #[test]
+    fn touch_activation_gates_gyro_on_either_trackpad_or_right_stick_touch() {
+        let mut settings = ControllerSettings::default();
+        settings.gyro_activation = "touch".into();
+        settings.gyro_sensitivity = 1.5;
+
+        let resting = Raw {
+            buttons: 0,
+            axes: [0; AXES],
+            trackpads: [[0.5, 0.5, 0.0]; 2],
+            gyro: [0.0, 0.5, 0.0],
+            capsense: [false; 4],
+            capsense_supported: true,
+            steam_controller: true,
+        };
+        let inactive = resting.state_with(&settings);
+        assert_eq!(inactive.right_x, 0.0);
+        assert_eq!(inactive.right_y, 0.0);
+
+        let left_pad_touch = Raw {
+            trackpads: [[0.8, 0.5, 1.0], [0.5, 0.5, 0.0]],
+            ..resting
+        }.state_with(&settings);
+        assert!((0.74..0.76).contains(&left_pad_touch.right_x));
+
+        let right_stick_touch = Raw {
+            capsense: [false, true, false, false],
+            ..resting
+        }.state_with(&settings);
+        assert!((0.74..0.76).contains(&right_stick_touch.right_x));
+
+        let no_right_stick_sensor = Raw {
+            capsense: [false, true, false, false],
+            capsense_supported: false,
+            ..resting
+        }.state_with(&settings);
+        assert_eq!(no_right_stick_sensor.right_x, 0.0);
+    }
+
+    #[test]
+    fn touch_activation_combines_gyro_with_right_trackpad_camera() {
+        let mut settings = ControllerSettings::default();
+        settings.gyro_activation = "touch".into();
+        let raw = Raw {
+            buttons: 0,
+            axes: [0; AXES],
+            trackpads: [[0.5, 0.5, 0.0], [0.5, 0.5, 1.0]],
+            gyro: [0.0, 0.5, 0.0],
+            capsense: [false; 4],
+            capsense_supported: false,
+            steam_controller: true,
+        };
+        let state = raw.state_with(&settings);
+        assert!((0.74..0.76).contains(&state.right_x));
+    }
+
+    #[test]
     fn right_trackpad_drives_camera_stick() {
         let raw = Raw {
             buttons: 0,
