@@ -435,6 +435,9 @@ pub struct HostShader {
     /// host shows a 16-bit float or signed buffer view at these places as
     /// the unsigned format of the same layout.
     pub half_views: Vec<(u8, u32)>,
+    /// Fixed table entry (root parameter, dword) of a packed fog coordinate
+    /// list. Bind an R32_UINT view for this shader only.
+    pub uint_view: Option<(u8, u32)>,
     /// The accesses lowered so, for the log.
     pub half_accesses: u32,
     /// A console wave64 compute program run as two host waves of 32 that meet at a group
@@ -576,6 +579,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
+        uint_view: None,
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
@@ -1750,6 +1754,7 @@ fn emit_program(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
+        uint_view: l.uint_view,
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
@@ -2083,6 +2088,7 @@ mod paired_retry_tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            uint_view: None,
             half_accesses: 0,
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),

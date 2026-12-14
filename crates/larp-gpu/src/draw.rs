@@ -6977,7 +6977,8 @@ impl State {
             let (b_chunk, b_offset, b_count) = (built.chunk, built.offset, built.count);
             twins.clear();
             if stood.is_some() && !table_plan.half_dwords.is_empty() {
-                half_twins(heap, &self.live, table, &table_plan.half_dwords, persistent.then_some(snapshot.halves.as_slice()), twins);
+                half_twins(heap, &self.live, table, &table_plan.half_dwords, table_plan.uint_dword,
+                    persistent.then_some(snapshot.halves.as_slice()), twins);
             }
             viewed.clear();
             // Plan::of grows slot_bits only when it sets a bit.
@@ -9046,15 +9047,14 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
     Some(signature)
 }
 
-/// For the table at `table`, the entries among the shader's half places
-/// there (`halves`, their dwords, `HostShader::half_views`) whose view has
-/// an unsigned twin (`crate::halves::twin`): (entry, view, twin). Each half
-/// place's view is counted by its format (`crate::halves::looked`).
+/// The table entries whose views have unsigned twins. Only `uint_dword`
+/// requests R32_UINT. Other entries keep their 16-bit conversion.
 fn half_twins(
     heap: &crate::descriptor::Heap,
     live: &crate::descriptor::stage::Live,
     table: u64,
     halves: &[u32],
+    uint_dword: Option<u32>,
     snapshot: Option<&[[u64; 4]]>,
     twins: &mut Vec<(u32, View, View)>,
 ) {
@@ -9075,7 +9075,12 @@ fn half_twins(
         } else {
             decoded_view(decoded)
         };
-        if let Some(twin) = crate::halves::looked(view.as_ref())
+        let twin = if Some(dword) == uint_dword {
+            view.as_ref().and_then(crate::halves::packed_twin)
+        } else {
+            crate::halves::looked(view.as_ref())
+        };
+        if let Some(twin) = twin
             && let Some(view) = view
             && !twins.iter().any(|w: &(u32, View, View)| w.0 == k)
         {

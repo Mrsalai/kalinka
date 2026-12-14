@@ -705,6 +705,12 @@ fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    // Optional tail. Shaders without a packed list retain the VSH2 layout.
+    if let Some((slot, dword)) = s.uint_view {
+        out.extend_from_slice(b"UINT");
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
+    }
     let digest = entry_digest(key, &out);
     out.extend_from_slice(digest.as_bytes());
     out
@@ -794,6 +800,12 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let uint_view = if r.0.starts_with(b"UINT") {
+        r.take(4)?;
+        Some((u8::try_from(r.word()?).ok()?, r.word()?))
+    } else {
+        None
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -805,6 +817,7 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         half_views,
+        uint_view,
         half_accesses,
         lds_meetings,
         constant_reads,
@@ -876,6 +889,7 @@ mod tests {
             root_uavs: vec![4],
             root_indexed_views: Vec::new(),
             half_views: vec![(1, 2)],
+            uint_view: None,
             half_accesses: 1,
             lds_meetings: [3, 1],
             constant_reads: vec![(1, 2, 3, 4)],
@@ -966,6 +980,15 @@ mod tests {
         assert_eq!(cache.cached_dxil(wave32), None);
         assert_eq!(cache.cached_dxil(wave64), Some(shader().dxil));
         assert_eq!(cache.cached_dxil(previous), Some(shader().dxil));
+    }
+
+    #[test]
+    fn packed_fog_view_survives_cache_replay() {
+        let key = Fixture::key();
+        for uint_view in [None, Some((1, 24)), Some((1, 8))] {
+            let shader = HostShader { uint_view, ..shader() };
+            assert_eq!(decode(&key, &encode(&key, &shader)), Some(shader));
+        }
     }
 
     #[test]

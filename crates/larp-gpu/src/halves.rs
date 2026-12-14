@@ -53,6 +53,19 @@ const UNSIGNED: [u32; 3] = [12, 36, 57];
 /// it is). `None` for every other view.
 pub(crate) fn twin(view: &View) -> Option<View> {
     let unsigned = unsigned_twin(buffer_format(view)?)?;
+    with_format(view, unsigned)
+}
+
+/// A packed fog tile is one R32 word. Keep the title's slot intact and
+/// reinterpret only its R32_FLOAT / R32_SINT view for this stage.
+pub(crate) fn packed_twin(view: &View) -> Option<View> {
+    match buffer_format(view)? {
+        41 | 43 => with_format(view, 42), // R32_UINT
+        _ => None,
+    }
+}
+
+fn with_format(view: &View, unsigned: u32) -> Option<View> {
     let mut view = view.clone();
     match &mut view {
         View::Shader(_, Some(desc)) | View::Unordered(_, _, Some(desc)) => desc[0] = unsigned,
@@ -60,6 +73,33 @@ pub(crate) fn twin(view: &View) -> Option<View> {
         _ => return None,
     }
     Some(view)
+}
+
+#[test]
+fn packed_fog_twins_only_change_r32_buffer_formats() {
+    for format in [41, 43] {
+        let desc = [format, BUFFER, 0, 0, 3, 0, 7200, 0, 0, 0];
+        let mut want = desc;
+        want[0] = 42;
+        let srv = View::Shader(11, Some(desc));
+        let uav = View::Unordered(12, 13, Some(desc));
+        assert_eq!(packed_twin(&srv), Some(View::Shader(11, Some(want))));
+        assert_eq!(packed_twin(&uav), Some(View::Unordered(12, 13, Some(want))));
+        assert_eq!(buffer_format(&srv), Some(format));
+        assert_eq!(buffer_format(&uav), Some(format));
+        assert!(twin(&srv).is_none());
+        let mut placed = [0; 16];
+        placed[..10].copy_from_slice(&desc);
+        let mut resource = [0; 14];
+        resource[0] = BUFFER;
+        let view = View::Placed(false, resource, placed);
+        placed[0] = 42;
+        assert_eq!(packed_twin(&view), Some(View::Placed(false, resource, placed)));
+    }
+    for (format, dimension) in [(42, BUFFER), (39, BUFFER), (54, BUFFER), (41, 4)] {
+        let desc = [format, dimension, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(packed_twin(&View::Shader(11, Some(desc))).is_none());
+    }
 }
 
 /// What a half place's view is, counted by [`looked`]: a 16-bit unsigned

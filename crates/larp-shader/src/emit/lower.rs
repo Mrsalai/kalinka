@@ -346,6 +346,7 @@ pub(crate) struct Lowered {
     pub root_uavs: Vec<u8>,
     /// See [`super::HostShader::half_views`].
     pub half_views: Vec<(u8, u32)>,
+    pub uint_view: Option<(u8, u32)>,
     /// See [`super::HostShader::half_accesses`].
     pub half_accesses: u32,
     /// See [`super::HostShader::constant_reads`].
@@ -1089,6 +1090,7 @@ struct Lower<'a> {
     /// ([`super::HostShader::half_views`]), as lowered so far, and the
     /// accesses lowered so.
     half_views: std::collections::BTreeSet<(u8, u32)>,
+    uint_view: Option<(u8, u32)>,
     half_accesses: u32,
     /// Tables' constant views read, by table place
     /// ([`super::HostShader::constant_reads`]): the end of the bytes read
@@ -3803,6 +3805,7 @@ impl<'a> Lower<'a> {
             user_data: None,
             user_reads: BTreeMap::new(),
             half_views: Default::default(),
+            uint_view: None,
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
@@ -4744,6 +4747,7 @@ impl<'a> Lower<'a> {
             root_srvs,
             root_uavs,
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
+            uint_view: self.uint_view,
             half_accesses: self.half_accesses,
             lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
@@ -15028,11 +15032,19 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked buffer")?;
         let used = self.used_kind(src);
-        let scalar_uint = typed && !d16 && used.is_some_and(|u| {
-            u.kind == ResourceType::Uav
-                && super::by_hash::current_lowering().uint_buffer == Some((u.user_data, u.table_offset_dwords))
-                && self.table_place(src).is_some_and(|(_, dword)| dword == u.table_offset_dwords)
-        });
+        let scalar_uint = typed && !d16 && super::by_hash::current_lowering()
+            .uint_buffer
+            .zip(used)
+            .is_some_and(|(view, u)| {
+                let place = self.table_place(src);
+                if !view.matches(u, place) {
+                    return false;
+                }
+                if view.fog_coords {
+                    self.uint_view = place;
+                }
+                true
+            });
         // Sixteen bits a channel through a view loaded from a fixed place of
         // a table, where every access through that place moves halves: the
         // bits go as they are, as unsigned integers through an unsigned

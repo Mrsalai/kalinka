@@ -628,10 +628,11 @@ pub(crate) struct TablePlan {
     pub(crate) named_bits: Vec<u64>,
     /// The views it picks by a root constant (`root_indexed_views`).
     pub(crate) indexed: Vec<larp_shader::resource::RootIndexedView>,
-    /// The entries the shader moves halves through (`half_views`), in order,
-    /// each once; and their dwords as the shader gives them.
+    /// The entries requiring unsigned twins (half views and the optional
+    /// packed R32 word), in order, each once, and their table dwords.
     pub(crate) halves: Vec<u32>,
     pub(crate) half_dwords: Vec<u32>,
+    pub(crate) uint_dword: Option<u32>,
     /// The entries whose dword the shader takes as a view's slot alone
     /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64);
     /// `every_slot`: every entry of the table. At the others a buffer
@@ -688,7 +689,9 @@ impl Plan {
                 for (k, _) in named.iter().enumerate().filter(|(_, kind)| kind.is_some()) {
                     named_bits[k / 64] |= 1 << (k % 64);
                 }
-                let half_dwords: Vec<u32> = host.half_views.iter().filter(|h| h.0 == slot).map(|h| h.1).collect();
+                let uint_dword = host.uint_view.filter(|h| h.0 == slot).map(|h| h.1);
+                let half_dwords: Vec<u32> = host.half_views.iter().filter(|h| h.0 == slot).map(|h| h.1)
+                    .chain(uint_dword).collect();
                 let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
@@ -700,6 +703,7 @@ impl Plan {
                     indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
                     halves,
                     half_dwords,
+                    uint_dword,
                     slot_bits: {
                         let mut bits = Vec::new();
                         for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {

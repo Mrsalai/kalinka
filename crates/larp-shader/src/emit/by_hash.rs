@@ -466,8 +466,8 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
-    /// Table view containing a scalar unsigned UAV: user-data index and table dword.
-    pub uint_buffer: Option<(u8, u32)>,
+    /// A packed 32-bit word in one fixed typed classifier view.
+    pub uint_buffer: Option<ClassifierBuffer>,
 }
 
 /// The lowering details of the program in `c`.
@@ -486,11 +486,11 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
-        uint_buffer: classifier_flags(h, classifier_uint()),
+        uint_buffer: classifier_buffer(h, classifier_uint()),
     }
 }
 
-/// Whether the classifiers use R32_UINT for packed tile flags. Adapted from
+/// Whether the classifiers use R32_UINT for packed tile flags and coordinates. Adapted from
 /// VGLALALA/vodka-rdna 6b35050 and iceboerg00/larp-amd 526e909. This loses
 /// tiled shadows on RTX 5060, so only AMD uses it by default.
 pub fn classifier_uint() -> bool {
@@ -501,13 +501,56 @@ pub fn classifier_uint() -> bool {
     asked.unwrap_or_else(super::host_is_amd)
 }
 
-fn classifier_flags(hash: u64, enabled: bool) -> Option<(u8, u32)> {
-    (enabled && matches!(hash, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
-        .then_some((4, 480))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ClassifierBuffer {
+    kind: crate::ResourceType,
+    user_data: u8,
+    dword: u32,
+    register: u32,
+    pub(super) fog_coords: bool,
+}
+
+impl ClassifierBuffer {
+    pub(super) fn matches(self, u: &crate::UsedResource, place: Option<(u8, u32)>) -> bool {
+        u.root == crate::RootType::Table
+            && u.kind == self.kind
+            && u.user_data == self.user_data
+            && u.table_offset_dwords == self.dword
+            && u.lower_bound == self.register
+            && u.dwords == 4
+            && u.stride == 4
+            && place == Some((u.slot, self.dword))
+    }
+}
+
+fn classifier_buffer(hash: u64, enabled: bool) -> Option<ClassifierBuffer> {
+    use crate::ResourceType::{Srv, Uav};
+    if !enabled {
+        return None;
+    }
+    let (kind, user_data, dword, register, fog_coords) = match hash {
+        0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272 => (Uav, 4, 480, 17, false),
+        // #1880: CS_GenerateRayCoords writes (tile_x << 16) | tile_y at 0x7ac.
+        // The two classified reconstructions load the same word at 0x78 / 0x80
+        // and split it with a shift and mask. For x < 128 every nonzero word
+        // looks like an f32 subnormal. Keep it integer on both sides of the
+        // fog list so a float path cannot turn a tile into (0, 0).
+        0x022eb4531da1421b => (Uav, 5, 24, 56, true),
+        0xd9978c76c746d809 | 0x982f3cccd5c04294 => (Srv, 5, 8, 345, true),
+        _ => return None,
+    };
+    Some(ClassifierBuffer {
+        kind,
+        user_data,
+        dword,
+        register,
+        fog_coords,
+    })
 }
 
 #[test]
-fn amd_lighting_only_types_the_three_classifier_flag_buffers() {
+fn amd_lighting_types_classifier_flags_and_fog_coordinates() {
+    use crate::ResourceType::{Srv, Uav};
     for amd in [false, true] {
         for (value, enabled) in [
             (None, amd),
@@ -519,10 +562,79 @@ fn amd_lighting_only_types_the_three_classifier_flag_buffers() {
             (Some(" On "), true),
         ] {
             let uint = super::lighting_override(value).unwrap_or(amd);
-            for hash in [0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272] {
-                assert_eq!(classifier_flags(hash, uint), enabled.then_some((4, 480)));
+            for (hash, kind, user_data, dword, register) in [
+                (0x9991e29feaa26e3e, Uav, 4, 480, 17),
+                (0x67353810417f6c19, Uav, 4, 480, 17),
+                (0x4e9b58cc637d9272, Uav, 4, 480, 17),
+                (0x022eb4531da1421b, Uav, 5, 24, 56),
+                (0xd9978c76c746d809, Srv, 5, 8, 345),
+                (0x982f3cccd5c04294, Srv, 5, 8, 345),
+            ] {
+                let view = ClassifierBuffer {
+                    kind,
+                    user_data,
+                    dword,
+                    register,
+                    fog_coords: user_data == 5,
+                };
+                assert_eq!(classifier_buffer(hash, uint), enabled.then_some(view));
             }
-            assert_eq!(classifier_flags(0x9991e29feaa26e3f, uint), None);
+            assert_eq!(classifier_buffer(0x9991e29feaa26e3f, uint), None);
+            assert_eq!(classifier_buffer(0x690e2883f9dd25d8, uint), None);
+        }
+    }
+}
+
+#[test]
+fn fog_coordinates_match_only_the_packed_list_writer_and_readers() {
+    use crate::{
+        ResourceType::{Srv, Uav},
+        RootType, UsedResource,
+    };
+
+    for (hash, kind, table_offset_dwords, lower_bound) in [
+        (0x022eb4531da1421b, Uav, 24, 56),
+        (0xd9978c76c746d809, Srv, 8, 345),
+        (0x982f3cccd5c04294, Srv, 8, 345),
+    ] {
+        let view = classifier_buffer(hash, true).unwrap();
+        let u = UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound,
+            stride: 4,
+            dwords: 4,
+            user_data: 5,
+            slot: 1,
+        };
+        let place = Some((1, table_offset_dwords));
+        assert!(view.matches(&u, place));
+        for other in [
+            None,
+            Some((0, table_offset_dwords)),
+            Some((1, table_offset_dwords + 8)),
+        ] {
+            assert!(!view.matches(&u, other));
+        }
+        for other in [
+            UsedResource {
+                kind: if kind == Srv { Uav } else { Srv },
+                ..u
+            },
+            UsedResource {
+                root: RootType::Descriptor,
+                ..u
+            },
+            UsedResource { user_data: 4, ..u },
+            UsedResource {
+                lower_bound: lower_bound + 1,
+                ..u
+            },
+            UsedResource { stride: 16, ..u },
+            UsedResource { dwords: 8, ..u },
+        ] {
+            assert!(!view.matches(&other, place));
         }
     }
 }
@@ -743,10 +855,13 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
-        if let Some((user_data, dword)) = uint_buffer {
+        if let Some(view) = uint_buffer {
             f.u64(8);
-            f.u64(u64::from(user_data));
-            f.u32(dword);
+            f.bool(view.kind == crate::ResourceType::Uav);
+            f.u8(view.user_data);
+            f.u32(view.dword);
+            f.u32(view.register);
+            f.bool(view.fog_coords);
         }
         // Only when on, so that the digest of every program the list does not name stays
         // as it was.
