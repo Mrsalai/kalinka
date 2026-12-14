@@ -2174,7 +2174,7 @@ function renderKeybindsTab(): string {
           <div class="flat-rows">
             ${group.title === 'Vehicles & Aircraft' ? renderBindingSwitch('aircraftBumperYaw',
               'Aircraft Bumper Yaw',
-              'Use LB/RB for yaw while piloting with an Xbox-compatible pad. Hold A first for normal bumper actions. Requires Native PC Actions.') : ''}
+              'Xbox-compatible pads while piloting. LB/RB control yaw. Hold X to open the weapon wheel. A fires and confirms. B cancels. Requires Native PC Actions.') : ''}
             ${rowsHtml}
           </div>
         </div>`
