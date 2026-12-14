@@ -439,6 +439,8 @@ impl SteamControllerConfig {
                 },
                 "trackpads" => match key.to_ascii_lowercase().as_str() {
                     "left" if matches!(value, "stick" | "dpad" | "off") => config.left_trackpad_mode = value.to_owned(),
+                    // Keep profiles written by older Launcher versions working.
+                    "right" if value == "stick" => config.right_trackpad_mode = "camera".to_owned(),
                     "right" if matches!(value, "camera" | "off") => config.right_trackpad_mode = value.to_owned(),
                     "right_sensitivity" => if let Ok(value) = value.parse() { config.right_trackpad_sensitivity = value; },
                     _ => {}
@@ -535,6 +537,12 @@ mod steam_controller_config_tests {
         config.haptics_enabled = false;
         let parsed = SteamControllerConfig::from_ini(&config.to_ini()).unwrap();
         assert_eq!(parsed, config);
+    }
+
+    #[test]
+    fn steam_controller_ini_migrates_legacy_right_trackpad_stick_mode_to_camera() {
+        let parsed = SteamControllerConfig::from_ini("[trackpads]\nright=stick\n").unwrap();
+        assert_eq!(parsed.right_trackpad_mode, "camera");
     }
 
     #[test]
