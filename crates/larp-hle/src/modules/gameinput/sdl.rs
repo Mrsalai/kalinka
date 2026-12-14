@@ -490,12 +490,12 @@ impl Raw {
             if !gyro.iter().all(|v| v.is_finite()) {
                 gyro = [0.0; 3];
             }
-            let cap_types = [0, 1, 2, 3];
+            // Only grip capsense gates gyro activation; stick-touch sensors
+            // are read too, but have no equivalent in the title's XInput ABI.
             let capsense_supported = api.gamepad_has_capsense.is_some()
                 && api.get_gamepad_capsense.is_some()
-                && cap_types.iter().any(|kind| {
-                    (api.gamepad_has_capsense.unwrap())(gamepad, *kind)
-                });
+                && ((api.gamepad_has_capsense.unwrap())(gamepad, 2)
+                    || (api.gamepad_has_capsense.unwrap())(gamepad, 3));
             let capsense = if capsense_supported {
                 std::array::from_fn(|i| (api.get_gamepad_capsense.unwrap())(gamepad, i as c_int))
             } else {
