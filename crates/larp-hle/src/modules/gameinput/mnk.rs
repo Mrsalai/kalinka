@@ -2294,6 +2294,15 @@ pub(super) struct Sample {
     pub retain_taps: bool,
 }
 
+fn update_look_capture(hwnd: *mut std::ffi::c_void, reason: Option<&'static str>) {
+    let capture = reason.is_none();
+    let was = crate::mouselook::captured();
+    crate::mouselook::set_captured(hwnd, capture);
+    if was != capture {
+        tracing::info!(captured = capture, reason = reason.unwrap_or("gameplay"), "mouse aiming: capture changed");
+    }
+}
+
 /// The pad mouse and keyboard make now, `keys` the keyboard's held keys as
 /// the poll has them; `None` while off.
 pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
@@ -2304,8 +2313,9 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     let hwnd = unsafe { wm::GetForegroundWindow() };
     let mut pid = 0;
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
-    if MENU_OPEN.load(Relaxed) || hwnd.is_null() || pid != std::process::id() {
-        crate::mouselook::set_captured(hwnd, false);
+    let f10 = MENU_OPEN.load(Relaxed);
+    if f10 || hwnd.is_null() || pid != std::process::id() {
+        update_look_capture(hwnd, Some(if f10 { "f10" } else { "focus" }));
         crate::mouselook::set_right_stick_override(false);
         crate::mouselook::set_stick_routed(false);
         *m = Mouse::default();
@@ -2326,7 +2336,8 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     // On the title's menus and map the mouse is theirs (`menumouse`): its
     // buttons and wheel are not the bindings'. Back in the world, a button
     // still held from a menu's click does nothing until let go.
-    let ui = crate::mouselook::ui_mode();
+    let title_block = crate::mouselook::menu_or_paused();
+    let ui = crate::mouselook::ui_from_title_state(title_block);
     let was_ui = UI_WAS_ON.swap(ui != UiMode::None, Relaxed);
     if ui != UiMode::None && !was_ui {
         forget_buttons();
@@ -2370,9 +2381,16 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<Sample> {
     // holding `RightStickMouse` (`Alt`), or during a locked-camera minigame
     // (hotwiring / lockpicking / fishing), the mouse drives a positional 360°
     // virtual right stick that holds its exact angle steady when you stop moving.
-    let in_world = ui == UiMode::None && crate::mouselook::menu_or_paused().is_none();
-    let native_eligible = crate::mouselook::installed() && in_world && !unlocked;
-    crate::mouselook::set_captured(hwnd, native_eligible);
+    let in_world = title_block.is_none();
+    let capture_block = if !crate::mouselook::installed() {
+        Some("native-aim-off")
+    } else if unlocked {
+        Some("f6-unlocked")
+    } else {
+        title_block
+    };
+    let native_eligible = capture_block.is_none();
+    update_look_capture(hwnd, capture_block);
     let radial_wheel = crate::mouselook::radial_wheel_active();
     let rs_mouse = native_eligible && rs_mouse_held;
     crate::mouselook::set_right_stick_override(rs_mouse);
@@ -2735,6 +2753,7 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
         if lparam == wm::HTCLIENT as isize
             && !menu_open()
             && !user_unlocked()
+            && crate::mouselook::ui_mode() == UiMode::None
             // SAFETY: plain Win32 query on the window thread.
             && unsafe { wm::GetForegroundWindow() } == hwnd
         {
