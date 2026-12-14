@@ -481,6 +481,10 @@ pub fn when_sentence(when: When) -> &'static str {
     }
 }
 
+/// What a row of a field the draw scale rewrites at `default` says of it
+/// (`larp_hle::settings`: the scale's rule, from the title's own value).
+const DRAW_SCALED: &str = " At default, Draw distance scale scales the game's value.";
+
 /// The row's description: the option's own, when a change takes effect,
 /// and what `default` stands for where the row cannot say it. Nothing in
 /// it follows the row's value: the title reads a row's description again
@@ -490,6 +494,9 @@ pub fn about_text(row: &Row, l: &Listing) -> String {
     let mut t = own_about(l.def);
     t.push(' ');
     t.push_str(when_sentence(l.when));
+    if larp_hle::settings::draw_scale_controls(l.def.key) {
+        t.push_str(DRAW_SCALED);
+    }
     if row.section == Section::Untested {
         t.push_str(" Untested: read by the game, its effect on this PC is not known.");
     }
@@ -707,6 +714,18 @@ mod tests {
             shown(&r, &listing("motion_blur_scale", None, Some(1.2))).value,
             1.2
         );
+    }
+
+    /// The three fields the draw scale rewrites say so; no other row does.
+    #[test]
+    fn the_rows_the_draw_scale_rewrites_say_so() {
+        let said: Vec<&str> = plan()
+            .rows
+            .iter()
+            .filter(|r| about_text(r, &listing(r.def.key, None, Some(1.0))).contains(DRAW_SCALED))
+            .map(|r| r.def.key)
+            .collect();
+        assert_eq!(said, ["grass_lod", "lod_scale", "small_cull_threshold"]);
     }
 
     #[test]

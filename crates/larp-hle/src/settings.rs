@@ -814,13 +814,20 @@ fn listed_opt(o: &Opt) -> bool {
     !o.def.at_launch() && !o.def.ini_only()
 }
 
-fn listing(o: &Opt, live: bool) -> Listing {
+/// Option `o` as the menus list it; `draw_scale` the draw scale's number
+/// in this run, which rewrites a controlled field at `default` from the
+/// title's own value ([`apply_draw_scale`]): its number is the rewritten
+/// one, the one the title's block holds.
+fn listing(o: &Opt, live: bool, draw_scale: Option<f64>) -> Listing {
     let value = match &o.env {
         Some((_, v)) => Some(*v),
         None => match o.wanted {
             Some(i) => Some(o.def.choices[i].value),
             None => match o.def.target.layer_default() {
                 Some(text) => parse(o.def, text).flatten().map(|i| o.def.choices[i].value),
+                None if is_draw_scale_controlled(o.def.key) => {
+                    o.title.map(|base| draw_scaled(o.def.key, base, draw_scale))
+                }
                 None => o.title,
             },
         },
@@ -843,7 +850,8 @@ fn listing(o: &Opt, live: bool) -> Listing {
 pub fn listed() -> Vec<Listing> {
     let guard = state();
     let Some(s) = guard.as_ref() else { return Vec::new() };
-    s.opts.iter().filter(|o| listed_opt(o)).map(|o| listing(o, s.live)).collect()
+    let scale = draw_scale_value(&s.opts);
+    s.opts.iter().filter(|o| listed_opt(o)).map(|o| listing(o, s.live, scale)).collect()
 }
 
 /// One option the menus list, by its key.
@@ -853,7 +861,7 @@ pub fn option(key: &str) -> Option<Listing> {
     s.opts
         .iter()
         .find(|o| o.def.key == key && listed_opt(o))
-        .map(|o| listing(o, s.live))
+        .map(|o| listing(o, s.live, draw_scale_value(&s.opts)))
 }
 
 /// Sets the file's value of option `key` to `to` (`None`: `default`) by the
@@ -1437,40 +1445,52 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
         let Some(base) = o.title else {
             continue;
         };
-        let val = match scale {
-            None => base,
-            Some(s) => match o.def.key {
-                "lod_scale" => {
-                    if base > 0.0 {
-                        (base * s).clamp(0.15, 4.0)
-                    } else {
-                        base
-                    }
-                }
-                "grass_lod" => {
-                    if base > 0.0 {
-                        (base * s).clamp(0.10, 4.0)
-                    } else {
-                        base
-                    }
-                }
-                "small_cull_threshold" => {
-                    if s < 1.0 {
-                        if base > 0.0 {
-                            (base / s).min(4.0)
-                        } else {
-                            ((1.0 - s) * 2.5).clamp(0.0, 4.0)
-                        }
-                    } else {
-                        base
-                    }
-                }
-                _ => base,
-            },
-        };
+        let val = draw_scaled(o.def.key, base, scale);
         // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
         unsafe { put(block, o.def.target, val) };
     }
+}
+
+/// The value draw scale `scale` gives controlled field `key` from its base
+/// `base` (the title's own): [`apply_draw_scale`]'s rule.
+fn draw_scaled(key: &str, base: f64, scale: Option<f64>) -> f64 {
+    match scale {
+        None => base,
+        Some(s) => match key {
+            "lod_scale" => {
+                if base > 0.0 {
+                    (base * s).clamp(0.15, 4.0)
+                } else {
+                    base
+                }
+            }
+            "grass_lod" => {
+                if base > 0.0 {
+                    (base * s).clamp(0.10, 4.0)
+                } else {
+                    base
+                }
+            }
+            "small_cull_threshold" => {
+                if s < 1.0 {
+                    if base > 0.0 {
+                        (base / s).min(4.0)
+                    } else {
+                        ((1.0 - s) * 2.5).clamp(0.0, 4.0)
+                    }
+                } else {
+                    base
+                }
+            }
+            _ => base,
+        },
+    }
+}
+
+/// Whether option `key` is one the draw scale rewrites while it is at
+/// `default` (for the native menu's texts).
+pub fn draw_scale_controls(key: &str) -> bool {
+    is_draw_scale_controlled(key)
 }
 
 /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
@@ -2679,6 +2699,86 @@ mod tests {
                 ),
                 expected
             );
+
+            ADOPT.store(false, Ordering::Release);
+            *state() = None;
+            QUEUED.store(false, Ordering::Release);
+            let _ = take_applied();
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// v0.7.1 review: the draw scale rewrites the controlled fields at
+    /// `default`. After a change of it, the rows list the rewritten numbers,
+    /// the menu's copies get them (no difference at the close), and the
+    /// adopt rule takes none of them for the player's change: they stay
+    /// `default` in the file, at the close and at a later apply of the
+    /// title's own menu.
+    #[test]
+    fn a_draw_scale_change_reaches_the_copies_and_is_not_the_players() {
+        let _one = ONE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let controlled = ["lod_scale", "grass_lod", "small_cull_threshold"];
+        for yes in [false, true] {
+            let path = with_state(
+                "draw-scale",
+                "",
+                vec![
+                    opt("draw_scale", None),
+                    opt("lod_scale", None),
+                    opt("grass_lod", None),
+                    opt("small_cull_threshold", None),
+                    opt("gamma", None),
+                ],
+                true,
+            );
+            adopt_title_changes();
+            let _ = take_applied();
+            let mut t = Title::new(&[
+                ("lod_scale", 1.0),
+                ("grass_lod", 1.0),
+                ("small_cull_threshold", 0.5),
+                ("gamma", 15.0),
+            ]);
+            t.boot();
+            t.open();
+            assert_eq!(
+                set("draw_scale", pick_of("draw_scale", "50%"), "native menu"),
+                Ok(When::Now)
+            );
+            t.give();
+            assert_eq!(
+                (t.get("lod_scale"), t.get("grass_lod"), t.get("small_cull_threshold")),
+                (0.5, 0.5, 1.0)
+            );
+            let values: Vec<Option<f64>> = controlled.iter().map(|k| option(k).unwrap().value).collect();
+            assert_eq!(values, [Some(0.5), Some(0.5), Some(1.0)], "the rows show the block's numbers");
+            let mut kept = t.keep_in_step();
+            kept.sort_unstable();
+            assert_eq!(kept, ["grass_lod", "lod_scale", "small_cull_threshold"]);
+            assert!(!t.close(yes), "no difference from the rewrite");
+            // A change of the player's in the title's own rows (gamma) is
+            // adopted at its apply; the rewritten fields are not.
+            t.open();
+            let def = SETTINGS.iter().find(|d| d.key == "gamma").unwrap();
+            unsafe { put(t.working.as_mut_ptr(), def.target, 17.0) };
+            assert!(t.close(true));
+            assert_eq!(option("gamma").unwrap().default_text, "title (17)");
+            for key in controlled {
+                let l = option(key).unwrap();
+                assert_eq!(l.wanted, None, "{key} stays default");
+            }
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            assert!(
+                controlled
+                    .iter()
+                    .all(|k| !text.lines().any(|l| l.starts_with(k) && !l.ends_with("default"))),
+                "{text}"
+            );
+            // Back to default: the title's own numbers again, in the block and the rows.
+            assert_eq!(set("draw_scale", None, "native menu"), Ok(When::Now));
+            t.give();
+            assert_eq!((t.get("lod_scale"), t.get("small_cull_threshold")), (1.0, 0.5));
+            assert_eq!(option("lod_scale").unwrap().value, Some(1.0));
 
             ADOPT.store(false, Ordering::Release);
             *state() = None;
