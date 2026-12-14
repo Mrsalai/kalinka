@@ -307,3 +307,49 @@ test('inline discovery failure replaces only the startup save notice and offers 
     assert.match(s.renderSaves(), repair)
   }
 })
+
+test('invalid picked save folder clears savesExtra so later refreshes keep success notices', async () => {
+  const s = fixture()
+  const bad = await browse(s, 'empty-dir')
+  bad.scan.resolve([automatic])
+  await bad.done
+  assert.equal(s.savesExtra, null)
+  assert.match(s.notice.text, /^translated No saves found in that folder/)
+
+  s.setNotice('Saves backed up.')
+  const later = s.refreshSaveSources()
+  const scan = s.requests.at(-1)
+  assert.equal(scan.args.extra, null)
+  scan.resolve([automatic])
+  await later
+  assert.equal(s.notice.text, 'Saves backed up.')
+})
+
+test('failed dataDir save rolls back config and bindingsState', async () => {
+  const s = fixture()
+  s.saveConfig = async () => { throw 'disk full' }
+  const saved = s.changePath('dataDir', 'B')
+  s.requests.at(-1).resolve()
+  assert.equal(await saved, false)
+  assert.equal(s.config.paths.dataDir, 'A')
+  assert.deepEqual(s.bindingsState, { keys: {} })
+  assert.equal(s.bindingsSource.path, 'A/bindings.ini')
+})
+
+test('concurrent refreshPcChecks queues one follow-up probe instead of dropping it', async () => {
+  const s = fixture()
+  s.setupChecks = []
+  s.setupRevision = 0
+  s.setupRefreshQueued = false
+  s.setupRefreshPromise = undefined
+  const first = s.refreshPcChecks()
+  const second = s.refreshPcChecks()
+  assert.equal(s.requests.length, 1)
+  s.requests[0].resolve([{ id: 'pagefile', status: 'warn' }])
+  await tick()
+  assert.equal(s.requests.length, 2)
+  s.requests[1].resolve([{ id: 'pagefile', status: 'ok' }])
+  await Promise.all([first, second])
+  assert.deepEqual(s.setupChecks, [{ id: 'pagefile', status: 'ok' }])
+  assert.equal(s.setupLoading, false)
+})
