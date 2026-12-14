@@ -445,6 +445,25 @@ fn pool_key_masked(action: u32, vk: u32, aiming: bool) -> bool {
     vk == 0x20 && action != 0 && ((action == place && aiming) || (action == tip && !aiming))
 }
 
+/// The aim on foot is on. The game turns it off while the phone is out, also for a call coming in.
+static FOOT_AIM_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The aim key's press now held is an aim ([`aim_press`]).
+static AIM_PRESS: AtomicBool = AtomicBool::new(false);
+
+/// Whether the held aim key is an aim: from the moment the aim is on during the press, until the key is let
+/// go (raising the binoculars or a gun may turn the aim off and on again).
+fn aim_press(was: bool, held: bool, aim_on: bool) -> bool {
+    held && (was || aim_on)
+}
+
+/// Hanging up shares the aim's key (right mouse). The game has no aim while the phone is out, but both
+/// actions can be on for a moment around a call: a press that aims never hangs up.
+/// `aim_key`: whether the key is the aim's too.
+fn hangup_masked(action: u32, aim_key: bool, aim_press: bool) -> bool {
+    static HANG_UP: OnceLock<u32> = OnceLock::new();
+    aim_press && aim_key && action == *HANG_UP.get_or_init(|| action_hash("INPUT_PHONE_NOTIFICATION_REJECT"))
+}
+
 /// While aiming the mouse wheel is the scope's zoom: it does not also swap the items in the hands.
 fn swap_wheel_masked(action: u32, vk: u32, aiming: bool) -> bool {
     static SWAP: OnceLock<u32> = OnceLock::new();
@@ -1013,6 +1032,7 @@ fn bind_keyboard() {
     SHOP_TABS_ACTIVE.store(active.contains(&shop_tab_hashes()[2]), Ordering::Relaxed);
     CLOSE_AIM_ACTIVE.store(active.contains(&close_aim_hash()), Ordering::Relaxed);
     HORN_ACTIVE.store(active.contains(&horn_hash()), Ordering::Relaxed);
+    FOOT_AIM_ACTIVE.store(active.contains(&action_hash("INPUT_AIM")), Ordering::Relaxed);
     LIFT_ACTIVE.store(active.contains(&action_hash(LEAN_ACTION)) && !active.contains(&throttle_hash()), Ordering::Relaxed);
     if bits != 0 {
         larp_hle::native::NATIVE_BUTTONS.fetch_or(bits, Ordering::Relaxed);
@@ -2107,11 +2127,15 @@ fn feed_action_buttons() {
     let mut close_aim = false;
     let mut horn = false;
     native_live::read(|live| {
-        let aiming = pad_value(LT_SOURCE) > 0.3 || live.buttons.get(&LT_SOURCE).is_some_and(|keys| keys.iter().any(|&vk| vk_down(vk)));
+        let aim_key = |vk: u32| live.buttons.get(&LT_SOURCE).is_some_and(|keys| keys.contains(&vk));
+        let aim_held = live.buttons.get(&LT_SOURCE).is_some_and(|keys| keys.iter().any(|&vk| vk_down(vk)));
+        let aiming = pad_value(LT_SOURCE) > 0.3 || aim_held;
+        let aims = aim_press(AIM_PRESS.load(Ordering::Relaxed), aim_held, FOOT_AIM_ACTIVE.load(Ordering::Relaxed));
+        AIM_PRESS.store(aims, Ordering::Relaxed);
         for (n, standin) in all.iter().enumerate() {
             // Pool's aim: the left mouse is the stroke only ([`feed_combos`]).
             let trigger = matches!(standin.button, LT_SOURCE | RT_SOURCE);
-            let key = |vk: u32| (vk_down(vk) && !swap_wheel_masked(standin.action, vk, aiming) && !shop_zoom_button(live, mirror, standin.action, vk) && !((pool_aiming || gym_up) && vk == 0x01) && !(gym_up && vk == 0x02 && !trigger) && !pool_key_masked(standin.action, vk, pool_aiming)) || pool_tip_held(standin.action);
+            let key = |vk: u32| (vk_down(vk) && !swap_wheel_masked(standin.action, vk, aiming) && !hangup_masked(standin.action, aim_key(vk), aims) && !shop_zoom_button(live, mirror, standin.action, vk) && !((pool_aiming || gym_up) && vk == 0x01) && !(gym_up && vk == 0x02 && !trigger) && !pool_key_masked(standin.action, vk, pool_aiming)) || pool_tip_held(standin.action);
             let mut down = pool_table_camera(live, standin.action, front).unwrap_or_else(|| front && standin.held(live, captured, !captured, key));
             let mut value: f32 = if down { 1.0 } else { 0.0 };
             // Pool's aim: the fire button (left mouse) does not accept anything.
@@ -2389,6 +2413,20 @@ mod pointing_tests {
         assert!(fast[0] < 0.0 && fast[1] > 0.0 && fast[0].hypot(fast[1]) <= 1.001, "{fast:?}");
         let rest = (3..20).map(|n| turns.feed((0, 0), start + frame * n)).last();
         assert_eq!(rest, Some([0.0; 2]));
+    }
+
+    #[test]
+    fn the_aim_key_hangs_up_only_when_it_does_not_aim() {
+        let hang_up = action_hash("INPUT_PHONE_NOTIFICATION_REJECT");
+        assert!(super::hangup_masked(hang_up, true, true));
+        assert!(!super::hangup_masked(hang_up, true, false));
+        assert!(!super::hangup_masked(hang_up, false, true));
+        assert!(!super::hangup_masked(action_hash("INPUT_GAME_MENU_CANCEL"), true, true));
+        // An aim stays one until the key is let go.
+        assert!(super::aim_press(false, true, true));
+        assert!(super::aim_press(true, true, false));
+        assert!(!super::aim_press(true, false, true));
+        assert!(!super::aim_press(false, true, false));
     }
 
     #[test]

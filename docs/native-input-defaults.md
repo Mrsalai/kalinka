@@ -186,7 +186,7 @@ The numpad keys need Num Lock on.
 | Row in the tab | Default | Lines in the file |
 |---|---|---|
 | Use phone | MMB (`Mouse3`) | `INPUT_PHONE` |
-| Hang up / refuse call | RMB | `INPUT_PHONE_NOTIFICATION_REJECT` |
+| Hang up / refuse call (not while aiming) | RMB | `INPUT_PHONE_NOTIFICATION_REJECT` |
 | Phone up | Up arrow | `DpadUp` |
 | Phone down / TV volume down | Down arrow | `INPUT_GAME_MENU_DOWN` |
 | Phone left | Left arrow | `DpadLeft` |
