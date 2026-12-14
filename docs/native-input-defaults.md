@@ -120,6 +120,7 @@ These are the defaults of [`native-bindings.example.ini`](native-bindings.exampl
 | Switch shoulder | X | `INPUT_SWITCH_SHOULDER` |
 | Scope zoom in | Wheel up | `INPUT_SNIPER_ZOOM_IN_SECONDARY` |
 | Scope zoom out | Wheel down | `INPUT_SNIPER_ZOOM_OUT_SECONDARY` |
+| Flashlight (while aiming) | H | `INPUT_WEAPON_SPECIAL` |
 | Tag target (binoculars) | LMB | `INPUT_TAG_TARGET` |
 
 At a door to break open, `R` kicks it and the prompt shows `R`.
