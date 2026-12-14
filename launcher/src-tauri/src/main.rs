@@ -505,12 +505,16 @@ fn main() {
             };
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
-            let cache_dir = Config::load(&base)
-                .ok()
-                .map(|cfg| cfg.paths.cache_dir)
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .unwrap_or_else(|| base.join("cache"));
-            process::check_version_change(&base, &cache_dir, updater::CURRENT_VERSION);
+            // An unreadable config may point at a custom cache folder: guessing
+            // base/cache would clear the wrong folder and leave the real cache stale,
+            // so skip the check (it runs again on the next start) instead.
+            match Config::load(&base) {
+                Ok(cfg) if !cfg.paths.cache_dir.as_os_str().is_empty() => {
+                    process::check_version_change(&base, &cfg.paths.cache_dir, updater::CURRENT_VERSION);
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("Skipping the post-update cache check: {error:#}"),
+            }
             app.manage(Launcher {
                 base,
                 operations: Arc::default(),

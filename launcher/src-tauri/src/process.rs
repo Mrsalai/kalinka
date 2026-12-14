@@ -1166,13 +1166,20 @@ impl Runner {
                 let _ = fs::remove_file(recompile_marker);
                 output.note("Update installed: shaders and pipelines recompiled");
             }
+            // Failed (not canceled): drop the marker so this blocks Play only once.
+            // The next Play starts the game and shaders compile as they are needed;
+            // Prepare Shaders can still be run by hand.
             Ok(report) => {
+                let _ = fs::remove_file(recompile_marker);
                 let (reason, _) = diagnose_exit(Kind::Shaders, &report, root, &config.paths.data_dir);
-                anyhow::bail!("Shader and pipeline recompilation after update failed: {reason}");
+                anyhow::bail!(
+                    "Shader and pipeline recompilation after update failed: {reason}. Click Play again to start without it, or Prepare Shaders to retry."
+                );
             }
             Err(error) => {
+                let _ = fs::remove_file(recompile_marker);
                 anyhow::bail!(
-                    "Shader and pipeline recompilation after update failed ({error:#}). Click Play or Prepare Shaders again to retry."
+                    "Shader and pipeline recompilation after update failed ({error:#}). Click Play again to start without it, or Prepare Shaders to retry."
                 );
             }
         }
