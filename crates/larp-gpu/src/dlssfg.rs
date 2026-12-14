@@ -75,11 +75,11 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -1196,6 +1196,9 @@ unsafe impl Send for PresentSide {}
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 static PRESENT_SIDE: Mutex<Option<PresentSide>> = Mutex::new(None);
 static PACER_QUEUE: Mutex<VecDeque<PacedFrame>> = Mutex::new(VecDeque::new());
+/// Lock-free length mirror of [`PACER_QUEUE`] so `wait_precisely` never takes
+/// the mutex while spinning when no next frame is queued.
+static PACER_QUEUED: AtomicUsize = AtomicUsize::new(0);
 /// Bumped on `before_resize` and FG turn-off so `pacer` never touches a
 /// resizing swap chain or presents stale frames after a toggle.
 static PACER_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -1593,6 +1596,7 @@ fn switch(
             while let Some(frame) = q.pop_front() {
                 DROPPED.fetch_add(u64::from(frame.each), Relaxed);
             }
+            PACER_QUEUED.store(0, Release);
         }
         if let Some(side) = held(&PRESENT_SIDE).as_mut() {
             side.wait();
@@ -1935,6 +1939,7 @@ pub(crate) fn present(
             epoch,
             submitted_at: now,
         });
+        PACER_QUEUED.store(q.len(), Release);
     }
     WAITING.notify_one();
     true
@@ -2427,6 +2432,7 @@ pub(crate) fn before_resize() {
         while let Some(frame) = q.pop_front() {
             DROPPED.fetch_add(u64::from(frame.each), Relaxed);
         }
+        PACER_QUEUED.store(0, Release);
     }
     if let Some(side) = held(&PRESENT_SIDE).as_mut() {
         side.wait();
@@ -2438,20 +2444,37 @@ pub(crate) fn before_resize() {
     p.wait();
 }
 
+/// RAII wrapper for a Win32 event handle created on the pacer thread.
+struct EventHandle(HANDLE);
+
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        // SAFETY: owned handle from `CreateEventW`.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
 /// Waits on the CPU until `fence` reaches `value` using an OS event (zero busy
 /// spin, microsecond wakeup right when the GPU finishes `DLSS-G Evaluate`).
-fn wait_gpu_fence(fence: &ID3D12Fence, value: u64, event: Option<HANDLE>) {
+fn wait_gpu_fence(fence: &ID3D12Fence, value: u64, event: Option<&EventHandle>) {
     if unsafe { fence.GetCompletedValue() } >= value {
         return;
     }
     if let Some(ev) = event {
-        if unsafe { fence.SetEventOnCompletion(value, ev) }.is_ok() {
-            unsafe { WaitForSingleObject(ev, 2000) };
+        if unsafe { fence.SetEventOnCompletion(value, ev.0) }.is_ok() {
+            let res = unsafe { WaitForSingleObject(ev.0, 2000) };
+            if res != WAIT_OBJECT_0 {
+                tracing::warn!(value, wait_result = res.0, "frame generation: GPU fence wait did not signal within 2 s");
+            }
             return;
         }
     }
     let until = Instant::now() + Duration::from_secs(2);
-    while unsafe { fence.GetCompletedValue() } < value && Instant::now() < until {
+    while unsafe { fence.GetCompletedValue() } < value {
+        if Instant::now() >= until {
+            tracing::warn!(value, "frame generation: GPU fence poll timed out after 2 s");
+            return;
+        }
         std::thread::sleep(Duration::from_micros(250));
     }
 }
@@ -2461,6 +2484,9 @@ fn wait_gpu_fence(fence: &ID3D12Fence, value: u64, event: Option<HANDLE>) {
 fn next_frame_ready_or_stale(epoch: u64) -> bool {
     if PACER_EPOCH.load(Acquire) != epoch {
         return true;
+    }
+    if PACER_QUEUED.load(Acquire) == 0 {
+        return false;
     }
     let q = held(&PACER_QUEUE);
     q.front().is_some_and(|next| unsafe { next.gen_fence.GetCompletedValue() } >= next.eval_fence_value)
@@ -2555,7 +2581,7 @@ impl PacerStats {
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
-    let event = unsafe { CreateEventW(None, false, false, None) }.ok();
+    let event = unsafe { CreateEventW(None, false, false, None) }.ok().map(EventHandle);
 
     let mut last_ready: Option<Instant> = None;
     let mut recent_dts: [Duration; 8] = [Duration::ZERO; 8];
@@ -2580,6 +2606,7 @@ fn pacer() {
             let mut q = held(&PACER_QUEUE);
             loop {
                 if let Some(f) = q.pop_front() {
+                    PACER_QUEUED.store(q.len(), Release);
                     break f;
                 }
                 q = WAITING.wait(q).unwrap_or_else(|e| e.into_inner());
@@ -2590,7 +2617,7 @@ fn pacer() {
         }
 
         // Wait until `queues[GRAPHICS]` has ACTUALLY finished Frame N + DLSS-G!
-        wait_gpu_fence(&frame.gen_fence, frame.eval_fence_value, event);
+        wait_gpu_fence(&frame.gen_fence, frame.eval_fence_value, event.as_ref());
         if PACER_EPOCH.load(Acquire) != frame.epoch {
             continue;
         }
@@ -2807,5 +2834,18 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    #[test]
+    fn pacer_stats_percentiles_and_epoch_fast_path() {
+        assert_eq!(super::PacerStats::pct(&mut [], 50), 0.0);
+        let mut samples = vec![30.0, 10.0, 20.0, 40.0, 50.0];
+        assert_eq!(super::PacerStats::pct(&mut samples, 50), 30.0);
+        assert_eq!(super::PacerStats::pct(&mut samples, 95), 40.0);
+
+        let epoch = super::PACER_EPOCH.load(super::Acquire);
+        super::PACER_QUEUED.store(0, super::Release);
+        assert!(!super::next_frame_ready_or_stale(epoch));
+        assert!(super::next_frame_ready_or_stale(epoch.wrapping_sub(1)));
     }
 }

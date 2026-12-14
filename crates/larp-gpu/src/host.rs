@@ -263,6 +263,9 @@ pub(crate) struct Host {
     present_queue: ID3D12CommandQueue,
     present_sync: ID3D12Fence,
     present_sync_val: std::sync::atomic::AtomicU64,
+    /// Latched once at swap-chain creation so `present()` and `run_present()`
+    /// always submit to the exact queue the swap chain was created on.
+    present_queue_active: std::sync::OnceLock<bool>,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The sizes of render target and depth-stencil descriptors, for the slots
@@ -2276,6 +2279,7 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             present_queue,
             present_sync,
             present_sync_val: std::sync::atomic::AtomicU64::new(0),
+            present_queue_active: std::sync::OnceLock::new(),
             event,
             rtv_size,
             dsv_size,
@@ -10706,9 +10710,10 @@ impl Host {
 
     /// Whether the swap chain lives on our dedicated `present_queue` so
     /// layer-paced frame generation can blit and `Present` independently of
-    /// `queues[GRAPHICS]`. Disabled when Streamline or XeSS owns the swap chain.
+    /// `queues[GRAPHICS]`. Latched once at swap-chain creation; disabled when
+    /// Streamline or XeSS owns the swap chain.
     pub(crate) fn uses_present_queue(&self) -> bool {
-        !crate::xefg::on() && !crate::streamline::active()
+        *self.present_queue_active.get().unwrap_or(&false)
     }
 
     /// Runs `list` on the swap chain's queue (`present_queue` when active,
@@ -10733,16 +10738,22 @@ impl Host {
     }
 
     /// Waits (bounded) for all plain presents submitted to `present_queue`.
-    fn wait_present_queue(&self) {
+    /// Returns `true` if the fence caught up, `false` on timeout.
+    fn wait_present_queue(&self) -> bool {
         let target = self.present_sync_val.load(Ordering::Acquire);
         if target == 0 {
-            return;
+            return true;
         }
         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
         // SAFETY: our fence.
-        while unsafe { self.present_sync.GetCompletedValue() } < target && std::time::Instant::now() < until {
+        while unsafe { self.present_sync.GetCompletedValue() } < target {
+            if std::time::Instant::now() >= until {
+                tracing::warn!(target, "present_queue: fence wait timed out after 2 s");
+                return false;
+            }
             std::thread::sleep(std::time::Duration::from_micros(200));
         }
+        true
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -15532,7 +15543,10 @@ impl Host {
             invalidate_target_views();
             crate::dlssfg::before_resize();
             crate::framewarp::before_resize();
-            self.wait_present_queue();
+            if !self.wait_present_queue() {
+                tracing::warn!(width, height, "swap chain: skipped ResizeBuffers while present_queue is still busy");
+                return None;
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -15865,9 +15879,12 @@ impl Host {
             {
                 intel
             } else {
+                let use_own = *self
+                    .present_queue_active
+                    .get_or_init(|| !crate::xefg::on() && !crate::streamline::active());
                 factory
                     .CreateSwapChainForHwnd(
-                        if self.uses_present_queue() {
+                        if use_own {
                             &self.present_queue
                         } else {
                             &self.queues[crate::queues::GRAPHICS]
