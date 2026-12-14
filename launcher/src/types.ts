@@ -211,9 +211,12 @@ export interface SteamControllerConfig {
   gyroSensitivity: number
   gyroInvertX: boolean
   gyroInvertY: boolean
-  leftTrackpadMode: 'stick' | 'off'
-  rightTrackpadMode: 'stick' | 'off'
-  /** Physical Steam Controller input ID -> virtual XInput control (or None). */
+  gyroSensitivity: number
+  leftTrackpadMode: 'stick' | 'dpad' | 'off'
+  rightTrackpadMode: 'camera' | 'off'
+  rightTrackpadSensitivity: number
+  hapticsEnabled: boolean
+  /** Physical rear paddle input ID -> virtual XInput control (or None). */
   buttonMap: Record<string, string>
 }
 
