@@ -1322,8 +1322,7 @@ export default {
   "{0}/{1} Verified": "{0}/{1} 검증됨",
   "{0}/{1} runtimes verified": "런타임 {0}/{1} 검증됨",
   "−1 Level": "−1단계",
-  "−2 Levels": "−2단계"
-,
+  "−2 Levels": "−2단계",
   "Front: touchpads · Back: four rear paddles": "전면: 터치패드 · 후면: 후면 패들 4개",
   "Front trackpads": "전면 터치패드",
   "Optional: use the left pad as a virtual left stick or D-pad.": "선택 사항: 왼쪽 패드를 가상 왼쪽 스틱 또는 방향 패드로 사용합니다.",
