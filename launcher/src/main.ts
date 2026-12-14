@@ -2641,7 +2641,8 @@ function drawSettingsTabContent(): void {
   const resetBtn = el<HTMLButtonElement>('reset-tab-btn')
   if (resetBtn) {
     resetBtn.hidden = settingsTab === 'game'
-    resetBtn.disabled = settingsTab === 'keybinds' && (!bindingsSource || bindingsLoading)
+    resetBtn.disabled = (settingsTab === 'keybinds' && (!bindingsSource || bindingsLoading)) ||
+      (settingsTab === 'steam' && !config.paths.larpExe)
   }
 
   if (settingsTab === 'graphics') {
