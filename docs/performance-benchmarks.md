@@ -70,7 +70,7 @@ Any stage runs with `-DryRun`: it prints the environment and commands and checks
 .\scripts\build-pgo.ps1 -Stage Instrument
 ```
 
-This builds `target\pgo-instrument\x86_64-pc-windows-msvc\release\vodka.exe` and prints recording instructions. If `.profraw` files of an earlier build are in the profile folder (`target\pgo\profiles`), it stops. `-Force` moves them into a `stale-<time>` subfolder.
+This builds `target\pgo-instrument\x86_64-pc-windows-msvc\release\vodka.exe` with `--features pgo-instrument` and prints recording instructions. If `.profraw` files of an earlier build are in the profile folder (`target\pgo\profiles`), it stops. `-Force` moves them into a `stale-<time>` subfolder.
 
 Record the training sessions with that executable in a copy of the install:
 
@@ -81,7 +81,7 @@ $env:LLVM_PROFILE_FILE = 'C:\path\to\vodka\target\pgo\profiles\vodka-%p-%m.profr
 
 Train on what players do, one 5-10 minute session each: the prologue, the dense city, and fast driving. Quit from the title's menu. The profile runtime writes its file when the process exits, so a crash, a kill or a device removal leaves nothing. Frame rates of the instrumented build are not results.
 
-> **Known limitation.** The title ends its process with `TerminateProcess` (`end()` in `crates/larp-hle/src/modules/lifecycle.rs`). That call skips the C runtime's exit handlers, including LLVM's profile write. Until the runtime flushes the profile before that call (for example with `__llvm_profile_write_file` in instrumented builds only), a clean quit can still leave no `.profraw`. Merge stops with an error that names this.
+> **Profile flush at exit.** The title ends its process with `TerminateProcess` (`end()` in `crates/larp-hle/src/modules/lifecycle.rs`, and the title's own `TerminateProcess` of itself in `modules/kernel.rs`). That call skips the C runtime's exit handlers, including LLVM's profile write. The `pgo-instrument` feature, which only `-Stage Instrument` passes, calls `__llvm_profile_write_file` just before it (`flush_profile`), so a clean quit writes its `.profraw`. Other builds don't have the feature and so don't link against the profile runtime. Building with the feature but without `-Cprofile-generate` fails at link time. A crash, a kill or a device removal still writes nothing, and Merge stops with an error when no profile was written.
 
 ### 2. Merge
 

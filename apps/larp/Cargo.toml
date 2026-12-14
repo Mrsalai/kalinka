@@ -48,6 +48,9 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
+# Instrumented PGO builds only (`scripts/build-pgo.ps1 -Stage Instrument`): flush the
+# LLVM profile before the title's `TerminateProcess`. Needs `-Cprofile-generate`.
+pgo-instrument = ["larp-hle/pgo-instrument"]
 
 [lints]
 workspace = true

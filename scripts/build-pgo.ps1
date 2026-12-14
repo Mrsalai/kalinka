@@ -5,8 +5,8 @@
 Builds vodka.exe with LLVM profile-guided optimisation in three stages: Instrument, Merge, Build.
 .DESCRIPTION
 Instrument  Builds an instrumented vodka.exe (-Cprofile-generate, x86-64-v3, fat LTO, one
-            codegen unit) into its own target folder and prints how to record profiles. It
-            never starts the game.
+            codegen unit, --features pgo-instrument) into its own target folder and prints how
+            to record profiles. It never starts the game.
 Merge       Merges the recorded .profraw files with llvm-profdata (found in the Rust
             sysroot's llvm-tools, then LLVM, then PATH) into one .profdata, checks it and
             prints its function and counter totals.
@@ -20,8 +20,10 @@ for the presence (Instrument) or absence (Build) of the profile runtime, as
 scripts\build-release.ps1 checks its builds. Package a PGO build with build-release.ps1's
 rules (see docs\performance-benchmarks.md).
 
-The title currently ends its process with TerminateProcess, which skips the profile
-runtime's write at exit. Merge reports when no profile was written.
+The title ends its process with TerminateProcess, which skips the profile runtime's write
+at exit. The pgo-instrument feature (Instrument only) writes the profile just before that
+call (crates\larp-hle\src\modules\lifecycle.rs, flush_profile). Merge still reports when
+no profile was written (a crash, a kill or a device removal).
 .PARAMETER Stage
 Instrument, Merge or Build.
 .PARAMETER ProfileDir
@@ -242,7 +244,7 @@ function Assert-Executable([string]$Path, [string]$BuildId, [bool]$Instrumented)
 
 # cargo with the release script's settings plus PGO flags. CARGO_ENCODED_RUSTFLAGS
 # (0x1F-separated) keeps a profile path with spaces in one argument.
-function Invoke-CargoBuild([string[]]$RustFlags, [string]$BuildId) {
+function Invoke-CargoBuild([string[]]$RustFlags, [string]$BuildId, [string[]]$Features = @()) {
     $environment = [ordered]@{
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = ($RustFlags -join [char]0x1f)
@@ -251,7 +253,9 @@ function Invoke-CargoBuild([string[]]$RustFlags, [string]$BuildId) {
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
         VODKA_BUILD_ID = $BuildId
     }
-    $command = "cargo build --release --locked -p larp --target $targetTriple"
+    $cargoArgs = @('build', '--release', '--locked', '-p', 'larp', '--target', $targetTriple)
+    if ($Features.Count) { $cargoArgs += @('--features', ($Features -join ',')) }
+    $command = 'cargo ' + ($cargoArgs -join ' ')
     foreach ($name in $environment.Keys) {
         $shown = if ($name -eq 'CARGO_ENCODED_RUSTFLAGS') { $RustFlags -join ' ' } else { $environment[$name] }
         if ($null -eq $shown) { $shown = '<unset>' }
@@ -267,7 +271,7 @@ function Invoke-CargoBuild([string[]]$RustFlags, [string]$BuildId) {
     $table = @{}
     foreach ($name in $environment.Keys) { $table[$name] = $environment[$name] }
     Write-Step "running '$command' (fat LTO with one codegen unit takes a while)"
-    Invoke-Native $repo $table { cargo build --release --locked -p larp --target $targetTriple }
+    Invoke-Native $repo $table { cargo @cargoArgs }
 }
 
 function New-BuildId([string]$Commit) {
@@ -312,7 +316,9 @@ switch ($Stage) {
         # instructions below); this default is its fallback.
         $flags = @("-Ctarget-cpu=$targetCpu", "-Cprofile-generate=$ProfileDir")
         if (-not $DryRun) { New-Item -ItemType Directory -Path $ProfileDir -Force | Out-Null }
-        Invoke-CargoBuild $flags $buildId
+        # pgo-instrument: the profile is written before the title's TerminateProcess
+        # (crates\larp-hle\src\modules\lifecycle.rs, flush_profile).
+        Invoke-CargoBuild $flags $buildId @('pgo-instrument')
         if (-not $DryRun) {
             Assert-Executable $exe $buildId $true
             Write-JsonFile $instrumentedInfo ([ordered]@{
@@ -337,8 +343,8 @@ switch ($Stage) {
         Write-Host "  5. Check that '$ProfileDir' holds a non-empty .profraw per session, then run:"
         Write-Host '       .\scripts\build-pgo.ps1 -Stage Merge'
         Write-Host ''
-        Write-Host 'The title ends its process with TerminateProcess, which skips the profile runtime''s write at exit.'
-        Write-Host 'If no .profraw appears after a clean quit, the runtime needs a profile flush before that call.'
+        Write-Host 'This build has the pgo-instrument feature: it writes its profile just before the title''s'
+        Write-Host 'TerminateProcess, which would otherwise skip the profile runtime''s write at exit.'
     }
 
     'Merge' {
@@ -384,7 +390,8 @@ switch ($Stage) {
         }
         if (-not $files.Count) {
             throw "No non-empty .profraw files in '$ProfileDir'. Record sessions with the instrumented build and quit them cleanly. " +
-                'If a clean quit wrote nothing, the title''s TerminateProcess exit skipped the profile runtime''s write.'
+                'If a clean quit wrote nothing, check that the instrumented build has the pgo-instrument feature ' +
+                '(-Stage Instrument passes it): without it the title''s TerminateProcess exit skips the profile runtime''s write.'
         }
         $outDir = Split-Path -Parent $MergedProfile
         New-Item -ItemType Directory -Path $outDir -Force | Out-Null

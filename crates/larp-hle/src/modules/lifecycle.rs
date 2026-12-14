@@ -322,8 +322,38 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    flush_profile();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+}
+
+/// Instrumented PGO builds (`--features pgo-instrument`, built with
+/// `-Cprofile-generate` by `scripts/build-pgo.ps1 -Stage Instrument`): writes
+/// the LLVM profile runtime's counters to their `.profraw` now.
+/// `TerminateProcess` skips the C runtime's exit handlers, the runtime's own
+/// write among them, so without this a clean quit leaves no profile. Nothing
+/// in other builds, which have no link dependency on the profile runtime.
+pub(crate) fn flush_profile() {
+    #[cfg(feature = "pgo-instrument")]
+    {
+        unsafe extern "C" {
+            /// The LLVM profile runtime's write of the counters
+            /// (`compiler-rt/lib/profile/InstrProfilingFile.c`): 0 on success.
+            fn __llvm_profile_write_file() -> i32;
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: provided by the profile runtime every `-Cprofile-generate`
+            // build links; it takes no arguments and only writes the file the
+            // runtime names (`LLVM_PROFILE_FILE` or the build's default).
+            let result = unsafe { __llvm_profile_write_file() };
+            if result == 0 {
+                tracing::info!("pgo: profile counters written before the process ends");
+            } else {
+                tracing::warn!(result, "pgo: the profile runtime could not write its counters");
+            }
+        });
+    }
 }
 
 pub(crate) fn module() -> HleModule {

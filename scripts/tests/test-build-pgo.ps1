@@ -64,7 +64,8 @@ try {
     Assert-Match $out 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS = 1' 'Instrument uses one codegen unit'
     Assert-Match $out 'RUSTFLAGS = <unset>' 'Instrument clears RUSTFLAGS'
     Assert-Match $out 'VODKA_BUILD_ID = [0-9a-f]{12}-\d{14}' 'Instrument sets a build ID'
-    Assert-Match $out 'cargo build --release --locked -p larp --target x86_64-pc-windows-msvc' 'Instrument cargo command'
+    Assert-Match $out 'cargo build --release --locked -p larp --target x86_64-pc-windows-msvc --features pgo-instrument' 'Instrument cargo command'
+    Assert-Match $out 'pgo-instrument feature' 'Instrument says the profile is flushed before TerminateProcess'
     Assert-Match $out 'LLVM_PROFILE_FILE' 'Instrument prints recording instructions'
     Assert-Match $out 'Fast driving' 'Instrument names the driving session'
     Assert-Match $out 'does not start the game' 'Instrument never launches'
@@ -158,6 +159,8 @@ else:
     Assert-Match $out 'CARGO_PROFILE_RELEASE_LTO = fat' 'Build uses fat LTO'
     Assert-Match $out 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS = 1' 'Build uses one codegen unit'
     Assert-Match $out '3 functions' 'Build reads the merge record'
+    Assert-Match $out "cargo build --release --locked -p larp --target x86_64-pc-windows-msvc'" 'Build cargo command'
+    Assert-True ($out -notmatch 'pgo-instrument') 'Build leaves out the pgo-instrument feature (no profile runtime)'
     Assert-True (-not (Test-Path -LiteralPath $useTarget)) 'Build -DryRun creates no target folder'
     [IO.File]::AppendAllText($merged, 'tampered')
     Assert-Throws $pgo $build 'changed after Merge' 'Build refuses a profile changed after Merge'
