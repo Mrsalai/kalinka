@@ -16,7 +16,7 @@ export type Language =
   | 'ko'
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Mods' | 'Runtimes' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
+export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'steam' | 'game' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
@@ -204,6 +204,17 @@ export interface BindingsPayload {
   source: { path: string; digest: string | null }
   bindings: Bindings | null
   error: string | null
+}
+
+export interface SteamControllerConfig {
+  gyroEnabled: boolean
+  gyroSensitivity: number
+  gyroInvertX: boolean
+  gyroInvertY: boolean
+  leftTrackpadMode: 'stick' | 'off'
+  rightTrackpadMode: 'stick' | 'off'
+  /** Physical Steam Controller input ID -> virtual XInput control (or None). */
+  buttonMap: Record<string, string>
 }
 
 export interface SetupCheck {
