@@ -4210,6 +4210,13 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       selectTab('Runtimes', true)
       el('package-agility')?.scrollIntoView({ block: 'nearest' })
       break
+    case 'steam-install-sdl':
+      if (!config.paths.larpExe) {
+        setNotice(t('Choose vodka.exe in Settings → Game & Paths before installing SDL3.'), true)
+      } else {
+        await installRuntimeIds(['sdl'])
+      }
+      break
     case 'notice-pick-game':
       if (capturingBind) {
         capturingBind = null
@@ -4653,6 +4660,13 @@ function wireEvents(): void {
       return
     }
 
+    const steamControl = target.closest<SVGGElement>('[data-steam-control]')
+    if (steamControl?.dataset.steamControl) {
+      steamSelectedControl = steamControl.dataset.steamControl
+      drawSettingsTabContent()
+      return
+    }
+
     const button = target.closest<HTMLButtonElement>('button')
     if (!button || (updateInstalling && !button.closest('.win-controls'))) return
 
@@ -4665,6 +4679,11 @@ function wireEvents(): void {
           b.tabIndex = selected ? 0 : -1
         }
         await applyUiScale()
+        return
+      } else if (button.dataset.steamSide) {
+        steamControllerSide = button.dataset.steamSide === 'back' ? 'back' : 'front'
+        steamSelectedControl = steamControllerSide === 'front' ? 'a' : 'left_paddle_1'
+        drawSettingsTabContent()
         return
       } else if (button.dataset.kbCancel) {
         capturingBind = null
@@ -4801,6 +4820,22 @@ function wireEvents(): void {
       refreshSettingsViewPreservingFocus()
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
+    } else if (target.dataset.steamMap && steamConfig) {
+      steamConfig.buttonMap[target.dataset.steamMap] = target.value
+      scheduleSteamControllerSave()
+      drawSettingsTabContent()
+    } else if (target.dataset.steamField && steamConfig) {
+      const field = target.dataset.steamField
+      const value = target instanceof HTMLInputElement && target.type === 'checkbox'
+        ? target.checked
+        : target.value
+      if (field === 'gyroEnabled' || field === 'gyroInvertX' || field === 'gyroInvertY') {
+        steamConfig[field] = Boolean(value)
+      } else if (field === 'leftTrackpadMode' || field === 'rightTrackpadMode') {
+        steamConfig[field] = value === 'off' ? 'off' : 'stick'
+      }
+      scheduleSteamControllerSave()
+      drawSettingsTabContent()
     } else if (target.dataset.kbBool && bindingsState) {
       const key = target.dataset.kbBool as
         | 'nativeAim'
@@ -4869,6 +4904,15 @@ function wireEvents(): void {
         saveTitleSetting(key, String(idx), undefined, 180)
         syncSliderInPlace(key)
       }
+    } else if (target.hasAttribute('data-steam-sensitivity') && steamConfig) {
+      const parsed = Number.parseFloat(target.value)
+      if (Number.isFinite(parsed)) {
+        steamConfig.gyroSensitivity = Math.min(10, Math.max(0.1, parsed))
+        target.value = steamConfig.gyroSensitivity.toFixed(1)
+        const output = el('steam-gyro-value')
+        if (output) output.textContent = steamConfig.gyroSensitivity.toFixed(1)
+        scheduleSteamControllerSave()
+      }
     } else if (target.dataset.kbRange && bindingsState) {
       const key = target.dataset.kbRange as 'aimSensitivity' | 'sensitivity'
       const parsed = Number.parseFloat(target.value)
@@ -4928,6 +4972,15 @@ function wireEvents(): void {
         }
         const token = domKeyToToken(event)
         if (token) commitCapturedKey(token)
+        return
+      }
+      const steamHotspot = event.target instanceof Element
+        ? event.target.closest<SVGGElement>('[data-steam-control]')
+        : null
+      if (steamHotspot && (event.key === 'Enter' || event.key === ' ')) {
+        event.preventDefault()
+        steamSelectedControl = steamHotspot.dataset.steamControl ?? steamSelectedControl
+        drawSettingsTabContent()
         return
       }
       if (paletteOpen) {
@@ -5287,6 +5340,10 @@ async function main(): Promise<void> {
       runtimeProgress = payload
       updateTopbarLiveChip()
       if (tab === 'Runtimes') drawRuntimeProgress()
+      if (tab === 'Settings' && settingsTab === 'steam' && payload.id === 'sdl') {
+        const progress = el('steam-sdl-progress')
+        if (progress) progress.textContent = payload.message
+      }
     }),
     listen<UpdateProgress>('update-progress', ({ payload }) => {
       updateProgress = payload
