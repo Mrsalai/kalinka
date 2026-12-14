@@ -1,6 +1,6 @@
 """Offline PresentMon tests. No capture or graphics hardware needed."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -89,6 +89,34 @@ class PresentMonTests(unittest.TestCase):
             self.assertEqual(data["intervals"]["MsBetweenPresents"]["average_fps"], 100)
             self.assertNotIn("vodka.exe", report.getvalue())
             self.assertNotIn("frames.csv", report.getvalue())
+
+    def assert_private_error(self, args, expected):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+            presentmon_stats.main(args)
+        self.assertEqual(stop.exception.code, 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn(expected, err.getvalue())
+        self.assertNotIn("private-user", err.getvalue())
+        self.assertNotIn("private-file.csv", err.getvalue())
+
+    def test_inaccessible_capture_and_baseline_hide_paths(self):
+        with tempfile.TemporaryDirectory(prefix="private-user") as folder:
+            missing = str(Path(folder) / "private-file.csv")
+            valid = Path(folder) / "valid.csv"
+            valid.write_text(capture("10,10").getvalue(), encoding="utf-8")
+            self.assert_private_error([missing], "cannot read capture")
+            self.assert_private_error([str(valid), "--baseline", missing], "cannot read baseline")
+
+    def test_bad_arguments_do_not_echo_private_values(self):
+        self.assert_private_error(["capture.csv", "private-user/private-file.csv"], "arguments")
+        self.assert_private_error(["--help=private-user"], "arguments")
+
+    def test_bad_capture_preserves_safe_line_number(self):
+        with tempfile.TemporaryDirectory(prefix="private-user") as folder:
+            path = Path(folder) / "private-file.csv"
+            path.write_text(capture("10,private-user").getvalue(), encoding="utf-8")
+            self.assert_private_error([str(path)], "invalid DisplayedTime on line 2")
 
 
 if __name__ == "__main__":
