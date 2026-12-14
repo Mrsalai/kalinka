@@ -618,7 +618,34 @@ pub(crate) fn record_outcome(report: &larp_gpu::pipeline::RecordedCounts) -> Res
             report.failed
         );
     }
+    if report.write_failed > 0 {
+        anyhow::bail!(
+            "Prepare Pipelines incomplete: {} cache write errors. Check free space and write access in the cache folder, then retry.",
+            report.write_failed
+        );
+    }
     Ok(())
+}
+
+/// Reports progress every `poll` and saves the pipeline cache every
+/// `save_every` until `stop` is set, so a canceled run keeps the manifest
+/// entries completed so far.
+fn progress_loop(
+    stop: &std::sync::atomic::AtomicBool,
+    poll: std::time::Duration,
+    save_every: std::time::Duration,
+    mut report: impl FnMut(),
+    mut save: impl FnMut(),
+) {
+    let mut last_save = std::time::Instant::now();
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        report();
+        if last_save.elapsed() >= save_every {
+            save();
+            last_save = std::time::Instant::now();
+        }
+        std::thread::sleep(poll);
+    }
 }
 
 /// Replays the title's recorded pipelines into the cache without starting the
@@ -643,14 +670,19 @@ pub fn prepare_pipelines(jobs: Option<usize>) -> Result<()> {
     let progress = {
         let stop = std::sync::Arc::clone(&stop);
         std::thread::spawn(move || {
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let (done, total) = larp_gpu::pipeline::prepare_progress();
-                if total > 0 {
-                    println!("PROGRESS {done}/{total}");
-                    let _ = std::io::stdout().flush();
-                }
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
+            progress_loop(
+                &stop,
+                std::time::Duration::from_millis(500),
+                std::time::Duration::from_secs(30),
+                || {
+                    let (done, total) = larp_gpu::pipeline::prepare_progress();
+                    if total > 0 {
+                        println!("PROGRESS {done}/{total}");
+                        let _ = std::io::stdout().flush();
+                    }
+                },
+                || larp_gpu::pipeline::save_pipeline_cache(),
+            );
         })
     };
     let report = larp_gpu::pipeline::prepare_recorded();
@@ -677,6 +709,35 @@ mod tests {
         assert!(record_outcome(&ok).is_ok());
         let bad = RecordedCounts { listed: 2, queued: 2, made: 1, failed: 1, ..Default::default() };
         assert!(record_outcome(&bad).is_err());
+        let cache = RecordedCounts { listed: 2, queued: 2, made: 2, write_failed: 1, ..Default::default() };
+        assert!(record_outcome(&cache).is_err());
+    }
+
+    #[test]
+    fn the_progress_loop_saves_while_the_replay_runs() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let stop = AtomicBool::new(false);
+        let prints = AtomicU64::new(0);
+        let saves = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                progress_loop(
+                    &stop,
+                    std::time::Duration::from_millis(1),
+                    std::time::Duration::from_millis(5),
+                    || {
+                        prints.fetch_add(1, Ordering::Relaxed);
+                    },
+                    || {
+                        saves.fetch_add(1, Ordering::Relaxed);
+                    },
+                );
+            });
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(prints.load(Ordering::Relaxed) > 0);
+        assert!(saves.load(Ordering::Relaxed) > 0, "the cache must be saved while the replay runs");
     }
 
     #[test]

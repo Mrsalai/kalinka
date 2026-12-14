@@ -1512,6 +1512,12 @@ pub fn save_pipeline_cache() {
     blobs::save_created();
 }
 
+/// Failed pipeline cache saves in this process: blob writes, the creation
+/// list and the warm manifest.
+pub fn store_failures() -> u64 {
+    blobs::store_failures()
+}
+
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn blobs_report() {

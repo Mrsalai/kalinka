@@ -913,6 +913,7 @@ pub struct RecordedCounts {
     pub passed_over: u64,
     pub skipped: u64,
     pub failed: u64,
+    pub write_failed: u64,
 }
 
 /// What one finished pipeline was counted as.
@@ -1952,7 +1953,10 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             }
         }
         LISTED_TOTAL.store(count as u64, Ordering::Relaxed);
-        QUEUED_TOTAL.store(queued, Ordering::Relaxed);
+        // The quad-mask variants are queued too and their workers call
+        // `finished()`, so the progress total counts base pipelines and
+        // variants; the log keeps the two counts separate.
+        QUEUED_TOTAL.store(queued_total(queued, variants), Ordering::Relaxed);
         MISSING_SHADERS.store(without_shader, Ordering::Relaxed);
         tracing::info!(
             listed = count,
@@ -2132,8 +2136,9 @@ pub fn prepare_recorded() -> RecordedCounts {
     MISSING_SHADERS.store(0, Ordering::Relaxed);
     listed(false);
     wait_until_all_made();
+    super::save_pipeline_cache();
     let after = Counters::now();
-    let counts = RecordedCounts {
+    RecordedCounts {
         listed: LISTED_TOTAL.load(Ordering::Relaxed),
         queued: QUEUED_TOTAL.load(Ordering::Relaxed),
         made: after.made.saturating_sub(before.made),
@@ -2141,9 +2146,15 @@ pub fn prepare_recorded() -> RecordedCounts {
         skipped: after.skipped_policy.saturating_sub(before.skipped_policy)
             + MISSING_SHADERS.load(Ordering::Relaxed),
         failed: after.failed.saturating_sub(before.failed),
-    };
-    super::save_pipeline_cache();
-    counts
+        write_failed: super::store_failures(),
+    }
+}
+
+/// The queued pipelines of a listing: the base pipelines and the quad-mask
+/// variants queued beside them. Both are finished by the workers and counted
+/// in the progress numerator ([`finished`]).
+fn queued_total(queued: u64, variants: u64) -> u64 {
+    queued + variants
 }
 
 /// How many pipelines the offline replay has finished, of the number queued
@@ -3593,6 +3604,18 @@ mod tests {
         assert_eq!(outcome(true, false), Outcome::Made);
         assert_eq!(outcome(false, true), Outcome::SkippedPolicy);
         assert_eq!(outcome(false, false), Outcome::Failed);
+    }
+
+    #[test]
+    fn a_pipeline_that_cannot_be_made_counts_as_failed() {
+        let before = FAILED.load(Ordering::Relaxed);
+        Pending::new(Vec::new(), None).make(false);
+        assert_eq!(FAILED.load(Ordering::Relaxed), before + 1);
+    }
+
+    #[test]
+    fn quad_mask_variants_count_toward_the_queued_total() {
+        assert_eq!(queued_total(10, 3), 13);
     }
 
     #[cfg(feature = "diagnostics")]
