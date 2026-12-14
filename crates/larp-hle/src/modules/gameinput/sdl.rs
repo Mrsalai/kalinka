@@ -76,8 +76,18 @@ const BUTTONS: [(c_int, u32); 15] = [
     (12, DOWN),
     (13, LEFT),
     (14, RIGHT),
-    (20, VIEW), // right touchpad click
-    (21, VIEW), // left touchpad click
+];
+
+/// Steam Triton-specific joystick button indices exposed by SDL's HIDAPI driver.
+/// Paddles are aliases because the emulated title exposes only XInput's 14 buttons.
+const TRITON_BUTTONS: [(c_int, u32); 7] = [
+    (11, MENU),           // QAM
+    (12, RIGHT_SHOULDER), // right paddle 1
+    (13, LEFT_SHOULDER),  // left paddle 1
+    (14, RIGHT_STICK),    // right paddle 2
+    (15, LEFT_STICK),     // left paddle 2
+    (16, VIEW),           // right trackpad click
+    (17, VIEW),           // left trackpad click
 ];
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
@@ -169,6 +179,8 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_gamepad_joystick: c"SDL_GetGamepadJoystick" => unsafe extern "C" fn(Gamepad) -> *mut c_void,
+    get_joystick_button: c"SDL_GetJoystickButton" => unsafe extern "C" fn(*mut c_void, c_int) -> bool,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
@@ -455,8 +467,15 @@ impl Raw {
             if !gyro.iter().all(|v| v.is_finite()) {
                 gyro = [0.0; 3];
             }
+            let joystick = (api.get_gamepad_joystick)(gamepad);
+            let mut buttons = buttons_from(|button| (api.get_gamepad_button)(gamepad, button));
+            if !joystick.is_null() {
+                buttons |= TRITON_BUTTONS.iter()
+                    .filter(|&&(button, _)| (api.get_joystick_button)(joystick, button))
+                    .fold(0, |all, (_, bit)| all | bit);
+            }
             Raw {
-                buttons: buttons_from(|button| (api.get_gamepad_button)(gamepad, button)),
+                buttons,
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
                 trackpads,
                 gyro,
@@ -819,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn right_trackpad_and_gyro_drive_camera_stick() {
+    fn right_trackpad_drives_camera_stick() {
         let raw = Raw {
             buttons: 0,
             axes: [0; AXES],
@@ -833,8 +852,12 @@ mod tests {
 
     #[test]
     fn unmapped_sdl_buttons_do_not_leak_bits() {
-        // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
-        assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
-        assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+        // Unmapped standard buttons do not leak bits into the XInput layout.
+        assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=25)), 0);
+        assert_eq!(buttons_from(|b| b == 0 || b == 6), A | MENU);
+        assert_eq!(
+            TRITON_BUTTONS.iter().filter(|(index, _)| matches!(*index, 12..=15)).count(),
+            4
+        );
     }
 }
