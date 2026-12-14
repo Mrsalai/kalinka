@@ -1494,33 +1494,38 @@ pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// not post-dominate it, which only some lanes run. Not the branches the wave takes together
 /// ([`Structured::wide`]), nor those on scalar conditions. None with an indirect exit.
 pub(super) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
-    branch_regions(st, false)
-}
-
-/// [`lane_regions`]; with `every`, of every branch (a wave-wide or uniform one too).
-pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize, Vec<bool>)>> {
-    let n = st.exits.len();
-    let mut succ: Vec<([usize; 2], u8)> = vec![([0, 0], 0); n];
-    let mut branches: Vec<usize> = Vec::new();
+    let mut regions = Vec::new();
+    let mut walk = branch_walker(st)?;
     for (b, e) in st.exits.iter().enumerate() {
-        match *e {
-            LaneExit::Jump(t) => succ[b] = ([t, 0], 1),
-            LaneExit::Branch { taken, not_taken, when } => {
-                succ[b] = ([taken, not_taken], 2);
-                if every
-                    || !(st.wide.contains(&b)
-                        || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))))
-                {
-                    branches.push(b);
-                }
-            }
-            LaneExit::End => {}
-            LaneExit::Indirect => return None,
+        if let LaneExit::Branch { when, .. } = *e
+            && !st.wide.contains(&b)
+            && !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)))
+        {
+            regions.push((b, walk(b)));
         }
     }
-    if branches.is_empty() {
-        return Some(Vec::new());
+    Some(regions)
+}
+
+/// Compute a region only for a branch whose lanes may actually separate.
+/// Large compute programs can have thousands of uniform branches. Even
+/// the post-dominator table is unnecessary until the first region is used.
+pub(super) fn branch_walker(st: &Structured) -> Option<impl FnMut(usize) -> Vec<bool> + '_> {
+    if st.exits.iter().any(|e| matches!(e, LaneExit::Indirect)) {
+        return None;
     }
+    let mut walker = None;
+    Some(move |d| walker.get_or_insert_with(|| prepared_branch_walker(st))(d))
+}
+
+fn prepared_branch_walker(st: &Structured) -> impl FnMut(usize) -> Vec<bool> + '_ {
+    let n = st.exits.len();
+    let succ: Vec<([usize; 2], u8)> = st.exits.iter().map(|e| match *e {
+        LaneExit::Jump(t) => ([t, 0], 1),
+        LaneExit::Branch { taken, not_taken, .. } => ([taken, not_taken], 2),
+        LaneExit::End => ([0, 0], 0),
+        LaneExit::Indirect => unreachable!("checked by branch_walker"),
+    }).collect();
     // post-dominators (flat bitset: n * words u64s, zero allocations inside fixed-point loop)
     let words = n.div_ceil(64);
     let mut pdom = vec![u64::MAX; n * words];
@@ -1557,9 +1562,11 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
         }
     }
     let own = CONSOLE_BRANCHES.get();
-    let mut regions = Vec::with_capacity(branches.len());
     let mut stack: Vec<usize> = Vec::new();
-    for d in branches {
+    // Only a branch inside a per-lane loop needs reverse reachability.
+    // Build the reverse edges once instead of scanning all blocks per step.
+    let predecessors = std::cell::OnceCell::new();
+    move |d: usize| {
         let e = st.exits[d];
         // blocks reachable from the lane branch that do not post-dominate it
         let mut seen = vec![false; n];
@@ -1596,10 +1603,16 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
                         continue;
                     }
                     if back {
-                        stack.extend((0..n).filter(|&q| {
-                            let (qs, qcnt) = succ[q];
-                            qs[..qcnt as usize].contains(&b)
-                        }));
+                        let preds = predecessors.get_or_init(|| {
+                            let mut preds = vec![Vec::new(); n];
+                            for (q, &(qs, count)) in succ.iter().enumerate() {
+                                for &t in &qs[..count as usize] {
+                                    preds[t].push(q);
+                                }
+                            }
+                            preds
+                        });
+                        stack.extend_from_slice(&preds[b]);
                     } else {
                         let (bs, bcnt) = succ[b];
                         stack.extend_from_slice(&bs[..bcnt as usize]);
@@ -1624,9 +1637,37 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
                 }
             }
         }
-        regions.push((d, seen));
+        seen
     }
-    Some(regions)
+}
+
+#[test]
+fn lazy_branch_regions_are_independent_and_stop_at_the_join() {
+    use LaneExit::{Branch, End, Indirect, Jump};
+    let program = crate::ir::build(&0xbf81_0000u32.to_le_bytes(), false, 1).unwrap();
+    let mut st = crate::structure::structure(&program).unwrap();
+    st.exits = vec![
+        Branch { taken: 1, not_taken: 2, when: Bool::TRUE },
+        Jump(3), Jump(3),
+        Branch { taken: 4, not_taken: 5, when: Bool::TRUE },
+        Jump(3), End,
+    ];
+    let members = |r: Vec<bool>| r.into_iter().enumerate()
+        .filter_map(|(b, inside)| inside.then_some(b)).collect::<Vec<_>>();
+    {
+        let mut walk = branch_walker(&st).unwrap();
+        assert_eq!(members(walk(3)), [4]);
+        assert_eq!(members(walk(0)), [1, 2]);
+        assert_eq!(members(walk(3)), [4]);
+        assert!(lane_regions(&st).unwrap().is_empty());
+    }
+    with_console_branches(|| {
+        let mut walk = branch_walker(&st).unwrap();
+        assert_eq!(members(walk(3)), [3, 4]);
+        assert_eq!(members(walk(0)), [1, 2]);
+    });
+    st.exits[5] = Indirect;
+    assert!(branch_walker(&st).is_none());
 }
 
 /// Per IR block: it ends in a per-lane branch that is reached again from itself by way of

@@ -860,6 +860,8 @@ fn pipeline_inner(
     create: impl Fn(Attempt<'_>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     if pass_over_if_on_disk(kind, name) {
+        #[cfg(feature = "diagnostics")]
+        super::profile::pipeline(name, kind, "skipped", Duration::ZERO);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     // PIX and diagnostic naming require separate objects. Keep direct
@@ -868,12 +870,16 @@ fn pipeline_inner(
         && !crate::pix::capturing() && !crate::host::names_on();
     let retain = share && !WARMING.get().0;
     if retain && let Some(pso) = RESIDENT.get(name) {
+        #[cfg(feature = "diagnostics")]
+        super::profile::pipeline(name, kind, "resident", Duration::ZERO);
         SHARED.fetch_add(1, Relaxed);
         RESIDENT_HITS.fetch_add(1, Relaxed);
         return Ok(pso);
     }
     let creator = match claim(&CREATING, name, share) {
         Claim::Shared(pso) => {
+            #[cfg(feature = "diagnostics")]
+            super::profile::pipeline(name, kind, "shared", Duration::ZERO);
             SHARED.fetch_add(1, Relaxed);
             if retain {
                 RESIDENT.remember(name, &pso);
@@ -905,7 +911,10 @@ fn pipeline_inner(
             };
             match made {
                 Ok(pso) => {
-                    COUNTS.with_blob[kind].add(created.elapsed());
+                    let elapsed = created.elapsed();
+                    COUNTS.with_blob[kind].add(elapsed);
+                    #[cfg(feature = "diagnostics")]
+                    super::profile::pipeline(name, KINDS[kind], "load", elapsed);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     publish(&pso);
@@ -956,7 +965,10 @@ fn pipeline_inner(
         let _call = call("make", name);
         create(Attempt { name, cached: None })?
     };
-    COUNTS.without[kind].add(created.elapsed());
+    let elapsed = created.elapsed();
+    COUNTS.without[kind].add(elapsed);
+    #[cfg(feature = "diagnostics")]
+    super::profile::pipeline(name, KINDS[kind], "make", elapsed);
     MADE.fetch_add(1, Relaxed);
     publish(&pso);
     crate::host::trail(|| {
@@ -1376,6 +1388,8 @@ struct CacheSummary {
 /// The first drain may occur either before or after the render-phase fence.
 /// Report cumulative totals at both, without draining counters or flushing the writer.
 pub(super) fn report_cache_reuse(checkpoint: &'static str) {
+    #[cfg(feature = "diagnostics")]
+    super::profile::flush();
     let (shader_hits, shader_misses) = crate::shader_cache::counts();
     let summary = COUNTS.cache_summary(
         (shader_hits, shader_misses, crate::shader_cache::store_failures()),

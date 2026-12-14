@@ -304,23 +304,38 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    host_shader_with_rules(container, || larp_shader::emit::rules_for(container))
+    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
+    translation(container, false, || larp_shader::emit::rules_for(container), translate)
 }
 
-pub(crate) fn host_shader_with_rules(
+pub(crate) fn host_shader_decoded(
     container: &[u8],
-    rules: impl FnOnce() -> [u8; 32],
+    c: &larp_shader::Container,
+    programs: &[larp_shader::NativeProgram],
 ) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, false, rules, translate)
+    translation(
+        container, false,
+        || larp_shader::emit::rules_for_decoded(c, programs),
+        |_| larp_shader::emit::translate_decoded(c, programs).map_err(|e| e.to_string()),
+    )
 }
 
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, true, || larp_shader::emit::rules_for(container), translate)
+    // The paired pixel shader used on masked mesh draws still needs the
+    // original rules. Inflate once for both that digest and a cache miss.
+    let c = larp_shader::Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = match c.part(larp_shader::FourCC::DXIL) {
+        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    translation(
+        container, true,
+        || larp_shader::emit::rules_for_decoded(&c, &programs),
+        |_| larp_shader::emit::translate_quad_masked_decoded(&c, &programs).map_err(|e| e.to_string()),
+    )
 }
 
 fn variant_id(quad: bool) -> &'static str {

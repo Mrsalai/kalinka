@@ -505,6 +505,11 @@ fn patches(native: &NativeProgram, strips: Strips) -> Vec<(usize, u32)> {
     out
 }
 
+/// Most translations can use the caller's native program by reference.
+pub(super) fn enabled() -> bool {
+    STRIPS.get().any()
+}
+
 /// Patches `native` with what [`with_postfx_strips`] asks.
 pub(super) fn apply(native: &mut NativeProgram) {
     let found = patches(native, STRIPS.get());

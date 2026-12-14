@@ -72,4 +72,66 @@ The initial pool is sized for the logical processors available to the process, p
 
 To check the optimized rule lookup against an independent decode of every shader in a local history file, set `LARP_TEST_CREATED_SHADERS` to the absolute path of an isolated `created-shaders.bin` and run `cargo test --locked -p larp-gpu decoded_rules_match_an_independent_scan -- --ignored --nocapture`.
 
+## Profiling a full launch
+
+Per-shader CSV tracing is compiled only with the `diagnostics` feature.
+Build it with `cargo build --locked -p larp --profile diag --features diagnostics`.
+Use normal release builds for final elapsed-time comparisons.
+
+Set `LARP_PIPELINE_PROFILE` to a new directory for each diagnostic process. Run the same
+Play workload to the startup queue drain. The profiler writes two CSV files.
+The shader report includes time on the thread making each translation, the
+final DXBC checksum, byte counts, source VGPR allocation, wave size flag,
+resource count and replacement status. Translation time includes disk access.
+The pipeline report records fresh driver calls, successful cached loads, shared
+objects, skips, shader combinations and the original bias values. A manifest
+skip before host pipeline construction has no driver call or profile row.
+
+```powershell
+python scripts/profile_pipelines.py "$work\trace" --csv "$work\ranking.csv" --top 10
+python scripts/profile_pipelines.py "$work\trace" --csv "$work\details.csv" --top 10 --cache "$work\cache" --dxc "$env:DXC" --replacements "$install\shader-replace"
+```
+
+The ranking charges each entire driver call once, to its compute, vertex or
+mesh input. Pixel partners can dominate the cost of a mesh combination.
+Shares and cumulative percentages are within each pipeline family. Only the
+top entries per family are disassembled. Missing DXBC matches stay blank.
+Instruction counts come from DXC's text dump. Backward branches are an
+indicator of loops, and VGPR counts refer to the console input. Neither
+measures register pressure or execution time on the host GPU. Sum worker
+times only for comparisons of total work. Measure elapsed time separately.
+
+## Dynamic mesh depth bias
+
+Vodka automatically enables dynamic depth bias for eligible depth-only mesh
+passes when the device and direct command lists support it.
+The title keeps its original keys and per-draw bias. Dynamic PSOs use
+separate keys and preserve the remaining state. If the driver refuses
+one, Vodka retries the original static stream. Quad masks and all passes
+with color targets stay static. A two-target draw intermittently lost
+its first bias in hardware readback tests despite reported support.
+
+Leave `LARP_DYNAMIC_MESH_DEPTH_BIAS` unset or use `auto` for normal play.
+Set it to `0` to troubleshoot with static bias. Setting it to `1` still
+requires device and command-list support. The startup log reports the
+result of the capability check.
+
+The isolated hardware test uses DXC from the installed SDK and a mesh-capable
+D3D12 adapter. In a fresh process it compares depth and color readback bits
+after direct and indirect draws, including PSO reuse and list resets.
+
+```powershell
+Remove-Item Env:LARP_DYNAMIC_MESH_DEPTH_BIAS -ErrorAction SilentlyContinue
+cargo test --locked -p larp-gpu --lib -- --ignored --exact pipeline::host::mesh_bias::hardware::dynamic_mesh_bias_matches_static_pixels --nocapture
+```
+
+For the packaged runtime on MSVC, build the test executable with the same
+exports as the application. Copy this test executable into a fresh test
+folder beside the installation's copied `D3D12` folder and `SDL3.dll`.
+Run that executable with the same arguments after `--` above.
+
+```powershell
+cargo rustc --locked --profile test -p larp-gpu --lib --target x86_64-pc-windows-msvc -- -C link-arg=/EXPORT:D3D12SDKVersion,DATA -C link-arg=/EXPORT:D3D12SDKPath,DATA
+```
+
 Keep all game-derived files private and outside the checkout.

@@ -347,11 +347,12 @@ impl Shader {
     fn translated_slow(&self) -> Option<&Translated> {
         timed(
             &self.translated,
-            self.stage == "compute",
+            self,
+            "base",
             || {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, spill_cell);
+                let mut done = translate(self, spill_cell);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -473,13 +474,13 @@ impl Shader {
     #[cold]
     #[inline(never)]
     fn unreplaced_translated_slow(&self) -> Option<&Translated> {
-        timed(&self.unreplaced, self.stage == "compute", || {
+        timed(&self.unreplaced, self, "fallback", || {
             if self.container.is_empty() {
                 return None;
             }
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, spill_cell);
+            let done = translate(self, spill_cell);
             drop(zone);
             match done {
                 Ok(mut t) => { t.store_dxil(); Some(t) },
@@ -516,7 +517,8 @@ impl Shader {
     fn quad_translated_slow(&self) -> Option<&Translated> {
         timed(
             &self.quad,
-            false,
+            self,
+            "quad",
             || {
                 if self.stage != "pixel" {
                     return None;
@@ -610,7 +612,12 @@ pub(crate) static COMPUTE_TRANSLATION_NS: std::sync::atomic::AtomicU64 = std::sy
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
-fn timed(cell: &OnceLock<Option<Translated>>, compute: bool, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+fn timed<'a>(
+    cell: &'a OnceLock<Option<Translated>>,
+    shader: &Shader,
+    _variant: &str,
+    init: impl FnOnce() -> Option<Translated>,
+) -> Option<&'a Translated> {
     if let Some(t) = cell.get() {
         return t.as_ref();
     }
@@ -622,7 +629,11 @@ fn timed(cell: &OnceLock<Option<Translated>>, compute: bool, init: impl FnOnce()
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-    if compute && made_here {
+    #[cfg(feature = "diagnostics")]
+    if made_here && let Some(t) = t {
+        profile::shader(shader, _variant, t, ns);
+    }
+    if shader.stage == "compute" && made_here {
         COMPUTE_TRANSLATION_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
     }
     t.as_ref()
@@ -777,13 +788,13 @@ fn untranslated(
     Some(native_half(host, programs))
 }
 
-/// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
+/// The base translation before any replacement is applied.
 fn translate(
-    container: &[u8],
+    shader: &Shader,
     builder_spilled: Option<&OnceLock<bool>>,
 ) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
+    let container = &shader.container[..];
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
@@ -794,11 +805,10 @@ fn translate(
     if let Some(cell) = builder_spilled {
         let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
     }
-    // Deriving the disk key used to inflate these same native programs
-    // again, even for a cache hit.
-    let host = crate::shader_cache::host_shader_with_rules(container, || {
-        larp_shader::emit::rules_for_decoded(&c, &programs)
-    })?;
+    #[cfg(feature = "diagnostics")]
+    profile::native(&shader.hash, &programs);
+    // Reuse the inflated programs for both the disk key and a cold translation.
+    let host = crate::shader_cache::host_shader_decoded(container, &c, &programs)?;
     Ok(native_half(host, programs))
 }
 
@@ -1299,6 +1309,8 @@ mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
+#[cfg(feature = "diagnostics")]
+mod profile;
 mod manifest;
 mod prepared;
 

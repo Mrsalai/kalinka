@@ -499,12 +499,36 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    let first = translate_for_host(container);
+    let c = Container::parse(container)?;
+    let mut native = translated_program(&c)?;
+    postfx::apply(&mut native);
+    translate_native(&c, &native)
+}
+
+/// Like [`translate`], when the caller already has this container's original
+/// native programs for the cache lookup. Keep the original programs immutable
+/// for store analysis and bindings, including on a post-processing override.
+pub fn translate_decoded(c: &Container, programs: &[NativeProgram]) -> Result<HostShader, ShaderError> {
+    let Some(native) = programs.iter().find(|p| translated_stage(p)) else {
+        // Keep diagnostics for missing or unsupported parts on the usual path.
+        return translate(c.raw);
+    };
+    if !postfx::enabled() {
+        return translate_native(c, native);
+    }
+    let mut patched = native.clone();
+    postfx::apply(&mut patched);
+    translate_native(c, &patched)
+}
+
+fn translate_native(c: &Container, native: &NativeProgram) -> Result<HostShader, ShaderError> {
+    // Every form and wave retry starts from the same patched native program.
+    let first = translate_for_host(c, native);
     // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program that
     // does not translate for 64 lanes is translated once more with the forms for 32 lanes,
     // the ones tested on NVIDIA. Every program that translates stays as it was.
     if matches!(first, Err(ShaderError::Unsupported { .. })) && host_is_amd() && lower::host_runs_wave64() && !host_uses_wave32() {
-        if let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container)) {
+        if let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(c, native)) {
             return Ok(shader);
         }
     }
@@ -513,24 +537,18 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// [`translate`] with the forms of the host's wave size (or those [`lower::with_forced_wave32`]
 /// asks for).
-fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
+fn translate_for_host(c: &Container, native: &NativeProgram) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
-    let c = Container::parse(container)?;
-    let mut native = translated_program(&c)?;
-    // The PostFX effects [`with_postfx_strips`] leaves out, in the console code before anything
-    // reads it: every form and retry below starts from this program (as Darner's
-    // `translate_plain`).
-    postfx::apply(&mut native);
-    let p = crate::spill::build(&native)?;
+    let p = crate::spill::build(native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
-        match translate_built(&c, &native, &q) {
+    if let Some(q) = sites::substituted(c, native, &p) {
+        match translate_built(c, native, &q) {
             Ok(shader) => return Ok(shader),
-            Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
+            Err(e) => sites::note(by_hash::hash(c), &format!("translated with its walks: {e}")),
         }
     }
-    translate_built(&c, &native, &p)
+    translate_built(c, native, &p)
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the
@@ -539,6 +557,11 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
 /// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_quad_mask(|| translate(container))
+}
+
+/// The quad mask form of [`translate_decoded`].
+pub fn translate_quad_masked_decoded(c: &Container, programs: &[NativeProgram]) -> Result<HostShader, ShaderError> {
+    lower::with_quad_mask(|| translate_decoded(c, programs))
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
@@ -1403,11 +1426,11 @@ fn barrier_in_wide(
     if wide.is_empty() || !p.blocks.iter().any(barrier) {
         return false;
     }
-    let Some(regions) = lower::branch_regions(st, true) else {
+    let Some(mut region_for) = lower::branch_walker(st) else {
         return true;
     };
-    regions.iter().filter(|(b, _)| wide.contains(b)).any(|(_, region)| {
-        region
+    st.exits.iter().enumerate().any(|(b, exit)| {
+        matches!(exit, structure::LaneExit::Branch { .. }) && wide.contains(&b) && region_for(b)
             .iter()
             .enumerate()
             .any(|(blk, &inside)| inside && p.blocks.get(blk).is_some_and(barrier))
