@@ -529,7 +529,10 @@ mod steam_controller_config_tests {
         config.button_map.insert("right_paddle_1".into(), "None".into());
         config.gyro_sensitivity = 2.25;
         config.gyro_invert_y = true;
+        config.left_trackpad_mode = "dpad".into();
         config.right_trackpad_mode = "off".into();
+        config.right_trackpad_sensitivity = 2.75;
+        config.haptics_enabled = false;
         let parsed = SteamControllerConfig::from_ini(&config.to_ini()).unwrap();
         assert_eq!(parsed, config);
     }
