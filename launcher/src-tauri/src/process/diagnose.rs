@@ -77,12 +77,7 @@ pub(super) fn diagnose_exit_with_hint(
             );
         }
     }
-    let code = resolve_guest_code(
-        crate::platform::WRAPPED,
-        report.exit.code(),
-        &tail,
-        report.diagnostics.panic.is_some(),
-    );
+    let code = resolve_guest_code(crate::platform::WRAPPED, report.exit.code(), &tail);
     let diagnostics = &report.diagnostics;
     // Keep the original diagnosis in launcher.log even when the UI offers recovery.
     let message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
@@ -399,12 +394,7 @@ pub(super) fn cpp_specific_hint(lower: &str) -> Option<&'static str> {
     }
 }
 
-fn resolve_guest_code(
-    wrapped: bool,
-    raw_code: Option<i32>,
-    tail: &str,
-    has_panic: bool,
-) -> Option<i32> {
+fn resolve_guest_code(wrapped: bool, raw_code: Option<i32>, tail: &str) -> Option<i32> {
     if !wrapped {
         return raw_code;
     }
@@ -426,9 +416,6 @@ fn resolve_guest_code(
             return Some(0x887A_0005u32 as i32);
         }
     }
-    if has_panic && raw_code == Some(0x09) {
-        return Some(0xC000_0409u32 as i32);
-    }
     raw_code
 }
 
@@ -439,23 +426,21 @@ mod guest_code_tests {
     #[test]
     fn wrapped_guest_code_recovers_truncated_ntstatus_headers() {
         assert_eq!(
-            resolve_guest_code(true, Some(3), "unhandled exception 0x80000003 at 0x10", false),
+            resolve_guest_code(true, Some(3), "unhandled exception 0x80000003 at 0x10"),
             Some(0x8000_0003u32 as i32)
         );
         assert_eq!(
-            resolve_guest_code(true, Some(5), "larp: host GPU failure: DXGI_ERROR_DEVICE_REMOVED", false),
+            resolve_guest_code(true, Some(5), "larp: host GPU failure: DXGI_ERROR_DEVICE_REMOVED"),
             Some(0x887A_0005u32 as i32)
         );
         assert_eq!(
-            resolve_guest_code(true, Some(9), "larp: unimplemented import foo.dll!Bar called", false),
+            resolve_guest_code(true, Some(9), "larp: unimplemented import foo.dll!Bar called"),
             Some(0xC000_0409u32 as i32)
         );
+        // Without an explicit header, do not speculate on truncated POSIX exit codes.
+        assert_eq!(resolve_guest_code(true, Some(9), ""), Some(9));
         assert_eq!(
-            resolve_guest_code(true, Some(9), "", true),
-            Some(0xC000_0409u32 as i32)
-        );
-        assert_eq!(
-            resolve_guest_code(false, Some(5), "larp: host GPU failure: test", false),
+            resolve_guest_code(false, Some(5), "larp: host GPU failure: test"),
             Some(5)
         );
     }
