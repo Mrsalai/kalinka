@@ -1336,5 +1336,6 @@ export default {
   "Gyro activation": "자이로 활성화",
   "Always active": "항상 활성화",
   "Only while touching": "터치할 때만",
-  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "터치 모드에서는 터치패드 또는 오른쪽 스틱을 터치하는 동안 자이로로 카메라를 조작합니다.",
+  "In touch mode, gyro camera control is active while either trackpad or the right stick is touched.": "터치 모드에서는 터치패드 또는 오른쪽 스틱을 터치하는 동안 자이로로 카메라를 조작합니다.",,
+  "Right-stick touch requires SDL 3.6 or newer; trackpad touch works on all supported runtimes.": "오른쪽 스틱 터치 감지에는 SDL 3.6 이상이 필요하며, 터치패드 터치는 지원되는 모든 런타임에서 작동합니다.",
 } satisfies Record<string, string>
