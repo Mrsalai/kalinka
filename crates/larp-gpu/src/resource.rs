@@ -2337,8 +2337,10 @@ fn host_texture(
             DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
             DXGI_FORMAT_R10G10B10A2_UNORM,
         };
+        // Opt-in (`LARP_PLACED_RT=1`): on an RTX 5070 the committed targets took no more than
+        // placed ones, and an RTX 3060 Ti showed foliage and shoreline artifacts (#989, #1533).
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| larp_shader::emit::host_nvidia() && crate::enabled_by_default("LARP_PLACED_RT"))
+        *ON.get_or_init(|| larp_shader::emit::host_nvidia() && placed_rt_asked(std::env::var("LARP_PLACED_RT").ok().as_deref()))
             && desc1.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
             && d.flags & TARGET != 0
             && matches!(
@@ -3583,6 +3585,24 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+/// `LARP_PLACED_RT`: on only when set to `1`, `on`, `true` or `yes`.
+fn placed_rt_asked(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| v == "1" || ["on", "true", "yes"].iter().any(|w| v.eq_ignore_ascii_case(w)))
+}
+
+#[cfg(test)]
+mod placed_rt_tests {
+    #[test]
+    fn placed_render_targets_are_opt_in() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("maybe")] {
+            assert!(!super::placed_rt_asked(off), "{off:?}");
+        }
+        for on in ["1", " on ", "TRUE", "yes"] {
+            assert!(super::placed_rt_asked(Some(on)), "{on}");
+        }
+    }
+}
 
 #[cfg(test)]
 mod placed_mip_tests {

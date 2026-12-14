@@ -117,10 +117,18 @@ fn settled(held: u32, wanted: u32) -> u32 {
     }
 }
 
-/// `own` at `percent` of itself.
+/// `own` at `percent` of itself, unless it is no limit ([`UNBOUNDED`]).
 fn scaled(own: u32, percent: u32) -> u32 {
+    if own >= UNBOUNDED {
+        return own;
+    }
     (u64::from(own) * u64::from(percent) / 100).min(u64::from(u32::MAX - 1)) as u32
 }
+
+/// A limit the title sets this high is no limit: it puts 1 << 20 in both
+/// while a load screen is up, and back its own after. Such a value is left
+/// as the title wrote it.
+const UNBOUNDED: u32 = 1 << 16;
 
 /// The title's own value, from what it holds now and what was last written
 /// over it: what it holds, unless that is what was written.
@@ -151,20 +159,23 @@ pub fn install(at: Title) {
 
 /// One value of the title's, written as wanted from its own.
 ///
+/// The value goes in only where it is still the one read: a value the title
+/// stores in between (its no-limit as a load begins) is left for the next
+/// frame to take as its own.
+///
 /// # Safety
-/// `address` is a live u32 (or f32) of the title's.
+/// `address` is a live, aligned u32 (or f32) of the title's.
 unsafe fn hold(i: usize, address: usize, wanted: impl FnOnce(u32) -> u32) {
-    // SAFETY: by the contract.
-    let now = unsafe { std::ptr::read_volatile(address as *const u32) };
+    // SAFETY: by the contract; the title writes it as a plain aligned u32.
+    let value = unsafe { std::sync::atomic::AtomicU32::from_ptr(address as *mut u32) };
+    let now = value.load(Relaxed);
     let wrote = WROTE[i].load(Relaxed);
     let own = own_of(now, wrote, OWN[i].load(Relaxed));
     OWN[i].store(own, Relaxed);
     let want = wanted(own);
-    if want != now {
-        // SAFETY: by the contract.
-        unsafe { std::ptr::write_volatile(address as *mut u32, want) };
+    if want == now || value.compare_exchange(now, want, Relaxed, Relaxed).is_ok() {
+        WROTE[i].store(want, Relaxed);
     }
-    WROTE[i].store(want, Relaxed);
 }
 
 /// Once a frame: the limits and the speed threshold as they should stand.
@@ -215,12 +226,15 @@ pub(crate) fn frame() {
 
 /// The frame of the last line about the limits (`u64::MAX`: none yet).
 static SAID_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// A change of the percentage not said yet.
+static UNSAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Frames between two lines about a change of the percentage, at least.
 const SAY_EVERY: u64 = 600;
 
 /// Whether a line is due at `frame`, the last one said at `said`
 /// (`u64::MAX`: none yet): the first once the title's own limits are
-/// `known`, then a percentage that `changed`, [`SAY_EVERY`] frames apart.
+/// `known`, then a percentage that `changed` since that line (said or not
+/// yet), [`SAY_EVERY`] frames apart.
 fn worth_saying(said: u64, frame: u64, changed: bool, known: bool) -> bool {
     if said == u64::MAX {
         return known;
@@ -235,15 +249,19 @@ fn worth_saying(said: u64, frame: u64, changed: bool, known: bool) -> bool {
 fn say(before: u32, percent: u32) {
     let own = [OWN[0].load(Relaxed), OWN[1].load(Relaxed)];
     let frame = crate::frame::current();
+    if before != percent {
+        UNSAID.store(true, Relaxed);
+    }
     if !worth_saying(
         SAID_AT.load(Relaxed),
         frame,
-        before != percent,
+        UNSAID.load(Relaxed),
         own != [0, 0],
     ) {
         return;
     }
     SAID_AT.store(frame, Relaxed);
+    UNSAID.store(false, Relaxed);
     tracing::info!(
         percent,
         own = ?own,
@@ -294,15 +312,48 @@ mod tests {
     }
 
     #[test]
+    fn the_title_s_no_limit_while_loading_is_left_alone() {
+        assert_eq!(scaled(1 << 20, 350), 1 << 20);
+        assert_eq!(scaled(128, 350), 448);
+        assert_eq!(scaled(UNBOUNDED - 1, 100), UNBOUNDED - 1);
+    }
+
+    #[test]
     fn a_line_comes_once_the_limits_are_known_then_for_changes_apart() {
         // Nothing before the title's own limits are read.
         assert!(!worth_saying(u64::MAX, 5, true, false));
         // The first line as soon as they are, changed or not.
         assert!(worth_saying(u64::MAX, 5, false, true));
-        // Then only for a change, and not sooner than SAY_EVERY frames.
+        // Then only for a change since that line, and not sooner than
+        // SAY_EVERY frames: one made sooner waits (`say` keeps it unsaid).
         assert!(!worth_saying(5, 5 + SAY_EVERY, false, true));
         assert!(!worth_saying(5, 4 + SAY_EVERY, true, true));
         assert!(worth_saying(5, 5 + SAY_EVERY, true, true));
+    }
+
+    #[test]
+    fn a_value_the_title_stores_while_it_is_held_is_kept() {
+        let mut value: u32 = 128;
+        let address = std::ptr::from_mut(&mut value) as usize;
+        // The title stores its no-limit between the read and the write.
+        // SAFETY: a live, aligned u32 of the test's; slot 2 is used by no other test.
+        unsafe {
+            hold(2, address, |own| {
+                assert_eq!(own, 128);
+                std::ptr::write_volatile(address as *mut u32, 1 << 20);
+                scaled(own, 300)
+            });
+        }
+        assert_eq!(value, 1 << 20);
+        // The next frame takes it as the title's own, and leaves it.
+        // SAFETY: as above.
+        unsafe { hold(2, address, |own| scaled(own, 300)) };
+        assert_eq!(value, 1 << 20);
+        // Back to its own limit: scaled again.
+        value = 128;
+        // SAFETY: as above.
+        unsafe { hold(2, address, |own| scaled(own, 300)) };
+        assert_eq!(value, 384);
     }
 
     #[test]
@@ -322,7 +373,7 @@ mod tests {
         assert_eq!(scaled(128, 300), 384);
         assert_eq!(scaled(512, 275), 1408);
         assert_eq!(scaled(0, 300), 0);
-        assert_eq!(scaled(u32::MAX, 300), u32::MAX - 1);
+        assert_eq!(scaled(u32::MAX, 300), u32::MAX);
         // The title holds what was written: its own value is the one remembered.
         assert_eq!(own_of(384, 384, 128), 128);
         // It holds something else: that is its own now (the first look, or it changed it).
