@@ -946,6 +946,24 @@ fn show_controls(s: &State) {
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 
+/// The current weather and season, when something reports them
+/// ([`super::set_world_line`]): a row per line (at most two), each cut to the
+/// panel's width.
+fn world_row() -> Vec<Row> {
+    let text = super::world_line();
+    let max = (COLUMNS - 2) as usize;
+    let mut rows = Vec::new();
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        for wrapped in wrap(line, max) {
+            rows.push(row(Band::Plain, vec![span(1, wrapped, Tone::Value)]));
+            if rows.len() == 2 {
+                return rows;
+            }
+        }
+    }
+    rows
+}
+
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &mut State) {
     let page = s.menu.page;
@@ -959,6 +977,9 @@ fn show(s: &mut State) {
     let top = s.menu.top[page];
     let mut rows = Vec::new();
     rows.push(title_bar(page));
+    if PAGES[page] == Page::Picture {
+        rows.extend(world_row());
+    }
     let about_page = match PAGES[page] {
         Page::Picture => "Read in the title's code.",
         Page::Untested => "Read by the title; their effect on this host is not known.",
@@ -1069,6 +1090,34 @@ fn show(s: &mut State) {
                 Tone::Fixed,
             )],
         );
+    } else if s.menu.note.is_none() && s.live {
+        let (weather_on, rain_on) = super::weather_hooks();
+        let notice = selected.and_then(|o| match o.def.target {
+            Target::RainFix if !weather_on && !rain_on => {
+                Some("Off until Rain Fix or Dynamic Weather Fix is enabled in Launcher.")
+            }
+            Target::WeatherSeasons
+            | Target::RainChance
+            | Target::RainLength
+            | Target::Hurricanes
+            | Target::DayLength
+            | Target::NightLength
+            | Target::Fog
+            | Target::Clouds
+            | Target::WetSeasonRain
+            | Target::SeasonDays
+            | Target::ShuffleSeason
+            | Target::WeatherPreview
+                if !weather_on =>
+            {
+                Some("Off until Dynamic Weather Fix is enabled in Launcher.")
+            }
+            _ => None,
+        });
+        if let Some(msg) = notice {
+            let last = rows.len() - 1;
+            rows[last] = row(Band::Plain, vec![span(1, msg, Tone::Fixed)]);
+        }
     }
     rows.push(rule());
     let hints = if s.menu.edit.is_some() && selected.is_some_and(|o| o.def.target == Target::FirstPersonFov) {
