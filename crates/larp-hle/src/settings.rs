@@ -1371,6 +1371,11 @@ mod tests {
         press(RIGHT);
         press(CONFIRM);
         assert!(fs::read_to_string(&path).unwrap().contains("directional_shadow_quality = low"));
+        // Picking a level at the heading again takes the row back to it.
+        press(UP);
+        press(CONFIRM);
+        press(CONFIRM);
+        assert!(fs::read_to_string(&path).unwrap().contains("directional_shadow_quality = default"));
         // Up past the top wraps to the last row; every row draws.
         for _ in 0..100 {
             press(UP);

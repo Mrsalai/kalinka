@@ -631,6 +631,7 @@ fn act_on(s: &mut State, act: u32) {
             s.menu.edit = None;
             if !hidden(def, e) {
                 change(s, o, pick(e));
+                reset_rows(s, o);
             }
         } else if act & BACK != 0 {
             s.menu.edit = None;
@@ -677,6 +678,24 @@ fn act_on(s: &mut State, act: u32) {
         *top = at;
     } else if at >= *top + VISIBLE {
         *top = at + 1 - VISIBLE;
+    }
+}
+
+/// A preset picked at a heading: the rows it covers go back to default, so
+/// they show the preset's values (or the title's own, with the preset off).
+fn reset_rows(s: &mut State, o: usize) {
+    let Target::Preset(g) = s.opts[o].def.target else {
+        return;
+    };
+    for i in 0..s.opts.len() {
+        let row = &s.opts[i];
+        let covered = GROUPS[usize::from(g)]
+            .rows
+            .iter()
+            .any(|r| r.0 == row.def.key && r.1.is_some());
+        if covered && row.env.is_none() {
+            change(s, i, None);
+        }
     }
 }
 
@@ -1033,7 +1052,13 @@ fn show(s: &mut State) {
                 spans.push(span(WHEN_AT, w, t));
             }
             (None, None) => {
-                spans.push(span(VALUE_AT, opt.text(opt.wanted), Tone::Value));
+                // On the Untested page orange marks only a row set by hand.
+                let tone = if PAGES[page] == Page::Untested && opt.wanted.is_none() {
+                    Tone::Dim
+                } else {
+                    Tone::Value
+                };
+                spans.push(span(VALUE_AT, opt.text(opt.wanted), tone));
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
             }

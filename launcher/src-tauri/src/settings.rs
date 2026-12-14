@@ -26,6 +26,7 @@ pub struct Definition {
     default_detail: Option<&'static str>,
     advanced: bool,
     group: Option<&'static str>,
+    preset: Option<&'static str>,
     launch_only: bool,
 }
 
@@ -33,6 +34,12 @@ pub struct Definition {
 fn group_of(key: &str) -> Option<&'static str> {
     let group = GROUPS.iter().find(|g| g.preset == key || g.rows.iter().any(|r| r.0 == key))?;
     SETTINGS.iter().find(|s| s.key == group.preset).map(|s| s.label)
+}
+
+/// The preset row whose level fills this setting.
+fn preset_of(key: &str) -> Option<&'static str> {
+    let covers = |g: &&title::Group| g.rows.iter().any(|r| r.0 == key && r.1.is_some());
+    GROUPS.iter().find(covers).map(|g| g.preset)
 }
 
 pub fn definitions() -> Vec<Definition> {
@@ -47,6 +54,7 @@ pub fn definitions() -> Vec<Definition> {
             default_detail: def.target.layer_default(),
             advanced: def.page == Page::Untested,
             group: group_of(def.key),
+            preset: preset_of(def.key),
             launch_only: def.at_launch(),
         })
         .collect()
