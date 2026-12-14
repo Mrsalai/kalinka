@@ -27,5 +27,5 @@ export function settingsSections(definitions: Iterable<Definition>, overrides: r
 // settings can also take effect when the game recreates its renderer.
 export const startOnly = new Set([
   'resolution', 'hdr', 'depth_of_field', 'vignette', 'aim_vignette', 'dark_edges',
-  'heat_haze', 'reflection_quality', 'prompts',
+  'heat_haze', 'reflection_quality', 'prompts', 'skip_intro_movie',
 ])

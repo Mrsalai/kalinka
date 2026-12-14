@@ -114,7 +114,11 @@ pub fn run(
         dlls: &dlls,
     };
     // The title's Bink exports go through the movie skipper when
-    // LARP_SKIP_BINK / LARP_SKIP_INTRO ask for it (bound as before otherwise).
+    // LARP_SKIP_BINK or the skip_intro_movie option (LARP_SKIP_INTRO wins
+    // over the file) ask for it, bound as before otherwise. The option is
+    // read here, before the settings file is loaded, since the skipper's
+    // mode is fixed when the first import is bound.
+    larp_hle::settings::prepare_skip_intro(&larp_hle::runtime::title().settings_file());
     let with_dlls = larp_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(

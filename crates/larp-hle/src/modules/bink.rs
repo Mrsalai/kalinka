@@ -1,13 +1,23 @@
-//! Skipping the title's Bink movies (`LARP_SKIP_BINK`). The title's own
-//! Bink DLL stays loaded and opens every movie as before, but a movie that is
-//! skipped is put on its last frame before its first one is shown and no
-//! frame of it is decoded, so the title's own end-of-movie check ends it at
-//! once. Off unless asked for: `1` skips the movies that do not loop (logos,
-//! intros), `all` those that loop too (menu backgrounds, which then stay
-//! dark). `LARP_SKIP_INTRO=1` skips only the intro, straight to the menu:
-//! the title opens its movies from memory, so no name reaches the DLL, and
-//! the intro is the first movie, skipped only when its size and length are
-//! the intro's ([`INTRO`]); no later movie is skipped.
+//! Skipping the title's Bink movies. The title's own Bink DLL stays loaded
+//! and opens every movie as before, but a movie that is skipped is put on
+//! its last frame, so the title's own end-of-movie check ends it at once.
+//! Off unless asked for, and then every import is bound as before:
+//!
+//! - `LARP_SKIP_BINK=1` skips the movies that do not loop (logos, intros),
+//!   `LARP_SKIP_BINK=all` those that loop too (menu backgrounds, which then
+//!   stay dark). Either wins over the option below.
+//! - The `skip_intro_movie` option (`settings.ini`, F10; off by default)
+//!   skips only the intro, straight on to loading. `LARP_SKIP_INTRO` (`1`/`on`
+//!   or `0`/`off`) wins over the file's value (`crate::settings`, which
+//!   gives it here through [`ask_skip_intro`] before the imports are bound).
+//!   The title opens its movies from memory, so no name reaches the DLL,
+//!   and the intro is the first movie, skipped only when its size and
+//!   length are the intro's ([`INTRO`]); no later movie is skipped. Its
+//!   first frame is decoded before it is skipped, and its sound is muted
+//!   and paused.
+//!
+//! A change of the option takes effect at the next start: the mode is
+//! fixed when the first import is bound.
 //!
 //! Only the exports a player loop calls on an open movie are wrapped; they
 //! all take the movie first and at most three integer or pointer arguments,
@@ -51,6 +61,25 @@ enum Mode {
 const INTRO: (u32, u32, u32) = (3840, 2160, 450);
 /// Whether the first movie has been looked at ([`Mode::Intro`]).
 static FIRST_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the settings ask for the intro to be skipped ([`ask_skip_intro`]).
+static SKIP_INTRO: AtomicBool = AtomicBool::new(false);
+
+/// The `skip_intro_movie` option's value for this run, `LARP_SKIP_INTRO`
+/// already applied (`crate::settings`). Read when the first import is bound;
+/// a later call changes nothing for this run.
+pub fn ask_skip_intro(on: bool) {
+    SKIP_INTRO.store(on, Ordering::Relaxed);
+}
+
+/// The mode of a run: `LARP_SKIP_BINK`'s `1` or `all` wins; else the intro
+/// alone if the settings ask for it; else off.
+fn mode_of(skip_bink: Mode, skip_intro: bool) -> Mode {
+    match skip_bink {
+        Mode::Off if skip_intro => Mode::Intro,
+        mode => mode,
+    }
+}
 
 /// `LARP_SKIP_BINK` (`0`, `1` or `all`), as [`larp_core::switch::word`]
 /// reads it.
@@ -139,12 +168,12 @@ const SKIP: u8 = 2;
 /// The address an import of `dll!name` found at `address` is bound to:
 /// a wrapper when movies are skipped and it is a wrapped Bink export.
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
-    static FROM_ENV: OnceLock<Mode> = OnceLock::new();
-    let mode = *FROM_ENV.get_or_init(|| {
-        let mut mode = parse_mode(std::env::var_os("LARP_SKIP_BINK").as_deref());
-        if mode == Mode::Off && std::env::var("LARP_SKIP_INTRO").is_ok_and(|v| v.trim() == "1") {
-            mode = Mode::Intro;
-        }
+    static CHOSEN: OnceLock<Mode> = OnceLock::new();
+    let mode = *CHOSEN.get_or_init(|| {
+        let mode = mode_of(
+            parse_mode(std::env::var_os("LARP_SKIP_BINK").as_deref()),
+            SKIP_INTRO.load(Ordering::Relaxed),
+        );
         if mode != Mode::Off {
             tracing::info!(?mode, "Bink movies are skipped");
         }
@@ -373,7 +402,8 @@ wrapper!(goto, 8, 0);
 wrapper!(pause, 9, 1);
 
 /// Resolves through `inner`, binding the title's Bink exports to the
-/// wrappers above when `LARP_SKIP_BINK` asks for it.
+/// wrappers above when `LARP_SKIP_BINK` or the `skip_intro_movie` option
+/// asks for it.
 pub struct SkipMovies<'a> {
     pub inner: &'a dyn ImportResolver,
 }
@@ -410,6 +440,19 @@ mod tests {
         assert_eq!(mode("all"), Mode::All);
         assert_eq!(mode(" ALL "), Mode::All);
         assert_eq!(mode("yes"), Mode::Off);
+    }
+
+    #[test]
+    fn skip_bink_wins_over_the_intro_option() {
+        // Default: nothing skipped, imports bound as they are.
+        assert_eq!(mode_of(Mode::Off, false), Mode::Off);
+        // The option (or LARP_SKIP_INTRO) alone: the intro only.
+        assert_eq!(mode_of(Mode::Off, true), Mode::Intro);
+        // LARP_SKIP_BINK=1 / all keep their meaning with or without it.
+        for intro in [false, true] {
+            assert_eq!(mode_of(Mode::NotLooping, intro), Mode::NotLooping);
+            assert_eq!(mode_of(Mode::All, intro), Mode::All);
+        }
     }
 
     static CALLS: AtomicUsize = AtomicUsize::new(0);

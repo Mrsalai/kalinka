@@ -188,6 +188,15 @@ fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     (v.is_finite() && (min..=max).contains(&v)).then_some(v)
 }
 
+/// An on/off variable's value: 0 or 1, or `None` for any other text.
+fn switch_env(text: &str) -> Option<f64> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(0.0),
+        "1" | "on" | "true" | "yes" => Some(1.0),
+        _ => None,
+    }
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -247,12 +256,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr => {
-            match text.trim().to_ascii_lowercase().as_str() {
-                "0" | "off" | "false" | "no" => Some(0.0),
-                "1" | "on" | "true" | "yes" => Some(1.0),
-                _ => None,
-            }
+        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr | Target::SkipIntro => {
+            switch_env(&text)
         }
         Target::DisplayMode => match text.trim().to_ascii_lowercase().as_str() {
             "windowed" | "window" | "0" => Some(0.0),
@@ -320,6 +325,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
+        // Read once, when the title's imports are bound ([`prepare_skip_intro`]
+        // gives it before then; [`load`] gives the same value again).
+        Target::SkipIntro => crate::modules::bink::ask_skip_intro(value.is_some_and(|v| v >= 0.5)),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -346,6 +354,7 @@ fn ours_status(target: Target) -> String {
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
+        | Target::SkipIntro
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -419,6 +428,38 @@ pub fn prepare_screen_effects(path: &Path) {
             ours(o.def.target, o.written());
         }
     }
+}
+
+/// Whether this run skips the intro movie: `LARP_SKIP_INTRO` (`env`, on or
+/// off) wins over the file; else the file's last valid `skip_intro_movie`
+/// line; else off. The same precedence [`Opt::written`] gives at [`load`].
+fn skip_intro_wanted(file: &file::File, env: Option<(String, f64)>) -> bool {
+    let Some(def) = SETTINGS.iter().find(|s| s.target == Target::SkipIntro) else {
+        return false;
+    };
+    let wanted = file
+        .entries()
+        .filter(|e| e.key == def.key)
+        .filter_map(|e| parse(def, e.value))
+        .last()
+        .flatten();
+    env.map(|(_, v)| v)
+        .or_else(|| wanted.map(|i| def.choices[i].value))
+        .is_some_and(|v| v >= 0.5)
+}
+
+/// The intro movie is decided when the title's imports are bound
+/// (`modules::bink`), before [`load`]: reads that one option from the file
+/// at `path` (and its variable) and gives it to the movie skipper. Writes no
+/// file and reports nothing; [`load`] does that later.
+pub fn prepare_skip_intro(path: &Path) {
+    let text = read_settings(path).ok().flatten();
+    let file = file::File::parse(text.as_deref().unwrap_or_default());
+    let env = SETTINGS
+        .iter()
+        .find(|s| s.target == Target::SkipIntro)
+        .and_then(env);
+    crate::modules::bink::ask_skip_intro(skip_intro_wanted(&file, env));
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -759,7 +800,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => None,
+            | Target::PanelScale
+            | Target::SkipIntro => None,
         }
     }
 }
@@ -799,7 +841,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => {}
+            | Target::PanelScale
+            | Target::SkipIntro => {}
         }
     }
 }
@@ -1265,6 +1308,55 @@ mod tests {
         let haze = opts.iter_mut().find(|o| o.def.key == "heat_haze").unwrap();
         haze.env = None;
         assert_eq!(haze.written(), None);
+    }
+
+    #[test]
+    fn skip_intro_movie_is_off_unless_the_file_or_its_variable_asks() {
+        let wanted = |text: &str, env: Option<f64>| {
+            skip_intro_wanted(&file::File::parse(text), env.map(|v| (v.to_string(), v)))
+        };
+        // No file, no line, default: the movie plays.
+        assert!(!wanted("", None));
+        assert!(!wanted("[picture]\nheat_haze = off\n", None));
+        assert!(!wanted("[picture]\nskip_intro_movie = default\n", None));
+        assert!(file::default_text().contains("skip_intro_movie = default\n"));
+        // The file's last valid line.
+        assert!(wanted("[picture]\nskip_intro_movie = on\n", None));
+        assert!(wanted("[picture]\nskip_intro_movie = 1 ; comment\n", None));
+        assert!(wanted(
+            "[picture]\nskip_intro_movie = off\nskip_intro_movie = ON\nskip_intro_movie = typo\n",
+            None
+        ));
+        assert!(!wanted(
+            "[picture]\nskip_intro_movie = on\nskip_intro_movie = default\n",
+            None
+        ));
+        // LARP_SKIP_INTRO wins over the file either way.
+        assert!(wanted("", Some(1.0)));
+        assert!(wanted("[picture]\nskip_intro_movie = off\n", Some(1.0)));
+        assert!(!wanted("[picture]\nskip_intro_movie = on\n", Some(0.0)));
+        // The values the variable takes.
+        for text in ["1", "on", " ON ", "true", "yes"] {
+            assert_eq!(switch_env(text), Some(1.0), "{text}");
+        }
+        for text in ["0", "off", "false", "no"] {
+            assert_eq!(switch_env(text), Some(0.0), "{text}");
+        }
+        for text in ["", "2", "all", "skip"] {
+            assert_eq!(switch_env(text), None, "{text}");
+        }
+        // The same precedence as the option's value at load.
+        let file = file::File::parse("[picture]\nskip_intro_movie = on\n");
+        let mut opts = options(Path::new("settings.ini"), &file);
+        let o = opts
+            .iter_mut()
+            .find(|o| o.def.key == "skip_intro_movie")
+            .unwrap();
+        o.env = None;
+        assert_eq!(o.written(), Some(1.0));
+        o.env = Some(("0".to_owned(), 0.0));
+        assert_eq!(o.written(), Some(0.0));
+        assert_eq!(o.text(None), "default (off)");
     }
 
     #[test]

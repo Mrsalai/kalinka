@@ -509,7 +509,7 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix']
+export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'skip_intro_movie', 'weatherFix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
@@ -563,6 +563,7 @@ export const friendlyDescriptions: Record<string, string> = {
   crowd_density: 'Fewer pedestrians can improve FPS in busy areas.',
   traffic_density: 'Fewer vehicles can improve FPS in busy areas.',
   panel_scale: 'Size of the F9 performance overlay. Smaller covers less of the HUD.',
+  skip_intro_movie: 'Skips the 4K intro movie at startup. Applies on next launch.',
   gamma: '',
   scaling_mode: 'Sets the render resolution when upscaling is off.',
   taa: 'Smooths jagged edges over several frames.',
@@ -586,6 +587,7 @@ export const titleSwitchOff: Partial<Record<string, string>> = {
   first_person: 'off',
   ray_reconstruction: 'off',
   neural_rendering: 'off',
+  skip_intro_movie: 'default',
 }
 
 export const automaticSwitchOptions: SegmentedOption[] = [

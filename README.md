@@ -42,6 +42,8 @@ Keep `vodka-launcher.exe` beside `vodka.exe`. Start on **Play**, choose your gam
 
 To watch the opening videos, turn off **Settings → Game & Paths → Skip Intro Movies** before starting the game.
 
+To also skip the 4K intro movie that plays at startup, turn on **Settings → Game & Paths → Skip intro movie** (`skip_intro_movie` in `settings.ini`, also in **F10 → Picture**). It is off by default and takes effect at the next start. `LARP_SKIP_INTRO=1` turns it on and `LARP_SKIP_INTRO=0` off, whatever the file says; `LARP_SKIP_BINK=1` skips every movie that does not loop and `LARP_SKIP_BINK=all` every movie, and either wins over the option.
+
 **Go back to an older version** in **Settings → Game & Paths → Previous versions**. Select an eligible stable release from v0.4.15 onward, then confirm **Install and restart**. This changes the VODKA launcher and runtime together. Game files, saves and caches stay in place. Older launchers may ignore newer settings, so keep a copy of custom settings and shaders. Use **Check updates** to return to the latest release.
 
 ### First-person camera

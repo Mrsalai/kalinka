@@ -86,6 +86,10 @@ pub enum Target {
     TrafficDensity,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
+    /// Skipping the title's intro movie (`larp_hle::modules::bink`): 0 off
+    /// (default, the movie plays), 1 on. Decided when the title's imports
+    /// are bound, before it runs.
+    SkipIntro,
 }
 
 impl Target {
@@ -113,6 +117,7 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::SkipIntro => Some("off"),
         }
     }
 
@@ -140,7 +145,8 @@ impl Target {
             | Target::Hdr
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => false,
+            | Target::PanelScale
+            | Target::SkipIntro => false,
         }
     }
 }
@@ -802,6 +808,16 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_PANEL_SCALE"),
     },
+    Setting {
+        key: "skip_intro_movie",
+        page: Page::Picture,
+        label: "Skip intro movie",
+        about: "On: the 4K intro movie at startup is skipped, sound included, and the game goes straight on to loading.",
+        target: Target::SkipIntro,
+        choices: SWITCH,
+        when: When::Start("the title's movie player is bound once, before it runs"),
+        env: Some("LARP_SKIP_INTRO"),
+    },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
@@ -973,6 +989,34 @@ mod tests {
             assert_eq!(choice.text, format!("{percent}%"));
             assert_eq!(choice.value, f64::from(percent) / 100.0);
         }
+    }
+
+    #[test]
+    fn skip_intro_movie_is_off_by_default_and_waits_for_the_next_start() {
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.key == "skip_intro_movie")
+            .unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::SkipIntro);
+        assert_eq!(def.target.layer_default(), Some("off"));
+        assert_eq!(def.choices, SWITCH);
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(matches!(def.when, When::Start(_)));
+        assert_eq!(def.env, Some("LARP_SKIP_INTRO"));
+        assert!(
+            def.label.len() < 32 && lines(def.about, 74) <= 2,
+            "{}",
+            def.about
+        );
+        // The only option with this target.
+        assert_eq!(
+            SETTINGS
+                .iter()
+                .filter(|s| s.target == Target::SkipIntro)
+                .count(),
+            1
+        );
     }
 
     #[test]
