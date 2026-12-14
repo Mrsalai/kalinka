@@ -610,34 +610,33 @@ enum LptMode {
 
 fn lpt_mode() -> LptMode {
     static MODE: OnceLock<LptMode> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("LARP_SUBRENDER_LPT") {
-        Ok(val) => {
-            let s = val.trim().to_ascii_lowercase();
-            match s.as_str() {
-                "0" | "off" | "false" | "no" => LptMode::Off,
-                "all" | "full" => LptMode::All,
-                "1" | "on" | "true" | "top4" => LptMode::TopN(4),
-                _ => match s.parse::<usize>() {
-                    Ok(0) => LptMode::Off,
-                    Ok(n) => LptMode::TopN(n.min(16)),
-                    Err(_) => {
-            if lighting_split_enabled() && lighting_split_3way_enabled() {
-                LptMode::TopN(6)
-            } else {
-                LptMode::TopN(4)
-            }
-        }
-                },
-            }
-        }
-        Err(_) => {
-            if lighting_split_enabled() && lighting_split_3way_enabled() {
-                LptMode::TopN(6)
-            } else {
-                LptMode::TopN(4)
-            }
-        }
-    })
+    *MODE.get_or_init(|| parse_lpt(std::env::var("LARP_SUBRENDER_LPT").ok().as_deref(), lighting_split_3way_enabled()))
+}
+
+/// `LARP_SUBRENDER_LPT` (opt-in): unset, `0` or anything unreadable is `Off`;
+/// `1`/`on` hoists the 4 heaviest phases (6 with the 3-way lighting split),
+/// `n` the `n` heaviest (at most 16), `all` sorts them all.
+fn parse_lpt(value: Option<&str>, split_3way: bool) -> LptMode {
+    let Some(value) = value else { return LptMode::Off };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "all" | "full" => LptMode::All,
+        "1" | "on" | "true" | "yes" => LptMode::TopN(if split_3way { 6 } else { 4 }),
+        "top4" => LptMode::TopN(4),
+        s => match s.parse::<usize>() {
+            Ok(n) if n > 0 => LptMode::TopN(n.min(16)),
+            _ => LptMode::Off,
+        },
+    }
+}
+
+/// Opt-in switches: only `1`, `true`, `on` or `yes` turn them on.
+fn switch_on(value: Option<&str>) -> bool {
+    matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "true" | "on" | "yes"))
+}
+
+/// Sub-switches of an opt-in feature: on unless `0`, `false`, `off` or `no`.
+fn switch_not_off(value: Option<&str>) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "false" | "off" | "no"))
 }
 
 static LPT_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -696,9 +695,13 @@ fn lpt_flush_pending_wakes() {
 /// Replaces `0x43c407a: call 0x5930` (`SetEvent(worker[i].start_event)` on the
 /// first parallel task of a batch). Defers worker wakeups until all parallel
 /// tasks of the batch have been pushed into the ring queue.
+/// Set once both the wake and the lock hook are placed: only then are deferred
+/// wakes flushed, so until then every wake goes straight to `SetEvent`.
+static LPT_HOOKS_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 extern "system" fn lpt_defer_wake(event: usize) -> usize {
     let base = LPT_BASE.load(Ordering::Relaxed);
-    if lpt_mode() == LptMode::Off || base == 0 {
+    if lpt_mode() == LptMode::Off || base == 0 || !LPT_HOOKS_PLACED.load(Ordering::Acquire) {
         let set_event: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x5930) };
         return set_event(event);
     }
@@ -822,34 +825,25 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
     res
 }
 
+/// `LARP_LIGHTING_BOOST`: lighting workers at `TIME_CRITICAL` while the split
+/// runs. Only with `LARP_LIGHTING_SPLIT=1`; then on unless `0`.
 fn lighting_boost_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_LIGHTING_BOOST").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+    *ON.get_or_init(|| lighting_split_enabled() && switch_not_off(std::env::var("LARP_LIGHTING_BOOST").ok().as_deref()))
 }
 
+/// `LARP_LIGHTING_SPLIT` (opt-in): `1` splits the lighting phase.
 fn lighting_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+    *ON.get_or_init(|| switch_on(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
 }
 
+/// `LARP_LIGHTING_SPLIT_3WAY`: three parts instead of two. Only with
+/// `LARP_LIGHTING_SPLIT=1`; then on unless `0`.
 fn lighting_split_3way_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        lighting_split_enabled()
-            && !matches!(
-                std::env::var("LARP_LIGHTING_SPLIT_3WAY").ok().as_deref().map(str::trim),
-                Some("0" | "false" | "off" | "no")
-            )
+        lighting_split_enabled() && switch_not_off(std::env::var("LARP_LIGHTING_SPLIT_3WAY").ok().as_deref())
     })
 }
 
@@ -1588,7 +1582,11 @@ fn install_lpt_scheduler(s: &Subrender, base: usize) {
     if s.run_phases != 0x43C_38A0 {
         return;
     }
+    // Both opt-in: with neither asked (and no parity probe), place nothing.
     larp_core::phase::parity_init();
+    if lpt_mode() == LptMode::Off && !lighting_split_enabled() && !larp_core::phase::parity_active() {
+        return;
+    }
     LPT_BASE.store(base, Ordering::Release);
     if let Some(tls_idx) = larp_loader::title_tls_index() {
         TITLE_TLS_INDEX.store(tls_idx as usize, Ordering::Release);
@@ -1599,6 +1597,14 @@ fn install_lpt_scheduler(s: &Subrender, base: usize) {
     const WAKE_OLD: [u8; 5] = [0xE8, 0xB1, 0x18, 0xC4, 0xFB];
     const LOCK_OLD: [u8; 5] = [0xE8, 0xFA, 0x7A, 0xAD, 0x00];
     const EXEC_OLD: [u8; 5] = [0xE8, 0x5C, 0x00, 0x00, 0x00];
+    // The three scheduler hooks work together (a deferred wake is flushed by
+    // the lock hook), so check all three sites before placing any of them.
+    // SAFETY: ranges in the mapped title image's code on this build.
+    let holds = |at: usize, old: &[u8; 5]| unsafe { std::slice::from_raw_parts((base + at) as *const u8, 5) == old };
+    if !holds(0x43C_407A, &WAKE_OLD) || !holds(0x43C_3B41, &LOCK_OLD) || !holds(0x43C_430F, &EXEC_OLD) {
+        tracing::warn!("subrender LPT: scheduler sites differ, nothing placed");
+        return;
+    }
     // SAFETY: exact 5-byte `call rel32` sites verified in `run_phases` (`0x43c38a0`)
     // and worker loop (`0x43c4140`) before any title thread runs.
     unsafe {
@@ -1610,6 +1616,7 @@ fn install_lpt_scheduler(s: &Subrender, base: usize) {
             tracing::warn!("subrender LPT: lock hook not placed: {e}");
             return;
         }
+        LPT_HOOKS_PLACED.store(true, Ordering::Release);
         if let Err(e) = larp_loader::call_site(base + 0x43C_430F, &EXEC_OLD, lpt_exec_task as *const () as usize) {
             tracing::warn!("subrender LPT: exec hook not placed: {e}");
         }
@@ -2066,4 +2073,39 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod lighting_switch_tests {
+    use super::{LptMode, parse_lpt, switch_not_off, switch_on};
+
+    #[test]
+    fn lpt_is_opt_in() {
+        assert_eq!(parse_lpt(None, false), LptMode::Off);
+        assert_eq!(parse_lpt(None, true), LptMode::Off);
+        for off in ["", "0", "off", "no", "junk"] {
+            assert_eq!(parse_lpt(Some(off), false), LptMode::Off, "{off}");
+        }
+        assert_eq!(parse_lpt(Some("1"), false), LptMode::TopN(4));
+        assert_eq!(parse_lpt(Some(" ON "), true), LptMode::TopN(6));
+        assert_eq!(parse_lpt(Some("top4"), true), LptMode::TopN(4));
+        assert_eq!(parse_lpt(Some("8"), false), LptMode::TopN(8));
+        assert_eq!(parse_lpt(Some("99"), false), LptMode::TopN(16));
+        assert_eq!(parse_lpt(Some("all"), false), LptMode::All);
+    }
+
+    #[test]
+    fn split_switches_are_opt_in_and_sub_switches_follow() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("2")] {
+            assert!(!switch_on(off), "{off:?}");
+        }
+        for on in ["1", "true", " On ", "YES"] {
+            assert!(switch_on(Some(on)), "{on}");
+        }
+        assert!(switch_not_off(None));
+        assert!(switch_not_off(Some("1")));
+        for off in ["0", "false", "OFF", " no "] {
+            assert!(!switch_not_off(Some(off)), "{off}");
+        }
+    }
 }
