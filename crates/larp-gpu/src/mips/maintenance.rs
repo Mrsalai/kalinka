@@ -7,6 +7,7 @@ use super::*;
 
 static LAST_REQUEST: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_TRIM: AtomicU64 = AtomicU64::new(u64::MAX);
+static RETRY_FRAME: AtomicU64 = AtomicU64::new(0);
 static READY: Mutex<Vec<Placement>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Copy, Debug)]
@@ -65,7 +66,7 @@ pub(super) fn submit(frame: u64) {
                     m.store.trim();
                 }
                 drop(guard);
-                prepare(Caller::Worker);
+                prepare(Caller::Worker, frame);
             })
         });
         if let Some(worker) = worker {
@@ -76,7 +77,7 @@ pub(super) fn submit(frame: u64) {
         }
     }
     if try_trim(&MIPS, &LAST_TRIM, frame) {
-        prepare(Caller::Submission);
+        prepare(Caller::Submission, frame);
         if publish_ready(&READY, &MIPS) {
             LAST_REQUEST.store(frame, Relaxed);
         }
@@ -91,7 +92,18 @@ fn timing() -> bool {
     *ENABLED.get_or_init(|| std::env::var("LARP_COMPACT_TIMING").as_deref() == Ok("1"))
 }
 
-fn prepare(caller: Caller) {
+// After a full round of refusals with nothing to publish, let recently
+// dropped textures retire before walking every heap and handle again.
+// Only preparation waits. Trimming and publishing remain on every frame.
+fn retry_frame(mode: CompactionMode, frame: u64, placed: usize, refused: u32) -> Option<u64> {
+    (mode != CompactionMode::Always && placed == 0 && refused == COMPACT_MOST_REFUSED)
+        .then(|| frame.saturating_add(GOING_FRAMES))
+}
+
+fn prepare(caller: Caller, frame: u64) {
+    if frame < RETRY_FRAME.load(Relaxed) {
+        return;
+    }
     #[cfg(feature = "replay")]
     let start = timing().then(std::time::Instant::now);
     if !READY.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
@@ -106,7 +118,7 @@ fn prepare(caller: Caller) {
     };
     #[cfg(feature = "replay")]
     let allocating = start.map(|_| std::time::Instant::now());
-    let placed = place(order, |source| {
+    let (placed, refused) = place(order, |source| {
         let Some(old) = source.made() else {
             return Attempt::Skip;
         };
@@ -114,11 +126,16 @@ fn prepare(caller: Caller) {
             return Attempt::Skip;
         };
         let Some((texture, bytes)) = crate::texheap::relocate(host, old) else {
-            COMPACTED[3].fetch_add(1, Relaxed);
             return Attempt::Refused;
         };
         Attempt::Placed(source.moved(texture, bytes), count, bytes)
     });
+    if refused != 0 {
+        COMPACTED[3].fetch_add(u64::from(refused), Relaxed);
+        if let Some(next) = retry_frame(current_compaction_mode(), frame, placed.len(), refused) {
+            RETRY_FRAME.store(next, Relaxed);
+        }
+    }
     #[cfg(feature = "replay")]
     if let (Some(start), Some(allocating)) = (start, allocating) {
         let end = std::time::Instant::now();
@@ -230,7 +247,7 @@ enum Attempt {
     Placed(Arc<Hosted>, u32, u64),
 }
 
-fn place(order: Vec<Group>, mut relocate: impl FnMut(&Hosted) -> Attempt) -> Vec<Placement> {
+fn place(order: Vec<Group>, mut relocate: impl FnMut(&Hosted) -> Attempt) -> (Vec<Placement>, u32) {
     let mut placed = Vec::new();
     let (mut total, mut refused) = (0, 0);
     for source in order {
@@ -261,7 +278,7 @@ fn place(order: Vec<Group>, mut relocate: impl FnMut(&Hosted) -> Attempt) -> Vec
             }
         }
     }
-    placed
+    (placed, refused)
 }
 
 fn still_movable(m: &mut Mips, g: &Group) -> bool {

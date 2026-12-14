@@ -61,13 +61,14 @@ fn fixture(aliases: usize, loaded: bool) -> (Mips, Arc<Hosted>, Vec<u64>) {
 fn plan(m: Mips) -> (Mips, Placement) {
     let lock = Mutex::new(Some(m));
     let order = candidates(&lock, &[7], Caller::Worker).unwrap();
-    let mut batch = place(order, |_| {
+    let (mut batch, refused) = place(order, |_| {
         assert!(
             lock.try_lock().is_ok(),
             "placement must not hold the handles lock"
         );
         Attempt::Placed(Hosted::for_compaction_test(9), 3, 65_536)
     });
+    assert_eq!(refused, 0);
     assert_eq!(batch.len(), 1);
     (lock.into_inner().unwrap().unwrap(), batch.pop().unwrap())
 }
@@ -156,7 +157,7 @@ fn blocked_driver_does_not_hold_handles_and_split_drain_can_retry_a_busy_batch()
         let ready = &ready;
         let worker = s.spawn(move || {
             let order = candidates(lock, &[7], Caller::Worker).unwrap();
-            let batch = place(order, |_| {
+            let (batch, _) = place(order, |_| {
                 started.send(()).unwrap();
                 blocked.recv().unwrap();
                 Attempt::Placed(Hosted::for_compaction_test(9), 1, 65536)
@@ -220,25 +221,33 @@ fn per_look_limits_include_abandoned_placements_but_exclude_unsupported_formats(
             })
             .collect()
     };
-    let allocate = |bytes| Attempt::Placed(Hosted::for_compaction_test(9), 1, bytes);
-    assert_eq!(place(order(), |_| allocate(1)).len(), COMPACT_MOST_TEXTURES);
-    assert_eq!(place(order(), |_| allocate(20 << 20)).len(), 1);
-    assert!(place(order(), |_| allocate(COMPACT_MOST_BYTES + 1)).is_empty());
-    assert_eq!(
-        place(order(), |_| allocate(COMPACT_MOST_BYTES / 2)).len(),
-        2
-    );
+    let accepted = |bytes| {
+        let (batch, refused) = place(order(), |_| Attempt::Placed(Hosted::for_compaction_test(9), 1, bytes));
+        assert_eq!(refused, 0);
+        batch.len()
+    };
+    assert_eq!(accepted(1), COMPACT_MOST_TEXTURES);
+    assert_eq!(accepted(20 << 20), 1);
+    assert_eq!(accepted(COMPACT_MOST_BYTES + 1), 0);
+    assert_eq!(accepted(COMPACT_MOST_BYTES / 2), 2);
     let mut tries = 0;
-    assert!(
-        place(order(), |_| {
-            tries += 1;
-            if tries <= 6 {
-                Attempt::Skip
-            } else {
-                Attempt::Refused
-            }
-        })
-        .is_empty()
-    );
+    let (batch, refused) = place(order(), |_| {
+        tries += 1;
+        if tries <= 6 { Attempt::Skip } else { Attempt::Refused }
+    });
+    assert!(batch.is_empty());
+    assert_eq!(refused, COMPACT_MOST_REFUSED);
     assert_eq!(tries, 6 + COMPACT_MOST_REFUSED);
+}
+
+#[test]
+fn only_a_full_round_without_progress_waits_for_texture_retirement() {
+    let full = COMPACT_MOST_REFUSED;
+    for mode in [CompactionMode::UnderPressure, CompactionMode::Worker] {
+        assert_eq!(retry_frame(mode, 42, 0, full), Some(42 + GOING_FRAMES));
+        assert_eq!(retry_frame(mode, 42, 0, full - 1), None);
+        assert_eq!(retry_frame(mode, 42, 1, full), None);
+        assert_eq!(retry_frame(mode, 42, 0, 0), None);
+    }
+    assert_eq!(retry_frame(CompactionMode::Always, 42, 0, full), None);
 }

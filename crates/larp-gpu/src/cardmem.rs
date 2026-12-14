@@ -591,7 +591,7 @@ fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
 
 /// What the copies leave on a card under [`SHARE_UNDER`] for Ray
 /// Reconstruction or frame generation, past the fifth: their own targets
-/// and input copies, and what NGX and Streamline make for themselves, which
+/// and input copies, and what the runtimes make for themselves, which
 /// no pool names. An estimate, not a measurement: at a 1440p render the
 /// guides are about 100 MB and frame generation's input copies 30 to 45 MB
 /// a frame held, and the runtimes' own share is not reported.
@@ -610,7 +610,13 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
 /// Whether Ray Reconstruction or frame generation is on, so takes card
 /// memory of its own ([`placement_cap`]).
 fn upscaler_on() -> bool {
-    crate::rr::ready() || crate::dlssfg::generated_each() > 0
+    needs_upscaler_room(crate::rr::ready(), crate::dlssfg::generated_each(), crate::xefg::presents())
+}
+
+fn needs_upscaler_room(rr: bool, generated_each: u32, xess_presents: bool) -> bool {
+    // XeSS owns its swap chain and leaves the FSR/DLSS counter at zero.
+    // Use the live chain, not the setting: creating it can fail.
+    rr || generated_each != 0 || xess_presents
 }
 
 /// Start checking for stranded texture memory once sampled use passes the
@@ -803,6 +809,22 @@ mod tests {
         let f = Figures { used: upscaled, ..f };
         assert_eq!(placement_room_since(f, 0, true), 0);
         assert!(placement_room_since(f, 0, false) >= UPSCALER_ROOM);
+    }
+
+    #[test]
+    fn xess_swap_chain_reserves_room_even_with_the_other_generators_off() {
+        let xess = needs_upscaler_room(false, 0, true);
+        let off = needs_upscaler_room(false, 0, false);
+        // #1905: the system budget and the same run with --card-budget.
+        for budget in [6629 << 20, 5800 << 20] {
+            let used = placement_cap(budget, false) - UPSCALER_ROOM;
+            let f = Figures { budget, system: 6629 << 20, used };
+            assert_eq!(placement_room_since(f, 0, off), UPSCALER_ROOM);
+            assert_eq!(placement_room_since(f, 0, xess), 0);
+            assert_eq!(compaction_threshold_for(f, xess), used);
+        }
+        assert!(needs_upscaler_room(true, 0, false));
+        assert!(needs_upscaler_room(false, 1, false));
     }
 
     #[test]
