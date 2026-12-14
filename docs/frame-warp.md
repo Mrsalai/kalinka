@@ -9,10 +9,20 @@ The camera controls, mirrored margins and field experiment adapt [tomk134's fw4 
 Frame Warp defaults to off. The launcher, F10 menu and generated settings file omit this experimental option, so you need to add the key yourself.
 
 1. In the Windows launcher, find **Settings → Game & Paths → Data Directory**. Close the game and open `settings.ini` in that directory.
-2. In your test profile, add `frame_warp = on` under `[picture]`. If the key already exists, edit that line. Leave frame generation off for the first test.
-3. Start the game. Look for `frame warp: mode changed` with `Reflex 2` in the log to confirm the setting was read. A separate `frame warp (Reflex 2): NGX feature 15 created` message confirms feature creation. If the DLL is missing, VODKA checks the `dlss/` and `streamline/` folders beside `vodka.exe` as well as the folder specified by `LARP_LATEWARP_PATH`.
+2. In your test profile, add `frame_warp = on` under `[picture]`. If the key already exists, edit that line. We recommend starting with frame generation off to test Frame Warp on its own. See `LARP_FRAME_WARP_WITH_FG` below for the experimental combination.
+3. Start the game. Look for `frame warp: mode changed` with `Reflex 2` in the log to confirm the setting was read. A separate `frame warp (Reflex 2): NGX feature 15 created` message confirms feature creation.
 
 To turn Frame Warp off, remove the line or set `frame_warp = off` and restart the game.
+
+### Where VODKA looks for the DLL
+
+VODKA uses the first `nvngx_latewarp.dll` it finds. It checks these locations in order.
+
+1. Folders set by `LARP_LATEWARP_PATH`, `LARP_DLSS_PATH` and `LARP_STREAMLINE_DIR`, in that order. Unset or blank values are skipped.
+2. The folder containing `vodka.exe`, then its `dlss/` and `streamline/` subfolders.
+3. NVIDIA's local model cache under `C:\ProgramData\NVIDIA\NGX\models\latewarp`, including a limited search of subfolders.
+
+Restart the game after changing the DLL location. VODKA caches the search result for the process.
 
 ## Optional tuning
 
