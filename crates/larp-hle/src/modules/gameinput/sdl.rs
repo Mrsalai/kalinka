@@ -930,7 +930,7 @@ impl Raw {
         let (right_x, right_y) = if right_pad_touched {
             let (x, y) = pad_stick(self.trackpads[1]);
             let (pad_x, pad_y) = scale_stick(x, y, settings.right_trackpad_sensitivity);
-            if settings.gyro_activation == "touch" && gyro_active {
+            if gyro_active {
                 ((pad_x + gyro_output.0).clamp(-1.0, 1.0), (pad_y + gyro_output.1).clamp(-1.0, 1.0))
             } else {
                 (pad_x, pad_y)
