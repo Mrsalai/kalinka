@@ -123,6 +123,7 @@ pub struct Bindings {
     pub vehicle_auto_center: String,
     pub native_actions: bool,
     pub aircraft_bumper_yaw: bool,
+    pub aircraft_tenkeyless: bool,
     pub auto_pad_layout: bool,
     pub wheel_weapon_switch: bool,
     pub sprint_mode: String,
@@ -195,6 +196,7 @@ impl Default for Bindings {
             vehicle_auto_center: "auto".to_owned(),
             native_actions: true,
             aircraft_bumper_yaw: false,
+            aircraft_tenkeyless: false,
             auto_pad_layout: true,
             wheel_weapon_switch: true,
             sprint_mode: "tap".to_owned(),
@@ -486,6 +488,7 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
         vehicle_auto_center: defaults.vehicle_auto_center.clone(),
         native_actions: defaults.native_actions,
         aircraft_bumper_yaw: defaults.aircraft_bumper_yaw,
+        aircraft_tenkeyless: defaults.aircraft_tenkeyless,
         auto_pad_layout: defaults.auto_pad_layout,
         wheel_weapon_switch: defaults.wheel_weapon_switch,
         sprint_mode: "tap".to_owned(),
@@ -583,6 +586,11 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
         if key.eq_ignore_ascii_case("AircraftBumperYaw") {
             b.aircraft_bumper_yaw = parse_flag(val)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid AircraftBumperYaw"))?;
+            continue;
+        }
+        if key.eq_ignore_ascii_case("AircraftTenkeyless") {
+            b.aircraft_tenkeyless = parse_flag(val)
+                .with_context(|| format!("bindings.ini line {line_no}: invalid AircraftTenkeyless"))?;
             continue;
         }
         if key.eq_ignore_ascii_case("WheelWeaponSwitch") || key.eq_ignore_ascii_case("wheel_weapon_switch") {
@@ -756,6 +764,9 @@ pub fn format_ini(b: &Bindings) -> String {
     out.push_str(&format!("NativeActions = {}\n", u8::from(b.native_actions)));
     if b.aircraft_bumper_yaw {
         out.push_str("AircraftBumperYaw = 1\n");
+    }
+    if b.aircraft_tenkeyless {
+        out.push_str("AircraftTenkeyless = 1\n");
     }
     out.push_str(&format!("AutoPadLayout = {}\n", u8::from(b.auto_pad_layout)));
     out.push_str(&format!("WheelWeaponSwitch = {}\n", u8::from(b.wheel_weapon_switch)));
@@ -1115,6 +1126,18 @@ mod tests {
         assert!(!fs::read_to_string(&path).unwrap().contains("AircraftBumperYaw"));
         assert!(!reset(&path).unwrap().bindings.unwrap().aircraft_bumper_yaw);
         assert!(!load(&path).unwrap().bindings.unwrap().aircraft_bumper_yaw);
+    }
+
+    #[test]
+    fn aircraft_tenkeyless_roundtrips_without_rewriting_look_or_flight_keys() {
+        let mut b = parse("LookLeft = P\nAircraftRollLeft = Num4\nAircraftRollRight = Num6\n").unwrap();
+        assert!(!b.aircraft_tenkeyless);
+        assert!(!format_ini(&b).contains("AircraftTenkeyless"));
+        b.aircraft_tenkeyless = true;
+        let reloaded = parse(&format_ini(&b)).unwrap();
+        assert!(reloaded.aircraft_tenkeyless);
+        assert_eq!(reloaded.keys, b.keys);
+        assert!(parse("AircraftTenkeyless = invalid\n").is_err());
     }
 
     #[test]
