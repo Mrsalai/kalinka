@@ -1,6 +1,11 @@
-import face from './controller.svg'
+import face from './controller.svg?raw'
 import { esc } from '../ui'
 import { zones, type Zone } from './guide'
+
+// The WebView permits self-hosted images only. Vite can turn small SVG
+// assets into data URLs, so inline our own trusted markup. The two diagrams
+// coexist in the document and need independent paint and symbol IDs.
+export const thumbnail = face.replaceAll('pt-body-', 'pt-mini-')
 
 // The diagram and all five hit regions share the same 1536 × 1024
 // coordinates. Never mirror the hardware when the UI language is RTL.
@@ -32,7 +37,7 @@ export function model(names: Record<Zone, string>) {
           <stop stop-color="#70d5ff"/><stop offset="1" stop-color="#1377ff"/>
         </linearGradient>
       </defs>
-      <image href="${face}" width="1536" height="1024" clip-path="url(#pt-shell)" />
+      <g clip-path="url(#pt-shell)" opacity=".95">${face}</g>
       <path d="${outline}" fill="none" stroke="#b6c9df" stroke-width="3.4" opacity=".74"/>
       ${zones.map(zone => `<g data-part="${zone}">${shape(zone)}</g>`).join('')}
     </svg>

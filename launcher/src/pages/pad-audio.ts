@@ -4,6 +4,7 @@ import { padAudioRows, type PadAudio } from '../padAudio'
 import { el, replaceContent, tx } from '../render'
 import { state } from '../state'
 import { showGuide, type PadGuide, type SaveLevel } from '../pad-test/dialog'
+import { thumbnail } from '../pad-test/model'
 
 let guide: PadGuide | undefined
 
@@ -50,7 +51,7 @@ function drawPadAudio(): void {
         : `<button id="pad-recheck" type="button" class="btn sm ghost" data-action="recheck-pad-audio">${icons.refresh}${tx('Recheck')}</button>`}
     </div></div>${play ? '' : `
     <button type="button" class="pad-guide-open" id="pad-guide-open" data-action="open-pad-guide" aria-haspopup="dialog">
-      <span class="pad-guide-mini" aria-hidden="true"></span>
+      <span class="pad-guide-mini" aria-hidden="true">${thumbnail}</span>
       <span><strong>${tx('Controller feedback test')}</strong>
         <span>${tx('Adaptive triggers, grip haptics and speaker')}</span></span>
       <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m7 4 6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>

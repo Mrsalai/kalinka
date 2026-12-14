@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { readFileSync } from 'node:fs'
 import { setImmediate as tick } from 'node:timers/promises'
 import { Script } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, modules } from './launcher-source.mjs'
 import { padAudioRows } from '../src/padAudio.ts'
+import { zones } from '../src/pad-test/guide.ts'
 
 const tx = (key, ...args) => key.replace(/\{(\d+)\}/g, (_, i) => args[i])
 const ready = { edge: false, state: 'active', volume: 75, muted: false, primary: false, channels: 4, rate: 48000 }
@@ -55,10 +57,35 @@ const script = new Script(launcherScript(panel.statements
   .filter(node => !ts.isImportDeclaration(node))
   .map(node => node.getText().replace(/^export /, '')).join('\n')))
 
+const drawing = modules.find(file => file.fileName === 'pad-test/model.ts')
+const body = drawing.statements
+  .filter(node => !ts.isImportDeclaration(node))
+  .map(node => node.getText().replace(/^export /, '')).join('\n')
+const { thumbnail, model } = new Script(launcherScript(body + '\n;({thumbnail, model})'))
+  .runInNewContext({
+    face: readFileSync(new URL('../src/pad-test/controller.svg', import.meta.url), 'utf8'),
+    zones, esc: text => text,
+  })
+
+test('both diagrams use inline SVG with independent IDs under the packaged image policy', () => {
+  assert.match(drawing.getText(), /controller\.svg\?raw/)
+  const guide = model(Object.fromEntries(zones.map(zone => [zone, zone])))
+  for (const markup of [guide, thumbnail]) {
+    assert.match(markup, /<svg\b/)
+    assert.match(markup, /<path\b/)
+    assert.doesNotMatch(markup, /<image\b|data:image|href="(?!#)/)
+    const ids = new Set([...markup.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]))
+    for (const [, ref] of markup.matchAll(/(?:href="|url\()#([\w-]+)/g)) assert.ok(ids.has(ref), ref)
+  }
+  const ids = [...(guide + thumbnail).matchAll(/\bid="([^"]+)"/g)].map(match => match[1])
+  assert.equal(ids.length, new Set(ids).size)
+  for (const zone of zones) assert.ok(guide.includes('data-part="' + zone + '"'))
+})
+
 function fixture() {
   const app = {
     tab: 'Play', boot: { platform: { padAudio: true } }, config: { launch: { dsHaptics: true } },
-    icons: { refresh: '' }, padAudioRows, tx, reads: 0, draws: 0, now: 20_000,
+    icons: { refresh: '' }, thumbnail, padAudioRows, tx, reads: 0, draws: 0, now: 20_000,
     Date: { now: () => app.now },
     document: { createElement: () => ({ dataset: {}, setAttribute() {} }) },
     parent: { prepend(node) { app.host = node } },
@@ -140,6 +167,7 @@ test('Controller shows the result, can retry, and leaves unchanged content focus
   await tick()
   assert.match(app.host.innerHTML, /Could not check/)
   assert.match(app.host.innerHTML, /recheck-pad-audio/)
+  assert.ok(app.host.innerHTML.includes(thumbnail))
   app.response = [ready]
   await app.refreshPadAudio(true)
   assert.match(app.host.innerHTML, /USB audio ready/)
