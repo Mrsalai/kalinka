@@ -548,12 +548,18 @@ impl Module {
         }
     }
 
-    /// Transitive, conservative non-finiteness check for shaders that explicitly
-    /// classify NaN/Inf (`v_cmp*_class_f32/f16`). Unlike [`Self::may_be_non_finite`],
-    /// this defaults unknown ops, incomplete loop-header phis, bitcasts from dynamic
-    /// integers, and budget-exhausted/cyclic graphs to `true` (keep the legacy guard),
-    /// while propagating non-finiteness transitively through float arithmetic and
-    /// stopping at `saturate` (which always clamps NaN/Inf to `[0, 1]`).
+    /// Transitive non-finiteness check for shaders that explicitly classify
+    /// NaN/Inf (`v_cmp*_class_f32/f16`). Unlike [`Self::may_be_non_finite`],
+    /// this propagates non-finiteness transitively through float arithmetic
+    /// (`Add`/`Sub`/`Mul`/`FMad`/`FMax`/`FMin`/`Select`/`Phi`/unary ops),
+    /// defaults unknown ops, `Op::Load`, dynamic `i32 -> f32` bitcasts,
+    /// incomplete loop-header phis (`arms.len() < 2`), and budget-exhausted or
+    /// cyclic graphs to `true` (keep the legacy guard), and stops at
+    /// `saturate` (which always clamps NaN/Inf to `[0, 1]`).
+    ///
+    /// Like [`Self::may_be_non_finite`], it assumes `sample*`, `textureGather*`,
+    /// `cbufferLoadLegacy`, and `loadInput.f32` deliver finite values and does
+    /// not model finite-to-Inf arithmetic overflow.
     pub(crate) fn may_be_non_finite_strict(&self, v: V) -> bool {
         let mut budget = 64u32;
         self.may_be_non_finite_strict_inner(v, &mut budget)
