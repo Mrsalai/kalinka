@@ -593,6 +593,7 @@ export const friendlyDescriptions: Record<string, string> = {
   left_stick_curve: 'Controller only. Quadratic softens small movements and keeps full speed at the edge.',
   right_stick_sensitivity: 'Controller only. Below 100%, a full push no longer reaches full speed.',
   right_stick_curve: 'Controller only. Quadratic softens small movements and keeps full speed at the edge.',
+  perf_overlay: 'Type of the F9 performance overlay: simple keeps the frame rate and 1% low; full adds the graph, GPU, CPU and memory rows.',
   gamma: '',
   scaling_mode: 'Sets the render resolution when upscaling is off.',
   taa: 'Smooths jagged edges over several frames.',
