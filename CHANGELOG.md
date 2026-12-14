@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep physical page contents visible to concurrent readers when a neighbouring mapping changes under Wine or Proton. Adapted from [jfm1894's LarpCity fix](https://github.com/larpcity/larp/pull/6330).
+
 ## 0.7.1 - Particle fix, Linux launcher, shader preparation and stability
 
 ### Startup, streaming and audio
