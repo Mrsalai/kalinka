@@ -87,9 +87,20 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> usize {
         ));
     }
     let count = cards.len();
+    let nvidia: Vec<_> = cards
+        .iter()
+        .filter(|(_, _, vendor, _)| *vendor == Some(0x10de))
+        .collect();
     if let [(_, _, vendor, vram)] = cards.as_slice() {
         hardware.vendor_id = *vendor;
         hardware.vram_bytes = *vram;
+    } else if !nvidia.is_empty() {
+        // On hybrid iGPU + NVIDIA systems, still surface the NVIDIA vendor so
+        // nvidia-smi runs and NVIDIA launch options are not stripped.
+        hardware.vendor_id = Some(0x10de);
+        if let [(_, _, _, vram)] = nvidia.as_slice() {
+            hardware.vram_bytes = *vram;
+        }
     }
     if !cards.is_empty() {
         cards.sort();
@@ -217,4 +228,31 @@ fn vram_is_correlated_by_pci_address() {
     );
     assert_eq!(h.vram_bytes, Some(4096 * 1024 * 1024));
     assert!(h.gpu.unwrap().contains("Card"));
+}
+
+#[test]
+fn hybrid_igpu_and_nvidia_sets_nvidia_vendor_and_vram() {
+    let t = tempfile::tempdir().unwrap();
+    let igpu = t.path().join("sys/class/drm/card0/device");
+    let dgpu = t.path().join("sys/class/drm/card1/device");
+    fs::create_dir_all(&igpu).unwrap();
+    fs::create_dir_all(&dgpu).unwrap();
+    fs::write(igpu.join("uevent"), "PCI_ID=1002:164E\nPCI_SLOT_NAME=0000:0c:00.0\n").unwrap();
+    fs::write(dgpu.join("uevent"), "PCI_ID=10DE:2504\nPCI_SLOT_NAME=0000:01:00.0\n").unwrap();
+
+    let mut h = Hardware {
+        gpu: None,
+        vendor_id: None,
+        vram_bytes: None,
+        logical_cores: 1,
+        os: String::new(),
+        driver: None,
+    };
+    assert_eq!(
+        describe(&mut h, t.path(), "00000000:01:00.0, GeForce RTX 3060, 12288"),
+        2
+    );
+    assert_eq!(h.vendor_id, Some(0x10de));
+    assert_eq!(h.vram_bytes, Some(12288 * 1024 * 1024));
+    assert!(h.gpu.unwrap().contains("GeForce RTX 3060"));
 }
