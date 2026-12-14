@@ -76,7 +76,8 @@ const BUTTONS: [(c_int, u32); 15] = [
     (12, DOWN),
     (13, LEFT),
     (14, RIGHT),
-    (20, VIEW), // touchpad click
+    (20, VIEW), // right touchpad click
+    (21, VIEW), // left touchpad click
 ];
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
@@ -796,10 +797,38 @@ mod tests {
         let raw = Raw {
             buttons: buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD),
             axes: [0; AXES],
+            trackpads: [[0.5, 0.5, 0.0]; 2],
+            gyro: [0.0; 3],
         };
         assert_eq!(raw.state().buttons, VIEW);
         // XINPUT_GAMEPAD_BACK (0x0020) is reflected in edge-line `down()`.
         assert_eq!(raw.down(), 0x0020);
+    }
+
+    #[test]
+    fn both_trackpads_are_centered_at_rest_and_pressure_is_clamped() {
+        let raw = Raw {
+            buttons: 0,
+            axes: [0; AXES],
+            trackpads: [[0.5, 0.5, 0.0], [0.5, 0.5, 0.0]],
+            gyro: [0.0; 3],
+        };
+        let state = raw.state();
+        assert_eq!((state.left_x, state.left_y), (0.0, 0.0));
+        assert_eq!((state.right_x, state.right_y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn right_trackpad_and_gyro_drive_camera_stick() {
+        let raw = Raw {
+            buttons: 0,
+            axes: [0; AXES],
+            trackpads: [[0.5, 0.5, 0.0], [1.0, 0.0, 1.0]],
+            gyro: [0.0; 3],
+        };
+        let state = raw.state();
+        assert!(state.right_x > 0.9);
+        assert!(state.right_y > 0.9);
     }
 
     #[test]
