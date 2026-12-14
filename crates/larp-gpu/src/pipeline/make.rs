@@ -1832,7 +1832,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         }
     } else if prior_draws().contains(p.key()) && (!hold_drawn || !p.is_async_geometry()) {
         p.mark_preload_drawn();
-    } else if plan.cuts {
+    } else if !hold_drawn && plan.cuts {
         mark_prediction(&p, lazy, true, false, &CUTS);
     }
     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
@@ -1840,7 +1840,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     }
     if lazy && !p.computes() && prior_quads().contains(p.key()) {
         let q = shared(Pending::quad_of(&p));
-        q.mark_preload_drawn();
+        if !hold_drawn {
+            q.mark_preload_drawn();
+        }
         queue(&q);
     }
     p
@@ -1998,7 +2000,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             } else if ((lazy && variant) || drawn_keys.contains(p.key())) && (!hold_drawn || !p.is_async_geometry()) {
                 p.mark_preload_drawn();
                 drawn_marked += 1;
-            } else if predict {
+            } else if !hold_drawn && predict {
                 let sibling = siblings.contains(p.key());
                 mark_prediction(&p, lazy, plan.cuts, sibling, &CUTS);
                 if sibling && p.preload_tier() == TIER_PREDICTED {
