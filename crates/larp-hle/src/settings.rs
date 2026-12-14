@@ -188,7 +188,17 @@ fn nearest_numeric(s: &Setting, value: &str) -> Option<usize> {
         }
         raw.trim().parse::<f64>().ok()? / 100.0
     } else {
-        trimmed.parse::<f64>().ok()?
+        let raw = trimmed.parse::<f64>().ok()?;
+        // Percent-labelled settings (e.g. draw_scale 20%..150%, panel_scale
+        // 75%..200%, crowd/traffic density 0%..150%) store fractional factors
+        // in `Choice::value` (0.0..=2.0). Treat bare values >= 10.0 as
+        // percentages so `draw_scale = 83` snaps to `80%` instead of `150%`,
+        // while fractional factors like `0.83` or `1.2` keep their factor scale.
+        if pct_choices && raw >= 10.0 {
+            raw / 100.0
+        } else {
+            raw
+        }
     };
     if !n.is_finite() {
         return None;
@@ -1648,6 +1658,9 @@ mod tests {
             "[picture]\n\
              upscaler_sharpening = 0.35\n\
              draw_scale = 83%\n\
+             panel_scale = 120\n\
+             crowd_density = 35\n\
+             traffic_density = 0.83\n\
              vignette = 2\n\
              upscaler = 99\n\
              [untested]\n\
@@ -1663,6 +1676,9 @@ mod tests {
         };
         assert_eq!(pick(&mut opts, "upscaler_sharpening"), Some("0.4"));
         assert_eq!(pick(&mut opts, "draw_scale"), Some("80%"));
+        assert_eq!(pick(&mut opts, "panel_scale"), Some("125%"));
+        assert_eq!(pick(&mut opts, "crowd_density"), Some("40%"));
+        assert_eq!(pick(&mut opts, "traffic_density"), Some("85%"));
         assert_eq!(pick(&mut opts, "water_reflection_res_x"), Some("1024"));
         assert_eq!(pick(&mut opts, "water_reflection_res_y"), Some("512"));
         assert_eq!(pick(&mut opts, "tex_lod_scale_objects"), Some("4"));
@@ -1670,10 +1686,50 @@ mod tests {
         assert_eq!(pick(&mut opts, "vignette"), None);
         assert_eq!(pick(&mut opts, "upscaler"), None);
 
-        // Non-finite numbers and non-percentage suffixes on non-% settings stay ignored.
+        // Bare percentages, fractional factors, negative, and huge values clamp cleanly.
+        let draw_scale = SETTINGS.iter().find(|s| s.key == "draw_scale").unwrap();
+        let snap = |s: &Setting, v: &str| nearest_numeric(s, v).map(|i| s.choices[i].text);
+        assert_eq!(snap(draw_scale, "83"), Some("80%"));
+        assert_eq!(snap(draw_scale, "0.83"), Some("80%"));
+        assert_eq!(snap(draw_scale, "500"), Some("150%"));
+        assert_eq!(snap(draw_scale, "500%"), Some("150%"));
+        assert_eq!(snap(draw_scale, "-10"), Some("20%"));
+
+        // Negative values on `off`-at-0.0 sharpening snap to `off` (consistent with `parse("0")`).
         let sharp = SETTINGS.iter().find(|s| s.key == "upscaler_sharpening").unwrap();
+        assert_eq!(snap(sharp, "-0.5"), Some("off"));
+        assert_eq!(snap(sharp, "1e9"), Some("1"));
+
+        // Non-finite numbers and non-percentage suffixes on non-% settings stay ignored.
         for bad in ["NaN", "inf", "-inf", "50%", "abc", ""] {
             assert_eq!(nearest_numeric(sharp, bad), None, "unexpected clamp for {bad}");
+        }
+
+        // Every numeric choice in SETTINGS has a `Choice::value` matching its label.
+        for s in SETTINGS {
+            for c in s.choices {
+                if let Some(raw) = c.text.strip_suffix('%') {
+                    if let Ok(pct) = raw.parse::<f64>() {
+                        assert!(
+                            (c.value - pct / 100.0).abs() < 1e-6,
+                            "{} choice `{}` value {} != {}",
+                            s.key,
+                            c.text,
+                            c.value,
+                            pct / 100.0
+                        );
+                    }
+                } else if let Ok(num) = c.text.parse::<f64>() {
+                    assert!(
+                        (c.value - num).abs() < 1e-6,
+                        "{} choice `{}` value {} != {}",
+                        s.key,
+                        c.text,
+                        c.value,
+                        num
+                    );
+                }
+            }
         }
     }
 }
