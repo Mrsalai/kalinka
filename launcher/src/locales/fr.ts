@@ -1355,4 +1355,15 @@ export default {
   "{0}: {1} PC Setup {2} not applied yet ({3}). Apply them below and try again.": "{0} : {1} correctif(s) de Configuration PC {2} pas encore appliqué(s) ({3}). Appliquez-les ci-dessous puis réessayez.",
   "−1 Level": "−1 niveau",
   "−2 Levels": "−2 niveaux"
+,
+  "Front: touchpads · Back: four rear paddles": "Avant : pavés tactiles · Arrière : quatre palettes",
+  "Front trackpads": "Pavés tactiles avant",
+  "Optional: use the left pad as a virtual left stick or D-pad.": "Facultatif : utilisez le pavé gauche comme joystick gauche virtuel ou comme croix directionnelle.",
+  "Rear paddles": "Palettes arrière",
+  "Assign to gamepad button": "Associer à un bouton de la manette",
+  "Select a rear paddle in the diagram to configure it. The four paddles remain independently assignable.": "Sélectionnez une palette arrière sur le schéma pour la configurer. Les quatre palettes restent configurables indépendamment.",
+  "Gyroscope camera": "Caméra au gyroscope",
+  "Use gyro movement to control the camera. Applies at next game launch.": "Utilisez les mouvements du gyroscope pour contrôler la caméra. Le changement prendra effet au prochain lancement du jeu.",
+  "Trackpad haptics": "Retour haptique des pavés tactiles",
+  "Enable or disable the short tactile pulse when pressing either trackpad.": "Activez ou désactivez la brève impulsion tactile lors de l'appui sur l'un des pavés.",
 } satisfies Record<string, string>
