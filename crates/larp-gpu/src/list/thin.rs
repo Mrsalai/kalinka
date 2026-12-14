@@ -1052,27 +1052,73 @@ fn promote_pending(
 }
 
 /// The lists of ours for the title lists of a submission, in order, each
-/// translated to its end (lists not written down as they are).
+/// translated to its end (lists not written down as they are): [`close`] and
+/// [`Closed::finish`] on the calling thread.
+pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    close(lists).finish().lists
+}
+
+/// Whether every list of a submission is a title list whose calls are
+/// written down (or null): then all it needs of the title's lists is taken
+/// by [`close`], and [`Closed::finish`] may run on another thread after the
+/// title has reset them (`crate::submitahead::pipelined`). A list not written
+/// down is detached from the title's own list, so it is taken at the call.
+pub(crate) fn detachable(lists: &[This]) -> bool {
+    lists.iter().all(|&l| l.is_null() || is_front(l))
+}
+
+/// A submission's title lists closed and their recordings taken ([`close`]),
+/// their translation perhaps still under way.
+///
+/// It owns what the submission needs: each recording (`Arc`) keeps its words,
+/// the COM objects they name (pinned with `AddRef` until its close is
+/// translated), its list of ours and that list's host side. A reset of the
+/// title's list begins a new recording ([`Front::begin`]) and leaves this one
+/// alone (it was submitted, so it is not abandoned), so the title may reset
+/// its lists as soon as its call returns. `Send`: [`Self::finish`] may run on
+/// `larp-submit-ahead`.
+pub(crate) struct Closed {
+    /// Per list, in submission order: the list as given when not written
+    /// down (0 for a recording).
+    given: Vec<usize>,
+    /// Per list: its recording, if written down.
+    slots: Vec<Option<Arc<Recording>>>,
+    /// Recordings not translated to their end at the close.
+    pending: Vec<Arc<Recording>>,
+    /// `LARP_THIN_EARLY_PRIORITY`: a submission waits for these recordings,
+    /// from the close until they are translated.
+    priority: Option<Submission>,
+    /// When the close began, and how long it took.
+    at: std::time::Instant,
+    closed_us: u64,
+    lists: usize,
+}
+
+/// The lists of ours of a finished [`Closed`], in submission order, and the
+/// recordings they belong to (kept until it is dropped: a list of ours goes
+/// back to [`BACKS`] when its recording is dropped).
+pub(crate) struct Made {
+    pub(crate) lists: Vec<This>,
+    _recordings: Vec<Arc<Recording>>,
+}
+
+/// Closes the title lists of a submission and takes their recordings, on the
+/// title's thread ([`Closed`]). Nothing waits here.
 ///
 /// Batch-aware submission drain (VODKA Wave 8): closes and marks every front
-/// list in the batch upfront, promotes still-queued recordings of this
-/// blocking submission to the front of [`READY`] ahead of next-frame lists,
-/// and lets the submitting thread steal & translate any queued recording in
-/// the batch before ever sleeping on a condvar.
-pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
-    let thin_t0 = std::time::Instant::now();
-    let threshold = trace_us();
+/// list in the batch upfront; [`Closed::finish`] promotes still-queued
+/// recordings of this blocking submission to the front of [`READY`] ahead of
+/// next-frame lists, and lets the waiting thread steal & translate any queued
+/// recording in the batch before ever sleeping on a condvar.
+pub(crate) fn close(lists: &[This]) -> Closed {
+    let at = std::time::Instant::now();
     let mut priority = None;
-    let mut inline_us = 0u64;
-    let mut sleep_us = 0u64;
-    let mut inline_lists = 0usize;
-    let mut waits = 0usize;
-    let mut out = Vec::with_capacity(lists.len());
+    let mut given = Vec::with_capacity(lists.len());
     let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
     let mut pending: Vec<Arc<Recording>> = Vec::new();
     for &l in lists {
         if !is_front(l) {
-            out.push(l);
+            given.push(l as usize);
             slots.push(None);
             continue;
         }
@@ -1088,99 +1134,121 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             if !recording.done() {
                 pending.push(recording.clone());
             }
-            out.push(std::ptr::null());
+            given.push(0);
             slots.push(Some(recording));
         }
     }
-    let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
-    let incomplete = pending.len();
-    if !pending.is_empty() {
-        let mut run_inline = |rec: Arc<Recording>| {
-            let start = (threshold != 0).then(std::time::Instant::now);
-            rec.run_guarded();
-            if let Some(start) = start {
-                inline_us += start.elapsed().as_micros() as u64;
-                inline_lists += 1;
-            }
-        };
-        // Claim the first queued recording and leave the rest for workers.
-        if let Some(rec) = promote_pending(&mut pending, &READY, largest_first()) {
-            run_inline(rec);
-        }
-        // Drain all remaining incomplete recordings: prefer stealing any
-        // queued item in this batch over sleeping on an in-flight item.
-        loop {
-            pending.retain(|r| !r.done());
-            if pending.is_empty() {
-                break;
-            }
-            let claimed = {
-                let mut ready = held(&READY);
-                let mut found = None;
-                for rec in &pending {
-                    if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                        found = ready.remove(pos);
-                        break;
-                    }
-                }
-                found
-            };
-            if let Some(rec) = claimed {
-                run_inline(rec);
-                continue;
-            }
-            // All remaining recordings are actively running on `larp-list-*`
-            // threads; wait briefly on the first one.
-            let target = &pending[0];
-            let inner = held(&target.inner);
-            if !target.done() {
-                let start = (threshold != 0).then(std::time::Instant::now);
-                target.wait_for_change(inner, true, std::time::Duration::from_millis(1));
-                if let Some(start) = start {
-                    sleep_us += start.elapsed().as_micros() as u64;
-                    waits += 1;
-                }
-            }
-        }
+    Closed {
+        given,
+        slots,
+        pending,
+        priority,
+        at,
+        closed_us: at.elapsed().as_micros() as u64,
+        lists: lists.len(),
     }
-    drop(priority);
-    let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
-        trace::last_done(&slots, thin_t0)
-    } else {
-        None
-    };
-    // Resolve placeholders in submission order in the original output buffer.
-    // Only a missing translated list removes a slot, so written never passes i.
-    let mut written = 0;
-    for (i, slot) in slots.into_iter().enumerate() {
-        let list = match slot {
-            None => out[i],
-            Some(recording) => {
-                let back = recording.back();
-                if back.is_null() {
+}
+
+impl Closed {
+    /// How many lists the submission named.
+    pub(crate) fn lists(&self) -> usize {
+        self.lists
+    }
+
+    /// Waits until every recording is translated to its end, translating
+    /// here what no thread of ours has begun, and names the lists of ours in
+    /// their places (a recording with no list of ours is left out).
+    pub(crate) fn finish(self) -> Made {
+        let Closed { given, slots, mut pending, priority, at, closed_us, lists } = self;
+        let thin_t0 = std::time::Instant::now();
+        let threshold = trace_us();
+        let mut inline_us = 0u64;
+        let mut sleep_us = 0u64;
+        let mut inline_lists = 0usize;
+        let mut waits = 0usize;
+        let incomplete = pending.len();
+        if !pending.is_empty() {
+            let mut run_inline = |rec: Arc<Recording>| {
+                let start = (threshold != 0).then(std::time::Instant::now);
+                rec.run_guarded();
+                if let Some(start) = start {
+                    inline_us += start.elapsed().as_micros() as u64;
+                    inline_lists += 1;
+                }
+            };
+            // Claim the first queued recording and leave the rest for workers.
+            if let Some(rec) = promote_pending(&mut pending, &READY, largest_first()) {
+                run_inline(rec);
+            }
+            // Drain all remaining incomplete recordings: prefer stealing any
+            // queued item in this batch over sleeping on an in-flight item.
+            loop {
+                pending.retain(|r| !r.done());
+                if pending.is_empty() {
+                    break;
+                }
+                let claimed = {
+                    let mut ready = held(&READY);
+                    let mut found = None;
+                    for rec in &pending {
+                        if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
+                            found = ready.remove(pos);
+                            break;
+                        }
+                    }
+                    found
+                };
+                if let Some(rec) = claimed {
+                    run_inline(rec);
                     continue;
                 }
-                back
+                // All remaining recordings are actively running on `larp-list-*`
+                // threads; wait briefly on the first one.
+                let target = &pending[0];
+                let inner = held(&target.inner);
+                if !target.done() {
+                    let start = (threshold != 0).then(std::time::Instant::now);
+                    target.wait_for_change(inner, true, std::time::Duration::from_millis(1));
+                    if let Some(start) = start {
+                        sleep_us += start.elapsed().as_micros() as u64;
+                        waits += 1;
+                    }
+                }
             }
-        };
-        out[written] = list;
-        written += 1;
-    }
-    out.truncate(written);
-    let total_us = thin_t0.elapsed().as_micros() as u64;
-    crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
-    if threshold != 0 && total_us >= threshold {
-        tracing::info!(
-            total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
-            lists = lists.len(),
-            other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
-            "deferred lists: submission time on the calling thread"
-        );
-        if let Some(t) = last_done {
-            t.report(thin_t0);
         }
+        drop(priority);
+        let waited_us = thin_t0.elapsed().as_micros() as u64;
+        let total_us = closed_us + waited_us;
+        let last_done = if threshold != 0 && total_us >= threshold { trace::last_done(&slots, at) } else { None };
+        // Resolve placeholders in submission order.
+        let mut out = Vec::with_capacity(slots.len());
+        let mut recordings = Vec::with_capacity(slots.len());
+        for (given, slot) in given.into_iter().zip(slots) {
+            match slot {
+                None => out.push(given as This),
+                Some(recording) => {
+                    let back = recording.back();
+                    if !back.is_null() {
+                        out.push(back);
+                    }
+                    recordings.push(recording);
+                }
+            }
+        }
+        crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
+        if threshold != 0 && total_us >= threshold {
+            tracing::info!(
+                total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
+                lists,
+                other_us = waited_us.saturating_sub(inline_us + sleep_us),
+                "deferred lists: submission time on the calling thread"
+            );
+            if let Some(t) = last_done {
+                t.report(at);
+            }
+        }
+        Made { lists: out, _recordings: recordings }
     }
-    out
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the
@@ -2039,6 +2107,91 @@ mod scheduler_tests {
             [direct_ptr, back_ptr, std::ptr::null(), back_ptr]
         );
         assert!(submitted(&[gap]).is_empty());
+    }
+
+    /// A translated title list whose recording names `back` (the fixture
+    /// keeps the list of ours: only the pointer is published).
+    fn translated_front(back: This) -> Box<List> {
+        let mut list = super::upload_tests::closed_list();
+        list.object = Object::new(&THIN_FUNCTIONS);
+        let recording = job(false);
+        recording.back_ptr.store(back as usize, Release);
+        recording.done.store(true, Release);
+        list.thin.recording = Some(recording);
+        list
+    }
+
+    #[test]
+    fn only_written_down_lists_and_nulls_are_detachable() {
+        let mut front = translated_front(std::ptr::null());
+        let direct = super::upload_tests::closed_list();
+        let front_ptr: This = (&raw mut *front).cast_const().cast();
+        let direct_ptr: This = (&raw const *direct).cast();
+        assert!(detachable(&[]));
+        assert!(detachable(&[front_ptr, std::ptr::null(), front_ptr]));
+        assert!(!detachable(&[front_ptr, direct_ptr]));
+    }
+
+    /// `LARP_SUBMIT_AHEAD`'s hand-off: the title's thread closes, the title
+    /// resets its list at once, and another thread finishes the submission
+    /// with the recording it had, in the submission's order.
+    #[test]
+    fn a_closed_submission_finishes_on_another_thread_after_the_title_resets() {
+        let back = super::upload_tests::closed_list();
+        let back_ptr: This = (&raw const *back).cast();
+        let mut list = translated_front(back_ptr);
+        let front: This = (&raw mut *list).cast_const().cast();
+        let submitted_recording = list.thin.recording.clone().unwrap();
+        let closed = close(&[front, std::ptr::null(), front]);
+        assert_eq!(closed.lists(), 3);
+        // The title resets and records again before the worker runs.
+        list.thin.begin(0, std::ptr::null());
+        let fresh = list.thin.recording.clone().unwrap();
+        assert!(!Arc::ptr_eq(&fresh, &submitted_recording));
+        assert!(!submitted_recording.abandoned.load(Acquire), "a submitted recording is never abandoned");
+        let made = std::thread::scope(|s| {
+            s.spawn(move || {
+                let made = closed.finish();
+                made.lists.iter().map(|&l| l as usize).collect::<Vec<_>>()
+            })
+            .join()
+            .unwrap()
+        });
+        assert_eq!(made, [back_ptr as usize, 0, back_ptr as usize]);
+        // The new recording was not touched by the finish.
+        assert!(!fresh.done());
+    }
+
+    /// The finishing thread (`larp-submit-ahead`), not the title's, waits for
+    /// a translation still under way at the close.
+    #[test]
+    fn finishing_waits_for_a_translation_still_under_way() {
+        let back = super::upload_tests::closed_list();
+        let back_ptr: This = (&raw const *back).cast();
+        let mut list = translated_front(std::ptr::null());
+        let recording = list.thin.recording.clone().unwrap();
+        recording.done.store(false, Release);
+        // Taken by a translating thread (not in `READY`): the finish waits.
+        held(&recording.inner).scheduled = true;
+        let front: This = (&raw mut *list).cast_const().cast();
+        let began = std::time::Instant::now();
+        let closed = close(&[front]);
+        assert!(began.elapsed() < std::time::Duration::from_millis(20), "the close waits for nothing");
+        let back_addr = back_ptr as usize;
+        let made = std::thread::scope(|s| {
+            let finisher = s.spawn(move || closed.finish().lists.iter().map(|&l| l as usize).collect::<Vec<_>>());
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(!finisher.is_finished(), "the finish waits for the translation");
+            // The translating thread completes the recording.
+            recording.back_ptr.store(back_addr, Release);
+            {
+                let _inner = held(&recording.inner);
+                recording.done.store(true, Release);
+            }
+            recording.moved.notify_all();
+            finisher.join().unwrap()
+        });
+        assert_eq!(made, [back_addr]);
     }
 
     #[test]

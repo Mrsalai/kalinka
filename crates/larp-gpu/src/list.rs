@@ -3018,6 +3018,22 @@ pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
     thin::submitted(lists)
 }
 
+/// A submission's written-down lists closed on the title's thread, to be
+/// translated and named on another ([`thin::Closed`]).
+pub(crate) use thin::Closed as ThinClosed;
+
+/// Whether every list of a submission is written down (or null), so the
+/// title's lists can be let go at the call ([`thin::detachable`]).
+pub(crate) fn thin_detachable(lists: &[This]) -> bool {
+    thin::detachable(lists)
+}
+
+/// Closes a submission's written-down lists and takes their recordings,
+/// with no wait ([`thin::close`]).
+pub(crate) fn thin_close(lists: &[This]) -> ThinClosed {
+    thin::close(lists)
+}
+
 /// Before the title rewrites a global block's table (the caller lets one
 /// rewrite run at a time): while the returned guard lives, the persistent
 /// tables this thread writes are kept from draws being translated (none unless

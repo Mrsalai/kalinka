@@ -330,26 +330,56 @@ fn submit_cut(this: This, lists: &[This]) {
 pub(crate) struct Ahead {
     queue: usize,
     to: usize,
-    head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
-    tail: crate::list::Parts,
     lists: usize,
+    taken: Taken,
 }
 
-// SAFETY: detached host command lists are Send, and the queue stays live until `release`,
-// which drains `submitahead` first.
+/// What an [`Ahead`] holds of its lists.
+enum Taken {
+    /// Detached on the title's thread: the lists before the first one cut at
+    /// a memory-value wait, and the parts from there on.
+    Parts { head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>, tail: crate::list::Parts },
+    /// Written-down lists closed on the title's thread, not yet translated
+    /// (`crate::submitahead::pipelined`): translated, detached and cut on the
+    /// worker, in the same order.
+    Closed(crate::list::ThinClosed),
+}
+
+// SAFETY: detached host command lists are Send, a closed thin submission owns
+// its recordings (`crate::list::ThinClosed`), and the queue stays live until
+// `release`, which drains `submitahead` first.
 unsafe impl Send for Ahead {}
+
+/// The lists before the first one cut at a memory-value wait, detached
+/// whole, and the parts of the rest ([`submit_cut`]'s split).
+fn take_parts(lists: &[This]) -> (Vec<(Vec<crate::list::Detached>, Vec<usize>)>, crate::list::Parts) {
+    let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
+    let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
+    let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
+    (head, tail)
+}
 
 impl Ahead {
     fn take(this: This, lists: &[This]) -> Ahead {
-        let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
-        let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
-        let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
         Ahead {
             queue: this as usize,
             to: crate::queues::for_kind(queue(this).kind),
-            head,
-            tail,
             lists: lists.len(),
+            taken: {
+                let (head, tail) = take_parts(lists);
+                Taken::Parts { head, tail }
+            },
+        }
+    }
+
+    /// A submission of written-down lists, closed and not yet translated:
+    /// the title may reset its lists once its call returns.
+    fn closed(this: This, closed: crate::list::ThinClosed) -> Ahead {
+        Ahead {
+            queue: this as usize,
+            to: crate::queues::for_kind(queue(this).kind),
+            lists: closed.lists(),
+            taken: Taken::Closed(closed),
         }
     }
 
@@ -362,10 +392,24 @@ impl Ahead {
         let Some(host) = crate::host::host() else {
             return;
         };
+        // A closed submission: its lists of ours once translated, then taken
+        // as the title's thread would have (the recordings are kept until
+        // their host sides are detached).
+        let made;
+        let (head, tail) = match self.taken {
+            Taken::Parts { head, tail } => (head, tail),
+            Taken::Closed(closed) => {
+                made = closed.finish();
+                let parts = take_parts(&made.lists);
+                // The upscaler dispatch among them, as at the call.
+                crate::dlssfg::submitted(&made.lists);
+                parts
+            }
+        };
         let (now, behind) = if lock(&queue(this).held).is_empty() {
-            (self.head, Vec::new())
+            (head, Vec::new())
         } else {
-            (Vec::new(), self.head)
+            (Vec::new(), head)
         };
         for (taken, order) in now {
             host.execute_late(taken, order, self.to, [0; 2]);
@@ -377,7 +421,7 @@ impl Ahead {
                 held.push_back(Held::Run(taken, order, [0; 2]));
                 pushed = true;
             }
-            for (waits, taken, order) in self.tail {
+            for (waits, taken, order) in tail {
                 held.extend(waits.into_iter().map(Held::Value));
                 held.push_back(Held::Run(taken, order, [0; 2]));
                 pushed = true;
@@ -798,6 +842,22 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // `LARP_SUBMIT_AHEAD` with lists whose calls are written down: their
+        // streams are closed and their recordings taken here, and
+        // `larp-submit-ahead` waits for their translation, so the title's
+        // thread neither translates nor waits ([`Ahead::closed`]).
+        if !this.is_null()
+            && crate::list::thin_on()
+            && crate::submitahead::pipelined()
+            && crate::list::thin_detachable(lists)
+        {
+            larp_tracy::title_thread_name("title: submits");
+            let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+            let began = std::time::Instant::now();
+            let ahead = Ahead::closed(this, crate::list::thin_close(lists));
+            crate::submitahead::push_lists(ahead, began);
+            return;
+        }
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on() {

@@ -1,8 +1,8 @@
-//! Opt-in `LARP_SUBMIT_AHEAD=1`: offloads the title's queue submissions and
-//! subsequent queue `Signal`/`Wait` calls onto a dedicated layer thread
-//! (`larp-submit-ahead`), preserving strict call order while letting the
-//! title's `ExecuteCommandLists` return as soon as host-side command lists are
-//! detached.
+//! `LARP_SUBMIT_AHEAD` (default on; `=0` / `off` / `false` turns it off):
+//! offloads the title's queue submissions and subsequent queue `Signal`/`Wait`
+//! calls onto a dedicated layer thread (`larp-submit-ahead`), preserving strict
+//! call order while letting the title's `ExecuteCommandLists` return as soon as
+//! its lists are detached.
 //!
 //! Ported from LarpCity PR #5706 (`LARP_SUBMIT_AHEAD`, GPL-3.0-or-later) and
 //! adapted to VODKA's queue (`VecDeque<Held>`, `WAITING_LEN` mirror,
@@ -17,6 +17,17 @@
 //!   memory and draw state) are owned by the queued call, exactly as with a
 //!   submission a waiting queue holds (`Held::Run`, "the title may reset the
 //!   list meanwhile").
+//! - With lists whose calls are written down (`LARP_DEFER_LISTS`,
+//!   [`pipelined`]): the title's thread only closes their streams and takes
+//!   their recordings (`crate::list::ThinClosed`). A recording owns its words,
+//!   the COM objects they name (pinned with `AddRef` until its close is
+//!   translated), its list of ours and that list's host side, so a reset of
+//!   the title's list begins a new recording and leaves this one alone.
+//!   `larp-submit-ahead` waits for the translation (helping with it), then
+//!   detaches, cuts at memory-value waits and submits as above, in the
+//!   title's order. Table fills and root view sizes were taken at each call
+//!   while recording, so translating later reads nothing the title changes
+//!   after its submission; every drain below waits for the translation too.
 //! - On `larp-submit-ahead`, in the order of the title's calls across all
 //!   queues: submission preparation and host `ExecuteCommandLists`
 //!   (`crate::queue::Ahead::run`), plus any queue `Signal` or `Wait` made while
@@ -49,29 +60,67 @@ use std::time::Instant;
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
 
-/// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
-fn opted_value(v: &str) -> bool {
-    let v = v.trim();
-    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+/// What `LARP_SUBMIT_AHEAD` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// `0` / `off` / `false` / `no`: the title's queue calls run on its own threads.
+    Off,
+    /// `sync`: queued, but a submission of written-down lists
+    /// (`LARP_DEFER_LISTS`) waits for their translation on the title's thread
+    /// first (the behaviour before the pipelined hand-off, for A/B runs).
+    Sync,
+    /// Unset or anything else (default): queued, and a submission of
+    /// written-down lists is handed over untranslated
+    /// ([`pipelined`]).
+    Pipelined,
 }
 
-/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
-            return false;
+/// The mode a `LARP_SUBMIT_AHEAD` value asks for (`None`: unset).
+fn mode_of(value: Option<&str>) -> Mode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => Mode::Off,
+        Some("sync") => Mode::Sync,
+        _ => Mode::Pipelined,
+    }
+}
+
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let asked = mode_of(std::env::var("LARP_SUBMIT_AHEAD").ok().as_deref());
+        if asked == Mode::Off {
+            tracing::info!("submit ahead (LARP_SUBMIT_AHEAD=0): off; title queue calls run on the title's threads");
+            return Mode::Off;
         }
         if !crate::host::late() {
             tracing::warn!("submit ahead (LARP_SUBMIT_AHEAD): requires late submission, and LARP_GPU_TIMING is set; off");
-            return false;
+            return Mode::Off;
         }
         tracing::info!(
-            "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
-             ExecuteCommandLists returns once host lists are detached"
+            mode = ?asked,
+            "submit ahead (LARP_SUBMIT_AHEAD, default on; =0 turns it off, =sync keeps list translation on the \
+             title's thread): title queue calls run in order on larp-submit-ahead; ExecuteCommandLists returns \
+             once its lists are detached"
         );
-        true
+        asked
     })
+}
+
+/// Whether submit-ahead is active: default on, off with
+/// `LARP_SUBMIT_AHEAD=0` / `off` / `false`, and always off when
+/// `LARP_GPU_TIMING` is set (it needs late submission).
+pub(crate) fn on() -> bool {
+    mode() != Mode::Off
+}
+
+/// Whether a submission of lists whose calls are written down
+/// (`LARP_DEFER_LISTS`, `crate::list::thin`) is handed to `larp-submit-ahead`
+/// before they are translated: the worker, not the title's submitting thread,
+/// waits for their translation (`crate::queue::Ahead`). Off with
+/// `LARP_SUBMIT_AHEAD=sync`, and in diagnostics builds (whose submission
+/// records name host lists on the title's thread).
+pub(crate) fn pipelined() -> bool {
+    !cfg!(feature = "diagnostics") && mode() == Mode::Pipelined
 }
 
 /// A call queued for `larp-submit-ahead`.
@@ -312,21 +361,22 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, opted_value, push, wait_all};
+    use super::{Drain, Mode, Work, mode_of, push, wait_all};
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn opt_in_parsing_accepts_expected_values() {
-        assert!(opted_value("1"));
-        assert!(opted_value(" 1 "));
-        assert!(opted_value("on"));
-        assert!(opted_value("ON"));
-        assert!(opted_value("true"));
-        assert!(!opted_value("0"));
-        assert!(!opted_value("off"));
-        assert!(!opted_value("false"));
-        assert!(!opted_value(""));
-        assert!(!opted_value("2"));
+    fn default_on_and_opt_out_parsing() {
+        // Unset and any other value: on, lists handed over untranslated.
+        for v in [None, Some("1"), Some(" 1 "), Some("on"), Some("ON"), Some("true"), Some(""), Some("2")] {
+            assert_eq!(mode_of(v), Mode::Pipelined, "{v:?}");
+        }
+        // Opt-out.
+        for v in ["0", " 0 ", "off", "OFF", "false", "False", "no"] {
+            assert_eq!(mode_of(Some(v)), Mode::Off, "{v:?}");
+        }
+        // Queued, translation waited for on the title's thread.
+        assert_eq!(mode_of(Some("sync")), Mode::Sync);
+        assert_eq!(mode_of(Some(" SYNC ")), Mode::Sync);
     }
 
     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.
