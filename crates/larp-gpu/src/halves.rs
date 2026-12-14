@@ -56,13 +56,25 @@ pub(crate) fn twin(view: &View) -> Option<View> {
     with_format(view, unsigned)
 }
 
-/// A packed fog tile is one R32 word. Keep the title's slot intact and
-/// reinterpret only its R32_FLOAT / R32_SINT view for this stage.
+/// A packed fog or water tile is one R32 word. Keep the title's slot intact and
+/// reinterpret only its typed R32 view for this stage. A non-raw
+/// R32_TYPELESS SRV would otherwise be made R32_FLOAT by typeless_as_float.
 pub(crate) fn packed_twin(view: &View) -> Option<View> {
-    match buffer_format(view)? {
-        41 | 43 => with_format(view, 42), // R32_UINT
-        _ => None,
+    if !matches!(buffer_format(view)?, 39 | 41 | 43) {
+        return None;
     }
+    // The D3D12 buffer description's Flags are at word 8 for both kinds.
+    // StructureByteStride is at word 7 for an SRV and 5 for a UAV.
+    let (words, stride): (&[u32], usize) = match view {
+        View::Shader(_, Some(d)) => (d, 7),
+        View::Unordered(_, _, Some(d)) => (d, 5),
+        View::Placed(uav, _, d) => (d, if *uav { 5 } else { 7 }),
+        _ => return None,
+    };
+    if words[8] & 1 != 0 || words[stride] != 0 {
+        return None;
+    }
+    with_format(view, 42) // R32_UINT
 }
 
 fn with_format(view: &View, unsigned: u32) -> Option<View> {
@@ -76,8 +88,8 @@ fn with_format(view: &View, unsigned: u32) -> Option<View> {
 }
 
 #[test]
-fn packed_fog_twins_only_change_r32_buffer_formats() {
-    for format in [41, 43] {
+fn packed_tile_twins_only_change_r32_buffer_formats() {
+    for format in [39, 41, 43] {
         let desc = [format, BUFFER, 0, 0, 3, 0, 7200, 0, 0, 0];
         let mut want = desc;
         want[0] = 42;
@@ -96,9 +108,15 @@ fn packed_fog_twins_only_change_r32_buffer_formats() {
         placed[0] = 42;
         assert_eq!(packed_twin(&view), Some(View::Placed(false, resource, placed)));
     }
-    for (format, dimension) in [(42, BUFFER), (39, BUFFER), (54, BUFFER), (41, 4)] {
+    for (format, dimension) in [(42, BUFFER), (54, BUFFER), (41, 4)] {
         let desc = [format, dimension, 0, 0, 0, 0, 0, 0, 0, 0];
         assert!(packed_twin(&View::Shader(11, Some(desc))).is_none());
+    }
+    let raw = [39, BUFFER, 0, 0, 0, 0, 0, 0, 1, 0];
+    let structured = [39, BUFFER, 0, 0, 0, 4, 0, 4, 0, 0];
+    for desc in [raw, structured] {
+        assert!(packed_twin(&View::Shader(11, Some(desc))).is_none());
+        assert!(packed_twin(&View::Unordered(12, 13, Some(desc))).is_none());
     }
 }
 

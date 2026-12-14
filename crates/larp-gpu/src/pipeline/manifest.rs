@@ -682,6 +682,8 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
+    hash.update(&[u8::from(larp_shader::emit::host_barycentrics())]);
+    hash.update(&[u8::from(larp_shader::emit::radeon_shore_mul())]);
     hash.update(&float_bits.to_le_bytes());
     crate::shader_cache::hash_amd_settings(&mut hash);
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);

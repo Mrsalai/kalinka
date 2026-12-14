@@ -125,7 +125,8 @@ pub fn sources() -> &'static [&'static str] {
 /// `shader_cache` takes them from the settings and keys only the programs they change
 /// ([`emit::with_postfx_strips`]). Both caches include the effective
 /// [`emit::shader_opt`] mask directly, so `LARP_AMD_FAST_FP` changes their
-/// keys only through that mask.
+/// keys through that mask and the effective Navi 32 shore rule
+/// ([`emit::radeon_shore_mul`]).
 pub const SWITCHES: &[&str] = &[
     "LARP_BVH_FENCES",
     "LARP_CLASSIFIER_UINT",

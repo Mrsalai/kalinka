@@ -206,7 +206,7 @@ const FAST_MUL_LEGACY: u32 = 256;
 /// emulations.
 pub(crate) const FAST_FP: u32 = 512;
 
-static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RADEON_DEVICE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 // VGLALALA, vodka-rdna #76. Keep v0.7.0's default pass mask on the
 // reported RX 9070 and 9060 families. Don't infer it for unknown PCI IDs.
@@ -214,11 +214,20 @@ fn rx_9000_device(vendor: u32, device: u32) -> bool {
     vendor == 0x1002 && matches!(device, 0x7550 | 0x7590)
 }
 
-/// Record the selected adapter before preparation or gameplay creates a cache key.
-pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {
-    let selected = rx_9000_device(vendor, device);
-    RX_9000.store(selected, std::sync::atomic::Ordering::Relaxed);
-    selected
+/// Record the adapter before building cache keys. Return the RX 9000
+/// fast-math policy for the device log.
+pub fn set_host_radeon_device(vendor: u32, device: u32) -> bool {
+    let id = if vendor == 0x1002 { device } else { 0 };
+    RADEON_DEVICE.store(id, std::sync::atomic::Ordering::Relaxed);
+    rx_9000_device(vendor, id)
+}
+
+pub use set_host_radeon_device as set_host_rx_9000;
+
+/// #1911 on Navi 32. Both the shader rules and the warm manifest need
+/// the effective setting, even when the global shader mask stays at 15615.
+pub fn radeon_shore_mul() -> bool {
+    host_is_amd() && passes().shore_mul(RADEON_DEVICE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The lowering and clean-up passes that run before DXIL is written.
@@ -250,27 +259,32 @@ pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
-    // A tool may ask before a device is selected. Cache the parsed options,
-    // then choose the effective mask for both translation and the cache key.
-    static PASSES: std::sync::OnceLock<ShaderPasses> = std::sync::OnceLock::new();
-    let passes = PASSES.get_or_init(|| {
-        let mask = std::env::var("LARP_SHADER_OPT").ok();
-        let fast = std::env::var("LARP_AMD_FAST_FP").ok();
-        ShaderPasses::new(mask.as_deref(), fast.as_deref())
-    });
+    let passes = passes();
     if !host_is_amd() {
         passes.other
-    } else if RX_9000.load(std::sync::atomic::Ordering::Relaxed) {
+    } else if rx_9000_device(0x1002, RADEON_DEVICE.load(std::sync::atomic::Ordering::Relaxed)) {
         passes.rx_9000
     } else {
         passes.radeon
     }
 }
 
+fn passes() -> &'static ShaderPasses {
+    // A tool may ask before a device is selected. Cache the parsed options,
+    // then choose the effective mask for both translation and the cache key.
+    static PASSES: std::sync::OnceLock<ShaderPasses> = std::sync::OnceLock::new();
+    PASSES.get_or_init(|| {
+        let mask = std::env::var("LARP_SHADER_OPT").ok();
+        let fast = std::env::var("LARP_AMD_FAST_FP").ok();
+        ShaderPasses::new(mask.as_deref(), fast.as_deref())
+    })
+}
+
 struct ShaderPasses {
     other: u32,
     radeon: u32,
     rx_9000: u32,
+    auto_shore: bool,
 }
 
 impl ShaderPasses {
@@ -280,7 +294,30 @@ impl ShaderPasses {
         // Both masks already honor an explicit LARP_SHADER_OPT. Only a
         // recognized AMD override should replace the family default.
         let rx_9000 = if lighting_override(fast).is_some() { radeon } else { other };
-        Self { other, radeon, rx_9000 }
+        // An explicit mask or AMD override always wins, including an
+        // explicit request for strict math.
+        let auto_shore = mask.is_none() && lighting_override(fast).is_none();
+        Self { other, radeon, rx_9000, auto_shore }
+    }
+
+    fn shore_mul(&self, device: u32) -> bool {
+        device == 0x747e && self.auto_shore
+    }
+}
+
+#[test]
+fn shore_mul_respects_radeon_family_and_explicit_masks() {
+    let default = ShaderPasses::new(None, None);
+    assert!(default.shore_mul(0x747e));
+    assert_eq!(default.radeon & (FAST_FP | FAST_MUL_LEGACY), 0);
+    for device in [0, 0x73ff, 0x744c, 0x7550, 0x7590] {
+        assert!(!default.shore_mul(device));
+    }
+    for mask in ["0", "15615", "0x100", "16383"] {
+        assert!(!ShaderPasses::new(Some(mask), None).shore_mul(0x747e));
+    }
+    for value in ["0", "off", "false", "1", "on", "true"] {
+        assert!(!ShaderPasses::new(None, Some(value)).shore_mul(0x747e));
     }
 }
 
@@ -438,9 +475,9 @@ pub struct HostShader {
     /// host shows a 16-bit float or signed buffer view at these places as
     /// the unsigned format of the same layout.
     pub half_views: Vec<(u8, u32)>,
-    /// Fixed table entry (root parameter, dword) of a packed fog coordinate
-    /// list. Bind an R32_UINT view for this shader only.
-    pub uint_view: Option<(u8, u32)>,
+    /// Fixed table entries (root parameter, dword) of packed fog or water
+    /// coordinates. Bind R32_UINT views for this shader only.
+    pub uint_views: Vec<(u8, u32)>,
     /// The accesses lowered so, for the log.
     pub half_accesses: u32,
     /// A console wave64 compute program run as two host waves of 32 that meet at a group
@@ -595,7 +632,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
-        uint_view: None,
+        uint_views: Vec::new(),
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
@@ -1774,7 +1811,7 @@ fn emit_program(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
-        uint_view: l.uint_view,
+        uint_views: l.uint_views,
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
@@ -2108,7 +2145,7 @@ mod paired_retry_tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
-            uint_view: None,
+            uint_views: Vec::new(),
             half_accesses: 0,
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),

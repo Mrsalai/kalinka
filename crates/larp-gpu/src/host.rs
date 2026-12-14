@@ -2307,7 +2307,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         larp_shader::emit::set_host_nvidia(nvidia);
         larp_shader::emit::set_host_amd(amd);
         larp_shader::emit::set_host_rdna2(rdna2);
-        let rx_9000 = larp_shader::emit::set_host_rx_9000(desc.VendorId, desc.DeviceId);
+        let rx_9000 = larp_shader::emit::set_host_radeon_device(desc.VendorId, desc.DeviceId);
         if amd {
             crate::pipeline::set_glass_safe_device(desc.DeviceId);
         }
@@ -2385,6 +2385,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
                 no_live_quads = larp_shader::emit::no_live_quads(),
                 kills_go_on = larp_shader::emit::kills_go_on_key().as_deref().unwrap_or("off"),
                 shader_opt = larp_shader::emit::shader_opt(),
+                shore_mul = larp_shader::emit::radeon_shore_mul(),
                 classifier_uint = larp_shader::emit::classifier_uint(),
                 "host device: AMD card, its workarounds are on"
             );

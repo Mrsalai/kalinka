@@ -830,7 +830,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
-    host.uint_view = None;
+    host.uint_views.clear();
     host.half_accesses = 0;
     // And it takes every entry of its tables as a view's slot alone: none
     // is named by its bytes' place for it
@@ -932,7 +932,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
-        uint_view: None,
+        uint_views: Vec::new(),
         half_accesses: 0,
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),

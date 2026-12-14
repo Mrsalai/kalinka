@@ -714,7 +714,7 @@ fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
         word(&mut out, entry);
     }
     // Optional tail. Shaders without a packed list retain the VSH2 layout.
-    if let Some((slot, dword)) = s.uint_view {
+    for &(slot, dword) in &s.uint_views {
         out.extend_from_slice(b"UINT");
         word(&mut out, u32::from(slot));
         word(&mut out, dword);
@@ -808,12 +808,11 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
-    let uint_view = if r.0.starts_with(b"UINT") {
+    let mut uint_views = Vec::new();
+    while r.0.starts_with(b"UINT") {
         r.take(4)?;
-        Some((u8::try_from(r.word()?).ok()?, r.word()?))
-    } else {
-        None
-    };
+        uint_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -825,7 +824,7 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         half_views,
-        uint_view,
+        uint_views,
         half_accesses,
         lds_meetings,
         constant_reads,
@@ -897,7 +896,7 @@ mod tests {
             root_uavs: vec![4],
             root_indexed_views: Vec::new(),
             half_views: vec![(1, 2)],
-            uint_view: None,
+            uint_views: Vec::new(),
             half_accesses: 1,
             lds_meetings: [3, 1],
             constant_reads: vec![(1, 2, 3, 4)],
@@ -991,10 +990,10 @@ mod tests {
     }
 
     #[test]
-    fn packed_fog_view_survives_cache_replay() {
+    fn packed_tile_views_survive_cache_replay() {
         let key = Fixture::key();
-        for uint_view in [None, Some((1, 24)), Some((1, 8))] {
-            let shader = HostShader { uint_view, ..shader() };
+        for uint_views in [vec![], vec![(1, 24)], vec![(1, 8)], vec![(1, 64), (1, 88)]] {
+            let shader = HostShader { uint_views, ..shader() };
             assert_eq!(decode(&key, &encode(&key, &shader)), Some(shader));
         }
     }

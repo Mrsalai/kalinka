@@ -239,7 +239,7 @@ pub fn mesh_emulation_vs(ms: &[u8], ps: Option<&[u8]>) -> Result<MeshVs, ShaderE
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
-            uint_view: None,
+            uint_views: Vec::new(),
             half_accesses: 0,
             constant_reads: Vec::new(),
             slot_views: Vec::new(),

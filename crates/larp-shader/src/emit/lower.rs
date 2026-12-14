@@ -346,7 +346,7 @@ pub(crate) struct Lowered {
     pub root_uavs: Vec<u8>,
     /// See [`super::HostShader::half_views`].
     pub half_views: Vec<(u8, u32)>,
-    pub uint_view: Option<(u8, u32)>,
+    pub uint_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::half_accesses`].
     pub half_accesses: u32,
     /// See [`super::HostShader::constant_reads`].
@@ -1090,7 +1090,7 @@ struct Lower<'a> {
     /// ([`super::HostShader::half_views`]), as lowered so far, and the
     /// accesses lowered so.
     half_views: std::collections::BTreeSet<(u8, u32)>,
-    uint_view: Option<(u8, u32)>,
+    uint_views: std::collections::BTreeSet<(u8, u32)>,
     half_accesses: u32,
     /// Tables' constant views read, by table place
     /// ([`super::HostShader::constant_reads`]): the end of the bytes read
@@ -1316,9 +1316,8 @@ struct Lower<'a> {
     mesh_writes: Vec<usize>,
     /// `LARP_F16_NATIVE` active: the 16-bit float narrowings emitted ([`Self::f16_bits`]).
     f16_sites: super::f16native::Sites,
-    /// Whether this shader explicitly classifies NaN/Inf (`v_cmp*_class_f32/f16`),
-    /// requiring exact `0 * anything = 0` legacy multiplication semantics.
-    has_class_check: bool,
+    /// Programs testing float classes retain exact legacy zero semantics.
+    fast_legacy_mul: bool,
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -3828,7 +3827,7 @@ impl<'a> Lower<'a> {
             user_data: None,
             user_reads: BTreeMap::new(),
             half_views: Default::default(),
-            uint_view: None,
+            uint_views: Default::default(),
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
@@ -3953,7 +3952,9 @@ impl<'a> Lower<'a> {
             mesh_call: None,
             mesh_writes: Vec::new(),
             f16_sites: Default::default(),
-            has_class_check,
+            fast_legacy_mul: !has_class_check
+                && (super::shader_opt() & super::FAST_MUL_LEGACY != 0
+                    || super::by_hash::shore_mul(super::by_hash::current_hash())),
         }
     }
 
@@ -4770,7 +4771,7 @@ impl<'a> Lower<'a> {
             root_srvs,
             root_uavs,
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
-            uint_view: self.uint_view,
+            uint_views: std::mem::take(&mut self.uint_views).into_iter().collect(),
             half_accesses: self.half_accesses,
             lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
@@ -6477,8 +6478,7 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
-        let fast = super::shader_opt() & super::FAST_MUL_LEGACY != 0
-            && !self.has_class_check
+        let fast = self.fast_legacy_mul
             && !self.s.m.may_be_non_finite(a, 3)
             && !self.s.m.may_be_non_finite(b, 3);
         legacy_product(&mut self.s.m, c, a, b, fast)
@@ -15124,26 +15124,24 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked buffer")?;
         let used = self.used_kind(src);
-        let scalar_uint = typed && !d16 && super::by_hash::current_lowering()
-            .uint_buffer
-            .zip(used)
-            .is_some_and(|(view, u)| {
-                let place = self.table_place(src);
-                if !view.matches(u, place) {
+        let scalar_uint = typed && !d16 && used.is_some_and(|u| {
+            super::by_hash::current_lowering().uint_buffers.iter().any(|view| {
+                if !view.matches(u, self.table_place(src)) {
                     return false;
                 }
-                if view.fog_coords {
-                    self.uint_view = place;
+                if view.packed_coords {
+                    self.uint_views.insert((u.slot, u.table_offset_dwords));
                 }
                 true
-            });
+            })
+        });
         // Sixteen bits a channel through a view loaded from a fixed place of
         // a table, where every access through that place moves halves: the
         // bits go as they are, as unsigned integers through an unsigned
         // handle, and the host is told the place, where it shows a 16-bit
         // float or signed view as its unsigned twin
         // ([`super::HostShader::half_views`]).
-        let half = if typed { self.half_place(src, inst) } else { None };
+        let half = if typed && !scalar_uint { self.half_place(src, inst) } else { None };
         let halves = half.is_some();
         let (base, extra) = self.built_offset(src)?;
         if base != 0 {

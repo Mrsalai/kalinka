@@ -445,6 +445,29 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+// The two producer families isolated in larpcity/larp#2978. On the
+// RX 7800 XT the global mask disables both fast passes. Reuse just the
+// legacy-product lowering for these producers and their shadow casters.
+// Keep the class-test and possibly non-finite operand checks in Lower.
+const SHORE_MUL: &[u64] = include!("by_hash/shore_mul.rs");
+
+pub(super) fn shore_mul(hash: u64) -> bool {
+    super::radeon_shore_mul() && SHORE_MUL.contains(&hash)
+}
+
+#[test]
+fn shore_mul_pairs_terrain_and_cascades_only() {
+    assert_eq!(SHORE_MUL.len(), 35);
+    for (idx, hash) in SHORE_MUL.iter().enumerate() {
+        assert!(!SHORE_MUL[..idx].contains(hash));
+    }
+    assert!(SHORE_MUL.contains(&0x4a61_ecb2_d9d2_b19e)); // terrain
+    assert!(SHORE_MUL.contains(&0xf7d3_c925_005c_47a3)); // matching cascade
+    assert!(!SHORE_MUL.contains(&0x6ecc_8880_790c_1716)); // skinned
+    assert!(!SHORE_MUL.contains(&0xd5f0_11b1_4549_7918)); // visibility
+    assert!(!SHORE_MUL.contains(&0x5e7c_d6d3_557a_6c35)); // water tiling
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -466,8 +489,8 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
-    /// A packed 32-bit word in one fixed typed classifier view.
-    pub uint_buffer: Option<ClassifierBuffer>,
+    /// Fixed typed views containing packed 32-bit classifier words.
+    pub uint_buffers: &'static [ClassifierBuffer],
 }
 
 /// The lowering details of the program in `c`.
@@ -486,7 +509,7 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
-        uint_buffer: classifier_buffer(h, classifier_uint()),
+        uint_buffers: classifier_buffers(h, classifier_uint()),
     }
 }
 
@@ -507,12 +530,23 @@ pub(super) struct ClassifierBuffer {
     user_data: u8,
     dword: u32,
     register: u32,
-    pub(super) fog_coords: bool,
+    pub(super) packed_coords: bool,
 }
 
 impl ClassifierBuffer {
+    const fn coords(kind: crate::ResourceType, dword: u32, register: u32) -> Self {
+        Self {
+            kind,
+            user_data: 5,
+            dword,
+            register,
+            packed_coords: true,
+        }
+    }
+
     pub(super) fn matches(self, u: &crate::UsedResource, place: Option<(u8, u32)>) -> bool {
         u.root == crate::RootType::Table
+            && (!self.packed_coords || u.slot == 1)
             && u.kind == self.kind
             && u.user_data == self.user_data
             && u.table_offset_dwords == self.dword
@@ -523,29 +557,49 @@ impl ClassifierBuffer {
     }
 }
 
-fn classifier_buffer(hash: u64, enabled: bool) -> Option<ClassifierBuffer> {
+fn classifier_buffers(hash: u64, enabled: bool) -> &'static [ClassifierBuffer] {
     use crate::ResourceType::{Srv, Uav};
+    const SHADOW: &[ClassifierBuffer] = &[ClassifierBuffer {
+        kind: Uav,
+        user_data: 4,
+        dword: 480,
+        register: 17,
+        packed_coords: false,
+    }];
+    const FOG_WRITE: &[ClassifierBuffer] = &[ClassifierBuffer::coords(Uav, 24, 56)];
+    const FOG_READ: &[ClassifierBuffer] = &[ClassifierBuffer::coords(Srv, 8, 345)];
+    const WATER_WRITE: &[ClassifierBuffer] = &[
+        ClassifierBuffer::coords(Uav, 64, 40),
+        ClassifierBuffer::coords(Uav, 88, 41),
+    ];
+    const WATER_READ: &[ClassifierBuffer] = &[ClassifierBuffer::coords(Srv, 0, 409)];
+    const WATER_SKY: &[ClassifierBuffer] = &[ClassifierBuffer::coords(Srv, 8, 409)];
+    const WATER_GBUFFER: &[ClassifierBuffer] = &[ClassifierBuffer::coords(Srv, 16, 409)];
     if !enabled {
-        return None;
+        return &[];
     }
-    let (kind, user_data, dword, register, fog_coords) = match hash {
-        0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272 => (Uav, 4, 480, 17, false),
+    match hash {
+        0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272 => SHADOW,
         // #1880: CS_GenerateRayCoords writes (tile_x << 16) | tile_y at 0x7ac.
         // The two classified reconstructions load the same word at 0x78 / 0x80
         // and split it with a shift and mask. For x < 128 every nonzero word
         // looks like an f32 subnormal. Keep it integer on both sides of the
         // fog list so a float path cannot turn a tile into (0, 0).
-        0x022eb4531da1421b => (Uav, 5, 24, 56, true),
-        0xd9978c76c746d809 | 0x982f3cccd5c04294 => (Srv, 5, 8, 345, true),
-        _ => return None,
-    };
-    Some(ClassifierBuffer {
-        kind,
-        user_data,
-        dword,
-        register,
-        fog_coords,
-    })
+        0x022eb4531da1421b => FOG_WRITE,
+        0xd9978c76c746d809 | 0x982f3cccd5c04294 => FOG_READ,
+        // #1911: CS_Tiling_Generate_Water stores (y << 16) | x at 0x240
+        // and the doubled coordinates at 0x31c. Keep both lists intact.
+        // Each of these t409 readers splits its word at bit 16. Other
+        // water buffers (including the u44 clear at 0x488) are unrelated.
+        0x5e7cd6d3557a6c35 => WATER_WRITE,
+        0x049459e0c78e0d50 | 0x11276d0c8bbe180a // RayPrePass_Water, with and without SSR
+        | 0xcdaa46da629ca631 | 0x9a33a94e28209a2f // TemporalResolve1/2_Water
+        | 0x441c0b3940ddfa2d | 0x780546beec578f2c // TemporalResolveWater
+        | 0xa1e398046e064c21 | 0xefa08e9c39dd660b => WATER_READ, // UpscaleWater
+        0x8673201660135e58 => WATER_SKY,
+        0x3b91b8b7fbd36f87 => WATER_GBUFFER,
+        _ => &[],
+    }
 }
 
 #[test]
@@ -575,14 +629,61 @@ fn amd_lighting_types_classifier_flags_and_fog_coordinates() {
                     user_data,
                     dword,
                     register,
-                    fog_coords: user_data == 5,
+                    packed_coords: user_data == 5,
                 };
-                assert_eq!(classifier_buffer(hash, uint), enabled.then_some(view));
+                assert_eq!(classifier_buffers(hash, uint), enabled.then_some(view).as_slice());
             }
-            assert_eq!(classifier_buffer(0x9991e29feaa26e3f, uint), None);
-            assert_eq!(classifier_buffer(0x690e2883f9dd25d8, uint), None);
+            assert!(classifier_buffers(0x9991e29feaa26e3f, uint).is_empty());
+            assert!(classifier_buffers(0x690e2883f9dd25d8, uint).is_empty());
         }
     }
+}
+
+#[test]
+fn water_coordinates_match_both_lists_and_only_their_t409_readers() {
+    use crate::{ResourceType::{Srv, Uav}, RootType, UsedResource};
+
+    let matches = |hash, kind, dword, register| {
+        let u = UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: dword,
+            lower_bound: register,
+            stride: 4,
+            dwords: 4,
+            user_data: 5,
+            slot: 1,
+        };
+        assert!(classifier_buffers(hash, false).is_empty());
+        classifier_buffers(hash, true).iter().any(|view| {
+            view.packed_coords && view.matches(&u, Some((1, dword)))
+        })
+    };
+    let writer = 0x5e7cd6d3557a6c35;
+    assert_eq!(classifier_buffers(writer, true).len(), 2);
+    assert!(matches(writer, Uav, 64, 40));
+    assert!(matches(writer, Uav, 88, 41));
+    assert!(!matches(writer, Uav, 48, 44)); // separate clear
+    assert!(!matches(writer, Uav, 64, 41));
+    for (hash, dword) in [
+        (0x049459e0c78e0d50, 0),
+        (0x11276d0c8bbe180a, 0),
+        (0xcdaa46da629ca631, 0),
+        (0x9a33a94e28209a2f, 0),
+        (0x441c0b3940ddfa2d, 0),
+        (0x780546beec578f2c, 0),
+        (0xa1e398046e064c21, 0),
+        (0xefa08e9c39dd660b, 0),
+        (0x8673201660135e58, 8),
+        (0x3b91b8b7fbd36f87, 16),
+    ] {
+        assert_eq!(classifier_buffers(hash, true).len(), 1);
+        assert!(matches(hash, Srv, dword, 409));
+        assert!(!matches(hash, Srv, dword + 8, 409));
+        assert!(!matches(hash, Uav, dword, 409));
+    }
+    assert!(!matches(0x11276d0c8bbe180a, Uav, 96, 40)); // ray prepass output
+    assert!(!matches(0xfd8393c7f4e0e3da, Srv, 0, 409)); // opaque ray prepass
 }
 
 #[test]
@@ -597,7 +698,7 @@ fn fog_coordinates_match_only_the_packed_list_writer_and_readers() {
         (0xd9978c76c746d809, Srv, 8, 345),
         (0x982f3cccd5c04294, Srv, 8, 345),
     ] {
-        let view = classifier_buffer(hash, true).unwrap();
+        let view = classifier_buffers(hash, true)[0];
         let u = UsedResource {
             kind,
             root: RootType::Table,
@@ -652,7 +753,7 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             bounded_scalar_reads: false,
-            uint_buffer: None,
+            uint_buffers: &[],
         }) };
 }
 
@@ -840,7 +941,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
+            bounded_scalar_reads, uint_buffers,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -855,13 +956,13 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
-        if let Some(view) = uint_buffer {
+        for view in uint_buffers {
             f.u64(8);
             f.bool(view.kind == crate::ResourceType::Uav);
             f.u8(view.user_data);
             f.u32(view.dword);
             f.u32(view.register);
-            f.bool(view.fog_coords);
+            f.bool(view.packed_coords);
         }
         // Only when on, so that the digest of every program the list does not name stays
         // as it was.
@@ -876,6 +977,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     if stripped_gone_of(h) {
         f.u64(6);
+        any = true;
+    }
+    if shore_mul(h) {
+        f.u64(12);
         any = true;
     }
     any |= feed_water_fallback(&mut f, h);
