@@ -638,6 +638,7 @@ export default {
   "No VISE installation detected.": "未检测到 VISE。",
   "No settings match “{0}”.": "没有与“{0}”匹配的设置。",
   "Search all settings…": "搜索所有设置…",
+  "Show advanced": "显示高级设置",
   "No automatic fixes": "没有可自动修复的项目",
   "No changes made.": "未做任何更改。",
   "No logs yet. Start the game or prepare shaders.": "暂无日志。请启动游戏或准备着色器。",

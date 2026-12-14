@@ -1242,9 +1242,47 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   margin-bottom: 6px;
 }
 
+.page-head {
+  position: relative;
+}
+
 .settings-header-right {
-  max-width: 100%;
-  margin-inline-start: auto;
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+}
+
+.settings-header-right[hidden] {
+  display: none;
+}
+
+.settings-header-right .sync-pill {
+  justify-content: flex-end;
+  padding-inline-end: 0;
+}
+
+.search-advanced > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 0;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  list-style: none;
+}
+
+.search-advanced > summary::-webkit-details-marker {
+  display: none;
+}
+
+.search-advanced > summary .chevron {
+  display: inline-flex;
+  width: 14px;
+}
+
+.search-advanced[open] > summary .chevron {
+  transform: rotate(180deg);
 }
 
 .card.driver-profile {

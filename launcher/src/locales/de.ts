@@ -577,6 +577,7 @@ export default {
   "No LarpCity saves found automatically. Pick the LarpCity folder (the one with larp.exe or its data folder).": "Keine LarpCity-Spielstände automatisch gefunden. Wähle den LarpCity-Ordner mit larp.exe oder dem zugehörigen Ordner data aus.",
   "No settings match “{0}”.": "Keine Einstellung passt zu „{0}“.",
   "Search all settings…": "Alle Einstellungen durchsuchen…",
+  "Show advanced": "Erweiterte anzeigen",
   "No automatic fixes": "Keine automatischen Korrekturen",
   "No changes made.": "Keine Änderungen vorgenommen.",
   "No logs yet. Start the game or prepare shaders.": "Noch keine Protokolle. Starte das Spiel oder bereite die Shader vor.",

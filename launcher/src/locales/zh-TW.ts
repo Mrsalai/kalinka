@@ -658,6 +658,7 @@ export default {
   "No VISE installation detected.": "未偵測到 VISE。",
   "No settings match “{0}”.": "沒有符合「{0}」的設定。",
   "Search all settings…": "搜尋所有設定…",
+  "Show advanced": "顯示進階設定",
   "No automatic fixes": "沒有可自動修復的項目",
   "No changes made.": "未做任何變更。",
   "No logs yet. Start the game or prepare shaders.": "目前沒有記錄。請啟動遊戲或準備著色器。",

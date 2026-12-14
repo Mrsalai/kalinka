@@ -668,6 +668,7 @@ export default {
   "No VISE installation detected.": "VISE не обнаружен.",
   "No settings match “{0}”.": "Нет настроек по запросу «{0}».",
   "Search all settings…": "Поиск по всем настройкам…",
+  "Show advanced": "Показать расширенные",
   "No automatic fixes": "Нет автоматических исправлений",
   "No changes made.": "Изменений нет.",
   "No logs yet. Start the game or prepare shaders.": "Журнал пока пуст. Запустите игру или подготовьте шейдеры.",

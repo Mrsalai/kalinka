@@ -186,6 +186,7 @@ let autoScroll = true
 let search = ''
 let settingsTab: SettingsTab = 'graphics'
 let untestedOpen = false
+let searchAdvancedOpen = false
 let paletteOpen = false
 let tokensOpen = false
 let colorSaveTimer: number | undefined
@@ -2569,6 +2570,18 @@ function untestedCard(groups: string, count: number, open: boolean): string {
     </details>`
 }
 
+/** A search's hits on the Advanced tab, closed until asked for. */
+function searchAdvanced({ engine, overrides, untested }: { engine: string; overrides: string; untested: string }): string {
+  if (!engine && !overrides && !untested) return ''
+  return `
+    <details class="search-advanced" id="search-advanced"${searchAdvancedOpen ? ' open' : ''}>
+      <summary><span>${tx('Show advanced')}</span><span class="chevron">${icons.chevron}</span></summary>
+      ${advancedSection('DLSS and performance', engine)}
+      ${advancedSection('Overrides & Entitlements', overrides)}
+      ${untested ? `<div class="adv-section"><h3 class="adv-section-title">${tx('Experimental graphics')}</h3>${untested}</div>` : ''}
+    </details>`
+}
+
 /** Matching rows of every tab, under the tab's name. */
 function renderSearchResults(words: string[]): string {
   const appearance = searchMatches(words, 'Launcher', 'Appearance & Language', 'Launcher Language', 'Interface size', 'Color Theme', 'Palette Studio')
@@ -2602,14 +2615,13 @@ function renderSearchResults(words: string[]): string {
     (appearance ? renderAppearanceSection() : '') +
     advancedSection('Launcher', appRows) +
     advancedSection('Folders & Saves', paths) +
-    advancedSection('DLSS and performance', advanced.engine) +
-    advancedSection('Overrides & Entitlements', advanced.overrides) +
-    untestedCard(advanced.untested, advanced.untestedCount, true)
+    searchAdvanced(advanced)
   return found || `<div class="empty-state">${tx('No settings match “{0}”.', search.trim())}</div>`
 }
 
 function clearSearch(): void {
   search = ''
+  searchAdvancedOpen = false
   const input = el<HTMLInputElement>('setting-search')
   if (input) input.value = ''
 }
@@ -2623,12 +2635,6 @@ function renderSettings(): string {
           <input type="text" class="input" id="setting-search" value="${esc(search)}"
             placeholder="${tx('Search all settings…')}" autocomplete="off" spellcheck="false" aria-label="${tx('Search all settings…')}">
           <button type="button" class="search-clear" id="search-clear" data-action="clear-search" aria-label="${tx('Clear search')}"${search ? '' : ' hidden'}>${icons.close}</button>
-        </div>
-        <div class="settings-header-right">
-          <span class="sync-pill" id="settings-sync-pill" role="status"><span class="dot ok"></span><span>${esc(t('Auto-saved'))}</span></span>
-          <button type="button" class="link-btn quiet" id="reset-tab-btn" data-action="reset-tab">
-            ${icons.revert}<span>${esc(t('Reset tab'))}</span>
-          </button>
         </div>
       </div>
       <div class="tabs-row">
@@ -3109,6 +3115,8 @@ function renderPane(): void {
 
   canvas.classList.toggle('is-console', tab === 'Console')
   pane.setAttribute('aria-labelledby', 'tab-' + tab)
+  const actions = el('page-actions')
+  if (actions) actions.hidden = tab !== 'Settings'
 
   switch (tab) {
     case 'Play':
@@ -4699,6 +4707,8 @@ function wireEvents(): void {
       const target = event.target as HTMLElement
       if (target.id === 'palette-tokens-disclosure') {
         tokensOpen = (target as HTMLDetailsElement).open
+      } else if (target.id === 'search-advanced') {
+        searchAdvancedOpen = (target as HTMLDetailsElement).open
       } else if (target.id === 'advanced-disclosure') {
         untestedOpen = (target as HTMLDetailsElement).open
       } else if (target.id === 'kb-look-disclosure') {
@@ -4963,6 +4973,12 @@ function mountShell(): void {
               <header class="page-head">
                 <h1 class="page-title" id="topbar-title">${tx('Play')}</h1>
                 <p class="page-meta" id="topbar-meta"></p>
+                <div class="settings-header-right" id="page-actions" hidden>
+                  <button type="button" class="link-btn quiet" id="reset-tab-btn" data-action="reset-tab">
+                    ${icons.revert}<span>${esc(t('Reset tab'))}</span>
+                  </button>
+                  <span class="sync-pill" id="settings-sync-pill" role="status"><span class="dot ok"></span><span>${esc(t('Auto-saved'))}</span></span>
+                </div>
               </header>
               <div class="update-banner" id="update-banner" role="region" aria-label="${tx('VODKA update')}" hidden></div>
               <div class="notice" id="notice" role="status" hidden></div>

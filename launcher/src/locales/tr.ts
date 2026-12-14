@@ -563,6 +563,7 @@ export default {
   "No VISE installation detected.": "VISE kurulumu algılanmadı.",
   "No settings match “{0}”.": "“{0}” ile eşleşen ayar yok.",
   "Search all settings…": "Tüm ayarlarda ara…",
+  "Show advanced": "Gelişmiş ayarları göster",
   "No automatic fixes": "Otomatik düzeltme yok",
   "No changes made.": "Değişiklik yapılmadı.",
   "No logs yet. Start the game or prepare shaders.": "Henüz günlük yok. Oyunu başlatın veya gölgelendiricileri hazırlayın.",

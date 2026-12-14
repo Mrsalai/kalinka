@@ -563,6 +563,7 @@ export default {
   "No VISE installation detected.": "لم يُكتشف وجود VISE.",
   "No settings match “{0}”.": "لا توجد إعدادات تطابق «{0}».",
   "Search all settings…": "البحث في كل الإعدادات…",
+  "Show advanced": "إظهار الخيارات المتقدمة",
   "No automatic fixes": "لا توجد إصلاحات تلقائية",
   "No changes made.": "لم تُجرَ أي تغييرات.",
   "No logs yet. Start the game or prepare shaders.": "لا توجد سجلات بعد. شغّل اللعبة أو جهّز برامج التظليل.",

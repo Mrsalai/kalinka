@@ -647,6 +647,7 @@ export default {
   "No VISE installation detected.": "설치된 VISE를 찾을 수 없습니다.",
   "No settings match “{0}”.": "“{0}”와 일치하는 설정이 없습니다.",
   "Search all settings…": "모든 설정 검색…",
+  "Show advanced": "고급 설정 표시",
   "No automatic fixes": "자동으로 수정할 항목 없음",
   "No changes made.": "변경 사항이 없습니다.",
   "No logs yet. Start the game or prepare shaders.": "아직 로그가 없습니다. 게임을 시작하거나 셰이더를 준비하세요.",
