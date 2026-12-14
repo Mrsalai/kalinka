@@ -121,6 +121,8 @@ struct ControllerSettings {
     gyro_invert_y: bool,
     left_trackpad_mode: String,
     right_trackpad_mode: String,
+    right_trackpad_sensitivity: f32,
+    haptics_enabled: bool,
 }
 
 impl Default for ControllerSettings {
@@ -145,7 +147,9 @@ impl Default for ControllerSettings {
             gyro_invert_x: false,
             gyro_invert_y: false,
             left_trackpad_mode: "stick".into(),
-            right_trackpad_mode: "stick".into(),
+            right_trackpad_mode: "camera".into(),
+            right_trackpad_sensitivity: 1.5,
+            haptics_enabled: true,
         }
     }
 }
@@ -205,9 +209,15 @@ impl ControllerSettings {
                     _ => {}
                 },
                 "trackpads" => match key.to_ascii_lowercase().as_str() {
-                    "left" if matches!(value, "stick" | "off") => settings.left_trackpad_mode = value.to_owned(),
-                    "right" if matches!(value, "stick" | "off") => settings.right_trackpad_mode = value.to_owned(),
+                    "left" if matches!(value, "stick" | "dpad" | "off") => settings.left_trackpad_mode = value.to_owned(),
+                    "right" if matches!(value, "camera" | "off") => settings.right_trackpad_mode = value.to_owned(),
+                    "right_sensitivity" => if let Ok(value) = value.parse::<f32>() {
+                        if value.is_finite() && (0.1..=10.0).contains(&value) { settings.right_trackpad_sensitivity = value; }
+                    },
                     _ => {}
+                },
+                "haptics" if key.eq_ignore_ascii_case("enabled") => {
+                    if let Some(value) = parse_bool(value) { settings.haptics_enabled = value; }
                 },
                 _ => {}
             }
@@ -866,13 +876,22 @@ impl Raw {
                 (x * scale, y * scale)
             }
         };
+        let mut buttons = self.buttons;
         let (left_x, left_y) = if settings.left_trackpad_mode == "stick" && self.trackpads[0][2] > 0.05 {
             pad_stick(self.trackpads[0])
         } else {
+            if settings.left_trackpad_mode == "dpad" && self.trackpads[0][2] > 0.05 {
+                let x = (self.trackpads[0][0] - 0.5) * 2.0;
+                let y = (0.5 - self.trackpads[0][1]) * 2.0;
+                if x.abs() > 0.28 { buttons |= if x < 0.0 { LEFT } else { RIGHT }; }
+                if y.abs() > 0.28 { buttons |= if y < 0.0 { DOWN } else { UP }; }
+            }
             (stick(left_x), stick(-left_y))
         };
-        let (right_x, right_y) = if settings.right_trackpad_mode == "stick" && self.trackpads[1][2] > 0.05 {
-            pad_stick(self.trackpads[1])
+        let (right_x, right_y) = if settings.right_trackpad_mode == "camera" && self.trackpads[1][2] > 0.05 {
+            let (x, y) = pad_stick(self.trackpads[1]);
+            ((x * settings.right_trackpad_sensitivity).clamp(-1.0, 1.0),
+             (y * settings.right_trackpad_sensitivity).clamp(-1.0, 1.0))
         } else if gyro_camera_enabled(settings)
             && (!self.capsense_supported || self.capsense[2] || self.capsense[3])
         {
@@ -886,7 +905,7 @@ impl Raw {
             (stick(right_x), stick(-right_y))
         };
         PadState {
-            buttons: self.buttons,
+            buttons,
             left_trigger: trigger(left_trigger),
             right_trigger: trigger(right_trigger),
             left_x,
@@ -1083,7 +1102,7 @@ impl Thread<'_> {
                 self.trackpad_pressed[slot] = [false; 2];
                 continue;
             };
-            if !pad.raw.steam_controller {
+            if !pad.raw.steam_controller || !controller_settings().haptics_enabled {
                 self.trackpad_pressed[slot] = [false; 2];
                 continue;
             }
