@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Report presenter lock waits, command submission and swap chain calls separately in frame generation hitch diagnostics.
+
 ## 0.7.1 - Particle fix, Linux launcher, shader preparation and stability
 
 ### Startup, streaming and audio
