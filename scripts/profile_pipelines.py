@@ -108,7 +108,7 @@ def annotate(rows, cache, dxc, replacements=None):
             with path.open("rb") as stream:
                 head = stream.read(32)
                 digest = head[16:32].hex()
-                if digest not in wanted or head[:4] != b"VSH2" or head[12:16] != b"DXBC":
+                if digest not in wanted or head[:4] != b"VSH5" or head[12:16] != b"DXBC":
                     continue
                 size = struct.unpack_from("<I", head, 8)[0]
                 if not 20 <= size <= path.stat().st_size - 44:

@@ -1,4 +1,4 @@
-"""Compare complete VSH2 output multisets from two isolated preparation runs."""
+"""Compare complete VSH5 output multisets from two isolated preparation runs."""
 
 import argparse
 from collections import Counter
@@ -11,11 +11,11 @@ from struct import unpack_from
 
 def fingerprint(path: Path) -> tuple[int, int, bytes, bytes]:
     data = path.read_bytes()
-    if len(data) < 44 or not data.startswith(b"VSH2"):
-        raise ValueError(f"Expected a VSH2 entry in {path}")
+    if len(data) < 44 or not data.startswith(b"VSH5"):
+        raise ValueError(f"Expected a VSH5 entry in {path}")
     stage, size = unpack_from("<II", data, 4)
     if stage >= 8 or 12 + size > len(data) - 32 or data[12:16] != b"DXBC":
-        raise ValueError(f"Invalid VSH2 stage or DXIL length in {path}")
+        raise ValueError(f"Invalid VSH5 stage or DXIL length in {path}")
     # The last 32 bytes authenticate both the body and a build-dependent key.
     # Compare everything before them, including stage, DXIL and binding metadata.
     return stage, size, sha256(data[:-32]).digest(), sha256(data[12 + size:-32]).digest()
@@ -37,7 +37,7 @@ def compute_diff(before: Counter, after: Counter) -> int:
         graphics, bindings, programs = Counter(), Counter(), Counter()
         total = 0
         for (stage, size, body, metadata), count in entries.items():
-            if stage == 7:  # HwStage::Cs in the VSH2 stage table
+            if stage == 7:  # HwStage::Cs in the VSH5 stage table
                 bindings[metadata] += count
                 programs[body] += count
                 total += count * size

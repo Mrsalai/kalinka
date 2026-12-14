@@ -970,6 +970,7 @@ fn pipeline_inner(
     #[cfg(feature = "diagnostics")]
     super::profile::pipeline(name, KINDS[kind], "make", elapsed);
     MADE.fetch_add(1, Relaxed);
+    crate::drivercache::uncached_pipeline_created();
     publish(&pso);
     crate::host::trail(|| {
         format!(
