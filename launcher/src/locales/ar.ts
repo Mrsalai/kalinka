@@ -586,6 +586,7 @@ export default {
   "Always": "دائمًا",
   "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.": "ينبّهك وضع «تلقائي» فقط عند انخفاض معدل الإطارات بسبب ذاكرة الفيديو أو ذاكرة النظام أو تجميع المظللات. اضغط F11 لإخفاء التنبيه. يعرض وضع «دائمًا» أعلى الشاشة ما يحدّ من معدل الإطارات. يوقف وضع «معطّل» التنبيهات.",
   "Performance overlay type": "نوع عرض مؤشرات الأداء",
+  "Type of the F9 performance overlay: simple keeps the frame rate and 1% low; full adds the graph, GPU, CPU and memory rows.": "نوع عرض الأداء F9: البسيط يبقي معدل الإطارات وأدنى 1%، والكامل يضيف الرسم البياني وGPU وCPU والذاكرة.",
   "Simple": "بسيط",
   "PlayStation input": "إدخال PlayStation",
   "Native input": "مباشر",

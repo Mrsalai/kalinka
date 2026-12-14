@@ -552,6 +552,7 @@ export default {
   "Always": "Immer",
   "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.": "„Auto“ warnt nur, wenn VRAM, Arbeitsspeicher oder die Shader-Kompilierung die FPS senken. Mit F11 blendest du die Warnung aus. „Immer“ zeigt oben an, was die FPS begrenzt. „Aus“ deaktiviert die Warnungen.",
   "Performance overlay type": "Art der Leistungsanzeige",
+  "Type of the F9 performance overlay: simple keeps the frame rate and 1% low; full adds the graph, GPU, CPU and memory rows.": "Art der F9-Leistungsanzeige: Einfach zeigt Bildrate und 1-%-Low; Voll ergänzt Diagramm, GPU-, CPU- und Speicherzeilen.",
   "Simple": "Einfach",
   "Plugins": "Plugins",
   "Processed": "Verarbeitet",

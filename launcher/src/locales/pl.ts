@@ -552,6 +552,7 @@ export default {
   "Always": "Zawsze",
   "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.": "Tryb „Auto” ostrzega tylko wtedy, gdy liczba FPS spada z powodu pamięci VRAM, pamięci RAM lub kompilacji shaderów. Klawisz F11 ukrywa alert. Tryb „Zawsze” pokazuje u góry ekranu, co ogranicza liczbę FPS. „Wył.” wyłącza alerty.",
   "Performance overlay type": "Typ nakładki wydajności",
+  "Type of the F9 performance overlay: simple keeps the frame rate and 1% low; full adds the graph, GPU, CPU and memory rows.": "Typ nakładki F9: Prosta zostawia FPS i 1% low; Pełna dodaje wykres, GPU, CPU i pamięć.",
   "Simple": "Prosta",
   "Plugins": "Wtyczki",
   "Processed": "Przetworzono",

@@ -632,6 +632,7 @@ export default {
   "Always": "Всегда",
   "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.": "В режиме «Авто» предупреждение появляется, только если FPS падает из-за видеопамяти, оперативной памяти или компиляции шейдеров. Нажмите F11, чтобы скрыть его. В режиме «Всегда» вверху экрана показано, что ограничивает FPS. «Выкл» отключает предупреждения.",
   "Performance overlay type": "Тип панели производительности",
+  "Type of the F9 performance overlay: simple keeps the frame rate and 1% low; full adds the graph, GPU, CPU and memory rows.": "Тип панели F9: Простая оставляет FPS и 1% низких; Полная добавляет график, ГП, ЦП и память.",
   "Simple": "Простая",
   "PlayStation input": "Ввод с контроллера PlayStation",
   "Native input": "Прямой",
