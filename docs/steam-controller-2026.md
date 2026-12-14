@@ -5,7 +5,7 @@ not use Steamworks, Steam Input, or a running Steam client.
 
 ## Requirements and connection
 
-- Use an SDL3 runtime with the Steam Triton HIDAPI driver (SDL 3.4.10 or newer).
+- Use the launcher-installed SDL3 3.4.22 x64 runtime. The Steam Triton HIDAPI driver was added in SDL 3.4.10; VODKA pins the official 3.4.22 x64 release and verifies both the archive and extracted files by SHA-256.
 - USB-C and the Steam Controller Puck are handled by SDL's HIDAPI driver.
 - Bluetooth support is enabled by the `SDL_JOYSTICK_HIDAPI_STEAM=1` hint set
   by VODKA before SDL initialization.
@@ -32,11 +32,15 @@ not use Steamworks, Steam Input, or a running Steam client.
 
 - The game's ordinary low/high-frequency rumble is sent to the two grip LRAs
   through SDL's gamepad rumble API.
-- A pressure click on either trackpad sends a short, side-specific Triton
-  haptic pulse through SDL's gamepad effect API. This is separate from grip
-  rumble and does not require Steam Input.
-- This is pulse-level control, not arbitrary waveform/PCM streaming or a full
-  tactile-effects authoring API.
+- A pressure transition on either trackpad sends a short, side-specific Triton
+  HID output report (report ID 0x81). VODKA obtains the HID path from SDL, opens
+  a second Windows HID handle with read/write sharing, and writes the padded
+  output report directly. This avoids the short-output-report limitation in
+  the stable SDL 3.4.x Steam Triton effect handler; it does not replace SDL's
+  discovery, input, or grip-rumble path.
+- Trackpad haptics are pulse-level control, not arbitrary waveform/PCM
+  streaming or a full tactile-effects authoring API. No Steam Input or
+  Steamworks dependency is required.
 
 ## Configuration
 
@@ -76,5 +80,7 @@ launcher’s verified SDL runtime installer to download the official 64-bit SDL3
 archive, verify the extracted `SDL3.dll` and license file by SHA-256, and install them beside
 `vodka.exe`. This is the location searched automatically by VODKA; no
 environment variable or manual DLL copy is needed. Restart VODKA after
-installation so SDL3 can be loaded. The package currently tracks SDL 3.4.20,
-which is newer than the 3.4.10 minimum for Steam Triton support.
+installation so SDL3 can be loaded. The launcher and the command-line runtime
+installer both track the official SDL 3.4.22 Windows x64 archive. They pin the
+archive SHA-256 and separately verify the SDL3.dll and license file before
+installing them beside vodka.exe.
