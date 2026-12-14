@@ -2952,6 +2952,27 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
   stroke: #72808d;
   stroke-width: 3;
 }
+.steam-stick-cap {
+  fill: #65717d;
+  stroke: #9aa5af;
+  stroke-width: 1.5;
+}
+.steam-center-button {
+  fill: #111820;
+  stroke: #7d8995;
+  stroke-width: 1.5;
+}
+.steam-trigger-detail {
+  fill: none;
+  stroke: #111820;
+  stroke-width: 12;
+  stroke-linecap: round;
+}
+.steam-analog-label {
+  fill: #c6d0d9;
+  font: 700 9px var(--font-mono);
+  text-anchor: middle;
+}
 .steam-dpad-base {
   fill: #111820;
   stroke: #75808a;
