@@ -169,24 +169,24 @@ type SteamControlMeta = {
   radius?: number
 }
 const STEAM_FRONT_CONTROLS: SteamControlMeta[] = [
-  { id: 'left_bumper', label: 'LB', x: 178, y: 102, radius: 22 },
-  { id: 'right_bumper', label: 'RB', x: 502, y: 102, radius: 22 },
-  { id: 'left_trackpad_click', label: 'LEFT PAD', x: 252, y: 198, radius: 59 },
-  { id: 'right_trackpad_click', label: 'RIGHT PAD', x: 428, y: 198, radius: 59 },
-  { id: 'left_stick_click', label: 'LS', x: 338, y: 302, radius: 23 },
-  { id: 'right_stick_click', label: 'RS', x: 342, y: 362, radius: 15 },
-  { id: 'dpad_up', label: '↑', x: 132, y: 220, radius: 15 },
-  { id: 'dpad_down', label: '↓', x: 132, y: 256, radius: 15 },
-  { id: 'dpad_left', label: '←', x: 114, y: 238, radius: 15 },
-  { id: 'dpad_right', label: '→', x: 150, y: 238, radius: 15 },
-  { id: 'a', label: 'A', x: 557, y: 252, radius: 18 },
-  { id: 'b', label: 'B', x: 584, y: 225, radius: 18 },
-  { id: 'x', label: 'X', x: 530, y: 225, radius: 18 },
-  { id: 'y', label: 'Y', x: 557, y: 198, radius: 18 },
-  { id: 'back', label: 'VIEW', x: 313, y: 188, radius: 12 },
-  { id: 'guide', label: 'STEAM', x: 340, y: 188, radius: 12 },
-  { id: 'start', label: 'START', x: 367, y: 188, radius: 12 },
-  { id: 'qam', label: 'QAM', x: 340, y: 223, radius: 10 },
+  { id: 'left_bumper', label: 'LB', x: 178, y: 111, radius: 22 },
+  { id: 'right_bumper', label: 'RB', x: 502, y: 111, radius: 22 },
+  { id: 'left_trackpad_click', label: 'LEFT PAD', x: 250, y: 294, radius: 43 },
+  { id: 'right_trackpad_click', label: 'RIGHT PAD', x: 430, y: 294, radius: 43 },
+  { id: 'left_stick_click', label: 'LS', x: 250, y: 198, radius: 29 },
+  { id: 'right_stick_click', label: 'RS', x: 430, y: 198, radius: 29 },
+  { id: 'dpad_up', label: '↑', x: 132, y: 216, radius: 15 },
+  { id: 'dpad_down', label: '↓', x: 132, y: 252, radius: 15 },
+  { id: 'dpad_left', label: '←', x: 114, y: 234, radius: 15 },
+  { id: 'dpad_right', label: '→', x: 150, y: 234, radius: 15 },
+  { id: 'a', label: 'A', x: 557, y: 250, radius: 18 },
+  { id: 'b', label: 'B', x: 584, y: 223, radius: 18 },
+  { id: 'x', label: 'X', x: 530, y: 223, radius: 18 },
+  { id: 'y', label: 'Y', x: 557, y: 196, radius: 18 },
+  { id: 'back', label: 'VIEW', x: 294, y: 139, radius: 12 },
+  { id: 'guide', label: 'STEAM', x: 340, y: 203, radius: 16 },
+  { id: 'start', label: 'START', x: 386, y: 139, radius: 12 },
+  { id: 'qam', label: 'QAM', x: 340, y: 335, radius: 12 },
 ]
 const STEAM_BACK_CONTROLS: SteamControlMeta[] = [
   { id: 'left_paddle_1', label: 'L1', x: 188, y: 152, radius: 27 },
@@ -2514,17 +2514,22 @@ function renderSteamControllerSvg(): string {
     </g>`
   }).join('')
   const shell = steamControllerSide === 'front'
-    ? `<path class="steam-shell-shape" d="M92 124 C105 72 147 61 203 71 L279 91 Q340 69 401 91 L477 71 C533 61 575 72 588 124 L621 274 C635 333 597 365 551 352 L479 330 Q410 310 340 333 Q270 310 201 330 L129 352 C83 365 45 333 59 274 Z"></path>
-       <circle class="steam-pad-well" cx="252" cy="198" r="72"></circle>
-       <circle class="steam-pad-well" cx="428" cy="198" r="72"></circle>
-       <circle class="steam-stick-well" cx="338" cy="302" r="30"></circle>
-       <circle class="steam-stick-well" cx="342" cy="362" r="20"></circle>
-       <path class="steam-dpad-base" d="M132 202 L150 220 L168 238 L150 256 L132 274 L114 256 L96 238 L114 220 Z"></path>
-       <path class="steam-face-detail" d="M543 174 Q584 153 604 191 M543 278 Q584 300 604 264"></path>`
-    : `<path class="steam-shell-shape" d="M92 124 C105 72 147 61 203 71 L279 91 Q340 69 401 91 L477 71 C533 61 575 72 588 124 L621 274 C635 333 597 365 551 352 L479 330 Q410 310 340 333 Q270 310 201 330 L129 352 C83 365 45 333 59 274 Z"></path>
+    ? `<path class="steam-shell-shape" d="M86 118 C99 65 145 48 205 66 L278 88 Q340 66 402 88 L475 66 C535 48 581 65 594 118 L626 284 C638 344 600 382 548 365 L478 342 Q410 322 340 345 Q270 322 202 342 L132 365 C80 382 42 344 54 284 Z"></path>
+       <path class="steam-trigger-detail" d="M143 78 Q178 53 214 75 M466 75 Q502 53 537 78"></path>
+       <rect class="steam-pad-well" x="211" y="253" width="78" height="82" rx="18"></rect>
+       <rect class="steam-pad-well" x="391" y="253" width="78" height="82" rx="18"></rect>
+       <circle class="steam-stick-well" cx="250" cy="198" r="34"></circle><circle class="steam-stick-cap" cx="250" cy="198" r="25"></circle>
+       <circle class="steam-stick-well" cx="430" cy="198" r="34"></circle><circle class="steam-stick-cap" cx="430" cy="198" r="25"></circle>
+       <path class="steam-dpad-base" d="M132 198 L150 216 L168 234 L150 252 L132 270 L114 252 L96 234 L114 216 Z"></path>
+       <path class="steam-face-detail" d="M543 174 Q584 153 604 191 M543 278 Q584 300 604 264"></path>
+       <rect class="steam-center-button" x="323" y="186" width="34" height="34" rx="17"></rect>
+       <rect class="steam-center-button" x="278" y="127" width="32" height="22" rx="8"></rect><rect class="steam-center-button" x="370" y="127" width="32" height="22" rx="8"></rect>
+       <rect class="steam-center-button" x="326" y="320" width="28" height="22" rx="8"></rect>
+       <text class="steam-analog-label" x="178" y="82">LT</text><text class="steam-analog-label" x="502" y="82">RT</text>`
+    : `<path class="steam-shell-shape" d="M86 118 C99 65 145 48 205 66 L278 88 Q340 66 402 88 L475 66 C535 48 581 65 594 118 L626 284 C638 344 600 382 548 365 L478 342 Q410 322 340 345 Q270 322 202 342 L132 365 C80 382 42 344 54 284 Z"></path>
        <path class="steam-back-spine" d="M250 104 Q340 72 430 104 L466 293 Q340 344 214 293 Z"></path>
-       <path class="steam-grip-line" d="M135 156 Q98 210 137 298 M545 156 Q582 210 543 298"></path>`
-  return `<svg class="steam-controller-svg" viewBox="0 0 680 410" role="group" aria-label="${tx(steamControllerSide === 'front' ? 'Steam Controller front' : 'Steam Controller rear')}">
+       <path class="steam-grip-line" d="M135 156 Q98 210 137 298 M545 156 Q582 210 543 298"></path>`;
+  return `<svg class="steam-controller-svg" viewBox="0 0 680 430" role="group" aria-label="${tx(steamControllerSide === 'front' ? 'Steam Controller front' : 'Steam Controller rear')}">
     <defs>
       <linearGradient id="steam-body-gradient" x1="0" x2="0.9" y1="0" y2="1">
         <stop offset="0" stop-color="var(--steam-body-top)"></stop>
