@@ -42,8 +42,8 @@ not use Steamworks, Steam Input, or a running Steam client.
 
 Set these variables before starting VODKA:
 
-- `LARP_STEAM_GYRO=1` enables gyro-to-camera mapping.
-- `LARP_STEAM_GYRO_SENSITIVITY=1.5` sets its multiplier (accepted range greater than 0 and up to 20).
+- Gyro-to-camera mapping is enabled by default when the controller exposes an SDL gyro sensor. Set `LARP_STEAM_GYRO=0` to disable it; `1`, `on`, `true` or `yes` explicitly enable it.
+- Gyro sensitivity defaults to `1.5`. `LARP_STEAM_GYRO_SENSITIVITY` can override the multiplier (accepted range greater than 0 and up to 20).
 
 Trackpads take precedence over the corresponding physical stick while touched.
 The right trackpad takes precedence over gyro camera input.
