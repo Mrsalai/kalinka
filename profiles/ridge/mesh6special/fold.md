@@ -1,0 +1,9 @@
+# Ridge 6 single-header Mesh on NVIDIA
+
+LARP_RIDGE_MESH32=1 selects the five embedded *32.dxil programs after the existing single-header, VIS, CBV and material checks. Set it to 0 before starting the launcher to retain the 128-thread implementations. No global shader replacements are required.
+
+The group reads its invariant header before the first use of the lane index. It exports the original exact counts once. Each iteration processes logical index 32 * pass + lane, guarded independently by vertex and triangle counts. The bounds are 1 through 128 inclusive. A wave vote still compares the number of proven clipped vertices to the full vertex count. Larger meshes never use a partial vote. The saved work comes from reducing repeated header calculations. There is no cross-wave barrier.
+
+Run node profiles/ridge/mesh6special/fold.cjs with RIDGE_MESH_WORK set to an existing scratch directory and DXC and DXIL_ASSEMBLER pointing to the SDK compiler and the project's dxil.exe. The script reassembles each shader, checks the validator output and verifies the embedded files byte for byte. It also emits instrumented GPU readback variants and experimental variants for comparison. Only the combined 32-thread loop is installed. Keep the original material predicates. The additional terrain material variants are benchmark-only.
+
+Synthetic mixed dispatches on RTX 5070 used 192 indirect calls per sample with 0 to 31 groups, 96 triangles and 16, 32, 48, 64, 96, 112 or 128 vertices. After 18 warmup rounds, trim nine fastest and nine slowest results from 72 samples per size. Sum the seven trimmed means for each implementation before comparing. The time reductions were 22.0% and 22.5% for df4b VIS and CBV+VIS, and 29.9%, 31.4% and 19.3% for a6a6 VIS, CBV+VIS and its zero-material specialization. These tests use synthetic buffers and a 1x1 viewport. They do not measure gameplay FPS.

@@ -362,7 +362,7 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
         list.flush_pending_barriers();
-        marked(&list.list, &list.zones, key, scope, name());
+                marked(&list.list, &list.zones, key, scope, name(), sample);
     }
 }
 
@@ -1018,6 +1018,26 @@ pub(crate) fn report() {
         // and before the top-40 cutoff. Keep layer operations individually.
         let mut work = std::collections::BTreeMap::<&str, (u64, u64)>::new();
         for (name, s) in &sums {
+            let key = if name.starts_with(DRAWS) || name == "draws" {
+                "draws"
+            } else if name.starts_with("layer:") {
+                name.as_str()
+            } else if name.starts_with("compute ") || name.contains("[compute ") {
+                if name.starts_with("Gather_Classified_") {
+                    "classified gather"
+                } else if name.starts_with("GatherRaymarched") {
+                    "raymarched gather"
+                } else if name.starts_with("FinalGather_") {
+                    "final gather"
+                } else {
+                    "other compute"
+                }
+            } else {
+                "other"
+            };
+            let entry = work.entry(key).or_default();
+            entry.0 += s.ticks;
+            entry.1 += s.stretches;
             #[cfg(feature = "replay")]
             if matches!(name.as_str(), "aa-A" | "aa-B" | "ab-A" | "ab-B") {
                 tracing::info!(arm = name.as_str(), queue, hz, ticks = s.ticks, samples = s.stretches, "live RCAS dispatch timing");

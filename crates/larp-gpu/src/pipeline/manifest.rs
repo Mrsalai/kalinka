@@ -51,7 +51,7 @@ const KEEP_MANIFESTS: usize = 8;
 const MAGIC: &[u8; 8] = b"VICMAN02";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
-const VERSION: &[u8] = b"warm-manifest-v2";
+const VERSION: &[u8] = b"warm-manifest-v2-ridge6";
 const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
@@ -115,7 +115,15 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_QUAD_PREWARM",
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
+    "LARP_PIPELINE_HOLD",
     "LARP_PIPELINE_HOLD_PRIORITY",
+    "LARP_REFUSAL_PARK",
+    "LARP_PSO_EVICT_SECS",
+    "LARP_MAX_LIVE_PSOS",
+    "LARP_WAIT_PIPELINES",
+    "LARP_CARD_COPIES_MB",
+    "LARP_WINDOW_MAPPED_MB",
+    "LARP_ALIAS_SHARE",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",

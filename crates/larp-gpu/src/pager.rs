@@ -146,14 +146,24 @@ static RESERVED: AtomicUsize = AtomicUsize::new(0);
 /// never a prebuilt structure's title address, nor an address the title would rebase as one
 /// of its windows'.
 pub(crate) fn meets_window(at: u64, len: u64) -> bool {
-    let (base, size) = (ARENA[0].load(Relaxed) as u64, RESERVED.load(Relaxed) as u64);
-    size != 0 && at < base + size && base < at.saturating_add(len.max(1))
+    // Acquire pairs with the Release stores in `open` and `clear_arena` so `ARENA[0]` is visible.
+    let size = RESERVED.load(Ordering::Acquire) as u64;
+    let base = ARENA[0].load(Relaxed) as u64;
+    let Some(end) = base.checked_add(size) else {
+        return false;
+    };
+    size != 0 && at < end && base < at.saturating_add(len.max(1))
 }
 
 /// Whether `[at, at + len)` lies in the arena (none before [`open`]).
 pub(crate) fn in_arena(at: usize, len: usize) -> bool {
-    let (base, size) = (ARENA[0].load(Relaxed), ARENA[1].load(Relaxed));
-    size != 0 && at >= base && at.checked_add(len).is_some_and(|end| end <= base + size)
+    // Acquire pairs with the Release stores in `open` and `clear_arena` so `ARENA[0]` is visible.
+    let size = ARENA[1].load(Ordering::Acquire);
+    let base = ARENA[0].load(Relaxed);
+    let Some(end) = base.checked_add(size) else {
+        return false;
+    };
+    size != 0 && at >= base && at.checked_add(len).is_some_and(|range_end| range_end <= end)
 }
 
 /// The front end replaced the pager's entry points; `title` is where the
@@ -284,10 +294,21 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
 /// The arena `[base, base + len)` was reserved (in place of
 /// `xmem_pager_init`): hand-outs come from it from now on.
 pub fn open(base: usize, len: usize) {
-    let pages = (len / PAGE) as u32;
-    RESERVED.store(len, Relaxed);
+    let Some(pages) = base.checked_add(len).and_then(|_| arena_pages(len)) else {
+        tracing::error!(
+            base = format_args!("{base:#x}"),
+            len = format_args!("{len:#x}"),
+            "streamed memory: the pager arena is empty, exceeds the address space, or exceeds the page limit; it stays closed"
+        );
+        clear_arena();
+        return;
+    };
+    let arena_len = (pages as usize).saturating_mul(PAGE);
+    // Publish `ARENA[0]` before the lengths so Acquire readers of `ARENA[1]` or
+    // `RESERVED` see the matching base.
     ARENA[0].store(base, Relaxed);
-    ARENA[1].store(pages as usize * PAGE, Relaxed);
+    ARENA[1].store(arena_len, Ordering::Release);
+    RESERVED.store(len, Ordering::Release);
     *state() = Some(State::new(base, pages));
     lower_categories();
     elastic_arm(pages as u64 * PAGE as u64);
@@ -304,6 +325,7 @@ pub fn open(base: usize, len: usize) {
 /// The arena of `len` bytes could not be reserved: the pager's windows
 /// stay unset (said).
 pub fn not_reserved(len: usize) {
+    clear_arena();
     tracing::error!(
         len = format_args!("{len:#x}"),
         "streamed memory: the arena could not be reserved; the pager's windows stay unset"
@@ -469,6 +491,7 @@ impl Buddy {
     }
 
     fn give(&mut self, mut at: u32, mut order: usize) {
+        if order > MAX_ORDER { return; }
         while order < MAX_ORDER {
             let buddy = at ^ (1 << order);
             if !self.free[order].remove(&buddy) {
@@ -705,7 +728,7 @@ impl State {
     /// The arena page of `address`, if it lies in the arena.
     fn page_of(&self, address: usize) -> Option<u32> {
         let off = address.checked_sub(self.base)?;
-        let page = (off / PAGE) as u32;
+        let page = u32::try_from(off / PAGE).ok()?;
         (page < self.pages).then_some(page)
     }
 
@@ -809,6 +832,11 @@ impl State {
     /// the chunk are committed and charged.
     fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
         let order = order_for(bytes);
+        if bytes == 0 || order > MAX_ORDER {
+            add(REFUSED_ROOM, 1);
+            refused_any();
+            return None;
+        }
         self.settle();
         let Some(page) = self.buddy.take(order) else {
             add(REFUSED_ROOM, 1);
@@ -1199,8 +1227,19 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
         return;
     }
     let epoch = kind.epoch();
+    if !note_refusal(kind, epoch) {
+        return;
+    }
+    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
+}
+
+fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
+    backoff_refusal_with_hook(kind, backoff, || {});
+}
+
+fn note_refusal(kind: RefusalKind, epoch: u64) -> bool {
     let idx = kind.spin_index();
-    let should_wait = REFUSAL_SPIN.with(|cell| {
+    let past_threshold = REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
         let spin = &mut spins[idx];
         if spin.streak == 0 || spin.epoch != epoch {
@@ -1213,18 +1252,26 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
         }
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    if !should_wait {
-        return;
-    }
-    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
+    past_threshold
 }
 
-fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
-    backoff_refusal_with_hook(kind, backoff, || {});
+/// Set LARP_REFUSAL_PARK=1 to restore the timed wait on hosts sensitive to CPU use.
+fn refusal_park() -> bool {
+    static PARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PARK.get_or_init(|| {
+        std::env::var("LARP_REFUSAL_PARK").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
 }
 
+/// After both locks are released, yield instead of sleeping for a timer tick.
 fn backoff_refusal(kind: RefusalKind) {
-    backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    if refusal_park() {
+        backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    } else if note_refusal(kind, kind.epoch()) {
+        std::thread::yield_now();
+    }
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
@@ -1450,7 +1497,11 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlo
             return FreedSlots::default();
         }
         if kept & 0xF != 0 {
-            return st.unslot(t, at + (usize::from(kept) << 12), 16 - u32::from(kept & 0xF), "a trim");
+            let Some(trim_at) = at.checked_add(usize::from(kept) << 12) else {
+                breach(format_args!("a trim address overflows; the kept slots are not changed"));
+                return FreedSlots::default();
+            };
+            return st.unslot(t, trim_at, 16 - u32::from(kept & 0xF), "a trim");
         }
         return FreedSlots::default();
     }
@@ -1466,7 +1517,11 @@ fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) -> FreedSlo
     }
     let n = slots_for(size);
     if u32::from(kept) < n {
-        return st.unslot(t, at + (usize::from(kept) << 12), n - u32::from(kept), "a trim of a small chunk");
+        let Some(trim_at) = at.checked_add(usize::from(kept) << 12) else {
+            breach(format_args!("a small-trim address overflows; its kept slots are not changed"));
+            return FreedSlots::default();
+        };
+        return st.unslot(t, trim_at, n - u32::from(kept), "a trim of a small chunk");
     }
     FreedSlots::default()
 }
@@ -2482,4 +2537,17 @@ mod tests {
         assert_all_waiters_zero();
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
     }
+}
+
+fn arena_pages(len: usize) -> Option<u32> {
+    let pages = u32::try_from(len / PAGE).ok()?;
+    (pages > 0).then_some(pages)
+}
+
+fn clear_arena() {
+    // Release pairs with Acquire loads of `RESERVED` and `ARENA[1]` in window/arena queries.
+    RESERVED.store(0, Ordering::Release);
+    ARENA[1].store(0, Ordering::Release);
+    ARENA[0].store(0, Relaxed);
+    *state() = None;
 }

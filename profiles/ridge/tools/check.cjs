@@ -40,8 +40,14 @@ function verify(script, gpu) {
 
 fs.mkdirSync(out,{recursive:true})
 cpp('dxil')
+verify('pixel4')
 verify('dual')
 verify('mesh','mesh')
+verify('mesh4')
+verify('mesh5')
+verify('mesh6')
+verify('compute4')
+verify('compute5')
 verify('../compute2/generate','compute')
 
 // Reuse read_late from the production code with a mock reader and a real condition variable.

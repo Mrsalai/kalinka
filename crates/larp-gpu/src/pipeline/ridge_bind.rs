@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 
 pub(crate) struct CompactPlan {
+    /// Only armed after the alternate PSO has actually been created.
+    pub(crate) alt_cbv: Option<super::CbvPlan>,
     pub(crate) param: u32,
     /// Each word indexes this dense list, not the guest root slot.
     pub(crate) slots: Vec<u8>,
@@ -108,8 +110,8 @@ fn parse(line: &'static str) -> Option<Layout> {
     let stage = cols.next()?;
     let zero = cols.next()?.parse().ok()?;
     let offset: usize = cols.next()?.parse().ok()?;
-    let cs2 = variant.group == "compute2" && stage == "compute";
-    let unpack = cs2 || (stage == "mesh" && matches!(variant.group, "geometry" | "geometry2"));
+    let cs2 = matches!(variant.group, "compute2" | "compute3" | "compute5") && stage == "compute";
+    let unpack = cs2 || (stage == "mesh" && matches!(variant.group, "geometry" | "geometry2" | "geometry3" | "geometry4" | "geometry6"));
     if offset > 64 {
         return None;
     }
@@ -210,7 +212,7 @@ fn allowed(stage: &str, id: &str) -> bool {
     if !dispatch()
         && !registry()
             .get(id)
-            .is_some_and(|l| l.variant.group == "bind")
+            .is_some_and(|l| matches!(l.variant.group, "bind" | "geometry5"))
     {
         return false;
     }
@@ -293,6 +295,7 @@ fn resolve(
     }
     Some((
         CompactPlan {
+            alt_cbv: None,
             param,
             slots,
             words,
@@ -306,6 +309,8 @@ fn resolve(
             .clone(),
     ))
 }
+#[path = "ridge_cbv6.rs"]
+pub(super) mod cbv6;
 fn append(params: &mut Vec<D3D12_ROOT_PARAMETER1>, vis: D3D12_SHADER_VISIBILITY) {
     params.push(D3D12_ROOT_PARAMETER1 {
         ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
@@ -473,10 +478,14 @@ mod tests {
     }
     #[test]
     fn ridge_dispatch_whitelist_contracts() {
+        let mesh = &registry()["a6a6702e5c2a8ba9"];
+        assert_eq!(mesh.stage, "mesh");
+        assert_eq!(mesh.dwords, 36);
+        assert!(mesh.words.iter().all(|w| w.2 == b'r'));
         let mut cs = 0;
         for v in VARIANTS {
             let l = &registry()[v.id];
-            if matches!(v.group, "compute" | "compute2") {
+            if matches!(v.group, "compute" | "compute2" | "compute3" | "compute5") {
                 assert_eq!(l.stage, "compute");
                 assert_eq!(l.zero, u32::MAX);
                 if v.group == "compute" {
@@ -492,7 +501,7 @@ mod tests {
         assert!(cs > 0);
         for id in ["674e860f9713b8ce", "fd08d25a8c755b78"] {
             let l = &registry()[id];
-            assert!(matches!(l.variant.group, "geometry" | "geometry2"));
+            assert!(matches!(l.variant.group, "geometry" | "geometry2" | "geometry3" | "geometry4" | "geometry6"));
             assert!(l.words.iter().any(|w| w.2 == b's'));
         }
     }

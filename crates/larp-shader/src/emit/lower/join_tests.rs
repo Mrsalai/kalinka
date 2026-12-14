@@ -136,7 +136,8 @@ fn check_select(wave64: bool, retry: bool) {
     let shared = Shared::of(&parts);
     let bad = Default::default();
     let empty = Default::default();
-    let mut l = Lower::new(&parts, &shared, &bad, &empty, &empty, &empty);
+    let direct = super::Direct::of(&[]);
+    let mut l = Lower::new(&parts, &shared, &bad, &empty, &empty, &empty, &direct);
     // Only the sources participate in split_join, before SCC is materialized.
     let alike = Source::Select {
         scc: ir::Value(0),

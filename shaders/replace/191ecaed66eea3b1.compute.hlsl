@@ -852,7 +852,14 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                 uint frame_id = view_dword(raw_const(e_0_140, sh_0_140, 1520u), 0u);
                 float bn_raw = tex_array(e_0_5e0).Load(int4(uint3(pix_ix & 63u, pix_iy & 63u, 0u), 0)).x;
                 float jitter = fract_(fmad(0.618034f, float(frame_id & 0x3fu), bn_raw));
-                float turn = fsub(jitter, trunc_(jitter));
+                // Keep the near-field sequence. Far away, rotate within a narrow
+                // arc about a per-pixel blue-noise angle instead of a full turn.
+                float far_shadow = smoothstep(35.0f, 90.0f, abs(z_eval));
+                float turn = frac(bn_raw + (frac(jitter - bn_raw + 0.5f) - 0.5f)
+                    * (1.0f - 0.875f * far_shadow));
+                // Only shorten the ray-start jitter. The stochastic fade below
+                // still needs the entire [0,1) interval to preserve its probability.
+                float ray_jitter = lerp(jitter, 0.5f, 0.75f * far_shadow);
                 float j_sin = sin_turns(turn);
                 float j_cos = cos_turns(turn);
 
@@ -1122,12 +1129,16 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                     }
 
                     // ---- 3-tap hardware PCF compare (0x1cb0..0x1d60) ----
-                    float cmp0 = tex(e_0_360).SampleCmpLevelZero(samp_3,
-                        float2(fmad(p336_2, fadd(j_sin, j_sin), sm_u), fmad(p336_3, fmul(0.5f, j_cos), sm_v)), sm_z);
-                    float cmp1 = tex(e_0_360).SampleCmpLevelZero(samp_3,
-                        float2(fmad(p336_2, fneg(j_cos), sm_u), fmad(p336_3, fmul(0.25f, j_sin), sm_v)), sm_z);
-                    float cmp2 = tex(e_0_360).SampleCmpLevelZero(samp_3,
-                        float2(fmad(p336_2, fmul(0.5f, j_sin), sm_u), fmad(p336_3, fmul(-0.125f, j_cos), sm_v)), sm_z);
+                    // Centred equilateral triangle in atlas texels. Radius =
+                    // sqrt((2^2 + 1^2 + 0.5^2) / 3), retaining the old RMS footprint.
+                    float2 uv = float2(sm_u, sm_v);
+                    float2 radius = float2(p336_2, pcss_vscale) * 1.322875656f;
+                    float2 axis = float2(j_sin, j_cos) * radius;
+                    float2 side = float2(-j_cos, j_sin) * (0.866025404f * radius);
+                    float2 base_uv = uv - 0.5f * axis;
+                    float cmp0 = tex(e_0_360).SampleCmpLevelZero(samp_3, uv + axis, sm_z);
+                    float cmp1 = tex(e_0_360).SampleCmpLevelZero(samp_3, base_uv + side, sm_z);
+                    float cmp2 = tex(e_0_360).SampleCmpLevelZero(samp_3, base_uv - side, sm_z);
                     float cmp_sum = fadd(fadd(cmp0, cmp1), cmp2);
                     float sm_vis = fmul(0.333333343f, cmp_sum);
 
@@ -1400,7 +1411,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             float g2 = mul_legacy(gdot, gdot);
                             float off_k = mul_legacy(
                                 saturate(fmad(fneg(g2), g2, 1.0f)),
-                                fmad(0.005f, jitter, asfloat(0x3ba3d70au)));
+                                fmad(0.005f, ray_jitter, asfloat(0x3ba3d70au)));
                             ray_orig = float3(
                                 fmad(off_k, geo_n.x, ray_orig.x),
                                 fmad(off_k, geo_n.y, ray_orig.y),
@@ -1527,9 +1538,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                                 step_z = fmul(step_z, step_scale);
                                 step_t = fmul(step_t, step_scale);
                             }
-                            float su = fmad(step_u, jitter, pos_u);
-                            float sv = fmad(step_v, jitter, pos_v);
-                            float sz = fmad(step_z, jitter, pos_z);
+                            float su = fmad(step_u, ray_jitter, pos_u);
+                            float sv = fmad(step_v, ray_jitter, pos_v);
+                            float sz = fmad(step_z, ray_jitter, pos_z);
                             float samp = heap_tex(heap_off).SampleLevel(samp_4, float2(su, sv), 0.0f).x;
                             float contrib = eval_contact_step(
                                 samp, sz, step_t, thick_scale, s55_zbias,
@@ -1543,8 +1554,8 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                         {
                             float eu = fadd(pos_u, step_u);
                             float ev = fadd(pos_v, step_v);
-                            float pu = fmad(fsub(end_u, eu), jitter, eu);
-                            float pv = fmad(fsub(end_v, ev), jitter, ev);
+                            float pu = fmad(fsub(end_u, eu), ray_jitter, eu);
+                            float pv = fmad(fsub(end_v, ev), ray_jitter, ev);
                             float probe_d = tex(e_0_540).SampleLevel(samp_4, float2(pu, pv), 0.0f).x;
                             if (0.0f > probe_d)
                                 InterlockedOr(wave_flags[wave_slot], 1u);
@@ -1559,7 +1570,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                         cs_acc = acc;
                         cs_pos_u = pos_u; cs_pos_v = pos_v; cs_pos_z = pos_z;
                         cs_step_u = step_u; cs_step_v = step_v; cs_step_z = step_z; cs_step_t = step_t;
-                        cs_scale = step_scale; cs_jitter = jitter; cs_thick_scale = thick_scale;
+                        cs_scale = step_scale; cs_jitter = ray_jitter; cs_thick_scale = thick_scale;
                         cs_neg_op = cs_v13_op; cs_pos_op = pos_opacity;
                         cs_neg_bias = neg_rel_bias; cs_pos_bias = cs_v21;
                         cs_depth_v2 = lin_z; cs_v10_fade = v10_fade; cs_v11_fade = v11_fade;

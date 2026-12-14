@@ -2123,7 +2123,7 @@ impl Module {
         }
         let cfg = self.opt_config_for(passes, profile);
         let mut ped_search = branches == AmdBranches::Skinning && passes & FACTS != 0;
-        if passes & (MODULE & !DEAD & !WIDE) != 0 {
+        if passes & (MODULE & !DEAD & !WIDE & !RIDGE_CLAMP & !RIDGE_TABLES & !RIDGE_SUBREADS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -2258,7 +2258,9 @@ impl Module {
         if passes & (FOLD | DEAD) == (FOLD | DEAD) {
             // Run after our explicit DXIL FMad pass. Driver contraction
             // under fast-math flags is still up to the driver.
-            self.fold_scaled_integer_guards();
+            if !ridge_bounds_profile(crate::emit::by_hash::current_hash()) {
+                self.fold_scaled_integer_guards();
+            }
             self.merge_linear_blocks();
         }
         if passes & WIDE != 0 {
@@ -2279,7 +2281,10 @@ impl Module {
             }
         }
         if passes & GUARDS != 0 && passes & (REUSE | FIXED) != 0 {
-            if passes & (INT_RANGE | REUSE) == (INT_RANGE | REUSE) {
+            // Exact-DXIL Ridge profiles already have their own bounds transforms.
+            // Keep the 0.7.1 pass for unprofiled programs and for Radeon.
+            if passes & (INT_RANGE | REUSE) == (INT_RANGE | REUSE)
+                && !ridge_bounds_profile(crate::emit::by_hash::current_hash()) {
                 self.share_view_shift_bounds();
             }
             // Retyping and widening can expose matches after the first walk.
@@ -2293,11 +2298,21 @@ impl Module {
             {
                 self.drop_dead();
             }
-            self.narrow_raw_loads();
+            self.finish_raw_reads(passes, cfg);
+        }
+        if passes & RIDGE_SUBREADS != 0 && passes & DEAD != 0 && self.ridge_subreads() {
+            self.merge(passes & (REUSE | LOADS | FIXED | DOM_LOADS), cfg);
+        }
+        if passes & (FUSE_READS | DEAD | LOADS | REUSE) == (FUSE_READS | DEAD | LOADS | REUSE)
+            && (self.fuse_guarded_reads() | self.share_join_reads())
+        {
+            self.merge(passes & (REUSE | LOADS | FIXED | DOM_LOADS), cfg);
         }
         if passes & DEAD != 0 {
             self.drop_dead();
             self.dedup_barriers();
+            if passes & RIDGE_CLAMP != 0 { self.ridge_clamps(); }
+            if passes & RIDGE_TABLES != 0 { self.ridge_tables(); }
             self.narrow_barrier_modes();
             if passes & REUSE != 0
                 && cfg.sink_remat != SinkRematMode::None
@@ -2369,6 +2384,145 @@ impl Module {
             self.rewrite_values(&repl);
         }
         changed
+    }
+
+    /// Reuse a complete subrange of an existing raw SRV read. Unlike
+    /// coalescing, this never widens a request or speculates a new read.
+    /// The original call stays live for status and aggregate consumers.
+    fn ridge_subreads(&mut self) -> bool {
+        if self.blocks.is_empty() { return false; }
+        let tree = self.dominator_tree();
+        let effects = self.effects();
+        let regions = self.memory_regions(&tree, &effects);
+        let mut available = FxHashMap::default();
+        let mut redirects = vec![None; self.insts.len()];
+        let mut changed = false;
+        for &b in &tree.order {
+            let mut region = regions[b];
+            for &i in &self.blocks[b].body {
+                if self.class(&effects, i) == Effect::Writes {
+                    region = self.blocks.len() + i as usize;
+                    continue;
+                }
+                let Some((func, args, width)) = self.raw_read_args(V::Inst(i)) else { continue };
+                if self.raw_srv_load(i).is_none() { continue; }
+                let mut terms = Vec::new();
+                let mut offset = 0u32;
+                // Do not look through saturating address clamps or wrapping
+                // additions. A match must name the same bytes on every lane.
+                self.split_byte_address(args[2], 6, &mut terms, &mut offset);
+                terms.sort_unstable();
+                let mut key = (region, func, args[1], args[5], terms, offset);
+                for lane in 0..=(4 - width) {
+                    let Some(start) = offset.checked_sub(4 * lane) else { break };
+                    key.5 = start;
+                    if let Some(&(parent, earlier, size)) = available.get(&key)
+                        && lane + width <= size
+                        && Self::dominates(&tree.idom, parent, b)
+                    {
+                        redirects[i as usize] = Some((earlier, lane, width));
+                        changed = true;
+                        break;
+                    }
+                }
+                if width > 1 && redirects[i as usize].is_none() {
+                    key.5 = offset;
+                    available.insert(key, (b, i, width));
+                }
+            }
+        }
+        if changed {
+            for block in &self.blocks {
+                for &i in &block.body {
+                    if let Op::Extract(V::Inst(load), lane) = &mut self.insts[i as usize].op
+                        && let Some((earlier, shift, width)) = redirects[*load as usize]
+                        && *lane < width
+                    {
+                        *load = earlier;
+                        *lane += shift;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+
+    // A tagged table entry selects either a constant heap view or its own
+    // slot. Test the tag and clamp the original word independently instead
+    // of serialising comparison -> select -> UMin. Keep both bounds checks.
+    fn ridge_clamps(&mut self) {
+        let mut uses = vec![0u8; self.insts.len()];
+        for b in &self.blocks {
+            let mut count = |v| if let V::Inst(i) = v {
+                uses[i as usize] = uses[i as usize].saturating_add(1);
+            };
+            for &i in b.phis.iter().chain(&b.body) {
+                for_each_operand(&self.insts[i as usize].op, &mut count);
+            }
+            if let Some(Term::CondBr(v, _, _)) = b.term { count(v); }
+        }
+        for b in &self.blocks {
+            for &i in &b.body {
+                let Some((V::Inst(s), limit)) = self.umin_limit(&self.insts[i as usize].op) else { continue };
+                if uses[s as usize] != 1 { continue; }
+                let Op::Select(test, slot, x) = self.insts[s as usize].op else { continue };
+                if !matches!(self.int_k(slot), Some((32, n)) if n <= limit) { continue; }
+                let Some(&Op::Cmp(pred::SLT, word, zero)) = self.op_of(test) else { continue };
+                if word != x || self.int_k(zero) != Some((32, 0)) { continue; }
+                let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+                let mut args = args.clone();
+                let pos = if args[1] == V::Inst(s) { 1 } else { 2 };
+                args[pos] = x;
+                self.insts[s as usize].op = Op::Call(*f, args);
+                self.insts[i as usize].op = Op::Select(test, slot, V::Inst(s));
+            }
+        }
+    }
+
+    // Stable topological partition inside small windows. Issue immutable
+    // descriptor metadata reads with their address arithmetic before
+    // independent work. Never cross control flow, wave ops, stores or sync.
+    fn ridge_tables(&mut self) {
+        let effects = self.effects();
+        let mut early = vec![false; self.insts.len()];
+        let mut temp = Vec::with_capacity(48);
+        for b in 0..self.blocks.len() {
+            if !self.blocks[b].body.iter().any(|&i| self.is_host_table_read(i)) { continue; }
+            let mut start = 0;
+            while start < self.blocks[b].body.len() {
+                let mut end = start;
+                let mut count = 0;
+                for &i in self.blocks[b].body[start..].iter().take(48) {
+                    let table = self.is_host_table_read(i);
+                    match self.insts[i as usize].op {
+                        Op::Bin(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Cast(..) => {}
+                        Op::Call(f, _) if matches!(effects[f as usize], Effect::Pure | Effect::Reads) => {}
+                        _ => break,
+                    }
+                    early[i as usize] = table;
+                    count += usize::from(table);
+                    end += 1;
+                    if count == 4 { break; }
+                }
+                if count != 0 {
+                    let window = &self.blocks[b].body[start..end];
+                    for &i in window.iter().rev() {
+                        if early[i as usize] {
+                            for_each_operand(&self.insts[i as usize].op, |v| {
+                                if let V::Inst(j) = v { early[j as usize] = true; }
+                            });
+                        }
+                    }
+                    temp.clear();
+                    for flag in [true, false] {
+                        temp.extend(window.iter().copied().filter(|&i| early[i as usize] == flag));
+                    }
+                    self.blocks[b].body[start..end].copy_from_slice(&temp);
+                }
+                start = if start == end { end + 1 } else { end };
+            }
+        }
     }
 
     fn barrier_mode(&self, inst_idx: u32) -> Option<u32> {
@@ -5988,7 +6142,7 @@ impl Module {
     }
 
     /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32) -> Effect {
+    pub(super) fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::Cast(..)
@@ -10795,6 +10949,21 @@ impl Module {
         }
     }
 
+    fn finish_raw_reads(&mut self, passes: u32, cfg: OptConfig) {
+        let late = passes & LATE_READS != 0;
+        if late {
+            // Coalescing and the last merge can leave dead high-lane extracts.
+            // Keep function indices stable until the regular final cleanup.
+            let effects = self.effects();
+            self.drop_dead_insts(&effects);
+        }
+        if self.narrow_raw_loads() && late {
+            // Same memory-region and handle checks as the main CSE pass.
+            // Never widen again, move a load, or change its byte address.
+            self.merge(passes & (REUSE | LOADS | FIXED | DOM_LOADS), cfg);
+        }
+    }
+
     /// Trims unused trailing components from wide
     /// `dx.op.rawBufferLoad.{f32,i32}` calls (`mask` in `{3, 7, 15}`), reducing
     /// VGPR return-tuple pressure and L1 memory bandwidth.
@@ -13526,7 +13695,7 @@ impl Module {
     /// Declarations no remaining call names leave the module (the validator
     /// refuses an external function nothing uses); the others keep their
     /// order, so `main` stays function 0.
-    fn drop_unused_functions(&mut self) {
+    pub(crate) fn drop_unused_functions(&mut self) {
         let mut used: Vec<bool> = self.funcs.iter().map(|f| f.body).collect();
         for blk in &self.blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
@@ -19181,7 +19350,10 @@ mod pr3145_tests {
             s.m.store(b, ptr, x);
             s.m.store(b, ptr, y);
             s.m.terminate(b, Term::Ret);
-            s.m.optimise(DEAD | LOADS | REUSE | late);
+            // Isolate this pass: the upstream optimizer can already merge a dominated read.
+            let cfg = s.m.opt_config_of(crate::emit::by_hash::OptProfile::Standard);
+            s.m.finish_raw_reads(DEAD | LOADS | REUSE | late, cfg);
+            s.m.drop_dead();
             let count = s.m.blocks[b].body.iter().filter(|&&id| s.m.raw_read_args(V::Inst(id)).is_some()).count();
             assert_eq!(count, expected, "late={late}, write={write}");
         }
@@ -19430,4 +19602,83 @@ mod pr3145_tests {
         assert_eq!(rlfs.len(), 1, "uniform waveReadLaneFirst should fold, divergent must stay");
         assert_eq!(rlfs[0], rlf_div);
     }
+}
+
+// Sorted program IDs from the shipped base.dxil and before.dxil fixtures.
+pub(super) fn ridge_bounds_profile(hash: u64) -> bool {
+    const IDS: &[u64] = &[
+        0x005fe88ec1bdc0c7, 0x02ff12078399abd9, 0x04be1ad677ff1627, 0x06d8cea6aafd5613,
+        0x0979c5189155cf3f, 0x09eb0a73df63b87d, 0x0a2ea81ca59d6510, 0x0a5ecfee6b79e13b,
+        0x0ae69044bfd15035, 0x0c028454b58543f0, 0x0ccc14877cbec21e, 0x0d9099a35c000feb,
+        0x0f875cb82084eaae, 0x0fbc5c91bdab02d2, 0x117143a278e9a631, 0x11f05e25425baf60,
+        0x144249440a4b420e, 0x15c34c906ac8b908, 0x17e736204a05a105, 0x18bbb989c875c8fb,
+        0x191ecaed66eea3b1, 0x19acd330dacc8f32, 0x1a01749bed2fad4c, 0x1b76a3859a228436,
+        0x1c4b3c0547e3e6fa, 0x1c8165626a581de4, 0x1cd9bc634417a981, 0x1ea7e2dbf731c8dc,
+        0x1f1fbd86759b3da2, 0x2261729d62078bd2, 0x231d2daa66789312, 0x2561af9577c47289,
+        0x2582aab1c7e668e5, 0x26319e68357cef57, 0x26d1667415d4754b, 0x271a87c54ac648a5,
+        0x27c14c41acfe100d, 0x299e6a816971632e, 0x29f7805ffefc2e63, 0x2af15279e972b948,
+        0x2b9909d17b2f919a, 0x2bf91065944bcff4, 0x2cc4c197ee29e291, 0x2da4beb386509b77,
+        0x2dc364df5d3278b8, 0x2f03a2df10503cef, 0x2fdaf6ae28f14b0a, 0x2fe078146e7045ff,
+        0x3084ebdc38f9b9ec, 0x34992f2b65a789a5, 0x34fb51b8a0312e82, 0x3711fdad456538a1,
+        0x374cff5e94fee812, 0x38ad582f523fd7cf, 0x397891dd39597b0b, 0x398971d1222d8f95,
+        0x39a2cdb0992f7934, 0x39f0e9aeb156a61c, 0x3b408d7e675fddc5, 0x3b8e20bfbc47af72,
+        0x3b9d6c2ddaae83d8, 0x3bdb791705ef14e0, 0x3c067b199b10fea2, 0x3cb9c0c4c2b74d03,
+        0x3e6992c064c72c10, 0x3ec62ecabb36f1d2, 0x3f1c61d954b46f31, 0x41746154e1045330,
+        0x41b1fbed3ee9b8ff, 0x43e24028d4a1faef, 0x43fc2af1f70920f1, 0x4479187af47f2660,
+        0x47ec43235084505f, 0x4a1a6cda9de2974b, 0x4a45195a99ac14f7, 0x4adfa13bea1c556a,
+        0x4b3d2c8f7a15e7a1, 0x4cde906781d9b043, 0x4ee6e34d8e008c63, 0x4ee6f065af29dd41,
+        0x51143b3b48a006c2, 0x517535025e084ebd, 0x5355f05a838bb7e0, 0x55679a0547649d0b,
+        0x565cc0b38920b229, 0x56a84ca73fca9a9c, 0x573d1857e903fab5, 0x577248728544d74b,
+        0x5964b734c70b91eb, 0x5a51983c7d66607b, 0x5a85914b4dbf77fa, 0x5ad3a82b1c3cc63a,
+        0x5cf00dc39042edaf, 0x5d113aa6830760b6, 0x5e7cd6d3557a6c35, 0x60aa3af524b8e3d4,
+        0x61d7c3333b73892d, 0x624563dd4b610b6c, 0x627936a28dc0045d, 0x63051e97862e7dad,
+        0x6318f669e4f17d65, 0x631d7f5bc2692fd2, 0x63381c3250b287fa, 0x64ea0f3428db6a24,
+        0x6539386abadf88c7, 0x6578e6455aa7bedc, 0x6590393ed93ff071, 0x65de113e23fa4fdd,
+        0x6695d7f5e3f6d351, 0x6697dff15287e544, 0x674e860f9713b8ce, 0x68029c67dca01425,
+        0x6b57e37fe499c6e7, 0x6bb493a39685ddcc, 0x7168dd781ca7efb9, 0x71883e40620a567a,
+        0x731a39171b568298, 0x73644c6a0b7b5b35, 0x736b337d48bc0c57, 0x73ac67482f6b6a5d,
+        0x74d016634e50b80e, 0x76cf21306691cd0c, 0x776d835da5ffa646, 0x78024f1b6bbce527,
+        0x783771bb40fcc6c9, 0x792314eae4f7da77, 0x794198ca2f7c9b67, 0x7bdefdfde461f6e3,
+        0x7c2d9eb8721c4c92, 0x7cf19b4fb4254927, 0x818a9a0ec6a53abb, 0x82585ef9bcdc4f9f,
+        0x8321022826281144, 0x84cab312955c0693, 0x84fa3f0e36ec63f4, 0x85ed05c1914e0874,
+        0x867e520305f703b2, 0x87df99711607dd60, 0x8866d7d19733564c, 0x8883852463c3c70d,
+        0x89771a8c9b01b095, 0x89a622617919c92a, 0x8a5351822b1a4929, 0x8bbcbda6008eaa37,
+        0x8c8f0165ddd5199d, 0x8dd8d739047fe557, 0x8e9b3db8a3eeba51, 0x8f690b0f5dbbce02,
+        0x903776ba469c8bac, 0x904e7a51e3fab26c, 0x915ed81ea580a276, 0x9209777e8face9dd,
+        0x9214ed391b7f8483, 0x922e1d0ee1e19a85, 0x93667197d3d05e1c, 0x939cfeb940ab3530,
+        0x940c2635dc1312f4, 0x94d281151ca58b4f, 0x95a280f62e6feedf, 0x9716fb5c196992bd,
+        0x97175c2c1a214a2f, 0x982f3cccd5c04294, 0x9938c251a313fe28, 0x9991e29feaa26e3e,
+        0x99daf52a34e3b6a4, 0x9a326171ff144fc9, 0x9b330a4c15bc3e97, 0x9bd8ee867331df96,
+        0x9bfc2a16c35cb95b, 0x9c4c292ae0e257c9, 0x9d1d228b02e56a96, 0x9d63a41375b82d3e,
+        0x9e3584abcc819e6c, 0x9e94ec8b69d6bb17, 0x9ff3db5ab8609686, 0xa0f0a3c97bd2074d,
+        0xa1f6cdf8874960a9, 0xa29ef015ff98409c, 0xa3d1a26ad0c8c2cd, 0xa4a7ac3eaddd1db2,
+        0xa4b6503d37087340, 0xa53a7977fe762268, 0xa5dcdb5ab74beaeb, 0xa64f464c720ebaed,
+        0xa657e35ddede6595, 0xa6a6702e5c2a8ba9, 0xa6e15c9b7799fbf5, 0xa73284b60aa303ed,
+        0xa825f7c6be0de95c, 0xa929109552ce1e84, 0xa9a0b814cd938ec0, 0xab5455fc6abb804f,
+        0xab619d0b7b7684d2, 0xadc5c689b0552cc2, 0xaddd640519009bb3, 0xaf0cbb33fc5c402f,
+        0xafa8b72f7a6e0236, 0xb0095eb50222e808, 0xb0e293b1b8fa5a77, 0xb36c288fccc767b0,
+        0xb37565055f2f7d3b, 0xb48d48f8304e5bd3, 0xb538852f58c99307, 0xb5640b1075483a54,
+        0xb74ef432b1989b12, 0xb7a81f5b96f4ca93, 0xb80cd30e37e3fa05, 0xb8b978cc56469d6d,
+        0xb8df138593588098, 0xb8e4a3f98d0d271e, 0xba8d52f4ea1a1bac, 0xba8d7e9186d13c60,
+        0xba9865c71b8d1947, 0xbad01f53f53248e5, 0xbc6ca78d5425c179, 0xbe6ce5d849d51127,
+        0xc0f0db84d228f441, 0xc4a269f4eeba3cac, 0xc5d4ff74b695d1f2, 0xc5ffa556ab926155,
+        0xc60a8cc2683470c3, 0xc7ede3ef60c9fa72, 0xc7feccae4e01e454, 0xc89489afd89ee7f0,
+        0xc9443dc523f51e29, 0xc9da71da40af2e28, 0xcabb87599722e59a, 0xcb6adcc6da2613ff,
+        0xce6c326aa0ed4e08, 0xcf7a9d328289d2a8, 0xd0130073bb6f7a7d, 0xd04087a4bd8de86b,
+        0xd1991e2e80101115, 0xd20282109da0cc14, 0xd240837d597ce9d1, 0xd2e683031b764939,
+        0xd3bf7d8dc468a3d7, 0xd4138679ab986ea5, 0xd45b2b89640bf050, 0xd4f7cbbbf181e452,
+        0xd5ac07c00db5790d, 0xd6c491e1d17d60cb, 0xd9978c76c746d809, 0xd9fcb8a4425fc59b,
+        0xda22b2adfd4f76d3, 0xdb4835a364449a45, 0xdb875f50a166bd91, 0xdbbc6ccc56963935,
+        0xde41d84ca748cc29, 0xdf4b2c7798c14c90, 0xe070816c3b889df0, 0xe4a9f58e3acfcf7b,
+        0xe59d263ea2af2987, 0xe5e9af2bbd2c006a, 0xe68b2e2f2fdebf24, 0xea2eadde55090b27,
+        0xea8689d4263d085e, 0xee41ebc3eb3fbbdc, 0xee78da6862364ddd, 0xf0c91b4d2578f5bf,
+        0xf16876929fa64f9f, 0xf186652ca89d233f, 0xf34d8569b8ed037f, 0xf64bac83df2ea939,
+        0xf698acc9d4fa6bba, 0xf7fecc64e2b98ed5, 0xf841ad74ec6e7367, 0xf87e29908986f4d8,
+        0xf8f50ab85e7b10bb, 0xfb93cb23cbe58dc0, 0xfd08d25a8c755b78, 0xfe660f2d6d57de76,
+        0xff2afa5e9a460ff0,
+    ];
+    !matches!(hash, 0 | 0x0a5ecfee6b79e13b | 0xbc76c37f9fa3672b | 0x12b0005a30bc18a9)
+        && !crate::emit::host_is_amd()
+        && crate::emit::shader_opt() & crate::emit::PACK_VIEW_SHIFT != 0
+        && (crate::emit::preserve_profile_dxil(hash) || IDS.binary_search(&hash).is_ok())
 }

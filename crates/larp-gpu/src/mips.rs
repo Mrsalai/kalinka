@@ -2506,7 +2506,10 @@ fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
 
 fn current_compaction_mode() -> CompactionMode {
     static MODE: OnceLock<CompactionMode> = OnceLock::new();
-    *MODE.get_or_init(|| compaction_mode(std::env::var("LARP_COMPACT_TEXTURES").ok().as_deref()))
+    *MODE.get_or_init(|| match std::env::var("LARP_COMPACT_TEXTURES").ok().as_deref() {
+        None if crate::cardmem::ridge_memory() => CompactionMode::Worker,
+        value => compaction_mode(value),
+    })
 }
 
 // Same-thread supplements to texheap::sparse and texheap::relocate.

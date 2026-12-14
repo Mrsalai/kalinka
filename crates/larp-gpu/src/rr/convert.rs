@@ -125,18 +125,35 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((flags & 1u) != 0u) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        uint2 pos = id.xy;
+        [branch] if (any(hit_size != uint2(width, height))) {
+            // Map pixel centres. Keep discontinuous hit distances separate at silhouettes.
+            pos = ((2u * id.xy + 1u) * hit_size) / (2u * uint2(width, height));
+        }
+        // Avoid overflowing the R16_FLOAT guide when the source is R32_FLOAT.
+        float distance_in = hit_in[pos];
+        // FXC can fold floating-point NaN tests in the default fast path.
+        bool invalid = (asuint(distance_in) & 0x7fffffffu) > 0x7f800000u;
+        hit_out[id.xy] = invalid ? 0.0 : clamp(distance_in, -65504.0, 65504.0);
     }
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
-        float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
+        // A bad channel must not erase the other two channels' contribution.
+        bool3 finite_rgb = (asuint(c) & 0x7fffffffu) < 0x7f800000u;
+        float3 safe = finite_rgb ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
         float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
         reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
     }
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
     float3 specular = specular_in[id.xy].rgb;
-    if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
+#if OCT24
+    // R contains gloss, GBA contains all 24 bits of the normal.
+    bool has_surface = any(normal_texel);
+#else
+    bool has_surface = any(normal_texel.rgb);
+#endif
+    if (!has_surface && !any(albedo) && !any(specular)) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
@@ -565,6 +582,7 @@ pub(super) fn record(
     list.keep(&heap);
 
     let (to_uav, to_srv) = barriers_for(&present);
+    crate::cardzones::own(list, if color.is_some() { "layer: RR guides + reactive" } else { "layer: RR guides only" });
     list.note_gpu_work();
     record_textures(&list.list, &to_uav);
     // SAFETY: open command list, the ring's shader-visible heap & compiled root signature/PSO.
@@ -606,6 +624,30 @@ mod tests {
             }
         }
         panic!("`{header}` block never closes")
+    }
+
+    #[test]
+    fn hit_coordinates_sample_pixel_centres() {
+        assert!(SOURCE.contains("if (any(hit_size != uint2(width, height)))"));
+        assert!(SOURCE.contains("((2u * id.xy + 1u) * hit_size) / (2u * uint2(width, height))"));
+        for (src, dst) in [(1u32, 1u32), (744, 1488), (416, 832), (3, 5), (5, 3),
+                           (743, 1487), (16384, 16384), (16384, 1)] {
+            for x in 0..dst {
+                let pos = ((2 * x + 1) * src) / (2 * dst);
+                assert!(pos < src);
+                assert_eq!(pos, ((x as f64 + 0.5) * src as f64 / dst as f64).floor() as u32);
+                if dst == 2 * src { assert_eq!(pos, x / 2); }
+                if dst == src { assert_eq!(pos, x); }
+            }
+        }
+    }
+
+    #[test]
+    fn convert_compiles_with_plain_normals_and_packed_roughness() {
+        let kinds = Kinds { oct24: false, rough_channel: 3, gloss: false, specular: 0 };
+        let source = format!("{}{SOURCE}", kinds.defines());
+        crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("plain normals HLSL");
     }
 
     #[test]

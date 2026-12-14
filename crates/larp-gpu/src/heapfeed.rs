@@ -62,6 +62,7 @@ use crate::staging::{Made, Piece, Staging, Want};
 
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): announcements written in place.
 mod direct;
+mod async_feed;
 
 pub(crate) fn mapped_feed() -> bool {
     direct::in_use()
@@ -1674,6 +1675,33 @@ fn cards_own_mine<R>(f: impl FnOnce(Option<&[(usize, usize)]>) -> R) -> R {
     })
 }
 
+/// A CBV promoted from a table must not rely on an SRV-only barrier
+/// to publish a GPU write. Admit only title constant views outside the
+/// GPU-owned frame heaps, after their first inventory. The caller also
+/// checks the active descriptor and the existing feed submission order.
+pub(crate) fn fed_cbv_readable(from: usize, to: usize) -> bool {
+    cards_own_mine(|ranges| {
+        ranges.is_some_and(|ranges| cpu_cbv_range(ranges, from, to))
+    }) && !crate::host::flights_write(from, to)
+}
+
+fn cpu_cbv_range(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
+    from < to && !ranges.is_empty() && ranges.iter().all(|&(a, b)| b <= from || to <= a)
+}
+
+#[test]
+fn fed_constants_reject_unknown_and_gpu_owned_bytes() {
+    let own = [(300, 400), (500, 700)];
+    assert!(!cpu_cbv_range(&[], 100, 200));
+    assert!(!cpu_cbv_range(&own, 300, 300));
+    assert!(!cpu_cbv_range(&own, 1, 301));
+    assert!(!cpu_cbv_range(&own, 699, 800));
+    assert!(!cpu_cbv_range(&own, 200, 800));
+    assert!(cpu_cbv_range(&own, 1, 300));
+    assert!(cpu_cbv_range(&own, 400, 500));
+    assert!(cpu_cbv_range(&own, 700, 800));
+}
+
 /// [`written`] through this thread's shard, the heap made (`[start, stop)`
 /// already loaded from `RANGE` by [`written`], `stop != 0`, and `!direct::in_use()`):
 /// false when the shards are off (the caller goes the feed's way).
@@ -2405,10 +2433,14 @@ pub fn written(address: usize, len: usize, event: Event) {
         // `LARP_HEAP_DIRECT`: the bytes taken in place, with no feed lock
         // held but serialized against each other in announcement order.
         if let Some((order, direct_epoch)) = direct {
+            let mut inline = 0;
             for &(from, dst, len) in &in_place {
-                take(from, dst, len);
+                if !async_feed::enqueue(from, dst, len, direct_epoch) {
+                    take(from, dst, len);
+                    inline += 1;
+                }
             }
-            direct::written(direct_epoch, in_place.len());
+            if inline != 0 { direct::written(direct_epoch, inline); }
             drop(order);
             in_place.clear();
         }
@@ -3360,6 +3392,7 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
+    async_feed::line();
     let mut c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     for shard in shards() {
         let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());

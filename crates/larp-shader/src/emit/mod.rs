@@ -107,7 +107,7 @@ mod partial_wave_tests;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{classifier_uint, code_key, rules_for};
+pub use by_hash::{classifier_uint, code_key, enable_auto_lane_pairs, rules_for};
 pub mod sites;
 mod container;
 mod counted;
@@ -149,6 +149,7 @@ pub use shader::{
     USER_QUAD_MASK, USER_ZERO, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED,
     VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,
     view_heap_limit, view_title_limit,
+    SLOT_DIRECT_BASE, MAX_DIRECT_SLOTS, is_direct_constant_slot, DirectPlan, DirectSource, direct_plan,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
@@ -216,7 +217,7 @@ pub(crate) const FAST_FP: u32 = 512;
 /// only where a class check, an ordered or unordered compare, or a strict
 /// output can read the product (its backward cone), and take the host
 /// multiply elsewhere as programs without a check do.
-pub(crate) const CLASS_CONE_MUL: u32 = 16384;
+pub(crate) const CLASS_CONE_MUL: u32 = 1 << 20;
 
 static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -285,6 +286,95 @@ pub fn shader_opt() -> u32 {
     }
 }
 
+pub(super) const PACK_VIEW_SHIFT: u32 = 1 << 19;
+
+/// Exact translation digests used by larp-gpu local replacement pairs.
+/// Keep those inputs stable. The GPU crate checks this set against LOCAL_PAIRS.
+pub fn preserve_profile_dxil(hash: u64) -> bool {
+    const IDS: &[u64] = &[
+        0x11f05e25425baf60,
+        0x19acd330dacc8f32,
+        0x1cd9bc634417a981,
+        0x271a87c54ac648a5,
+        0x2af15279e972b948,
+        0x2fdaf6ae28f14b0a,
+        0x2fe078146e7045ff,
+        0x3711fdad456538a1,
+        0x3b8e20bfbc47af72,
+        0x3f1c61d954b46f31,
+        0x4479187af47f2660,
+        0x47ec43235084505f,
+        0x4b3d2c8f7a15e7a1,
+        0x4cde906781d9b043,
+        0x573d1857e903fab5,
+        0x5a51983c7d66607b,
+        0x60aa3af524b8e3d4,
+        0x6318f669e4f17d65,
+        0x6578e6455aa7bedc,
+        0x6590393ed93ff071,
+        0x71883e40620a567a,
+        0x7bdefdfde461f6e3,
+        0x8866d7d19733564c,
+        0x8bbcbda6008eaa37,
+        0x915ed81ea580a276,
+        0x939cfeb940ab3530,
+        0x9a326171ff144fc9,
+        0xa0f0a3c97bd2074d,
+        0xa53a7977fe762268,
+        0xa6e15c9b7799fbf5,
+        0xa9a0b814cd938ec0,
+        0xb0e293b1b8fa5a77,
+        0xb37565055f2f7d3b,
+        0xc5d4ff74b695d1f2,
+        0xc9443dc523f51e29,
+        0xd20282109da0cc14,
+        0xd4f7cbbbf181e452,
+        0xe5e9af2bbd2c006a,
+        0xfb93cb23cbe58dc0,
+    ];
+    IDS.binary_search(&hash).is_ok()
+}
+/// These pipelines have ABI-checked alternatives, keyed by their exact native DXIL.
+pub fn ridge_fixed(hash: u64) -> bool {
+    const MORE: &[u64] = &[
+        0x02ff12078399abd9,
+        0x0c028454b58543f0,
+        0x0f875cb82084eaae,
+        0x15c34c906ac8b908,
+        0x26319e68357cef57,
+        0x2bf91065944bcff4,
+        0x398971d1222d8f95,
+        0x3b9d6c2ddaae83d8,
+        0x517535025e084ebd,
+        0x56a84ca73fca9a9c,
+        0x6695d7f5e3f6d351,
+        0x6bb493a39685ddcc,
+        0x731a39171b568298,
+        0x73ac67482f6b6a5d,
+        0x776d835da5ffa646,
+        0x84cab312955c0693,
+        0x89a622617919c92a,
+        0x922e1d0ee1e19a85,
+        0x982f3cccd5c04294,
+        0x9938c251a313fe28,
+        0xa3d1a26ad0c8c2cd,
+        0xa6a6702e5c2a8ba9,
+        0xadc5c689b0552cc2,
+        0xb48d48f8304e5bd3,
+        0xb74ef432b1989b12,
+        0xb80cd30e37e3fa05,
+        0xb8df138593588098,
+        0xb8e4a3f98d0d271e,
+        0xba8d7e9186d13c60,
+        0xbe6ce5d849d51127,
+        0xc89489afd89ee7f0,
+        0xcb6adcc6da2613ff,
+        0xd0130073bb6f7a7d,
+        0xdf4b2c7798c14c90,
+        0xf87e29908986f4d8,
+    ];
+    preserve_profile_dxil(hash) || MORE.binary_search(&hash).is_ok()
+}
 struct ShaderPasses {
     other: u32,
     radeon: u32,
@@ -319,13 +409,13 @@ fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
+    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL | PACK_VIEW_SHIFT;
     let default = if amd && lighting_override(amd_fast) != Some(true) {
         all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL)
     } else {
         all
     };
-    parsed.map_or(default, |n| n & all)
+    parsed.map_or(default & !(bitcode::opt::FUSE_READS | bitcode::opt::RIDGE_CLAMP | bitcode::opt::RIDGE_TABLES | bitcode::opt::RIDGE_SUBREADS | PACK_VIEW_SHIFT), |n| n & all)
 }
 
 #[cfg(test)]
@@ -512,6 +602,27 @@ pub struct HostShader {
     /// True when non-heap [`SLOT_TABLES`] words pack `(shift >> 2)` in bits
     /// `28..29` (`SHIFT_PACK_SHIFT`).
     pub packed_shifts: bool,
+    /// A native shader that consumes raw-view shifts from bits 28 and 29 of t252.
+    pub packed_view_shifts: bool,
+    /// The tables' constant views the program reads through a root SRV of
+    /// their own ([`SLOT_DIRECT_BASE`]), not through the lists.
+    pub direct_constants: Vec<DirectConstant>,
+}
+
+/// A table's constant view the shader reads only at offsets fixed in its
+/// code, from one fixed place in its table: as root SRV `t<root_slot>` in
+/// [`ROOT_CBV_SPACE`] (no bounds), which the host binds at the view's
+/// constants with at least `end` bytes readable there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectConstant {
+    /// [`SLOT_DIRECT_BASE`] + k.
+    pub root_slot: u8,
+    /// The table's root parameter.
+    pub table_param: u8,
+    /// The view's entry in the table (its byte offset over 32).
+    pub entry: u32,
+    /// The end of the bytes the shader reads (1..=65536).
+    pub end: u32,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -701,6 +812,28 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// [`translate`] with every table's constant view read through the lists
+/// ([`SLOT_TABLES`]), none through a root SRV of its own: no
+/// [`HostShader::direct_constants`]. The interface a replacement written for
+/// the translation's (`larp-gpu`'s `shader_replace`) reads its views by.
+pub fn translate_with_lists(container: &[u8]) -> Result<HostShader, ShaderError> {
+    with_lists(|| translate(container))
+}
+
+/// Runs `f` with every translation it makes on this thread reading every
+/// table's constant view through the lists ([`translate_with_lists`]).
+pub fn with_lists<R>(f: impl FnOnce() -> R) -> R {
+    lower::with_lists(f)
+}
+
+/// Runs `f` with every translation it makes on this thread keeping a graphics program's
+/// root SRVs of table constant views ([`HostShader::direct_constants`]) to the 30 root
+/// signature dwords two stages can always share; without it a program takes up to 48,
+/// and a pipeline whose stages together pass 64 has them translated so.
+pub fn with_shared_root<R>(f: impl FnOnce() -> R) -> R {
+    lower::with_shared_root(f)
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels
@@ -749,6 +882,8 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         promoted_table_uavs: Vec::new(),
         raw_uav_shift_base: 0,
         packed_shifts: false,
+        direct_constants: Vec::new(),
+        packed_view_shifts: false,
         lds_meetings: [0; 2],
     })
 }
@@ -1030,6 +1165,15 @@ pub fn live_quads_fell_back() -> Option<ShaderError> {
     FELL_BACK.take()
 }
 
+/// Of the last emission on this thread ([`emit`]), the table constant views read only at
+/// fixed offsets it found; and of them those read otherwise after all, those past the
+/// root SRV slots a shader may take ([`MAX_DIRECT_SLOTS`]), and those given up for the
+/// root signature's dwords. The rest are [`HostShader::direct_constants`].
+pub fn ridge_folds() -> usize { shader::FOLDED.load(std::sync::atomic::Ordering::Relaxed) }
+pub fn direct_lowered() -> [u32; 4] {
+    lower::take_direct_stats()
+}
+
 /// The kills of the last emission on this thread ([`emit`]) whose branch a lane takes by its
 /// quad ([`structure::live_quad_sources`]): those where a quad with no live lane leaves, and
 /// those where every lane goes on (the kill sits where a quad's lanes may be apart).
@@ -1138,10 +1282,16 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(hash);
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
-    let chosen = choose_form(c, native, p, st, io, res)?;
+    let mut chosen = choose_form(c, native, p, st, io, res)?;
     // Only the winning attempt matters. For instance, 2cc4c197ee29e291
     // discards an earlier attempt with a divergent barrier.
     let need_pairs = chosen.loop_barriers || chosen.split_lds_atomics;
+    if !need_pairs && !ridge_fixed(hash)
+        && let Some(report) = by_hash::auto_pair_report()
+        && let stock = shader::last_barriers()
+        && stock > 0 && by_hash::rule(c).is_none() && !ir::stall_guard_off()
+        && let Some((threads, count)) = try_auto_lane_pairs(&mut chosen.shader, native, p, stock, || lane_pairs(c, native, p))
+    { report(hash, threads, stock, count); }
     let paired = need_pairs.then(|| lane_pairs(c, native, p));
     let hazard = if chosen.loop_barriers {
         "a group barrier in a loop each lane leaves on its own"
@@ -1776,6 +1926,53 @@ fn corner_index_mask() -> u32 {
     }
 }
 
+/// Automatically upgrades any barrier-free, LDS-free console Wave64 compute shader
+/// (whose thread group is a multiple of 64) to Wave32 lane-pairs when the stock
+/// Wave32 translation inserted Wave64-emulation barriers and lane-pairs strictly
+/// reduces the barrier count with an identical host interface.
+fn try_auto_lane_pairs(
+    stock: &mut HostShader,
+    native: &NativeProgram,
+    p: &ir::Program,
+    stock_barriers: u32,
+    pair: impl FnOnce() -> Result<(HostShader, Option<u32>), ShaderError>,
+) -> Option<([u32; 3], u32)> {
+    let crate::native::StageIo::Cs(cs) = &native.io else { return None };
+    let group: u32 = cs.threads.iter().product();
+    if native.stage != HwStage::Cs
+        || !native.wave64
+        || group < 64
+        || !group.is_multiple_of(64)
+        || cs.lds_bytes() != 0
+        || p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
+    {
+        return None;
+    }
+    let Ok((paired, Some(32))) = pair() else { return None };
+    let paired_barriers = shader::last_barriers();
+    if paired_barriers >= stock_barriers {
+        return None;
+    }
+    if paired.stage != stock.stage
+        || paired.user_data != stock.user_data
+        || paired.samplers != stock.samplers
+        || paired.static_samplers != stock.static_samplers
+        || paired.root_cbvs != stock.root_cbvs
+        || paired.root_srvs != stock.root_srvs
+        || paired.root_uavs != stock.root_uavs
+        || paired.root_indexed_views != stock.root_indexed_views
+        || paired.half_views != stock.half_views
+        || paired.packed_view_shifts != stock.packed_view_shifts
+        || paired.direct_constants != stock.direct_constants
+        || paired.slot_views != stock.slot_views
+        || paired.constant_reads != stock.constant_reads
+    {
+        return None;
+    }
+    *stock = paired;
+    Some((cs.threads, paired_barriers))
+}
+
 /// A console wave64 compute program for a host of 32-lane waves, exact and without a group
 /// barrier in its body: the program as the console runs it, each host thread running two
 /// console lanes.
@@ -1932,6 +2129,8 @@ fn emit_program(
         promoted_table_uavs: l.promoted_table_uavs,
         raw_uav_shift_base: l.raw_uav_shift_base,
         packed_shifts: l.packed_shifts,
+        direct_constants: l.direct_constants,
+        packed_view_shifts: l.packed_view_shifts,
     };
     Ok((
         Form {
@@ -2251,6 +2450,7 @@ mod paired_retry_tests {
     /// carries, not what it holds.
     fn host_shader() -> HostShader {
         HostShader {
+            packed_view_shifts: false,
             stage: HwStage::Cs,
             dxil: Vec::new(),
             user_data: Vec::new(),
@@ -2273,6 +2473,7 @@ mod paired_retry_tests {
             promoted_table_uavs: Vec::new(),
             raw_uav_shift_base: 0,
             packed_shifts: false,
+            direct_constants: Vec::new(),
         }
     }
 

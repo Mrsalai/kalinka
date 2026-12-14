@@ -281,6 +281,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
     if (reprojInBounds)
     {
         float4 gPrevDepth = abs(prevDepthTex.GatherRed(s0, gatherUV));
+        float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
+        float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
         uint4  gPrevMeta  = asuint(prevMetaTex.GatherRed(s0, gatherUV));
 
         // Reproject current position through previous view-projection to gauge parallax speed.
@@ -329,11 +331,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float4 disocc = select(tapClass == surfaceClass, saturate(relDz * depthRejScale), 1.0f);
         float accNormalConf = 0.0f;
 
-        [branch] if (normalRejParam > 0.0f)
+        if (normalRejParam > 0.0f)
         {
-            Texture2D<float4> prevNormTex = ResourceDescriptorHeap[min(tab1_384.z, NULL_VIEW_SLOT)];
-            float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
-            float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
             float4 ex = mad(gPrevNormX, 2.0f, -1.0f);
             float4 ey = mad(gPrevNormY, 2.0f, -1.0f);
             float4 nz = 1.0f - abs(ex) - abs(ey);
@@ -565,7 +564,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             saturate((float)((cur16 >> 6u) & 31u) * 0.0322580636f),
             saturate((float)((cur16 >> 11u) & 31u) * 0.0322580636f));
 
-        [branch] if ((blendFactor != 0.0f) & (saturate(prevUV.x) == prevUV.x) & (saturate(prevUV.y) == prevUV.y))
+        if ((saturate(prevUV.x) == prevUV.x) & (saturate(prevUV.y) == prevUV.y))
         {
             uint2 prevHalfPix = uint2(round(prevPixF * 0.5f));
             uint prev16 = asuint(prevHalfTex.Load(int3(prevHalfPix, 0)).x);

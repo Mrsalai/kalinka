@@ -222,6 +222,7 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
 }
 
 fn wait_for(fence: &ID3D12Fence, value: u64) {
+    let start = std::time::Instant::now();
     // SAFETY: a null event waits synchronously. On failure, poll until
     // completion or device removal (GetCompletedValue returns u64::MAX).
     unsafe {
@@ -234,6 +235,7 @@ fn wait_for(fence: &ID3D12Fence, value: u64) {
             }
         }
     }
+    crate::texevents::upload_stats::fence(start.elapsed());
 }
 
 /// For the line of `crate::made`: textures made resident asynchronously,

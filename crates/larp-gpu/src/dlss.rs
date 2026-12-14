@@ -1904,7 +1904,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             r.as_raw()
         });
 
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
+        // The title mask wins below. Color is used only to synthesize its fallback.
+        let fallback_color = color_res.as_ref().filter(|_| reactive.is_none());
+        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, fallback_color) {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
             if let Some(feature) = feature {

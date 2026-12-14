@@ -39,7 +39,7 @@ const PENDING: u64 = u64::MAX;
 /// What a buffer object's copy in card memory the CPU maps has.
 pub(super) struct Direct {
     /// Where the CPU maps the copy's buffer (`len` bytes at least).
-    map: usize,
+    pub(super) map: usize,
     /// The newest submission whose take took an upload of the copy
     /// ([`PENDING`] while one waits), and the first one that can see its
     /// newest write in place.

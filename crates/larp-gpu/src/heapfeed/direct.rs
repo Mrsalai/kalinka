@@ -202,6 +202,7 @@ static WRITE_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Raised at each cut, under the feed's lock; writes in place decided under
 /// it are counted in [`WRITING`] by its parity until their bytes are written.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
+static PARKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static WRITING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Writes in place and bytes; announcements queued instead because of a
@@ -300,7 +301,14 @@ pub(super) fn written(epoch: u64, n: usize) {
     };
     #[cfg(not(target_arch = "x86_64"))]
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
+    let slot = (epoch & 1) as usize;
+    let writing = &WRITING[slot];
+    use std::sync::atomic::Ordering::SeqCst;
+    // Register before rechecking the counter. The last writer either sees a
+    // registered reader or its decrement precedes that reader's recheck.
+    if writing.fetch_sub(n as u64, SeqCst) == n as u64 && PARKED[slot].load(SeqCst) != 0 {
+        crate::fence::wake_address(writing.as_ptr().cast());
+    }
 }
 
 /// Submission `number` is past its last take of the feed's copies, under the
@@ -344,9 +352,8 @@ pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
-/// their bytes in the card buffer: a short spin, then yields, then 1 ms sleep
-/// backoff to avoid Windows priority-inversion starvation. The feed's lock is
-/// not held.
+/// their bytes in the card buffer. Spin briefly, then park on the outstanding
+/// count. The feed lock is not held. The timeout covers missing OS support.
 pub(super) fn wait_written(epoch: u64) {
     let writing = &WRITING[(epoch & 1) as usize];
     for _ in 0..2_000 {
@@ -355,15 +362,19 @@ pub(super) fn wait_written(epoch: u64) {
         }
         std::hint::spin_loop();
     }
-    let mut yields = 0u32;
-    while writing.load(Acquire) != 0 {
-        if yields < 256 {
-            yields += 1;
-            std::thread::yield_now();
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+    use std::sync::atomic::Ordering::SeqCst;
+    let parked = &PARKED[(epoch & 1) as usize];
+    parked.fetch_add(1, SeqCst);
+    loop {
+        let remaining = writing.load(SeqCst);
+        if remaining == 0 { break; }
+        // SAFETY: the atomic and the stack snapshot are live aligned u64s.
+        // If completion raced the wait, the unequal value prevents parking.
+        unsafe {
+            crate::fence::wait_on_address(writing.as_ptr().cast(), (&raw const remaining).cast(), 8, 1);
         }
     }
+    parked.fetch_sub(1, SeqCst);
 }
 
 /// The meter's line (`heapfeed::line`), when in use.

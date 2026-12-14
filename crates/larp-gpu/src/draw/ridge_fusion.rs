@@ -214,7 +214,9 @@ pub(super) fn observe(
     if max != 1 || counted || stride < 12 || stride % 4 != 0 {
         k.reject |= 1
     }
-    if k.pipeline != p.pso.as_raw() as usize || s.host_roots[0] != p.root.as_raw() as usize {
+    if (k.pipeline != p.pso.as_raw() as usize
+        && !p.alt_cbv.as_ref().is_some_and(|a| k.pipeline == a.pso.as_raw() as usize))
+        || s.host_roots[0] != p.root.as_raw() as usize {
         k.reject |= 4
     }
     let mut ms_data = None;

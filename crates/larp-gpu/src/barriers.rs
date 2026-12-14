@@ -998,8 +998,8 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
                 && access_covers(a.access[0], b.access[0])
                 && access_covers(a.access[1], b.access[1])
         };
-        kept.clear();
-        for (i, &g) in merged.iter().enumerate() {
+        for i in (0..kept.len()).rev() {
+            let g = kept[i];
             let covered = !has_split(g)
                 && kept.iter().enumerate().any(|(j, &other)| {
                     i != j
@@ -1127,9 +1127,7 @@ impl Read {
         self.host_access();
         dedup_globals(&mut self.kept);
         if compute {
-            for global in &mut self.kept {
-                *global = sanitize_compute_global(global);
-            }
+            sanitize_globals(&mut self.kept, barrier_merge_enabled());
             for texture in &mut self.textures {
                 *texture = sanitize_compute_texture(texture);
             }
@@ -1475,6 +1473,29 @@ fn sanitize_compute_texture(b: &Texture) -> Texture {
     let (sb, ab, lb) = compute_texture_side(b.sync[0], b.access[0], b.layout[0]);
     let (sa, aa, la) = compute_texture_side(b.sync[1], b.access[1], b.layout[1]);
     Texture { sync: [sb, sa], access: [ab, aa], layout: [lb, la], ..*b }
+}
+
+/// Compute sanitization can map distinct stages to identical scopes.
+/// Only drop exact repeats and global entries with no work on either side.
+fn sanitize_globals(globals: &mut Vec<Global>, merge: bool) {
+    let mut write = 0;
+    for i in 0..globals.len() {
+        let src = globals[i];
+        let g = sanitize_compute_global(&src);
+        if merge && !has_split(src) && ((g.sync == [SYNC_NONE; 2] && g.access == [ACCESS_NO_ACCESS; 2]) || globals[..write].contains(&g)) {
+            continue;
+        }
+        globals[write] = g;
+        write += 1;
+    }
+    globals.truncate(write);
+}
+
+#[cfg(test)]
+fn compute_globals(globals: &[Global], merge: bool) -> Vec<Global> {
+    let mut out = globals.to_vec();
+    sanitize_globals(&mut out, merge);
+    out
 }
 
 // Adapted from Whiskey v0.1.1. Join consecutive rectangles along just

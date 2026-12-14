@@ -102,6 +102,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::descriptor::View;
 
 mod drain;
+pub(crate) mod upload_stats;
 
 #[derive(Default)]
 pub(crate) struct DrainStats {
@@ -799,11 +800,23 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.made
+        if let Some(value) = self.made.get() {
+            return value.as_ref().map(|(texture, _)| texture);
+        }
+        let trace = crate::ridge::enabled().then(std::time::Instant::now);
+        let mut own = false;
+        let mut early_us = 0;
+        let mut from_early = false;
+        let origin = by as usize;
+        let result = self.made
             .get_or_init(|| {
+                own = true;
                 // One made early is taken; one being made early is waited
                 // for. From here on none is made early.
-                if let Some(made) = self.early.close() {
+                let early = self.early.close();
+                early_us = trace.map_or(0, |t| t.elapsed().as_micros() as u64);
+                if let Some(made) = early {
+                    from_early = true;
                     return Some(made);
                 }
                 let made = self.make_texture(by);
@@ -813,7 +826,17 @@ impl Hosted {
                 made
             })
             .as_ref()
-            .map(|(texture, _)| texture)
+            .map(|(texture, _)| texture);
+        if let Some(t) = trace {
+            let total_us = t.elapsed().as_micros() as u64;
+            if total_us >= 1000 {
+                tracing::info!(frame_id=crate::ridge::frame_id(), origin, total_us,
+                    once_us=if own {0} else {total_us}, early_us, from_early,
+                    make_us=if own && !from_early {total_us-early_us} else {0},
+                    "ridge_mip_texture");
+            }
+        }
+        result
     }
 
     /// Makes the texture ahead of the drain that needs it (`crate::mips`'s
@@ -824,7 +847,12 @@ impl Hosted {
         if self.made.get().is_some() {
             return MadeEarly::Already;
         }
+        let trace = crate::ridge::enabled().then(std::time::Instant::now);
         let made = make_early_counted(&self.early, &self.early_state, &UNDRAINED, || self.make_texture(Maker::Thread));
+        if let Some(t) = trace && t.elapsed().as_micros() >= 1000 {
+            tracing::info!(frame_id=crate::ridge::frame_id(), early_us=t.elapsed().as_micros() as u64,
+                result=?made, "ridge_mip_early");
+        }
         if made == MadeEarly::Made {
             // Into `made`, unless a drain has taken it there already.
             let _ = self.texture(Maker::Thread);
@@ -1121,14 +1149,58 @@ unsafe impl Sync for Late {}
 enum Bytes {
     /// Not read yet.
     Waiting,
-    /// One thread is reading them.
-    Reading,
+    /// One reader owns this many bytes against BOUND. Zero until cut.
+    Reading(u64),
     /// In upload memory (the buffer and the offset in it; none: they could
     /// not be detiled, no copy), with the bytes counted against [`BOUND`].
     Read(Option<(ID3D12Resource, u64)>, u64),
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
+}
+
+impl Bytes {
+    /// The caller holds QUEUE, then this upload's state, just like release.
+    /// A cut can finish after release and even after a drain of this upload.
+    /// Only the original live reader may charge the queue.
+    fn reserve(&mut self, pending: &mut u64, amount: u64) -> bool {
+        if !matches!(*self, Self::Reading(0)) {
+            if matches!(*self, Self::Dropped) {
+                upload_stats::stale();
+            }
+            return false;
+        }
+        *pending += amount;
+        *self = Self::Reading(amount);
+        true
+    }
+
+    fn finish(&mut self, mut to: Self) -> bool {
+        let Self::Reading(amount) = *self else { return false };
+        if let Self::Read(_, bytes) = &mut to {
+            *bytes = amount;
+        } else {
+            debug_assert_eq!(amount, 0);
+        }
+        *self = to;
+        true
+    }
+
+    /// Release takes the charge exactly once. A late completion must never
+    /// subtract it again from a newer upload at the same address.
+    fn cancel(&mut self) -> Option<u64> {
+        match std::mem::replace(self, Self::Dropped) {
+            Self::Dropped => None,
+            Self::Waiting => Some(0),
+            Self::Reading(bytes) => {
+                if bytes != 0 {
+                    upload_stats::cancelled(bytes);
+                }
+                Some(bytes)
+            }
+            Self::Read(_, bytes) => Some(bytes),
+        }
+    }
 }
 
 impl Late {
@@ -1148,22 +1220,24 @@ impl Late {
 fn read_late(late: &Late, by_drain: bool, wait: bool, mut stats: Option<&mut DrainStats>) -> bool {
     {
         let mut state = late.state();
-        if matches!(*state, Bytes::Reading) {
+        if matches!(*state, Bytes::Reading(_)) {
             if !wait {
                 return false;
             }
-            let at = stats.as_ref().map(|_| std::time::Instant::now());
-            while matches!(*state, Bytes::Reading) {
+            let at = std::time::Instant::now();
+            while matches!(*state, Bytes::Reading(_)) {
                 state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
             }
-            if let (Some(s), Some(at)) = (&mut stats, at) {
-                s.wait_us += at.elapsed().as_micros() as u64;
+            let elapsed = at.elapsed();
+            upload_stats::reader(elapsed);
+            if let Some(s) = &mut stats {
+                s.wait_us += elapsed.as_micros() as u64;
             }
         }
         if !matches!(*state, Bytes::Waiting) {
             return true;
         }
-        *state = Bytes::Reading;
+        *state = Bytes::Reading(0);
     }
     let at = stats.as_ref().map(|_| std::time::Instant::now());
     read_claimed(late, by_drain);
@@ -1181,10 +1255,7 @@ fn read_claimed(late: &Late, by_drain: bool) {
     // No lock is held over the read: a release marks the upload and goes on.
     let settle = |to: Bytes| {
         let mut state = late.state();
-        let kept = matches!(*state, Bytes::Reading);
-        if kept {
-            *state = to;
-        }
+        let kept = state.finish(to);
         drop(state);
         late.settled.notify_all();
         kept
@@ -1213,13 +1284,10 @@ fn read_claimed(late: &Late, by_drain: bool) {
         upload_then(
             f.total,
             |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
-            |q, cut| {
-                if !by_drain {
-                    q.bytes += f.total;
-                }
-                cut
-            },
+            |q, cut| (cut, late.state().reserve(&mut q.bytes, if by_drain { 0 } else { f.total })),
         )
+        // Drop a rejected cut outside both locks, before touching title data.
+        .and_then(|(cut, live)| live.then_some(cut))
     });
     let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
         // No upload memory: the drain's turn, which goes without the copy.
@@ -1234,8 +1302,7 @@ fn read_claimed(late: &Late, by_drain: bool) {
         }
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
-    let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
+    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), 0)) {
         // Released while it was read: the bytes may be anything.
         add(READ_RELEASED, 1);
         return;
@@ -1307,6 +1374,8 @@ struct Arena {
 #[derive(Default)]
 struct Queue {
     uploads: Vec<Pending>,
+    /// Increment whenever the append-only pending vector is taken.
+    upload_generation: u64,
     /// Title slots the events wrote, to make at the drain.
     mirrors: Vec<u64>,
     /// Title slots showing a texture whose levels with bytes changed, made
@@ -1498,10 +1567,12 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
                     gone.extend(q.arena.replace(spare));
                 }
                 Short::Wait => {
+                    let at = std::time::Instant::now();
                     g = ARENA_MADE
                         .wait_timeout(g, std::time::Duration::from_millis(100))
                         .unwrap_or_else(|e| e.into_inner())
                         .0;
+                    upload_stats::arena(at.elapsed());
                 }
                 Short::Make => {
                     // Waited out another's making: this one is made beside
@@ -3299,11 +3370,8 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             let mut freed = 0;
             for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
                 let mut state = p.late.state();
-                match std::mem::replace(&mut *state, Bytes::Dropped) {
-                    Bytes::Dropped => continue,
-                    Bytes::Read(_, bytes) => freed += bytes,
-                    Bytes::Waiting | Bytes::Reading => {}
-                }
+                let Some(bytes) = state.cancel() else { continue };
+                freed += bytes;
                 drop(state);
                 p.late.settled.notify_all();
                 add(DROPPED, 1);
@@ -4335,19 +4403,25 @@ pub(crate) fn take(mut stats: Option<&mut DrainStats>) -> Option<Drained> {
     if filled_on() {
         filled_watch();
     }
+    let mut cursor = drain::Cursor::default();
+    let mut unread = Vec::new();
     let (pending, mut mirrors, unbind, mut remakes) = loop {
         let taken = with_queue(|q| {
-            let unread: Vec<_> = q.uploads.iter()
-                .filter(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading))
-                .map(|p| p.late.clone())
-                .collect();
+            // assist settled the previous prefix outside QUEUE. New uploads
+            // still join this submission; release can still reject any slot.
+            for p in cursor.suffix(q.upload_generation, &q.uploads) {
+                if matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading(_)) {
+                    unread.push(p.late.clone());
+                }
+            }
             if !unread.is_empty() {
-                return Err(unread);
+                return Err(());
             }
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() {
                 return Ok(None);
             }
             q.bytes = 0;
+            q.upload_generation = q.upload_generation.wrapping_add(1);
             Ok(Some((
                 std::mem::take(&mut q.uploads),
                 std::mem::take(&mut q.mirrors),
@@ -4357,7 +4431,7 @@ pub(crate) fn take(mut stats: Option<&mut DrainStats>) -> Option<Drained> {
         });
         match taken {
             Ok(taken) => break taken?,
-            Err(unread) => {
+            Err(()) => {
                 drain::assist(&unread, |a, b| {
                     a.address == b.address || Arc::ptr_eq(&a.hosted, &b.hosted)
                 }, |late, wait| {
@@ -4365,6 +4439,8 @@ pub(crate) fn take(mut stats: Option<&mut DrainStats>) -> Option<Drained> {
                     if !done && let Some(s) = &mut stats { s.busy += 1; }
                     done
                 });
+                // Drop references outside the queue lock, reuse capacity.
+                unread.clear();
             }
         }
     };
@@ -6243,5 +6319,70 @@ mod arena_tests {
         assert!(!ahead(Some(ARENA), SPARES, false), "spares full");
         assert!(!ahead(Some(ARENA), 0, true), "one is being made");
         assert!(!ahead(Some(0), SPARES - 1, true), "one is being made");
+    }
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::{BOUND, Bytes};
+
+    #[test]
+    fn release_during_detile_refunds_room_before_the_next_drain() {
+        let chunk = 16 << 20;
+        let mut pending = BOUND - chunk;
+        let mut old = Bytes::Reading(0);
+        assert!(old.reserve(&mut pending, chunk));
+        assert_eq!(pending, BOUND);
+        pending -= old.cancel().unwrap();
+        assert_eq!(old.cancel(), None);
+        assert_eq!(pending, BOUND - chunk);
+        let mut replacement = Bytes::Reading(0);
+        assert!(replacement.reserve(&mut pending, chunk));
+        assert!(!old.finish(Bytes::Read(None, 0)));
+        assert_eq!(pending, BOUND);
+        assert_eq!(replacement.cancel(), Some(chunk));
+    }
+
+    #[test]
+    fn release_then_drain_rejects_stale_arena_completion() {
+        let mut old = Bytes::Reading(0);
+        assert_eq!(old.cancel(), Some(0));
+        // The old cut was awaiting arena allocation while the queue drained.
+        let mut pending = 0;
+        let mut new = Bytes::Reading(0);
+        assert!(new.reserve(&mut pending, 40));
+        assert!(!old.reserve(&mut pending, 100));
+        assert!(!old.finish(Bytes::Waiting));
+        assert_eq!(old.cancel(), None);
+        assert_eq!(pending, 40);
+        pending -= new.cancel().unwrap();
+        assert_eq!(pending, 0);
+    }
+
+    #[test]
+    fn settled_read_owns_its_charge_until_release_or_drain() {
+        let mut pending = 0;
+        let mut state = Bytes::Reading(0);
+        assert!(state.reserve(&mut pending, 4096));
+        assert!(!state.reserve(&mut pending, 4096));
+        assert!(state.finish(Bytes::Read(None, 0)));
+        assert!(matches!(state, Bytes::Read(None, 4096)));
+        assert_eq!(pending, 4096);
+        pending -= state.cancel().unwrap();
+        assert_eq!(pending, 0);
+        assert_eq!(state.cancel(), None);
+    }
+
+    #[test]
+    fn deferred_and_drain_reads_do_not_consume_background_room() {
+        let mut pending = BOUND;
+        let mut state = Bytes::Reading(0);
+        assert!(state.finish(Bytes::Waiting));
+        assert_eq!(state.cancel(), Some(0));
+        let mut drain = Bytes::Reading(0);
+        assert!(drain.reserve(&mut pending, 0));
+        assert!(drain.finish(Bytes::Read(None, 0)));
+        assert_eq!(drain.cancel(), Some(0));
+        assert_eq!(pending, BOUND);
     }
 }

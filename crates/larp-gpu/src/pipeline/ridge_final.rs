@@ -6,6 +6,9 @@ use larp_shader::{Container, DxilProgram, FourCC, ShaderKind};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[path = "ridge_wave6.rs"]
+mod wave6;
+
 struct Pair {
     stage: &'static str,
     id: &'static str,
@@ -177,6 +180,14 @@ pub(super) fn select(
     quad: bool,
     fallback: bool,
 ) -> Option<Arc<[u8]>> {
+    // Both warm-cache replay and live creation reach this point with the
+    // actual host DXIL. The PSO key is derived from the returned bytes.
+    let wave = wave6::select(stage, hash, origin, bytes, quad, fallback);
+    #[cfg(test)]
+    super::super::ridge6_device_test::observe_wave(hash, wave.as_deref(), fallback);
+    if let Some(code) = wave {
+        return Some(code);
+    }
     let index = index()?;
     let found = index.lookup(stage, bytes);
     let code = found

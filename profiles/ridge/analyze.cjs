@@ -9,9 +9,10 @@ const fields=s=>Object.fromEntries([...s.matchAll(/(\w+)=("(?:\\.|[^"])*"|[^\s]+
 for(const raw of fs.readFileSync(input,'utf8').split(/\r?\n/)){
  const line=raw.replace(/\x1b\[[\d;]*m/g,'')
  if(line.startsWith('[launcher] Play ')&&!line.includes('finished'))reset()
- const m=line.match(/\bridge_(window|compact|prep|texture|cpu|thin|gpu_missed|gpu|pass|work|table|final)\b(.*)/)
+ const m=line.match(/\bridge_(window|compact|fed_cbv|prep|texture|cpu|thin_tail|thin|gpu_missed|gpu|pass|work|table|final)\b(.*)/)
  if(!m)continue
  const [,kind,s]=m,f=fields(s),seq=+f.seq
+ if(kind==='fed_cbv')f.residuals=s.match(/residuals=\[([^\]]*)\]/)?.[1]||''
  const ts=line.match(/\d{4}-\d\d-\d\dT[0-9:.]+Z/)?.[0]
  if(ts)f.end_msk=new Date(Date.parse(ts)+10800000).toISOString().slice(0,23)
  if(kind==='final'){if(f.stage)final.push(f);continue}
@@ -89,17 +90,32 @@ if(!Object.keys(passes).length){
  if(discrepancies)process.exitCode=2
 }
 const compact=extra.filter(v=>v.kind==='compact'),coverage={}
-for(let k of ['binds','fallback','ms','ps','shared','ms_0a2e','fallback_0a2e','words','cs','fallback_cs','ms_df4b','fallback_df4b','ms_674e','fallback_674e','ms_fd08','fallback_fd08','ms_dbbc','fallback_dbbc'])coverage[k]=compact.reduce((s,v)=>s+ +(v[k]||0),0)
+const fed_cbv=extra.filter(v=>v.kind==='fed_cbv')
+if(fed_cbv.length){
+ const totals=Object.fromEntries(['binds','made','plain','plan','view','mismatch','bounds','hazard','slots'].map(k=>[k,fed_cbv.reduce((n,r)=>n+Number(r[k]||0),0)]))
+ const attempts=Object.entries(totals).reduce((n,[k,v])=>n+(k==='binds'?0:v),0)
+ console.log({fed_cbv:{...totals,attempts,accepted_pct:fixed(100*totals.made/attempts)}})
+}
+for(let k of ['binds','fallback','ms','ps','shared','ms_0a2e','fallback_0a2e','words','cs','fallback_cs','ms_df4b','fallback_df4b','ms_674e','fallback_674e','ms_fd08','fallback_fd08','ms_dbbc','fallback_dbbc','reused_cbv'])coverage[k]=compact.reduce((s,v)=>s+ +(v[k]||0),0)
 const prep=extra.filter(v=>v.kind==='prep')
 const breakdown=prep.map(v=>({...v,largest:Object.entries(v).filter(([k])=>k.endsWith('_us')&&!/^(dt|hitch|net|settled|peak)_us$/.test(k)).sort((a,b)=>+b[1]-a[1])[0]?.[0]}))
 csv('prep',breakdown)
+// A tail row is emitted when handing off translated lists is slow,
+// including windows without GPU probes. Join by frame, not log order.
+const frameIndex=new Map(cpu.map(v=>[v.id,v]))
+const tails=extra.filter(v=>v.kind==='thin_tail')
+csv('thin-tail',tails.map(v=>{
+ const id=+v.frame, t=frameIndex.get(id)
+ return {...v,dt_us:t?.dt_us,draws:t?.draws,thin_us:t?.thin,gpu_wait_us:t?.gpu_wait,
+  prev_draws:frameIndex.get(id-1)?.draws,next_draws:frameIndex.get(id+1)?.draws}
+}))
 const texture=extra.filter(v=>v.kind==='texture')
 const byFrame=new Map(prep.map(v=>[v.seq+'-'+v.frame,v]))
 csv('texture',texture.map(v=>{
  const frame=byFrame.get(v.seq+'-'+v.frame)
  return {...v,dt_us:frame?.dt_us,hitch_us:frame?.hitch_us}
 }))
-console.log({coverage,prepRows:prep.length,textureRows:texture.length})
+console.log({coverage,tailRows:tails.length,prepRows:prep.length,textureRows:texture.length})
 
 const totals={},ranking={}
 for(const g of Object.values(gpu)){
@@ -111,6 +127,6 @@ for(const r of Object.values(passes)){
  row.us+=r.us;row.n+=r.n;row.visible_us_per_sample=fixed(row.us/totals[r.q])
 }
 const top=Object.values(ranking).sort((a,b)=>a.q-b.q||b.us-a.us)
-for(const [k,v] of Object.entries({windows,cpu,gpu,passes,extra,final,cycles,top,compact,fusion,runs}))csv(k,Object.values(v))
+for(const [k,v] of Object.entries({windows,cpu,gpu,passes,extra,final,cycles,top,compact,fed_cbv,fusion,runs}))csv(k,Object.values(v))
 console.log({windows:Object.keys(windows).length,cpu:cpu.length,malformed:bad,missedLists:missed,queueSamples:totals,similarCycles:cycles.filter(c=>c.similar).length,observedDeltaMs:fixed(avg(cycles.filter(c=>c.similar).map(c=>c.delta_ms))),final:final.at(-1),top:top.slice(0,4)})
 if(!cpu.length||!top.length||!final.length||bad)process.exitCode=2

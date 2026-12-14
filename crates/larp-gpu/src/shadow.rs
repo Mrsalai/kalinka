@@ -54,10 +54,12 @@ use crate::host::{HostList, host};
 
 /// `LARP_OBJECT_DIRECT=1` (opt-in, default off): buffer objects written in place.
 mod objdirect;
+mod spares;
 
 /// `LARP_OBJECT_DIRECT`'s line with the frame line, when in use.
 pub(crate) fn object_direct_line(frames: f64) {
     objdirect::line(frames);
+    spares::line();
 }
 
 /// Diagnostics, `LARP_OBJECT_DIRECT`: at a submission, the next copies
@@ -319,12 +321,34 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
+/// Parses a MiB cap from `raw`, returning bytes (`saturating_mul(1 << 20)` so
+/// huge values never wrap) or `default` when unset or invalid.
+fn parse_mb_cap(raw: Option<&str>, default: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mb| mb.saturating_mul(1 << 20))
+        .unwrap_or(default)
+}
+
+fn env_mb_cap(var: &str, default: u64, label: &str) -> u64 {
+    let raw = std::env::var(var).ok();
+    let val = parse_mb_cap(raw.as_deref(), default);
+    if val != default {
+        tracing::info!(mb = val >> 20, "shadow: {label} VRAM cap set ({var})");
+    }
+    val
+}
+
+fn card_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| env_mb_cap("LARP_CARD_COPIES_MB", CARD_MOST, "card copies"))
+}
+
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_most());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -431,12 +455,17 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
     }
 }
 
+fn window_mapped_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| env_mb_cap("LARP_WINDOW_MAPPED_MB", WINDOW_MAPPED_MOST, "mapped window"))
+}
+
 /// A buffer of `size` bytes in the card's memory that the CPU maps, for a
-/// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
+/// window, if it is to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > window_mapped_most() {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -1937,6 +1966,11 @@ impl Drop for Shadow {
             MAPPED[0].fetch_sub(self.len, Ordering::Relaxed);
         }
         if self.uploaded.is_some() {
+            if let Some(direct) = &self.object_direct
+                && self.slab.is_none()
+            {
+                spares::put(self.len.next_multiple_of(1 << 16), &self.buffer, direct.map);
+            }
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
         } else if self.fed {
@@ -2101,6 +2135,7 @@ fn let_go_idle_with<T>(
         return;
     }
     let idle_ms = crate::host::ram_idle_ms(available);
+    let idle_ms = if crate::cardmem::reclaiming() { idle_ms.min(3000) } else { idle_ms };
     // Pre-filter under the shared read lock so active sweeps never stall
     // recording threads on `LOOSE.write()` when zero windows are eligible,
     // and only candidate keys are re-verified under the exclusive write lock.
@@ -2698,7 +2733,7 @@ impl Shadow {
         // maps, written in place at first use and closes ([`objdirect`]); else, or where it
         // cannot be made, as before.
         let direct = if crate::bufobj::direct_wanted() {
-            host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null())
+            spares::take(size).or_else(|| host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null()))
         } else {
             None
         };
@@ -3326,7 +3361,7 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = if self.has_pending.load(Ordering::Acquire) {
+        let busy: Vec<(usize, usize)> = if self.has_pending.load(Ordering::Acquire) {
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -3337,6 +3372,11 @@ impl Shadow {
         } else {
             Vec::new()
         };
+        // All consumers must see the same pending-write snapshot. Sort and
+        // subtract it once; keep the common, uncontended case on the stack.
+        let whole = [(from, to)];
+        let split = (!busy.is_empty()).then(|| outside(from, to, busy));
+        let gaps = split.as_deref().unwrap_or(&whole);
         // Diagnostics: the bytes left alone under shader writes
         // (`crate::askwhy`).
         #[cfg(feature = "diagnostics")]
@@ -4990,6 +5030,16 @@ pub(crate) fn in_null_page(address: u64) -> bool {
 /// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
 /// or `None` if it could not be made.
 pub(crate) fn zeros() -> Option<u64> {
+    zeros_made().map(|z| z.1)
+}
+
+/// [`zeros`]'s buffer: a copy source of up to 64 KiB of zeros
+/// (`crate::host::HostList::card_constants_padded`).
+pub(crate) fn zeros_buffer() -> Option<&'static ID3D12Resource> {
+    zeros_made().map(|z| &z.0)
+}
+
+fn zeros_made() -> Option<&'static (ID3D12Resource, u64)> {
     static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
     ZEROS
         .get_or_init(|| {
@@ -5001,7 +5051,6 @@ pub(crate) fn zeros() -> Option<u64> {
             Some((buffer, gpu))
         })
         .as_ref()
-        .map(|z| z.1)
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
@@ -6155,12 +6204,12 @@ fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
 pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
     let (start, len) = copy.span();
     let replacement = if copy.window {
-        if MAPPED[0].load(Ordering::Relaxed) + bytes > WINDOW_MAPPED_MOST {
+        if MAPPED[0].load(Ordering::Relaxed) + bytes > window_mapped_most() {
             return false;
         }
         window_mirror(start, len, true)
     } else {
-        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > CARD_MOST {
+        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > card_most() {
             return false;
         }
         mirrored(start, len, true)
@@ -7520,5 +7569,16 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn mb_cap_override_parses_bounds_zero_and_saturates_overflow() {
+        use super::{CARD_MOST, WINDOW_MAPPED_MOST, parse_mb_cap};
+        assert_eq!(parse_mb_cap(None, CARD_MOST), CARD_MOST);
+        assert_eq!(parse_mb_cap(Some(""), CARD_MOST), CARD_MOST);
+        assert_eq!(parse_mb_cap(Some("not-a-number"), CARD_MOST), CARD_MOST);
+        assert_eq!(parse_mb_cap(Some(" 512 "), CARD_MOST), 512 << 20);
+        assert_eq!(parse_mb_cap(Some("0"), WINDOW_MAPPED_MOST), 0);
+        assert_eq!(parse_mb_cap(Some(&u64::MAX.to_string()), CARD_MOST), u64::MAX);
     }
 }

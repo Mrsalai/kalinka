@@ -451,6 +451,9 @@ struct Op {
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     let urgent = URGENT.load(Ordering::Acquire);
+    // Keep the published deadline in normal-grace units. An earlier check
+    // under pressure still revalidates the user count and timestamp.
+    let advance = if crate::cardmem::reclaiming() { IDLE_US / 2 } else { 0 };
     let now = if urgent {
         crate::host::now_us()
     } else {
@@ -461,7 +464,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         let now = crate::host::now_us();
         #[cfg(all(test, windows))]
         let now = idle_test::NOW.take().unwrap_or(now);
-        if now < next {
+        if now < next.saturating_sub(advance) {
             return;
         }
         now
@@ -494,7 +497,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            // Limit accelerated unmaps per submit. Never delay normally due work.
+            let grace = if unmaps.len() < 16 { IDLE_US - advance } else { IDLE_US };
+            if at.saturating_add(grace) > now {
                 break;
             }
             idle.pop_front();

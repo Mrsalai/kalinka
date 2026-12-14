@@ -1,6 +1,31 @@
 //! One worker and one submission thread. Only reorder *CPU reads*, never
 //! modify the pending queue or GPU copy order. A busy read stays registered
 //! so release can still reject it while the submission thread helps.
+
+/// A producer only appends, and cancellation leaves a Dropped entry in
+/// place. Another drain can replace the whole vector between two passes,
+/// even with one of exactly the same length.
+#[derive(Default)]
+pub(super) struct Cursor {
+    generation: u64,
+    scanned: usize,
+}
+
+impl Cursor {
+    /// Call again only after assist has settled every job from this slice.
+    /// A drain always finishes its own reads, even when staging fails.
+    pub(super) fn suffix<'a, T>(&mut self, generation: u64, uploads: &'a [T]) -> &'a [T] {
+        let start = if self.generation == generation && self.scanned <= uploads.len() {
+            self.scanned
+        } else {
+            0
+        };
+        self.generation = generation;
+        self.scanned = uploads.len();
+        &uploads[start..]
+    }
+}
+
 pub(super) fn assist<T>(
     jobs: &[T],
     same: impl Fn(&T, &T) -> bool,
@@ -81,6 +106,42 @@ impl<T> Lingers<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scan_resets_if_another_drain_replaces_the_queue() {
+        let mut cursor = Cursor::default();
+        assert_eq!(cursor.suffix(0, &[1, 2]), [1, 2]);
+        assert_eq!(cursor.suffix(1, &[3, 4]), [3, 4]);
+        assert_eq!(cursor.suffix(2, &[5, 6, 7]), [5, 6, 7]);
+        assert!(cursor.suffix(2, &[5, 6, 7]).is_empty());
+        assert_eq!(cursor.suffix(3, &[8]), [8]);
+    }
+
+    #[test]
+    fn assist_settles_busy_prefix_before_scanning_appends() {
+        use std::cell::Cell;
+        // Waiting, Reading (worker can return to Waiting), Read, Dropped.
+        let mut states = vec![Cell::new(0), Cell::new(1), Cell::new(0), Cell::new(2)];
+        let mut cursor = Cursor::default();
+        let mut scans = 0;
+        for round in 0..=32 {
+            let suffix = cursor.suffix(0, &states);
+            scans += suffix.len();
+            assist(suffix, |a, b| std::ptr::eq(a, b), |job, wait| {
+                if job.get() == 1 && !wait {
+                    job.set(0);
+                    return false;
+                }
+                if job.get() < 2 { job.set(2); }
+                true
+            });
+            assert!(states.iter().all(|s| s.get() >= 2));
+            states[round].set(3);
+            if round < 32 { states.extend([Cell::new(1), Cell::new(0)]); }
+        }
+        assert!(cursor.suffix(0, &states).is_empty());
+        assert_eq!(scans, states.len());
+    }
+
     #[test]
     fn read_independent_jobs_before_waiting_but_same_texture_in_order() {
         let mut order = Vec::new();

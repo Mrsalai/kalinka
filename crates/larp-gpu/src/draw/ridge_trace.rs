@@ -145,7 +145,7 @@ pub(super) fn direct(s: &State, kind: &'static str, x: u32, y: u32, z: u32) {
         work(
             seq,
             s,
-            p,
+            &p,
             kind,
             Stats {
                 n: 1,

@@ -208,5 +208,7 @@
   "fd08d25a8c755b78.mesh.dxil": "ab8bc2eb61afce443c4e5b02c9d006b50d1d2b560964ff60b9c3dcc7add3cbde",
   "ffd9788ba9fec033.compute.dxil": "709660f7e5ae36dd14028c3a200ecf4ff57af608eb63eebdfa9775f5e19b1fe3",
   "ffd9788ba9fec033.compute.views": "c0ef0cc6c2cfc7f986b51f9eb8686889e66981e27eb6959a2fd0b0cc732f6488",
-  "nvidia-od/191ecaed66eea3b1.compute.dxil": "6cc5bd57d9a5496af2ba30ad24c15c677db0eb38d503fb1c52f082831f5d9f0c"
+  "nvidia-od/191ecaed66eea3b1.compute.dxil": "6cc5bd57d9a5496af2ba30ad24c15c677db0eb38d503fb1c52f082831f5d9f0c",
+  "0aa7934094794dbf.compute.dxil": "2b648af97334ef7a3784544820bb995d4343f3eaa5eb07496dffe0271a6f025c",
+  "e4a9f58e3acfcf7b.compute.interface": "7f318032e5f6a62eb156563074d8ed66bcf99a68d4fed2962250dae683037124"
 }

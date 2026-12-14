@@ -50,6 +50,50 @@ use crate::hostmem::Pool;
 
 pub(crate) mod placeline;
 
+pub(crate) fn ridge_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RIDGE_MEMORY").as_deref() == Ok("1"))
+}
+
+// One pressure decision per frame. Never query DXGI or take the budget lock
+// from the allocator, the sparse registry or the descriptor sweep.
+static RECLAIM: AtomicU64 = AtomicU64::new(0);
+const TRIGGER: u64 = 8;
+const HOLD: u64 = 32;
+
+fn next_reclaim(old: u64, sample: Option<Figures>) -> u64 {
+    let Some(f) = sample.filter(|f| f.budget > 0) else { return 0 };
+    if f.used > f.budget {
+        if old >= TRIGGER - 1 { HOLD } else { old + 1 }
+    } else if old < TRIGGER || f.used <= f.target() {
+        0
+    } else if old == TRIGGER {
+        0
+    } else {
+        old - 1
+    }
+}
+
+pub(crate) fn reclaiming() -> bool {
+    RECLAIM.load(Relaxed) >= TRIGGER
+}
+
+#[test]
+fn ridge_memory_hysteresis() {
+    let sample = |used| Some(Figures { budget: 10000 << 20, system: 10000 << 20, used: used << 20 });
+    let mut state = 0;
+    for _ in 0..7 { state = next_reclaim(state, sample(11000u64)); }
+    assert!(state < TRIGGER);
+    assert_eq!(next_reclaim(state, sample(9900)), 0);
+    state = next_reclaim(state, sample(11000));
+    assert_eq!(state, HOLD);
+    assert_eq!(next_reclaim(state, None), 0);
+    assert_eq!(next_reclaim(state, sample(9000)), 0);
+    for _ in 0..24 { state = next_reclaim(state, sample(9900)); }
+    assert_eq!(state, TRIGGER);
+    assert_eq!(next_reclaim(state, sample(9900)), 0);
+}
+
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -462,6 +506,11 @@ pub(crate) fn pressure_tick(frame: u64) {
     // Only this function accesses PRESSURE, always by try_lock. Serialize
     // the sample and elastic step so two ticks cannot consume the same event.
     let Ok(mut g) = PRESSURE.try_lock() else { return };
+    if ridge_memory() {
+        let old = RECLAIM.load(Relaxed);
+        let new = next_reclaim(old, card);
+        if new != old { RECLAIM.store(new, Relaxed); }
+    }
     let Some((budget_total, space_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let (p, seen, window) = &mut *g;
     let delta = seen.sample(budget_total, space_total);
@@ -529,6 +578,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
+        reclaim = reclaiming(),
         budget_samples = interval.samples,
         over_target_samples = interval.over_target,
         at_budget_samples = interval.at_budget,
@@ -550,6 +600,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
         "card memory summary"
     );
+    crate::ownedslab::report();
     #[cfg(feature = "diagnostics")]
     placeline::pressure_log::summary();
 }
@@ -558,6 +609,11 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
 /// (LarpCity PR #5691.)
 pub fn pressure_level() -> u32 {
     PRESSURE_LEVEL.load(Relaxed) as u32
+}
+
+/// True when VRAM streaming pressure is active (`pressure_level() >= 1`).
+pub fn mip_pressure() -> bool {
+    PRESSURE_LEVEL.load(Relaxed) >= 1
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.

@@ -14,6 +14,16 @@ thread_local! {
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// Number of live `dx.op.barrier` calls in the most recently finished shader
+    /// on this thread.
+    static LAST_BARRIERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn last_barriers() -> u32 {
+    LAST_BARRIERS.get()
+}
+
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
@@ -114,6 +124,63 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
 /// alone ([`super::HostShader::slot_views`]): the host then makes no view
 /// of them.
 pub const SLOT_TABLES: u8 = 252;
+
+/// `t<SLOT_DIRECT_BASE + k>` in [`ROOT_CBV_SPACE`]: a root SRV the host
+/// binds at the constants of a table's constant view the shader reads only
+/// at offsets fixed in its code ([`super::DirectConstant`]), in place of
+/// that view's dword in the lists ([`SLOT_TABLES`]). Clear of the title's
+/// root parameters (below 64) and of every slot of ours above.
+pub const SLOT_DIRECT_BASE: u8 = 128;
+/// How many [`SLOT_DIRECT_BASE`] slots a shader may take.
+pub const MAX_DIRECT_SLOTS: u8 = 16;
+
+/// Whether root SRV `slot` is a table constant view's ([`SLOT_DIRECT_BASE`]).
+pub const fn is_direct_constant_slot(slot: u8) -> bool {
+    slot >= SLOT_DIRECT_BASE && slot < SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS
+}
+
+/// Where the bytes a root SRV of a table's constant view reads lie
+/// (`larp-gpu`'s `draw::Constants`), for [`direct_plan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectSource {
+    /// In the heap view of the card buffer: a list reads on to the buffer's end there.
+    Heap,
+    /// A host copy's bytes on the card, or a point-in-list copy of them: title memory
+    /// may not have them yet.
+    Card,
+    /// Bytes the CPU fills from title memory.
+    Cpu,
+}
+
+/// How a root SRV of a table's constant view reads `end` bytes ([`direct_plan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectPlan {
+    /// At the view's bytes where they lie.
+    InPlace,
+    /// A copy of the view's first `copy` bytes, then zeros up to `end`: made on the
+    /// card for bytes on the card (`on_card`), filled from title memory otherwise.
+    Padded { copy: u64, on_card: bool },
+}
+
+/// How a root SRV of a table's constant view of `size` bytes reads the `end` bytes its
+/// shader reads, `room` bytes lying in its buffer from the view's first. A root SRV has
+/// no bounds, so it must read what the view's raw view in a list reads (`larp-gpu`'s
+/// `raw_at`): the view's bytes on to its size rounded up to 256, and zeros past that; in
+/// the heap view, on to the buffer's end. In place where every byte read is one of
+/// those; else a copy of the view's bytes with zeros after them.
+pub fn direct_plan(source: DirectSource, room: u64, size: u32, end: u32) -> DirectPlan {
+    let (size, end) = (u64::from(size), u64::from(end));
+    let readable = match source {
+        DirectSource::Heap => room,
+        DirectSource::Card | DirectSource::Cpu => room.min(size.next_multiple_of(256)),
+    };
+    if end <= readable {
+        return DirectPlan::InPlace;
+    }
+    // (Past the heap view's end only: all the buffer has left, as the list read it.)
+    let copy = if source == DirectSource::Heap { room } else { size.min(end) };
+    DirectPlan::Padded { copy, on_card: source != DirectSource::Cpu }
+}
 
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its constants lie in title memory the card reads in place.
@@ -1012,6 +1079,35 @@ impl Shader {
     }
 
     /// The finished container.
+    pub(crate) fn try_fold_mesh_wave32(&mut self) -> bool {
+        if !super::host_uses_wave32() {
+            return false;
+        }
+        let Some(mesh) = self.mesh else {
+            return false;
+        };
+        if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() {
+            return false;
+        }
+        if self.wave_size.is_some_and(|w| w != 32) {
+            return false;
+        }
+        let Some([threads, 1, 1]) = self.threads else {
+            return false;
+        };
+        if threads <= 32 || threads % 32 != 0 || threads > 128 {
+            return false;
+        }
+        let passes = threads / 32;
+        if self.m.fold_mesh_wave32(passes, self.t.i32) {
+            self.threads = Some([32, 1, 1]);
+            #[cfg(test)]
+            MESH_FOLDS.set(MESH_FOLDS.get() + 1);
+            true
+        } else {
+            false
+        }
+    }
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
@@ -1046,7 +1142,11 @@ impl Shader {
                 }
             }
         }
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let ridge = super::bitcode::opt::RIDGE_CLAMP | super::bitcode::opt::RIDGE_TABLES | super::bitcode::opt::RIDGE_SUBREADS;
+        if passes & ridge != 0 && super::preserve_profile_dxil(super::by_hash::current_hash()) {
+            passes &= !ridge;
+        }
         if passes != 0 {
             self.m.optimise(passes);
             if (self.threads.is_some() || self.pixel)
@@ -1055,6 +1155,13 @@ impl Shader {
                 && passes & super::bitcode::opt::GUARDS != 0
             {
                 self.m.guard_material_work();
+            }
+            static FOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if self.mesh.is_some() && (cfg!(test) || *FOLD.get_or_init(|| std::env::var("LARP_RIDGE_FOLD").as_deref()==Ok("1")))
+                && !super::ridge_fixed(super::by_hash::current_hash())
+                && self.try_fold_mesh_wave32() {
+                self.m.drop_unused_functions();
+                FOLDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let used = self.m.usage();
             for (flag, used) in [
@@ -1077,6 +1184,7 @@ impl Shader {
                 self.flags |= flags::EARLY_DEPTH;
             }
         }
+        LAST_BARRIERS.set(self.m.barrier_count());
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1885,4 +1993,309 @@ mod tests {
             assert!(!check(true, false, |_, _| {}, Some(kind)), "kind {kind} must reject EARLY_DEPTH");
         }
     }
+}
+#[cfg(test)]
+thread_local! {
+    /// How many mesh shaders [`Shader::try_fold_mesh_wave32`] folded on this thread, for tests.
+    pub(crate) static MESH_FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod mesh_fold_tests {
+    use super::*;
+    use super::super::bitcode::Term;
+
+    use super::super::lower::TEST_HOST_WAVE32;
+    struct ResetWave(Option<bool>);
+    impl Drop for ResetWave {
+        fn drop(&mut self) {
+            TEST_HOST_WAVE32.set(self.0);
+        }
+    }
+
+    fn build_mesh(component_id: bool, out_rows: u32, with_lds: bool, with_barrier: bool, with_quad: bool, with_uav_store: bool) -> Shader {
+        let mut s = Shader::new(false);
+        s.threads = Some([128, 1, 1]);
+        s.mesh = Some(Mesh {
+            max_vertices: 128,
+            max_primitives: 128,
+            topology: 2,
+        });
+        for row in 0..out_rows {
+            s.outputs.push(SigElement {
+                name: if row == 0 { "SV_Position".into() } else { "TEXCOORD".into() },
+                index: if row == 0 { 0 } else { row - 1 },
+                kind: if row == 0 { 3 } else { 0 },
+                comp: 9,
+                interp: 0,
+                row: Some(row),
+                col: 0,
+                cols: 4,
+                usage: 0xF,
+                half: false,
+            });
+        }
+        if with_lds {
+            s.lds_dwords = 16;
+            let _ = s.lds();
+        }
+        let b = s.entry;
+        let void = s.t.void;
+        let i32t = s.t.i32;
+        let c128 = s.m.i32(128);
+        s.op(b, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[c128, c128]);
+        let tid = if component_id {
+            let x = s.m.i32(0);
+            s.op(b, "threadIdInGroup.i32", Attr::ReadNone, i32t, 95, &[x])
+        } else {
+            s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
+        };
+        if with_barrier {
+            let m9 = s.m.i32(9);
+            s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[m9]);
+        }
+        if with_quad {
+            let lane0 = s.m.i32(0);
+            let _ = s.op(b, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[tid, lane0]);
+        }
+        if with_uav_store {
+            let uav = s.root_uav_handle(0);
+            let zero = s.m.i32(0);
+            let undef = s.m.undef(i32t);
+            let mask = s.m.i8(1);
+            let align = s.m.i32(4);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, undef, tid, undef, undef, undef, mask, align]);
+        }
+        let z = s.m.i32(0);
+        let zero_f = s.m.f32(0);
+        for col in 0..4u8 {
+            let col = s.m.i8(col);
+            let args = [z, z, col, zero_f, tid];
+            s.op(b, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &args);
+        }
+        s.op(b, "emitIndices", Attr::NoUnwind, void, 169, &[tid, z, z, z]);
+        s.m.terminate(b, Term::Ret);
+        s
+    }
+
+    #[test]
+    fn finish_folds_opcode_95_without_an_unused_declaration() {
+        use super::super::validator::Validator;
+        let _guard = ResetWave(TEST_HOST_WAVE32.replace(Some(true)));
+        let mut validator = Validator::load(Validator::default_path().as_deref()).ok();
+        for rows in [1, 9, 16] {
+            let before = MESH_FOLDS.get();
+            let mut dxil = build_mesh(true, rows, false, false, false, false).finish();
+            assert_eq!(MESH_FOLDS.get(), before + 1);
+            if let Some(v) = &mut validator {
+                v.validate(&mut dxil).expect("folded opcode 95 must validate");
+            }
+        }
+    }
+
+    #[test]
+    fn a_mesh_whose_lanes_never_meet_folds_to_one_wave_of_32() {
+        let _guard = ResetWave(TEST_HOST_WAVE32.replace(Some(true)));
+
+
+
+        let make_mesh = |rows, lds, barrier, quad, store| {
+            build_mesh(false, rows, lds, barrier, quad, store)
+        };
+        // Every row the 32 lanes write over their passes: each of the 128 exactly once,
+        // as the vertex of its SV_Position and as its primitive.
+        let rows_written = |s: &Shader| {
+            let mut vertices = Vec::new();
+            let mut primitives = Vec::new();
+            for lane in 0..32 {
+                for (code, row) in s.m.mesh_rows_of_lane(lane) {
+                    if code == 171 {
+                        vertices.push(row);
+                    } else {
+                        primitives.push(row);
+                    }
+                }
+            }
+            vertices.sort_unstable();
+            vertices.dedup();
+            primitives.sort_unstable();
+            (vertices, primitives)
+        };
+        let validate = |dxil: Vec<u8>, what: &str| {
+            use super::super::validator::Validator;
+            if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+                let mut copy = dxil;
+                v.validate(&mut copy)
+                    .unwrap_or_else(|e| panic!("{what}: DXIL validation failed: {e:?}"));
+            }
+        };
+
+        // 0. Waves of 32 fold on non-Intel hosts too.
+
+        let mut s_other = make_mesh(1, false, false, false, false);
+        assert!(s_other.try_fold_mesh_wave32());
+        assert_eq!(s_other.threads, Some([32, 1, 1]));
+
+        // 1. Waves of 64 (AMD): left as it is.
+        TEST_HOST_WAVE32.set(Some(false));
+        let mut s_wave64 = make_mesh(1, false, false, false, false);
+        assert!(!s_wave64.try_fold_mesh_wave32());
+        assert_eq!(s_wave64.threads, Some([128, 1, 1]));
+        TEST_HOST_WAVE32.set(Some(true));
+
+        // 2. Intel Wave32 hosts also fold, whatever the output size.
+
+        for rows in [1, 9, 16] {
+            let mut s = make_mesh(rows, false, false, false, false);
+            assert!(s.try_fold_mesh_wave32(), "{rows} rows");
+            assert_eq!(s.threads, Some([32, 1, 1]));
+            let (counts_b0, counts_all, flat_calls, reached) = s.m.mesh_fold_summary();
+            assert_eq!((counts_b0, counts_all), (1, 1), "setMeshOutputCounts once, in block 0");
+            assert_eq!(flat_calls, 1, "flattenedThreadIdInGroup once, in block 0");
+            assert!(reached >= 4, "entry, loop header, body, latch, exit");
+            let (vertices, primitives) = rows_written(&s);
+            let all: Vec<i64> = (0..128).collect();
+            assert_eq!(vertices, all, "{rows} rows: each pass writes its own 32 vertices");
+            assert_eq!(primitives, all, "{rows} rows: each primitive exactly once");
+            let dxil = s.finish();
+            assert!(!dxil.is_empty());
+            validate(dxil, "folded");
+        }
+
+        // The control: unfolded, one lane writes only its own row.
+        let unfolded = make_mesh(1, false, false, false, false);
+        let five = vec![(171, 5), (171, 5), (171, 5), (171, 5), (169, 5)];
+        assert_eq!(unfolded.m.mesh_rows_of_lane(5), five);
+        validate(unfolded.finish(), "unfolded");
+
+        // An early return beside waveReadLaneFirst: refused (the returning lane could start
+        // its next pass before the others reconverge). Without waveReadLaneFirst it folds.
+        let early_return = |read_first: bool| {
+            let mut s = make_mesh(1, false, false, false, false);
+            let i32t = s.t.i32;
+            let entry = s.entry;
+            let tid = s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            if read_first {
+                let _ = s.op(entry, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[tid]);
+            }
+            // entry: if tid < 64 { early: ret } else { rest: ret }
+            assert!(matches!(s.m.term(entry), Some(Term::Ret)), "the fixture ends in Ret");
+            let rest = s.m.new_block();
+            let early = s.m.new_block();
+            let k64 = s.m.i32(64);
+            let low = s.m.cmp(entry, super::super::bitcode::pred::IULT, tid, k64);
+            s.m.terminate(entry, Term::CondBr(low, early, rest));
+            s.m.terminate(early, Term::Ret);
+            s.m.terminate(rest, Term::Ret);
+            s
+        };
+        let mut refused = early_return(true);
+        assert!(!refused.try_fold_mesh_wave32(), "early return + waveReadLaneFirst: no fold");
+        assert_eq!(refused.threads, Some([128, 1, 1]));
+        let mut folds = early_return(false);
+        assert!(folds.try_fold_mesh_wave32(), "an early return alone still folds");
+
+        // 3. Never folded: LDS, barrier, quad ops, UAV stores,
+        //    stateful RayQuery intrinsics, and WaveSize(64) declarations must all be rejected.
+        let mut bad_rayquery = make_mesh(1, false, false, false, false);
+        {
+            let b = bad_rayquery.entry;
+            let i32t = bad_rayquery.t.i32;
+            let zero = bad_rayquery.m.i32(0);
+            // Insert allocateRayQuery (178, Effect::Writes) before Ret.
+            let _ = bad_rayquery.op(b, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[zero]);
+        }
+        let mut bad_wave64 = make_mesh(1, false, false, false, false);
+        bad_wave64.wave_size = Some(64);
+
+        for (label, mut bad) in [
+            ("lds", make_mesh(1, true, false, false, false)),
+            ("barrier", make_mesh(1, false, true, false, false)),
+            ("quad", make_mesh(1, false, false, true, false)),
+            ("uav_store", make_mesh(1, false, false, false, true)),
+            ("allocateRayQuery", bad_rayquery),
+            ("wave_size_64", bad_wave64),
+        ] {
+            assert!(!bad.try_fold_mesh_wave32(), "{label} mesh must NEVER fold to LS=32");
+            assert_eq!(bad.threads, Some([128, 1, 1]), "{label} must preserve threads=[128,1,1]");
+        }
+    }
+}
+
+pub(super) static FOLDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+    /// What a read of byte `x` gives: the buffer's byte there, zero, or (past a root
+    /// SRV's buffer) nothing defined.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Read {
+        Byte,
+        Zero,
+        Undefined,
+    }
+
+    /// The first byte of a view of `size` bytes, `room` to its buffer's end, that `plan`
+    /// reads otherwise than the view's raw view in a list does, of the `end` a shader
+    /// reads. A list reads the buffer's bytes up to the view's size rounded up to 256
+    /// (in the heap view: up to the buffer's end) and zeros past them; between the size
+    /// and its rounding lie no bytes of the view, and zeros will do as well.
+    fn differs(plan: DirectPlan, source: DirectSource, room: u64, size: u32, end: u32) -> Option<u64> {
+        let (size, end) = (u64::from(size), u64::from(end));
+        let reach = if source == DirectSource::Heap { room } else { room.min(size.next_multiple_of(256)) };
+        let listed = |x| if x < reach { Read::Byte } else { Read::Zero };
+        let planned = |x| match plan {
+            DirectPlan::InPlace if x < room => Read::Byte,
+            DirectPlan::InPlace => Read::Undefined,
+            DirectPlan::Padded { copy, .. } if x < copy => Read::Byte,
+            DirectPlan::Padded { .. } => Read::Zero,
+        };
+        let marks = [0, size, size.next_multiple_of(256), room, end];
+        let mut at: Vec<u64> = marks.iter().flat_map(|&m| [m.saturating_sub(1), m]).filter(|&x| x < end).collect();
+        at.sort_unstable();
+        at.into_iter()
+            .find(|&x| planned(x) != listed(x) && !(planned(x) == Read::Zero && (size..reach).contains(&x) && source != DirectSource::Heap))
+    }
+
+    /// A root SRV of a table's constant view reads what the view's raw view in a list
+    /// reads, wherever the bytes lie and however far the shader reads; bytes on the card
+    /// are copied on the card (title memory may not have them). #3458's head bound bytes
+    /// on the card in place on to their buffer's end, and read the buffer's next bytes
+    /// where a list read zeros: the check tells.
+    #[test]
+    fn a_root_srv_of_a_constant_view_is_planned_to_read_what_a_list_reads() {
+        use DirectSource::{Card, Cpu, Heap};
+        let head = |source, room: u64, size: u32, end: u32| {
+            let reach = if source == Cpu { room.min(u64::from(size).next_multiple_of(256)) } else { room };
+            if u64::from(end) <= reach {
+                DirectPlan::InPlace
+            } else {
+                DirectPlan::Padded { copy: u64::from(size.min(end)), on_card: false }
+            }
+        };
+        let mut head_differs = 0;
+        for source in [Heap, Card, Cpu] {
+            for size in [4u32, 16, 252, 256, 260, 512, 4096, 65536] {
+                for end in [4u32, 16, 256, 260, 512, 516, 4096, 65536] {
+                    let rounded = u64::from(size).next_multiple_of(256);
+                    for room in [rounded, rounded + 256, 1 << 20] {
+                        let plan = direct_plan(source, room, size, end);
+                        assert_eq!(differs(plan, source, room, size, end), None, "{source:?} {room} {size} {end}: {plan:?}");
+                        if let DirectPlan::Padded { copy, on_card } = plan {
+                            assert!(copy <= room && copy <= u64::from(end), "{source:?} {room} {size} {end}: {plan:?}");
+                            assert_eq!(on_card, source != Cpu);
+                        }
+                        head_differs += usize::from(differs(head(source, room, size, end), source, room, size, end).is_some());
+                    }
+                }
+            }
+        }
+        assert!(head_differs > 0, "the check cannot tell #3458's head's plan from a list's reads");
+        // The common case costs nothing: a view read within its size is bound in place.
+        assert_eq!(direct_plan(Card, 1 << 20, 512, 48), DirectPlan::InPlace);
+        assert_eq!(direct_plan(Card, 1 << 20, 16, 512), DirectPlan::Padded { copy: 16, on_card: true });
+        assert_eq!(direct_plan(Cpu, 1 << 20, 16, 512), DirectPlan::Padded { copy: 16, on_card: false });
+        assert_eq!(direct_plan(Heap, 1 << 20, 16, 512), DirectPlan::InPlace);
+    }
+
 }

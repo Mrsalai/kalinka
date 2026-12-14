@@ -783,6 +783,7 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    crate::pipeline::evict_cold_graphics();
     crate::drivercache::start();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
@@ -2411,6 +2412,23 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            if std::env::var("LARP_AUTO_LANE_PAIRS").as_deref() == Ok("1") {
+                let enabled = larp_shader::emit::enable_auto_lane_pairs(
+                    on_wine(),
+                    o1.WaveOps.as_bool(),
+                    o1.WaveLaneCountMin,
+                    |hash, threads, stock_barriers, paired_barriers| {
+                        tracing::info!(
+                            hash = format_args!("{hash:016x}"),
+                            threads = format_args!("{}x{}x{}", threads[0], threads[1], threads[2]),
+                            stock_barriers,
+                            paired_barriers,
+                            "auto lane pairs: upgraded Wave64 compute shader to Wave32"
+                        );
+                    },
+                );
+                tracing::info!(enabled, "auto lane pairs: Wave32 pairing for barrier-emulated Wave64 compute shaders");
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -5906,6 +5924,8 @@ static LATE_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atom
 
 /// Since the last frame-rate line: the microseconds settles waited for the
 /// card, by why they settled (the `WHY_` places).
+// Same present boundaries as HITCH_GPU_WAIT, independent of flow sampling.
+static HITCH_RELAY: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 static LATE_WAITED: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 
 /// Diagnostics, since the last frame-rate line: the settles for title
@@ -7281,6 +7301,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     }
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
+    if crate::cardmem::ridge_memory() { HITCH_RELAY[why.min(10)].fetch_add(us, Ordering::Relaxed); }
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
     note_hitch_us(HITCH_GPU_WAIT, us);
 }
@@ -9110,8 +9131,12 @@ impl Host {
         };
         trace.step(4);
         crate::cardzones::layer(&list, ahead, "layer: mip handles' copies");
-        let mut seen: Vec<Seen> = Vec::new();
+        // A burst contains multiple commands per texture. Bound the initial
+        // reserve even when a single handle accounts for most of a long batch.
+        let estimate = op_count.div_ceil(2).min(512);
+        let mut seen: Vec<Seen> = Vec::with_capacity(estimate);
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
+        seen_idx.reserve(estimate);
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         let mut gpu_holds = Vec::new();
@@ -9153,6 +9178,11 @@ impl Host {
             }
         }
         trace.step(5);
+        if trace.us[5] >= 1000 && crate::ridge::enabled() {
+            tracing::info!(frame_id=crate::ridge::frame_id(), submission=number,
+                resolve_us=trace.us[5], op_count, unique=seen.len(), shows=shows.len(),
+                uploads=buffers.len(), "ridge_mip_resolve");
+        }
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -13799,12 +13829,45 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
+        self.card_constants_in(shadow, address, len, len)
+    }
+
+    /// [`Self::card_constants`] of `len` bytes followed by zeros up to `end`: what a
+    /// root SRV of a table's constant view reads where its shader reads past the view's
+    /// raw view in a list (`larp_shader::emit::direct_plan`). None past the 64 KiB the
+    /// buffer of zeros holds ([`crate::shadow::zeros_buffer`]).
+    pub(crate) fn card_constants_padded(
+        &self,
+        shadow: &crate::shadow::Shadow,
+        address: u64,
+        len: u64,
+        end: u64,
+    ) -> Option<u64> {
+        let (buffer, at) = self.card_constants_in(shadow, address, len, end)?;
+        // SAFETY: a live buffer.
+        Some(unsafe { buffer.GetGPUVirtualAddress() } + at)
+    }
+
+    /// [`Self::card_constants_at`], with zeros after the `len` bytes up to `end`.
+    fn card_constants_in(
+        &self,
+        shadow: &crate::shadow::Shadow,
+        address: u64,
+        len: u64,
+        end: u64,
+    ) -> Option<(ID3D12Resource, u64)> {
         let host = host()?;
         let offset = shadow.offset_in(address)?;
         if len == 0 || shadow.left(address) < len {
             return None;
         }
-        let room = len.next_multiple_of(256);
+        let zeros = end.saturating_sub(len);
+        let zero_buffer = match zeros {
+            0 => None,
+            // SAFETY: a live buffer.
+            _ => Some(crate::shadow::zeros_buffer().filter(|z| unsafe { z.GetDesc().Width } >= zeros)?),
+        };
+        let room = len.max(end).next_multiple_of(256);
         self.mark_dirty(DIRTY_CARD_CONSTANTS | DIRTY_CARD_READS);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, at, was_readable) = c.alloc(host, room)?;
@@ -13833,6 +13896,9 @@ impl HostList {
                 |barriers| self.list.ResourceBarrier(barriers),
             );
             self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
+            if let Some(z) = zero_buffer {
+                self.list.CopyBufferRegion(&buffer, at + len, z, 0, zeros);
+            }
             self.list.ResourceBarrier(&[transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             c.readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -14258,7 +14324,7 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        self.budget_with_notes(cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG))
+        self.budget_with_notes(cfg!(feature = "diagnostics") || (cfg!(test) && tracing::enabled!(tracing::Level::DEBUG)))
     }
 
     fn budget_with_notes(&self, notes: bool) -> Option<u64> {
@@ -14402,8 +14468,6 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
             )]);
         }
-        #[cfg(any(feature = "diagnostics", test))]
-        let Some(Some((mapped, _))) = self.budget.get() else { return };
         #[cfg(any(feature = "diagnostics", test))]
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
@@ -16033,7 +16097,11 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
+        let relay = if crate::cardmem::ridge_memory() {
+            HITCH_RELAY.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+        } else { [0; 11] };
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        let [exec_gap, exec_time, thin_time] = crate::queue::exec_samples();
         #[cfg(feature = "diagnostics")]
         let fence_waits = crate::fence::waits::drain();
         let drawn_now = crate::draw::drawn();
@@ -16055,6 +16123,21 @@ impl Meter {
             }
             crate::ridge::frame(dt_us, frame_draws as u64, &h_us);
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
+                if crate::cardmem::ridge_memory() {
+                    let memory = crate::cardmem::figures();
+                    let [moves, bytes, _, refused] = crate::mips::compacted();
+                    tracing::info!(
+                        frame = crate::frame::current(),
+                        used_mb = memory.map(|f| f.used >> 20),
+                        budget_mb = memory.map(|f| f.budget >> 20),
+                        reclaim = crate::cardmem::reclaiming(),
+                        moves, moved_mb = bytes >> 20, refused_moves = refused,
+                        read_us = relay[WHY_READ], sync_us = relay[WHY_SYNC],
+                        value_us = relay[WHY_VALUE], stale_us = relay[WHY_STALE],
+                        run_us = relay[WHY_RUN], capacity_us = relay[WHY_MOST],
+                        fence_us = relay[WHY_FENCE], "ridge_memory"
+                    );
+                }
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
                 tracing::warn!(
@@ -16122,6 +16205,7 @@ impl Meter {
         if *LIGHT.get_or_init(|| std::env::var("LARP_LIGHT_FRAMES").as_deref() == Ok("1")) {
             let start = self.intervals.len().saturating_sub(self.frames as usize);
             crate::draw::mesh_t3::report();
+            crate::texevents::upload_stats::report();
             tracing::info!("boost_frame frames={frames:.0} ms={ms:.4} draws={draws:.1} dt_us={:?}", &self.intervals[start..]);
         }
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
@@ -16155,16 +16239,7 @@ impl Meter {
                 "capture: render interval totals"
             );
         }
-        let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
-        let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
-        let [spent, full] = [0, 1].map(|i| BUDGET_SPENT[i].swap(0, Ordering::Relaxed));
-        tracing::debug!(
-            "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame \
-             by records clamped for their own draw (alone or replayed); the most of a list's indirect budget one run spent {:.2}%, \
-             {full} runs spent all of it (their later records ran empty)",
-            spent as f64 * 100.0 / f64::from(crate::indirect::BUDGET),
-        );
-        #[cfg(feature = "diagnostics")]
+        #[cfg(any(feature = "diagnostics", test))]
         {
             let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
             let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -16259,6 +16334,8 @@ impl Meter {
         crate::overlay::perf::second(card_clock_line(frames, ms, draws, cpu, gpu), copy_mb);
         crate::hostmem::second();
         crate::heaps::second();
+        // Reset submit counters over the same interval as the frame denominator.
+        crate::submitahead::line(frames);
         crate::heapfeed::line(frames);
         crate::shadow::object_direct_line(frames);
         copy_line(frames);
@@ -16324,7 +16401,6 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
-            crate::submitahead::line(frames);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();

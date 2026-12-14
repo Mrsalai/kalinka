@@ -313,6 +313,8 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
@@ -1734,6 +1736,8 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         promoted_table_uavs: Vec::new(),
         raw_uav_shift_base: 0,
         packed_shifts: false,
+        direct_constants: Vec::new(),
+        packed_view_shifts: false,
     };
     for p in &native.layout {
         match p.root {
@@ -2118,6 +2122,8 @@ mod tests {
             promoted_table_uavs: vec![(0, 1, 16, 2), (2, 1, 18, 2)],
             raw_uav_shift_base: 0,
             packed_shifts: false,
+            direct_constants: Vec::new(),
+            packed_view_shifts: false,
         };
         let binding = |kind, space| super::Binding { kind, space, lower: 0, upper: 0, structure: false };
         let typed_uav = binding(6, PROMOTED_TABLE_SRV_SPACE);

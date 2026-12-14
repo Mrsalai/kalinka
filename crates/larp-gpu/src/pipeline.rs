@@ -80,6 +80,26 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Its translation that reads every table constant view through the lists
+    /// ([`Shader::lists_translated`]).
+    lists: OnceLock<Option<Translated>>,
+    /// Its translation whose root SRVs of table constant views keep to the half of a
+    /// root signature two stages can share ([`Shader::fewer_translated`]).
+    shared: OnceLock<Option<Translated>>,
+}
+
+/// How many of a program's table constant views a translation of it reads through root
+/// SRVs of their own (`larp_shader::emit::DirectConstant`), from the most root signature
+/// dwords taken to the fewest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Direct {
+    /// Those a program alone may take (`larp_shader::emit::with_shared_root`'s other).
+    #[default]
+    Most,
+    /// Those that keep it to the half two stages can always share.
+    Shared,
+    /// None: every one through the lists (`larp_shader::emit::with_lists`).
+    Lists,
 }
 
 impl std::fmt::Debug for Shader {
@@ -186,7 +206,7 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 translated: OnceLock::new(),
                 compile_started: Default::default(),
                 unreplaced: OnceLock::new(),
-                quad: OnceLock::new(),
+                quad: OnceLock::new(), lists: OnceLock::new(), shared: OnceLock::new(),
             });
             entry.insert(Arc::clone(&shader));
             shader
@@ -323,7 +343,7 @@ impl Shader {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let unpromoted = crate::shader_cache::replacement_abi(&self.container, &self.hash, Some(self.stage));
-                let mut done = translate(&self.container, false, unpromoted, spill_cell);
+                let mut done = translate(&self.container, false, unpromoted, spill_cell, Direct::Most);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -356,7 +376,7 @@ impl Shader {
                 // output.
                 match &mut done {
                     Ok(t) => {
-                        match replace(&self.container, &self.hash, self.stage, &mut t.host, without) {
+                        match select_replacement(without, !without && crate::shader_cache::postfx_strips(&self.container).any(), || crate::shader_replace::apply_with_layout(&self.hash, self.stage, &mut t.host, &mut t.retained_layout).is_some()) {
                             Ok(replaced) => t.replaced = replaced,
                             Err(e) => done = Err(e),
                         }
@@ -451,7 +471,7 @@ impl Shader {
             }
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, false, false, spill_cell);
+            let done = translate(&self.container, false, false, spill_cell, Direct::Most);
             drop(zone);
             match done {
                 Ok(mut t) => { t.store_dxil(); Some(t) },
@@ -506,7 +526,7 @@ impl Shader {
                 self.stage,
                 self.hash
             );
-            let done = translate(&self.container, quad, true, spill_cell);
+            let done = translate(&self.container, quad, true, spill_cell, Direct::Most);
             drop(zone);
             match done {
                 Ok(mut t) => {
@@ -559,7 +579,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, false, None);
+                let done = translate(&self.container, true, false, None, Direct::Lists);
                 drop(zone);
                 match done {
                     Ok(mut t) => { t.store_dxil();
@@ -587,6 +607,19 @@ impl Shader {
                 }
             },
         )
+    }
+
+    /// The translation that reads fewer table constant views through root SRVs of their
+    /// own than the program's ([`Direct::Shared`], or none: [`Direct::Lists`]), made on
+    /// first use: for a pipeline whose stages together pass the root signature's 64
+    /// dwords (`host::fit`). The program's own translation, not its replacement's.
+    pub(crate) fn fewer_translated(&self, direct: Direct) -> Option<&Translated> {
+        let kept = if direct == Direct::Shared { &self.shared } else { &self.lists };
+        timed(kept, || {
+            translate(&self.container, false, false, None, direct).map(|mut t| { t.store_dxil(); t })
+                .inspect_err(|e| tracing::warn!(hash = %self.hash, error = %e, ?direct, "shader: no translation with fewer root SRVs"))
+                .ok()
+        })
     }
 }
 
@@ -692,7 +725,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         compile_started: Default::default(),
         unreplaced: OnceLock::new(),
-        quad: OnceLock::new(),
+        quad: OnceLock::new(), lists: OnceLock::new(), shared: OnceLock::new(),
     }))
 }
 
@@ -793,6 +826,7 @@ fn translate(
     quad_masked: bool,
     unpromoted: bool,
     builder_spilled: Option<&OnceLock<bool>>,
+    direct: Direct,
 ) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
@@ -811,6 +845,8 @@ fn translate(
         crate::shader_cache::host_shader_quad_masked(container)?
     } else if unpromoted {
         crate::shader_cache::host_shader_unpromoted(container)?
+    } else if direct != Direct::Most {
+        crate::shader_cache::host_shader_alternate(container, direct == Direct::Shared)?
     } else {
         crate::shader_cache::host_shader(container)?
     };
@@ -961,7 +997,7 @@ pub(crate) fn bound(this: This) {
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
-pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn host_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
@@ -970,7 +1006,7 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 
 /// Non-blocking peek of a title pipeline's host pipeline for read-only draw
 /// probes so they never queue or trigger a pipeline wait before `prepare`.
-pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn peek_host_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
@@ -982,12 +1018,16 @@ pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipelin
 /// pixel stage that kills by the mask where it has none, and the sample mask
 /// all enabled (the quad mask takes the pipeline's place). Queued on first use;
 /// `None` while it is being made, or if it cannot be made.
-pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+pub(crate) fn quad_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
     if this.is_null() {
         return None;
     }
     let p = pipeline(this);
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+}
+
+pub(crate) fn evict_cold_graphics() {
+    make::evict_cold_graphics();
 }
 
 /// Host pipelines queued and not made yet.
@@ -1306,6 +1346,9 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 mod created;
+#[cfg(test)]
+#[path = "pipeline/ridge6_device_test.rs"]
+mod ridge6_device_test;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
@@ -1611,6 +1654,20 @@ mod shed_tests {
             promoted_table_uavs: Vec::new(),
             raw_uav_shift_base: 0,
             packed_shifts: false,
+            direct_constants: Vec::new(), packed_view_shifts: false,
+        }
+    }
+    #[test]
+    fn ridge_packed_contract_survives_cache_and_replacement() {
+        let _lock = DXIL_FIXTURES.lock().unwrap();
+        for packed in [false, true] {
+            let mut t = translated(vec![1, 2, 3], false);
+            t.host.packed_view_shifts = packed;
+            t.host.root_srvs.push(larp_shader::emit::SLOT_TABLES);
+            t.host = crate::shader_cache::ridge_roundtrip(&t.host);
+            assert_eq!(host::Plan::of(&t).packed_tables, packed);
+            t.replaced = true;
+            assert!(!host::Plan::of(&t).packed_tables);
         }
     }
     fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
@@ -1623,7 +1680,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), lists: OnceLock::new(), shared: OnceLock::new(), quad: quad_lock }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

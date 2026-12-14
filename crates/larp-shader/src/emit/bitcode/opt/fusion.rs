@@ -332,7 +332,7 @@ mod tests {
                     };
                     assert_eq!(edges[0].1, first);
                 }
-                s.m.merge(LOADS | REUSE | FIXED);
+                s.m.merge(LOADS | REUSE | FIXED, s.m.opt_config_of(crate::emit::by_hash::OptProfile::Standard));
                 s.m.drop_dead();
                 assert_eq!(
                     s.m.blocks[first]

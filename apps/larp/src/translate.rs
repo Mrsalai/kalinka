@@ -73,6 +73,16 @@ struct Tally {
     ms_pipelines: usize,
     /// Programs whose code was replaced by our own (`shader_replace`).
     replaced: usize,
+    /// Emitted programs' DXIL bytes (the translation's, before a replacement).
+    dxil_bytes: usize,
+    /// Table constant views: those the emitted programs read, those read at an offset the
+    /// code computes, and those read through a root SRV of their own
+    /// (`emit::HostShader::direct_constants`) in how many programs; then of the views found
+    /// readable so, those read otherwise after all, past a shader's root SRV slots and past
+    /// its root signature dwords (`emit::direct_lowered`).
+    constant_views: [usize; 2],
+    direct: [usize; 2],
+    direct_lost: [usize; 3],
     /// Pixel programs emitted whose killed lanes go on with their quad, their kills (a quad
     /// without a live lane leaves there; every lane goes on), and those translated with
     /// killed lanes leaving at the kill, as before (`structure::without_live_quads`).
@@ -105,6 +115,16 @@ impl Tally {
     }
 
     fn merge(&mut self, other: Tally) {
+        self.dxil_bytes += other.dxil_bytes;
+        for (a, b) in self.constant_views.iter_mut().zip(other.constant_views) {
+            *a += b;
+        }
+        for (a, b) in self.direct.iter_mut().zip(other.direct) {
+            *a += b;
+        }
+        for (a, b) in self.direct_lost.iter_mut().zip(other.direct_lost) {
+            *a += b;
+        }
         self.containers += other.containers;
         self.duplicates += other.duplicates;
         self.programs += other.programs;
@@ -232,6 +252,11 @@ pub fn run(
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
     larp_shader::emit::set_host_nvidia(nvidia);
+    if nvidia && !pipelines && std::env::var("LARP_AUTO_LANE_PAIRS").as_deref() == Ok("1") {
+        emit::enable_auto_lane_pairs(false, true, 32, |hash, _, before, after| {
+            eprintln!("ridge paired {hash:016x} {before} {after}");
+        });
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -347,6 +372,20 @@ pub fn run(
          LDS accesses: {} meetings made, {} left out where no LDS write lies since they met (listed with --list)",
         t.lds_split, t.lds_meetings[0], t.lds_meetings[1]
     );
+    println!(
+        "constants    {} table constant views read by emitted programs ({} at offsets the code computes): {} through \
+         root SRVs of their own in {} programs; of those found readable so, {} read otherwise after all, {} past a \
+         shader's slots, {} past its root signature dwords",
+        t.constant_views[0],
+        t.constant_views[1],
+        t.direct[0],
+        t.direct[1],
+        t.direct_lost[0],
+        t.direct_lost[1],
+        t.direct_lost[2]
+    );
+    println!("ridge mesh folds {}", emit::ridge_folds());
+    println!("DXIL         {} bytes emitted", t.dxil_bytes);
     let [_, refused, untranslated] = shader_replace::counts();
     println!(
         "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
@@ -522,10 +561,36 @@ fn translate_program(
             if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
-                match emit::emit(container, p, &program, &s, &i, &r) {
+                // As the layer does: a program with a replacement reads its tables' constant
+                // views as the replacement's code does, through the lists.
+                let listed = shader_replace::stage_name(p.stage).is_some_and(|stage| shader_replace::has(hash, stage));
+                let made = if listed {
+                    emit::with_lists(|| emit::emit(container, p, &program, &s, &i, &r))
+                } else {
+                    emit::emit(container, p, &program, &s, &i, &r)
+                };
+                match made {
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;
+                        t.dxil_bytes += shader.dxil.len();
+                        t.constant_views[0] += shader.constant_reads.len();
+                        t.constant_views[1] += shader.constant_reads.iter().filter(|r| r.3 > 0).count();
+                        t.direct[0] += shader.direct_constants.len();
+                        t.direct[1] += usize::from(!shader.direct_constants.is_empty());
+                        let [_, clashed, slots, budget] = emit::direct_lowered();
+                        for (n, lost) in t.direct_lost.iter_mut().zip([clashed, slots, budget]) {
+                            *n += lost as usize;
+                        }
+                        if t.list && !shader.direct_constants.is_empty() {
+                            t.lines.push(format!(
+                                "{} {:?}  {} of {} table constant views through root SRVs of their own",
+                                example(),
+                                p.stage,
+                                shader.direct_constants.len(),
+                                shader.constant_reads.len()
+                            ));
+                        }
                         // Kills whose killed lanes go on with their quad.
                         let [by_quad, on] = emit::live_quads_lowered();
                         if by_quad + on > 0 {

@@ -357,6 +357,22 @@ pub(crate) fn host_shader_unpromoted(container: &[u8]) -> Result<HostShader, Str
     translation(container, Variant::BaseUnpromoted, translate)
 }
 
+/// The translation of a console shader container with every table constant
+/// view read through the lists (`larp_shader::emit::with_lists`), for a
+/// program with a replacement (`crate::shader_replace`), whose code reads
+/// them so: an entry of its own, beside the program's translation.
+pub(crate) fn host_shader_alternate(container: &[u8], shared: bool) -> Result<HostShader, String> {
+    let strips = postfx_strips(container);
+    let key = if shared { "shader-shared.dxil" } else { "shader-lists.dxil" };
+    CACHE.cached(container, || cache_key(key, build(), larp_shader::emit::host_uses_wave32(),
+        larp_shader::emit::differs_by_diagnostics(container),
+        &postfx_key(larp_shader::emit::rules_for(container), strips), container),
+        |c| larp_shader::emit::with_postfx_strips(strips, || {
+            let f = || larp_shader::emit::translate(c).map_err(|e| e.to_string());
+            if shared { larp_shader::emit::with_shared_root(f) } else { larp_shader::emit::with_lists(f) }
+        }))
+}
+
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
@@ -665,10 +681,10 @@ impl ShaderCache {
     }
 }
 
-/// The cache file format's name. `VSH5`: adds promoted root/table bindings,
+/// The cache file format's name. `VRB6`: adds promoted root/table bindings,
 /// `raw_uav_shift_base`, and `packed_shifts` (with VODKA's BLAKE3 entry digest);
 /// older formats are ignored and translated again.
-const MAGIC: &[u8; 4] = b"VSH5";
+const MAGIC: &[u8; 4] = b"VRB6";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -826,6 +842,12 @@ fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
     }
     word(&mut out, u32::from(s.packed_shifts));
     word(&mut out, u32::from(s.raw_uav_shift_base));
+    word(&mut out, s.direct_constants.len() as u32);
+    for d in &s.direct_constants {
+        for value in [u32::from(d.root_slot), u32::from(d.table_param), d.entry, d.end] {
+            word(&mut out, value);
+        }
+    }
     let digest = entry_digest(key, &out);
     out.extend_from_slice(digest.as_bytes());
     out
@@ -969,6 +991,17 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
     }
     let packed_shifts = r.word()? != 0;
     let raw_uav_shift_base = u8::try_from(r.word()?).ok()?;
+    let n = r.word()? as usize;
+    let mut direct_constants = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        direct_constants.push(larp_shader::emit::DirectConstant {
+            root_slot: u8::try_from(r.word()?).ok().filter(|&s| larp_shader::emit::is_direct_constant_slot(s))?,
+            table_param: u8::try_from(r.word()?).ok()?,
+            entry: r.word()?,
+            // (The host keeps that many bytes readable: none read is no entry's.)
+            end: r.word().filter(|end| (1..=1 << 16).contains(end))?,
+        });
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -992,8 +1025,11 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
         promoted_table_uavs,
         raw_uav_shift_base,
         packed_shifts,
+        direct_constants,
+        packed_view_shifts,
     })
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -1065,6 +1101,7 @@ mod tests {
 
     fn shader() -> HostShader {
         HostShader {
+            packed_view_shifts: false,
             stage: HwStage::Cs,
             dxil: vec![1, 2, 3, 4],
             user_data: Vec::new(),
@@ -1087,6 +1124,7 @@ mod tests {
             promoted_table_uavs: Vec::new(),
             raw_uav_shift_base: 0,
             packed_shifts: false,
+            direct_constants: Vec::new(),
         }
     }
 
@@ -1183,7 +1221,7 @@ mod tests {
         assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
         let clean = std::fs::read(&fixture.path).unwrap();
         let (body, digest) = clean.split_last_chunk::<{ blake3::OUT_LEN }>().unwrap();
-        assert!(body.starts_with(b"VSH5"));
+        assert!(body.starts_with(b"VRB6"));
         let expected = blake3::hash(&[&key.as_bytes()[..], body].concat());
         assert_eq!(digest, expected.as_bytes());
 
@@ -1370,7 +1408,7 @@ mod tests {
 
         let key = Fixture::key();
         let bytes = encode(&key, &s);
-        assert_eq!(&bytes[..4], b"VSH5");
+        assert_eq!(&bytes[..4], b"VRB6");
         assert_eq!(decode(&key, &bytes).as_ref(), Some(&s));
         assert_eq!(s.table_srv_split().0.len(), 2);
         assert_eq!(s.bundle_range(), Some((2, 4)));
@@ -1394,10 +1432,11 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) fn ridge_roundtrip(s: &HostShader) -> HostShader {
-    let bytes = encode(s);
+    let key = cache_key(variant_id(Variant::Base), &[3; 32], true, false, &[7; 32], b"ridge");
+    let bytes = encode(&key, s);
     let mut previous = bytes.clone();
     previous[..4].copy_from_slice(b"VSH1");
-    assert!(decode(&previous).is_none());
-    assert!(decode(&bytes[..bytes.len()-1]).is_none());
-    decode(&bytes).unwrap()
+    assert!(decode(&key, &previous).is_none());
+    assert!(decode(&key, &bytes[..bytes.len()-1]).is_none());
+    decode(&key, &bytes).unwrap()
 }

@@ -1993,6 +1993,23 @@ impl HostHeap {
         }
     }
 
+    /// A fresh, list-owned CBV over an already validated window of the
+    /// fed buffer. Never overwrite the source SRV or reuse a queued slot.
+    pub(crate) fn fed_cbv_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64) -> Option<()> {
+        if self.sampler || index <= self.dynamic_base || index >= self.dynamic_base + self.dynamic
+            || gpu == 0 || !gpu.is_multiple_of(256)
+        {
+            return None;
+        }
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: gpu, SizeInBytes: 4096 };
+        // SAFETY: single() reserved this heap slot for the current list;
+        // the complete window is inside the permanently held feed buffer.
+        unsafe { host()?.device.CreateConstantBufferView(Some(&desc), self.cpu(index)) };
+        self.set_shift(index, 0);
+        self.keep_shown(index, buffer);
+        Some(())
+    }
+
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
@@ -2342,7 +2359,7 @@ impl HostHeap {
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, true, false);
+        let _ = self.make_from(index, handle, by, true);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
