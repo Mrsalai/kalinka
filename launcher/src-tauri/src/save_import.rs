@@ -655,6 +655,38 @@ mod tests {
     }
 
     #[test]
+    fn read_only_backup_imports_as_a_writable_save() {
+        struct Restore(PathBuf, fs::Permissions);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, self.1.clone());
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("backup");
+        let current = temp.path().join("current");
+        let original = source.join(TITLE).join(LEGACY);
+        let title = current.join(TITLE);
+        let installed = title.join(LEGACY);
+        write(&original, b"archive");
+        write(&installed, b"existing");
+        let mut permissions = fs::metadata(&original).unwrap().permissions();
+        let _restore = Restore(original.clone(), permissions.clone());
+        permissions.set_readonly(true);
+        fs::set_permissions(&original, permissions).unwrap();
+
+        import_saves(&source, &current).unwrap();
+        assert_eq!(fs::read(&installed).unwrap(), b"archive");
+        assert!(!fs::metadata(&installed).unwrap().permissions().readonly());
+        fs::write(&installed, b"progress").unwrap();
+        assert_eq!(fs::read(&original).unwrap(), b"archive");
+        assert!(fs::metadata(&original).unwrap().permissions().readonly());
+        let previous = fs::read_dir(&title).unwrap()
+            .map(|e| e.unwrap().path()).find(|p| p != &title.join("saves")).unwrap();
+        assert_eq!(fs::read(previous.join("profile/game/SARC0001/save")).unwrap(), b"existing");
+    }
+
+    #[test]
     fn repeated_imports_keep_each_previous_tree() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");

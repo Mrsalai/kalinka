@@ -4,7 +4,8 @@ Downloads and verifies the Windows x64 runtimes from their publishers.
 .PARAMETER Destination
 Directory containing vodka.exe. Defaults to the parent of the scripts directory.
 .PARAMETER Components
-Runtimes to install. Defaults to D3D12, DLSS, Streamline, MFG, FSR, and SDL3.
+Runtimes to install as an array or comma-separated list.
+Defaults to D3D12, DLSS, Streamline, MFG, FSR, XeSS, and SDL3.
 Use DLSSRR and DLSSINT8 to install the optional DLSS runtimes.
 .EXAMPLE
 .\scripts\get-runtimes.ps1 -Components D3D12,DLSS,Streamline,MFG,SDL3
@@ -30,9 +31,6 @@ if ($Help) {
     Get-Help $PSCommandPath -Detailed
     return
 }
-
-# Windows PowerShell leaves $PSScriptRoot empty in parameter defaults under -File.
-if (-not $Destination) { $Destination = Join-Path $PSScriptRoot '..' }
 
 function New-RuntimeFile {
     param([string]$Name, [string]$Sha256, [string]$Source = $Name)
@@ -189,23 +187,36 @@ function Save-UpstreamFile {
     }
 }
 
-# -File passes "D3D12,SDL3" as one string, so split the list here and check the names after.
-$Components = @($Components -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-$unknown = @($Components | Where-Object { -not $runtimes.ContainsKey($_) })
-if ($unknown) {
-    throw "Unknown component '$($unknown -join "', '")'. Choose from: $(($runtimes.Keys | Sort-Object) -join ', ')."
+# Adapted from NotAkshaltz's #1439 for #1434. Native -File passes comma lists
+# as one string. Validate the entire selection before checking any files.
+$selected = @()
+if (-not $Components.Count) { throw 'Specify at least one component.' }
+foreach ($token in ($Components -split ',')) {
+    $name = $token.Trim()
+    if (-not $name) { throw 'Empty component name in -Components.' }
+    if (-not $runtimes.ContainsKey($name)) {
+        throw "Unknown component '$name'. Choose from: $(($runtimes.Keys | Sort-Object) -join ', ')."
+    }
+    if ($selected -notcontains $name) { $selected += $name }
 }
 
+if (-not $PSBoundParameters.ContainsKey('Destination')) {
+    $Destination = Join-Path $PSScriptRoot '..'
+} elseif ([string]::IsNullOrWhiteSpace($Destination)) {
+    throw 'Specify a non-empty destination or omit -Destination to use the package directory.'
+}
 $Destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
 # PATH can hold more than one curl.exe (Windows' own and Git's): take the first.
 $curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $previousTls = [Net.ServicePointManager]::SecurityProtocol
 try {
     [Net.ServicePointManager]::SecurityProtocol = $previousTls -bor [Net.SecurityProtocolType]::Tls12
-    # Load the signature cmdlets from this PowerShell, not whichever copy PSModulePath lists first.
-    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1')
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        # Use this host's Authenticode cmdlet even when PSModulePath lists PowerShell 7 first.
+        Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1')
+    }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    foreach ($component in ($Components | Select-Object -Unique)) {
+    foreach ($component in $selected) {
         $runtime = $runtimes[$component]
         $folder = if ($runtime.Folder) { Join-Path $Destination $runtime.Folder } else { $Destination }
         $missing = @($runtime.Files | Where-Object {

@@ -3,8 +3,7 @@ import { getLanguage, t } from './i18n'
 // The native launcher sends these formatted status strings over IPC. Localize
 // known messages for display only; the diagnostic log still receives the original.
 const formattedMessages: readonly [RegExp, string][] = [
-  // The tool prints this line without counters first, and the counters only every two seconds.
-  [/^containers\s+scanning for shaders$/i, 'Scanning game shader archives (~1–2 min on first pass)…'],
+  [/^VODKA could not resolve the import (\S+) \(0xC0000409\)\. See launcher\.log for details\.$/, 'VODKA could not resolve the import {0} (0xC0000409). See launcher.log for details.'],
   [/^containers\s+scanning for shaders \(files scanned: (\d+), unique shaders: (\d+), processed: (\d+)\)$/i, '{0} files scanned · {1} shaders found · {2} processed'],
   [/^This build needs an x86-64-v3 CPU\. Unavailable features: ([A-Z0-9., ]+)\.$/, 'This build needs an x86-64-v3 CPU. Unavailable features: {0}.'],
   [/^Custom, up to (\d+) GB\.$/, 'Custom, up to {0} GB.'],
@@ -36,8 +35,6 @@ const formattedMessages: readonly [RegExp, string][] = [
   [/^Removed (\d+) foreign file\(s\) from shader-replace\. Run Prepare Shaders once if needed\.$/, "Removed {0} foreign file(s) from shader-replace. Run Prepare Shaders once if needed."],
   // A file name only. `Downloading x: cause` is an updater error chain, not a progress line.
   [/^Downloading ([^:]+)$/, "Downloading {0}"],
-  // process.rs adds the expected path and a closing clause to the text of the PC Setup check.
-  [/^Missing 'shader-replace' folder next to vodka\.exe \(.+\)\. Extract the full vodka-win64\.zip archive \(including the shader-replace folder\) into one folder, not just the \.exe files\.$/, 'Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.'],
   [/^SHA-256 mismatch: (.+) does not match a file for (.+)$/, "SHA-256 mismatch: {0} does not match a file for {1}"],
   [/^SHA-256 mismatch for (.+)\. Expected (.+), received (.+)$/, "SHA-256 mismatch for {0}. Expected {1}, received {2}"],
   [/^Select an existing \.(ini|dll) file$/, 'Select an existing .{0} file'],
@@ -50,7 +47,16 @@ const formattedMessages: readonly [RegExp, string][] = [
 ]
 
 export function backendText(source: string): string {
+  // Keep the launcher's initial label in every language until the scan reports counters.
+  if (/^containers\s+scanning for shaders$/i.test(source)) {
+    return t('Scanning game shader archives (~1–2 min on first pass)…')
+  }
   if (getLanguage() === 'en') return source
+  // The expected directory can contain parentheses and is only shown here.
+  const missingShaders = /^Missing 'shader-replace' folder next to vodka\.exe \((.+)\)\. Extract the full vodka-win64\.zip archive \(including the shader-replace folder\) into one folder, not just the \.exe files\.$/.exec(source)
+  if (missingShaders) {
+    return t('Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.') + ' (' + missingShaders[1] + ')'
+  }
   const singleKey = /^([A-Za-z0-9_]+) accepts only one key\. Remove extra bindings before saving\.$/.exec(source)
   if (singleKey) return t('{0}: {1}', singleKey[1], t('Keep only one key for this action.'))
   if (/^Could not read a valid header from .*\. Check the game folder and verify the executable\.$/.test(source)) {
