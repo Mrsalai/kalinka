@@ -75,8 +75,13 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 /// What ends the title (0: not hooked).
 static END: AtomicUsize = AtomicUsize::new(0);
 
-type Enter = unsafe extern "system" fn(*mut u8);
+/// The enter function (1.0.2.1, `0x1427dd320`) reads only `rcx` (the state)
+/// and returns what the script event dispatch it ends with returns (`eax`:
+/// 1 once the event is queued), so the whole of `rax` is passed back.
+type Enter = unsafe extern "system" fn(*mut u8) -> usize;
 type End = extern "system" fn();
+/// What the enter function returns for an event it has dealt with.
+const HANDLED: usize = 1;
 
 /// On unless `LARP_EXIT_GAME=0`.
 fn wanted(value: Option<&str>) -> bool {
@@ -140,8 +145,8 @@ extern "system" fn end() {
 }
 
 /// Slot 8 of the state's vtable: ends the title for `EXIT_GAME`, and calls the
-/// title's function for every other event.
-unsafe extern "system" fn entered(state: *mut u8) {
+/// title's function for every other event, passing back what it returns.
+unsafe extern "system" fn entered(state: *mut u8) -> usize {
     // SAFETY: the title calls slot 8 with its state object, which holds the
     // event's hash at `+0x20`.
     let hash = unsafe { (state.add(HASH_AT) as *const u32).read_unaligned() };
@@ -153,7 +158,7 @@ unsafe extern "system" fn entered(state: *mut u8) {
             );
             // SAFETY: what `patch` stored, a function of that signature.
             unsafe { std::mem::transmute::<usize, End>(end)() };
-            return;
+            return HANDLED;
         }
     }
     let original = ORIGINAL.load(Ordering::Acquire);
@@ -292,8 +297,12 @@ mod tests {
         END_CALLED.fetch_add(1, Ordering::SeqCst);
     }
 
-    unsafe extern "system" fn counting_original(_: *mut u8) {
+    /// What the stand-in for the title's enter function returns.
+    const ORIGINAL_RESULT: usize = 0x5EED;
+
+    unsafe extern "system" fn counting_original(_: *mut u8) -> usize {
         ORIGINAL_CALLED.fetch_add(1, Ordering::SeqCst);
+        ORIGINAL_RESULT
     }
 
     /// The slot is patched, `EXIT_GAME` ends the title, and every other event
@@ -318,15 +327,16 @@ mod tests {
         let mut state = [0u8; HASH_AT + 4];
         state[HASH_AT..].copy_from_slice(&EXIT_GAME.to_le_bytes());
         // SAFETY: a state of ours with the hash where the title keeps it.
-        unsafe { entered(state.as_mut_ptr()) };
+        assert_eq!(unsafe { entered(state.as_mut_ptr()) }, HANDLED);
         assert_eq!(END_CALLED.load(Ordering::SeqCst), 1);
         assert_eq!(ORIGINAL_CALLED.load(Ordering::SeqCst), 0);
 
-        // Every other event goes to the title's own function.
+        // Every other event goes to the title's own function, and what it
+        // returns comes back.
         ORIGINAL.store(counting_original as Enter as usize, Ordering::Release);
         state[HASH_AT..].copy_from_slice(&0x1234_5678u32.to_le_bytes());
         // SAFETY: as above.
-        unsafe { entered(state.as_mut_ptr()) };
+        assert_eq!(unsafe { entered(state.as_mut_ptr()) }, ORIGINAL_RESULT);
         assert_eq!(END_CALLED.load(Ordering::SeqCst), 1);
         assert_eq!(ORIGINAL_CALLED.load(Ordering::SeqCst), 1);
     }
