@@ -1472,6 +1472,66 @@ mod tests {
     }
 
     #[test]
+    fn shadow_creation_only_shares_successes_with_the_same_root_and_descriptor() {
+        let slots = Shadows::<u32>::default();
+        let key = (1, digest("graphics", b"root", &[b"vs", b"ps"], "depth"));
+        let get = |key, result| slots.get(key, || true, || result);
+        assert_eq!(get(key, Err("refused")), Err("refused"));
+        assert_eq!(get(key, Ok(7)), Ok((7, false)));
+        assert_eq!(get(key, Err("should not run")), Ok((7, true)));
+        assert_eq!(get((2, key.1), Ok(8)), Ok((8, false)));
+        for (i, different) in [
+            digest("graphics", b"root", &[b"v", b"sps"], "depth"),
+            digest("graphics", b"root", &[b"vs", b"ps"], "other"),
+            digest("graphics", b"other", &[b"vs", b"ps"], "depth"),
+        ].into_iter().enumerate() {
+            let value = 9 + i as u32;
+            assert_eq!(get((1, different), Ok(value)), Ok((value, false)));
+        }
+        assert_eq!(slots.get(key, || false, || Ok::<_, ()>(3)), Ok((3, false)));
+        slots.clear();
+        assert_eq!(get(key, Ok(4)), Ok((4, false)));
+    }
+
+    #[test]
+    fn shadow_peers_share_one_call_and_shutdown_releases_the_temporary_references() {
+        let slots = Shadows::<Arc<u8>>::default();
+        let key = (1, blake3::hash(b"same shadow"));
+        let gate = std::sync::Barrier::new(8);
+        let made = AtomicU64::new(0);
+        let handles = std::thread::scope(|s| {
+            let peers: Vec<_> = (0..8).map(|_| s.spawn(|| {
+                gate.wait();
+                slots.get(key, || true, || {
+                    made.fetch_add(1, Relaxed);
+                    Ok::<_, ()>(Arc::new(1))
+                }).unwrap()
+            })).collect();
+            peers.into_iter().map(|p| p.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(made.load(Relaxed), 1);
+        assert_eq!(handles.iter().filter(|(_, shared)| *shared).count(), 7);
+        slots.clear();
+        assert_eq!(Arc::strong_count(&handles[0].0), 8);
+        assert!(handles.iter().all(|(p, _)| Arc::ptr_eq(&handles[0].0, p)));
+    }
+
+    #[test]
+    fn ending_startup_during_a_shadow_creation_cannot_repopulate_the_cache() {
+        let slots = Shadows::<u8>::default();
+        let key = (1, blake3::hash(b"late"));
+        let result = slots.get(key, || true, || {
+            // Neither the map lock nor the queue lock is held inside creation.
+            slots.clear();
+            Ok::<_, ()>(1)
+        });
+        assert_eq!(result, Ok((1, false)));
+        assert!(slots.0.lock().unwrap().is_empty());
+        assert_eq!(slots.get(key, || false, || Ok::<_, ()>(2)), Ok((2, false)));
+        assert!(slots.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn only_graphics_and_mesh_record_warm_manifest_names() {
         let _ = take_last_name();
         for kind in ["graphics", "mesh", "compute"] {
