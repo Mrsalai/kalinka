@@ -4,6 +4,10 @@ Try this only for frozen lips or jaws stuck open during dialogue, as reported in
 
 [PR #1192](https://github.com/skuza-oss/vodka/pull/1192) reports corrected faces on an RX 7900 GRE and [an RX 9070 XT](https://github.com/skuza-oss/vodka/pull/1192#issuecomment-7672845303) running v0.7.0. Results on the RX 6700 XT in #1107 are unconfirmed.
 
+## Limits of this experiment
+
+The cache is private to each group of 1,024 threads. A group barrier cannot make another group's writes visible in that cache. If a formula reads a word produced by a different group, it may use stale animation data. A successful shader load does not rule that out. A capture showing which groups read and write each workspace range is needed to verify that assumption. If the jaw or lips move incorrectly, revert the trial using the steps below.
+
 ## Before trying it
 
 The normal build skips this folder. The optional shader has **no automatic hardware check**. Use only a working Linux portable installation with Mesa RADV and vkd3d-proton under Proton or Wine. Check the original run on the same adapter first.
