@@ -64,6 +64,8 @@ const DEFAULT_GAIN_DB: f32 = -12.0;
 const HAPTIC_FRAMES: usize = 64;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// A Bluetooth DualSense is connected; without one nothing is captured.
+static CONNECTED: AtomicBool = AtomicBool::new(false);
 static MOVE: AtomicBool = AtomicBool::new(false);
 /// Group index -> ring slot + 1 (0: not taken).
 static SLOT_OF: [AtomicU8; MAX_GROUPS] = [const { AtomicU8::new(0) }; MAX_GROUPS];
@@ -392,7 +394,9 @@ unsafe fn silence(group: usize) {
 /// # Safety
 /// `base` is the mapped title image and `group` a live group.
 pub(super) unsafe fn observe(base: usize, group: usize) {
-    if !ENABLED.load(Ordering::Relaxed) {
+    let connected = CONNECTED.load(Ordering::Relaxed);
+    // The live meter shows the ring with or without a pad.
+    if !ENABLED.load(Ordering::Relaxed) || !(connected || super::mixlog::on()) {
         return;
     }
     // SAFETY: as `pad_haptics_group` and `take` read them.
@@ -492,7 +496,7 @@ pub(super) unsafe fn observe(base: usize, group: usize) {
             }
         }
         push(slot - 1, &mono);
-        if MOVE.load(Ordering::Relaxed) {
+        if connected && MOVE.load(Ordering::Relaxed) {
             silence(group);
         }
     }
@@ -741,18 +745,30 @@ mod sender {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             let Some(path) = path else {
-                if device.take().is_some() {
-                    route(false);
-                }
+                CONNECTED.store(false, Ordering::Relaxed);
+                device = None;
+                enc = None;
+                last_sound = None;
+                route(false);
+                // Asleep until a Bluetooth DualSense connects.
+                drop(
+                    super::super::super::playstation::BT_DUALSENSE_SET
+                        .wait_while(
+                            super::super::super::playstation::BT_DUALSENSE
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner),
+                            |path| path.is_none(),
+                        )
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
                 for r in rings().iter_mut() {
                     r.clear();
                 }
                 haptics().clear();
-                last_sound = None;
-                std::thread::sleep(Duration::from_millis(200));
                 next = Instant::now();
                 continue;
             };
+            CONNECTED.store(true, Ordering::Relaxed);
             // Sum every group's next 1024 samples.
             input.fill(0.0);
             let mut loud = false;

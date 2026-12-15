@@ -605,7 +605,6 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
     HOOKED.store(true, Ordering::Release);
-    mixlog::set_image_size(size);
     mixlog::init();
     padspeaker::init();
     #[cfg(feature = "diagnostics")]

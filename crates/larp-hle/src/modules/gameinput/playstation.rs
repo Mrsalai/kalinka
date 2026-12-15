@@ -29,6 +29,8 @@ const SONY: u16 = 0x054C;
 /// The HID path of the DualSense open over Bluetooth, for the speaker
 /// (`haptics::padspeaker`), which writes its own audio reports to it.
 pub(super) static BT_DUALSENSE: std::sync::Mutex<Option<Vec<u16>>> = std::sync::Mutex::new(None);
+/// Notified when [`BT_DUALSENSE`] is set: the speaker's thread sleeps until then.
+pub(super) static BT_DUALSENSE_SET: std::sync::Condvar = std::sync::Condvar::new();
 /// Set while the speaker plays: the DualSense output report then routes the
 /// right audio channel to the speaker and sets its volume, as KytyPS5 does
 /// (the values Linux uses without headphones).
@@ -1686,6 +1688,7 @@ mod host {
             tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad connected");
             if bluetooth && pad == Sony::DualSense {
                 *super::BT_DUALSENSE.lock().unwrap_or_else(PoisonError::into_inner) = Some(path.clone());
+                super::BT_DUALSENSE_SET.notify_all();
             }
             let was_connected = CONNECTED_NOW.swap(true, Ordering::AcqRel);
             sync_active_hooks();

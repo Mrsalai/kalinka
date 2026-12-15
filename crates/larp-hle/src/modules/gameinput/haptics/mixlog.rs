@@ -1,5 +1,5 @@
-//! Diagnostic (`LARP_MIXLOG=1`): logs every mix group's level every two
-//! seconds, to find which group carries the phone (ringtone, calls), the
+//! Diagnostic (`LARP_MIXLOG=1`): logs every mix group's level every
+//! second, to find which group carries the phone (ringtone, calls), the
 //! way `PadHaptics` carries the pad's haptic sounds. Groups with no output
 //! are marked: the PS5 build's pad-only groups have none on the Xbox build.
 
@@ -14,94 +14,17 @@ static PEAKS: [AtomicU32; MAX_GROUPS] = [const { AtomicU32::new(0) }; MAX_GROUPS
 static META: [AtomicU64; MAX_GROUPS] = [const { AtomicU64::new(0) }; MAX_GROUPS];
 static WINDOW_START: AtomicU64 = AtomicU64::new(0);
 static DUMPED: AtomicBool = AtomicBool::new(false);
-static FULL_DUMPED: AtomicBool = AtomicBool::new(false);
-static IMAGE_SIZE: AtomicU64 = AtomicU64::new(0);
-static FIRST_MS: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn set_image_size(size: usize) {
-    IMAGE_SIZE.store(size as u64, Ordering::Relaxed);
-}
-
-/// A NUL-terminated printable string of 3..64 bytes at `at`, inside the image.
-unsafe fn image_string(base: usize, size: usize, at: usize) -> Option<String> {
-    if at < base || at.checked_add(64).is_none_or(|end| end > base + size) {
-        return None;
-    }
-    let mut s = Vec::new();
-    for i in 0..64 {
-        // SAFETY: inside the mapped image (checked above).
-        let b = unsafe { std::ptr::read_volatile((at + i) as *const u8) };
-        if b == 0 {
-            break;
-        }
-        if !(0x20..0x7f).contains(&b) {
-            return None;
-        }
-        s.push(b);
-    }
-    (s.len() >= 3 && s.len() < 64).then(|| String::from_utf8_lossy(&s).into_owned())
-}
-
-/// Once, a minute in: every group's raw bytes to a file beside the log, and
-/// any pointer in a group (or one level behind it) that leads to a string
-/// in the image, to the log.
-unsafe fn full_dump(base: usize, manager: usize, groups: usize, count: usize) {
-    let size = IMAGE_SIZE.load(Ordering::Relaxed) as usize;
-    let id = unsafe { std::ptr::read_volatile((base + super::PAD_HAPTICS_ID) as *const u16) };
-    tracing::info!(
-        count,
-        pad_haptics = id,
-        base = format_args!("{base:#x}"),
-        size,
-        "mixlog: full dump"
-    );
-    let mut bytes = Vec::with_capacity(32 + count * super::GROUP_SIZE + 0x8000);
-    bytes.extend_from_slice(&(base as u64).to_le_bytes());
-    bytes.extend_from_slice(&(size as u64).to_le_bytes());
-    bytes.extend_from_slice(&(manager as u64).to_le_bytes());
-    bytes.extend_from_slice(&(count as u64).to_le_bytes());
-    // SAFETY: the title's groups array, `count` groups of GROUP_SIZE bytes.
-    unsafe {
-        bytes.extend_from_slice(std::slice::from_raw_parts(
-            groups as *const u8,
-            count * super::GROUP_SIZE,
-        ));
-        // The audio engine object PAD_HAPTICS_ID lives in, from 0x14aa31d00.
-        let engine = base + super::PAD_HAPTICS_ID - 0x4c44;
-        bytes.extend_from_slice(std::slice::from_raw_parts(engine as *const u8, 0x8000));
-    }
-    if let Some(dir) = std::env::var_os("APPDATA") {
-        let path = std::path::Path::new(&dir)
-            .join("app.skuza.vodka")
-            .join("logs")
-            .join("mixgroups.bin");
-        match std::fs::write(&path, &bytes) {
-            Ok(()) => tracing::info!(path = %path.display(), "mixlog: groups written"),
-            Err(e) => tracing::warn!(error = %e, "mixlog: groups not written"),
-        }
-    }
-    for i in 0..count {
-        let g = groups + i * super::GROUP_SIZE;
-        let mut found = Vec::new();
-        for off in (0..super::GROUP_SIZE).step_by(8) {
-            // SAFETY: inside group `i`.
-            let p = unsafe { std::ptr::read_volatile((g + off) as *const usize) };
-            // SAFETY: `image_string` checks its range.
-            if let Some(s) = unsafe { image_string(base, size, p) } {
-                found.push(format!("{off:#x}='{s}'"));
-            }
-        }
-        if !found.is_empty() {
-            tracing::info!("mixlog: g{i} strings {}", found.join(" "));
-        }
-    }
+/// Whether `LARP_MIXLOG=1` is set.
+pub(super) fn on() -> bool {
+    ON.load(Ordering::Relaxed)
 }
 
 pub(super) fn init() {
     let on = std::env::var("LARP_MIXLOG").is_ok_and(|v| v.trim() == "1");
     ON.store(on, Ordering::Relaxed);
     if on {
-        tracing::info!("mixlog: logging every mix group's level every 2 s (LARP_MIXLOG)");
+        tracing::info!("mixlog: logging every mix group's level every second (LARP_MIXLOG)");
     }
 }
 
@@ -177,7 +100,7 @@ pub(super) unsafe fn observe(base: usize, group: usize) {
         }
         let count = std::ptr::read_volatile((manager + super::GROUP_COUNT) as *const u32) as usize;
         let groups = std::ptr::read_volatile((manager + super::GROUPS) as *const usize);
-        if groups == 0 || group < groups {
+        if groups == 0 || group < groups || (group - groups) % super::GROUP_SIZE != 0 {
             return;
         }
         let index = (group - groups) / super::GROUP_SIZE;
@@ -230,15 +153,6 @@ pub(super) unsafe fn observe(base: usize, group: usize) {
         META[index].store(meta, Ordering::Relaxed);
         let now = now_ms();
         live(index, peak, count.min(MAX_GROUPS), now);
-        let first = FIRST_MS.load(Ordering::Relaxed);
-        if first == 0 {
-            FIRST_MS.store(now, Ordering::Relaxed);
-        } else if std::env::var_os("LARP_MIXDUMP").is_some()
-            && now.saturating_sub(first) > 60_000
-            && !FULL_DUMPED.swap(true, Ordering::Relaxed)
-        {
-            full_dump(base, manager, groups, count);
-        }
         let start = WINDOW_START.load(Ordering::Relaxed);
         if start == 0 {
             WINDOW_START.store(now, Ordering::Relaxed);
