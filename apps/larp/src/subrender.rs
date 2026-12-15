@@ -250,6 +250,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lighting_splits_are_opt_in_only() {
+        // #2676/#2704: the splits stripe lit surfaces by default; only an
+        // explicit opt-in turns them on.
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("bogus")] {
+            assert!(!split_opt_in(off), "{off:?}");
+        }
+        for on in ["1", " 1 ", "true", "on", "yes"] {
+            assert!(split_opt_in(Some(on)), "{on:?}");
+        }
+    }
+
+    #[test]
     fn clearing_reused_record_preserves_cached_cells() {
         let entry = 0x1234_5680;
         let cells: [&AtomicU64; 6] = std::array::from_fn(|n| {
@@ -2413,14 +2425,18 @@ fn lighting_boost_enabled() -> bool {
     })
 }
 
+/// Opt-in switches for the lighting/P11 splits: on only when the variable
+/// says so explicitly. Their defaults used to be on, but the unsynced
+/// (`sync=None`) split stripes lit surfaces with flickering colour bands
+/// on current NVIDIA drivers (#2676, #2704) - interiors first, where lit
+/// walls fill the frame. Explicit `=1` keeps the old behaviour available.
+fn split_opt_in(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "true" | "on" | "yes"))
+}
+
 fn lighting_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+    *ON.get_or_init(|| split_opt_in(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
 }
 
 fn lighting_split_3way_enabled() -> bool {
@@ -2459,12 +2475,7 @@ fn rt_phase_boost_enabled() -> bool {
 
 fn p11_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_P11_SPLIT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+    *ON.get_or_init(|| split_opt_in(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
