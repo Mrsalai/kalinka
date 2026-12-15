@@ -407,20 +407,23 @@ mod tests {
         // The feed and its direct marks are process-wide. Use a fresh feed,
         // even when other hardware tests have already submitted work.
         const CHILD: &str = "LARP_TEST_DIRECT_STRIPES";
+        const TEST: &str = "heapfeed::direct::tests::a_coalesced_copy_holds_every_stripe_it_grew_into";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--ignored", "--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .args(["--ignored", "--exact", TEST, "--nocapture"])
                 .env(CHILD, "1")
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
-                output.status.success() && stdout.contains("1 passed;"),
+                output.status.success() && String::from_utf8_lossy(&output.stderr).lines().any(|line| line == CHILD),
                 "{stdout}{}",
                 String::from_utf8_lossy(&output.stderr)
             );
             return;
         }
+        // A successful exit can also mean the exact filter matched no tests.
+        eprintln!("{CHILD}");
 
         let title = vec![0x5a_u8; 5 * SPAN];
         let mut mapped = vec![0_u8; title.len()];

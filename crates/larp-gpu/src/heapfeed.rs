@@ -3999,18 +3999,22 @@ mod coalesce_tests {
     fn queue_uses_the_configured_gap_for_an_interior_large_write() {
         // Isolate both the global feed and the OnceLock environment settings.
         const CHILD: &str = "LARP_TEST_QUEUE_GAP_CHILD";
+        const TEST: &str = "heapfeed::coalesce_tests::queue_uses_the_configured_gap_for_an_interior_large_write";
         if std::env::var_os(CHILD).is_none() {
             let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "heapfeed::coalesce_tests::queue_uses_the_configured_gap_for_an_interior_large_write"])
+                .args(["--exact", TEST, "--nocapture"])
                 .env(CHILD, "1")
                 .env("LARP_HEAP_GAP", "12288")
                 .env("LARP_HEAP_COALESCE", "1")
                 .output()
                 .unwrap();
             let log = String::from_utf8_lossy(&child.stdout);
-            assert!(child.status.success() && log.contains("1 passed"), "{log} {}", String::from_utf8_lossy(&child.stderr));
+            let errors = String::from_utf8_lossy(&child.stderr);
+            assert!(child.status.success() && errors.lines().any(|line| line == CHILD), "{log} {errors}");
             return;
         }
+        // A successful exit can also mean the exact filter matched no tests.
+        eprintln!("{CHILD}");
 
         let bytes = vec![1u8; 12290];
         let start = bytes.as_ptr() as usize;
