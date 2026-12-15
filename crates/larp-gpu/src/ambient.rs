@@ -111,6 +111,13 @@ pub(crate) const MISS_OPAQUE: u32 = 0;
 /// surfaces).
 pub(crate) const MISS_ALPHA: u32 = 1;
 
+/// Says why a role's estimate was left out, once for each role: one role's refusal must not
+/// hide another's.
+pub(crate) fn refused(role: Role, say: impl FnOnce()) {
+    static SAID: [std::sync::Once; 4] = [const { std::sync::Once::new() }; 4];
+    SAID[role as usize].call_once(say);
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
     Off,

@@ -1049,8 +1049,9 @@ fn rt_switch(name: &str, default: bool) -> bool {
 /// - `CSComputeSkinning` (poses animated meshes for the structures alone; the title's other
 ///   skinning is named otherwise), `CSGenerateHairVB` (hair geometry for them),
 ///   `CS_ScreenProbes_TraceRays` of the `_BVH` forms and `CS_RaytraceVBuffer` (both walk
-///   them; their `Voxels` and `Fallback` forms do not and run): left out unless
-///   `LARP_RT_SKIP_DEAD=0`.
+///   them; their `Voxels` and `Fallback` forms do not and run): left out only with
+///   `LARP_RT_SKIP_DEAD=1`. Left out, the scene drew white (RTX 3070 Ti, 2026-12-14), as in
+///   Darner, where it is opt-in too.
 /// - `CS_RaytracingResolve` (shades the rays' hits; about a thousand of them clog a cold
 ///   compile queue): left out unless `LARP_RT_RESOLVE=1`.
 /// - `CS_Primary_GatherCopy`: left out only with `LARP_RT_SKIP_GATHER_COPY=1`.
@@ -1058,12 +1059,12 @@ fn rt_switch(name: &str, default: bool) -> bool {
 ///   surfaces lit mostly by them took a magenta cast, at no gain.
 ///
 /// Ported from Darner (TrustNo1 and contributors, GPL-3.0-or-later, `pipeline/make.rs`
-/// `dead_rt_kind` and `left_out`), where the first two are opt-in; on by default here.
+/// `dead_rt_kind` and `left_out`).
 fn rt_left_out(full: &blake3::Hash, container: &[u8]) -> Option<&'static str> {
     static SWITCHES: OnceLock<[bool; 3]> = OnceLock::new();
     let [dead, gather_copy, resolve] = *SWITCHES.get_or_init(|| {
         let switches = [
-            rt_switch("LARP_RT_SKIP_DEAD", true),
+            rt_switch("LARP_RT_SKIP_DEAD", false),
             rt_switch("LARP_RT_SKIP_GATHER_COPY", false),
             !rt_switch("LARP_RT_RESOLVE", false),
         ];

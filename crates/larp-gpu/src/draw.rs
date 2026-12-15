@@ -6382,7 +6382,7 @@ impl State {
             View::Unordered(_, _, words) => words.is_none_or(|d| d[2] == 0),
             _ => false,
         }) else {
-            once!(?role, "rt off: no light estimate after this program: other tables");
+            crate::ambient::refused(role, || tracing::warn!(?role, "rt off: no light estimate after this program: other tables"));
             return false;
         };
         // With `LARP_PROBE_NEUTRAL`: the diffuse light replaced, no depth read.
@@ -6417,21 +6417,43 @@ impl State {
         let sizes =
             depth.as_ref().is_none_or(|d| (d.desc.Width, d.desc.Height) == (image.desc.Width, image.desc.Height));
         if image.desc.Format.0 != format || !sizes || volume != (role == Role::Air) {
-            once!(?role, format = image.desc.Format.0, "rt off: no light estimate after this program: another image");
+            crate::ambient::refused(role, || tracing::warn!(?role, format = image.desc.Format.0, "rt off: no light estimate after this program: another image"));
             return false;
         }
         // The layouts the title's barriers leave the textures in, at this point of the list.
         // (A texture of the layer's own was moved for the title's use, `HostList::own_use`.)
-        let image_ok = match crate::resource::host_side(image.resource as This) {
-            Some((copy, _)) if copy.rest().is_none() => {
-                list.layout_of_now(&copy, 0).is_some_and(|l| crate::barriers::holds(l, ACCESS_UNORDERED_ACCESS))
-            }
-            Some(_) => true,
-            None => false,
-        };
-        if !image_ok {
-            once!(?role, "rt off: no light estimate after this program: its image is in no layout for unordered access");
-            return false;
+        // The image, where its layout does not hold unordered access (the title's program can
+        // leave it in another once written, 2026-12-14: no pass after its radiance program
+        // ran), is taken to the unordered access layout and back around the passes, as the
+        // depth is to the shader resource one below; not on a compute-typed list, and not
+        // where its layout is unknown (no layout to take it back to).
+        let mut image_bracket = None;
+        match crate::resource::host_side(image.resource as This) {
+            Some((copy, _)) if copy.rest().is_none() => match list.layout_of_now(&copy, 0) {
+                Some(layout) if crate::barriers::holds(layout, ACCESS_UNORDERED_ACCESS) => {}
+                Some(layout) if !list.compute => {
+                    image_bracket = Some(crate::barriers::around(
+                        &copy.texture,
+                        [0, 0, 0, 0, 0, 0],
+                        layout,
+                        ACCESS_UNORDERED_ACCESS,
+                    ));
+                }
+                layout => {
+                    crate::ambient::refused(role, || {
+                        tracing::warn!(
+                            ?role,
+                            ?layout,
+                            compute = list.compute,
+                            "rt off: no light estimate after this program: its image is in no layout for unordered \
+                             access and is not taken to one"
+                        );
+                    });
+                    return false;
+                }
+            },
+            Some(_) => {}
+            None => return false,
         }
         let mut bracket = None;
         if let Some(depth) = &depth {
@@ -6480,11 +6502,18 @@ impl State {
         }
         list.note_gpu_work();
         if neutral {
-            return crate::ambient::neutral_after(list, role, &image_desc, host.gpu_handle(image_slot));
+            // The neutral pass reads no depth: only the image's bracket.
+            if let Some([to, _]) = &image_bracket {
+                crate::barriers::record_textures(&list.list, std::slice::from_ref(to));
+            }
+            let ran = crate::ambient::neutral_after(list, role, &image_desc, host.gpu_handle(image_slot));
+            if let Some([_, back]) = &image_bracket {
+                crate::barriers::record_textures(&list.list, std::slice::from_ref(back));
+            }
+            return ran;
         }
-        if let Some([to, _]) = &bracket {
-            crate::barriers::record_textures(&list.list, std::slice::from_ref(to));
-        }
+        let to: Vec<_> = [&image_bracket, &bracket].into_iter().flatten().map(|[to, _]| *to).collect();
+        crate::barriers::record_textures(&list.list, &to);
         let size = [image_desc.Width as u32, image_desc.Height];
         let ran = crate::ambient::after(list, role, &Views {
             image: host.gpu_handle(image_slot),
@@ -6493,9 +6522,8 @@ impl State {
             slices: u32::from(image_desc.DepthOrArraySize),
             depth_size: depth.map_or(size, |d| d.1),
         });
-        if let Some([_, back]) = &bracket {
-            crate::barriers::record_textures(&list.list, std::slice::from_ref(back));
-        }
+        let back: Vec<_> = [&bracket, &image_bracket].into_iter().flatten().map(|[_, back]| *back).collect();
+        crate::barriers::record_textures(&list.list, &back);
         ran
     }
 
