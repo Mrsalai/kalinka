@@ -250,14 +250,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lighting_splits_are_opt_in_only() {
-        // #2676/#2704: the splits stripe lit surfaces by default; only an
-        // explicit opt-in turns them on.
-        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("bogus")] {
-            assert!(!split_opt_in(off), "{off:?}");
+    fn lighting_splits_default_off_only_on_nvidia() {
+        // #2676/#2704: unset defaults off on NVIDIA hosts (the striping
+        // reports) and on elsewhere; explicit on/off always wins.
+        assert!(!split_default(None, true));
+        assert!(split_default(None, false));
+        assert!(!split_default(Some("bogus"), true));
+        assert!(split_default(Some("bogus"), false));
+        for off in ["0", "off", "false", "no"] {
+            assert!(!split_default(Some(off), false), "{off:?}");
         }
         for on in ["1", " 1 ", "true", "on", "yes"] {
-            assert!(split_opt_in(Some(on)), "{on:?}");
+            assert!(split_default(Some(on), true), "{on:?}");
         }
     }
 
@@ -874,7 +878,7 @@ mod tests {
         let ring = [at(&others[0]), at(&first), at(&others[1]), at(&dup), at(&others[2])];
 
         let list = FakeList::new(&ring);
-        assert_eq!(inject_lighting_split(list.addr(), base), (true, false, false));
+        assert_eq!(inject_lighting_split_inner(list.addr(), base, true), (true, false, false));
         assert_eq!(list.ring(), [ring[0], ring[1], PART_B_PHASE.addr(), ring[2], ring[3], ring[4]]);
         assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), at(&first));
         assert_eq!(LIGHT_IN_FLIGHT.load(Ordering::Acquire), LIGHT_PART_A | LIGHT_PART_B);
@@ -896,13 +900,13 @@ mod tests {
         // and its ring is left alone.
         release_split_part(&LIGHT_IN_FLIGHT, LIGHT_PART_A);
         let next = FakeList::new(&ring);
-        assert_eq!(inject_lighting_split(next.addr(), base), (false, false, false));
+        assert_eq!(inject_lighting_split_inner(next.addr(), base, true), (false, false, false));
         assert_eq!(next.ring(), ring);
         assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), 0);
 
         // Drained: the next frame splits again.
         release_split_part(&LIGHT_IN_FLIGHT, LIGHT_PART_B);
-        assert_eq!(inject_lighting_split(next.addr(), base), (true, false, false));
+        assert_eq!(inject_lighting_split_inner(next.addr(), base, true), (true, false, false));
         assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), at(&first));
         assert!(take_split_source(&LIGHT_SRC_PHASE, at(&first)));
         LIGHT_IN_FLIGHT.store(0, Ordering::Release);
@@ -919,7 +923,7 @@ mod tests {
         let ring = [at(&others[0]), at(&first), at(&others[1]), at(&dup), at(&others[2])];
 
         let list = FakeList::new(&ring);
-        assert!(inject_p11_split(list.addr(), base));
+        assert!(inject_p11_split_inner(list.addr(), base, true));
         assert_eq!(list.ring(), [ring[0], ring[1], P11_B_PHASE.addr(), ring[2], ring[3], ring[4]]);
         assert_eq!(P11_SRC_PHASE.load(Ordering::Acquire), at(&first));
         assert_eq!(P11_IN_FLIGHT.load(Ordering::Acquire), P11_PART_A | P11_PART_B);
@@ -932,11 +936,11 @@ mod tests {
         // P11 Part B still in flight: no reuse of `P11_B_PHASE` this frame.
         release_split_part(&P11_IN_FLIGHT, P11_PART_A);
         let next = FakeList::new(&ring);
-        assert!(!inject_p11_split(next.addr(), base));
+        assert!(!inject_p11_split_inner(next.addr(), base, true));
         assert_eq!(next.ring(), ring);
 
         release_split_part(&P11_IN_FLIGHT, P11_PART_B);
-        assert!(inject_p11_split(next.addr(), base));
+        assert!(inject_p11_split_inner(next.addr(), base, true));
         assert!(take_split_source(&P11_SRC_PHASE, at(&first)));
         P11_IN_FLIGHT.store(0, Ordering::Release);
     }
@@ -2425,18 +2429,29 @@ fn lighting_boost_enabled() -> bool {
     })
 }
 
-/// Opt-in switches for the lighting/P11 splits: on only when the variable
-/// says so explicitly. Their defaults used to be on, but the unsynced
+/// Switches for the lighting/P11 splits: an explicit on/off always wins.
+/// Unset, they default on - except on NVIDIA hosts, where the unsynced
 /// (`sync=None`) split stripes lit surfaces with flickering colour bands
-/// on current NVIDIA drivers (#2676, #2704) - interiors first, where lit
-/// walls fill the frame. Explicit `=1` keeps the old behaviour available.
-fn split_opt_in(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), Some("1" | "true" | "on" | "yes"))
+/// on current drivers (#2676, #2704), interiors first. The sync race
+/// itself is #2784's to fix; until it lands, NVIDIA keeps the split
+/// available by opt-in (`=1`) and every other vendor keeps the benefit
+/// of the split by default.
+fn split_default(value: Option<&str>, nvidia: bool) -> bool {
+    match value.map(str::trim) {
+        Some("1" | "true" | "on" | "yes") => true,
+        Some("0" | "false" | "off" | "no") => false,
+        _ => !nvidia,
+    }
 }
 
 fn lighting_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| split_opt_in(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
+    *ON.get_or_init(|| {
+        split_default(
+            std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref(),
+            larp_shader::emit::host_nvidia(),
+        )
+    })
 }
 
 fn lighting_split_3way_enabled() -> bool {
@@ -2475,7 +2490,12 @@ fn rt_phase_boost_enabled() -> bool {
 
 fn p11_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| split_opt_in(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
+    *ON.get_or_init(|| {
+        split_default(
+            std::env::var("LARP_P11_SPLIT").ok().as_deref(),
+            larp_shader::emit::host_nvidia(),
+        )
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2946,7 +2966,11 @@ extern "system" fn safe_free_phase(mgr: usize, phase: usize) -> u64 {
 /// `phase=1` (`0x15b4aa0`, `dep_sem == 0`, parallel flag set).
 /// Returns `(split_active, three_way_active, four_way_active)`.
 fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
-    if list == 0 || !lighting_split_enabled() {
+    inject_lighting_split_inner(list, base, lighting_split_enabled())
+}
+
+fn inject_lighting_split_inner(list: usize, base: usize, enabled: bool) -> (bool, bool, bool) {
+    if list == 0 || !enabled {
         return (false, false, false);
     }
     let want_3way = SPLIT_3WAY_INSTALLED.load(Ordering::Acquire) && lighting_split_3way_enabled();
@@ -3081,7 +3105,11 @@ fn p11_wait_ready() {
 /// upon passing the semaphore wait (`lpt_exec_task` entry), while `P11-B`
 /// waits on `P11_READY` if `dep_sem` wasn't already signaled.
 fn inject_p11_split(list: usize, base: usize) -> bool {
-    if list == 0 || !p11_split_enabled() {
+    inject_p11_split_inner(list, base, p11_split_enabled())
+}
+
+fn inject_p11_split_inner(list: usize, base: usize, enabled: bool) -> bool {
+    if list == 0 || !enabled {
         return false;
     }
     // SAFETY: called on the single Render thread at entry of `run_phases(list)`.
