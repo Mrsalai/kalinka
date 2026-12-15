@@ -231,6 +231,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Per-list caching and coalescing A/B switches change no pipeline
     // description.
     "LARP_RT_HEAP_MEMO",
+    "LARP_VERTEX_DIFF",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

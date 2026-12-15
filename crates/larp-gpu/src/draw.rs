@@ -703,6 +703,11 @@ pub(crate) struct State {
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
     input_index: Option<InputKey>,
+    /// The vertex buffer views set on host list `host_vertex.0`
+    /// ([`HostList::id`]), slot by slot: a recording sets only the run of
+    /// slots that differ (each set is a `vkCmdBindVertexBuffers2` in
+    /// vkd3d-proton). List 0: nothing known, the next recording sets them all.
+    host_vertex: (u64, [D3D12_VERTEX_BUFFER_VIEW; 32]),
     /// The host copies those recordings named (whether the index buffer's,
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
@@ -1298,6 +1303,19 @@ impl PromotedTableSlot {
         }
         Ok((self.slot, self.bias))
     }
+}
+
+/// Whether a vertex buffer recording sets only the run of slots that differ
+/// from what the host list has (`State::host_vertex`);
+/// `LARP_VERTEX_DIFF=0` sets every slot from 0 each time, as before (for
+/// A/B runs).
+fn vertex_diff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var_os("LARP_VERTEX_DIFF").is_some_and(|v| v == "0");
+        tracing::debug!("vertex buffers set {}", if on { "by the run of slots that differ" } else { "whole at every recording (diff off)" });
+        on
+    })
 }
 
 const PROMOTED_STAGE_SETS: usize = 32;
@@ -1958,6 +1976,7 @@ impl State {
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
+        self.host_vertex.0 = 0;
         self.input_copies.clear();
         // The staged slots its lists named may be given back.
         self.live.end();
@@ -4130,6 +4149,7 @@ impl State {
             memo,
             input_vertex,
             input_index,
+            host_vertex,
             input_copies,
             rect_indirect_cache,
             fed_held,
@@ -4237,6 +4257,7 @@ impl State {
         memo.clear();
         *input_vertex = None;
         *input_index = None;
+        host_vertex.0 = 0;
         input_copies.clear();
         *rect_indirect_cache = None;
         *fed_held = (0, 0);
@@ -4859,6 +4880,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.host_vertex.0 = 0;
         self.host_topology = None;
         self.pending_replay = true;
         self.dirty_targets |= dirty_targets;
@@ -5182,11 +5204,23 @@ impl State {
                 };
                 self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
             }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
-                }
+            // Only the run of slots that differ from what the host list has
+            // (all of them on a list not known): a cache drop that found the
+            // same copies again sets nothing. Slots past `count` keep what
+            // they had, as they did when every recording set `0..count`.
+            let list_id = list.id();
+            let bound = &mut self.host_vertex;
+            let run = if bound.0 == list_id && vertex_diff() {
+                let differs = |i: &usize| views[*i] != bound.1[*i];
+                (0..count).find(differs).map(|first| (first, (first..count).rfind(differs).map_or(count, |last| last + 1)))
+            } else {
+                (count > 0).then_some((0, count))
+            };
+            if let Some((first, end)) = run {
+                // SAFETY: an open list; the views name live host buffers.
+                unsafe { l.IASetVertexBuffers(first as u32, Some(&views[first..end])) };
+                bound.1[first..end].copy_from_slice(&views[first..end]);
+                bound.0 = list_id;
             }
             if whole {
                 self.input_vertex = Some(vertex_key);
@@ -10411,6 +10445,7 @@ impl State {
         if cpu_rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
+            self.host_vertex.0 = 0;
         }
         if ran {
             let (count, from) = if cpu_rects {

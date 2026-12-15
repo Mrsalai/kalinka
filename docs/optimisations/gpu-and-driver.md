@@ -11,6 +11,11 @@ calls, not GPU work.
    `draw.rs` ~4817–4846 sets all vertex buffers from slot 0 in one `IASetVertexBuffers`. Diff per slot
    and set only the changed run. vkd3d turns each call into `vkCmdBindVertexBuffers2`, and a smaller
    range is cheaper.
+   *Implemented:* `State::host_vertex` records the views set on the current host list (by
+   `HostList::id`); `input_buffers` sets only the run of slots that differ, and nothing when a cache
+   drop finds the same copies again. It is forgotten on list reset, `tables_done`, foreign commands
+   (`mark_replay_needed`) and CPU rectangle expansion, which binds slots of its own. Not yet measured.
+   `LARP_VERTEX_DIFF=0` sets every slot from 0 at each recording, as before.
 2. **Descriptor re-creation after cache drops.** The table-slot cache is keyed on the epoch, so each bump
    re-creates descriptors (`host.make_held` / `raw_at`). Each is a vkd3d descriptor write (and, with
    descriptor buffers, a memcpy plus bookkeeping). Range invalidation removes most of these.
