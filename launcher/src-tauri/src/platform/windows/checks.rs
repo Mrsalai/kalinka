@@ -134,6 +134,9 @@ pub(crate) fn facts() -> Facts {
                 {
                     facts.nvidia_driver = Some(nvidia_version(umd as u64));
                 }
+                if desc.VendorId == 0x10de {
+                    facts.hags_active = hags_active(desc.AdapterLuid);
+                }
             }
         }
         let mut memory = MEMORYSTATUSEX {
@@ -365,8 +368,68 @@ pub(crate) fn hw_sch_mode() -> Option<u32> {
     (status.is_ok() && size == 4).then_some(data)
 }
 
+/// Whether the kernel has hardware-accelerated GPU scheduling active on the
+/// adapter, the same state DLSS Frame Generation checks. `HwSchMode` only holds
+/// the requested setting, which can differ from it (pending restart, a driver
+/// without support), so it is only the fallback (#3096).
+#[cfg(windows)]
+pub(crate) fn hags_active(luid: windows::Win32::Foundation::LUID) -> Option<bool> {
+    use windows::Wdk::Graphics::Direct3D::{
+        D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO,
+        D3DKMT_WDDM_2_7_CAPS, D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid,
+        D3DKMTQueryAdapterInfo, KMTQAITYPE_WDDM_2_7_CAPS,
+    };
+
+    let mut open = D3DKMT_OPENADAPTERFROMLUID {
+        AdapterLuid: luid,
+        hAdapter: 0,
+    };
+    let mut caps = D3DKMT_WDDM_2_7_CAPS::default();
+    // SAFETY: plain D3DKMT queries; `caps` is the buffer the query type expects,
+    // and the adapter handle is closed before returning.
+    let value = unsafe {
+        if D3DKMTOpenAdapterFromLuid(&mut open).is_err() {
+            return None;
+        }
+        let mut query = D3DKMT_QUERYADAPTERINFO {
+            hAdapter: open.hAdapter,
+            Type: KMTQAITYPE_WDDM_2_7_CAPS,
+            pPrivateDriverData: (&raw mut caps).cast(),
+            PrivateDriverDataSize: std::mem::size_of::<D3DKMT_WDDM_2_7_CAPS>() as u32,
+        };
+        let queried = D3DKMTQueryAdapterInfo(&mut query).is_ok();
+        let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER {
+            hAdapter: open.hAdapter,
+        });
+        queried.then_some(caps.Anonymous.Value)?
+    };
+    hags_from_wddm_2_7_caps(value)
+}
+
+/// `D3DKMT_WDDM_2_7_CAPS`: bit 0 `HwSchSupported`, bit 1 `HwSchEnabled`.
+/// An adapter without support says nothing about the setting.
+pub(crate) fn hags_from_wddm_2_7_caps(value: u32) -> Option<bool> {
+    (value & 0b01 != 0).then_some(value & 0b10 != 0)
+}
+
 pub(crate) fn check_hags(facts: &Facts) -> Option<Check> {
-    (facts.vendor == 0x10de).then(|| hags_check(hw_sch_mode()))
+    (facts.vendor == 0x10de).then(|| hags_status(facts.hags_active, hw_sch_mode()))
+}
+
+/// The live state decides; the registry only fills in when it is unknown.
+pub(crate) fn hags_status(active: Option<bool>, mode: Option<u32>) -> Check {
+    match (active, mode) {
+        (Some(true), _) => hags_check(Some(2)),
+        // Requested but not active: the restart that applies it is still due.
+        (Some(false), Some(2)) => Check::new(
+            "hags",
+            "Hardware-accelerated GPU scheduling",
+            Status::Warn,
+            "On in Windows settings, but not active yet: restart Windows. DLSS Frame Generation cannot run until then.",
+        ),
+        (Some(false), _) => hags_check(Some(1)),
+        (None, mode) => hags_check(mode),
+    }
 }
 
 pub(crate) fn hags_check(mode: Option<u32>) -> Check {

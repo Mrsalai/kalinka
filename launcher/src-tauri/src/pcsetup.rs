@@ -245,6 +245,10 @@ pub(crate) struct Facts {
     /// Hardware (non-software) adapters.
     #[cfg(windows)]
     pub(crate) adapters: usize,
+    /// Whether hardware-accelerated GPU scheduling is active on the NVIDIA
+    /// adapter right now, as the kernel reports it (`None` = not known).
+    #[cfg(windows)]
+    pub(crate) hags_active: Option<bool>,
     #[cfg(windows)]
     pub(crate) ram_gb: f64,
 }
@@ -515,6 +519,37 @@ mod tests {
             assert_eq!((unknown.status, unknown.fix), (Status::Info, None));
             assert!(!unknown.admin && !unknown.reboot);
         }
+    }
+
+    #[test]
+    fn live_hags_state_wins_over_the_registry() {
+        // Active in the kernel: On, whatever HwSchMode says.
+        for mode in [None, Some(1), Some(2)] {
+            let on = hags_status(Some(true), mode);
+            assert_eq!((on.status, on.fix), (Status::Ok, None));
+        }
+        // Requested but not applied yet (#3096): no fix to offer, only a restart.
+        let pending = hags_status(Some(false), Some(2));
+        assert_eq!((pending.status, pending.fix), (Status::Warn, None));
+        assert!(!pending.admin);
+        // Off in the kernel and not requested: the admin fix.
+        for mode in [None, Some(1)] {
+            let off = hags_status(Some(false), mode);
+            assert_eq!((off.status, off.fix), (Status::Warn, Some("Turn on")));
+            assert!(off.admin && off.reboot);
+        }
+        // Unknown live state: the registry reading, as before.
+        assert_eq!(hags_status(None, Some(2)).status, Status::Ok);
+        assert_eq!(hags_status(None, None).status, Status::Info);
+    }
+
+    #[test]
+    fn wddm_2_7_caps_bits() {
+        assert_eq!(hags_from_wddm_2_7_caps(0b00), None);
+        assert_eq!(hags_from_wddm_2_7_caps(0b10), None);
+        assert_eq!(hags_from_wddm_2_7_caps(0b01), Some(false));
+        assert_eq!(hags_from_wddm_2_7_caps(0b11), Some(true));
+        assert_eq!(hags_from_wddm_2_7_caps(0b111), Some(true));
     }
 
     #[test]
