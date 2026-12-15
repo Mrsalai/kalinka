@@ -1521,5 +1521,22 @@ export default {
   "Press F9 in game for the performance overlay.": "ゲーム中に F9 を押すとパフォーマンスオーバーレイを表示します。",
   "English": "英語",
   "F10 Menu Language": "F10 メニューの言語",
-  "Language of the in-game F10 settings overlay (LARP_OVERLAY_LANG). Auto follows launcher, game, or Windows language.": "ゲーム内 F10 設定オーバーレイの言語 (LARP_OVERLAY_LANG)。自動ではランチャー、ゲーム、または Windows の言語に従います。"
+  "Language of the in-game F10 settings overlay (LARP_OVERLAY_LANG). Auto follows launcher, game, or Windows language.": "ゲーム内 F10 設定オーバーレイの言語 (LARP_OVERLAY_LANG)。自動ではランチャー、ゲーム、または Windows の言語に従います。",
+  "DRED Breadcrumbs": "DRED ブレッドクラム",
+  "DRED Page Faults": "DRED ページフォールト",
+  "D3D12 Debug": "D3D12 デバッグ",
+  "Disable Fast-FP": "Fast-FP を無効化",
+  "Disable Kills-Go-On": "Kills-Go-On を無効化",
+  "Remove {0}": "{0} を削除",
+  "Quick Diagnostic Presets": "診断用クイックプリセット",
+  "Click to toggle common debugging and workaround flags passed to vodka.exe on launch.": "起動時に vodka.exe に渡す、よく使うデバッグ用・回避用フラグをクリックで切り替えます。",
+  "Add Variable": "変数を追加",
+  "Overrides launcher defaults when set (e.g. LARP_D3D12_DRED = 1).": "設定するとランチャーの既定値を上書きします (例: LARP_D3D12_DRED = 1)。",
+  "Variable name": "変数名",
+  "Variable value": "変数の値",
+  "Invalid variable name (use letters, digits, underscores).": "変数名が無効です (英字、数字、アンダースコアを使用してください)。",
+  "Cannot override managed or system environment variable: {0}": "管理対象またはシステムの環境変数は上書きできません: {0}",
+  "Invalid environment variable value for {0}": "{0} の環境変数の値が無効です",
+  "Removed {0}": "{0} を削除しました",
+  "Custom Environment Variables": "カスタム環境変数"
 } satisfies Record<string, string>
