@@ -2293,8 +2293,18 @@ fn eval_pad(
     let mut left_trigger = lt_base;
     let mut right_trigger = rt_base;
     if in_world && seat == Seat::None && !radial_wheel && !quick_nav_held {
-        (buttons, left_trigger, right_trigger) =
-            gameplay_controls.route(buttons | (sprint_buttons & A), lt_base, rt_base);
+        // Both stick-click keys together (Ctrl + C) are the pad's Focus chord,
+        // which only exists as literal LS + RS, not as two routed actions.
+        const CHORD: u32 = LEFT_STICK | RIGHT_STICK;
+        let chord = buttons & CHORD == CHORD;
+        (buttons, left_trigger, right_trigger) = gameplay_controls.route(
+            (buttons & if chord { !CHORD } else { !0 }) | (sprint_buttons & A),
+            lt_base,
+            rt_base,
+        );
+        if chord {
+            buttons |= CHORD;
+        }
         buttons |= sprint_buttons & !A;
     } else {
         buttons |= sprint_buttons;
@@ -3921,6 +3931,23 @@ mod tests {
         assert_eq!(press(160, &moving, alternate), LEFT_STICK | X);
         assert_eq!(press(230, &[ks(0xA0)], stock), A | X);
         assert_eq!(press(240, &moving, stock), A | X);
+    }
+
+    #[test]
+    fn crouch_and_look_behind_keys_together_send_the_literal_focus_chord() {
+        let b = parse(DEFAULT_BINDINGS_INI).unwrap();
+        let standard = PadLayout::with_routes(&[(6, 10), (10, 5), (5, 7), (7, 6)]);
+        let press = |vks: &[u8], layout| {
+            let keys = vks.iter().copied().map(ks).collect::<Vec<_>>();
+            eval_pad(
+                &b, |vk| key_held(&keys, vk), &keys, Seat::None, false, false, UiMode::None,
+                PadState::default(), 0, [0.0; 2], GameplayControls { layout, ..Default::default() },
+            ).buttons
+        };
+        for layout in [PadLayout::default(), standard] {
+            assert_eq!(press(&[0xA2, b'C'], layout), LEFT_STICK | RIGHT_STICK);
+        }
+        assert_ne!(press(&[0xA2], standard), LEFT_STICK);
     }
 
     #[test]
