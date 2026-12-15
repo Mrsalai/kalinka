@@ -84,9 +84,7 @@ static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
-    // Under Wine/Proton the NVIDIA driver also places static samplers first come first served,
-    // so the fixed order is needed there too (larpcity/larp #1008).
-    if !nvidia(device) {
+    if crate::host::on_wine() || !nvidia(device) {
         return;
     }
     let mut roots = Vec::with_capacity(TITLE.len());
