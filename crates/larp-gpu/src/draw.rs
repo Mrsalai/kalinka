@@ -4714,6 +4714,19 @@ impl State {
         }
     }
 
+    fn memory_roots(&self, compute: bool, addresses: &mut Vec<u64>, constants: &mut Vec<u32>) {
+        addresses.clear();
+        constants.clear();
+        for root in self.roots_ref(compute) {
+            match root {
+                Root::View(address, _) => addresses.push(*address),
+                Root::Inline { words, len } => constants.extend_from_slice(&words[..usize::from(*len)]),
+                Root::Constants(values) => constants.extend_from_slice(values),
+                _ => {}
+            }
+        }
+    }
+
     /// For a shader that reads title memory by address
     /// ([`crate::memory`]): its directory, fault notes and view slots,
     /// with the pages of the root views the list has set made ready.
@@ -4729,16 +4742,7 @@ impl State {
         }?;
         let mut addresses = std::mem::take(&mut self.scratch.addresses);
         let mut constants = std::mem::take(&mut self.scratch.constants);
-        addresses.clear();
-        constants.clear();
-        for root in self.roots_ref(compute) {
-            match root {
-                Root::View(address, _) => addresses.push(*address),
-                Root::Inline { words, len } => constants.extend_from_slice(&words[..usize::from(*len)]),
-                Root::Constants(values) => constants.extend_from_slice(values),
-                _ => {}
-            }
-        }
+        self.memory_roots(compute, &mut addresses, &mut constants);
         let ready = crate::memory::ready(list, heap, &addresses, &constants, writes);
         self.scratch.addresses = addresses;
         self.scratch.constants = constants;
@@ -11322,6 +11326,32 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inline_constants_reach_shader_reads_and_memory_walks() {
+        let mut state = State::default();
+        state.set_constants(false, 0, &[7], 0);
+        state.set_constants(false, 2, &[9], 2);
+        state.set_constants(true, 0, &[11, 12], 0);
+        let read = |compute, slot, word| state.user_value(compute, slot, super::RootType::Constants, word);
+        assert_eq!(read(false, 0, 0), 7);
+        assert_eq!(read(false, 0, 1), 0);
+        assert_eq!(read(false, 2, 2), 9);
+        assert_eq!(read(true, 0, 1), 12);
+
+        // Only logical words belong in the walk, including sparse zeroes.
+        let mut addresses = vec![1];
+        let mut constants = vec![1];
+        state.memory_roots(false, &mut addresses, &mut constants);
+        assert!(addresses.is_empty());
+        assert_eq!(constants, [7, 0, 0, 9]);
+        state.memory_roots(true, &mut addresses, &mut constants);
+        assert_eq!(constants, [11, 12]);
+
+        state.set_constants(false, 0, &[8], 3);
+        state.memory_roots(false, &mut addresses, &mut constants);
+        assert_eq!(constants, [7, 0, 0, 8, 0, 0, 9]);
+    }
+
     #[test]
     fn short_constants_match_vector_updates_and_preserve_slot_size() {
         use super::Root;
