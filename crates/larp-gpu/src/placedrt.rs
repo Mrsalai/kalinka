@@ -1,11 +1,17 @@
 //! Render targets placed in a heap of their own instead of committed
-//! (ported from larpcity/larp#4573, for larpcity/larp#3285 and #989). On
-//! unless `LARP_COMMITTED_RT_PLACED_TEST` is `0`.
+//! (ported from larpcity/larp#4573, for larpcity/larp#3285 and #989).
+//! `LARP_COMMITTED_RT_PLACED_TEST`: `0` off, `1` on for every format, unset
+//! (or `auto`) decided by a probe of the card ([`wanted`]).
 //!
 //! On the NVIDIA driver measured in larpcity/larp#3285, a render target [`eligible`]
 //! describes takes three times its `GetResourceAllocationInfo` size of the
 //! card's memory when committed, and its heap's size when placed at offset 0
-//! of a heap of that size; why is not known. With the switch on,
+//! of a heap of that size; why is not known. Other cards and drivers give
+//! committed targets their size (1.00x), and there a heap of their own only
+//! adds a heap and a wait per target. So by default the first eligible
+//! target probes the card once ([`probe`]): a committed target of each
+//! format, its use of the card's memory against its asked size; only a
+//! format that takes 1.5 times its size or more is placed. Where placed,
 //! `crate::resource`'s `host_texture` makes such a texture with [`make`]
 //! where it would make it committed: the same description, layout, clear
 //! value and castable list, in a heap of its own that the texture holds.
@@ -27,21 +33,182 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::core::Interface;
 
-/// Whether `LARP_COMMITTED_RT_PLACED_TEST` is on (read once, logged).
-pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        // On unless turned off (larpcity/larp#4573 has it off unless turned on).
-        let on = !std::env::var("LARP_COMMITTED_RT_PLACED_TEST")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+/// What `LARP_COMMITTED_RT_PLACED_TEST` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// `0`, `off`, `false`, `no`: never placed.
+    Off,
+    /// `1`, `on`, `true`, `yes`: every eligible target placed, no probe.
+    On,
+    /// Unset or anything else (`auto`): the formats the probe finds
+    /// overcharged ([`probe`]).
+    Auto,
+}
+
+fn mode_of(value: Option<&str>) -> Mode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => Mode::Off,
+        Some("1" | "on" | "true" | "yes") => Mode::On,
+        _ => Mode::Auto,
+    }
+}
+
+/// `LARP_COMMITTED_RT_PLACED_TEST` (read once, logged).
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = mode_of(std::env::var("LARP_COMMITTED_RT_PLACED_TEST").ok().as_deref());
         tracing::info!(
-            on,
+            ?mode,
             "committed render targets (2D, one sample, R8G8B8A8_UNORM, _SRGB, B8G8R8A8_UNORM, \
-             R10G10B10A2_UNORM) placed in a heap of their own instead \
-             (LARP_COMMITTED_RT_PLACED_TEST, larpcity/larp#3285)"
+             R10G10B10A2_UNORM) placed in a heap of their own instead where the card overcharges \
+             them (LARP_COMMITTED_RT_PLACED_TEST: 0 off, 1 always, unset probes the card; larpcity/larp#3285)"
         );
-        on
+        mode
     })
+}
+
+/// Whether placing is not turned off ([`second`] says what was placed).
+pub(crate) fn enabled() -> bool {
+    mode() != Mode::Off
+}
+
+/// Whether a texture of host description `d` is placed ([`make`]) instead of
+/// committed: [`eligible`], and its format overcharged by this card
+/// ([`probe`], made once at the first such texture) unless turned on for all.
+pub(crate) fn wanted(host: &crate::host::Host, d: &D3D12_RESOURCE_DESC) -> bool {
+    if !eligible(d) {
+        return false;
+    }
+    match mode() {
+        Mode::Off => false,
+        Mode::On => true,
+        Mode::Auto => {
+            static OVERCHARGED: OnceLock<[bool; 4]> = OnceLock::new();
+            let overcharged = OVERCHARGED.get_or_init(|| probe(host));
+            FORMATS.iter().position(|&f| f == d.Format).is_some_and(|i| overcharged[i])
+        }
+    }
+}
+
+/// A committed target's use of the card's memory, as a share of its asked
+/// size, from the use before it was made (`before`), with it (`with`) and
+/// after it was released (`after`): `None` when what it took and what it gave
+/// back differ (something else made or freed memory meanwhile) or are 0.
+fn charge(asked: u64, before: u64, with: u64, after: u64) -> Option<f64> {
+    let taken = with.checked_sub(before)?;
+    let given = with.checked_sub(after)?;
+    (taken == given && taken > 0 && asked > 0).then(|| taken as f64 / asked as f64)
+}
+
+/// The share of its asked size at or above which a format is placed.
+const OVERCHARGE: f64 = 1.5;
+
+/// The probe's target: 1024x1024, the size larpcity/larp#3285 measured
+/// among others (4 MiB at 4 bytes a pixel).
+const PROBE_SIDE: u32 = 1024;
+
+/// For each of [`FORMATS`], the share of its asked size a committed render
+/// target of it takes of the card's memory, measured up to five times until
+/// a clean reading ([`charge`]); `None` where no reading was clean or a step
+/// was refused.
+fn charges(device: &ID3D12Device10, used: impl Fn() -> Option<u64>) -> [Option<f64>; 4] {
+    FORMATS.map(|format| {
+        let d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(PROBE_SIDE),
+            Height: PROBE_SIDE,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let desc1 = D3D12_RESOURCE_DESC1 {
+            Dimension: d.Dimension,
+            Width: d.Width,
+            Height: d.Height,
+            DepthOrArraySize: d.DepthOrArraySize,
+            MipLevels: d.MipLevels,
+            Format: d.Format,
+            SampleDesc: d.SampleDesc,
+            Flags: d.Flags,
+            ..Default::default()
+        };
+        // SAFETY: a plain query on a live device.
+        let asked = unsafe { device.GetResourceAllocationInfo(0, &[d]) }.SizeInBytes;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        (0..5).find_map(|_| {
+            let before = used()?;
+            let mut texture: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation, as `host_texture` makes a committed
+            // render target (default heap, no heap flags).
+            unsafe {
+                device.CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc1,
+                    D3D12_BARRIER_LAYOUT_COMMON,
+                    None,
+                    None::<&ID3D12ProtectedResourceSession>,
+                    None,
+                    &mut texture,
+                )
+            }
+            .ok()?;
+            let with = used()?;
+            drop(texture);
+            let after = used()?;
+            charge(asked, before, with, after)
+        })
+    })
+}
+
+/// Which of [`FORMATS`] this card overcharges when committed ([`charges`]
+/// at or above [`OVERCHARGE`]), logged; none where it cannot tell.
+fn probe(host: &crate::host::Host) -> [bool; 4] {
+    use windows::Win32::Graphics::Dxgi::*;
+    let began = Instant::now();
+    // SAFETY: plain creations and queries; the adapter is the device's.
+    let adapter: windows::core::Result<IDXGIAdapter3> = unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid(host.device.GetAdapterLuid()))
+    };
+    let (Some(device), Ok(adapter)) = (host.device10(), adapter) else {
+        tracing::warn!("render targets: the card could not be probed; all made committed (LARP_COMMITTED_RT_PLACED_TEST=1 places them)");
+        return [false; 4];
+    };
+    let used = || {
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: a plain query that fills our structure.
+        unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }
+            .ok()
+            .map(|()| info.CurrentUsage)
+    };
+    let found = charges(device, used);
+    let placed = found.map(|c| c.is_some_and(|c| c >= OVERCHARGE));
+    let said: Vec<String> = FORMATS
+        .iter()
+        .zip(found)
+        .map(|(f, c)| match c {
+            Some(c) => format!("f{} {c:.2}x", f.0),
+            None => format!("f{} unclear", f.0),
+        })
+        .collect();
+    tracing::info!(
+        ms = began.elapsed().as_millis() as u64,
+        "render targets: a committed {PROBE_SIDE}x{PROBE_SIDE} target takes of the card's memory, as a share of \
+         its asked size: {}; placed in a heap of their own: {} (at {OVERCHARGE}x or more; \
+         LARP_COMMITTED_RT_PLACED_TEST=0 never, 1 always)",
+        said.join(", "),
+        if placed.iter().any(|&p| p) {
+            FORMATS.iter().zip(placed).filter(|(_, p)| *p).map(|(f, _)| format!("f{}", f.0)).collect::<Vec<_>>().join(", ")
+        } else {
+            "none".to_owned()
+        },
+    );
+    placed
 }
 
 /// The formats measured in larpcity/larp#3285.
@@ -576,6 +743,68 @@ mod tests {
         }
         let depth = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         assert!(!eligible(&target(DXGI_FORMAT_D32_FLOAT, depth, 3840, 2160)));
+    }
+
+    #[test]
+    fn the_switch_is_off_on_or_auto() {
+        for v in ["0", "off", "FALSE", " no "] {
+            assert_eq!(mode_of(Some(v)), Mode::Off, "{v:?}");
+        }
+        for v in ["1", "on", "True", "yes"] {
+            assert_eq!(mode_of(Some(v)), Mode::On, "{v:?}");
+        }
+        for v in [None, Some("auto"), Some(""), Some("2")] {
+            assert_eq!(mode_of(v), Mode::Auto, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn a_reading_counts_only_when_what_was_taken_was_given_back() {
+        let mib = 1 << 20;
+        // 4 MiB asked, 12 MiB taken and given back: 3x.
+        assert_eq!(charge(4 * mib, 100 * mib, 112 * mib, 100 * mib), Some(3.0));
+        // Taken and given back at its size: 1x.
+        assert_eq!(charge(4 * mib, 100 * mib, 104 * mib, 100 * mib), Some(1.0));
+        // Something else made 2 MiB meanwhile and kept it: no reading.
+        assert_eq!(charge(4 * mib, 100 * mib, 106 * mib, 102 * mib), None);
+        // Something else freed memory meanwhile: no reading.
+        assert_eq!(charge(4 * mib, 100 * mib, 104 * mib, 98 * mib), None);
+        assert_eq!(charge(4 * mib, 100 * mib, 98 * mib, 98 * mib), None);
+        // Nothing taken, or nothing asked: no reading.
+        assert_eq!(charge(4 * mib, 100 * mib, 100 * mib, 100 * mib), None);
+        assert_eq!(charge(0, 100 * mib, 104 * mib, 100 * mib), None);
+        assert!(3.0 >= OVERCHARGE && 1.0 < OVERCHARGE);
+    }
+
+    /// Prints what the probe finds on this card ([`charges`]): 3.00x for
+    /// every format on the driver of larpcity/larp#3285, 1.00x on others.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter; run alone"]
+    fn probe_this_card() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain creations and queries.
+        let (device, adapter) = unsafe {
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12CreateDevice");
+            let device = device.expect("device");
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("factory");
+            let adapter: IDXGIAdapter3 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).expect("adapter");
+            (device, adapter)
+        };
+        let used = || {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: a plain query that fills our structure.
+            unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }
+                .ok()
+                .map(|()| info.CurrentUsage)
+        };
+        let device10: ID3D12Device10 = device.cast().expect("ID3D12Device10");
+        let found = charges(&device10, used);
+        for (format, c) in FORMATS.iter().zip(found) {
+            println!("f{}: {c:?}", format.0);
+        }
+        assert!(found.iter().all(Option::is_some), "a clean reading for every format: {found:?}");
     }
 
     #[test]

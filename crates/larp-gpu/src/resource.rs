@@ -2412,7 +2412,7 @@ fn host_texture(
                 }
             }
         }
-        if crate::placedrt::enabled() && crate::placedrt::eligible(&plain) {
+        if crate::placedrt::wanted(host, &plain) {
             let _zone = larp_tracy::zone!("host texture: placed in a heap of its own");
             let clear = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast());
             if let Some(p) = crate::placedrt::make(host, device, &plain, &desc1, state, clear, casts) {
