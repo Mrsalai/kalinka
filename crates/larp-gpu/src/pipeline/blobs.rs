@@ -1467,16 +1467,18 @@ mod tests {
     #[test]
     fn shadow_creation_only_shares_successes_with_the_same_root_and_descriptor() {
         let slots = Shadows::<u32>::default();
-        let key = (1, digest("graphics", b"root", &[b"vs", b"ps"], "depth"));
+        let key = (1, digest("mesh triangles", b"root", &[b"ms", b"ps"], "depth"));
+        assert_eq!(name("mesh triangles", b"root", &[b"ms", b"ps"], "depth"), &key.1.to_hex()[..32]);
         let get = |key, result| slots.get(key, || true, || result);
         assert_eq!(get(key, Err("refused")), Err("refused"));
         assert_eq!(get(key, Ok(7)), Ok((7, false)));
         assert_eq!(get(key, Err("should not run")), Ok((7, true)));
         assert_eq!(get((2, key.1), Ok(8)), Ok((8, false)));
         for (i, different) in [
-            digest("graphics", b"root", &[b"v", b"sps"], "depth"),
-            digest("graphics", b"root", &[b"vs", b"ps"], "other"),
-            digest("graphics", b"other", &[b"vs", b"ps"], "depth"),
+            digest("mesh triangles", b"root", &[b"m", b"sps"], "depth"),
+            digest("mesh triangles", b"root", &[b"ms", b"ps"], "other"),
+            digest("mesh triangles", b"other", &[b"ms", b"ps"], "depth"),
+            digest("graphics", b"root", &[b"ms", b"ps"], "depth"),
         ].into_iter().enumerate() {
             let value = 9 + i as u32;
             assert_eq!(get((1, different), Ok(value)), Ok((value, false)));
