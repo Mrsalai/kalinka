@@ -1530,12 +1530,16 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.get().is_none()
 }
 
-/// The host side of title texture `this`: made now if it is not there and
-/// `make` says so. `None` for buffers and for textures the host refuses.
 /// [`hosted`] by reference: the made pair lives in the resource's
 /// `OnceLock` until the title releases it, so the hot path returns it
 /// without cloning (and dropping) two shared `Arc`s, whose counts every
 /// translator would otherwise bounce between cores per view.
+///
+/// The lifetime is the caller's word, which nothing here checks: `'a` must
+/// end before the title can release `this`, which it does only after the
+/// lists that name it ran. A caller uses the reference while it translates
+/// the command or view that names the texture, and clones the `Arc`s for
+/// anything kept longer (a list's holds, a kept view).
 fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
     let r = resource(this);
     if r.desc.dimension == BUFFER {
@@ -1549,11 +1553,15 @@ fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
             r.host.made.get()?
         }
     };
-    // SAFETY: as in `host_resource`: the resource keeps its made pair
-    // until the title releases it; callers hold the resource that long.
+    // SAFETY: the pair is set once and taken only when the resource is
+    // dropped, at the title's last release; a title releases a texture
+    // only after the lists that name it ran, and callers let go of the
+    // reference before that (above).
     Some(unsafe { &*std::ptr::from_ref(made) })
 }
 
+/// The host side of title texture `this`: made now if it is not there and
+/// `make` says so. `None` for buffers and for textures the host refuses.
 fn hosted(this: This, make: bool) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);

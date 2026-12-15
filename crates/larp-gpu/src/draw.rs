@@ -1318,6 +1318,19 @@ fn vertex_diff() -> bool {
     })
 }
 
+/// The slots `[first, end)` of `views` to set on a host list that has
+/// `bound` (`None`: not known, all of them): the run from the first that
+/// differs to the last. `None`: nothing to set.
+fn slots_to_set<V: PartialEq>(views: &[V], bound: Option<&[V]>) -> Option<(usize, usize)> {
+    let Some(bound) = bound else {
+        return (!views.is_empty()).then_some((0, views.len()));
+    };
+    let differs = |i: &usize| views[*i] != bound[*i];
+    let first = (0..views.len()).find(differs)?;
+    let last = (first..views.len()).rfind(differs)?;
+    Some((first, last + 1))
+}
+
 const PROMOTED_STAGE_SETS: usize = 32;
 const PROMOTED_STAGE_WAYS: usize = 2;
 const PROMOTED_STAGE_MAX_TABLES: usize = 4;
@@ -5210,13 +5223,8 @@ impl State {
             // they had, as they did when every recording set `0..count`.
             let list_id = list.id();
             let bound = &mut self.host_vertex;
-            let run = if bound.0 == list_id && vertex_diff() {
-                let differs = |i: &usize| views[*i] != bound.1[*i];
-                (0..count).find(differs).map(|first| (first, (first..count).rfind(differs).map_or(count, |last| last + 1)))
-            } else {
-                (count > 0).then_some((0, count))
-            };
-            if let Some((first, end)) = run {
+            let known = bound.0 == list_id && vertex_diff();
+            if let Some((first, end)) = slots_to_set(&views[..count], known.then_some(&bound.1[..])) {
                 // SAFETY: an open list; the views name live host buffers.
                 unsafe { l.IASetVertexBuffers(first as u32, Some(&views[first..end])) };
                 bound.1[first..end].copy_from_slice(&views[first..end]);
@@ -11878,6 +11886,22 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertex_slots_set_are_the_run_that_differs() {
+        let bound = [1, 2, 3, 4, 5];
+        // A list not known: every slot, from 0.
+        assert_eq!(slots_to_set(&[1, 2, 3], None), Some((0, 3)));
+        assert_eq!(slots_to_set::<u32>(&[], None), None);
+        // The same views, also fewer than are bound: nothing.
+        assert_eq!(slots_to_set(&bound, Some(&bound)), None);
+        assert_eq!(slots_to_set(&[1, 2], Some(&bound)), None);
+        assert_eq!(slots_to_set(&[], Some(&bound)), None);
+        // One slot, then a run with a slot between that stands.
+        assert_eq!(slots_to_set(&[1, 2, 9], Some(&bound)), Some((2, 3)));
+        assert_eq!(slots_to_set(&[9, 2, 3], Some(&bound)), Some((0, 1)));
+        assert_eq!(slots_to_set(&[1, 9, 3, 9, 5], Some(&bound)), Some((1, 4)));
+    }
 
     #[test]
     fn promoted_texture_write_refreshes_only_texture_readiness_and_keeps_both_slots() {

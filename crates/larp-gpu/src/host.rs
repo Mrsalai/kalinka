@@ -4928,6 +4928,17 @@ impl Deferred {
         }
     }
 
+    /// A `Step::GpuWrite` of `shadow` was pushed: the submission does the
+    /// copy's pending refreshes before it, so later asks of that copy start
+    /// a new step.
+    fn gpu_write_pushed(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        if !self.latest.is_empty() {
+            let copy = std::sync::Arc::as_ptr(shadow) as usize;
+            self.latest.remove(&copy);
+            self.latest.remove(&(copy | 1));
+        }
+    }
+
     /// A plain refresh (`exact` false: `Step::Refresh`) or an exact one
     /// (`Step::Exact`) of `len` bytes at `address` of `shadow`, once per
     /// range until `refreshed` is emptied.
@@ -13874,13 +13885,7 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
-        // The submission does the copy's pending refreshes before this
-        // step: later asks of it start a new step.
-        if !deferred.latest.is_empty() {
-            let copy = std::sync::Arc::as_ptr(shadow) as usize;
-            deferred.latest.remove(&copy);
-            deferred.latest.remove(&(copy | 1));
-        }
+        deferred.gpu_write_pushed(shadow);
         deferred.note_gpu_write(address, len);
         self.mark_dirty(DIRTY_GPU_WRITES);
     }
@@ -19750,6 +19755,83 @@ mod removal_report_tests {
         assert!(deferred.refreshed.is_empty() && deferred.asked.is_empty());
         // Nothing read since: a copy anywhere leaves them standing.
         assert!(!deferred.copy_pushed(0x303f, 0x10));
+    }
+
+    /// The refresh steps of `deferred`: whether exact, address, bytes.
+    fn refresh_steps(deferred: &Deferred) -> Vec<(bool, usize, usize)> {
+        let step = |s: &Step| match s {
+            Step::Refresh(_, at, len, _) => Some((false, *at, *len)),
+            Step::Exact(_, at, len, _) => Some((true, *at, *len)),
+            _ => None,
+        };
+        deferred.copies.iter().filter_map(step).collect()
+    }
+
+    #[test]
+    fn refreshes_of_a_copy_widen_its_latest_step_where_they_meet() {
+        if coalesce_gap() != Some(0) {
+            return;
+        }
+        let copy = crate::shadow::Shadow::without_device(0x1000, 0x1000);
+        let ask = Ask::sizeless(crate::askwhy::Who::RootSrv);
+        let mut deferred = Deferred::default();
+        deferred.refresh(&copy, 0x1100, 0x100, ask, false);
+        // Touching after, overlapping before, inside.
+        deferred.refresh(&copy, 0x1200, 0x40, ask, false);
+        deferred.refresh(&copy, 0x10c0, 0x80, ask, false);
+        deferred.refresh(&copy, 0x1180, 0x10, ask, false);
+        assert_eq!(refresh_steps(&deferred), [(false, 0x10c0, 0x180)]);
+        // An exact one keeps steps of its own, and so does a range apart,
+        // which is then the latest.
+        deferred.refresh(&copy, 0x1100, 0x100, ask, true);
+        deferred.refresh(&copy, 0x1400, 0x40, ask, false);
+        deferred.refresh(&copy, 0x1440, 0x40, ask, false);
+        deferred.refresh(&copy, 0x1200, 0x20, ask, true);
+        assert_eq!(refresh_steps(&deferred), [(false, 0x10c0, 0x180), (true, 0x1100, 0x120), (false, 0x1400, 0x80)]);
+        // Another copy of the same bytes is not joined.
+        let other = crate::shadow::Shadow::without_device(0x1000, 0x1000);
+        deferred.refresh(&other, 0x1480, 0x40, ask, false);
+        assert_eq!(refresh_steps(&deferred).len(), 4);
+    }
+
+    #[test]
+    fn refreshes_do_not_widen_a_step_before_a_copy_or_gpu_write() {
+        if coalesce_gap() != Some(0) || !copy_epoch_ranges() {
+            return;
+        }
+        let (copy, other) =
+            (crate::shadow::Shadow::without_device(0x1000, 0x1000), crate::shadow::Shadow::without_device(0x3000, 0x1000));
+        let ask = Ask::sizeless(crate::askwhy::Who::RootSrv);
+        let mut deferred = Deferred::default();
+        deferred.refresh(&copy, 0x1000, 0x100, ask, false);
+        // A title copy over bytes not asked yet: what was asked stands, and
+        // the bytes it wrote are asked in a step after it.
+        assert!(!deferred.copy_pushed(0x1100, 0x100));
+        deferred.refresh(&copy, 0x1000, 0x100, ask, false);
+        deferred.refresh(&copy, 0x1100, 0x100, ask, false);
+        assert_eq!(refresh_steps(&deferred), [(false, 0x1000, 0x100), (false, 0x1100, 0x100)]);
+        // Over bytes asked: they are asked again, after it.
+        assert!(deferred.copy_pushed(0x1080, 0x10));
+        deferred.refresh(&copy, 0x1000, 0x100, ask, false);
+        assert_eq!(refresh_steps(&deferred)[2..], [(false, 0x1000, 0x100)]);
+        // A shader write of the copy, after a plain and an exact refresh:
+        // both kinds start anew, another copy's latest step does not.
+        deferred.refresh(&copy, 0x1800, 0x40, ask, true);
+        deferred.refresh(&other, 0x3000, 0x40, ask, false);
+        deferred.gpu_write_pushed(&copy);
+        deferred.refresh(&copy, 0x1100, 0x40, ask, false);
+        deferred.refresh(&copy, 0x1840, 0x40, ask, true);
+        deferred.refresh(&other, 0x3040, 0x40, ask, false);
+        assert_eq!(
+            refresh_steps(&deferred)[2..],
+            [
+                (false, 0x1000, 0x100),
+                (true, 0x1800, 0x40),
+                (false, 0x3000, 0x80),
+                (false, 0x1100, 0x40),
+                (true, 0x1840, 0x40)
+            ]
+        );
     }
 
     #[cfg(windows)]
