@@ -6,7 +6,7 @@ import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the launcher handlers with deferred IPC and no native dialogs or file access.
-const names = ['clearSaveSourcesNotice', 'redrawSaves', 'saveError', 'saveReason', 'backupRow', 'saveDate', 'slotCount', 'saveChangesBlocked', 'changeSaves',
+const names = ['clearSaveSourcesNotice', 'redrawSaves', 'saveError', 'saveReason', 'profileRow', 'backupRow', 'saveDate', 'slotCount', 'saveChangesBlocked', 'changeSaves',
   'rememberBackup', 'importSaveSource', 'isBusyProcess', 'refreshSetup', 'refreshPcChecks', 'refreshSaveSources', 'renderSaves', 'setNotice', 'runAction', 'runSaveAction', 'changePath', 'savePath']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
@@ -31,6 +31,10 @@ function fixture() {
     refreshBindings() { state.bindingsReloads++ },
     open: async () => state.pick,
     currentSaves: async dataDir => ({ path: dataDir, slots: 2, newest: null }),
+    listSaveProfiles: async () => state.profiles ?? [],
+    createSaveProfile: (dataDir, name) => state.invoke('create_save_profile', { dataDir, name }),
+    deleteSaveProfile: (dataDir, name) => state.invoke('delete_save_profile', { dataDir, name }),
+    confirmAction: async () => true,
     listSaveBackups: async () => state.backups ?? [],
     findSaves: (dataDir, extra) => state.invoke('find_saves', { dataDir, extra }),
     previewSaveImport: (dataDir, source) => state.invoke('preview_save_import', { dataDir, source }),

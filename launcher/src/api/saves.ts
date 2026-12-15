@@ -10,6 +10,15 @@ export interface CurrentSaves {
   label: string | null
 }
 
+export interface SaveProfile {
+  name: string
+  isDefault: boolean
+  path: string
+  slots: number
+  newest: number | null
+  label: string | null
+}
+
 export interface SaveBackup {
   id: string
   path: string
@@ -42,8 +51,17 @@ export interface ImportResult {
   message: string
 }
 
-export const currentSaves = (dataDir: string) =>
-  invoke<CurrentSaves>('current_saves', { dataDir })
+export const currentSaves = (dataDir: string, profile: string | null = null) =>
+  invoke<CurrentSaves>('current_saves', { dataDir, profile })
+
+export const listSaveProfiles = (dataDir: string) =>
+  invoke<SaveProfile[]>('list_save_profiles', { dataDir })
+
+export const createSaveProfile = (dataDir: string, name: string) =>
+  invoke<SaveProfile>('create_save_profile', { dataDir, name })
+
+export const deleteSaveProfile = (dataDir: string, name: string) =>
+  invoke<void>('delete_save_profile', { dataDir, name })
 
 export const findSaves = (dataDir: string, extra: string | null = null) =>
   invoke<(SaveSource & { chosen: boolean })[]>('find_saves', { dataDir, extra })
@@ -65,5 +83,5 @@ export const listSaveBackups = (dataDir: string) =>
 export const restoreSaves = (dataDir: string, backupId: string) =>
   invoke<string | null>('restore_saves', { dataDir, backupId })
 
-export const openSavesFolder = (dataDir: string, backupId: string | null = null) =>
-  invoke<void>('open_saves_folder', { dataDir, backupId })
+export const openSavesFolder = (dataDir: string, backupId: string | null = null, profile: string | null = null) =>
+  invoke<void>('open_saves_folder', { dataDir, backupId, profile })

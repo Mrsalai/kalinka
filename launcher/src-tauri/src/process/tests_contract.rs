@@ -457,7 +457,7 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
 
 // Independent snapshot, including launch settings supplied by the shared title schema.
 const MANAGED: &str = "
-    LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
+    LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR SAVE_PROFILE DLSS_PATH FSR_PATH XESS_PATH
     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
     DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
@@ -605,4 +605,30 @@ fn process_status_and_batched_log_payloads() {
             {"source": "stderr", "text": "warning"}
         ])
     );
+}
+
+#[test]
+fn save_profile_env_passed_only_when_non_default() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = fixture(root);
+    config.launch.save_profile = "Hailie".into();
+    let child = action(&config, root, Kind::Play, false);
+    let mut expected = play();
+    expected.insert("LARP_SAVE_PROFILE", "Hailie");
+    assert_command(
+        &child,
+        root,
+        &[
+            "run",
+            "@/game $ 雪/game_scarlett_master.exe",
+            "--execute",
+            "--console",
+            "series-s",
+            "--",
+            "-skipToIIS",
+        ],
+        expected,
+    );
+    assert!(is_managed_larp_env("LARP_SAVE_PROFILE"));
 }

@@ -67,6 +67,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_CACHE_DIR",
     "LARP_SHADER_REPLACE",
     "LARP_DATA_DIR",
+    "LARP_SAVE_PROFILE",
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
     "LARP_XESS_PATH",
@@ -262,6 +263,11 @@ pub(super) fn build(
             child.env("LARP_MNK_BINDINGS", bindings);
         }
         child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
+        if let Some(profile) =
+            crate::save_import::profiles::valid_profile_name(&launch.save_profile)
+        {
+            child.env("LARP_SAVE_PROFILE", profile);
+        }
     }
 
     // Balanced looks up Play's warm manifest before checking previously drawn shaders.

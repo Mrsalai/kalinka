@@ -1593,5 +1593,17 @@ export default {
   "You're up to date": "已是最新版本",
   "Your settings, saves and shader cache are kept.": "設定、存檔和著色器快取都會保留。",
   "{0} {1} + {0} FG 2×": "{0} {1}模式 + {0} 2× 影格生成",
-  "{0} · {1} video memory": "{0} · {1} 顯示記憶體"
+  "{0} · {1} video memory": "{0} · {1} 顯示記憶體",
+  "Switch": "切換",
+  "Delete": "刪除",
+  "Save profiles": "存檔設定檔",
+  "New profile name": "新設定檔名稱",
+  "Create profile": "建立設定檔",
+  "Active save profile: {0}": "目前存檔設定檔：{0}",
+  "Enter a profile name.": "請輸入設定檔名稱。",
+  "Created and switched to profile \"{0}\".": "已建立並切換至設定檔「{0}」。",
+  "Delete save profile \"{0}\" and all saves inside it?": "確定要刪除存檔設定檔「{0}」及其中所有存檔嗎？",
+  "This profile contains {0}. Deletion cannot be undone.": "此設定檔包含 {0}。刪除後無法復原。",
+  "Delete save profile": "刪除存檔設定檔",
+  "Deleted save profile \"{0}\".": "已刪除存檔設定檔「{0}」。",
 } satisfies Record<string, string>

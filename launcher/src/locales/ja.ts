@@ -1518,5 +1518,17 @@ export default {
   "{0}. VODKA is tuned and tested on NVIDIA only.": "{0}。VODKA は NVIDIA でのみ調整とテストを行っています。",
   "{0}. VODKA is tuned and tested on NVIDIA only; AMD cards often crash in the shader compiler. LarpCity has a separate AMD build.": "{0}。VODKA は NVIDIA でのみ調整とテストを行っています。AMD のカードはシェーダーコンパイラーでクラッシュすることがよくあります。LarpCity には AMD 向けの別ビルドがあります。",
   "{0}/{1} runtimes verified": "{0}/{1} ランタイム検証済み",
-  "Press F9 in game for the performance overlay.": "ゲーム中に F9 を押すとパフォーマンスオーバーレイを表示します。"
+  "Press F9 in game for the performance overlay.": "ゲーム中に F9 を押すとパフォーマンスオーバーレイを表示します。",
+  "Switch": "切り替え",
+  "Delete": "削除",
+  "Save profiles": "セーブプロファイル",
+  "New profile name": "新しいプロファイル名",
+  "Create profile": "プロファイル作成",
+  "Active save profile: {0}": "現在のセーブプロファイル: {0}",
+  "Enter a profile name.": "プロファイル名を入力してください。",
+  "Created and switched to profile \"{0}\".": "プロファイル「{0}」を作成して切り替えました。",
+  "Delete save profile \"{0}\" and all saves inside it?": "セーブプロファイル「{0}」と中のセーブデータをすべて削除しますか？",
+  "This profile contains {0}. Deletion cannot be undone.": "このプロファイルには {0} が含まれています。削除は元に戻せません。",
+  "Delete save profile": "セーブプロファイルを削除",
+  "Deleted save profile \"{0}\".": "セーブプロファイル「{0}」を削除しました。",
 } satisfies Record<string, string>

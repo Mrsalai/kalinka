@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 mod backup;
 pub(crate) mod commands;
+pub(crate) mod profiles;
 pub(crate) use backup::before_update;
 
 const IMPORT_BUSY: &str = "Stop the current operation before importing saves.";
@@ -212,9 +213,9 @@ pub struct CurrentSaves {
     label: Option<String>,
 }
 
-fn current_saves(data_dir: &Path) -> Result<CurrentSaves> {
+fn current_saves(data_dir: &Path, profile: Option<&str>) -> Result<CurrentSaves> {
     let data_dir = crate::config::data_dir(data_dir)?;
-    let path = data_dir.join(TITLE).join("saves");
+    let path = profiles::saves_root(&data_dir.join(TITLE), profile)?;
     if regular_directory(&path)? {
         fs::read_dir(&path).with_context(|| format!("Reading {}", path.display()))?;
     }

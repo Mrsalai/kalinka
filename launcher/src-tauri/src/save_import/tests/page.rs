@@ -15,7 +15,7 @@ fn overview_and_preview_are_read_only_and_use_real_display_names() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
     let title = data.join(TITLE);
-    let empty = current_saves(&data).unwrap();
+    let empty = current_saves(&data, None).unwrap();
     assert_eq!((empty.slots, empty.newest, empty.label), (0, None, None));
     assert!(backup::list(&title).unwrap().is_empty());
     assert!(backup::snapshot(&title, Reason::Manual).is_err());
@@ -28,7 +28,7 @@ fn overview_and_preview_are_read_only_and_use_real_display_names() {
     );
     set_date(&title.join(LEGACY), 100);
     assert_eq!(
-        current_saves(&data).unwrap().label.as_deref(),
+        current_saves(&data, None).unwrap().label.as_deref(),
         Some("First")
     );
     let dir = write_version(
@@ -43,12 +43,12 @@ fn overview_and_preview_are_read_only_and_use_real_display_names() {
         &save_layout::manifest("SARC0002", "Latest", &["save"]),
     );
     set_date(&manifest, 200);
-    let current = current_saves(&data).unwrap();
+    let current = current_saves(&data, None).unwrap();
     assert_eq!(current.path, title.join("saves"));
     assert_eq!((current.slots, current.newest), (2, Some(200)));
     assert_eq!(current.label.as_deref(), Some("Latest"));
     set_date(&manifest, 100);
-    assert_eq!(current_saves(&data).unwrap().label, None);
+    assert_eq!(current_saves(&data, None).unwrap().label, None);
 
     let before = snapshot(temp.path());
     assert!(preview(&data, &data).is_err());
@@ -96,7 +96,7 @@ fn confirmed_import_replaces_matching_slots_and_restore_can_be_undone() {
     assert_eq!(previous.reason, "Before import from LarpCity");
     assert_eq!(previous.slots, 3);
     assert_eq!(snapshot(&previous.path), original);
-    assert_eq!(current_saves(&data).unwrap().slots, 4);
+    assert_eq!(current_saves(&data, None).unwrap().slots, 4);
     assert_eq!(
         fs::read(active.join("profile/game/SARC0002/save")).unwrap(),
         b"keep"
@@ -191,7 +191,7 @@ fn manual_and_update_backups_preserve_dates_and_do_not_migrate_config() {
     assert_eq!(list[1].id, manual.id);
     backup::restore(&title, &manual.id).unwrap();
     assert_eq!(fs::read(title.join(LEGACY)).unwrap(), b"before");
-    assert_eq!(current_saves(&data).unwrap().newest, Some(100));
+    assert_eq!(current_saves(&data, None).unwrap().newest, Some(100));
     write(&config, b"invalid");
     assert!(before_update(base, "2.0").is_err());
     assert_eq!(backup::list(&title).unwrap().len(), 3);

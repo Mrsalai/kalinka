@@ -1569,5 +1569,17 @@ export default {
   "You're up to date": "최신 버전입니다",
   "Your settings, saves and shader cache are kept.": "설정, 저장 데이터, 셰이더 캐시는 유지됩니다.",
   "{0} {1} + {0} FG 2×": "{0} {1} + {0} 2× 프레임 생성",
-  "{0} · {1} video memory": "{0} · 비디오 메모리 {1}"
+  "{0} · {1} video memory": "{0} · 비디오 메모리 {1}",
+  "Switch": "전환",
+  "Delete": "삭제",
+  "Save profiles": "저장 프로필",
+  "New profile name": "새 프로필 이름",
+  "Create profile": "프로필 만들기",
+  "Active save profile: {0}": "활성 저장 프로필: {0}",
+  "Enter a profile name.": "프로필 이름을 입력하세요.",
+  "Created and switched to profile \"{0}\".": "프로필 \"{0}\"을(를) 만들고 전환했습니다.",
+  "Delete save profile \"{0}\" and all saves inside it?": "저장 프로필 \"{0}\"과(와) 그 안의 모든 저장 데이터를 삭제할까요?",
+  "This profile contains {0}. Deletion cannot be undone.": "이 프로필에는 {0}이(가) 포함되어 있습니다. 삭제는 되돌릴 수 없습니다.",
+  "Delete save profile": "저장 프로필 삭제",
+  "Deleted save profile \"{0}\".": "저장 프로필 \"{0}\"을(를) 삭제했습니다.",
 } satisfies Record<string, string>

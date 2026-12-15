@@ -1356,5 +1356,17 @@ export default {
   "You're up to date": "Du bist auf dem neuesten Stand",
   "Your settings, saves and shader cache are kept.": "Deine Einstellungen, Spielstände und der Shader-Cache bleiben erhalten.",
   "{0} {1} + {0} FG 2×": "{0} {1} + {0} FG (2×)",
-  "{0} · {1} video memory": "{0} · {1} Grafikspeicher"
+  "{0} · {1} video memory": "{0} · {1} Grafikspeicher",
+  "Switch": "Wechseln",
+  "Delete": "Löschen",
+  "Save profiles": "Speicherprofile",
+  "New profile name": "Neuer Profilname",
+  "Create profile": "Profil erstellen",
+  "Active save profile: {0}": "Aktives Speicherprofil: {0}",
+  "Enter a profile name.": "Bitte einen Profilnamen eingeben.",
+  "Created and switched to profile \"{0}\".": "Profil „{0}“ erstellt und aktiviert.",
+  "Delete save profile \"{0}\" and all saves inside it?": "Speicherprofil „{0}“ und alle darin enthaltenen Spielstände löschen?",
+  "This profile contains {0}. Deletion cannot be undone.": "Dieses Profil enthält {0}. Das Löschen kann nicht rückgängig gemacht werden.",
+  "Delete save profile": "Speicherprofil löschen",
+  "Deleted save profile \"{0}\".": "Speicherprofil „{0}“ gelöscht.",
 } satisfies Record<string, string>

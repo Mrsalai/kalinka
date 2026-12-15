@@ -1,11 +1,14 @@
 import {
-  backupSaves, currentSaves, findSaves, importSaves, listSaveBackups,
-  openSavesFolder, previewSaveImport, restoreSaves, type ImportResult, type SaveBackup,
+  backupSaves, createSaveProfile, currentSaves, deleteSaveProfile, findSaves, importSaves,
+  listSaveBackups, listSaveProfiles, openSavesFolder, previewSaveImport, restoreSaves,
+  type ImportResult, type SaveBackup, type SaveProfile,
 } from '../api/saves'
 import { backendText } from '../backend-text'
+import { confirmAction } from '../confirm'
 import { icons } from '../controls'
 import { setNotice } from '../feedback'
 import { t } from '../i18n'
+import { saveConfig } from '../persistence'
 import { el, isBusyProcess, tx } from '../render'
 import { state } from '../state'
 import type { SaveSource } from '../types'
@@ -36,9 +39,11 @@ async function refreshSaveSources(): Promise<void> {
   const overview: NonNullable<typeof state.saveOverview> = { dataDir }
   const reads: Promise<void>[] = []
   if (state.tab === 'Saves') {
+    const activeProfile = state.config.launch.saveProfile || null
     state.saveOverview = overview
     reads.push(
-      currentSaves(dataDir).then(value => { overview.current = value }, error => { overview.currentError = String(error) }),
+      currentSaves(dataDir, activeProfile).then(value => { overview.current = value }, error => { overview.currentError = String(error) }),
+      listSaveProfiles(dataDir).then(value => { overview.profiles = value }, error => { overview.profilesError = String(error) }),
       listSaveBackups(dataDir).then(value => { overview.backups = value }, error => { overview.backupsError = String(error) }),
     )
     for (const read of reads) void read.then(() => { if (active()) redrawSaves() })
@@ -87,6 +92,30 @@ function saveReason(reason: string): string {
   return version ? t('Before update to {0}', version[1]) : reason
 }
 
+function profileRow(profile: SaveProfile, activeName: string, destination: string, disabled: string): string {
+  const isActive = profile.name.toLowerCase() === activeName.toLowerCase()
+  const title = profile.isDefault ? tx('Default') : esc(profile.name)
+  const detail = profile.slots
+    ? `${esc(slotCount(profile.slots))} · ${tx('Newest save {0}', saveDate(profile.newest))}`
+    : tx('No story saves yet.')
+  const attrs = `data-profile="${esc(profile.name)}" data-destination="${esc(destination)}"`
+  return `<article class="runtime-row" data-profile-row="${esc(profile.name || 'default')}">
+    <div class="runtime-info">
+      <div class="runtime-title-line">
+        <span class="dot ${isActive ? 'ok' : 'hollow'}"></span>
+        <h3 class="runtime-title">${title}</h3>
+        ${isActive ? `<span class="runtime-tag">${tx('Active')}</span>` : ''}
+      </div>
+      <p class="runtime-detail">${detail}</p>
+    </div>
+    <div class="runtime-actions" role="group" aria-label="${esc(profile.isDefault ? t('Default') : profile.name)}">
+      ${isActive ? '' : `<button type="button" class="btn sm primary" data-action="saves-profile-use" ${attrs}${disabled}>${tx('Switch')}</button>`}
+      <button type="button" class="btn sm icon-only ghost" data-action="saves-open" ${attrs} title="${tx('Open folder')}" aria-label="${tx('Open folder')}">${icons.folder}</button>
+      ${profile.isDefault ? '' : `<button type="button" class="btn sm" data-action="saves-profile-delete" ${attrs}${disabled}>${tx('Delete')}</button>`}
+    </div>
+  </article>`
+}
+
 function backupRow(backup: SaveBackup, destination: string, disabled: string): string {
   const date = saveDate(backup.created)
   const attrs = `data-backup="${esc(backup.id)}" data-destination="${esc(destination)}"`
@@ -118,7 +147,9 @@ function renderSaves(): string {
     </section>`
   }
   const current = overview?.current
+  const profiles = overview?.profiles
   const backups = overview?.backups
+  const activeProfile = state.config.launch.saveProfile || ''
   const undo = state.saveUndo?.dataDir === dataDir ? state.saveUndo.backupId : null
   const disabled = saveChangesBlocked() ? ' disabled' : ''
   const destination = `data-destination="${esc(dataDir)}"`
@@ -155,6 +186,7 @@ function renderSaves(): string {
           <div class="runtime-title-line">
             <span class="dot ${current?.slots ? 'ok' : 'hollow'}"></span>
             <h2 class="runtime-title" id="saves-heading" tabindex="-1">${tx('Current saves')}</h2>
+            ${activeProfile ? `<span class="runtime-tag">${esc(activeProfile)}</span>` : ''}
             ${current ? `<span class="runtime-tag">${esc(slotCount(current.slots))}</span>` : ''}
           </div>
           <bdi dir="ltr" class="runtime-detail save-path">${esc(current?.path || dataDir)}</bdi>
@@ -162,7 +194,7 @@ function renderSaves(): string {
             : current.slots ? tx('Newest save {0}', saveDate(current.newest)) : tx('No story saves yet.')}${current?.label ? ` · <bdi>${esc(current.label)}</bdi>` : ''}</p>`}
         </div>
         <div class="runtime-actions">
-          <button type="button" class="btn sm" data-action="saves-open" ${destination}>${icons.folder}<span>${tx('Open folder')}</span></button>
+          <button type="button" class="btn sm" data-action="saves-open" data-profile="${esc(activeProfile)}" ${destination}>${icons.folder}<span>${tx('Open folder')}</span></button>
           <button type="button" class="btn sm" id="saves-backup" data-action="saves-backup" ${destination}${current?.slots ? disabled : ' disabled'}>${tx('Back up now')}</button>
         </div>
       </div>
@@ -171,6 +203,18 @@ function renderSaves(): string {
         <span class="runtime-detail">${tx('Previous saves backed up as {0}', undo)}</span>
         ${backups?.some(b => b.id === undo) ? `<button type="button" class="btn sm" data-action="saves-restore" data-backup="${esc(undo)}" ${destination}${disabled}>${tx('Restore backup')}</button>` : ''}
       </div>` : ''}
+    </section>
+    <section aria-labelledby="save-profiles-heading">
+      <div class="card-head">
+        <h2 class="card-title" id="save-profiles-heading">${tx('Save profiles')}</h2>
+        <div class="save-profile-create">
+          <input type="text" class="save-profile-input" id="save-profile-name" maxlength="64" placeholder="${tx('New profile name')}" aria-label="${tx('New profile name')}"${disabled}>
+          <button type="button" class="btn sm" id="saves-profile-create" data-action="saves-profile-create" ${destination}${disabled}>${tx('Create profile')}</button>
+        </div>
+      </div>
+      ${profiles?.length ? profiles.map(p => profileRow(p, activeProfile, dataDir, disabled)).join('')
+        : overview?.profilesError ? saveError(overview.profilesError)
+        : `<p class="save-empty">${tx('Loading saves…')}</p>`}
     </section>
     <section aria-labelledby="save-source-heading">
       <div class="card-head">
@@ -195,9 +239,11 @@ const savesPage: Page = {
     if (document.activeElement?.id === 'saves-heading') document.activeElement.scrollIntoView({ block: 'start' })
   },
   update() {
-    for (const button of document.querySelectorAll<HTMLButtonElement>('.saves-page [data-action="saves-import"], .saves-page [data-action="saves-restore"]')) {
+    for (const button of document.querySelectorAll<HTMLButtonElement>('.saves-page [data-action="saves-import"], .saves-page [data-action="saves-restore"], .saves-page [data-action="saves-profile-use"], .saves-page [data-action="saves-profile-create"], .saves-page [data-action="saves-profile-delete"]')) {
       button.disabled = saveChangesBlocked()
     }
+    const input = el<HTMLInputElement>('save-profile-name')
+    if (input) input.disabled = saveChangesBlocked()
     const backup = el<HTMLButtonElement>('saves-backup')
     if (backup) backup.disabled = saveChangesBlocked() || !state.saveOverview?.current?.slots
   },
@@ -258,7 +304,7 @@ async function importSaveSource(src: SaveSource): Promise<ImportResult | null> {
 async function runSaveAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
   const dataDir = state.config.paths.dataDir
   if (!dataDir || state.updateInstalling) return
-  const { destination, source, backup } = triggerBtn?.dataset ?? {}
+  const { destination, source, backup, profile } = triggerBtn?.dataset ?? {}
   if (state.setupBusy && name !== 'saves-open') return
   try {
     if (name === 'saves-refresh') return await refreshSaveSources()
@@ -274,8 +320,50 @@ async function runSaveAction(name: string, triggerBtn?: HTMLButtonElement): Prom
     const snapshot = state.saveOverview
     const entry = snapshot?.dataDir === dataDir ? snapshot.backups?.find(b => b.id === backup) : undefined
     if (backup && !entry) return
-    if (name === 'saves-open') return await openSavesFolder(dataDir, backup ?? null)
+    if (name === 'saves-open') return await openSavesFolder(dataDir, backup ?? null, profile !== undefined ? (profile || null) : (state.config.launch.saveProfile || null))
     if (saveChangesBlocked()) return
+    if (name === 'saves-profile-use') {
+      const next = profile ?? ''
+      state.config.launch.saveProfile = next
+      await saveConfig('Save profiles')
+      setNotice(t('Active save profile: {0}', next || t('Default')))
+      await refreshSaveSources()
+      return
+    }
+    if (name === 'saves-profile-create') {
+      const input = el<HTMLInputElement>('save-profile-name')
+      const raw = input?.value.trim() ?? ''
+      if (!raw) {
+        setNotice(t('Enter a profile name.'), true)
+        input?.focus()
+        return
+      }
+      await changeSaves(name, async () => {
+        const created = await createSaveProfile(dataDir, raw)
+        if (dataDir !== state.config.paths.dataDir) return
+        state.config.launch.saveProfile = created.name
+        await saveConfig('Save profiles')
+        setNotice(t('Created and switched to profile "{0}".', created.name))
+        void refreshSaveSources()
+      })
+      return
+    }
+    if (name === 'saves-profile-delete' && profile) {
+      const target = snapshot?.dataDir === dataDir ? snapshot.profiles?.find(p => p.name === profile) : undefined
+      const body = `<p>${tx('Delete save profile "{0}" and all saves inside it?', profile)}</p>${target?.slots ? `<p class="save-warning">${tx('This profile contains {0}. Deletion cannot be undone.', slotCount(target.slots))}</p>` : ''}`
+      if (!await confirmAction(t('Delete save profile'), body, t('Delete')) || saveChangesBlocked() || dataDir !== state.config.paths.dataDir) return
+      await changeSaves(name, async () => {
+        await deleteSaveProfile(dataDir, profile)
+        if (dataDir !== state.config.paths.dataDir) return
+        if (state.config.launch.saveProfile.toLowerCase() === profile.toLowerCase()) {
+          state.config.launch.saveProfile = ''
+          await saveConfig('Save profiles')
+        }
+        setNotice(t('Deleted save profile "{0}".', profile))
+        void refreshSaveSources()
+      })
+      return
+    }
     if (name === 'saves-import') {
       const src = state.saveSources?.find(s => s.dataDir === source)
       if (src) await importSaveSource(src)

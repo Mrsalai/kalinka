@@ -1356,5 +1356,17 @@ export default {
   "You're up to date": "Hai già l’ultima versione",
   "Your settings, saves and shader cache are kept.": "Le impostazioni, i salvataggi e la cache degli shader verranno mantenuti.",
   "{0} {1} + {0} FG 2×": "{0} {1} + {0} FG (2×)",
-  "{0} · {1} video memory": "{0} · {1} di memoria video"
+  "{0} · {1} video memory": "{0} · {1} di memoria video",
+  "Switch": "Passa a",
+  "Delete": "Elimina",
+  "Save profiles": "Profili di salvataggio",
+  "New profile name": "Nome del nuovo profilo",
+  "Create profile": "Crea profilo",
+  "Active save profile: {0}": "Profilo di salvataggio attivo: {0}",
+  "Enter a profile name.": "Inserisci un nome per il profilo.",
+  "Created and switched to profile \"{0}\".": "Profilo \"{0}\" creato e attivato.",
+  "Delete save profile \"{0}\" and all saves inside it?": "Eliminare il profilo di salvataggio \"{0}\" e tutti i suoi salvataggi?",
+  "This profile contains {0}. Deletion cannot be undone.": "Questo profilo contiene {0}. L'eliminazione non può essere annullata.",
+  "Delete save profile": "Elimina profilo di salvataggio",
+  "Deleted save profile \"{0}\".": "Profilo di salvataggio \"{0}\" eliminato.",
 } satisfies Record<string, string>

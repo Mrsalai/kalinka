@@ -33,8 +33,34 @@ fn title(data_dir: &Path) -> Result<PathBuf> {
 }
 
 #[tauri::command]
-pub(crate) async fn current_saves(data_dir: PathBuf) -> Reply<CurrentSaves> {
-    read(move || super::current_saves(&data_dir)).await
+pub(crate) async fn current_saves(
+    data_dir: PathBuf,
+    profile: Option<String>,
+) -> Reply<CurrentSaves> {
+    read(move || super::current_saves(&data_dir, profile.as_deref())).await
+}
+
+#[tauri::command]
+pub(crate) async fn list_save_profiles(data_dir: PathBuf) -> Reply<Vec<profiles::SaveProfile>> {
+    read(move || profiles::list(&data_dir)).await
+}
+
+#[tauri::command]
+pub(crate) async fn create_save_profile(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    name: String,
+) -> Reply<profiles::SaveProfile> {
+    change(state, SAVE_BUSY, move || profiles::create(&data_dir, &name)).await
+}
+
+#[tauri::command]
+pub(crate) async fn delete_save_profile(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    name: String,
+) -> Reply<()> {
+    change(state, SAVE_BUSY, move || profiles::delete(&data_dir, &name)).await
 }
 
 #[tauri::command]
@@ -104,12 +130,16 @@ pub(crate) async fn import_saves(
 }
 
 #[tauri::command]
-pub(crate) async fn open_saves_folder(data_dir: PathBuf, backup_id: Option<String>) -> Reply<()> {
+pub(crate) async fn open_saves_folder(
+    data_dir: PathBuf,
+    backup_id: Option<String>,
+    profile: Option<String>,
+) -> Reply<()> {
     read(move || {
         let title = title(&data_dir)?;
         let path = match backup_id {
             Some(id) => backup::lookup(&title, &id)?.path,
-            None => title.join("saves"),
+            None => profiles::saves_root(&title, profile.as_deref())?,
         };
         ensure!(regular_directory(&path)?, "No saves at {}", path.display());
         crate::open_directory(&path)

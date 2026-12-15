@@ -1,5 +1,5 @@
 import type { DiagnosticStatus } from './api/diagnostics'
-import type { CurrentSaves, SaveBackup } from './api/saves'
+import type { CurrentSaves, SaveBackup, SaveProfile } from './api/saves'
 import { type ModList } from './mods'
 import { ShaderStats } from './shaderStats'
 import {
@@ -111,6 +111,8 @@ class LauncherState {
     dataDir: string
     current?: CurrentSaves
     currentError?: string
+    profiles?: SaveProfile[]
+    profilesError?: string
     backups?: SaveBackup[]
     backupsError?: string
     sourcesError?: string

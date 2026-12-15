@@ -30,6 +30,23 @@
 .saves-page .save-undo { border-top: 1px solid var(--line); }
 .saves-page .save-undo span { user-select: text; }
 .saves-page .save-current > p { padding-bottom: 12px; }
+.saves-page .save-profile-create {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.saves-page .save-profile-input {
+  min-width: 180px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface, var(--raise));
+  color: var(--fg);
+  font: inherit;
+  font-size: 13px;
+}
 .save-confirm {
   margin: auto;
   padding: 24px;

@@ -1608,5 +1608,17 @@ export default {
   "You're up to date": "У вас последняя версия",
   "Your settings, saves and shader cache are kept.": "Настройки, сохранения и кэш шейдеров останутся на месте.",
   "{0} {1} + {0} FG 2×": "{0} «{1}» + генерация кадров {0} 2×",
-  "{0} · {1} video memory": "{0} · видеопамять: {1}"
+  "{0} · {1} video memory": "{0} · видеопамять: {1}",
+  "Switch": "Выбрать",
+  "Delete": "Удалить",
+  "Save profiles": "Профили сохранений",
+  "New profile name": "Имя нового профиля",
+  "Create profile": "Создать профиль",
+  "Active save profile: {0}": "Активный профиль сохранений: {0}",
+  "Enter a profile name.": "Введите имя профиля.",
+  "Created and switched to profile \"{0}\".": "Профиль «{0}» создан и выбран.",
+  "Delete save profile \"{0}\" and all saves inside it?": "Удалить профиль сохранений «{0}» и все сохранения внутри?",
+  "This profile contains {0}. Deletion cannot be undone.": "В этом профиле: {0}. Удаление нельзя отменить.",
+  "Delete save profile": "Удалить профиль сохранений",
+  "Deleted save profile \"{0}\".": "Профиль сохранений «{0}» удалён.",
 } satisfies Record<string, string>

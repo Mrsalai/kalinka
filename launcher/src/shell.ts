@@ -626,6 +626,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'saves-open':
     case 'saves-browse':
     case 'saves-import':
+    case 'saves-profile-use':
+    case 'saves-profile-create':
+    case 'saves-profile-delete':
       await runSaveAction(name, triggerBtn)
       break
     case 'previous-versions':

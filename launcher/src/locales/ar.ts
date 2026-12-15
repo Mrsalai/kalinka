@@ -1356,5 +1356,17 @@ export default {
   "You're up to date": "لديك أحدث إصدار",
   "Your settings, saves and shader cache are kept.": "سيُحتفظ بإعداداتك وملفات الحفظ وذاكرة التخزين المؤقت للمظللات.",
   "{0} {1} + {0} FG 2×": "{0} {1} + توليد الإطارات بتقنية {0} 2×",
-  "{0} · {1} video memory": "{0} · ذاكرة الفيديو: {1}"
+  "{0} · {1} video memory": "{0} · ذاكرة الفيديو: {1}",
+  "Switch": "تبديل",
+  "Delete": "حذف",
+  "Save profiles": "ملفات الحفظ",
+  "New profile name": "اسم الملف الجديد",
+  "Create profile": "إنشاء ملف",
+  "Active save profile: {0}": "ملف الحفظ النشط: {0}",
+  "Enter a profile name.": "أدخل اسم ملف.",
+  "Created and switched to profile \"{0}\".": "تم إنشاء الملف \"{0}\" والتبديل إليه.",
+  "Delete save profile \"{0}\" and all saves inside it?": "هل تريد حذف ملف الحفظ \"{0}\" وجميع المحفوظات بداخله؟",
+  "This profile contains {0}. Deletion cannot be undone.": "يحتوي هذا الملف على {0}. لا يمكن التراجع عن الحذف.",
+  "Delete save profile": "حذف ملف الحفظ",
+  "Deleted save profile \"{0}\".": "تم حذف ملف الحفظ \"{0}\".",
 } satisfies Record<string, string>

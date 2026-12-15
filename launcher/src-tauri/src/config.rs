@@ -116,6 +116,8 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    /// Named save profile (`""` = default `saves` directory).
+    pub save_profile: String,
 }
 
 impl Default for LaunchOptions {
@@ -156,6 +158,7 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
+            save_profile: String::new(),
         }
     }
 }
@@ -351,6 +354,12 @@ impl Config {
         ensure!(
             matches!(options.subrender_workers, 0 | 5..=8),
             "Choose Auto to match your CPU or select 5 to 8 rendering threads."
+        );
+        ensure!(
+            options.save_profile.trim().is_empty()
+                || options.save_profile.trim().eq_ignore_ascii_case("default")
+                || crate::save_import::profiles::valid_profile_name(&options.save_profile).is_some(),
+            "Choose a valid save profile name."
         );
         for (label, value) in [
             ("Stream budget", options.stream_budget),
