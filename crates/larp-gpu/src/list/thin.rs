@@ -618,7 +618,15 @@ impl PriorityMode {
 
 fn priority_mode() -> PriorityMode {
     static MODE: OnceLock<PriorityMode> = OnceLock::new();
-    *MODE.get_or_init(|| PriorityMode::parse(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
+    *MODE.get_or_init(|| match std::env::var("LARP_THIN_PRIORITY").ok() {
+        Some(asked) => PriorityMode::parse(Some(&asked)),
+        // Under Wine every SetThreadPriority is a wineserver round trip, and
+        // Wine leaves the Linux scheduler's nice level alone unless it was
+        // given rights to change it: demand boosts cost server time on each
+        // blocked submission and buy no scheduling. Stay at NORMAL there.
+        None if crate::host::on_wine() => PriorityMode::Normal,
+        None => PriorityMode::Demand,
+    })
 }
 
 #[inline]

@@ -1292,11 +1292,17 @@ fn wake_decoder_slot(index: u32) {
                         let active = xma().pump_partition(&mut busy, worker, workers);
                         #[cfg(feature = "diagnostics")]
                         let rested = Instant::now();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        // Even an enable between the scan and park leaves a
-                        // token: the bit is published before the owner's unpark.
-                        let rest_ms = if active == 0 { 20 } else { 2 };
-                        std::thread::park_timeout(Duration::from_millis(rest_ms));
+                        if active == 0 {
+                            // No enabled voice in this partition: only `enable` makes
+                            // one, and it unparks the owner. Even an enable between
+                            // the scan and park leaves a token (the bit is published
+                            // before the owner's unpark), so sleep until then instead
+                            // of waking periodically at TIME_CRITICAL.
+                            std::thread::park();
+                        } else {
+                            // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                            std::thread::park_timeout(Duration::from_millis(2));
+                        }
                         #[cfg(feature = "diagnostics")]
                         if active > 0 {
                             count::REST_US.fetch_max(rested.elapsed().as_micros() as u64, Ordering::Relaxed);
