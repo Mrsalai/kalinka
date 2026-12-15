@@ -23,7 +23,7 @@ The data path is:
 3. The existing SDL polling thread samples ordinary gamepad buttons and axes, both touchpads, and (when enabled) timestamped gyro events.
 4. `modules/gameinput/steam.rs` converts those samples into VODKA's existing `PadState`, relative camera deltas, and semantic haptic events.
 5. The normal game-input path receives the virtual pad state. Camera deltas are added to the existing relative-look accumulator; they are not sent as operating-system cursor movement.
-6. Haptic events are passed to a separate, optional output path. This output path is currently not considered functional; see [Trackpad haptics](#trackpad-haptics).
+6. Haptic events are passed to a separate, optional output path. The `0x82` report's trackpad indexes and gain defaults are corrected on the `haptic` branch; physical output still needs USB/Puck hardware verification. See [Trackpad haptics](#trackpad-haptics).
 
 SDL calls are owned by one polling thread. The thread initializes the gamepad subsystem, pumps its message queue, updates the gamepads, detects connection changes, reads state, and applies pending rumble requests. The Steam mapper itself does not call SDL or access Windows handles. This keeps input translation deterministic and keeps device I/O out of launcher/UI code.
 
@@ -96,7 +96,7 @@ The four paddles have independent assignments: left upper, left lower, right upp
 
 ## Trackpad haptics
 
-**Status: not working. Trackpad haptics are unsupported in the current implementation.** The mapper generates semantic haptic events and contains an experimental HID output attempt, but the controller does not produce physical feedback through this path. The event policy and HID report description below document intended behavior and an unverified transport experiment only; they are not evidence that the controller vibrates.
+**Status: corrected in the `haptic` branch; physical output is not yet hardware-verified.** The previous implementation encoded the `0x82` side field as `1`/`2`, which is not the command report's trackpad index. It also used gains below the command report's documented `-23..=24 dB` range. The mapper now emits left/right indexes `0`/`1` and uses `-3 dB` ticks and `-14 dB` clicks. Software tests cover the encoded bytes, but a successful host HID write still does not prove that the controller produced a physical effect.
 
 ### Event-generation model
 
@@ -106,11 +106,11 @@ The current event policy is:
 
 | Input event | Semantic output | Configured gain |
 |---|---|---:|
-| Left D-pad physical click pressed | Click | -24 dB |
-| Left D-pad physical click released | Click | -30 dB |
-| Left D-pad sector changed while clicked | Tick | -36 dB |
-| Left analog pad begins moving | Tick | -36 dB |
-| Right camera pad begins moving | Tick | -36 dB |
+| Left D-pad physical click pressed | Click | -14 dB |
+| Left D-pad physical click released | Click | -14 dB |
+| Left D-pad sector changed while clicked | Tick | -3 dB |
+| Left analog pad begins moving | Tick | -3 dB |
+| Right camera pad begins moving | Tick | -3 dB |
 | Initial touch without movement | No event | — |
 | Finger stationary | No event | — |
 
@@ -142,11 +142,13 @@ The attempted command report follows SDL's Triton `MsgHapticCommand` layout:
 | Byte | Meaning |
 |---|---|
 | `0x82` | Output report ID: haptic command |
-| `0x01` / `0x02` | Left / right touchpad |
+| `0x00` / `0x01` | Left / right trackpad index for this report |
 | `0x01` / `0x02` | Tick / click command |
-| signed byte | Gain in dB |
+| signed byte | Gain in dB (`-23..=24`) |
 
-This documents the current implementation attempt, not a claim that the report is accepted by every supported controller/Puck interface. The exact HID collection, output-report routing, device/receiver behavior, and observable response still need to be verified on hardware. If the joystick path does not expose the output-capable collection, the backend will need to enumerate and open the correct Triton HID interface explicitly rather than assuming that the gamepad path is sufficient.
+**Important:** the `0x82` command report uses zero-based trackpad indexes: `0x00` = left and `0x01` = right. Do not copy the `0x01`/`0x02` side mask used by other Triton message formats. This report-specific mapping is documented by the [SC2 haptics protocol cross-reference](https://github.com/CouchTurtle/sc2-research/blob/main/docs/HAPTICS.md) and appears in the [hardware-tested SteamlessController writer](https://github.com/ddeverill/SteamlessController/blob/main/src/steam/SteamController.cpp#L468-L493). The gain defaults follow the observed Steam profile; the same hardware-tested writer uses `0 dB` for direct test pulses.
+
+The four-byte report layout follows SDL's Triton `MsgHapticCommand` definition. The separate HID handle still opens the path SDL assigned to the joystick, and this branch has not yet verified the output collection on a physical USB/Puck setup. A complete HID write only proves that the host HID API accepted the data, not that the controller executed the effect. If the joystick path does not expose the output-capable collection, the backend will need to enumerate and open the correct Triton HID interface explicitly.
 
 ### Failure handling and diagnostics
 
@@ -154,7 +156,7 @@ Haptics are deliberately isolated from input. Failure to open or write to the ou
 
 `Steam Controller trackpad haptics unavailable: SDL HIDAPI output handle could not be opened`
 
-When an output write fails, the runtime logs:
+When an output write fails, the runtime logs the failed side, command, gain and byte count together with:
 
 `Steam Controller trackpad haptics disabled after an HID output write failed`
 
@@ -163,7 +165,7 @@ The current implementation closes the optional handle after a write failure and 
 ### Work required before haptics can be called supported
 
 - Confirm which HID interface/collection accepts Triton haptic output for each supported USB/Puck connection.
-- Verify report ID, report length, command fields, and transport on the actual device rather than relying only on the source-level structure.
+- Verify that the corrected `0x82` report is physically accepted on USB and Puck connections, and that left/right effects reach the matching panels.
 - Confirm that opening the second handle does not interfere with SDL's input handle on the target Windows driver.
 - Confirm that click, tick, side selection, and gain are actually observable on the left and right pads.
 - Test repeated movement, sector changes, quick contact/release, hot-plug, and write failures.
@@ -177,7 +179,7 @@ Until these checks pass, the event-generation policy is implemented, but **physi
 - **The sticks/buttons work but touchpads do not:** check that the runtime SDL3.dll is 3.4.20 or newer and that it includes the Steam Triton HIDAPI driver. A generic older SDL runtime may expose only the standard gamepad mapping.
 - **The gyro is unavailable:** the mapper logs a warning if SDL cannot enable the gyro. Touchpad and button input remain enabled; verify that the controller/Puck firmware exposes the gyro through the SDL sensor API.
 - **Camera input is absent:** test with the game window focused and camera capture active. The right pad/gyro feed the same relative-look path as native mouse input; they do not move the desktop cursor.
-- **Trackpad haptics do not work:** check whether the log contains `Steam Controller trackpad haptics unavailable` (the additional HID handle could not be opened) or `Steam Controller trackpad haptics disabled after an HID output write failed` (the host rejected an output write). If neither appears, that still does not confirm the controller executed the report: the current implementation has no device-side acknowledgement or proven physical-response check. Verify the three `LARP_STEAM_*_HAPTICS` flags are not set to `0`; haptics remain an unsupported feature until the correct output-capable HID collection and report behavior are verified.
+- **Trackpad haptics do not work:** check whether the log contains `Steam Controller trackpad haptics unavailable` (the additional HID handle could not be opened) or `Steam Controller trackpad haptics disabled after an HID output write failed` (the host rejected an output write; the log now includes the attempted side, command, gain and returned byte count). Confirm that `LARP_STEAM_HAPTICS`, `LARP_STEAM_LEFT_HAPTICS` and `LARP_STEAM_RIGHT_HAPTICS` are not set to `0`. The corrected command report uses side `0` for left and `1` for right. A write accepted by Windows is not proof of device-side execution; physical USB/Puck verification is still required.
 - **Inputs are duplicated or remapped:** disable Steam Input for VODKA and reconnect the controller before relaunching.
 
 ## Compatibility and verification status
@@ -186,10 +188,10 @@ Until these checks pass, the event-generation policy is implemented, but **physi
 - The Steam mapper is opt-in. Non-Steam SDL pads continue through the existing raw state path.
 - The existing XInput path has been tested with a Flydigi Direwolf 2 connected over Bluetooth. Switching active input between the Steam Controller and this XInput gamepad works at runtime without restarting the game.
 - Unit tests cover the eight D-pad sectors, click gating, direction changes and hysteresis, hybrid/absolute stick maths, dead zone and diagonal normalization, right-pad relative deltas, gyro gate/repeat-timestamp behaviour, paddle mappings and independent left-pad disable.
-- Additional mapper tests cover haptic event selection for D-pad click/sector transitions, analog and camera sliding, touch-only silence, click feedback in analog mode, cooldown behavior, and global/per-pad disable flags. These tests exercise event generation only, not the physical HID transport.
+- Additional mapper tests cover haptic event selection for D-pad click/sector transitions, analog and camera sliding, touch-only silence, click feedback in analog mode, cooldown behavior, and global/per-pad disable flags. Transport tests assert the four-byte `0x82` report, zero-based left/right indexes, signed gain encoding and padded HID write lengths. These tests do not exercise physical controller output.
 - Run `cargo test -p larp-hle` and the launcher's existing checks before packaging.
 - Non-haptic input behavior has been tested on the USB/Puck setup and is working: device discovery and reconnect, touchpad coordinates and click mapping, right-stick capacitive touch, all four paddles, gyro axes/signs/timing, right-pad and gyro camera input, and capture/focus transitions. These are not outstanding hardware-acceptance items.
 - The existing XInput and DualSense backends remain unchanged; the Bluetooth Flydigi Direwolf 2 test exercises the existing XInput path, not the Steam Controller mapper.
-- Trackpad haptics do not work and remain unsupported. Mapper tests validate semantic event generation and rate limiting only; they do not validate device-side output. Do not count those unit tests as hardware haptic acceptance.
+- The `haptic` branch corrects the known command-side and gain encoding defects. Trackpad haptics remain pending physical USB/Puck verification; unit tests do not validate device-side output. Do not count those unit tests as hardware haptic acceptance.
 
 No in-game settings menu or F10 hotkey is added. All new configuration is stored in the existing launcher configuration and takes effect on the next launch.
