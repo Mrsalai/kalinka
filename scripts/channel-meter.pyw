@@ -1,6 +1,6 @@
 # Live level meters for every GTA 6 audio channel (mix group), fed by the
-# test VODKA build (LARP_MIXLOG=1) over UDP 127.0.0.1:47800, 20 times a second.
-# Click a channel to SOLO it: the TV goes quiet and only that channel plays,
+# VODKA with LARP_MIXLOG=1 over UDP 127.0.0.1:47800, 20 times a second.
+# Click a channel to SOLO it: the main output goes quiet and only that channel plays,
 # on the DualSense speaker (VODKA listens on UDP 127.0.0.1:47801).
 import math, socket, struct, time, tkinter as tk
 
