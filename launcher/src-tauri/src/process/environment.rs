@@ -81,6 +81,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_OWNED",
     "LARP_RT",
     "LARP_SUBRENDER_WORKERS",
+    "LARP_VICTORY_PERF",
     "LARP_LAZY_PIPELINES",
     "LARP_PERF_OVERLAY",
     "LARP_HIDE_PIPELINE_BANNER",
@@ -419,6 +420,11 @@ pub(super) fn build(
             "LARP_PERF_OVERLAY",
             if launch.perf_overlay { "1" } else { "0" },
         );
+    if kind == Kind::Play && launch.victory_performance {
+        child.env("LARP_VICTORY_PERF", "1");
+    } else {
+        child.env_remove("LARP_VICTORY_PERF");
+    }
     if launch.hide_pipeline_banner {
         child.env("LARP_HIDE_PIPELINE_BANNER", "1");
     }

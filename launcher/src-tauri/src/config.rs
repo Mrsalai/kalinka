@@ -93,6 +93,7 @@ pub struct LaunchOptions {
     /// Zero lets the runtime choose based on the available CPU threads.
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
+    pub victory_performance: bool,
     pub prepare_mode: String,
     pub perf_overlay: bool,
     pub hide_pipeline_banner: bool,
@@ -135,6 +136,7 @@ impl Default for LaunchOptions {
             mip_bias: None,
             subrender_workers: 0,
             lazy_pipelines: false,
+            victory_performance: false,
             prepare_mode: "full".into(),
             perf_overlay: false,
             hide_pipeline_banner: false,
@@ -576,6 +578,18 @@ mod tests {
             assert!(saved["launch"].get("dsPreferNative").is_none());
             assert_eq!(serde_json::from_value::<Config>(saved).unwrap(), config);
         }
+    }
+
+    #[test]
+    fn victory_profile_is_opt_in_and_preserves_lazy_preference() {
+        let mut config: Config = serde_json::from_str(r#"{"launch": {}}"#).unwrap();
+        assert!(!config.launch.victory_performance);
+        config.launch.victory_performance = true;
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["launch"]["victoryPerformance"], true);
+        let restored: Config = serde_json::from_value(saved).unwrap();
+        assert!(restored.launch.victory_performance);
+        assert!(!restored.launch.lazy_pipelines);
     }
 
     #[test]

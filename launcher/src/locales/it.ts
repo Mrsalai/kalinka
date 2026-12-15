@@ -776,6 +776,8 @@ export default {
   "Launcher": "Launcher",
   "Launcher Language": "Lingua del launcher",
   "Launcher navigation": "Navigazione del launcher",
+  "VIctory performance (experimental)": "Prestazioni VIctory (sperimentale)",
+  "Enables lazy compilation with draw history. On Radeon, prioritizes waiting frames over background reads. New scenes may stutter.": "Compila su richiesta usando la cronologia di rendering. Su Radeon i fotogrammi in attesa hanno la precedenza sulle letture in background. Le nuove scene possono scattare.",
   "Lazy Pipeline Compilation": "Compilazione delle pipeline su richiesta",
   "Leave blank to use bundled shader-replace/": "Lascia vuoto per usare la cartella shader-replace/ inclusa",
   "Leave blank to use the built-in file.": "Lascia vuoto per usare il file integrato.",

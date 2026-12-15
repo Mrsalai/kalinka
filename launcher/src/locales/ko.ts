@@ -827,6 +827,8 @@ export default {
   "Launcher": "런처",
   "Launcher Language": "런처 언어",
   "Launcher navigation": "런처 탐색",
+  "VIctory performance (experimental)": "VIctory 성능 (실험적)",
+  "Enables lazy compilation with draw history. On Radeon, prioritizes waiting frames over background reads. New scenes may stutter.": "그리기 기록을 사용해 필요할 때 컴파일합니다. Radeon에서는 백그라운드 읽기보다 대기 중인 프레임을 우선합니다. 새 장면에서 끊김이 생길 수 있습니다.",
   "Lazy Pipeline Compilation": "지연 파이프라인 컴파일",
   "Leave blank to use bundled shader-replace/": "비워 두면 내장 shader-replace/ 폴더 사용",
   "Leave blank to use the built-in file.": "비워 두면 내장 파일을 사용합니다.",

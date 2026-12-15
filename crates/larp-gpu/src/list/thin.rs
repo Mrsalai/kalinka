@@ -489,6 +489,11 @@ static WORK: Condvar = Condvar::new();
 const WORKER_QUANTUM: usize = 1;
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+pub(super) fn submitting() -> bool {
+    SUBMITTING.load(Acquire) != 0
+}
+
+
 fn default_on_flag(asked: Option<&str>) -> bool {
     !asked.map(str::trim).is_some_and(|v| {
         v == "0"
@@ -2096,10 +2101,11 @@ fn set_rewrite_priority(level: i32) -> bool {
 
 #[cfg(windows)]
 fn elevate_writer() {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
     // SAFETY: synchronous query on this thread. The error sentinel is i32::MAX.
     let before = unsafe { GetThreadPriority(GetCurrentThread()) };
-    if before < THREAD_PRIORITY_ABOVE_NORMAL && set_rewrite_priority(THREAD_PRIORITY_ABOVE_NORMAL) {
+    let target = crate::victory::writer_level(crate::victory::radeon());
+    if before < target && set_rewrite_priority(target) {
         REWRITE_PREV_PRIO.set(Some(before));
     }
 }
@@ -3358,7 +3364,7 @@ mod scheduler_tests {
             table_writing(118);
             table_writing(119);
             let enabled = priority_mode().peak_priority() > 0;
-            assert_eq!(priority(), if enabled { 1 } else { -1 });
+            assert_eq!(priority(), if enabled { crate::victory::writer_level(crate::victory::radeon()) } else { -1 });
             assert_eq!(REWRITE_PREV_PRIO.get(), enabled.then_some(-1));
             HELD.with_borrow(|held| assert_eq!(held.len(), 2 * lanes()));
             drop(guard); // set_rewrite_priority asserts HELD is empty.

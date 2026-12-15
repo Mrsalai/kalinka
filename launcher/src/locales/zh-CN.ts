@@ -818,6 +818,8 @@ export default {
   "Launcher": "启动器",
   "Launcher Language": "启动器语言",
   "Launcher navigation": "启动器导航",
+  "VIctory performance (experimental)": "VIctory 性能模式（实验性）",
+  "Enables lazy compilation with draw history. On Radeon, prioritizes waiting frames over background reads. New scenes may stutter.": "根据绘制历史按需编译。在 Radeon 上优先处理等待中的帧，再进行后台读取。新场景可能出现卡顿。",
   "Lazy Pipeline Compilation": "延迟编译管线",
   "Leave blank to use bundled shader-replace/": "留空以使用自带的 shader-replace/ 目录",
   "Leave blank to use the built-in file.": "留空则使用内置文件。",

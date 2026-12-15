@@ -756,6 +756,8 @@ export default {
   "Launcher": "Başlatıcı",
   "Launcher Language": "Başlatıcı dili",
   "Launcher navigation": "Başlatıcıda gezinme",
+  "VIctory performance (experimental)": "VIctory performansı (deneysel)",
+  "Enables lazy compilation with draw history. On Radeon, prioritizes waiting frames over background reads. New scenes may stutter.": "Çizim geçmişiyle isteğe bağlı derlemeyi açar. Radeon kartlarda bekleyen karelere arka plan okumalarından önce öncelik verir. Yeni sahnelerde takılmalar olabilir.",
   "Lazy Pipeline Compilation": "İşlem hatlarını gerektiğinde derle",
   "Leave blank to use bundled shader-replace/": "Paketteki shader-replace/ klasörünü kullanmak için boş bırakın",
   "Leave blank to use the built-in file.": "Dahili dosyayı kullanmak için boş bırakın.",

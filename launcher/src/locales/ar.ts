@@ -756,6 +756,8 @@ export default {
   "Launcher": "المشغّل",
   "Launcher Language": "لغة المشغّل",
   "Launcher navigation": "التنقل في المشغّل",
+  "VIctory performance (experimental)": "أداء VIctory (تجريبي)",
+  "Enables lazy compilation with draw history. On Radeon, prioritizes waiting frames over background reads. New scenes may stutter.": "يفعّل التجميع عند الطلب مع سجل الرسم. على بطاقات Radeon تحصل الإطارات المنتظرة على الأولوية على عمليات القراءة في الخلفية. قد يحدث تقطع في المشاهد الجديدة.",
   "Lazy Pipeline Compilation": "تجميع مسارات الرسم عند الحاجة",
   "Leave blank to use bundled shader-replace/": "اتركه فارغًا لاستخدام المجلد المرفق shader-replace/",
   "Leave blank to use the built-in file.": "اتركه فارغًا لاستخدام الملف المدمج.",

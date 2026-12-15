@@ -243,6 +243,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'victoryPerformance',
+    label: 'VIctory performance (experimental)',
+    description: 'Enables lazy compilation with draw history. On Radeon, prioritizes waiting frames over background reads. New scenes may stutter.',
+    control: 'toggle',
+  },
+  {
     key: 'lazyPipelines',
     label: 'Lazy Pipeline Compilation',
     description: 'Loads faster but new areas may stutter the first time.',
@@ -535,6 +541,7 @@ export const advancedEngineFields: string[] = [
   'upscaler_sharpener',
   'asyncCompute',
   'prepareMode',
+  'victoryPerformance',
   'lazyPipelines',
   'gpuCrashDiagnostics',
   'subrenderWorkers',

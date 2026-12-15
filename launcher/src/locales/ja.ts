@@ -689,6 +689,8 @@ export default {
   "Launcher": "ランチャー",
   "Launcher Language": "ランチャーの言語",
   "Launcher navigation": "ランチャーのナビゲーション",
+  "VIctory performance (experimental)": "VIctory パフォーマンス（試験運用）",
+  "Enables lazy compilation with draw history. On Radeon, prioritizes waiting frames over background reads. New scenes may stutter.": "描画履歴を使い、必要に応じてコンパイルします。Radeon ではバックグラウンド読み込みよりも待機中のフレームを優先します。新しいシーンではカクつく場合があります。",
   "Lazy Pipeline Compilation": "パイプラインの遅延コンパイル",
   "Leave blank to use bundled shader-replace/": "空欄の場合は同梱の shader-replace/ を使います",
   "Leave blank to use the built-in file.": "空欄の場合は内蔵のファイルを使います。",

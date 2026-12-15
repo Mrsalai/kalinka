@@ -3169,6 +3169,11 @@ mod thin;
 pub use thin::{set_stream_topology, update_dstorage_pressure};
 pub(crate) use thin::{DetileQueued, WorkerSlot, pack_owner, unpack_owner};
 
+/// Only primary storage workers consult this after publishing a completed read.
+pub fn victory_yield_requested() -> bool {
+    thin::submitting() && crate::victory::radeon()
+}
+
 /// Configured Windows priority of the list translators, without starting them.
 pub fn translator_priority() -> i32 {
     thin::priority()
