@@ -63,7 +63,7 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
-    /// The title's first-person camera: 0 off, 1 on.
+    /// The title's first-person camera: 0 off, 1 on, 2 on foot only.
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
     FirstPersonFov,
@@ -622,9 +622,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
-        about: "Switches to the character's view on foot and while driving. F7 also toggles it. Game build 1.0.2.1 only.",
+        about: "On foot only restores the normal camera in vehicles. F7 overrides it until you enter or leave a vehicle. Build 1.0.2.1 only.",
         target: Target::FirstPerson,
-        choices: SWITCH,
+        choices: &[c("off", 0.0), c("on", 1.0), c("on foot only", 2.0)],
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
     },

@@ -315,7 +315,12 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
-        change(s, o, Some(usize::from(!crate::firstperson::on())));
+        if s.opts[o].written() == Some(2.0) {
+            crate::firstperson::toggle_override();
+        } else if s.opts[o].env.is_none() {
+            let enable = s.opts[o].written() != Some(1.0);
+            change(s, o, Some(usize::from(enable)));
+        }
         if s.menu.open {
             show(s);
         }

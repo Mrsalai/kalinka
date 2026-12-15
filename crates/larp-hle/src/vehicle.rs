@@ -226,21 +226,19 @@ pub fn set_keyboard_driving(on: bool) {
     }
 }
 
-/// Installs vehicle seat + auto-center support when MnK (`bindings.ini`) is on
-/// and the image is build 1.0.2.1 (`blake3_hex`). Call before the title runs.
+/// Seat detection also serves the camera with a controller alone. Only the
+/// driving controls and auto-center hook need MnK. Call before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
-    let Some(cfg) = crate::modules::gameinput::mnk::vehicle_settings() else {
-        return;
-    };
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
         tracing::warn!(
             "vehicle controls: not for this build, keyboard driving and auto-center stay off"
         );
         return;
     }
-    // Always record `BASE` and install the auto-center hook when `bindings.ini` is
-    // active so `KeyboardDriving` and `VehicleAutoCenter` toggle 100% live in F10.
     BASE.store(base, Ordering::Release);
+    let Some(cfg) = crate::modules::gameinput::mnk::vehicle_settings() else {
+        return;
+    };
     AUTO_CENTER_MODE.store(cfg.auto_center as u8, Ordering::Release);
     if cfg.keyboard_driving {
         KEYBOARD_DRIVING.store(true, Ordering::Relaxed);
@@ -391,6 +389,35 @@ fn in_play(base: usize) -> bool {
 pub(crate) fn in_world() -> bool {
     let base = BASE.load(Ordering::Acquire);
     base != 0 && in_play(base)
+}
+
+/// Unlike `seat`, distinguish being on foot from a missing player, pause
+/// or scripted camera. Driver and passenger seats count equally.
+pub(crate) fn camera_on_foot() -> Option<bool> {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: zero or the image of the supported build.
+    unsafe { camera_on_foot_in(base) }
+}
+
+unsafe fn camera_on_foot_in(base: usize) -> Option<bool> {
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: the same build-checked globals and components as `seat`.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player)
+            || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED
+            || cinematic_camera_active_in(base).0
+        {
+            return None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        if (handle & 0x003e_0000) != 0x0006_0000 || (handle & INVALID_HANDLE_IDX) >= 0x1_0000 {
+            return None;
+        }
+        Some(vehicle_ped_is_in(base, player, handle).is_none())
+    }
 }
 
 /// Where the local player sits (`None` on foot, out of play, or unhooked).
@@ -766,6 +793,47 @@ mod tests {
 
     fn write_u32(buf: &mut [u8], off: usize, val: u32) {
         buf[off..off + 4].copy_from_slice(&val.to_ne_bytes());
+    }
+
+    #[test]
+    fn camera_distinguishes_vehicle_entry_and_exit_from_inactive_gameplay() {
+        let mut arena = vec![0u8; PED_COMP_POOLS + 8];
+        let base = arena.as_ptr() as usize;
+        // SAFETY: all pointers below point into these live test buffers.
+        let sample = || unsafe { camera_on_foot_in(base) };
+        assert_eq!(sample(), None);
+
+        let mut player = vec![0u8; 0xa0];
+        let mut vehicle = vec![0u8; 0x40];
+        player[0x30] = ENTITY_TYPE_PED;
+        vehicle[0x30] = ENTITY_TYPE_VEHICLE;
+        write_u64(&mut arena, LOCAL_PLAYER, player.as_ptr() as u64);
+        assert_eq!(sample(), None); // no valid player handle yet
+        write_u32(&mut player, 0x9c, 0x0006_0000);
+        let stride = PED_COMP_VEHICLE + 1;
+        let mut map = vec![u16::MAX; stride];
+        map[PED_COMP_VEHICLE] = 0;
+        let mut component = vec![0u8; 0x8a0];
+        let mut pools = vec![0u64; stride * 2];
+        pools[PED_COMP_VEHICLE * 2] = component.as_ptr() as u64;
+        pools[PED_COMP_VEHICLE * 2 + 1] = component.len() as u64;
+        write_u32(&mut arena, PED_COMP_STRIDE, stride as u32);
+        write_u64(&mut arena, PED_COMP_MAP, map.as_ptr() as u64);
+        write_u64(&mut arena, PED_COMP_POOLS, pools.as_ptr() as u64);
+        write_u64(&mut component, 0x898, vehicle.as_ptr() as u64);
+        assert_eq!(sample(), Some(true)); // nearby vehicle, not seated
+        write_u32(&mut component, 0x10, PED_IN_VEHICLE_BIT);
+        assert_eq!(sample(), Some(false)); // no driver info required
+        arena[USER_PAUSE] = 1;
+        assert_eq!(sample(), None);
+        arena[USER_PAUSE] = 0;
+        write_u64(&mut arena, CAM_GAMEPLAY_DIRECTOR, player.as_ptr() as u64);
+        write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, vehicle.as_ptr() as u64);
+        assert_eq!(sample(), None);
+        write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, player.as_ptr() as u64);
+        assert_eq!(sample(), Some(false));
+        write_u32(&mut component, 0x10, 0);
+        assert_eq!(sample(), Some(true));
     }
 
     #[test]

@@ -260,12 +260,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the title's sizes, by its text (`2560x1440`).
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
-        // option's own values.
+        // The choice's number (0 to 2) or its text.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
-            "2" if s.target == Target::TextureDetail => Some(2.0),
+            "2" => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr => {
@@ -322,7 +321,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
-        Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::FirstPerson => crate::firstperson::configure(value.unwrap_or_default() as u8),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
         // [`screen_effect_kept`].
@@ -1406,6 +1405,24 @@ mod tests {
         press(TOGGLE);
         assert_eq!(first_person_fov(), Some(91.0));
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn first_person_accepts_on_foot_only_and_preserves_the_existing_choices() {
+        let def = SETTINGS.iter().find(|s| s.target == Target::FirstPerson).unwrap();
+        assert_eq!(def.when, When::Now);
+        assert_eq!(def.target.layer_default(), Some("off"));
+        assert_eq!(parse(def, "default"), Some(None));
+        for (i, text) in ["off", "on", "on foot only"].iter().enumerate() {
+            assert_eq!(parse(def, text), Some(Some(i)));
+            assert_eq!(parse(def, &i.to_string()), Some(Some(i)));
+        }
+        assert_eq!(parse(def, "3"), None);
+        let file = file::File::parse("[picture]\nfirst_person = On foot only\n");
+        let opts = options(Path::new("settings.ini"), &file);
+        let opt = opts.iter().find(|o| o.def.target == Target::FirstPerson).unwrap();
+        assert_eq!(opt.wanted, Some(2));
+        assert_eq!(opt.text(opt.wanted), "on foot only");
     }
 
     #[test]

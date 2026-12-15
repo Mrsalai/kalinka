@@ -46,6 +46,8 @@ To watch the opening videos, turn off **Settings → Game & Paths → Skip Intro
 
 ### First-person camera
 
+Choose **F10 → Picture → First-person view → On foot only** for first person on foot and the normal camera in vehicles, including as a passenger. **F7** temporarily switches views until you enter or leave a vehicle. The saved choice stays the same (`first_person = on foot only` in `settings.ini`, or `LARP_FIRST_PERSON=2`). **Off** and **On** keep the usual F7 toggle.
+
 First-person FOV requires the supported 1.0.2.1 game executable. Open **Settings → Graphics → First-person FOV** or use **F10 → Picture** in the game. Select **Default** to keep the original camera, or choose 70° to 120°. The number is the base horizontal angle on a 16:9 screen. Zoom and camera effects can change the visible angle. **F7** switches camera mode on supported builds.
 
 ### Linux launcher
