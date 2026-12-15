@@ -510,7 +510,8 @@ pub(crate) fn buffers() -> u32 {
 }
 
 /// Whether AMD's FidelityFX replacement swapchain should wrap DXGI at startup:
-/// only when FSR is the frame generator asked for, with frames to generate, so
+/// only on AMD cards (it is untested on others) and when FSR is the frame
+/// generator asked for, with frames to generate, so
 /// DLSS or XeSS frame generation and frame generation off keep the plain swap
 /// chain. It is decided once, when the title makes its swap chain; switching to
 /// FSR later in the run uses the plain swap chain until the next start.
@@ -522,7 +523,8 @@ pub(crate) fn swapchain_wanted() -> bool {
     ) {
         return false;
     }
-    crate::dlssfg::fsr_wanted()
+    larp_shader::emit::host_is_amd()
+        && crate::dlssfg::fsr_wanted()
         && crate::fsr::ready()
         && !ffx::versions(ffx::CREATE_FRAMEGENERATION).is_empty()
 }
@@ -645,7 +647,9 @@ fn transition_barrier(
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                pResource: ManuallyDrop::new(Some(resource.clone())),
+                // SAFETY: the barrier borrows the resource's pointer without a reference of
+                // its own (it is never dropped); the caller holds the resource.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
                 Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 StateBefore: before,
                 StateAfter: after,
@@ -1004,6 +1008,9 @@ pub(crate) fn prepare_frame(
         rect,
         frame,
     };
+    // From here the runtime may hold our callback and the context it points to, also when a call
+    // below fails: `configure_off` must then turn it off before the context can be destroyed.
+    state.enabled = true;
     // SAFETY: live pinned FG context, live replacement swapchain, valid hudless resource.
     let cfg_result = unsafe { (api.configure)(fg_ctx_ptr, &configure.header) };
     if cfg_result != OK {
@@ -1048,7 +1055,6 @@ pub(crate) fn prepare_frame(
     }
 
     state.failures = 0;
-    state.enabled = true;
     SWAPCHAIN_GENERATING_NOW.store(true, Relaxed);
     Some(Box::new((inputs.depth, inputs.vectors, hudless_slot)))
 }

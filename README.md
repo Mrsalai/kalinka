@@ -95,7 +95,7 @@ Choose **Performance overlay size** in **Graphics** or **F10 → Picture** to re
 
 FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
 
-FSR frame generation presents through AMD's FidelityFX replacement swap chain, which paces the generated frames with the driver. It is made only when FSR is the frame generator and frame generation is on when the game starts; DLSS and XeSS frame generation, and frame generation off, keep the plain swap chain. Switching to FSR during a run takes effect at the next start. Set `LARP_FSR_SWAPCHAIN=0` to present through the plain swap chain instead, `LARP_FSR_BUFFERS` (2–8, default 3) to change its back buffer count, and `LARP_FSR_FG_ASYNC=1` to let it generate on an async compute queue.
+On AMD cards, FSR frame generation presents through AMD's FidelityFX replacement swap chain, which paces the generated frames with the driver. It is made only when FSR is the frame generator and frame generation is on when the game starts; other cards, DLSS and XeSS frame generation, and frame generation off keep the plain swap chain. Switching to FSR during a run takes effect at the next start. Set `LARP_FSR_SWAPCHAIN=0` to present through the plain swap chain instead, `LARP_FSR_BUFFERS` (2–8, default 3) to change its back buffer count, and `LARP_FSR_FG_ASYNC=1` to let it generate on an async compute queue.
 
 ### PC Setup
 

@@ -15414,6 +15414,9 @@ struct Presenter {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    /// The back buffers the swap chain was made with, kept when it is resized:
+    /// [`buffers`] follows settings that change during the run.
+    buffers: u32,
     copy: HostList,
     /// With presents sent ahead ([`late`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -16162,7 +16165,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                    .ResizeBuffers(p.buffers, width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -16530,6 +16533,7 @@ impl Host {
                 width,
                 height,
                 format,
+                buffers: desc.BufferCount,
                 copy,
                 ahead: Vec::new(),
                 hwnd,

@@ -74,6 +74,14 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
+/// Whether `LARP_ASYNC_COMPUTE` leaves async compute on (the default).
+fn async_compute_asked() -> bool {
+    !matches!(
+        std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref().map(str::trim),
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+    )
+}
+
 /// The type of host queue [`COMPUTE`]. A second direct queue takes the
 /// host lists as they are made (all direct) and every resource state the
 /// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
@@ -85,13 +93,6 @@ pub(crate) const COMPUTE: usize = 1;
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (with compute-typed allocators/lists
 /// and sanitized compute barriers) so compute work can overlap graphics on GPU.
 /// Disabled when `LARP_ONE_QUEUE=1`.
-fn async_compute_asked() -> bool {
-    !matches!(
-        std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref().map(str::trim),
-        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
-    )
-}
-
 pub(crate) fn async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
