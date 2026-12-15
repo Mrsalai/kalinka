@@ -232,6 +232,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // description.
     "LARP_RT_HEAP_MEMO",
     "LARP_VERTEX_DIFF",
+    "LARP_REFRESH_COALESCE",
+    "LARP_REFRESH_GAP",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

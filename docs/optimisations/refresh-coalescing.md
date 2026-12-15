@@ -3,6 +3,28 @@
 **Kind:** CPU, submission thread. **Expected gain:** possibly several ms/frame at 6k+ draws.
 **Effort:** medium. **Risk:** low to medium (ordering against title copies must stay exact).
 
+## Status
+
+Items 1–3 implemented in `host.rs` (`Deferred::refresh`), not yet measured:
+
+- The submission's `Batch` already gathers every plain refresh of a copy into one span (and
+  `Shadow::take_exact` joins exact ranges), flushing it only at a `Step::Copy`/`Run` and at a
+  `Step::GpuWrite` of that copy. So the per-list map (`Deferred::latest`) is reset at the first two
+  (`refreshes_end`, where `refreshed.clear()` ran) and drops the copy's entries at the third
+  (`defer_gpu_write`). Inside those bounds, widening an earlier step does the same work at submission.
+- Plain refreshes merge when the ranges overlap or touch. `LARP_REFRESH_GAP=<bytes>` also joins
+  ranges up to that far apart (default 0: the checks of submissions sent ahead would see a wider
+  read). Exact refreshes merge only when the ranges meet (gap bytes would be copied without guards).
+- The step keeps its first `Ask`; outside `LARP_ASK_WHY` it is only read by askwhy, and with
+  `LARP_ASK_WHY=1` coalescing is off so every ask stays separate.
+- `LARP_REFRESH_COALESCE=0` turns it off for A/B runs.
+- Diagnostics: the `copies per frame` line now ends with steps submitted and refresh asks coalesced
+  (with the MB they asked).
+
+Item 4 is not done: root CBVs reach `root_view` with size 0 (`list.rs` `compute_view` /
+`graphics_view`), because `crate::rootsize` carries sizes only for SRVs. The front end would have to
+pass CBV sizes first.
+
 ## Evidence
 
 The fps line in `Vodka_play.log` splits out `preparing`, the CPU work the submitting thread does
