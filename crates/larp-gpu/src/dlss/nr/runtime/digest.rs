@@ -1,14 +1,27 @@
 //! Stream the pinned file through Windows CNG, without loading a model or
 //! copying an entire model into memory. Accept only the launcher's pinned
-//! openNR 310.9.16.0 package (larpcity/larp#3157, 31cad6e).
+//! openNR 310.9.16.0 package (larpcity/larp#3157, 31cad6e) or a community
+//! rebuild of that same build, pinned below by its source and digest.
 use std::ffi::c_void;
 use std::io::Read;
 use std::ptr::{null, null_mut};
 
 const OPENNR_310_9_16: &str = "CDFA6C1EC784867182164C7836F324F087B5C9F374D0C9FE46F54999FEABF3ED";
 
+// lmxxf/DLSS5-RTX-3080-laptop v0.4.0 (MIT, Kien): NVIDIA's own 310.9.16.0,
+// not a re-implementation. Its 15 embedded Fatbin PTX modules are lowered
+// from the Ada/Blackwell-only FP8 (e4m3x2) conversions, FP8 mma and TMA
+// instructions to native Ampere sm_86 PTX and recompiled at full -O4 inside
+// their original PE slots, which is what lets the model run on RTX 20/30/40
+// where NVIDIA's fatbins fail. Same 31-block Small (0.5x, Preset 2) weights
+// and the same Feature 18 calls, so it takes the openNR copy's place in
+// dlss-nr-compat. Rebuilding the PE leaves it unsigned, as the openNR build
+// is, so this digest is the only gate and the copy stays off NGX's search
+// path. Pin a line per rebuild: lmxxf's v0.3.0 is a different digest.
+const LMXXF_RTX30_SM86: &str = "749DAADB43F11B2FC0BF39D92A67809978F27B9E96150B631D50FC8D1EC9E3CA";
+
 pub(super) fn allowed(digest: &str) -> bool {
-    digest == OPENNR_310_9_16
+    digest == OPENNR_310_9_16 || digest == LMXXF_RTX30_SM86
 }
 
 #[link(name = "bcrypt")]
@@ -84,9 +97,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_launchers_310_9_16_build_is_trusted() {
+    fn only_the_pinned_opennr_or_lmxxf_rebuild_is_trusted() {
         let digest = "CDFA6C1EC784867182164C7836F324F087B5C9F374D0C9FE46F54999FEABF3ED";
         assert!(allowed(digest));
+        assert!(allowed(LMXXF_RTX30_SM86));
         assert!(!allowed(&digest[..63]));
         assert!(!allowed(&format!("{}0", &digest[..63])));
         // Legacy 310.8 is outside the launcher's trust boundary.

@@ -12,8 +12,10 @@
 //! Native Windows, GeForce RTX only. Every copy of nvngx_dlssnr.dll on
 //! NGX's search path must be Authenticode-signed by NVIDIA Corporation.
 //! Prefer the signed model when NGX reports support. The separate openNR
-//! backend accepts only the pinned build in dlss-nr-compat, outside NGX's
-//! folders (larpcity/larp#3157, @Git-Uzair, @morphberry, @clshortfuse).
+//! backend accepts only a pinned rebuild of that build in dlss-nr-compat,
+//! outside NGX's folders: the launcher's openNR package (larpcity/larp#3157,
+//! @Git-Uzair, @morphberry, @clshortfuse) or lmxxf's Ampere sm_86 PTX
+//! rebuild of the same 310.9.16.0 (github.com/lmxxf/DLSS5-RTX-3080-laptop).
 //!
 //! It runs at the title's present ([`present`], from `Host::present`), on
 //! the picture the title hands to the display, before frame generation
