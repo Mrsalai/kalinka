@@ -194,15 +194,15 @@ pub(crate) fn say_anew() {
     SAID.store(0, Ordering::Relaxed);
 }
 
-/// In every build: a line for each object made in, and each the host
-/// destroyed of, the pools of few and large objects (frame generation's
-/// textures, the sharpening target, Ray Reconstruction's guides), with its
-/// bytes and what the pool holds after it; `made`: its width, height and
-/// format, none for one destroyed. The first 256, then every power of two:
-/// a pool that makes its textures again every frame says so without
-/// filling the log. The count starts anew at each frame reset
-/// ([`say_anew`]), so every reset's are said.
-fn say(pool: Pool, place: Place, bytes: u64, made: Option<(u64, u32, i32)>) {
+/// In every build: a line for each object made in the pools of few and
+/// large objects (frame generation's textures, the sharpening target, Ray
+/// Reconstruction's guides), with its bytes, size and format and what the
+/// pool holds after it. The first 256, then every power of two: a pool that
+/// makes its textures again every frame says so without filling the log.
+/// The count starts anew at each frame reset ([`say_anew`]), so every
+/// reset's are said. Those destroyed are only counted ([`FREED`]): that is
+/// known inside the host's last release, on any thread, no place to log.
+fn say(pool: Pool, place: Place, bytes: u64, (width, height, format): (u64, u32, i32)) {
     if !matches!(pool, Pool::FrameGen | Pool::Sharpen | Pool::RayReconstruction) {
         return;
     }
@@ -211,27 +211,16 @@ fn say(pool: Pool, place: Place, bytes: u64, made: Option<(u64, u32, i32)>) {
         return;
     }
     let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
-    let now = BYTES[pool as usize][place as usize].load(Ordering::Relaxed);
-    match made {
-        Some((width, height, format)) => tracing::info!(
-            pool = pool.name(),
-            size = format_args!("{width}x{height}"),
-            format,
-            mb = format_args!("{:.1}", mb(bytes)),
-            pool_now_mb = format_args!("{:.1}", mb(now)),
-            frame = crate::frame::current(),
-            n,
-            "card memory: an object of the pool was made"
-        ),
-        None => tracing::info!(
-            pool = pool.name(),
-            freed_mb = format_args!("{:.1}", mb(bytes)),
-            pool_now_mb = format_args!("{:.1}", mb(now)),
-            frame = crate::frame::current(),
-            n,
-            "card memory: the host destroyed an object of the pool; its bytes are freed"
-        ),
-    }
+    tracing::info!(
+        pool = pool.name(),
+        size = format_args!("{width}x{height}"),
+        format,
+        mb = format_args!("{:.1}", mb(bytes)),
+        pool_now_mb = format_args!("{:.1}", mb(BYTES[pool as usize][place as usize].load(Ordering::Relaxed))),
+        frame = crate::frame::current(),
+        n,
+        "card memory: an object of the pool was made"
+    );
 }
 
 fn add(pool: Pool, place: Place, bytes: u64) {
@@ -255,7 +244,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
     tag(resource, pool, place_of(heap), bytes);
-    say(pool, place_of(heap), bytes, Some((desc.Width, desc.Height, desc.Format.0)));
+    say(pool, place_of(heap), bytes, (desc.Width, desc.Height, desc.Format.0));
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -365,7 +354,6 @@ impl Tag {
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
             FREED[tag.pool as usize][0].fetch_add(1, Ordering::Relaxed);
             FREED[tag.pool as usize][1].fetch_add(tag.bytes, Ordering::Relaxed);
-            say(tag.pool, tag.place, tag.bytes, None);
         }
         left
     }

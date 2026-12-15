@@ -961,8 +961,9 @@ struct Feature {
 impl Drop for Feature {
     fn drop(&mut self) {
         let Some(ngx) = NGX.get() else { return };
-        let _held = lock();
+        // The system's count is asked outside the lock NGX's calls go under.
         let before = card_used();
+        let held = lock();
         // SAFETY: a handle and a map from the core, used by nothing that is
         // still to run (every list that evaluated it held a share).
         unsafe {
@@ -972,6 +973,7 @@ impl Drop for Feature {
             }
             (ngx.destroy)(self.params as *mut Params);
         }
+        drop(held);
         let released = RELEASED.fetch_add(1, Relaxed) + 1;
         // (What a feature holds of the card is in no pool of the account:
         // the system's count around its release says what came back.)
