@@ -112,12 +112,26 @@ pub struct LaunchOptions {
     pub ds_triggers: bool,
     pub ds_trigger_strength: String,
     /// The touchpad's speed on the map, in percent (`LARP_DS_TOUCHPAD_MAP_SPEED` / 100).
+    #[serde(deserialize_with = "lenient_percent")]
     pub ds_touchpad_map_speed: Option<u32>,
     pub ds_lightbar: String,
     pub ds_haptics: bool,
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+}
+
+/// The touchpad's map speed as a person may type it into
+/// launcher-config.json: `null` is unset, a fraction is rounded, and a
+/// negative number or one past `u32` saturates, so `validate()` names the
+/// row's range instead of the whole file failing to load (and being replaced
+/// with the defaults at the next save). Other types still fail.
+fn lenient_percent<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // `as` saturates, and a negative number becomes 0; JSON has no NaN.
+    Ok(Option::<f64>::deserialize(deserializer)?.map(|value| value.round() as u32))
 }
 
 impl Default for LaunchOptions {
@@ -700,6 +714,13 @@ mod tests {
         config.launch.ds_touchpad_map_speed = Some(150);
         let saved = serde_json::to_value(&config.launch).unwrap();
         assert_eq!(saved["dsTouchpadMapSpeed"], 150);
+        // A hand-typed number loads, and the range check names the row.
+        for (json, speed) in [("149.6", Some(150)), ("-5", Some(0)), ("1e12", Some(u32::MAX)), ("null", None)] {
+            let typed = format!(r#"{{"launch": {{"dsTouchpadMapSpeed": {json}}}}}"#);
+            let config: Config = serde_json::from_str(&typed).unwrap();
+            assert_eq!(config.launch.ds_touchpad_map_speed, speed, "{json}");
+        }
+        assert!(serde_json::from_str::<Config>(r#"{"launch": {"dsTouchpadMapSpeed": "fast"}}"#).is_err());
     }
 
     #[test]
