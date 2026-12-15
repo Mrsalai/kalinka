@@ -287,7 +287,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'streamBudget',
     label: 'Stream Budget',
-    description: "A number can only lower the game's streaming limits per category. On Windows with 12 to 24 GB of VRAM, leave blank to keep the full native pool.",
+    description: "A number can only lower the game's streaming limits per category. Enter megabytes (minimum 512, e.g. 4096 for 4 GB). On Windows with 12 to 24 GB of VRAM, leave blank to keep the full native pool.",
     control: 'integer',
     min: 512,
     placeholder: 'Default',
@@ -296,7 +296,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'cardBudget',
     label: 'Video memory limit',
-    description: '',
+    description: 'VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.',
     control: 'integer',
     min: 512,
     placeholder: 'Default',
