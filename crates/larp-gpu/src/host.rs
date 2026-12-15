@@ -6762,11 +6762,18 @@ fn say_blocked_refresh(copy: &crate::shadow::Shadow, from: usize, to: usize, by_
     );
 }
 
+#[cfg(test)]
+thread_local! {
+    static RANGE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether `[from, to)` touches one of `ranges` (in order, joined).
 fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     if from >= to {
         return false;
     }
+    #[cfg(test)]
+    RANGE_LOOKUPS.set(RANGE_LOOKUPS.get() + 1);
     let at = ranges.partition_point(|r| r.1 <= from);
     ranges.get(at).is_some_and(|r| r.0 < to)
 }
@@ -18878,6 +18885,25 @@ mod target_views_and_card_before_tests {
 mod lazy_touch_and_submit_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn refresh_overlap_skips_lookup_only_for_the_sole_owner() {
+        let mut written = Vec::new();
+        let mut by_copy = Vec::new();
+        join_ranges(&mut written, (0..32).map(|i| (4 * i, 4 * i + 2)));
+        join_copy_ranges(&mut by_copy, written.iter().map(|&(a, b)| (7, a, b)));
+
+        // The result alone cannot distinguish a skipped lookup from a full scan.
+        RANGE_LOOKUPS.set(0);
+        assert!(!touches_other(&written, &by_copy, 7, 0, 1));
+        assert_eq!(RANGE_LOOKUPS.get(), 0);
+
+        // A second owner outside the query keeps the same result via the fallback.
+        join_copy_ranges(&mut by_copy, [(9, 124, 126)]);
+        assert!(!touches_other(&written, &by_copy, 7, 0, 1));
+        assert_eq!(RANGE_LOOKUPS.get(), 1);
+        assert!(touches_other(&written, &by_copy, 7, 124, 126));
+    }
 
     #[test]
     fn refresh_overlap_tracks_other_owners_across_disjoint_spans() {
