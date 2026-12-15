@@ -281,7 +281,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'streamBudget',
     label: 'Stream Budget',
-    description: '',
+    description: 'Texture streaming pool limit in MB (minimum 512, e.g. 4096 for 4 GB). Leave blank for Default.',
     control: 'integer',
     min: 512,
     placeholder: 'Default',
@@ -290,7 +290,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'cardBudget',
     label: 'Video memory limit',
-    description: '',
+    description: 'VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.',
     control: 'integer',
     min: 512,
     placeholder: 'Default',
