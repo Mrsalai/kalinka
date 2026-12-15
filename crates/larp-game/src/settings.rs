@@ -101,6 +101,11 @@ pub enum Target {
     StickSensitivity(Stick),
     /// How one of the pad's sticks answers small moves: 0 linear, 1 quadratic.
     StickCurve(Stick),
+    /// Controller rumble, adaptive triggers and PadHaptics muted while the
+    /// keyboard or mouse was the last input (`larp_hle`
+    /// `gameinput::feedback`): 0 off, 1 on. Default follows
+    /// LARP_VIBRATION_FOLLOWS_INPUT.
+    VibrationFollowsInput,
 }
 
 /// One of the pad's sticks ([`Target::StickSensitivity`], [`Target::StickCurve`]).
@@ -136,7 +141,7 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
-            Target::RainFix => Some("launcher"),
+            Target::RainFix | Target::VibrationFollowsInput => Some("launcher"),
             Target::PerfAlerts => Some("auto"),
             Target::StickCurve(_) => Some("linear"),
             Target::DrawScale
@@ -177,7 +182,8 @@ impl Target {
             | Target::RainFix
             | Target::PerfAlerts
             | Target::StickSensitivity(_)
-            | Target::StickCurve(_) => false,
+            | Target::StickCurve(_)
+            | Target::VibrationFollowsInput => false,
         }
     }
 }
@@ -948,6 +954,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "vibration_follows_input",
+        page: Page::Picture,
+        label: "Vibration follows input (F10)",
+        about: "Default follows the launcher. On mutes controller rumble, adaptive triggers and haptics while the keyboard or mouse was used last.",
+        target: Target::VibrationFollowsInput,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "panel_scale",
         page: Page::Picture,
         label: "Performance overlay size",
@@ -1208,6 +1224,19 @@ mod tests {
             assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only(), "{key}");
             assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{key}");
         }
+    }
+
+    #[test]
+    fn vibration_follows_input_is_a_live_override_with_an_editable_default() {
+        let def = SETTINGS.iter().find(|s| s.key == "vibration_follows_input").unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::VibrationFollowsInput);
+        assert_eq!(def.when, When::Now);
+        assert_eq!(def.choices, SWITCH);
+        assert_eq!(def.env, None, "the launcher must not lock the F10 switch");
+        assert_eq!(def.target.layer_default(), Some("launcher"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
     }
 
     #[test]
