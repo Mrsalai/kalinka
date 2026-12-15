@@ -677,6 +677,7 @@ impl Parts {
         part(&self.translation);
         let postfx = self.postfx;
         part(&[postfx.vignette, postfx.gradient, postfx.dof, postfx.heat_haze].map(u8::from));
+        part(&[postfx.glow]);
         part(&[u8::from(self.diagnostics)]);
         part(&self.replacements);
         part(self.samplers);

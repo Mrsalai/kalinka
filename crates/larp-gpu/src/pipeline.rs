@@ -1624,7 +1624,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock, ambient: None }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

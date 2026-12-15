@@ -130,6 +130,20 @@ impl<'a> Lower<'a> {
             let pair = self.s.m.bin(c, Bin::And, pointer, k6);
             let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
             let none = self.s.m.i32(bvh::NONE);
+            if crate::emit::by_hash::SHADOW_WALKS_HIT.contains(&crate::emit::by_hash::current_hash()) {
+                // A box enters one triangle node (pointer 0), which is hit halfway along the ray.
+                let half = self.s.m.f32(0.5f32.to_bits());
+                let t = self.s.m.bin(c, Bin::Mul, ray.extent, half);
+                let t = self.as_int(t);
+                let zero = self.s.m.i32(0);
+                let hit = [t, self.s.m.i32(1.0f32.to_bits()), self.s.m.i32(0.25f32.to_bits()), self.s.m.i32(0.25f32.to_bits())];
+                for (k, h) in hit.into_iter().enumerate() {
+                    let child = if k == 0 { zero } else { none };
+                    let r = self.s.m.select(c, is_box, child, h);
+                    self.write(inst, Reg::V(dst + k as u8), r, guard);
+                }
+                return Ok(());
+            }
             for (k, miss) in bvh::MISS.into_iter().enumerate() {
                 let miss = self.s.m.i32(miss.to_bits());
                 let r = self.s.m.select(c, is_box, none, miss);

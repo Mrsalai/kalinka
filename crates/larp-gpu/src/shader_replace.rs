@@ -1954,6 +1954,8 @@ mod tests {
             tsrv_shift_dword: None,
             tuavs: Vec::new(),
             interface: None,
+            no_rt: None,
+            rays: false,
         }
     }
 
@@ -2196,6 +2198,8 @@ mod tests {
             tsrvs: Vec::new(),
             tsrv_shift_dword: None,
             tuavs,
+            no_rt: None,
+            rays: false,
         };
         let mut promoted_file = make_file("2dc364df5d3278b8.compute.dxil", vec![(128, 0, 0)], Vec::new());
         let plain_file = make_file("1111222233334444.compute.dxil", Vec::new(), Vec::new());

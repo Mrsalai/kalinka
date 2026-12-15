@@ -194,6 +194,34 @@ Measured on an **RTX 3070 8 GB** + **Ryzen 5 7600 (6C/12T)**, Xbox Series S pres
 
 In addition to Sprints 1–8 (which cut D3D12 command-list submissions from **152.5 to 78 lists/frame** and stripped >28,000 static DXIL instructions while keeping bit-exact unfused `SV_Position` invariance), `v0.3.0` adds Fat LTO + Prologue/City PGO (`x86-64-v3`), `RaytraceVBuffer` release-counter removal & `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` across 81 compute RT shaders, VRAM `LiveSlab` + `PREFER_FAST_TRACE` DXR acceleration, lock-free descriptor & region hot paths, 8 GB VRAM size-segregated heaps + `ownedslab` + `placeline`, split `sendprep` submissions, the complete **Gimzzy v3.0.0** audio-crackling and RAM/VRAM leak fix pack, and `larp-shader` exact mesh output counts & native f16/interp fixes. See the [changelog](CHANGELOG.md) for full details.
 
+### GTX 1660 SUPER 6 GB (DXR tier 1.0, no DLSS), 2560×1440 59 Hz monitor (2026-12-15)
+
+Best settings found, launched through `run-vodka.ps1`:
+
+| Setting | Value |
+|---|---|
+| `LARP_RESOLUTION` | `1920x1080` |
+| `LARP_UPSCALER_SCALE` | `0.667` (FSR Quality, 720p draw) |
+| `LARP_FRAME_RATE` | `25` (FSR frame generation 2× on) |
+| `LARP_ASYNC_COMPUTE` | `0` |
+| `VODKA_STREAM_BUDGET` | `0` |
+| `LARP_PHONE_GLOW` | `12` (phone screen only, ×4096; see below) |
+
+Results in gameplay (more than 1,000 draws a frame):
+
+| Output / draw | Cap | Average fps | Notes |
+|---|---|---|---|
+| **1080p / 720p** | **25** | **about 23–25** | Steady 40 ms between presents; the player called frame times "way better". Best overall. |
+| 1440p / 720p | none | 18.9 (13.5–26.8) | GPU 23.8 ms; 44% of samples under 18 fps |
+| 1440p / 835p | none | 16.7 (11.4–22.6) | GPU 32.9 ms; 79% under 18 fps; 5.57 GB of card memory against a 5.16 GB budget, so streamed textures thinned (blurry keypads) |
+| 1080p / 830p | 25 | 11–16 | First 90 s only; card memory full, so textures still thinned |
+
+Glow and the phone screen:
+- `LARP_GLOW=2` (×4, all glowing surfaces): fine. At ×8 hair glitters in direct sun.
+- The phone screen is too dim in daylight because its glow is not raised with the daylight exposure. `LARP_PHONE_GLOW=<n>` (1–16) raises the phone screen alone by 2^n. At ×16 it was still dark, at ×256 readable but dim, at ×1024 better; ×4096 (`12`) is "much better" in daylight. The colour cap is lowered with the boost so the brightest parts saturate instead of wrapping to black. Not yet checked at night, where it may be too bright.
+
+Still open on this card: hair shimmers in direct sun (ray-traced sun shadows), and the GPU occasionally stops responding (device removed; seen 4 times on 2026-12-15).
+
 ### Offline shader prewarming
 
 To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before launching (also integrated into the GUI launcher):

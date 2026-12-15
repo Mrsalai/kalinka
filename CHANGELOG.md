@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased - GTX 16 series (no DXR tier 1.1): sun shadows, glow and the phone screen
+
+Tested on a GTX 1660 SUPER 6 GB; best settings and measured frame rates are in the README
+("GTX 1660 SUPER 6 GB").
+
+### Phone screen in daylight (`LARP_PHONE_GLOW`)
+- **New `LARP_PHONE_GLOW=<n>` (1–16, off by default):** raises the in-game phone screen's glow alone
+  by 2^n. The screen was drawn but far too dim for daylight exposure. The phone's G-buffer program
+  (`909d7b7af414d9e0`) packs its glow as a shared-exponent colour. The patch raises that exponent's
+  bias (`v_lshl_add_u32 …, 4, 0x10000000`, once per branch) and lowers the colour's clamps (65000.0,
+  65408.0) by the same 2^n, so the brightest parts saturate instead of wrapping to black.
+  `12` (×4096) is readable in daylight. Only the phone's program gets a cache key of its own; no
+  other shader is rebuilt.
+- If the program's shape is not the one looked for, it is left as is, the log says so, and the
+  container is kept as `phone-909d.bin` next to the executable.
+
+### Emissive glow (`LARP_GLOW`)
+- **New `LARP_GLOW=<n>` (1–8, off by default):** raises the glow of every emissive surface by 2^n,
+  through the emissive exponent bias of the tiled lighting programs (`TL_PS_*EMISSIVE*`). `2` (×4)
+  is fine; `3` and above make hair glitter in direct sun. For the phone alone, use `LARP_PHONE_GLOW`.
+
+### Sun shadows without inline ray queries
+- **Shadow walks hit instead of miss:** on a host without inline ray queries, the title's
+  ray-traced sun-shadow traces (`RTShadowTrace32*`, the untiled HQ ones and the distant
+  `RTDistantShadowTrace*`) now count as a hit rather than a miss. They trace only the tiles the
+  shadow map leaves uncertain (shadow edges). A miss lit those tiles, so the edges crawled; a hit
+  keeps them shadowed.
+- **Sun-shadow tile list replacements ported from larp:** `eae3498e6553afa8` (counts each tile
+  class) and `b8f3f7979d6bbc50` (writes the tiles into the counted room) now match larp's,
+  including the `R32_UINT` tile list. `191ecaed66eea3b1` is vodka's own again. A new test
+  (`crates/larp-shader/tests/shadow_tile_count.rs`) checks that the three programs classify tiles
+  the same way.
+
+### Fixes
+- Test and struct fields brought up to date (`ambient`, `no_rt`, `rays`, settings `host`).
+
 ## 0.7.5 - 1-click Reflex 2 Frame Warp runtime installer
 
 **Upgrading from v0.7.2, v0.7.3, or v0.7.4?** Keep your existing shader cache. v0.7.5 preserves **100% of existing CPU VSH5 shader translations and cached PSO blobs** with **zero full shader rebuild**.
