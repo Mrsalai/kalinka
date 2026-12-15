@@ -609,8 +609,8 @@ pub(crate) struct Stage {
     /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
     pub(crate) fallback: bool,
     /// Whether it runs its translation with nothing promoted and no
-    /// replacement (`Shader::unpromoted_translated`): its pipeline's stages
-    /// passed the root signature's size with their promoted bindings.
+    /// replacement (`Shader::unpromoted_translated`) for the NVIDIA sun-tile
+    /// guard or a pipeline layout fallback.
     pub(crate) lean: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
@@ -908,6 +908,15 @@ pub(crate) struct HostPipeline {
     pub(crate) group_base: Option<(u32, u32)>,
 }
 
+/// The sun-tile depth pass and classifier can misclassify whole 16x16 tiles
+/// with promoted bindings on NVIDIA Ada. Select the unpromoted translation
+/// before building both the binding plan and the PSO. Shader hashes are
+/// stored as lowercase BLAKE3 prefixes by `shared_shader`.
+fn nvidia_lean_compute_guard(shaders: &[Arc<Shader>], host_nvidia: bool) -> bool {
+    const SUN_TILE_HASHES: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
+    host_nvidia && matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
+}
+
 /// Retry only an invalid layout that still has promotions to remove.
 /// A lean build cannot take this path again.
 fn retry_lean(can_reduce: bool, error: &windows::core::Error) -> bool {
@@ -930,12 +939,19 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        Self::build(shaders, g, quad, false, false)
+        let lean = nvidia_lean_compute_guard(shaders, larp_shader::emit::host_nvidia());
+        if lean {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::info!(?shaders, "v0.7.3 NVIDIA sun-tile guard active: using unpromoted bindings");
+            });
+        }
+        Self::build(shaders, g, quad, false, lean)
     }
 
     /// With `fallback`, replaced stages run their translation instead; with
     /// `lean`, every stage including a quad mask variant runs its translation with
-    /// nothing promoted (the root budget guard's rebuild, below).
+    /// nothing promoted.
     fn build(
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
@@ -2307,6 +2323,42 @@ fn root_signature(
 mod tests {
     use super::*;
 
+    fn guard_shader(stage: &'static str, hash: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            cull: false,
+            container: Vec::new(),
+            builder_spilled: OnceLock::new(),
+            compile_started: Default::default(),
+            translated: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            quad: OnceLock::new(),
+        })
+    }
+
+    #[test]
+    fn sun_tile_compute_guard_only_applies_on_nvidia() {
+        for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
+            let shaders = [guard_shader("compute", hash)];
+            assert!(nvidia_lean_compute_guard(&shaders, true));
+            assert!(!nvidia_lean_compute_guard(&shaders, false));
+        }
+    }
+
+    #[test]
+    fn sun_tile_compute_guard_excludes_other_pipelines() {
+        for nvidia in [false, true] {
+            let other = [guard_shader("compute", "2f03a2df10503cee")];
+            assert!(!nvidia_lean_compute_guard(&other, nvidia));
+            for stage in ["vertex", "pixel", "mesh"] {
+                for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
+                    assert!(!nvidia_lean_compute_guard(&[guard_shader(stage, hash)], nvidia));
+                }
+            }
+        }
+    }
+
     #[test]
     fn invalid_pso_can_retry_only_while_promotions_remain() {
         use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
@@ -2484,7 +2536,23 @@ mod tests {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
         ];
-        let flags = root_flags(false, true, true, false, true);
+        let mut flags = root_flags(false, true, true, false, true);
+        // The test executable uses the system serializer. Older Windows 10
+        // versions support mesh visibility but reject SM 6.6 heap indexing.
+        // Probe those two flags alone so an invalid mesh layout still fails.
+        let heap_flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+        let probe = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { Flags: heap_flags, ..Default::default() },
+            },
+        };
+        // SAFETY: the empty signature has no parameter or sampler pointers to follow.
+        if let Err(e) = unsafe { D3D12SerializeVersionedRootSignature(&probe, &mut None, None) } {
+            assert_eq!(e.code(), windows::Win32::Foundation::E_INVALIDARG);
+            flags &= !heap_flags;
+        }
         let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
             Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
