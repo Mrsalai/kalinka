@@ -212,20 +212,9 @@ impl<H> Heap<H> {
         self.empty_since = None;
     }
 
-    fn give_back(&mut self, mut at: u64, mut len: u64) {
+    fn give_back(&mut self, at: u64, len: u64) {
         self.free_bytes += len;
-        if let Some((&before, &n)) = self.free.range(..at).next_back()
-            && before + n == at
-        {
-            self.free.remove(&before);
-            at = before;
-            len += n;
-        }
-        if let Some(&n) = self.free.get(&(at + len)) {
-            self.free.remove(&(at + len));
-            len += n;
-        }
-        self.free.insert(at, len);
+        return_range(&mut self.free, at, len);
     }
 
     fn empty(&self) -> bool {
