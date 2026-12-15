@@ -866,22 +866,24 @@ mod tests {
         // Enabling the debug layer after another test created the shared
         // D3D12 host removes its device. Enable it in a fresh process.
         const CHILD: &str = "LARP_TEST_DETILE_GPU";
+        const TEST: &str = "detile_gpu::tests::gpu_matches_cpu_detile_byte_for_byte";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--ignored", "--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .args(["--ignored", "--exact", TEST, "--nocapture"])
                 .env(CHILD, "1")
                 .output()
                 .expect("start the isolated D3D12 detile test");
             let stdout = String::from_utf8_lossy(&output.stdout);
-            // A filter matching no tests also exits successfully.
             assert!(
-                output.status.success() && stdout.contains("1 passed;"),
+                output.status.success() && String::from_utf8_lossy(&output.stderr).lines().any(|line| line == CHILD),
                 "isolated detile test ({}):\n{stdout}{}",
                 output.status,
                 String::from_utf8_lossy(&output.stderr)
             );
             return;
         }
+        // A successful exit can also mean the exact filter matched no tests.
+        eprintln!("{CHILD}");
 
         // SAFETY: the device, queue, buffers and list live until the fence completes.
         unsafe {
