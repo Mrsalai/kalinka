@@ -13,8 +13,8 @@ use anyhow::{Result, bail};
 use larp_pe::ImageInfo;
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
-    VirtualAlloc, VirtualProtect,
+    MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualProtect, VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -160,32 +160,134 @@ pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
 
 /// `len` writable, zeroed bytes within `rel32` reach of `[base, base +
 /// size)`, leaked like [`near`]'s page.
+///
+/// Walks the virtual address space outward from `[base, base + size)` using
+/// `VirtualQuery`, so large occupied reservations (such as mimalloc arenas or
+/// heap regions when the image is mapped in lower user VA space) are skipped in
+/// a single query and the full ±2 GiB `rel32` window is searched closest-first.
 pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8> {
     const GRANULE: usize = 0x1_0000;
-    // The search spans 1 GiB each side, so every call site stays in reach.
-    if size >= 1 << 30 {
+    // Leave 1 MiB margin below 2 GiB (0x8000_0000) for instruction length / RIP+next.
+    const MAX_REL32: usize = 0x7FF0_0000;
+
+    let alloc_len = len.max(1);
+    let span = alloc_len.next_multiple_of(GRANULE);
+    if size.saturating_add(span) >= MAX_REL32 {
         bail!("image too large for a page of ours within rel32 reach");
     }
-    let above = (base + size).next_multiple_of(GRANULE);
-    for k in 0..(1usize << 14) {
-        for hint in [
-            base.checked_sub(len.next_multiple_of(GRANULE) + k * GRANULE),
-            Some(above + k * GRANULE),
-        ] {
-            let Some(hint) = hint else { continue };
-            // SAFETY: a fresh allocation at a free address, or null.
-            let p = unsafe {
-                VirtualAlloc(
-                    hint as *const c_void,
-                    len,
-                    MEM_COMMIT | MEM_RESERVE,
-                    PAGE_READWRITE,
-                )
+
+    let min_start = base
+        .saturating_add(size)
+        .saturating_sub(MAX_REL32)
+        .next_multiple_of(GRANULE)
+        .max(GRANULE);
+    let max_start = base.saturating_add(MAX_REL32).saturating_sub(span);
+
+    let mut lo = base
+        .checked_sub(span)
+        .map(|a| a & !(GRANULE - 1))
+        .filter(|&a| a >= min_start);
+    let mut hi = Some(base.saturating_add(size).next_multiple_of(GRANULE))
+        .filter(|&a| a <= max_start);
+
+    while lo.is_some() || hi.is_some() {
+        let dist_lo = lo.map_or(usize::MAX, |a| base.saturating_sub(a + span));
+        let dist_hi = hi.map_or(usize::MAX, |a| a.saturating_sub(base.saturating_add(size)));
+        if dist_lo <= dist_hi {
+            let cursor = lo.take().expect("lo is Some when dist_lo <= dist_hi");
+            let Some(mbi) = query_region(cursor) else {
+                continue;
             };
-            if !p.is_null() {
-                return Ok(p.cast());
+            let region_base = mbi.BaseAddress as usize;
+            let region_end = region_base.saturating_add(mbi.RegionSize);
+            if mbi.State == MEM_FREE {
+                if let Some(cand) = region_end
+                    .checked_sub(span)
+                    .map(|e| (e & !(GRANULE - 1)).min(cursor))
+                    .filter(|&c| c >= region_base && c >= min_start)
+                {
+                    if let Some(p) = try_alloc(cand, alloc_len) {
+                        return Ok(p);
+                    }
+                    lo = cand.checked_sub(GRANULE).filter(|&a| a >= min_start);
+                    continue;
+                }
             }
+            lo = region_base
+                .checked_sub(span)
+                .map(|a| a & !(GRANULE - 1))
+                .filter(|&a| a >= min_start);
+        } else {
+            let cursor = hi.take().expect("hi is Some when dist_hi < dist_lo");
+            let Some(mbi) = query_region(cursor) else {
+                continue;
+            };
+            let region_base = mbi.BaseAddress as usize;
+            let region_end = region_base.saturating_add(mbi.RegionSize);
+            if mbi.State == MEM_FREE {
+                let cand = cursor.next_multiple_of(GRANULE);
+                if cand <= max_start && cand.saturating_add(span) <= region_end {
+                    if let Some(p) = try_alloc(cand, alloc_len) {
+                        return Ok(p);
+                    }
+                    hi = cand.checked_add(GRANULE).filter(|&a| a <= max_start);
+                    continue;
+                }
+            }
+            let next = region_end
+                .max(cursor.saturating_add(GRANULE))
+                .next_multiple_of(GRANULE);
+            hi = (next > cursor && next <= max_start).then_some(next);
         }
     }
     bail!("no free page near the image")
+}
+
+fn query_region(addr: usize) -> Option<MEMORY_BASIC_INFORMATION> {
+    // SAFETY: zeroed MEMORY_BASIC_INFORMATION is valid; VirtualQuery fills it.
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let n = unsafe { VirtualQuery(addr as *const c_void, &mut mbi, std::mem::size_of_val(&mbi)) };
+    (n != 0).then_some(mbi)
+}
+
+fn try_alloc(hint: usize, len: usize) -> Option<*mut u8> {
+    // SAFETY: a fresh allocation at a free address, or null.
+    let p = unsafe {
+        VirtualAlloc(
+            hint as *const c_void,
+            len,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        )
+    };
+    (!p.is_null()).then(|| p.cast())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+
+    #[test]
+    fn near_block_finds_free_space_beyond_1_gib_when_surrounded() {
+        // Reserve a 2.5 GiB contiguous region and pick a target in its middle,
+        // leaving >1 GiB occupied on both sides (so the old ±1 GiB loop would fail),
+        // while staying well inside ±2 GiB rel32 reach.
+        const RESERVE: usize = 0xA000_0000; // 2.5 GiB
+        // SAFETY: reserving a test VA span with no commit cost.
+        let slab = unsafe { VirtualAlloc(std::ptr::null(), RESERVE, MEM_RESERVE, PAGE_READWRITE) };
+        if slab.is_null() {
+            return;
+        }
+        let target = slab as usize + RESERVE / 2; // 1.25 GiB from each edge
+        let found = near_block(target, 0, 4096);
+        // SAFETY: releasing the test reservation.
+        unsafe { VirtualFree(slab, 0, MEM_RELEASE) };
+        let ptr = found.expect("near_block should find a free page within ±2 GiB");
+        let dist = (ptr as usize).abs_diff(target);
+        assert!(dist > (1usize << 30), "expected allocation beyond 1 GiB, got {dist:#x}");
+        assert!(dist < 0x8000_0000, "allocation {dist:#x} exceeded rel32 reach");
+        // SAFETY: releasing the test allocation.
+        unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) };
+    }
 }
