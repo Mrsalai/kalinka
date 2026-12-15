@@ -214,9 +214,8 @@ impl Diagnostics {
                 stamp.ends_with('z') && stamp.starts_with(|c: char| c.is_ascii_digit())
             })
             .map_or(trimmed, |(_, rest)| rest.trim_start());
-        // #1990: a Play fast-fail may have only a compiler diagnostic on stderr.
-        self.terminal_compiler_error =
-            kind == Kind::Play && trace == "internal compiler error, abnormal program termination";
+        // The compiler can abort without writing a crash record.
+        self.terminal_compiler_error = trace == "internal compiler error, abnormal program termination";
         if self.fault.is_empty() {
             self.observe_storage(trace);
         }
