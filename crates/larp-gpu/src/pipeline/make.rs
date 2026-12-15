@@ -2712,7 +2712,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
 }
 
 /// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 â€” 2 on 6C/12T),
+/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
 /// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
@@ -2899,7 +2899,7 @@ pub(crate) fn left_out_on_amd(hash: &str) -> bool {
 }
 
 /// The most pipeline workers a PC's physical memory lets compile concurrently
-/// (~400â€“600 MB driver working set each; 32 GiB capped at 8 so PCs with
+/// (~400–600 MB driver working set each; 32 GiB capped at 8 so PCs with
 /// background apps open do not exhaust physical RAM and thrash the pagefile, #239).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
@@ -3561,7 +3561,7 @@ mod tests {
         for id in [0x744C, 0x747E, 0x73F0, 0x7480, 0x7483, 0x7499, 0x749F] {
             assert!(glass_safe_device(id), "{id:#06x}");
         }
-        // Navi 21â€“24 were previously enabled. The compiler can hang during preparation.
+        // Navi 21–24 were previously enabled. The compiler can hang during preparation.
         for id in [0x73A5, 0x73AF, 0x73BF, 0x73DF, 0x73EF, 0x73FF, 0x7424, 0x743F] {
             let policy = GlassPolicy::default();
             policy.device.store(id, Ordering::Relaxed);
