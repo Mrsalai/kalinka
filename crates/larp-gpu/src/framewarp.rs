@@ -653,9 +653,13 @@ impl AxisCalibrator {
         self.measure(delta, angle);
     }
 
+    /// How far the scale is trusted, 0 to 1.
+    fn weight(&self) -> f64 {
+        if self.known { self.eased } else { 0.0 }
+    }
+
     fn weighted_scale(&self) -> f64 {
-        if !self.known { return 0.0; }
-        self.per_unit * self.eased
+        self.per_unit * self.weight()
     }
 
     /// Updates calibration from one observed frame transition (`delta` input units
@@ -856,7 +860,7 @@ impl PoseTracker {
         }
     }
 
-    /// The mouse's turn rate (radians/s) from its last reports up to `cutoff`:
+    /// The mouse's speed (counts/s) from its last reports up to `cutoff`:
     /// over as many as make 16 counts and at least 8 ms, back to 150 ms, so a
     /// slow pan (a count every few milliseconds) reads as evenly as a fast one.
     /// `None` once the reports have stopped (adapted from tomk134/vodka-fw Build 21).
@@ -894,10 +898,7 @@ impl PoseTracker {
             return None;
         }
         let seconds = span.max(cutoff.saturating_sub(first.ts_ns).saturating_sub(2_000_000)) as f64 * 1e-9;
-        Some([
-            self.mouse_yaw.weighted_scale() * counts[0] / seconds,
-            self.mouse_pitch.weighted_scale() * counts[1] / seconds,
-        ])
+        Some(counts.map(|n| n / seconds))
     }
 
     /// The stick's turn rate (radians/s): the title camera's own last measured
@@ -1061,11 +1062,18 @@ impl PoseTracker {
                 // Many counts are the turn itself. A few are one count more or
                 // less from frame to frame, a large part of a slow pan's step:
                 // there the turn is the mouse's rate over the even time.
-                let rate = self.mouse_rate(now.saturating_sub(delay)).unwrap_or([0.0; 2]);
+                let moving = self.mouse_rate(now.saturating_sub(delay)).unwrap_or([0.0; 2]);
                 let exact = ((remaining[0].hypot(remaining[1]) - 2.0) / 6.0).clamp(0.0, 1.0);
                 let scale = [self.mouse_yaw.weighted_scale(), self.mouse_pitch.weighted_scale()];
+                // A slow pan has too few counts a frame to learn or keep the mouse's scale
+                // from, and its weight falls. The camera's own rate stands in for the weight
+                // that is missing, while the mouse still moves the way it did for this frame:
+                // else the turn falls to nothing on every frame without a newer view.
+                let missing = [1.0 - self.mouse_yaw.weight(), 1.0 - self.mouse_pitch.weight()];
                 let turn: [f64; 2] = std::array::from_fn(|i| {
-                    exact * scale[i] * remaining[i] * even + (1.0 - exact) * rate[i] * reach
+                    let seen = if moving[i] != 0.0 && moving[i] * mouse[i] >= 0.0 { self.cam_rate[i] } else { 0.0 };
+                    exact * scale[i] * remaining[i] * even
+                        + ((1.0 - exact) * scale[i] * moving[i] + missing[i] * seen) * reach
                 });
                 let part = if reach > 0.0 { slow_fade(turn[0].hypot(turn[1]) / reach) } else { 1.0 };
                 turn.map(|t| t * part)

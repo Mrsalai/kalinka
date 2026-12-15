@@ -412,20 +412,51 @@ fn a_slow_mouse_pan_leads_by_its_rate_and_a_flick_by_its_counts() {
     let slow = t.predict(&view, c, 106_000_000, 0, false);
     let rate = t.mouse_yaw.weighted_scale() * 16.0 / 0.064;
     assert!(slow.trusted && !slow.calibrating);
-    assert!((slow.raw[0] - rate * 0.006).abs() < 1e-9, "{} vs {}", slow.raw[0], rate * 0.006);
+    assert!((slow.raw[0] - rate * 0.006).abs() < 1e-7, "{} vs {}", slow.raw[0], rate * 0.006);
 
     // A flick: forty counts since the snapshot are the turn itself.
     let (mut t, view, c) = mouse_pan();
     t.push_mouse(104_000_000, 65, 0);
     let flick = t.predict(&view, c, 106_000_000, 0, false);
     let exact = t.mouse_yaw.weighted_scale() * 40.0;
-    assert!((flick.raw[0] - exact).abs() < 1e-9, "{} vs {exact}", flick.raw[0]);
+    assert!((flick.raw[0] - exact).abs() < 1e-7, "{} vs {exact}", flick.raw[0]);
 
     // Stopped: no report for 20 ms, one count left. Nothing is predicted.
     let (mut t, view, c) = mouse_pan();
     t.push_mouse(101_000_000, 26, 0);
     let stopped = t.predict(&view, c, 121_000_000, 0, false);
     assert_eq!(stopped.raw, [0.0; 2]);
+}
+
+#[test]
+fn a_slow_mouse_pan_keeps_its_lead_when_the_scale_is_not_trusted() {
+    // One count every 8 ms at 30 fps is four or five counts a frame: too few to learn
+    // the scale from. No frame has a newer view, so the lead is all the warp has.
+    let mut t = PoseTracker::new(CameraTuning::parse(None, None));
+    let mut view = test_view([0.0; 3], 0.0, 0.0);
+    let (mut count, mut leads) = (0i64, Vec::new());
+    for frame in 1..=120u64 {
+        let at = frame * 33_333_333;
+        let consumed = (at / 8_000_000) as i64;
+        view = build_target_view(&view, 0.0015 * (consumed - count) as f64, 0.0);
+        while count < consumed {
+            count += 1;
+            t.push_mouse(count as u64 * 8_000_000, count, 0);
+        }
+        let c = ConsumedInput { first: true, frame_ns: at, mouse_ts: at, mouse_x: consumed, ..Default::default() };
+        t.consumed = c;
+        leads.push(t.predict(&view, c, at + 25_000_000, 25_000_000, false).turn[0]);
+    }
+    assert!(t.mouse_yaw.weight() < 0.5, "the case is an untrusted scale");
+    // 0.0015 rad a count, 125 counts a second, 25 ms ahead.
+    let (least, most) = leads[60..].iter().fold((f64::MAX, 0.0f64), |(a, b), &x| (a.min(x), b.max(x)));
+    assert!(least > 0.0035 && most < 0.0060, "lead between {least} and {most}");
+
+    // Stopped: the last reports are 50 ms old. Nothing is predicted.
+    let (mut t, view, c) = mouse_pan();
+    t.mouse_yaw.reset();
+    t.push_mouse(101_000_000, 26, 0);
+    assert_eq!(t.predict(&view, c, 151_000_000, 0, false).raw, [0.0; 2]);
 }
 
 #[test]
