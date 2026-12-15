@@ -824,10 +824,13 @@ fn parse_bind_trace_us(raw: Option<&str>) -> u64 {
 }
 
 impl BindTrace {
-    fn new(blob: String) -> Option<Box<Self>> {
+    fn threshold_us() -> u64 {
         static US: OnceLock<u64> = OnceLock::new();
-        let us = *US.get_or_init(|| parse_bind_trace_us(std::env::var("LARP_PSO_BIND_TRACE_US").ok().as_deref()));
-        Self::with_threshold(blob, us)
+        *US.get_or_init(|| parse_bind_trace_us(std::env::var("LARP_PSO_BIND_TRACE_US").ok().as_deref()))
+    }
+
+    fn new(blob: String) -> Option<Box<Self>> {
+        Self::with_threshold(blob, Self::threshold_us())
     }
 
     fn with_threshold(blob: String, threshold_us: u64) -> Option<Box<Self>> {
@@ -1766,46 +1769,50 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage or zero-GS rectangle expansion
         // has a name of its own on disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name(
+        let digest = |gs: Option<&Vec<u8>>| match gs {
+            Some(gs) => super::blobs::digest(
                 "graphics rectangles",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1)), &gs[..]],
                 &state,
             ),
-            None if zero_gs_rect => super::blobs::name(
+            None if zero_gs_rect => super::blobs::digest(
                 "graphics rectangles zero-gs",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
             ),
-            None => super::blobs::name(
+            None => super::blobs::digest(
                 "graphics",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
             ),
         };
-        let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
+        let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str, hash| {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
-            super::blobs::pipeline(
-                name,
-                "graphics",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |attempt| unsafe {
-                    let desc = with_cached(desc, attempt.cached, |d, c| d.CachedPSO = c);
-                    attempt.create(PipelineDesc::Graphics(&host.device, &desc))
-                },
-            )
+            // SAFETY: the description and optional cached blob outlive the call.
+            let create = |attempt: super::blobs::Attempt<'_>| unsafe {
+                let desc = with_cached(desc, attempt.cached, |d, c| d.CachedPSO = c);
+                attempt.create(PipelineDesc::Graphics(&host.device, &desc))
+            };
+            if desc.NumRenderTargets == 0 && !quad && g.topology.0 != RECTANGLES
+                && g.rasterizer.DepthBiasClamp.is_finite() && g.rasterizer.SlopeScaledDepthBias.is_finite()
+                && BindTrace::threshold_us() == 0 && !crate::cardzones::draws_by_pipeline()
+            {
+                super::blobs::shadow_pipeline(name, (root.as_raw() as usize, hash), create)
+            } else {
+                super::blobs::pipeline(name, "graphics", create)
+            }
         };
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-        let mut blob = name(rect_gs.as_ref());
-        let mut made = make(&desc, &blob);
+        let hash = digest(rect_gs.as_ref());
+        let mut blob = hash.to_hex()[..32].to_owned();
+        let mut made = make(&desc, &blob, hash);
         if made.is_err() && super::blobs::passed_over() {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             return None;
@@ -1816,8 +1823,9 @@ impl HostPipeline {
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            blob = name(None);
-            made = make(&desc, &blob);
+            let hash = digest(None);
+            blob = hash.to_hex()[..32].to_owned();
+            made = make(&desc, &blob, hash);
         }
         let pso = match made {
             Ok(pso) => pso,

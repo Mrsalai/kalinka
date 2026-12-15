@@ -311,12 +311,16 @@ fn describe_calls(calls: &[DriverCall], omitted: usize) -> String {
 /// A pipeline's name on disk: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
+    digest(kind, root, code, state).to_hex()[..32].to_owned()
+}
+
+pub(super) fn digest(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> blake3::Hash {
     let mut h = blake3::Hasher::new();
     for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
-    h.finalize().to_hex()[..32].to_owned()
+    h.finalize()
 }
 
 /// The entry's file for the pipeline named `name` ([`name`], 32 hex
@@ -717,6 +721,75 @@ impl Attempt<'_> {
     }
 }
 
+// The root is interned per device and kept alive by ROOT_CACHE. Keep the
+// full descriptor digest here, independently of the shorter filename.
+type ShadowKey = (usize, blake3::Hash);
+type ShadowSlot<T> = Arc<Mutex<Option<T>>>;
+
+#[derive(Default)]
+struct Shadows<T>(Mutex<HashMap<ShadowKey, ShadowSlot<T>>>);
+
+impl<T: Clone> Shadows<T> {
+    fn get<E>(
+        &self,
+        key: ShadowKey,
+        active: impl FnOnce() -> bool,
+        create: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(T, bool), E> {
+        let slot = {
+            let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            // Recheck under the lock so no insertion can outlive finish_shadows.
+            if !active() {
+                drop(slots);
+                return create().map(|pso| (pso, false));
+            }
+            slots.entry(key).or_default().clone()
+        };
+        // Only peers with the same root and descriptor wait on a driver call.
+        let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pso) = held.as_ref() {
+            return Ok((pso.clone(), true));
+        }
+        let pso = create()?;
+        *held = Some(pso.clone());
+        Ok((pso, false))
+    }
+
+    fn clear(&self) {
+        let old = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(old);
+    }
+}
+
+static SHADOWS: OnceLock<Shadows<ID3D12PipelineState>> = OnceLock::new();
+pub(super) static SHADOW_REUSED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn finish_shadows() {
+    if let Some(shadows) = SHADOWS.get() {
+        shadows.clear();
+    }
+}
+
+pub(super) fn shadow_pipeline(
+    name: &str,
+    key: ShadowKey,
+    create: impl Fn(Attempt<'_>) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    if !super::make::startup_active() || !WAITS_FOR_ROOM.get() || WARMING.get().0
+        || crate::pix::capturing() || crate::host::names_on()
+    {
+        return pipeline(name, "graphics", create);
+    }
+    // Every logical pipeline needs its own manifest record, including hits.
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+    let (pso, reused) = SHADOWS.get_or_init(|| Shadows(Mutex::new(HashMap::new())))
+        .get(key, super::make::startup_active, || create_pipeline(name, "graphics", create))?;
+    if reused {
+        SHADOW_REUSED.fetch_add(1, Relaxed);
+    }
+    Ok(pso)
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by a fresh attempt,
 /// its blob then queued for the writer. Returned once made; queuing waits
@@ -730,6 +803,14 @@ pub(super) fn pipeline(
     if pass_over_if_on_disk(kind, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
+    create_pipeline(name, kind, create)
+}
+
+fn create_pipeline(
+    name: &str,
+    kind: &str,
+    create: impl Fn(Attempt<'_>) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
@@ -1292,6 +1373,7 @@ fn say(at: &str) {
     tracing::debug!(
         at,
         loaded_with_blob = loaded,
+        shadow_reused = SHADOW_REUSED.load(Relaxed),
         made_without = made,
         no_entry = COUNTS.absent.load(Relaxed),
         damaged = COUNTS.damaged.load(Relaxed),
