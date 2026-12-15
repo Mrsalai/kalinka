@@ -293,10 +293,14 @@ const SLOT_QUICK_THROW: usize = 5;
 const SLOT_SWITCH_SHOULDER: usize = 6;
 const SLOT_DIVE: usize = 7;
 const SLOT_VEHICLE_AIM: usize = 8;
-const SLOT_COUNT: usize = 9;
+const SLOT_MELEE_ATTACK: usize = 9;
+const SLOT_MELEE_BLOCK: usize = 10;
+const SLOT_COUNT: usize = 11;
 
 /// Existing-mapping actions to patch: `(control_hash, slot, label)`.
-const PATCH_TARGETS: [(u32, usize, &str); 9] = [
+const PATCH_TARGETS: [(u32, usize, &str); 11] = [
+    (joaat("INPUT_MELEE_ATTACK_LIGHT"), SLOT_MELEE_ATTACK, "INPUT_MELEE_ATTACK_LIGHT"),
+    (joaat("INPUT_MELEE_BLOCK"), SLOT_MELEE_BLOCK, "INPUT_MELEE_BLOCK"),
     (HASH_HUD_QUICK_SELECT_NEXT_ITEM, SLOT_WHEEL_NEXT_HUD, "INPUT_HUD_QUICK_SELECT_NEXT_ITEM"),
     (HASH_HUD_QUICK_SELECT_PREV_ITEM, SLOT_WHEEL_PREV_HUD, "INPUT_HUD_QUICK_SELECT_PREV_ITEM"),
     (HASH_VEH_HEADLIGHT_NEXT, SLOT_HEADLIGHTS, "INPUT_VEH_HEADLIGHT_NEXT"),
@@ -1813,6 +1817,14 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
         } else {
             vk_down(cfg.vehicle_aim)
         };
+    // The title only reads its melee controls in melee, so the mouse keeps
+    // shooting and aiming with a weapon out.
+    let melee_allowed = in_world
+        && !vehicle_seated
+        && crate::vehicle::seat() == Seat::None
+        && !unlocked
+        && !radial
+        && right_stick_context(crate::vehicle::seat) != StickContext::Minigame;
     let desired: [bool; SLOT_COUNT] = [
         wheel_dir == Some(WheelDir::Down) && !radial, // SLOT_WHEEL_NEXT_FOOT
         wheel_dir == Some(WheelDir::Up) && !radial,   // SLOT_WHEEL_PREV_FOOT
@@ -1823,6 +1835,8 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
         in_world && vk_down(cfg.switch_shoulder),     // SLOT_SWITCH_SHOULDER
         in_world && vk_down(cfg.dive),                // SLOT_DIVE
         vehicle_aim,                                 // SLOT_VEHICLE_AIM
+        melee_allowed && vk_down(cfg.melee_attack),   // SLOT_MELEE_ATTACK
+        melee_allowed && vk_down(cfg.melee_block),    // SLOT_MELEE_BLOCK
     ];
 
     // SAFETY: verified `KBM_SET_SOURCE` prologue and `KBM_DEVICE` address.
@@ -2048,6 +2062,16 @@ mod tests {
         assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0xbba2_a415)); // van slim jim break-in, Y
         // Case-insensitive parity.
         assert_eq!(joaat("input_next_weapon"), joaat("INPUT_NEXT_WEAPON"));
+    }
+
+    #[test]
+    fn mouse_melee_patches_the_titles_light_attack_and_block() {
+        assert_eq!(slot_for_hash(joaat("INPUT_MELEE_ATTACK_LIGHT")), Some(SLOT_MELEE_ATTACK));
+        assert_eq!(slot_for_hash(joaat("INPUT_MELEE_BLOCK")), Some(SLOT_MELEE_BLOCK));
+        assert_eq!(slot_for_hash(joaat("INPUT_MELEE_GRAPPLE")), None);
+        let cfg = mnk::NativeActionSettings::default();
+        assert_eq!((cfg.melee_attack, cfg.melee_block), (1, 2));
+        assert!(button_src(SLOT_COUNT - 1) < 0x1040);
     }
 
     #[test]
