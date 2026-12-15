@@ -1600,10 +1600,19 @@ fn cut_pair(a: (&str, &str), b: (&str, &str)) -> bool {
 fn cut_limit<'a>(
     mut stages: impl Iterator<Item = (&'a str, &'a str)>,
     zero_targets: impl Fn() -> bool,
+    key_matches: impl Fn(&str) -> bool,
 ) -> usize {
     match (stages.next(), stages.next(), stages.next()) {
         (Some(("mesh", "308fb94acd6bff45")), None, None) if zero_targets() => CUT_LIMIT,
         (Some(("mesh", "87558b78c7580ac2")), None, None) if zero_targets() => CUT_LIMIT - CUT_RESERVED,
+        // First-use stalls in street traffic. Match the full state only
+        // after checking the stages, so sibling states do not consume slots.
+        (Some(("mesh", "75ca820c7d95b359")), None, None)
+            if zero_targets() && key_matches("5f946e0e609d4add9440d3e58f2858b5") => CUT_LIMIT - CUT_RESERVED,
+        (Some(("mesh", "8a621a22094767f3")), Some(("pixel", "db07933e964ee6d6")), None)
+            if key_matches("0ff34c464f85f7b0f03adf107ec6ea14") => CUT_LIMIT - CUT_RESERVED,
+        (Some(("mesh", "2f1ee626aa9309a9")), Some(("pixel", "accdc6ffa5130fa5")), None)
+            if key_matches("028ab13d1892c083495ceeac5aacdca6") => CUT_LIMIT - CUT_RESERVED,
         (Some(a), Some(b), None) if cut_pair(a, b) => CUT_LIMIT - CUT_RESERVED,
         _ => 0,
     }
@@ -1691,6 +1700,7 @@ fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &C
         cut_limit(
             p.shaders.iter().map(|s| (s.stage, s.hash.as_str())),
             || p.graphics.as_ref().is_none_or(|g| g.targets.NumRenderTargets == 0),
+            |expected| p.key() == expected,
         )
     } else {
         0
@@ -1796,6 +1806,7 @@ fn select_lazy(
         if predict_cuts && cuts.admit(cut_limit(
             record.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())),
             || record.graphics().is_none_or(|g| g.targets.NumRenderTargets == 0),
+            |expected| record.key() == expected,
         )) {
             return true;
         }
@@ -3947,6 +3958,24 @@ mod tests {
     }
 
     #[test]
+    fn first_use_predictions_require_exact_state() {
+        let third = [("mesh", "2f1ee626aa9309a9"), ("pixel", "accdc6ffa5130fa5")];
+        let third_key = |key: &str| key == "028ab13d1892c083495ceeac5aacdca6";
+        assert_eq!(cut_limit(third.into_iter(), || false, third_key), CUT_LIMIT - CUT_RESERVED);
+        assert_eq!(cut_limit(third.into_iter(), || false, |_| false), 0);
+        let mesh = ("mesh", "75ca820c7d95b359");
+        let pair = [("mesh", "8a621a22094767f3"), ("pixel", "db07933e964ee6d6")];
+        let single = |key: &str| key == "5f946e0e609d4add9440d3e58f2858b5";
+        let material = |key: &str| key == "0ff34c464f85f7b0f03adf107ec6ea14";
+        assert_eq!(cut_limit([mesh].into_iter(), || true, single), CUT_LIMIT - CUT_RESERVED);
+        assert_eq!(cut_limit([mesh].into_iter(), || false, single), 0);
+        assert_eq!(cut_limit([mesh].into_iter(), || true, material), 0);
+        assert_eq!(cut_limit(pair.into_iter(), || false, material), CUT_LIMIT - CUT_RESERVED);
+        assert_eq!(cut_limit(pair.into_iter(), || false, single), 0);
+        assert_eq!(cut_limit([mesh, pair[1]].into_iter(), || true, |_| panic!()), 0);
+    }
+
+    #[test]
     fn early_protected_records_leave_the_shared_slots_available() {
         use super::super::created::{Record, replay_record};
         let record = |hash| {
@@ -3973,9 +4002,9 @@ mod tests {
         let other = ("mesh", "87558b78c7580ac2");
         let vertex = ("vertex", "0260409b066ffdbe");
         let pixel = ("pixel", "cf9264a021fd83a4");
-        let matches = |stages: &[(&str, &str)]| cut_limit(stages.iter().copied(), || true) > 0;
+        let matches = |stages: &[(&str, &str)]| cut_limit(stages.iter().copied(), || true, |_| false) > 0;
         assert!(matches(&[mesh]) && matches(&[other]));
-        assert_eq!(cut_limit([mesh].into_iter(), || false), 0);
+        assert_eq!(cut_limit([mesh].into_iter(), || false, |_| false), 0);
         assert!(!matches(&[("vertex", mesh.1)]));
         assert!(!matches(&[mesh, pixel]));
         assert!(matches(&[vertex, pixel]) && matches(&[pixel, vertex]));
