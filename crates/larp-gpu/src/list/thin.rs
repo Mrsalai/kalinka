@@ -3642,7 +3642,7 @@ mod upload_tests {
                     barrier.wait();
                     for _ in 0..64 {
                         let lists = super::submitted(&[title as This, title as This]);
-                        assert_eq!(lists, [addr as This; 2]);
+                        assert_eq!(lists.as_slice(), &[addr as This; 2]);
                         assert_eq!(super::submitted_as(title as This), addr as This);
                         if worker < 2 {
                             tables_done(&lists);
