@@ -158,15 +158,6 @@ fn pipeline_keys() {
         ],
         "3f88bd2a41c58cf2603f4537b4f6b412052103f0639891dc9adc1b25206f0fc0",
     );
-    // The local counted-dispatch cache is runtime bookkeeping, not part of
-    // the PSO root or blob inputs. Exclude only its known empty initializers
-    // from this broad upstream source snapshot; retain every serialized input.
-    let initializer = "split_signature: std::sync::OnceLock::new(),";
-    assert_eq!(HOST.matches(initializer).count(), 3);
-    let host = HOST.lines()
-        .filter(|line| line.trim() != initializer)
-        .collect::<Vec<_>>()
-        .join("\n");
     // Stage selection, shared SRVs and descriptor flags affect the serialized
     // root even before the first root parameter is pushed. Start at fn build(
     // because HostPipeline::new intentionally routes only the two NVIDIA
@@ -175,10 +166,10 @@ fn pipeline_keys() {
     pin(
         "root signature and blob inputs",
         [
-            section(&host, "const RECTANGLES:", "pub(crate) struct Stage"),
-            section(&host, "pub(crate) fn table_srv_range_flags(", "\n}"),
-            section(&host, "fn build(", "let make = |desc:"),
-            section(&host, "fn code_bytes", "\n#[cfg(test)]"),
+            section(HOST, "const RECTANGLES:", "pub(crate) struct Stage"),
+            section(HOST, "pub(crate) fn table_srv_range_flags(", "\n}"),
+            section(HOST, "fn build(", "let make = |desc:"),
+            section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
         "2db24ab6b9c578f2bef43044a744bf9f8885f3d6af634f52947f96402f68a82c",
     );
