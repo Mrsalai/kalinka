@@ -395,8 +395,6 @@ pub(crate) struct NativeActionSettings {
     pub switch_shoulder: u8,
     pub dive: u8,
     pub vehicle_aim: u8,
-    pub melee_attack: u8,
-    pub melee_block: u8,
 }
 
 impl Default for NativeActionSettings {
@@ -411,8 +409,6 @@ impl Default for NativeActionSettings {
             switch_shoulder: b'X',
             dive: 0x11, // Ctrl
             vehicle_aim: 2, // Mouse2
-            melee_attack: 1, // Mouse1
-            melee_block: 2,  // Mouse2
         }
     }
 }
