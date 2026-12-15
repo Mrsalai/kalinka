@@ -14,11 +14,13 @@ const GYRO_MIN_SAMPLE: Duration = Duration::from_micros(3_500);
 const GYRO_MAX_GAP: Duration = Duration::from_millis(35);
 const TRACKPAD_MAX_STEP: f32 = 0.25;
 const DIRECTION_HYSTERESIS: f32 = 0.08;
+// Triton 0x82 command gains are limited to -23..=24 dB. These defaults
+// follow the observed Steam profile: -3 dB for ticks and -14 dB for clicks.
 const HAPTIC_COMMAND_TICK: u8 = 0x01;
 const HAPTIC_COMMAND_CLICK: u8 = 0x02;
-const HAPTIC_CLICK_GAIN_DB: i8 = -24;
-const HAPTIC_RELEASE_GAIN_DB: i8 = -30;
-const HAPTIC_SUBTLE_GAIN_DB: i8 = -36;
+const HAPTIC_CLICK_GAIN_DB: i8 = -14;
+const HAPTIC_RELEASE_GAIN_DB: i8 = -14;
+const HAPTIC_SUBTLE_GAIN_DB: i8 = -3;
 const SLIDE_HAPTIC_DISTANCE: f32 = 0.006;
 const SLIDE_HAPTIC_INTERVAL_TICKS: u64 = 80;
 
@@ -662,6 +664,13 @@ mod tests {
         assert_eq!(moved.mouse_delta[0], 140);
         let lifted = processor.update(Input::default(), PadState::default(), s);
         assert_eq!(lifted.mouse_delta, [0, 0]);
+    }
+
+    #[test]
+    fn generated_haptic_gains_fit_triton_command_range() {
+        for gain in [HAPTIC_CLICK_GAIN_DB, HAPTIC_RELEASE_GAIN_DB, HAPTIC_SUBTLE_GAIN_DB] {
+            assert!((-23i8..=24).contains(&gain), "out-of-range haptic gain: {gain} dB");
+        }
     }
 
     #[test]
