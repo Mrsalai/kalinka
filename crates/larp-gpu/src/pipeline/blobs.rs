@@ -773,18 +773,19 @@ pub(super) fn finish_shadows() {
 pub(super) fn shadow_pipeline(
     name: &str,
     key: ShadowKey,
-    create: impl Fn(Attempt<'_>) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     if !super::make::startup_active() || !WAITS_FOR_ROOM.get() || WARMING.get().0
         || crate::pix::capturing() || crate::host::names_on()
     {
-        return pipeline(name, "graphics", create);
+        return create();
     }
-    // Every logical pipeline needs its own manifest record, including hits.
-    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     let (pso, reused) = SHADOWS.get_or_init(|| Shadows(Mutex::new(HashMap::new())))
-        .get(key, super::make::startup_active, || create_pipeline(name, "graphics", create))?;
+        .get(key, super::make::startup_active, create)?;
     if reused {
+        // A hit bypasses pass_over_if_on_disk. Record the same name for this
+        // logical pipeline's manifest entry. Warming never enters this path.
+        LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
         SHADOW_REUSED.fetch_add(1, Relaxed);
     }
     Ok(pso)
@@ -803,14 +804,6 @@ pub(super) fn pipeline(
     if pass_over_if_on_disk(kind, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
-    create_pipeline(name, kind, create)
-}
-
-fn create_pipeline(
-    name: &str,
-    kind: &str,
-    create: impl Fn(Attempt<'_>) -> windows::core::Result<ID3D12PipelineState>,
-) -> windows::core::Result<ID3D12PipelineState> {
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {

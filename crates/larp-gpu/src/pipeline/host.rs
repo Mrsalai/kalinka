@@ -1676,7 +1676,7 @@ impl HostPipeline {
         };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name(
+            let hash = super::blobs::digest(
                 "mesh triangles",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
@@ -1685,7 +1685,19 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let name = hash.to_hex()[..32].to_owned();
+            let create = || mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name);
+            // Only the immutable native state can be shared. Retain the stages,
+            // bindings and title-side identity of every pipeline below.
+            let made = if g.targets.NumRenderTargets == 0 && !quad
+                && g.rasterizer.DepthBiasClamp.is_finite() && g.rasterizer.SlopeScaledDepthBias.is_finite()
+                && BindTrace::threshold_us() == 0 && !crate::cardzones::draws_by_pipeline()
+            {
+                super::blobs::shadow_pipeline(&name, (root.as_raw() as usize, hash), create)
+            } else {
+                create()
+            };
+            let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => return rejected("mesh", e),
             };
@@ -1769,50 +1781,46 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage or zero-GS rectangle expansion
         // has a name of its own on disk; the others keep theirs.
-        let digest = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::digest(
+        let name = |gs: Option<&Vec<u8>>| match gs {
+            Some(gs) => super::blobs::name(
                 "graphics rectangles",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1)), &gs[..]],
                 &state,
             ),
-            None if zero_gs_rect => super::blobs::digest(
+            None if zero_gs_rect => super::blobs::name(
                 "graphics rectangles zero-gs",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
             ),
-            None => super::blobs::digest(
+            None => super::blobs::name(
                 "graphics",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
             ),
         };
-        let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str, hash| {
+        let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
-            // SAFETY: the description and optional cached blob outlive the call.
-            let create = |attempt: super::blobs::Attempt<'_>| unsafe {
-                let desc = with_cached(desc, attempt.cached, |d, c| d.CachedPSO = c);
-                attempt.create(PipelineDesc::Graphics(&host.device, &desc))
-            };
-            if desc.NumRenderTargets == 0 && !quad && g.topology.0 != RECTANGLES
-                && g.rasterizer.DepthBiasClamp.is_finite() && g.rasterizer.SlopeScaledDepthBias.is_finite()
-                && BindTrace::threshold_us() == 0 && !crate::cardzones::draws_by_pipeline()
-            {
-                super::blobs::shadow_pipeline(name, (root.as_raw() as usize, hash), create)
-            } else {
-                super::blobs::pipeline(name, "graphics", create)
-            }
+            super::blobs::pipeline(
+                name,
+                "graphics",
+                // SAFETY: the description points at live data; the cached
+                // blob outlives the call.
+                |attempt| unsafe {
+                    let desc = with_cached(desc, attempt.cached, |d, c| d.CachedPSO = c);
+                    attempt.create(PipelineDesc::Graphics(&host.device, &desc))
+                },
+            )
         };
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-        let hash = digest(rect_gs.as_ref());
-        let mut blob = hash.to_hex()[..32].to_owned();
-        let mut made = make(&desc, &blob, hash);
+        let mut blob = name(rect_gs.as_ref());
+        let mut made = make(&desc, &blob);
         if made.is_err() && super::blobs::passed_over() {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             return None;
@@ -1823,9 +1831,8 @@ impl HostPipeline {
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            let hash = digest(None);
-            blob = hash.to_hex()[..32].to_owned();
-            made = make(&desc, &blob, hash);
+            blob = name(None);
+            made = make(&desc, &blob);
         }
         let pso = match made {
             Ok(pso) => pso,
