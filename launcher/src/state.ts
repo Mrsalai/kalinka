@@ -73,6 +73,7 @@ class LauncherState {
     bindings: { state: 'optional', detail: 'Optional' },
     shaderReplace: { state: 'optional', detail: 'Auto' },
     modsDir: { state: 'optional', detail: 'Optional' },
+    photoDir: { state: 'optional', detail: 'Auto' },
   }
   notice: { text: string; error: boolean; actions?: NoticeAction[] } | undefined
   logSearch = ''

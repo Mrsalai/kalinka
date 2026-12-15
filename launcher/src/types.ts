@@ -33,6 +33,7 @@ export interface Paths {
   bindings: string
   shaderReplace: string
   modsDir: string
+  photoDir: string
 }
 
 export interface LaunchOptions {

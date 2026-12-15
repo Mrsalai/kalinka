@@ -37,6 +37,8 @@ pub struct Paths {
     pub shader_replace: PathBuf,
     /// Extra mods folder (`LARP_MODS_DIR`), searched before `mods` beside vodka.exe.
     pub mods_dir: PathBuf,
+    /// Where photo mode saves (`LARP_PHOTO_DIR`). Empty: `VODKA` in the Pictures folder.
+    pub photo_dir: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -476,6 +478,11 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
         }
         "cacheDir" => {
             writable_dir(path)?;
+        }
+        "photoDir" => {
+            if !path.as_os_str().is_empty() {
+                writable_dir(path)?;
+            }
         }
         "modsDir" => {
             ensure!(

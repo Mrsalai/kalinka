@@ -48,6 +48,7 @@ impl Redactor {
             (paths.game_dir.clone(), "<GAME>"),
             (paths.shader_replace.clone(), "<SHADERS>"),
             (paths.mods_dir.clone(), "<MODS>"),
+            (paths.photo_dir.clone(), "<PHOTOS>"),
             (base.to_owned(), "<LAUNCHER>"),
         ];
         if let Some(parent) = paths.larp_exe.parent() {

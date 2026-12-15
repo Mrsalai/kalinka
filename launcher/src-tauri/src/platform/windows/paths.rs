@@ -76,6 +76,7 @@ pub fn initial(base: &Path) -> Config {
             cache_dir,
             shader_replace: from_env("LARP_SHADER_REPLACE").unwrap_or_default(),
             mods_dir: PathBuf::new(),
+            photo_dir: PathBuf::new(),
         },
         ..Config::default()
     }

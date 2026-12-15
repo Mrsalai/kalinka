@@ -55,6 +55,13 @@ export const pathFields: PathFieldMeta[] = [
     help: 'Optional custom bindings.ini file',
   },
   {
+    key: 'photoDir',
+    label: 'Photo Folder',
+    shortLabel: 'Photos',
+    optional: true,
+    help: 'Where photo mode saves pictures. Leave blank to use VODKA in your Pictures folder.',
+  },
+  {
     key: 'shaderReplace',
     label: 'Shader Replacements Folder',
     shortLabel: 'Shaders',
@@ -518,7 +525,7 @@ export const upscalingTabFields: string[] = [
 
 /** Game & everyday paths tab (launch preference + core user directories). */
 export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix']
-export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
+export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings', 'photoDir']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [

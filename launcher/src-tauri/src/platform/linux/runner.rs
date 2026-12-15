@@ -195,6 +195,7 @@ impl LaunchContext {
         if kind == Kind::Shaders {
             for k in [
                 "LARP_MODS_DIR",
+                "LARP_PHOTO_DIR",
                 "LARP_MNK_BINDINGS",
                 "LARP_NO_MODS",
                 "LARP_RAIN_FIX",

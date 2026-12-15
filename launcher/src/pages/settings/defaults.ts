@@ -28,7 +28,7 @@ export function changedSettings(sections: Section[]): Set<string> {
         if (readUiScale() !== 'auto') changed.add(key)
       } else if (key === 'rememberWindowState') {
         if (state.config.rememberWindowState === false) changed.add(key)
-      } else if (key === 'bindings' || key === 'shaderReplace') {
+      } else if (key === 'bindings' || key === 'shaderReplace' || key === 'photoDir') {
         // Required install paths have no factory value. Optional overrides do.
         if (state.config.paths[key]) changed.add(key)
       } else if ((state.definitions.has(key) || Object.hasOwn(state.boot.defaultLaunch, key)) && isFieldModified(key)) {
@@ -41,7 +41,7 @@ export function changedSettings(sections: Section[]): Set<string> {
 
 type ResetHooks = {
   changeLanguage: (value: string) => Promise<void>
-  changePath: (key: 'bindings' | 'shaderReplace', value: string) => Promise<boolean>
+  changePath: (key: 'bindings' | 'shaderReplace' | 'photoDir', value: string) => Promise<boolean>
 }
 
 function confirmSection(label: string): Promise<boolean> {
@@ -102,7 +102,7 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
 export async function resetSetting(key: string, hooks: ResetHooks): Promise<void> {
   if (key.startsWith('runner-')) return resetOverrides([key])
   if (key === 'language') return hooks.changeLanguage('auto')
-  if (key === 'bindings' || key === 'shaderReplace') {
+  if (key === 'bindings' || key === 'shaderReplace' || key === 'photoDir') {
     await hooks.changePath(key, '')
     return
   }

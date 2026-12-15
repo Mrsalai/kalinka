@@ -87,6 +87,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_GAME_LANGUAGE",
     "LARP_ULTRAWIDE",
     "LARP_MODS_DIR",
+    "LARP_PHOTO_DIR",
     "LARP_NO_TEARING",
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
@@ -363,6 +364,11 @@ pub(super) fn build(
         } else if let Ok(Some(dir)) = crate::mods::extra_dir(config) {
             child.env("LARP_MODS_DIR", dir);
         }
+    }
+    // The core falls back to the Pictures folder when this one is unusable,
+    // so a stale setting never blocks Play.
+    if kind == Kind::Play && paths.photo_dir.is_absolute() {
+        child.env("LARP_PHOTO_DIR", &paths.photo_dir);
     }
     if let Some(bias) = launch.mip_bias {
         child.env("LARP_MIP_BIAS", bias.to_string());

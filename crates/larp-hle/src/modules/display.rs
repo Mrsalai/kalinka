@@ -168,7 +168,7 @@ extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut S
         Ok(id) => ScreenshotResult::sdr(&id).map_or(E_FAIL, |value| put(result, value)),
         Err(e) => {
             static FIRST: std::sync::Once = std::sync::Once::new();
-            FIRST.call_once(|| tracing::warn!(error = %e, "screenshot: PNG not saved, check the Pictures folder and try again in photo mode (said once)"));
+            FIRST.call_once(|| tracing::warn!(error = %e, "screenshot: PNG not saved, check the photo folder and try again in photo mode (said once)"));
             E_FAIL
         }
     }

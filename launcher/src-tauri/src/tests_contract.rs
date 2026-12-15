@@ -75,7 +75,7 @@ fn empty_config_has_the_windows_wire_defaults() {
         "theme": {"preset": "ember", "colors": {}},
         "paths": {
             "gameDir": "", "larpExe": "", "dataDir": "", "cacheDir": "",
-            "bindings": "", "shaderReplace": "", "modsDir": ""
+            "bindings": "", "shaderReplace": "", "modsDir": "", "photoDir": ""
         },
         "launch": {
             "console": "series-s", "resolution": "default", "skipIntro": true,
@@ -329,6 +329,12 @@ fn path_picker_contract_validates_type_extension_and_writable_ancestors() {
         ),
         ("modsDir", true, root.to_owned(), root.join("missing")),
         (
+            "photoDir",
+            true,
+            root.join("new/photos"),
+            root.join("file.INI"),
+        ),
+        (
             "shaderReplace",
             true,
             root.to_owned(),
@@ -364,7 +370,7 @@ fn path_picker_contract_validates_type_extension_and_writable_ancestors() {
     fs::write(root.join("7952987A"), "").unwrap();
     assert!(validate_path("dataDir", root).is_err());
     fs::write(root.join(".larp-root"), "").unwrap();
-    for key in ["cacheDir", "dataDir"] {
+    for key in ["cacheDir", "dataDir", "photoDir"] {
         assert!(validate_path(key, &root.join("new")).is_err());
     }
 }

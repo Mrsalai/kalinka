@@ -1,5 +1,6 @@
-//! Where photo mode's pictures go: `VODKA` in the user's Pictures folder,
-//! or `screenshots` in the data directory when that cannot be used.
+//! Where photo mode's pictures go: the folder `LARP_PHOTO_DIR` names, else
+//! `VODKA` in the user's Pictures folder, or `screenshots` in the data
+//! directory when that cannot be used.
 
 use std::path::{Path, PathBuf};
 
@@ -10,6 +11,16 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// The folder to save a photo in, created if needed.
 pub(super) fn photo_folder() -> Result<PathBuf> {
+    // Set by the launcher. A folder that is gone (an unplugged drive) must not
+    // cost the photo.
+    if let Some(dir) = std::env::var_os("LARP_PHOTO_DIR").filter(|dir| !dir.is_empty()) {
+        match chosen(Path::new(&dir)) {
+            Ok(folder) => return Ok(folder),
+            Err(e) => {
+                tracing::warn!(error = %e, "screenshot: chosen photo folder not usable, saving in the Pictures folder");
+            }
+        }
+    }
     match pictures().and_then(|pictures| in_pictures(&pictures)) {
         Ok(folder) => Ok(folder),
         Err(e) => {
@@ -17,6 +28,15 @@ pub(super) fn photo_folder() -> Result<PathBuf> {
             Ok(Config::load()?.data_subdir("screenshots")?)
         }
     }
+}
+
+fn chosen(folder: &Path) -> Result<PathBuf> {
+    if !folder.is_absolute() {
+        return Err(format!("{} is not a full path", folder.display()).into());
+    }
+    ensure_outside_repo(folder)?;
+    std::fs::create_dir_all(folder)?;
+    Ok(folder.to_owned())
 }
 
 fn in_pictures(pictures: &Path) -> Result<PathBuf> {
@@ -122,6 +142,18 @@ mod tests {
             host_pictures(r"\\?\unix\home\u", Some("XDG_PICTURES_DIR=\"/mnt/p\"")),
             Path::new(r"\\?\unix\mnt\p")
         );
+    }
+
+    #[test]
+    fn photo_folder_can_be_chosen() {
+        let root = std::env::temp_dir().join(format!("vodka-photo-chosen-{}", std::process::id()));
+        let folder = root.join("My photos");
+        assert_eq!(chosen(&folder).unwrap(), folder);
+        assert!(folder.is_dir());
+        std::fs::write(root.join("file"), "").unwrap();
+        assert!(chosen(&root.join("file")).is_err());
+        assert!(chosen(Path::new("relative")).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

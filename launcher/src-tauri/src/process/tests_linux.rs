@@ -118,6 +118,8 @@ fn native_argv_environment_checks_and_fallback() {
         invalid.linux.wine_prefix = root.join("alias");
         assert!(dry_check(invalid).is_err());
         assert!(!root.join(".local").exists());
+        let photos = root.join("photos");
+        c.paths.photo_dir = photos.clone();
         let mapped = |p: &Path| format!("Z:{}", p.display().to_string().replace('/', "\\"));
         for runner in [platform::Runner::Proton, platform::Runner::Wine] {
             c.linux.runner = runner;
@@ -131,6 +133,12 @@ fn native_argv_environment_checks_and_fallback() {
                 let ctx = LaunchContext::new(&mut c, kind).unwrap();
                 let dir = c.paths.larp_exe.parent().unwrap();
                 let mut cmd = planned(&ctx, &c, dir, kind, false).unwrap();
+                assert_eq!(
+                    cmd.get_envs()
+                        .find(|(key, _)| *key == "LARP_PHOTO_DIR")
+                        .and_then(|(_, value)| value),
+                    (kind == Kind::Play).then_some(photos.as_os_str())
+                );
                 let legacy = root.join("record.legacy");
                 if kind == Kind::Shaders {
                     fs::write(&legacy, "").unwrap();

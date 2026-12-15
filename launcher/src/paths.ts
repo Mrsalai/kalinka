@@ -15,7 +15,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 
 async function refreshReady(): Promise<void> {
-  const allKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings', 'shaderReplace']
+  const allKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings', 'shaderReplace', 'photoDir']
   const snapshot = allKeys.map(k => state.config.paths[k])
 
   const game = state.config.linux?.gameFile || state.config.paths.gameDir
@@ -35,7 +35,7 @@ async function refreshReady(): Promise<void> {
     const res = results[i]
     if (res.status === 'fulfilled') {
       if (field.optional && !raw) {
-        state.pathStates[key] = { state: 'optional', detail: key === 'shaderReplace' ? 'Auto' : 'Optional' }
+        state.pathStates[key] = { state: 'optional', detail: key === 'shaderReplace' || key === 'photoDir' ? 'Auto' : 'Optional' }
       } else {
         state.pathStates[key] = { state: 'ok', detail: field.optional ? 'Active' : 'Ready' }
         if (key === 'gameDir' && res.value) state.pathStates[key].version = res.value

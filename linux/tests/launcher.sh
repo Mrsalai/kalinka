@@ -44,6 +44,7 @@ printf '%s\n' "$PWD" "$WINEDLLOVERRIDES" "$LARP_DATA_DIR" "$LARP_CACHE_DIR" \
     "$LARP_SHADER_REPLACE" "${PRESSURE_VESSEL_FILESYSTEMS_RW:-}" "${PROTONPATH:-}" "$WINEPREFIX" > "$RECORD.env"
 printf '%s\n' "${LARP_FSR_PATH:-}" "${LARP_DLSS_PATH:-}" "${LARP_MNK_BINDINGS:-}" > "$RECORD.paths"
 printf '%s\n' "${LARP_LOG_FILE:-}" > "$RECORD.log-path"
+printf '%s\n' "${LARP_PHOTO_DIR:-}" > "$RECORD.photo-path"
 exit "${STATUS:-0}"
 STUB
 cp "$scratch/bin/umu-run" "$scratch/bin/wine"
@@ -213,6 +214,18 @@ grep -Fxq 'Z:\run\media\deck\My Logs\session.log' "$RECORD.log-path"
 grep -Fq '/run/media/deck/My Logs' "$RECORD.env"
 LARP_LOG_FILE='C:\logs\session.log' bash "$run" --config
 grep -Fxq 'C:\logs\session.log' "$RECORD.log-path"
+
+# The photo folder must exist before the container starts. An unusable one
+# gives the default back instead of stopping the game.
+photos="$scratch/My photos/new"
+LARP_PHOTO_DIR=$photos bash "$run" --print-env --config > /dev/null
+[[ ! -e $photos ]]
+LARP_PHOTO_DIR=$photos bash "$run" --config
+[[ -d $photos ]]
+grep -Fxq "Z:${photos//\//\\}" "$RECORD.photo-path"
+LARP_PHOTO_DIR="$game/photos" bash "$run" --config 2> "$scratch/notice"
+grep -Fxq '' "$RECORD.photo-path"
+grep -Fq 'Photo folder not usable' "$scratch/notice"
 
 # A direct launch can use either runtime location. Prepare must see the same one.
 fsr_loader=amd_fidelityfx_loader_dx12.dll

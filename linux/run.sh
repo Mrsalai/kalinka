@@ -106,10 +106,17 @@ if [[ ! -v LARP_FSR_PATH ]]; then
         export LARP_FSR_PATH="$game_dir/bin/fsr"
     fi
 fi
+# Create the photo folder here. Inside Proton's container a missing folder
+# outside the home would be made in temporary storage and lost with it.
+if ((!print_env)) && [[ ${LARP_PHOTO_DIR:-} == /* ]] &&
+    ! { mkdir -p -- "$LARP_PHOTO_DIR" && [[ -w $LARP_PHOTO_DIR ]]; } 2>/dev/null; then
+    printf 'Photo folder not usable, using the default: %s\n' "$LARP_PHOTO_DIR" >&2
+    export LARP_PHOTO_DIR=
+fi
 # Explicit optional runtime folders, bindings and logs use Windows paths
 # inside the CLI. Keep already translated Windows overrides intact.
 extra_paths=()
-for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_DLSS_INT8_DIR LARP_STREAMLINE_DIR LARP_XESS_PATH LARP_SDL_PATH LARP_MODS_DIR LARP_MNK_BINDINGS LARP_MFG_UNLOCKER LARP_LOG_FILE; do
+for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_DLSS_INT8_DIR LARP_STREAMLINE_DIR LARP_XESS_PATH LARP_SDL_PATH LARP_MODS_DIR LARP_PHOTO_DIR LARP_MNK_BINDINGS LARP_MFG_UNLOCKER LARP_LOG_FILE; do
     value=${!key:-}
     [[ -n $value ]] || continue
     [[ $value != *$'\n'* && $value != *$'\r'* ]] || die "Invalid path for $key"

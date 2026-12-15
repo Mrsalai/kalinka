@@ -226,6 +226,7 @@ fn balanced_matches_play_manifest_inputs_without_play_side_effects() {
     }
     cfg.paths.mods_dir = root.join("mods");
     fs::create_dir(&cfg.paths.mods_dir).unwrap();
+    cfg.paths.photo_dir = root.join("photos");
     cfg.launch.dlss_int8 = "m-int8".into();
     cfg.launch.resolution = "1920x1080".into();
     cfg.launch.ultrawide = true;
@@ -244,6 +245,7 @@ fn balanced_matches_play_manifest_inputs_without_play_side_effects() {
             "LARP_ULTRAWIDE",
             "LARP_MIP_BIAS",
             "LARP_MODS_DIR",
+            "LARP_PHOTO_DIR",
             "LARP_DUALSENSE",
             "LARP_D3D12_DRED",
         ],

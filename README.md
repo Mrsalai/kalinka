@@ -140,7 +140,7 @@ Use the top row of number keys. Release the number to keep that pressure, then r
 
 ### Photo mode export
 
-Use the game's capture action in photo mode to save a full-size SDR PNG. The file is in the `VODKA` folder inside your Pictures folder (on Linux your own Pictures folder, normally `~/Pictures/VODKA`, not the one in the Wine prefix). If that folder cannot be used, the file goes to `screenshots` in Vodka's active data directory instead; run `vodka.exe config` to see it. HDR10 captures are converted to SDR for the PNG.
+Use the game's capture action in photo mode to save a full-size SDR PNG. The picture has the size chosen under **Resolution**. The file is in the `VODKA` folder inside your Pictures folder (on Linux your own Pictures folder, normally `~/Pictures/VODKA`, not the one in the Wine prefix). To save somewhere else, choose a **Photo Folder** in **Settings → Folders** or set `LARP_PHOTO_DIR`; it applies from the next launch. If neither folder can be used, the file goes to `screenshots` in Vodka's active data directory instead; run `vodka.exe config` to see it. HDR10 captures are converted to SDR for the PNG.
 
 ### Post-Processing & Screen Effects
 
