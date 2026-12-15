@@ -539,7 +539,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         if kind == Kind::CardObjects {
             // A small request can use an existing gap even when growth is capped.
-            let (live, kept) = object_bytes(pool);
+            let (live, kept) = object_bytes(&pool);
             if !crate::ownedslab::may_grow(live, kept, len) {
                 return Some(None);
             }
@@ -716,17 +716,15 @@ pub(crate) fn recycled_object_space() -> Option<(u64, u64)> {
     if !cfg!(test) {
         return None;
     }
-    let pools = POOLS.try_lock().ok()?;
-    let pool = &pools[Kind::CardObjects as usize];
-    (!pool.heaps.is_empty()).then(|| object_bytes(pool))
+    let pool = POOLS[Kind::CardObjects as usize].try_lock().ok()?;
+    (!pool.heaps.is_empty()).then(|| object_bytes(&pool))
 }
 
 /// The optional reuse pool has its own growth cap. Keep its spare if
 /// growth is temporarily unavailable, or allocation holds the lock.
 fn trim_object_spare(now: u64) {
     let spare = {
-        let Ok(mut pools) = POOLS.try_lock() else { return };
-        let pool = &mut pools[Kind::CardObjects as usize];
+        let Ok(mut pool) = POOLS[Kind::CardObjects as usize].try_lock() else { return };
         if !pool.growth.allowed(now) {
             return;
         }
@@ -1025,8 +1023,8 @@ mod tests {
         let allocate = |size| crate::ownedslab::recycled_object(size).expect("reusable object");
         let size = heap_size_of(Kind::CardObjects);
         let space = || {
-            let pools = pools();
-            let mut heaps = pools[Kind::CardObjects as usize].heaps.iter().flatten();
+            let objects = pool(Kind::CardObjects);
+            let mut heaps = objects.heaps.iter().flatten();
             let heap = heaps.next().expect("one object heap");
             assert!(heaps.next().is_none(), "streaming grew a second heap");
             (heap.free_bytes, heap.free.len())
