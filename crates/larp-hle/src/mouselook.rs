@@ -451,6 +451,18 @@ pub(crate) fn camera_locked_for_minigame() -> bool {
     last != 0 && now_us().saturating_sub(last) >= MINIGAME_LOCK_US
 }
 
+/// True when the mouse is captured in-world but no camera has pulled look
+/// input for [`MINIGAME_LOCK_US`] without locking it either: a scripted
+/// mission camera (turret, gunner seat, scripted aim) that only reads the
+/// right stick.
+pub(crate) fn look_stalled() -> bool {
+    if !installed() || !CAPTURED.load(Ordering::Relaxed) || LOOK_LOCKED_BY_BLOCK.load(Ordering::Relaxed) {
+        return false;
+    }
+    let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    last != 0 && now_us().saturating_sub(last) >= MINIGAME_LOCK_US
+}
+
 fn discard_raw() {
     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
     *latch = (0, 0, 0, 0, 0);

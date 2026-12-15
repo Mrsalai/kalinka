@@ -122,7 +122,7 @@ test('#1564 Space and Shift stay available for on-foot prompts, with clashes on 
   // while Jump and Handbrake never collide with each other.
   assert.deepEqual(conflicts.get('B'), [{ index: 1, others: ['X', 'Handbrake'] }])
   assert.deepEqual(conflicts.get('Handbrake'), [{ index: 0, others: ['B'] }])
-  assert.deepEqual(conflicts.get('A'), [{ index: 0, others: ['Sprint'] }])
+  assert.ok(!conflicts.has('A') && !conflicts.has('Sprint'))
   assert.ok(!conflicts.has('AircraftPitchForward'))
   assert.equal(bindingConflicts({ A: ['LShift'], Sprint: ['0xA1'] }, singles).size, 0)
 })

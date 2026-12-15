@@ -428,7 +428,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "MoveDown", aliases: &[], label: "Back / Brake (LS Down)", about: "Move backward on foot, brake/reverse in vehicles when KeyboardDriving=1.", default_text: "S" },
     ControlMeta { key: "MoveLeft", aliases: &[], label: "Strafe / Steer Left", about: "Left stick left.", default_text: "A" },
     ControlMeta { key: "MoveRight", aliases: &[], label: "Strafe / Steer Right", about: "Left stick right.", default_text: "D" },
-    ControlMeta { key: "Sprint", aliases: &[], label: "Auto-Sprint (Optional)", about: "Optional dedicated sprint key while moving (uses SprintMode: tap/holda/click/hold). Default none since A = Shift, Enter.", default_text: "none" },
+    ControlMeta { key: "Sprint", aliases: &[], label: "Auto-Sprint", about: "Hold while moving to sprint as on PC (uses SprintMode: tap/holda/click/hold). Shares Shift with A, which still confirms and runs on its own.", default_text: "Shift" },
     ControlMeta { key: "RT", aliases: &[], label: "Shoot / Right Trigger", about: "Hold O for half RT. Add Alt (RightStickMouse) outside paired prompts or in vehicles. Top-row 9/0 lower/raise. Release O to reset. Free keys only.", default_text: "Mouse1" },
     ControlMeta { key: "LT", aliases: &[], label: "Aim / Left Trigger", about: "Hold U for half LT. Add Alt (RightStickMouse) outside paired prompts or in vehicles. Top-row 7/8 lower/raise. Release U to reset. Free keys only.", default_text: "Mouse2" },
     ControlMeta { key: "A", aliases: &[], label: "Sprint / Confirm (A)", about: "Xbox A button: sprint/run, swim faster, confirm in menus (Shift + Enter by default).", default_text: "Shift, Enter" },
@@ -502,7 +502,7 @@ MoveUp = W
 MoveDown = S
 MoveLeft = A
 MoveRight = D
-Sprint = none
+Sprint = Shift
 SprintMode = tap
 RT = Mouse1
 LT = Mouse2
@@ -932,7 +932,8 @@ impl Bindings {
         }
         single(self) == single(stock)
             && unique(self.focus.iter().copied()).eq(stock.focus.iter().copied())
-            && unique(self.sprint.iter().copied()).eq(stock.sprint.iter().copied())
+            // Files from before Sprint = Shift was stock leave it unbound.
+            && (self.sprint.is_empty() || unique(self.sprint.iter().copied()).eq(stock.sprint.iter().copied()))
             && self.axes.iter().zip(&stock.axes).all(|(keys, default)| {
                 unique(keys.iter().copied()).eq(default.iter().copied())
             })
@@ -2511,10 +2512,18 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         context == StickContext::Radio,
     );
     let positional_stick = pos_mode != 0;
-    crate::mouselook::set_stick_routed(native_eligible && positional_stick);
-    let native = native_eligible && !positional_stick;
+    // Mission cameras that never pull 1:1 look still follow the right stick.
+    let stick_look = native_eligible && !positional_stick && !true_cinematic
+        && context != StickContext::Radio && crate::mouselook::look_stalled();
+    crate::mouselook::set_stick_routed(native_eligible && (positional_stick || stick_look));
+    let native = native_eligible && !positional_stick && !stick_look;
     let elapsed = m.last.map_or(Duration::from_millis(8), |last| now.duration_since(last));
-    if native {
+    if stick_look {
+        m.pos_stick = [0.0; 2];
+        m.pos_mode = 0;
+        m.update_look(crate::mouselook::take_stick_delta(), now, elapsed, b.sensitivity);
+        m.last = Some(now);
+    } else if native {
         m.velocity = [0.0; 2];
         m.stick = [0.0; 2];
         m.pos_stick = [0.0; 2];
@@ -3016,6 +3025,7 @@ mod tests {
         let stock = legacy.replace("Shift, Enter", "0x10, Return").replace("Ctrl", "Control")
             .replace("MoveUp = W", "MoveUp = 0x57").replace("0.135", "0.2");
         assert!(parse(&stock).unwrap().auto_pad_layout);
+        assert!(parse(&stock.replace("Sprint = Shift", "Sprint = none")).unwrap().auto_pad_layout);
         assert!(!parse(&format!("{stock}\nAutoPadLayout = 0")).unwrap().auto_pad_layout);
         for custom in [
             legacy.replace("B = R, Backspace", "B = C, Backspace"),
@@ -4081,7 +4091,7 @@ mod tests {
 
     #[test]
     fn rescans_distinguish_modifier_sides_sprint_gaps_and_vehicle_contexts() {
-        let b = parse(&DEFAULT_BINDINGS_INI.replace("Sprint = none", "Sprint = Z")).unwrap();
+        let b = parse(&DEFAULT_BINDINGS_INI.replace("Sprint = Shift", "Sprint = Z")).unwrap();
         let classic = PadLayout::default();
         let standard = PadLayout::with_routes(&[(6, 10), (10, 5), (7, 6), (5, 7)]);
         let mut state = HeldLayout::default();
@@ -4979,7 +4989,7 @@ mod tests {
         assert!(parsed.vehicle.keyboard_driving);
         assert_eq!(parsed.vehicle.auto_center, AutoCenterMode::Auto);
         assert_eq!(parsed.sprint_mode, SprintMode::TapA);
-        assert!(parsed.sprint.is_empty());
+        assert_eq!(parsed.sprint, vec![0x10]);
         assert_eq!(parsed.focus, vec![0x14, 5]);
         assert_eq!(parsed.aircraft_yaw_left, b'Q');
         assert_eq!(parsed.aircraft_yaw_right, b'E');

@@ -9,7 +9,7 @@ export const bindingDefaults: Omit<Bindings, 'enabled' | 'keys'> = {
 }
 
 export const defaultKeys: Bindings['keys'] = {
-  MoveUp: ['W'], MoveDown: ['S'], MoveLeft: ['A'], MoveRight: ['D'], Sprint: [],
+  MoveUp: ['W'], MoveDown: ['S'], MoveLeft: ['A'], MoveRight: ['D'], Sprint: ['Shift'],
   RT: ['Mouse1'], LT: ['Mouse2'], A: ['Shift', 'Enter'], B: ['R', 'Backspace'],
   X: ['Space', 'X'], Y: ['F'], LB: ['Tab'], RB: ['Q', 'Mouse5'], LS: ['Ctrl'], RS: ['C', 'Mouse3'],
   Menu: ['Esc'], View: ['V'], DpadUp: ['Up'], DpadDown: ['Down'], DpadLeft: ['Left'], DpadRight: ['E', 'Right'],
@@ -72,6 +72,9 @@ function codes(token: string): (number | string)[] {
 
 export type BindingConflict = { index: number; others: string[] }
 
+// The game releases a shared A key between Auto-Sprint taps.
+const sharesKeys = (a: string, b: string) => (a === 'A' && b === 'Sprint') || (a === 'Sprint' && b === 'A')
+
 export function bindingConflicts(keys: Bindings['keys'], single: string[]): Map<string, BindingConflict[]> {
   const result = new Map<string, BindingConflict[]>()
   const slots = Object.entries(keys).flatMap(([action, list]) =>
@@ -80,6 +83,7 @@ export function bindingConflicts(keys: Bindings['keys'], single: string[]): Map<
     })))
   for (const slot of slots) {
     const others = slots.filter(other => other.action !== slot.action &&
+      !sharesKeys(slot.action, other.action) &&
       slot.keys.some(code => other.keys.includes(code)) &&
       slot.contexts.some(ctx => other.contexts.includes(ctx)))
     if (!others.length) continue

@@ -129,9 +129,8 @@ impl Default for Bindings {
             ("MoveDown", &["S"][..]),
             ("MoveLeft", &["A"][..]),
             ("MoveRight", &["D"][..]),
-            // Default is empty because A = Shift, Enter maps Shift directly to
-            // Run/Sprint on the Classic scheme without crouching.
-            ("Sprint", &[][..]),
+            // Shared with A: holding Shift while moving taps A for a full sprint.
+            ("Sprint", &["Shift"][..]),
             ("RT", &["Mouse1"][..]),
             ("LT", &["Mouse2"][..]),
             ("A", &["Shift", "Enter"][..]),
@@ -657,7 +656,8 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
                     break;
                 }
             }
-            effective == *stock
+            // Files from before Sprint = Shift was stock leave it unbound.
+            effective == *stock || (action == "Sprint" && effective.is_empty())
         });
     }
     Ok(b)
@@ -916,7 +916,7 @@ mod tests {
         assert!(text.contains("NativeActions = 1"));
         assert!(text.contains("AutoPadLayout = 1"));
         assert!(text.contains("WheelWeaponSwitch = 1"));
-        assert!(text.contains("Sprint = none"));
+        assert!(text.contains("Sprint = Shift"));
         assert!(text.contains("A = Shift, Enter"));
         assert!(text.contains("Enabled = 1"));
         let parsed = parse(&text).expect("default ini should parse cleanly");
@@ -963,6 +963,7 @@ mod tests {
         let stock = legacy.replace("Shift, Enter", "0x10, Return").replace("Ctrl", "Control")
             .replace("MoveUp = W", "MoveUp = 0x57").replace("0.135", "0.2");
         assert!(parse(&stock).unwrap().auto_pad_layout);
+        assert!(parse(&stock.replace("Sprint = Shift", "Sprint = none")).unwrap().auto_pad_layout);
         assert!(!parse(&format!("{stock}\nAutoPadLayout = 0")).unwrap().auto_pad_layout);
         for custom in [
             legacy.replace("B = R, Backspace", "B = C, Backspace"),
