@@ -880,6 +880,8 @@ pub(crate) struct HostPipeline {
     /// Vertex, then pixel stage, or the compute stage.
     /// At least one stage needs the descriptor list or promoted table context.
     pub(crate) uses_lists: bool,
+    pub(crate) has_promoted_srvs: bool,
+    pub(crate) has_promoted_cbvs: bool,
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
@@ -1486,6 +1488,8 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        let has_promoted_srvs = bound.iter().any(|s| !s.promoted_srvs.is_empty());
+        let has_promoted_cbvs = bound.iter().any(|s| !s.promoted_cbvs.is_empty());
         let uses_lists = bound.iter().any(|s| {
             s.plan.lists
                 || !s.promoted_table_srvs.is_empty()
@@ -1641,6 +1645,8 @@ impl HostPipeline {
                 pso_unk,
                 root_unk,
                 uses_lists,
+            has_promoted_srvs,
+            has_promoted_cbvs,
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1709,6 +1715,8 @@ impl HostPipeline {
                 pso_unk,
                 root_unk,
                 uses_lists,
+            has_promoted_srvs,
+            has_promoted_cbvs,
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1858,6 +1866,8 @@ impl HostPipeline {
             pso_unk,
             root_unk,
             uses_lists,
+            has_promoted_srvs,
+            has_promoted_cbvs,
             stages: bound,
             name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },
