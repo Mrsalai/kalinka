@@ -91,12 +91,17 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
 
 pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
     let title = "Shader replacements";
+    let selected = &config.paths.shader_replace;
+    let custom = !selected.as_os_str().is_empty() && *selected != root.join("shader-replace");
+    const INVALID_OVERRIDE: &str = "No VODKA shaders found in the selected folder. Clear Shader Replacements Folder in Advanced to use the bundled shaders, or select a matching shader pack.";
     let Some(dir) = resolve_shader_replace_dir(config, root) else {
         return Check::new(
             "shaders",
             title,
             Status::Bad,
-            if crate::platform::WRAPPED {
+            if custom {
+                INVALID_OVERRIDE
+            } else if crate::platform::WRAPPED {
                 "Missing shader-replace folder. Extract the complete Linux archive or select a shader folder."
             } else {
                 "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder."
@@ -136,7 +141,9 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             "shaders",
             title,
             Status::Bad,
-            if crate::platform::WRAPPED {
+            if custom {
+                INVALID_OVERRIDE
+            } else if crate::platform::WRAPPED {
                 "The shader-replace folder has no VODKA shader files. Restore shader-replace from the matching Linux archive."
             } else {
                 "The shader-replace folder has no VODKA shader files. Extract shader-replace again from the complete release archive."
@@ -191,6 +198,30 @@ pub(crate) fn clean_shaders(config: &Config, root: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_shader_override_points_to_the_setting_instead_of_archive_repair() {
+        let temp = tempfile::tempdir().unwrap();
+        let bundled = temp.path().join("shader-replace");
+        fs::create_dir(&bundled).unwrap();
+        let mut config = Config::default();
+        config.paths.shader_replace = temp.path().join("cache");
+        for exists in [false, true] {
+            if exists {
+                fs::create_dir(&config.paths.shader_replace).unwrap();
+                fs::write(config.paths.shader_replace.join("cache.bin"), b"cache").unwrap();
+            }
+            let check = check_shader_replace(&config, temp.path());
+            assert_eq!(check.status, Status::Bad);
+            assert!(check.detail.contains("Clear Shader Replacements Folder"));
+            assert!(check.fix.is_none());
+        }
+        config.paths.shader_replace = bundled;
+        let check = check_shader_replace(&config, temp.path());
+        assert!(check.detail.contains("archive"));
+        config.paths.shader_replace.clear();
+        assert_eq!(check_shader_replace(&config, temp.path()).detail, check.detail);
+    }
 
     #[test]
     fn promoted_sidecars_are_required_and_survive_cleanup() {
