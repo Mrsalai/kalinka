@@ -284,7 +284,16 @@ mod pgo_dump {
 
     pub fn spawn() {
         let reset_at = secs("LARP_PGO_RESET_AT_SECS", 240);
-        let dump_at = secs("LARP_PGO_DUMP_AT_SECS", 690).max(reset_at);
+        let asked_dump_at = secs("LARP_PGO_DUMP_AT_SECS", 690);
+        if asked_dump_at <= reset_at {
+            tracing::warn!(
+                reset_at,
+                dump_at = asked_dump_at,
+                "pgo: LARP_PGO_DUMP_AT_SECS must be later than LARP_PGO_RESET_AT_SECS; \
+                 the profile would hold almost no data"
+            );
+        }
+        let dump_at = asked_dump_at.max(reset_at);
         let start = Instant::now();
         tracing::info!(reset_at, dump_at, "pgo: profile dump armed");
         let spawned = std::thread::Builder::new()
@@ -316,6 +325,7 @@ mod pgo_dump {
                     let made = std::fs::write(&probe, b"probe").map(|()| "ok".to_owned());
                     let probe_result = made.unwrap_or_else(|e| e.to_string());
                     tracing::error!(rc, file, %os, probe, probe_result, "pgo: profile write failed");
+                    let _ = std::fs::remove_file(&probe);
                 }
             });
         if let Err(e) = spawned {

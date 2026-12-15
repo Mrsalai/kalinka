@@ -36,7 +36,11 @@ extern "C" fn memset(dst: *mut c_void, c: i32, n: usize) -> *mut c_void {
 }
 
 fn enabled() -> bool {
-    matches!(std::env::var("LARP_CRT_MEM").ok().as_deref().map(str::trim), Some("1" | "on" | "ON"))
+    std::env::var("LARP_CRT_MEM")
+        .is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on")
+        })
         && std::arch::is_x86_feature_detected!("avx2")
 }
 
