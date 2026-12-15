@@ -952,9 +952,11 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
+    crate::memory::trim_idle();
     crate::shadow::let_go_idle();
     crate::rt::trim_live_tables();
     crate::poolheap::trim_layouts();
+    crate::allocators::trim_idle();
     crate::heaps::trim_idle_card_spare();
     crate::ownedslab::sweep();
     trim_idle_bind_spares();
