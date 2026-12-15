@@ -198,7 +198,8 @@ impl Ui {
     fn poll_buttons(&mut self, buttons_held: u32) {
         let held = |vk: u32| buttons_held & (1 << vk) != 0;
         // A map click is emitted on button-up. The physical poll can see
-        // a release before the window receives that message (#218).
+        // a release before the window receives that message (#218,
+        // @hodenbaer in #1201). Use the message order for map gestures.
         if self.mode != UiMode::Map && !held(1) {
             self.lmb = Held::default();
         }
