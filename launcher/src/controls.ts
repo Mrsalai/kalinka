@@ -515,6 +515,13 @@ export const upscalingTabFields: string[] = [
   'ray_reconstruction',
   'neural_rendering',
   'neural_rendering_scale',
+  'neural_rendering_passes',
+  'neural_rendering_style',
+  'neural_rendering_intensity',
+  'neural_rendering_local_structure',
+  'neural_rendering_local_tone',
+  'neural_rendering_skin_structure',
+  'neural_rendering_auto_mask',
   'upscaler_sharpening',
   'frame_generation',
   'frame_generator',
@@ -568,6 +575,13 @@ export const friendlyDescriptions: Record<string, string> = {
   ray_reconstruction: 'Uses DLSS to reduce noise in reflections and lighting.',
   neural_rendering: 'Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.',
   neural_rendering_scale: 'At 25%, the model processes fewer pixels, but lighting and fine detail may look softer. Display resolution stays the same.',
+  neural_rendering_passes: 'Chained DLSS 5 passes per frame (default 1×). Higher counts amplify the effect but cost extra GPU time and VRAM.',
+  neural_rendering_style: 'Model look profile: Standard (balanced default), Natural (subtle realism), or Cinematic (stronger contrast and grading). Updates live in F10.',
+  neural_rendering_intensity: 'Overall strength of the DLSS 5 neural pass (default 100%). Updates live in F10.',
+  neural_rendering_local_structure: 'Fine surface and micro-contrast detail strength (default 100%). Updates live in F10.',
+  neural_rendering_local_tone: 'Local contrast and tone adjustment strength (default 0%). Updates live in F10.',
+  neural_rendering_skin_structure: 'Character skin detail strength (Auto lets the model decide). Updates live in F10.',
+  neural_rendering_auto_mask: 'Automatically masks characters and foreground elements (default On). Updates live in F10.',
   upscaler_sharpening: '',
   upscaler_sharpener: 'RCAS reduces halos. CAS brings out fine detail.',
   frame_generation: 'Adds extra frames for smoother motion.',
@@ -647,6 +661,16 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '75%', label: '75%' },
     { value: '50%', label: '50%' },
     { value: '25%', label: '25%' },
+  ],
+  neural_rendering_passes: [
+    { value: 'default', label: '1×', matches: ['default', '1x'] },
+    { value: '2x', label: '2×' },
+    { value: '3x', label: '3×' },
+  ],
+  neural_rendering_style: [
+    { value: 'default', label: 'Standard', matches: ['default', 'standard'] },
+    { value: 'natural', label: 'Natural' },
+    { value: 'cinematic', label: 'Cinematic' },
   ],
   upscaler_sharpener: [
     { value: 'default', label: 'RCAS', matches: ['default', 'rcas'] },
@@ -813,7 +837,16 @@ export function renderDimensions(profile: string, resolution: string, mode: stri
 }
 
 // Use the backend's discrete choices. Population steps are intentionally uneven.
-export const percentageKeys = new Set(['draw_scale', 'crowd_density', 'traffic_density', 'panel_scale'])
+export const percentageKeys = new Set([
+  'draw_scale',
+  'crowd_density',
+  'traffic_density',
+  'panel_scale',
+  'neural_rendering_intensity',
+  'neural_rendering_local_structure',
+  'neural_rendering_local_tone',
+  'neural_rendering_skin_structure',
+])
 
 export function percentageSlider(choices: string[], value: string, fallback = '100%') {
   const isDefault = value === 'default'

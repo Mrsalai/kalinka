@@ -295,6 +295,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::FirstPersonFov
         | Target::NeuralRendering
         | Target::NeuralRenderingScale
+        | Target::NeuralRenderingPasses
+        | Target::NeuralRenderingStyle
+        | Target::NeuralRenderingIntensity
+        | Target::NeuralRenderingLocalStructure
+        | Target::NeuralRenderingLocalTone
+        | Target::NeuralRenderingSkinStructure
+        | Target::NeuralRenderingAutoMask
         | Target::RainFix
         | Target::PerfAlerts => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
@@ -341,6 +348,13 @@ fn ours(target: Target, value: Option<f64>) {
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
+        Target::NeuralRenderingPasses => larp_gpu::dlss::nr::ask_passes(value),
+        Target::NeuralRenderingStyle => larp_gpu::dlss::nr::ask_style(value),
+        Target::NeuralRenderingIntensity => larp_gpu::dlss::nr::ask_intensity(value),
+        Target::NeuralRenderingLocalStructure => larp_gpu::dlss::nr::ask_local_structure(value),
+        Target::NeuralRenderingLocalTone => larp_gpu::dlss::nr::ask_local_tone(value),
+        Target::NeuralRenderingSkinStructure => larp_gpu::dlss::nr::ask_skin_structure(value),
+        Target::NeuralRenderingAutoMask => larp_gpu::dlss::nr::ask_auto_mask(value.map(|v| v != 0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -397,7 +411,15 @@ fn ours_status(def: &Setting) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
-        Target::NeuralRendering | Target::NeuralRenderingScale => larp_gpu::dlss::nr::status(),
+        Target::NeuralRendering
+        | Target::NeuralRenderingScale
+        | Target::NeuralRenderingPasses
+        | Target::NeuralRenderingStyle
+        | Target::NeuralRenderingIntensity
+        | Target::NeuralRenderingLocalStructure
+        | Target::NeuralRenderingLocalTone
+        | Target::NeuralRenderingSkinStructure
+        | Target::NeuralRenderingAutoMask => larp_gpu::dlss::nr::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
@@ -814,6 +836,13 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NeuralRenderingPasses
+            | Target::NeuralRenderingStyle
+            | Target::NeuralRenderingIntensity
+            | Target::NeuralRenderingLocalStructure
+            | Target::NeuralRenderingLocalTone
+            | Target::NeuralRenderingSkinStructure
+            | Target::NeuralRenderingAutoMask
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -858,6 +887,13 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NeuralRenderingPasses
+            | Target::NeuralRenderingStyle
+            | Target::NeuralRenderingIntensity
+            | Target::NeuralRenderingLocalStructure
+            | Target::NeuralRenderingLocalTone
+            | Target::NeuralRenderingSkinStructure
+            | Target::NeuralRenderingAutoMask
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
