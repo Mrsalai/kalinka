@@ -159,6 +159,38 @@ type Gamepad = *mut c_void;
 type HidDevice = *mut c_void;
 type Export = unsafe extern "system" fn() -> isize;
 
+const TRITON_HAPTIC_COMMAND_REPORT_ID: u8 = 0x82;
+const TRITON_HAPTIC_COMMAND_REPORT_LEN: usize = 4;
+
+/// The 0x82 command report uses zero-based trackpad indexes, not the 1/2
+/// side mask used by other Triton messages (for example the feature report).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TritonTrackpadSide {
+    Left,
+    Right,
+}
+
+impl TritonTrackpadSide {
+    const fn report_value(self) -> u8 {
+        match self {
+            Self::Left => 0,
+            Self::Right => 1,
+        }
+    }
+}
+
+fn encode_trackpad_haptic(
+    side: TritonTrackpadSide,
+    effect: super::steam::HapticEffect,
+) -> [u8; TRITON_HAPTIC_COMMAND_REPORT_LEN] {
+    [
+        TRITON_HAPTIC_COMMAND_REPORT_ID,
+        side.report_value(),
+        effect.command,
+        effect.gain_db as u8,
+    ]
+}
+
 /// Optional public SDL HIDAPI entry points used for a second, write-only-in-
 /// practice handle. The gamepad handle remains owned by SDL's input driver.
 #[derive(Clone, Copy)]
@@ -311,20 +343,24 @@ impl Api {
     fn write_trackpad_haptic(
         &self,
         handle: HidDevice,
-        side: u8,
+        side: TritonTrackpadSide,
         effect: super::steam::HapticEffect,
-    ) -> bool {
+    ) -> Result<usize, c_int> {
         let Some(hid) = self.hid else {
-            return false;
+            return Err(-1);
         };
-        let report = [0x82, side, effect.command, effect.gain_db as u8];
+        let report = encode_trackpad_haptic(side, effect);
         // Windows HIDAPI pads short output reports to the descriptor's
         // maximum output-report length. A successful write can therefore
         // return more than this four-byte command; only short/failed writes
         // are errors.
-        // SAFETY: an open HIDAPI handle and the fixed four-byte Triton report.
+        // SAFETY: an open HIDAPI handle and the fixed-size Triton report.
         let written = unsafe { (hid.write)(handle, report.as_ptr(), report.len()) };
-        hid_write_succeeded(written, report.len())
+        if hid_write_succeeded(written, report.len()) {
+            Ok(written as usize)
+        } else {
+            Err(written)
+        }
     }
 
     /// Reads one finger from one of Triton's two SDL touchpads.
@@ -445,6 +481,26 @@ mod haptic_transport_tests {
         assert!(!hid_write_succeeded(3, 4));
         assert!(!hid_write_succeeded(0, 4));
         assert!(!hid_write_succeeded(-1, 4));
+    }
+
+    #[test]
+    fn command_report_uses_zero_based_trackpad_indexes() {
+        use super::super::steam::HapticEffect;
+
+        assert_eq!(
+            encode_trackpad_haptic(
+                TritonTrackpadSide::Left,
+                HapticEffect { command: 0x01, gain_db: -3 },
+            ),
+            [0x82, 0x00, 0x01, 0xFD],
+        );
+        assert_eq!(
+            encode_trackpad_haptic(
+                TritonTrackpadSide::Right,
+                HapticEffect { command: 0x02, gain_db: -14 },
+            ),
+            [0x82, 0x01, 0x02, 0xF2],
+        );
     }
 }
 
@@ -886,13 +942,21 @@ impl Thread<'_> {
                 if let (Some(handle), Some(_)) = (pad.haptics, self.api.hid) {
                     let mut failed = false;
                     for (side, effect) in [
-                        (0x01, output.haptics.left),
-                        (0x02, output.haptics.right),
+                        (TritonTrackpadSide::Left, output.haptics.left),
+                        (TritonTrackpadSide::Right, output.haptics.right),
                     ] {
                         let Some(effect) = effect else {
                             continue;
                         };
-                        if !self.api.write_trackpad_haptic(handle, side, effect) {
+                        if let Err(written) = self.api.write_trackpad_haptic(handle, side, effect) {
+                            tracing::warn!(
+                                slot,
+                                side = side.report_value(),
+                                command = effect.command,
+                                gain_db = effect.gain_db,
+                                written,
+                                "Steam Controller trackpad haptics disabled after an HID output write failed"
+                            );
                             failed = true;
                             break;
                         }
