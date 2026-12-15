@@ -759,10 +759,10 @@ impl CardHeapSpace {
 
 /// Only for the periodic summary. Skip the breakdown on contention.
 pub(crate) fn card_heap_space() -> Option<CardHeapSpace> {
-    let pools = POOLS.try_lock().ok()?;
     let mut space = CardHeapSpace::default();
     for kind in CARD_KINDS {
-        for heap in pools[kind as usize].heaps.iter().flatten() {
+        let pool = POOLS[kind as usize].try_lock().ok()?;
+        for heap in pool.heaps.iter().flatten() {
             space.observe(heap.size, heap.free_bytes);
         }
     }
