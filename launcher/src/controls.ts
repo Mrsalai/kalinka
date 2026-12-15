@@ -554,7 +554,7 @@ export const friendlyDescriptions: Record<string, string> = {
   upscaler: '',
   upscaler_mode: '',
   ray_reconstruction: 'Uses DLSS to reduce noise in reflections and lighting.',
-  neural_rendering: 'Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.',
+  neural_rendering: 'Experimental DLSS 5 lighting and detail, off by default. Requires a current driver and an active upscaler (under Proton, only the NVIDIA-signed model). Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.',
   neural_rendering_scale: 'At 25%, the model processes fewer pixels, but lighting and fine detail may look softer. Display resolution stays the same.',
   upscaler_sharpening: '',
   upscaler_sharpener: 'RCAS reduces halos. CAS brings out fine detail.',

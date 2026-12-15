@@ -20,6 +20,7 @@ const SIGNER: &str = "NVIDIA Corporation";
 const INVALID: &str = "Invalid NVIDIA signature on nvngx_dlssnr.dll";
 const MISSING: &str = "Install DLSS 5 NR via Get Runtimes";
 const NO_NGX: &str = "The NVIDIA NGX core is unavailable";
+const WINE_COMPAT: &str = "openNR compatibility requires native Windows";
 const NOT_LOCAL: &str = "Use absolute local NGX model folders without redirects";
 const UNVERIFIED: &str = "Cannot verify all local copies of nvngx_dlssnr.dll";
 
@@ -82,8 +83,8 @@ fn workstation_card(model: &[&str]) -> Option<Card> {
     }
 }
 
-fn card(vendor: u32, wine: bool, name: &str) -> Option<Card> {
-    if vendor != 0x10de || wine {
+fn card(vendor: u32, name: &str) -> Option<Card> {
+    if vendor != 0x10de {
         return None;
     }
     let name = name.to_ascii_uppercase();
@@ -164,16 +165,57 @@ struct LocalCopy {
     model: File,
 }
 
+/// `IO_REPARSE_TAG_MOUNT_POINT`.
+const MOUNT_POINT: u32 = 0xA000_0003;
+
+/// Rejects any reparse point and the wrong kind of component. Under Wine,
+/// a directory that is a Unix mount point (`/`, a separate `/home`) is
+/// reported as a mount point reparse point although it redirects nowhere;
+/// only that tag, only on a directory and only under Wine is accepted.
+/// Wine reports Unix symbolic links as plain files and directories, so the
+/// NVIDIA signature check is what protects the model there.
 fn check_component(
     attributes: u32,
-    is_directory: bool,
+    tag: u32,
     directory: bool,
+    wine: bool,
 ) -> Result<(), &'static str> {
+    const DIRECTORY: u32 = 0x10;
     const REPARSE_POINT: u32 = 0x400;
-    if attributes & REPARSE_POINT != 0 || is_directory != directory {
+    let is_directory = attributes & DIRECTORY != 0;
+    let mount = wine && directory && tag == MOUNT_POINT;
+    if (attributes & REPARSE_POINT != 0 && !mount) || is_directory != directory {
         return Err(NOT_LOCAL);
     }
     Ok(())
+}
+
+/// The reparse tag of an open component, 0 when it is not a reparse point.
+fn reparse_tag(file: &File, attributes: u32) -> Result<u32, &'static str> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: RawHandle,
+            class: i32,
+            data: *mut u8,
+            size: u32,
+        ) -> i32;
+    }
+    if attributes & 0x400 == 0 {
+        return Ok(0);
+    }
+    // FILE_ATTRIBUTE_TAG_INFO: the attributes, then the reparse tag.
+    let mut info = [0u32; 2];
+    // SAFETY: FileAttributeTagInfo (9), live handle, output of the exact size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            9,
+            info.as_mut_ptr().cast(),
+            size_of_val(&info) as u32,
+        )
+    };
+    (ok != 0).then_some(info[1]).ok_or(UNVERIFIED)
 }
 
 fn open_component(path: &Path, directory: bool) -> Result<Option<File>, &'static str> {
@@ -194,8 +236,9 @@ fn open_component(path: &Path, directory: bool) -> Result<Option<File>, &'static
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(UNVERIFIED),
     };
-    let metadata = file.metadata().map_err(|_| UNVERIFIED)?;
-    check_component(metadata.file_attributes(), metadata.is_dir(), directory)?;
+    let attributes = file.metadata().map_err(|_| UNVERIFIED)?.file_attributes();
+    let tag = reparse_tag(&file, attributes)?;
+    check_component(attributes, tag, directory, crate::host::on_wine())?;
     Ok(Some(file))
 }
 
@@ -470,12 +513,8 @@ fn discover(host: &Host) -> Result<Selection, &'static str> {
     let desc = host
         .nr_adapter()
         .ok_or("Cannot identify the selected GPU")?;
-    let card = card(
-        desc.VendorId,
-        crate::host::on_wine(),
-        &String::from_utf16_lossy(&desc.Description),
-    )
-    .ok_or("Requires an eligible NVIDIA RTX GPU on native Windows")?;
+    let card = card(desc.VendorId, &String::from_utf16_lossy(&desc.Description))
+        .ok_or("Requires an eligible NVIDIA RTX GPU")?;
     let ngx = crate::dlss::ngx().ok_or(NO_NGX)?;
     let exe = std::env::current_exe().map_err(|_| "Cannot locate the program folder")?;
     let program = exe.parent().ok_or("Cannot locate the program folder")?;
@@ -493,6 +532,11 @@ fn discover(host: &Host) -> Result<Selection, &'static str> {
     }
     let caps = Parameters::new(ngx)?.probe();
     let route = select(card, !copies.is_empty(), driver, caps)?;
+    if route == Route::OpenNrDirect && crate::host::on_wine() {
+        // Only NVIDIA's signed runtime through NGX is known to work under
+        // Wine/Proton. The direct openNR path is untested there.
+        return Err(WINE_COMPAT);
+    }
     let compat = match route {
         Route::SignedNgx => None,
         Route::OpenNrDirect => Some(compatibility(program)?),
@@ -737,16 +781,35 @@ mod tests {
     fn compatibility_rejects_redirected_directory_and_dll() {
         // Exercise both kinds of final component without requiring permission
         // to create reparse points. The system junction test walks a real link.
-        assert_eq!(check_component(0x410, true, true), Err(NOT_LOCAL));
-        assert_eq!(check_component(0x420, false, false), Err(NOT_LOCAL));
-        assert_eq!(check_component(0x10, true, false), Err(NOT_LOCAL));
-        assert_eq!(check_component(0x20, false, true), Err(NOT_LOCAL));
-        assert_eq!(check_component(0x10, true, true), Ok(()));
-        assert_eq!(check_component(0x20, false, false), Ok(()));
+        for wine in [false, true] {
+            assert_eq!(
+                check_component(0x410, 0xA000_000C, true, wine),
+                Err(NOT_LOCAL)
+            );
+            assert_eq!(
+                check_component(0x420, MOUNT_POINT, false, wine),
+                Err(NOT_LOCAL)
+            );
+            assert_eq!(check_component(0x10, 0, false, wine), Err(NOT_LOCAL));
+            assert_eq!(check_component(0x20, 0, true, wine), Err(NOT_LOCAL));
+            assert_eq!(check_component(0x10, 0, true, wine), Ok(()));
+            assert_eq!(check_component(0x20, 0, false, wine), Ok(()));
+        }
     }
 
     #[test]
-    fn only_native_rtx_candidates_reach_the_ngx_probe() {
+    fn wine_mount_points_are_accepted_only_as_wine_directories() {
+        // Wine reports `/` and a separately mounted `/home` as mount points.
+        assert_eq!(
+            check_component(0x410, MOUNT_POINT, true, false),
+            Err(NOT_LOCAL)
+        );
+        assert_eq!(check_component(0x410, MOUNT_POINT, true, true), Ok(()));
+        assert_eq!(check_component(0x411, MOUNT_POINT, true, true), Ok(()));
+    }
+
+    #[test]
+    fn only_nvidia_rtx_candidates_reach_the_ngx_probe() {
         for name in [
             "NVIDIA GeForce RTX 2050 Laptop GPU",
             "GeForce RTX 2080Ti",
@@ -758,10 +821,9 @@ mod tests {
             "GeForce RTX 5070 Ti",
             "NVIDIA GeForce RTX 5080\0",
         ] {
-            assert!(card(0x10de, false, name).is_some());
-            assert!(card(0x10de, true, name).is_none());
-            assert!(card(0x1002, false, name).is_none());
-            assert!(card(0x8086, false, name).is_none());
+            assert!(card(0x10de, name).is_some());
+            assert!(card(0x1002, name).is_none());
+            assert!(card(0x8086, name).is_none());
         }
         for name in [
             "NVIDIA GeForce GTX 1080 Ti",
@@ -797,12 +859,12 @@ mod tests {
             "RTX 5000 Blackwell",
             "",
         ] {
-            assert_eq!(card(0x10de, false, name), None, "{name}");
+            assert_eq!(card(0x10de, name), None, "{name}");
         }
     }
 
     #[test]
-    fn workstation_models_require_native_nvidia_and_identify_the_architecture() {
+    fn workstation_models_require_nvidia_and_identify_the_architecture() {
         let legacy = [
             "RTX A400",
             "RTX A500 Laptop GPU",
@@ -841,10 +903,9 @@ mod tests {
             (&blackwell[..], Card::Blackwell),
         ] {
             for name in names {
-                assert_eq!(card(0x10de, false, name), Some(expected), "{name}");
-                assert_eq!(card(0x10de, true, name), None, "{name}");
-                assert_eq!(card(0x1002, false, name), None, "{name}");
-                assert_eq!(card(0x8086, false, name), None, "{name}");
+                assert_eq!(card(0x10de, name), Some(expected), "{name}");
+                assert_eq!(card(0x1002, name), None, "{name}");
+                assert_eq!(card(0x8086, name), None, "{name}");
             }
         }
     }
@@ -917,7 +978,7 @@ mod tests {
                 Card::Blackwell,
             ),
         ] {
-            let adapter = card(0x10de, false, name).unwrap();
+            let adapter = card(0x10de, name).unwrap();
             assert_eq!(adapter, expected, "{name}");
             assert_eq!(
                 select(adapter, false, Some(MIN_DRIVER), ready),

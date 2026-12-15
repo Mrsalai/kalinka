@@ -9,7 +9,8 @@
 //! Feature 18 is reserved in the public NGX headers. The parameter names
 //! come from the community integrations and may change with the driver.
 //!
-//! Native Windows, GeForce RTX only. Every copy of nvngx_dlssnr.dll on
+//! GeForce RTX only: on Windows, and under Wine/Proton with the signed
+//! model through NGX (the openNR backend stays Windows-only). Every copy of nvngx_dlssnr.dll on
 //! NGX's search path must be Authenticode-signed by NVIDIA Corporation.
 //! Prefer the signed model when NGX reports support. The separate openNR
 //! backend accepts only the pinned build in dlss-nr-compat, outside NGX's
