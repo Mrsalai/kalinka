@@ -198,6 +198,64 @@ fn manual_and_update_backups_preserve_dates_and_do_not_migrate_config() {
 }
 
 #[test]
+fn a_changed_core_backs_up_saves_once_before_it_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let title = data.join(TITLE);
+    let core = temp.path().join("vodka.exe");
+    let launch = || before_new_core(&data, &core).unwrap();
+    let count = || backup::list(&title).unwrap().len();
+
+    // Nothing to back up on a new installation, but the core is remembered.
+    write(&core, b"first");
+    assert!(launch().is_none());
+    write(&title.join(LEGACY), b"progress");
+    assert!(launch().is_none());
+
+    // A release build is named by its ID, any other by its hash.
+    write(&core, b"MZ...VODKA-BUILD-ID:123456789abc-20261212000000;");
+    let first = launch().unwrap();
+    assert_eq!(
+        first.reason,
+        "Before update to build 123456789abc-20261212000000"
+    );
+    write(&title.join(LEGACY), b"newer");
+    assert_eq!(
+        fs::read(first.path.join("profile/game/SARC0001/save")).unwrap(),
+        b"progress"
+    );
+    assert!(launch().is_none());
+    assert_eq!(count(), 1);
+
+    // Going back to an earlier core is a change too.
+    write(&core, b"first");
+    assert_eq!(
+        launch().unwrap().reason,
+        "Before update to build a7937b64b8ca"
+    );
+
+    // Saves from before this record existed are backed up at once.
+    fs::remove_file(title.join("last-core.sha256")).unwrap();
+    assert!(launch().is_some());
+    assert_eq!(count(), 3);
+}
+
+#[test]
+fn a_failed_backup_for_a_changed_core_is_tried_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let title = temp.path().join(TITLE);
+    let core = temp.path().join("vodka.exe");
+    assert!(before_new_core(temp.path(), &core).is_err());
+    write(&core, b"core");
+    write(&title.join("saves"), b"not a folder");
+    assert!(before_new_core(temp.path(), &core).is_err());
+    assert!(!title.join("last-core.sha256").exists());
+    fs::remove_file(title.join("saves")).unwrap();
+    write(&title.join(LEGACY), b"progress");
+    assert!(before_new_core(temp.path(), &core).unwrap().is_some());
+}
+
+#[test]
 fn restore_rejects_paths_missing_records_and_partial_trees_without_displacing_progress() {
     let temp = tempfile::tempdir().unwrap();
     let title = temp.path();

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 mod backup;
 pub(crate) mod commands;
-pub(crate) use backup::before_update;
+pub(crate) use backup::{before_new_core, before_update};
 
 const IMPORT_BUSY: &str = "Stop the current operation before importing saves.";
 const SAVE_BUSY: &str = "Stop the current operation before changing saves.";
@@ -31,6 +31,7 @@ enum Reason {
     Import(String),
     Restore,
     Update(String),
+    Core(String),
 }
 
 impl Reason {
@@ -40,6 +41,8 @@ impl Reason {
             Self::Import(source) => format!("Before import from {source}"),
             Self::Restore => "Before restore".into(),
             Self::Update(version) => format!("Before update to v{version}"),
+            // The Saves page translates this prefix.
+            Self::Core(build) => format!("Before update to build {build}"),
         }
     }
 
