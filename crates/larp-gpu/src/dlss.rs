@@ -319,6 +319,12 @@ fn selection() -> u64 {
     }
 }
 
+/// DLSS or FSR answers as the title was last told, or as asked before it
+/// was told anything (for the settings menu).
+pub(crate) fn on() -> bool {
+    upscaler() != OWN
+}
+
 /// TAAU supplies no frame-generation inputs. Before the first selection
 /// only an explicit TAAU request counts. Auto can still be probing adapters.
 /// A live change takes effect at the same reset as the render targets.
