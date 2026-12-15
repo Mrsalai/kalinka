@@ -2753,9 +2753,7 @@ fn next(worker: usize, plan: &WorkerPlan) -> Option<Arc<Pending>> {
             return None;
         }
         let bulk = bulk_building();
-        let mut headroom = None;
-        let mut sample = || *headroom.get_or_insert_with(avail_memory_headroom);
-        if bulk && queue.pause_for_memory(worker, &mut sample) {
+        if bulk && queue.pause_for_memory(worker, compile_headroom) {
             queue.done(worker);
             // Hand the wake to another eligible worker before parking. Worker
             // zero always drains, even if this was the only job enqueued.
@@ -2770,7 +2768,7 @@ fn next(worker: usize, plan: &WorkerPlan) -> Option<Arc<Pending>> {
         if matches!(work, Work::Any) && crate::drivercache::pressure_check_pending()
             && PHASE_PRELOADS.enabled(bulk)
             && let Some(floor) = drawn_floor
-            && let Some(delay) = queue.preload_delay(floor, Instant::now(), sample)
+            && let Some(delay) = queue.preload_delay(floor, Instant::now(), avail_memory_headroom)
         {
             queue.done(worker);
             queue = work.signal().wait_timeout(queue, delay)
@@ -3015,15 +3013,25 @@ fn worker_count() -> WorkerPlan {
 /// physical free RAM (`ullAvailPhys`): monitoring both prevents high-core
 /// compile bursts from exhausting physical RAM and disk-thrashing a System
 /// Managed pagefile while virtual commit still looks healthy (#239).
-///
-/// The commit side also counts the room a paging file can still grow into
-/// (#1657). Windows grows a System Managed paging file only once commit
-/// presses against the current limit, so `ullAvailPageFile` alone keeps bulk
-/// compile at one or two workers before Windows ever grows it. The physical
-/// RAM side is unchanged, and growth stops counting once the paging file's
-/// drive is down to [`PAGEFILE_DISK_RESERVE`].
 pub(crate) fn avail_memory_headroom() -> Option<(u64, u64)> {
-    memory_status().map(|m| (m.ull_avail_page_file.saturating_add(pagefile_growth()), m.ull_avail_phys))
+    memory_status().map(|m| (m.ull_avail_page_file, m.ull_avail_phys))
+}
+
+/// [`avail_memory_headroom`] for the pipeline compile throttle alone, with
+/// the room a paging file can still grow into on the commit side (#1657).
+/// Windows grows a System Managed paging file only once commit presses
+/// against the current limit, so `ullAvailPageFile` alone keeps bulk compile
+/// at one or two workers before Windows ever grows it. Free physical RAM
+/// still limits it as before, and growth stops counting once the paging
+/// file's drive is down to [`PAGEFILE_DISK_RESERVE`]. The other callers of
+/// `avail_memory_headroom` (preloads, upload heaps, the driver cache's trim)
+/// keep the plain figure: they give memory back before the file has to grow.
+pub(crate) fn compile_headroom() -> Option<(u64, u64)> {
+    memory_status().map(|m| compile_headroom_for(&m, pagefile_growth()))
+}
+
+fn compile_headroom_for(m: &MemoryStatusEx, growth: u64) -> (u64, u64) {
+    (m.ull_avail_page_file.saturating_add(growth), m.ull_avail_phys)
 }
 
 /// Free space left on a paging file's drive before its growth stops counting
@@ -4800,12 +4808,25 @@ mod tests {
     fn growable_paging_file_keeps_bulk_compile_unthrottled_but_ram_still_limits_it() {
         // #1657: 1.1 GiB commit left on a 4 GiB System Managed file, 10 GiB of
         // RAM free. Without the growth the queue drops to two workers.
-        let commit = GIB + GIB / 10;
-        let phys = 10 * GIB;
-        assert_eq!(effective_compile_slots(8, Some(commit.min(phys))), THROTTLED_WORKERS);
+        let mut m = memory_status().expect("this PC's memory status");
+        (m.ull_avail_page_file, m.ull_avail_phys) = (GIB + GIB / 10, 10 * GIB);
+        let slots = |m: &MemoryStatusEx, growth: u64| {
+            let (commit, phys) = compile_headroom_for(m, growth);
+            effective_compile_slots(8, Some(commit.min(phys)))
+        };
+        assert_eq!(slots(&m, 0), THROTTLED_WORKERS);
         let grow = growth_room(&[pagefile(r"C:\", 4, 48)], |_: &str| Some(1000 * GIB));
-        assert_eq!(effective_compile_slots(8, Some((commit + grow).min(phys))), 8);
+        assert_eq!(slots(&m, grow), 8);
+        // The worker queue itself keeps compiling on that sample, and parks without the growth.
+        let bulk = |growth: u64| {
+            let mut queue = Queue::new();
+            assert_eq!(queue.push(&Arc::new(Pending::new(Vec::new(), None)), QUEUED), Some(true));
+            queue.pause_for_memory(2, || Some(compile_headroom_for(&m, growth)))
+        };
+        assert!(bulk(0));
+        assert!(!bulk(grow));
         // Free RAM is still the tighter limit when it runs out (#239, #244).
-        assert_eq!(effective_compile_slots(8, Some((commit + grow).min(GIB / 2))), 1);
+        m.ull_avail_phys = GIB / 2;
+        assert_eq!(slots(&m, grow), 1);
     }
 }
