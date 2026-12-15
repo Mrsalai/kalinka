@@ -4714,9 +4714,17 @@ struct Deferred {
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
-    /// Buffer ranges refreshed since the last title copy (host copy,
-    /// address, bytes): refreshing them again would find the same bytes.
+    /// Buffer ranges refreshed since the last title copy that wrote one of
+    /// them (host copy, address, bytes): refreshing them again would find
+    /// the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
+    /// The title memory of `refreshed`'s ranges and of the fills since
+    /// ([`HostList::defer_fill`]), as `[from, to)` in order,
+    /// those that meet joined: a title copy that writes none of it leaves
+    /// `refreshed` (and the list's `refresh_epoch`, with the caches of
+    /// `crate::draw` keyed on it) standing ([`HostList::defer_copy`]).
+    /// Emptied with `refreshed`.
+    asked: Vec<(usize, usize)>,
     /// Where in `copies` each host copy's latest `Step::Refresh` (key: the
     /// copy's pointer) and `Step::Exact` (key: the pointer with bit 0 set)
     /// are, since `refreshed` was last emptied, a `Step::Copy` was pushed
@@ -4798,6 +4806,53 @@ fn coalesce_gap() -> Option<usize> {
     })
 }
 
+/// Whether a title copy ends a list's refreshes only when it writes title
+/// memory one of them read ([`Deferred::copy_pushed`]); `LARP_COPY_EPOCH_RANGES=0`
+/// ends them at every copy, as before (for A/B runs).
+fn copy_epoch_ranges() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var_os("LARP_COPY_EPOCH_RANGES").is_some_and(|v| v == "0");
+        if on {
+            tracing::debug!("title copies end a list's refreshes only where they write what one read");
+        } else {
+            tracing::debug!("title copies end a list's refreshes at every copy (ranges off)");
+        }
+        on
+    })
+}
+
+/// Joins `[from, to)` into `ranges` (in order, those that meet joined, as
+/// [`touches`] reads them). A range at or after the last one, the usual
+/// case for rings and for title addresses asked in order, takes no search.
+fn join_range(ranges: &mut Vec<(usize, usize)>, from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
+    if let Some(last) = ranges.last_mut()
+        && from >= last.0
+    {
+        if from <= last.1 {
+            last.1 = last.1.max(to);
+            return;
+        }
+        ranges.push((from, to));
+        return;
+    }
+    if ranges.is_empty() {
+        ranges.push((from, to));
+        return;
+    }
+    let first = ranges.partition_point(|&(_, b)| b < from);
+    let after = first + ranges[first..].partition_point(|&(a, _)| a <= to);
+    if first == after {
+        ranges.insert(first, (from, to));
+    } else {
+        ranges[first] = (from.min(ranges[first].0), to.max(ranges[after - 1].1));
+        ranges.drain(first + 1..after);
+    }
+}
+
 /// Batched handle for deferring multiple buffer refreshes / owned holds under one
 /// [`HostList::deferred`] lock acquisition.
 pub(crate) struct DeferredRefreshBatch<'a> {
@@ -4854,7 +4909,23 @@ impl Deferred {
     /// memory was pushed): the steps after it start anew.
     fn refreshes_end(&mut self) {
         self.refreshed.clear();
+        self.asked.clear();
         self.latest.clear();
+    }
+
+    /// A title copy into `[dst, dst + len)` was pushed: whether it ended
+    /// `refreshed` (it writes title memory a refresh since the last end
+    /// read, or ranges are not kept: [`copy_epoch_ranges`]). Either way
+    /// `latest` ends: a refresh asked after the copy must not widen a step
+    /// done before it.
+    fn copy_pushed(&mut self, dst: usize, len: usize) -> bool {
+        if !copy_epoch_ranges() || touches(&self.asked, dst, dst.saturating_add(len)) {
+            self.refreshes_end();
+            true
+        } else {
+            self.latest.clear();
+            false
+        }
     }
 
     /// A plain refresh (`exact` false: `Step::Refresh`) or an exact one
@@ -4884,6 +4955,9 @@ impl Deferred {
         if !self.refreshed.insert(key) {
             return;
         }
+        if copy_epoch_ranges() {
+            join_range(&mut self.asked, address, address.saturating_add(len));
+        }
         let slot = copy | usize::from(exact);
         if let Some(gap) = coalesce_gap()
             && let Some(&at) = self.latest.get(&slot)
@@ -4912,19 +4986,7 @@ impl Deferred {
     }
 
     fn note_gpu_write(&mut self, address: usize, len: usize) {
-        let end = address.saturating_add(len);
-        if address >= end {
-            return;
-        }
-        let ranges = &mut self.gpu_writes;
-        let first = ranges.partition_point(|&(_, b)| b < address);
-        let after = first + ranges[first..].partition_point(|&(a, _)| a <= end);
-        if first == after {
-            ranges.insert(first, (address, end));
-        } else {
-            ranges[first] = (address.min(ranges[first].0), end.max(ranges[after - 1].1));
-            ranges.drain(first + 1..after);
-        }
+        join_range(&mut self.gpu_writes, address, address.saturating_add(len));
     }
 
     /// What dropping it and taking a new one did, keeping the containers'
@@ -4941,6 +5003,7 @@ impl Deferred {
             copies_held,
             held,
             refreshed,
+            asked,
             latest,
             textures,
             writes,
@@ -4970,6 +5033,7 @@ impl Deferred {
         copies_held.reuse();
         held.reuse();
         refreshed.reuse();
+        asked.reuse();
         latest.reuse();
         textures.reuse();
         writes.reuse();
@@ -13530,16 +13594,32 @@ impl HostList {
     ///
     /// Each copy is done at submission through the kernel, which reports a
     /// page that is not there instead of faulting (`copy_mapped`), tells
-    /// the write watch and the guards, and ends the refreshes gathered so
-    /// far: a call into the kernel for some 480 bytes, 14,042 times a frame
+    /// the write watch and the guards, and may end the refreshes gathered
+    /// so far: a call into the kernel for some 480 bytes, 14,042 times a frame
     /// in one run (6.8 MB; "moves 19 ms" with the refreshes' own reads).
+    ///
+    /// The refreshes gathered so far end (and `refresh_epoch` moves, with
+    /// the caches `crate::draw` keys on it) only when the copy writes title
+    /// memory one of them read ([`Deferred::copy_pushed`]): a copy into
+    /// memory no draw of this list has read yet leaves every refresh asked
+    /// reading what it would read after the copy, and every view made on it
+    /// standing. Ending them at each copy cost the list most of its caching
+    /// when copies come between draws.
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize, from: StepFrom) {
         let mut deferred = self.deferred();
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
-        deferred.refreshes_end();
-        self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
+        let ended = deferred.copy_pushed(dst as usize, len);
+        if ended {
+            self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(deferred);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            if ended { crate::copystat::C::CopyEpochEnded } else { crate::copystat::C::CopyEpochKept },
+            1,
+        );
     }
 
     /// `len` bytes of the host copy `shadow` from title
@@ -13716,10 +13796,19 @@ impl HostList {
     /// constant view whose source is in the transient pool:
     /// `crate::fillclose`.)
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize, from: StepFrom) {
+        let title = src as usize;
         // A piece's address is not memory: its system copy is read
         // (`crate::pieces`).
         let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
         let mut deferred = self.deferred();
+        // `crate::draw` keeps the filled upload memory on `refresh_epoch`
+        // (`cbv_gpu_cache`, `fed_srv_pad_cache`): a title copy over the title
+        // bytes read here must move the epoch, as it does over a refresh's
+        // ([`Deferred::copy_pushed`]), or a later draw binds what the fill
+        // read before the copy.
+        if copy_epoch_ranges() {
+            join_range(&mut deferred.asked, title, title.saturating_add(len));
+        }
         if deferred.at_close.hold(dst as usize, src as usize, len, from) {
             return;
         }
@@ -19633,6 +19722,34 @@ mod removal_report_tests {
         assert_eq!(deferred.gpu_writes, [(8, 48), (usize::MAX - 8, usize::MAX)]);
         deferred.clear();
         assert!(deferred.gpu_writes.is_empty());
+    }
+
+    #[test]
+    fn title_copies_end_refreshes_only_over_what_they_read() {
+        if !copy_epoch_ranges() {
+            return;
+        }
+        let mut deferred = Deferred::default();
+        // As `Deferred::refresh` notes them, rings asked in order among them.
+        for (address, end) in [(0x1000, 0x1100), (0x1100, 0x1200), (0x3000, 0x3040), (0x2000, 0x2100)] {
+            deferred.refreshed.insert((1, address, end - address));
+            join_range(&mut deferred.asked, address, end);
+        }
+        assert_eq!(deferred.asked, [(0x1000, 0x1200), (0x2000, 0x2100), (0x3000, 0x3040)]);
+        deferred.latest.insert(1, 0);
+        // Beside what was read (touching is not writing it): refreshes stand,
+        // `latest` ends.
+        assert!(!deferred.copy_pushed(0x1200, 0x100));
+        assert!(!deferred.copy_pushed(0x0f00, 0x100));
+        assert!(!deferred.copy_pushed(0x2100, 0xf00));
+        assert!(!deferred.copy_pushed(0x2000, 0));
+        assert_eq!(deferred.refreshed.len(), 4);
+        assert!(deferred.latest.is_empty());
+        // Over one byte of it: all end.
+        assert!(deferred.copy_pushed(0x303f, 0x10));
+        assert!(deferred.refreshed.is_empty() && deferred.asked.is_empty());
+        // Nothing read since: a copy anywhere leaves them standing.
+        assert!(!deferred.copy_pushed(0x303f, 0x10));
     }
 
     #[cfg(windows)]

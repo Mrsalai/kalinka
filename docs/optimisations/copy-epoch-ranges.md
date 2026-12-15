@@ -3,6 +3,33 @@
 **Kind:** CPU (translators) and driver CPU (vkd3d-proton). **Expected gain:** medium to high if title
 copies interleave with draws. **Effort:** medium. **Risk:** medium (cache correctness).
 
+## Status
+
+Items 1 and 2 are implemented in `host.rs` but not built or measured yet:
+
+- `Deferred::asked` is a sorted, joined set of the title ranges (`[from, to)`) of every refresh that
+  `refreshed` took. `join_range` adds to it, with no search for a range at or after the last one,
+  and `refreshes_end` empties it. Title addresses are compared, not per-copy offsets, so two host
+  copies over the same title memory are both covered.
+- `HostList::defer_copy` calls `Deferred::copy_pushed`. That ends `refreshed` and bumps
+  `refresh_epoch` only when the copy's destination overlaps `asked` (`touches`; touching is not
+  overlapping). `latest` is cleared at every copy anyway. Otherwise a refresh asked after the copy
+  could widen a step that runs before it and read the old bytes.
+- Fills (`HostList::defer_fill`) add their title source range to `asked` too: `draw.rs` keeps the
+  filled upload memory on the epoch (`cbv_gpu_cache`, `fed_srv_pad_cache`), so a copy over the bytes
+  a fill read must move it, or a later draw binds the pre-copy snapshot. (Found in review before the
+  first build; the first draft recorded only refreshes.)
+- `defer` (`Step::Run`, arbitrary work) still ends everything unconditionally.
+- `LARP_COPY_EPOCH_RANGES=0` restores the old behaviour (an epoch per copy) for A/B runs.
+- Diagnostics: the `copies per frame` line now ends with the recorded title copies that ended a
+  list's refreshes and those that left them standing.
+
+Item 3 (vertex-buffer diff per slot) was done separately in `draw.rs` (`State::host_vertex`, see
+[gpu-and-driver.md](gpu-and-driver.md)).
+
+The invariant behind `refresh_key` is unchanged: while the key stands, every refresh the list
+asked is in `refreshed`, and none of them ran before a copy that wrote its bytes.
+
 ## What happens today
 
 `HostList::defer_copy` (`host.rs` ~13380) and `defer` (~14243) run for every title
