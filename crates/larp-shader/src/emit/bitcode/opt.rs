@@ -10328,10 +10328,6 @@ impl Module {
                 let mut terms: Vec<V> = Vec::new();
                 let collected = if is_fdiv {
                     self.collect_finite_abs_terms(denom, &mut terms, 6)
-                        || {
-                            terms.clear();
-                            self.collect_finite_square_terms(denom, &mut terms, 6)
-                        }
                 } else {
                     self.collect_finite_square_terms(denom, &mut terms, 6)
                 };
@@ -19479,6 +19475,53 @@ mod pr3145_tests {
             })
             .count();
         assert_eq!(fmaxes, 1, "L1-norm denominator should be clamped once with FMax");
+    }
+
+    #[test]
+    fn legacy_mul_does_not_clamp_l2_square_sum_fdiv() {
+        // Normal inputs < 2^-63 square to +0.0 even without FTZ; clamping d = x*x + y*y
+        // to FLT_MIN would change guarded x * (k / d) from +Inf to a small finite value.
+        let mut s = crate::emit::shader::Shader::new(true);
+        let b = s.entry;
+        let k0 = s.m.i32(0);
+        let k0_8 = s.m.i8(0);
+        let k1_8 = s.m.i8(1);
+        let undef = s.m.undef(s.t.i32);
+        let x = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[k0, k0, k0_8, undef]);
+        let y = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &[k0, k0, k1_8, undef]);
+        let xx = s.m.bin(b, Bin::Mul, x, x);
+        let yy = s.m.bin(b, Bin::Mul, y, y);
+        let l2 = s.m.bin(b, Bin::Add, xx, yy);
+        let k = s.m.f32((2.0f32.powi(-80)).to_bits());
+        let zero = s.m.f32(0.0f32.to_bits());
+        let q = s.m.bin(b, Bin::SDiv, k, l2);
+        let prod = s.m.bin(b, Bin::Mul, x, q);
+        let cmp = s.m.cmp(b, pred::OEQ, x, zero);
+        let guarded = s.m.select(b, cmp, zero, prod);
+
+        let void = s.t.void;
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k0, k0, k0_8, guarded]);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.set_fast_fp(true);
+        s.m.optimise_with_profile(DEAD | FOLD, crate::emit::by_hash::OptProfile::Auto);
+
+        let selects = s.m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(s.m.insts[id as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(selects, 1, "L2-norm fdiv must keep legacy_mul zero guard");
+        let fmaxes = s.m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| {
+                matches!(&s.m.insts[id as usize].op, Op::Call(f, args)
+                    if s.m.funcs[*f as usize].name == "dx.op.binary.f32"
+                        && args.first().and_then(|&op| s.m.int_value(op)) == Some(35))
+            })
+            .count();
+        assert_eq!(fmaxes, 0, "L2-norm fdiv denominator must not be clamped with FMax");
     }
 
     #[test]
