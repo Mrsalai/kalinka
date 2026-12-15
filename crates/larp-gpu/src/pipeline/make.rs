@@ -1378,7 +1378,9 @@ fn bump(p: &Arc<Pending>) {
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
 fn claim(p: &Pending) -> bool {
-    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).claim(p)
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut queue = _queue;
+    queue.claim(p)
 }
 
 /// Makes `p` on this thread ([`claim`]ed): counted as a worker counts it,
