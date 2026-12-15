@@ -385,6 +385,8 @@ pub(crate) fn run(
         LAYOUT_UNORDERED_ACCESS,
         ACCESS_SHADER_RESOURCE,
     );
+    // Barriers the title queued on this list go first (LARP_COALESCE_LIST_BARRIERS).
+    list.flush_pending_barriers();
     let cmd = &list.list;
     let params = [
         size[0],

@@ -166,8 +166,8 @@ fn an_scc_join_around_a_group_barrier_in_several_waves_is_refused_not_widened() 
     }
 }
 
-/// The constant-cost classifier keeps lane pairs (0.6.3's rule and larp-RT's); the
-/// screen-space trace needs the full tile on Wave32 and has the guarded read of LDS[0]
+/// The constant-cost classifier uses lane pairs (reversible via `LARP_PAIRED_SHADOWS=0`);
+/// the screen-space trace needs the full tile on Wave32 and has the guarded read of LDS[0]
 /// (VODKA #468).
 #[test]
 fn local_shadow_tiles_keep_lane_pairs_with_the_trace_lds_guard() {

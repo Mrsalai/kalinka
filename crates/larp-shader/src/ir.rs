@@ -486,6 +486,7 @@ fn unspill(
         .collect();
     let mut webs = site_webs(&candidates, &parks, &partner, &graph);
     // A code of its own for every parked lane that has none yet, from the codes `left` has free.
+    // Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1).
     let single_codes = |mut left: [bool; 256]| -> Option<Vec<((u8, u32), u8)>> {
         let mut out = Vec::new();
         for &slot in slots.iter().filter(|&&s| !codes.iter().any(|c| c.0 == s)) {
@@ -510,6 +511,7 @@ fn unspill(
             }
             singles
         }
+        None if !crate::paired_shadows() => return Vec::new(),
         None => {
             webs.clear();
             let Some(singles) = single_codes(free) else {

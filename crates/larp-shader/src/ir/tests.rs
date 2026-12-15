@@ -320,6 +320,7 @@ fn a_parked_pair_another_save_or_restore_shares_stays_two_scalars() {
         assert!(!instructions(&p, "s_mov_b32").is_empty(), "{name}");
     }
 }
+
 /// The pair of `a_pair_parked_in_lanes_that_hold_other_scalars_elsewhere_moves_as_a_pair`
 /// (s[20:21] in lanes 4 and 5 of v10, lane 4 reused for s30), then
 /// `fillers` other scalars parked one lane each (s40 into lanes of v11.. and back into s41).
