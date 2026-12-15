@@ -55,14 +55,14 @@ root.geometry('1100x160+40+40')
 root.attributes('-topmost', True)  # stays above the game
 top = tk.Frame(root, bg='#111')
 top.pack(fill='x', padx=8, pady=(6, 2))
-status = tk.Label(top, text='Waiting for the game (test VODKA build with LARP_MIXLOG=1)...',
+status = tk.Label(top, text='Waiting for the game (VODKA with LARP_MIXLOG=1)...',
                   fg='#ccc', bg='#111', anchor='w', font=('Segoe UI', 10))
 status.pack(side='left')
 unsolo_btn = tk.Button(top, text='Unsolo', command=lambda: set_solo(-1))
 unsolo_btn.pack(side='right')
 solo_label = tk.Label(top, text='', fg='#ff66ff', bg='#111', font=('Segoe UI', 10, 'bold'))
 solo_label.pack(side='right', padx=10)
-hint = tk.Label(root, text='Click a channel to SOLO it: the TV goes quiet and only that channel plays '
+hint = tk.Label(root, text='Click a channel to SOLO it: the main output goes quiet and only that channel plays '
                 'on the controller speaker. Click it again (or Unsolo) to stop.   '
                 'Bright bar = sounding now, white tick = peak in last 3 s, yellow = seconds since loud.',
                 fg='#888', bg='#111', anchor='w', font=('Segoe UI', 9))
