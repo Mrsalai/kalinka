@@ -15482,7 +15482,7 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 let mut lane = self.console_lane();
-                if every_lane && !self.x.native.wave64 {
+                if every_lane && !self.x.native.wave64 && host_max_wave() != 32 {
                     // The lane's own number in a wave32 program is 0 to 31, and a
                     // host wave of 64 is two of its waves: lanes 32 to 63 are 0 to
                     // 31 of the second. Left as the host's lane, the count below
@@ -15493,8 +15493,9 @@ impl<'a> Lower<'a> {
                     // grid's cell it reads): on RADV, whose pixel waves are 64
                     // lanes, the upper half of each wave, 4 rows of every 8, read
                     // one corner in every pixel, another each frame, and windows
-                    // showed bands that flickered. Nothing changes in a host wave
-                    // of 32.
+                    // showed bands that flickered. A host whose widest wave is 32
+                    // needs no mask. Not `host_uses_wave32`: that is also so in
+                    // `with_forced_wave32`, on hosts that run waves of 64.
                     lane = m31(self, lane);
                 }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
@@ -19228,7 +19229,12 @@ pub(super) mod int_image_load_tests {
         // lane is masked to the console's wave: one `and` more than the same
         // program as wave64, whose lanes count to 63. Without it lanes 32 to 63
         // all get 32, and glass that dithers by lane number shows bands.
-        let ands = |wave64, lo, hi| dxil_ands(&emit_lane_number_ps(wave64, lo, hi));
+        let on_host = |host32, wave64, lo, hi| {
+            crate::with_translation_setting(&super::TEST_HOST_WAVE32, Some(host32), || {
+                emit_lane_number_ps(wave64, lo, hi)
+            })
+        };
+        let ands = |wave64, lo, hi| dxil_ands(&on_host(false, wave64, lo, hi));
         let (wave32, wave64) = (ands(false, true, false), ands(true, true, false));
         assert_eq!(wave32, wave64 + 1, "`and`s, low half: wave32 {wave32}, wave64 {wave64}");
         // `v_mbcnt_hi_u32_b32 vN, -1, x` counts the lanes below from lane 32 on.
@@ -19237,7 +19243,7 @@ pub(super) mod int_image_load_tests {
         // added 0 to 31. Here the builder folds that to a constant, so the
         // wave32 program reads no lane for it and comes out smaller than the
         // wave64 one, which counts its upper half.
-        let hi = |wave64| emit_lane_number_ps(wave64, false, true);
+        let hi = |wave64| on_host(false, wave64, false, true);
         let (wave32, wave64) = (hi(false), hi(true));
         assert_eq!(dxil_ands(&wave32), 0, "high half, wave32");
         assert!(wave32.len() < wave64.len(), "high half: wave32 {} bytes, wave64 {}", wave32.len(), wave64.len());
@@ -19246,6 +19252,15 @@ pub(super) mod int_image_load_tests {
         // `and` more for the two of them.
         let (wave32, wave64) = (ands(false, true, true), ands(true, true, true));
         assert_eq!(wave32, wave64 + 1, "`and`s, the pair: wave32 {wave32}, wave64 {wave64}");
+        // A host whose widest wave is 32 lanes has no lane past 31: no mask, and
+        // the pair is the very program it is as wave64. The optimizer drops the
+        // `and` there, but a mask still changes the program's bytes.
+        let pair = |wave64| on_host(true, wave64, true, true);
+        assert!(pair(false) == pair(true), "the pair on a host of 32-lane waves");
+        // The retry with the forms for 32 lanes runs on hosts of 64-lane waves,
+        // and a pixel program still cannot declare its wave size: masked.
+        let forced = super::with_forced_wave32(|| emit_lane_number_ps(false, true, false));
+        assert_eq!(dxil_ands(&forced), ands(false, true, false), "forced wave32");
     }
 
     #[test]
