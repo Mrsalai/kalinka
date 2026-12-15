@@ -1723,6 +1723,97 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "microbenchmark; run in release mode with --ignored --nocapture"]
+    fn benchmark_pack_store_vs_legacy_files() -> std::io::Result<()> {
+        const COUNT: usize = 5_000;
+        const BLOB_LEN: usize = 16 * 1024;
+        let payload = vec![0xA5u8; BLOB_LEN];
+        let keys: Vec<(String, [u8; 16])> = (0..COUNT)
+            .map(|i| {
+                let s = format!("{:02x}{:030x}", i & 0xFF, i);
+                let k = parse_hex::<16>(&s).unwrap();
+                (s, k)
+            })
+            .collect();
+
+        // 1. Legacy per-file blobs/XX/YYYY (temp file + write + rename)
+        let legacy_root = std::env::temp_dir().join(format!("larp-bench-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&legacy_root);
+        std::fs::create_dir(&legacy_root)?;
+        let t0 = Instant::now();
+        for (name, _) in &keys {
+            let path = path_of(&legacy_root, name);
+            if let Some(p) = path.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            let tmp = path.with_extension("tmp");
+            let mut buf = Vec::with_capacity(HEADER + payload.len());
+            buf.extend_from_slice(&header(&payload));
+            buf.extend_from_slice(&payload);
+            std::fs::write(&tmp, &buf)?;
+            std::fs::rename(&tmp, &path)?;
+        }
+        let legacy_write = t0.elapsed();
+
+        let t1 = Instant::now();
+        let legacy_idx = DiskIndex::scan(&legacy_root);
+        let legacy_scan = t1.elapsed();
+        assert!(legacy_idx.contains(&keys[0].1));
+
+        let t2 = Instant::now();
+        for (name, _) in &keys {
+            let bytes = std::fs::read(path_of(&legacy_root, name))?;
+            assert!(validated_payload(&bytes).is_some());
+        }
+        let legacy_read = t2.elapsed();
+
+        // 2. 16-shard PackStore (packs/0.pack..f.pack)
+        let pack_root = std::env::temp_dir().join(format!("larp-bench-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pack_root);
+        std::fs::create_dir(&pack_root)?;
+        let store = PackStore::open(&pack_root);
+        let t3 = Instant::now();
+        for (_, key) in &keys {
+            store.shards[PackStore::shard_of(key)].append_blob(*key, &payload, false)?;
+        }
+        let pack_write = t3.elapsed();
+        drop(store);
+
+        let t4 = Instant::now();
+        let reopened = PackStore::open(&pack_root);
+        let pack_scan = t4.elapsed();
+        assert_eq!(reopened.all_keys().len(), COUNT);
+
+        let t5 = Instant::now();
+        for (_, key) in &keys {
+            assert!(matches!(
+                reopened.shards[PackStore::shard_of(key)].read_blob(key),
+                Some(Found::Blob(_))
+            ));
+        }
+        let pack_read = t5.elapsed();
+        drop(reopened);
+
+        println!(
+            "BENCHMARK ({COUNT} x {} KiB blobs on Windows NTFS):\n  Write: legacy={:.1} ms vs pack={:.1} ms ({:.2}x faster)\n  Scan:  legacy={:.1} ms vs pack={:.1} ms ({:.2}x faster)\n  Read:  legacy={:.1} ms vs pack={:.1} ms ({:.2}x faster)",
+            BLOB_LEN / 1024,
+            legacy_write.as_secs_f64() * 1e3,
+            pack_write.as_secs_f64() * 1e3,
+            legacy_write.as_secs_f64() / pack_write.as_secs_f64().max(1e-9),
+            legacy_scan.as_secs_f64() * 1e3,
+            pack_scan.as_secs_f64() * 1e3,
+            legacy_scan.as_secs_f64() / pack_scan.as_secs_f64().max(1e-9),
+            legacy_read.as_secs_f64() * 1e3,
+            pack_read.as_secs_f64() * 1e3,
+            legacy_read.as_secs_f64() / pack_read.as_secs_f64().max(1e-9),
+        );
+
+        let _ = std::fs::remove_dir_all(&legacy_root);
+        let _ = std::fs::remove_dir_all(&pack_root);
+        Ok(())
+    }
+
+    #[test]
     fn flush_waits_for_writes_on_every_shard() -> std::io::Result<()> {
         let root = std::env::temp_dir().join(format!("larp-blob-writers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
