@@ -82,19 +82,6 @@ let
     ];
   };
 
-  shaderFingerprint = pkgs.writeText "vodka-shader-fingerprint.py" ''
-    import hashlib, pathlib, sys
-
-    root = pathlib.Path(sys.argv[1])
-    names = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
-    h = hashlib.sha256()
-    for name in names:
-        h.update(name.encode())
-        h.update(b"\0")
-        h.update(hashlib.sha256((root / name).read_bytes()).digest())
-    print(h.hexdigest())
-  '';
-
   runtimeTools = [
     pkgs.bash
     pkgs.coreutils
@@ -153,10 +140,7 @@ let
     cargoLock.lockFile = ../launcher/src-tauri/Cargo.lock;
     rustc = rustToolchain;
     cargo = rustToolchain;
-    nativeBuildInputs = [
-      pkgs.pkg-config
-      pkgs.python3
-    ];
+    nativeBuildInputs = [ pkgs.pkg-config ];
     buildInputs = [
       pkgs.gtk3
       pkgs.webkitgtk_4_1
@@ -170,26 +154,8 @@ let
     env = {
       VODKA_BUILD_ID = buildId;
       VODKA_SOURCE_COMMIT = sourceCommit;
+      VODKA_SHADER_PACK_DIR = "${runtime}/share/vodka/shader-replace";
     };
-    postPatch = ''
-      shader_pack_sha256=$(python3 ${shaderFingerprint} "${runtime}/share/vodka/shader-replace")
-      substituteInPlace launcher/src-tauri/src/pcsetup.rs \
-        --replace-fail '0fa6e8f72eff21e413135767c7817a0e5c7a4218c5299b8c17e45dd4eca0fbd5' "$shader_pack_sha256"
-      substituteInPlace launcher/src-tauri/src/platform/linux/paths.rs \
-        --replace-fail '/usr/bin/realpath' '${lib.getExe' pkgs.coreutils "realpath"}' \
-        --replace-fail '/bin/bash' '${lib.getExe pkgs.bash}' \
-        --replace-fail '/bin/true' '${lib.getExe' pkgs.coreutils "true"}'
-      substituteInPlace launcher/src-tauri/src/platform/linux/launch.rs \
-        --replace-fail '/bin/bash' '${lib.getExe pkgs.bash}' \
-        --replace-fail '/bin/sleep' '${lib.getExe' pkgs.coreutils "sleep"}'
-      substituteInPlace launcher/src-tauri/src/platform/linux/desktop.rs \
-        --replace-fail '/usr/bin/xdg-open' '${lib.getExe' pkgs.xdg-utils "xdg-open"}'
-      substituteInPlace launcher/src-tauri/src/platform/linux/hardware.rs \
-        --replace-fail '/usr/bin/nvidia-smi' 'nvidia-smi'
-      substituteInPlace launcher/src-tauri/src/process/tests_linux.rs \
-        --replace-fail '#!/bin/bash' '#!${lib.getExe pkgs.bash}' \
-        --replace-fail 'format!(":.:{}:/bin:/usr/bin", tool.display())' 'format!(":.:{}:${lib.getBin pkgs.coreutils}/bin:${lib.getBin pkgs.gnugrep}/bin:/bin:/usr/bin", tool.display())'
-    '';
     preBuild = ''
       mkdir -p launcher/dist
       cp -r ${frontend}/dist/. launcher/dist/

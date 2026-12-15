@@ -72,7 +72,7 @@ impl Environment {
     }
     pub(super) fn resolved(&self, p: &Path) -> Result<PathBuf> {
         // Match common.sh linux_path, including dangling aliases and missing leaves.
-        let out = Command::new("/usr/bin/realpath")
+        let out = Command::new("realpath")
             .args(["-mz", "--"])
             .arg(self.expand(p)?)
             .output()?;
@@ -276,7 +276,7 @@ impl Install {
         Ok(install)
     }
     pub(super) fn script(&self, env: &Environment, name: &str) -> Command {
-        let mut cmd = Command::new("/bin/bash");
+        let mut cmd = Command::new("bash");
         cmd.env_clear()
             .envs(&env.0)
             .current_dir(&self.scripts)
@@ -334,7 +334,9 @@ mod tests {
         for n in ["run.sh", "setup.sh"] {
             std::fs::write(scripts.join(n), "touch executed").unwrap();
         }
-        std::os::unix::fs::symlink("/bin/true", scripts.join("common.sh")).unwrap();
+        let target = r.join("true");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, scripts.join("common.sh")).unwrap();
         let env = Environment::capture();
         assert!(Install::at(&env, &scripts, Path::new(""), true).is_err());
         assert!(Install::at(&env, r, Path::new(""), true).is_err());

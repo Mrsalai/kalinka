@@ -119,12 +119,12 @@ pub(super) fn live_group(group_id: u32, skip_leader: bool) -> Result<bool> {
 fn stop_after_leader_exit_escalates_without_touching_another_group() {
     use std::{process::Stdio, thread::sleep};
     let tmp = tempfile::tempdir().unwrap();
-    let mut cmd = Command::new("/bin/bash");
-    cmd.current_dir(tmp.path()).args(["-c",r#"(trap '' TERM; echo ready > alive; exec /bin/sleep 30) & while ! test -f alive; do :; done"#]).stdout(Stdio::null());
+    let mut cmd = Command::new("bash");
+    cmd.current_dir(tmp.path()).args(["-c",r#"(trap '' TERM; echo ready > alive; exec sleep 30) & while ! test -f alive; do :; done"#]).stdout(Stdio::null());
     let mut installation =
         crate::instance::lock_install_pair(tmp.path(), &tmp.path().join("app")).unwrap();
     let mut running = RunningChild::spawn(cmd, &mut installation).unwrap();
-    let mut other = Command::new("/bin/sleep").arg("5").spawn().unwrap();
+    let mut other = Command::new("sleep").arg("5").spawn().unwrap();
     let start = Instant::now();
     while !tmp.path().join("alive").exists() {
         assert!(start.elapsed() < Duration::from_secs(2));

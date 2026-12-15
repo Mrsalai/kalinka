@@ -51,10 +51,10 @@ fn fake_package(command: &mut Command, root: &Path) {
         tool.join("wine"),
         root.join("GE Proton/proton"),
     ] {
-        fs::write(&runner,r#"#!/bin/bash
+        fs::write(&runner,r#"#!/bin/sh
 printf '%s\n' "$@" > "$RECORD"
 printf '%s\n' "$PWD" "$WINEPREFIX" "$LARP_FSR_PATH" "$LARP_FRAME_RATE" "$LARP_UPSCALER_SCALE" "$LARP_FRAME_GENERATION" "$VKD3D_CONFIG" "$LARP_PIPELINE_WORKERS" "$LARP_GAME_DIR" > "$RECORD.env"
-if [[ $2 == prepare-shaders && -f $RECORD.legacy ]]; then echo "unrecognized subcommand 'prepare-shaders'" >&2; exit 2; fi
+if [ "$2" = prepare-shaders ] && [ -f "$RECORD.legacy" ]; then echo "unrecognized subcommand 'prepare-shaders'" >&2; exit 2; fi
 echo 'prepared 2/2 shaders (2 cached, 0 newly translated, 3 pipelines, 0 skipped)'
 "#).unwrap();
         fs::set_permissions(runner, fs::Permissions::from_mode(0o755)).unwrap();
@@ -67,7 +67,7 @@ echo 'prepared 2/2 shaders (2 cached, 0 newly translated, 3 pipelines, 0 skipped
         .env("XDG_DATA_HOME", "relative")
         .env("XDG_CACHE_HOME", "")
         .env("BASH_ENV", hook)
-        .env("PATH", format!(":.:{}:/bin:/usr/bin", tool.display()))
+        .env("PATH", format!(":.:{}:/bin:/usr/bin:{}", tool.display(), std::env::var("PATH").unwrap_or_default()))
         .env("PROTONPATH", root.join("GE Proton"))
         .env("RECORD", root.join("record"))
         .env("WINEPREFIX", root.join("inherited"))
