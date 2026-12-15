@@ -212,15 +212,29 @@ fn syms_path(profile: &str) -> String {
 /// The profile's bytes, gunzipped when the name ends in `.gz`.
 fn read_profile(path: &str) -> Result<Vec<u8>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
-    let mut raw = Vec::new();
     if path.ends_with(".gz") {
-        flate2::read::GzDecoder::new(file)
-            .read_to_end(&mut raw)
-            .map_err(|e| format!("cannot gunzip {path}: {e}"))?;
+        read_capped(flate2::read::GzDecoder::new(file), MAX_PROFILE_BYTES)
+            .map_err(|e| format!("cannot gunzip {path}: {e}"))
     } else {
-        std::io::BufReader::new(file)
-            .read_to_end(&mut raw)
-            .map_err(|e| format!("cannot read {path}: {e}"))?;
+        read_capped(std::io::BufReader::new(file), MAX_PROFILE_BYTES)
+            .map_err(|e| format!("cannot read {path}: {e}"))
+    }
+}
+
+/// The most decompressed profile bytes read into memory. A whole-system ETW import of a few
+/// minutes is a few GB; a larger or damaged (gzip bomb) input is refused instead of
+/// exhausting RAM.
+const MAX_PROFILE_BYTES: u64 = 16 << 30;
+
+/// All of `reader`, or an error once it passes `cap` bytes.
+fn read_capped(reader: impl Read, cap: u64) -> std::io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    reader.take(cap + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > cap {
+        return Err(std::io::Error::other(format!(
+            "more than {} MiB once decompressed; record a shorter profile",
+            cap >> 20
+        )));
     }
     Ok(raw)
 }
@@ -561,6 +575,19 @@ mod tests {
         let err = Symbols::load(corrupt.to_str().unwrap()).err().unwrap();
         assert!(err.contains("not a samply symbol sidecar"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn input_past_the_cap_is_refused_not_read_whole() {
+        assert_eq!(read_capped(&b"0123456789"[..], 10).unwrap().len(), 10);
+        let err = read_capped(&b"0123456789A"[..], 10).unwrap_err();
+        assert!(err.to_string().contains("once decompressed"), "{err}");
+        // A gzip bomb is cut at the cap while decompressing.
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        std::io::Write::write_all(&mut gz, &vec![0u8; 1 << 20]).unwrap();
+        let packed = gz.finish().unwrap();
+        assert!(packed.len() < 4096);
+        assert!(read_capped(flate2::read::GzDecoder::new(&packed[..]), 64 << 10).is_err());
     }
 
     #[test]

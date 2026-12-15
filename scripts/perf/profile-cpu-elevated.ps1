@@ -10,9 +10,15 @@
   rule and scripts\tests\perf-kernel-session.ps1 replays the races). If another tool holds the
   session before, during or after the recording, it is left running and the run reports an
   incomplete trace.
+
+  Before anything is written, the output folder and its parents must be ordinary folders and
+  the files written must not be links (safe-paths.ps1). samply runs only if its SHA-256 is the
+  one profile-cpu.ps1 showed, checked on a handle that keeps it from being replaced until the
+  process has started.
 #>
 param(
     [Parameter(Mandatory)][string]$Samply,
+    [Parameter(Mandatory)][string]$SamplySha256,
     [Parameter(Mandatory)][int]$ProcessId,
     [Parameter(Mandatory)][int]$RateHz,
     [Parameter(Mandatory)][int]$DurationS,
@@ -22,6 +28,10 @@ param(
 )
 $ErrorActionPreference = 'Continue'
 . (Join-Path $PSScriptRoot 'kernel-session.ps1')
+. (Join-Path $PSScriptRoot 'safe-paths.ps1')
+# No transcript yet: a folder that fails these checks is not written to at all.
+Assert-NoReparsePath (Split-Path -Parent $Log)
+foreach ($f in $Log, $Out, $Etl) { Assert-NotReparseFile $f }
 Start-Transcript -LiteralPath $Log -Force | Out-Null
 try {
     # Quote each argument for the command line (a path may contain spaces or apostrophes;
@@ -30,7 +40,11 @@ try {
     $r = Invoke-ScopedKernelRecording -Etl $Etl -DurationS $DurationS `
         -GetSession { Get-EtwTraceSession -Name $script:KernelSessionName -ErrorAction SilentlyContinue } `
         -StopSession { Stop-EtwTraceSession -Name $script:KernelSessionName -ErrorAction Continue } `
-        -StartRecorder { Start-Process -FilePath $Samply -PassThru -WindowStyle Hidden -ArgumentList $argv }
+        -StartRecorder {
+            $pin = Open-PinnedExe $Samply $SamplySha256
+            try { Start-Process -FilePath $Samply -PassThru -WindowStyle Hidden -ArgumentList $argv }
+            finally { $pin.Dispose() }
+        }
     $r.Messages
     "outcome: $($r.Outcome) (session ours: $($r.Owned), stopped by this run: $($r.Stopped))"
     Get-ChildItem -LiteralPath (Split-Path -Parent $Out) | ForEach-Object { "$($_.Name) $($_.Length)" }

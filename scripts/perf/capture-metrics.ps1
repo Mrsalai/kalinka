@@ -63,6 +63,9 @@ $gpuFilter = "Name LIKE 'pid_$($gamePid)_%'"
 $sysCsv = Join-Path $OutDir 'system.csv'
 $thrCsv = Join-Path $OutDir 'threads.csv'
 $prevThreads = @{}
+# Every system.csv row so far, and the union of their columns in first-seen order.
+$rows = [System.Collections.Generic.List[object]]::new()
+$columns = [System.Collections.Generic.List[string]]::new()
 $prevAt = Get-Date
 foreach ($t in (Get-Process -Id $gamePid).Threads) { try { $prevThreads[$t.Id] = $t.TotalProcessorTime.TotalMilliseconds } catch {} }
 
@@ -125,7 +128,12 @@ while ((Get-Date) -lt $end) {
     $row.vodka_hottest_thread_pct = if ($busy.Count) { $busy[0].core_pct } else { 0 }
     $prevAt = $now
 
-    [pscustomobject]$row | Export-Csv -Append -NoTypeInformation -Encoding UTF8 $sysCsv -Force
+    # The GPU engine and nvidia-smi columns vary between samples, and Export-Csv -Append keeps
+    # only the first row's columns. Rewrite the whole file with every column seen so far, so a
+    # column that appears later is kept and an interrupted capture still has every row.
+    $rows.Add([pscustomobject]$row)
+    foreach ($k in $row.Keys) { if (-not $columns.Contains($k)) { $columns.Add($k) } }
+    $rows | Select-Object -Property @($columns) | Export-Csv -NoTypeInformation -Encoding UTF8 $sysCsv -Force
     $busy | Export-Csv -Append -NoTypeInformation -Encoding UTF8 $thrCsv -Force
     "{0:HH:mm:ss}  gpu {1}%  3D {2}%  compute {3}%  {4} W  hottest thread {5}%  commit {6}/{7} MB  hard faults {8}/s" -f $now, $row.smi_utilization_gpu, $row.gpu_engine_3D, $row.gpu_engine_Compute, $row.smi_power_draw, $row.vodka_hottest_thread_pct, $row.commit_used_mb, $row.commit_limit_mb, $row.hard_faults_pages_s
 }

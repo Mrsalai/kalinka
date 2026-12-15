@@ -28,23 +28,35 @@ param(
     [switch]$KeepEtl,
     # The process to sample. Default: the vodka process with the largest working set.
     [int]$ProcessId = 0,
-    [string]$ProcessName = 'vodka'
+    [string]$ProcessName = 'vodka',
+    # The samply.exe to run as administrator. Default: the samply.exe on PATH.
+    [string]$Samply = ''
 )
 $ErrorActionPreference = 'Stop'
-$samply = (Get-Command samply -ErrorAction SilentlyContinue).Source
-if (-not $samply) { throw "samply is not on PATH (cargo install samply --locked)" }
+. (Join-Path $PSScriptRoot 'safe-paths.ps1')
+if (-not $Samply) {
+    $Samply = (Get-Command samply.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    if (-not $Samply) { throw "samply.exe is not on PATH (cargo install samply --locked), or pass -Samply <path>" }
+}
+# The elevated part runs this exact file: an ordinary .exe, pinned by its SHA-256.
+$samplyCheck = Get-SamplyCheck $Samply
+$samply = $samplyCheck.Path
+"samply that runs as administrator: $samply (SHA-256 $($samplyCheck.Sha256))"
 $p = if ($ProcessId) { Get-Process -Id $ProcessId -ErrorAction SilentlyContinue }
      else { Get-Process $ProcessName -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending | Select-Object -First 1 }
 if (-not $p) { throw "no process to sample (-ProcessId $ProcessId, -ProcessName '$ProcessName')" }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 # Full path: the elevated process starts in another working directory.
 $OutDir = (Resolve-Path -LiteralPath $OutDir).ProviderPath
+# The elevated part writes here as administrator: no junction or symbolic link on the way.
+Assert-NoReparsePath $OutDir
 $out = Join-Path $OutDir 'vodka-cpu.json.gz'
 $etl = Join-Path $OutDir 'vodka-cpu.kernel.etl'
 $log = Join-Path $OutDir 'samply-record.log'
 # The elevated part proves the kernel session is this run's by its log file, so that file
 # must be new to this run.
 if (Test-Path -LiteralPath $etl) { throw "$etl already exists: choose a new -OutDir" }
+foreach ($f in $out, $log) { Assert-NotReparseFile $f }
 
 # The elevated part (record, wait, stop what it started) is a script of the repository; the
 # values reach it as -File parameters, each quoted for the command line, so no path is ever
@@ -53,7 +65,8 @@ $elevated = Join-Path $PSScriptRoot 'profile-cpu-elevated.ps1'
 $quote = { param($v) '"' + $v + '"' }
 $argv = @(
     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (& $quote $elevated),
-    '-Samply', (& $quote $samply), '-ProcessId', $p.Id, '-RateHz', $RateHz, '-DurationS', $DurationS,
+    '-Samply', (& $quote $samply), '-SamplySha256', $samplyCheck.Sha256,
+    '-ProcessId', $p.Id, '-RateHz', $RateHz, '-DurationS', $DurationS,
     '-Out', (& $quote $out), '-Etl', (& $quote $etl), '-Log', (& $quote $log)
 )
 

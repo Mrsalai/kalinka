@@ -30,6 +30,8 @@ jobs:
         run: .\scripts\tests\build-release.ps1
       - name: Check the CPU profiler's kernel-session cleanup offline
         run: .\scripts\tests\perf-kernel-session.ps1
+      - name: Check the CPU profiler's path checks offline
+        run: .\scripts\tests\perf-safe-paths.ps1
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -39,3 +41,6 @@ jobs:
         run: npm install --global pnpm@11.21.0
       - name: Check runtime and launcher
         run: .\scripts\check.ps1
+      # A standalone crate outside the workspace: check.ps1 does not build it.
+      - name: Test the CPU profile summary
+        run: cargo test --locked --manifest-path scripts/perf/profile-summary/Cargo.toml
