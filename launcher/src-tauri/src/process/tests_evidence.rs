@@ -862,6 +862,16 @@ fn panics_are_not_reported_as_vram_problems() {
     assert!(!text.contains("VRAM"));
 }
 
+#[test]
+fn prepare_compiler_marker_tracks_the_last_nonempty_stderr_line() {
+    let marker = "2026-12-12T10:41:33.655710Z  Internal compiler error, abnormal program termination";
+    let detected = |lines: &[&str]| diagnostics_for(Kind::Shaders, lines).terminal_compiler_error;
+    assert!(detected(&[marker, "  ", "\t"]));
+    assert!(!detected(&[marker, "continued"]));
+    assert!(!detected(&[&format!("title said: {marker}")]));
+    assert!(!detected(&[&format!("{marker} (quoted)")]));
+}
+
 #[cfg(windows)]
 #[test]
 fn prepare_fast_fail_requires_a_terminal_compiler_diagnostic() {
