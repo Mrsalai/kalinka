@@ -69,6 +69,27 @@ $env:LARP_FRAME_RATE = '60'
 
 Run `.\vodka.exe config` to see the active data and cache paths. On Windows they default to `%LOCALAPPDATA%\larp\data` and `%LOCALAPPDATA%\larp\cache`. If a `data` or `cache` folder already exists beside `vodka.exe`, as in a portable installation, that folder is used instead, and the launcher picks it up on first run too. Set `LARP_DATA_DIR` and `LARP_CACHE_DIR` to use other locations outside the source checkout.
 
+### Slow first start after a reboot (Microsoft Defender)
+
+The pipeline and shader cache holds about 100,000 small files. The first time the game reads them after a reboot, Microsoft Defender's real-time protection scans each one. On a Ryzen 7 5700G (16 threads) with an RTX 3060 and the cache on a SATA SSD, the startup pipeline queue took 35 s instead of 18 s, and Defender used about two cores on average, with peaks above five. Reading the whole cache with every core takes 1.5 s once Defender has seen the files, and 56 s right after a reboot, with Defender using most of the CPU. The disk is not what makes it slow.
+
+Excluding the cache's `pipelines` and `shaders` subfolders removes most of this delay. Those two subfolders hold the small files. In the same test, the first start after a reboot dropped from 44 s to 31 s, close to the 25 s of a later start. Excluding the whole cache folder measured the same, so there is no reason to exclude more:
+
+| First start after a reboot | Pipeline queue | Until the queue drained | Defender CPU |
+| --- | --- | --- | --- |
+| Without an exclusion | 34–35 s | 43–44 s | ~200% average |
+| `pipelines` and `shaders` excluded | 21 s | 31 s | ~30% average |
+| For comparison: a later start | 18 s | 25 s | ~20% average |
+
+The cache's `images` subfolder holds the DLLs VODKA prepares from the game's executable and loads. Leave `images`, the game folder and the VODKA folder under Defender. To exclude the two subfolders, open **Windows Security → Virus & threat protection → Manage settings → Exclusions → Add or remove exclusions → Add an exclusion → Folder**. Add both `pipelines` and `shaders` from the cache folder that `.\vodka.exe config` shows (by default `%LOCALAPPDATA%\larp\cache`). From an administrator PowerShell window:
+
+```powershell
+$cache = "$env:LOCALAPPDATA\larp\cache"   # or your LARP_CACHE_DIR
+Add-MpPreference -ExclusionPath "$cache\pipelines", "$cache\shaders"
+```
+
+Defender no longer scans those two subfolders. VODKA writes only shader translations, pipeline blobs and pipeline lists there, so keep nothing else in them. Remove the exclusion with `Remove-MpPreference -ExclusionPath` and the same paths. This affects only the first start after a reboot. Later starts and gameplay do not change.
+
 ### DLSS 5 Neural Rendering
 
 Neural Rendering is experimental and off by default. It requires native Windows, an active upscaler and a current NVIDIA driver. Use **Get Runtimes** to install the model. GeForce RTX 50 and recognized RTX PRO Blackwell workstation and laptop GPUs require a signed NVIDIA model and confirmation from NGX. GeForce RTX 20/30/40 and recognized RTX A-series and RTX Ada workstation and laptop GPUs prefer the signed model and can use the SHA-256-verified openNR fallback with driver 610.88 or newer. A model number alone, such as RTX 5000, does not identify the architecture.
