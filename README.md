@@ -125,7 +125,7 @@ VODKA ships with native 1:1 raw mouse aiming, context-aware per-seat driving/boa
 
 Keep your current controller scheme. With the default keyboard bindings, use **Shift** to run, **Space** to jump or use the handbrake, **Ctrl** to crouch or lean, **N** for the horn, and **Enter** to confirm menus. For automatic repeated taps, assign **Shift** to **Auto-Sprint Key** and choose **Tap A** under **Sprint Mode**. To mute controller feedback, set **Vibration & Haptics Strength** to **0** in the game's controller settings.
 
-**Right-stick prompts in minigames** — A **Mouse** icon in place of the right stick means movement. Hold **Alt** and move the mouse to point the stick. Stop moving while holding **Alt** to keep the angle. For keyboard control, use **I** (up), **K** (down), **J** (left) and **L** (right). Check **F10 → Controls → Mouse -> Right Stick** and the four **Right Stick** directions if you changed the defaults.
+**Right-stick prompts in minigames** — A **Mouse** icon in place of the right stick means movement. With the default settings (`NativeAim = 1`), hold **Mouse -> Right Stick** (default **Alt**) and move the mouse to point the stick. Stop moving while holding the assigned key to keep the angle. The default keyboard directions are **I** (up), **K** (down), **J** (left) and **L** (right). Check **F10 → Controls → Mouse -> Right Stick** and the four **Right Stick** directions if you changed the defaults.
 
 **Partial trigger pressure** — For a minigame that needs a steady trigger, hold **U** for LT or **O** for RT. Each starts at 50%. For a single-trigger prompt, a vehicle interaction, or a minigame that doesn't detect these keys, hold **Alt** as well (the default **RightStickMouse** modifier).
 

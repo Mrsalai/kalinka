@@ -1551,6 +1551,16 @@ mod tests {
     }
 
     #[test]
+    fn stick_help_names_the_binding_instead_of_its_default_key() {
+        let binding = mnk::CONTROLS.iter().find(|c| c.key == "RightStickMouse").unwrap();
+        let hint = control_row_view(ControlRow::StickSensitivity).3;
+        assert!(hint.contains(binding.label));
+        for text in [hint, binding.about] {
+            assert!(!text.split(|c: char| !c.is_alphanumeric()).any(|word| word == binding.default_text));
+        }
+    }
+
+    #[test]
     fn rebindable_control_help_fits_the_visible_rows() {
         let width = usize::from(COLUMNS - 2);
         for control in mnk::CONTROLS {
