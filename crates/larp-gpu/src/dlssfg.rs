@@ -1911,6 +1911,10 @@ pub(crate) fn present(
         return false;
     }
     let generator = target.0;
+    if crate::framewarp::active() {
+        // FSR FG takes no distortion field, and this path records no warp.
+        crate::framewarp::note(crate::framewarp::WarpState::BlockedByFg);
+    }
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
@@ -2399,6 +2403,15 @@ fn streamline_frame(
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
     let path = crate::framewarp::generation_path(p.field_refused);
+    if crate::framewarp::active() {
+        // Say why no warp is recorded under DLSS-G; a recorded one says its own.
+        use crate::framewarp::{WarpState, note};
+        if hudless.is_some() && stretch {
+            note(WarpState::Stretched);
+        } else if path.is_none() {
+            note(if p.field_refused { WarpState::FieldRefused } else { WarpState::BlockedByFg });
+        }
+    }
     let mut work = crate::framewarp::WarpWork::default();
     let mut field = p.warp_field.take();
     let mut field_recorded = false;
@@ -2508,6 +2521,7 @@ fn streamline_frame(
     }
     if field_failed || (field_recorded && !tagged) {
         p.field_refused = true;
+        crate::framewarp::note(crate::framewarp::WarpState::FieldRefused);
         tracing::warn!("frame warp: distortion field unavailable, leaving DLSS-G unwarped until resize");
     } else {
         p.warp_field = field;
@@ -2692,6 +2706,7 @@ pub(crate) fn before_resize() {
         p.reap();
         p.warp_field = None;
         p.field_refused = false;
+        crate::framewarp::clear_field_refused();
     }
     // Bump epoch FIRST so `pacer` immediately stops presenting old frames.
     PACER_EPOCH.fetch_add(1, Release);
