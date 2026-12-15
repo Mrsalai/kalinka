@@ -468,6 +468,24 @@ pub struct RainHeightRange {
     pub range_at: usize,
 }
 
+/// The title's fixed list of instances: 32-byte entries, the instance's address first, with the
+/// address of the list's end kept right after the last entry. The title adds to it without
+/// comparing with its capacity, so entry `capacity + 1` overwrites that end with an instance's
+/// address, and the next pass over the list swaps its way through the title's data
+/// (skuza-oss/vodka #2700).
+#[derive(Debug, Clone, Copy)]
+pub struct InstanceList {
+    /// Adds one instance (`rcx`). Its two callers ignore what it returns.
+    pub add: Function,
+    /// The first entry.
+    pub first: usize,
+    /// Where the list's end is kept: `first + capacity * INSTANCE_ENTRY`.
+    pub end_at: usize,
+}
+
+/// Bytes of one [`InstanceList`] entry.
+pub const INSTANCE_ENTRY: usize = 0x20;
+
 /// Title functions the copy-back replacements call, by offset in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct CopyBackCalls {
@@ -1249,6 +1267,8 @@ pub struct Hooks {
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
+    /// The instance list the title can overfill (`apps/larp` `hooks.rs` `instance_list`).
+    pub instance_list: Option<InstanceList>,
     pub speech: Option<Speech>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     /// Send the mixer's zero-output branch through the stream manager's lock release.
@@ -1965,6 +1985,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         draw_record_at: 0x60,
         draw_record: 92,
+    }),
+    instance_list: Some(InstanceList {
+        // push rsi, rdi, rbx; mov eax, 20h.
+        add: Function { rva: 0x25E_6310, entry: &[0x56, 0x57, 0x53, 0xB8, 0x20, 0x00, 0x00, 0x00], rip_relative: &[] },
+        first: 0x940_BFF0,
+        end_at: 0x957_F170,
     }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.

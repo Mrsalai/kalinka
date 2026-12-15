@@ -2355,6 +2355,75 @@ extern "system" fn settings_asked(manager: usize) -> u64 {
     original(manager)
 }
 
+/// The title's add to its instance list as it was, the address of the list's end, and the end
+/// from which nothing more is added.
+static INSTANCE_ADD: AtomicUsize = AtomicUsize::new(0);
+static INSTANCE_END_AT: AtomicUsize = AtomicUsize::new(0);
+static INSTANCE_LAST: AtomicUsize = AtomicUsize::new(0);
+static INSTANCES_LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// Entries kept free: the comparison and the title's add are two steps, so each thread that is
+/// between them needs one.
+const INSTANCES_SPARE: usize = 256;
+
+fn instance_list_full(end: usize, last: usize) -> bool {
+    end >= last
+}
+
+/// In place of the title's add: an instance that would not fit is left out of the list.
+extern "system" fn instance_added(instance: usize) -> usize {
+    // SAFETY: the list's end, in the title's data, which the title changes with atomic adds.
+    let end = unsafe { (*(INSTANCE_END_AT.load(Ordering::Relaxed) as *const AtomicUsize)).load(Ordering::Relaxed) };
+    if instance_list_full(end, INSTANCE_LAST.load(Ordering::Relaxed)) {
+        let n = INSTANCES_LEFT_OUT.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            // The same few instances over and over: a loop in the title's attachments, not a full scene.
+            tracing::warn!(left_out = n, instance = format_args!("{instance:#x}"), "the title's instance list is full: an instance is left out");
+        }
+        return 0;
+    }
+    // SAFETY: the function as it was, with its own argument.
+    let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INSTANCE_ADD.load(Ordering::Acquire)) };
+    original(instance)
+}
+
+/// Detours the title's add to its instance list in the image at `base`, if it is a build we have
+/// it for: the title doesn't compare the list with its capacity, and one entry too many
+/// overwrites the list's end (`larp_game::hooks::InstanceList`). Only with
+/// `LARP_INSTANCE_LIST_GUARD=1`. Call before the title runs.
+pub fn instance_list(blake3_hex: &str, base: usize) {
+    if !std::env::var_os("LARP_INSTANCE_LIST_GUARD").is_some_and(|v| v == "1") {
+        return;
+    }
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.instance_list.as_ref()) else {
+        tracing::warn!("hook: none for this build (instance list guard)");
+        return;
+    };
+    INSTANCE_END_AT.store(base + l.end_at, Ordering::Relaxed);
+    INSTANCE_LAST.store(base + l.end_at - INSTANCES_SPARE * larp_game::hooks::INSTANCE_ENTRY, Ordering::Relaxed);
+    let f = &l.add;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, instance_added as *const () as usize, &INSTANCE_ADD) } {
+        Ok(()) => tracing::info!("hook: instance list guard on (capacity {})", (l.end_at - l.first) / larp_game::hooks::INSTANCE_ENTRY),
+        Err(e) => tracing::warn!("hook: instance list guard at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
+#[test]
+fn the_instance_list_stops_before_its_end_is_overwritten() {
+    use larp_game::hooks::INSTANCE_ENTRY;
+    let (first, end_at) = (0x940_BFF0usize, 0x957_F170usize);
+    assert_eq!((end_at - first) % INSTANCE_ENTRY, 0);
+    assert_eq!((end_at - first) / INSTANCE_ENTRY, 47_500);
+    let last = end_at - INSTANCES_SPARE * INSTANCE_ENTRY;
+    assert!(!instance_list_full(first, last));
+    assert!(!instance_list_full(last - INSTANCE_ENTRY, last));
+    assert!(instance_list_full(last, last));
+    // An end that was already overwritten with a heap address is never added to either.
+    assert!(instance_list_full(0x2_6728_2200, last));
+}
+
 /// `pass_rain_collision_render_prepare_q` as it was.
 static RAIN_PREPARE: AtomicUsize = AtomicUsize::new(0);
 
