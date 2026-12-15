@@ -695,8 +695,9 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
             return;
         }
         // Check against this group's actual write ranges, including
-        // the card copies that preparation added.
-        let mut p = Prefix::default();
+        // the card copies that preparation added. Its reads matter only
+        // for a title write still to come (`Prefix::for_tail`).
+        let mut p = Prefix::for_tail(rest);
         p.take(&call.summaries[call.bounds[g]..end]);
         let more: Vec<(usize, usize, usize)> = back
             .iter()
