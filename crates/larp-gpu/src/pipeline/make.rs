@@ -2712,7 +2712,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
 }
 
 /// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
+/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 â€” 2 on 6C/12T),
 /// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
@@ -2899,7 +2899,7 @@ pub(crate) fn left_out_on_amd(hash: &str) -> bool {
 }
 
 /// The most pipeline workers a PC's physical memory lets compile concurrently
-/// (~400–600 MB driver working set each; 32 GiB capped at 8 so PCs with
+/// (~400â€“600 MB driver working set each; 32 GiB capped at 8 so PCs with
 /// background apps open do not exhaust physical RAM and thrash the pagefile, #239).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
@@ -3561,7 +3561,7 @@ mod tests {
         for id in [0x744C, 0x747E, 0x73F0, 0x7480, 0x7483, 0x7499, 0x749F] {
             assert!(glass_safe_device(id), "{id:#06x}");
         }
-        // Navi 21–24 were previously enabled. The compiler can hang during preparation.
+        // Navi 21â€“24 were previously enabled. The compiler can hang during preparation.
         for id in [0x73A5, 0x73AF, 0x73BF, 0x73DF, 0x73EF, 0x73FF, 0x7424, 0x743F] {
             let policy = GlassPolicy::default();
             policy.device.store(id, Ordering::Relaxed);
@@ -3873,6 +3873,34 @@ mod tests {
         // Never more than asked, never none.
         assert_eq!(effective_compile_slots(1, Some(0)), 1);
         assert_eq!(effective_compile_slots(0, None), 1);
+        assert_eq!(effective_compile_slots(0, Some(0)), 1);
+    }
+
+    #[test]
+    fn memory_limit_switch_reaches_live_and_offline_admission() {
+        // Each process reads the setting once. Do not change the environment
+        // of unrelated tests or allocate real memory to simulate pressure.
+        const CHILD: &str = "TEST_PIPELINE_MEMORY_LIMIT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            for setting in [None, Some("off")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap()]);
+                child.env(CHILD, if setting.is_some() { "unlimited" } else { "default" });
+                if let Some(value) = setting {
+                    child.env("LARP_PIPELINE_MEMORY_LIMIT", value);
+                } else {
+                    child.env_remove("LARP_PIPELINE_MEMORY_LIMIT");
+                }
+                assert!(child.status().unwrap().success(), "{setting:?}");
+            }
+            return;
+        }
+        let unlimited = std::env::var(CHILD).unwrap() == "unlimited";
+        let mut queue = Queue::new();
+        let job = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(queue.push(&job, QUEUED), Some(true));
+        assert_eq!(queue.pause_for_memory(1, || Some((0, 0))), !unlimited);
+        assert_eq!(effective_compile_slots(8, Some(0)), if unlimited { 8 } else { 1 });
     }
 
     #[test]
@@ -3887,7 +3915,6 @@ mod tests {
         assert_eq!(BulkLimit::Full.update(headroom_unless(false, low)).slots(24), 1);
         assert_eq!(BulkLimit::Full.update(headroom_unless(true, low)).slots(24), 24);
         assert_eq!(BulkLimit::Critical.update(headroom_unless(true, Some(0))), BulkLimit::Full);
-        assert_eq!(effective_compile_slots(0, Some(0)), 1);
     }
 
     fn test_shader(stage: &'static str, hash: &str) -> Arc<Shader> {
