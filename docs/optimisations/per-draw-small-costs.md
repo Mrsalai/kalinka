@@ -14,6 +14,43 @@ together they trim shared-cache-line traffic between the 4 translators.
 | `draw.rs` ~4250 | `Root::Constants(Vec::new())` when a root slot changes kind | Reuse the buffer |
 | `FastMap::clear()` on epoch change | O(capacity) | Becomes rare with [copy-epoch-ranges.md](copy-epoch-ranges.md) |
 
+## Status
+
+Implemented, not yet built or measured. Only the RT memo changes behaviour enough to need a switch;
+the rest only changes who owns a reference.
+
+- **`barriers.rs` `Read::texture`**: takes `host_side_ref`; the copy is cloned only when pushed to
+  `copies` and the twin only when pushed to `twin_waits`/`twins`.
+- **`draw.rs` `input_buffers`**: `refresh` already borrowed (it clones only when it records a
+  step), so the one clone left was the `input_copies` entry. Re-recording now takes the old vertex
+  entries out first (`extract_if`) and reuses an entry's `Arc` when a slot names the same copy
+  again. Only a new copy is cloned, and only an old one no slot names is dropped. The index buffer
+  does the same with `find_ref`.
+- **`TextureSide::of` / `cast_at`**: new `descriptor::host::TextureSideRef<'a>` (borrowed copy and
+  twin, from `host_side_ref`). `readable` uses it for both kept sides (`TextureSide::as_ref`) and
+  sides it asks for, so a use with no kept side clones nothing. `TextureSide::of` (the staged,
+  kept path) is `TextureSideRef::of(..).owned()`. `cast_at` returns `&Arc<HostTexture>` from
+  `hosted_ref`.
+- **`rt.rs` `heap_structures`**: the hot path took `HEAP_SLOTS` twice and MAP once and built the
+  snapshot, `held` and titles. It now uses a per-thread memo (`HeapMemo`): list id (new at every
+  reset), `SLOTS_EPOCH`, and a new `MAP_EPOCH` (bumped under MAP's write lock in `map()`), plus the
+  handle/title pairs it read and the shown count. While list and both epochs match, a dispatch only
+  asks `structure_view_at` for each remembered slot (the per-dispatch stale check the title's
+  unannounced descriptor writes need) and returns: the list already keeps those generations
+  (`first`/`kept_ids` dedupe). The memo is stored only when every slot showed something, so an
+  unmade slot is retried at the next dispatch. `slot_owners` now also returns the epochs it read
+  under its locks. `LARP_RT_HEAP_MEMO=0` takes the full pass at every dispatch, as before.
+- **`walks_bound` / `walks_unbuilt` / `dropped_unbuilt`**: `first_said` checks a per-thread
+  `HashSet<u64>` (hash of warning × program) first. The global mutex and string compares run only
+  the first time a thread meets a program for that warning.
+- **`thin.rs` `barrier_groups`**: already `SmallVec`s (`args`, `blobs`). Nothing left to do.
+- **`draw.rs` root constants**: `State::root_spare` keeps up to 8 emptied `Vec<u32>`s: those of
+  slots that change kind (`set`) and of every root when the state is cleared. `set_constants` takes
+  one before allocating a new one.
+- **`FastMap::clear()`**: left to [copy-epoch-ranges.md](copy-epoch-ranges.md).
+
+Any source change invalidates a PGO profile.
+
 Already done or not an issue (checked): `hosted_ref`/`host_side_ref` cover `host_resource`; draw-state
 maps use the one-multiply `KeyHasher` (`descriptor/stage.rs` ~925) behind `FastMap`/`FastSet`, with
 SipHash only on cold paths; pipeline and stage lookups are lock-free; per-draw counters are sharded or

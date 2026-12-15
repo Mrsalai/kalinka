@@ -766,7 +766,13 @@ pub(crate) struct State {
     /// (`promoted_srvs`, `promoted_table_srvs`, `promoted_bundle`, `promoted_cbvs`),
     /// invalidated in O(1) on any epoch, write, texture-readiness, heap, or reset change.
     promoted_stage_cache: PromotedStageCache,
+    /// Root constants' buffers of slots that changed kind or of lists reset,
+    /// kept for the next slot that takes constants ([`ROOT_SPARE`] at most).
+    root_spare: Vec<Vec<u32>>,
 }
+
+/// The most buffers [`State`]'s `root_spare` keeps.
+const ROOT_SPARE: usize = 8;
 
 /// Free-threaded D3D12 `IUnknown` hold buffered on `State` until list close/cut.
 pub(crate) struct KeptUnk(pub(crate) usize, pub(crate) windows::core::IUnknown);
@@ -3955,12 +3961,25 @@ fn root_uav_slot(
     Some(vacant.insert((index, shadow)))
 }
 
-fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
+/// `root` at `slot` of `roots`; a buffer of constants it replaces kept in
+/// `spare` ([`spare_constants`]).
+fn set(roots: &mut Vec<Root>, spare: &mut Vec<Vec<u32>>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
         roots.resize(slot + 1, Root::None);
     }
-    roots[slot] = root;
+    if let Root::Constants(c) = std::mem::replace(&mut roots[slot], root) {
+        spare_constants(spare, c);
+    }
+}
+
+/// Keeps `c`, emptied, for a slot that takes constants next, unless `spare`
+/// holds [`ROOT_SPARE`] already.
+fn spare_constants(spare: &mut Vec<Vec<u32>>, mut c: Vec<u32>) {
+    if spare.len() < ROOT_SPARE && c.capacity() > 0 {
+        c.clear();
+        spare.push(c);
+    }
 }
 
 // A missing record compacts target_views. A later, shorter binding can
@@ -4134,12 +4153,19 @@ impl State {
             bundle_slots,
             bundle_scratch,
             promoted_stage_cache,
+            root_spare,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         *pipeline = 0;
         *heaps = [0; 2];
+        // The root constants' buffers kept for the list's next sets.
+        for root in graphics.drain(..).chain(compute.drain(..)) {
+            if let Root::Constants(c) = root {
+                spare_constants(root_spare, c);
+            }
+        }
         graphics.reuse();
         compute.reuse();
         *vertex = [VertexView::default(); 32];
@@ -4497,12 +4523,9 @@ impl State {
         }
     }
 
-    fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
-        if compute {
-            &mut self.compute
-        } else {
-            &mut self.graphics
-        }
+    fn roots(&mut self, compute: bool) -> (&mut Vec<Root>, &mut Vec<Vec<u32>>) {
+        let roots = if compute { &mut self.compute } else { &mut self.graphics };
+        (roots, &mut self.root_spare)
     }
 
     /// The title binds the view table at `handle` at root parameter `slot`:
@@ -4542,18 +4565,22 @@ impl State {
             at.built.prior |= at.built.made;
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
         }
-        set(self.roots(compute), slot, Root::Table(handle));
+        let (roots, spare) = self.roots(compute);
+        set(roots, spare, slot, Root::Table(handle));
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
-        set(self.roots(compute), slot, Root::View(address, size));
+        let (roots, spare) = self.roots(compute);
+        set(roots, spare, slot, Root::View(address, size));
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
-        let roots = self.roots(compute);
+        let (roots, spare) = self.roots(compute);
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
-            set(roots, slot, Root::Constants(Vec::new()));
+            // A kept buffer, not a new allocation at the resize below.
+            let c = spare.pop().unwrap_or_default();
+            set(roots, spare, slot, Root::Constants(c));
         }
         if let Root::Constants(c) = &mut roots[s] {
             let end = offset as usize + values.len();
@@ -5117,7 +5144,11 @@ impl State {
         INPUT_SETS[usize::from(vertex_stands && index_stands)].fetch_add(1, Ordering::Relaxed);
         if !vertex_stands {
             self.input_vertex = None;
-            self.input_copies.retain(|c| c.0);
+            // The vertex copies recorded before, their `Arc`s kept for a slot
+            // that names the same copy again (no atomic increment for it,
+            // nor the decrement of dropping the old one).
+            let mut spare: smallvec::SmallVec<[std::sync::Arc<crate::shadow::Shadow>; 8]> =
+                self.input_copies.extract_if(.., |c| !c.0).map(|c| c.1).collect();
             // Whether every slot the layout reads got its host copy (one
             // without is asked again by the next draw).
             let mut whole = true;
@@ -5134,7 +5165,8 @@ impl State {
                 let Ok(shadow) = self.memo.find_ref(v.address, u64::from(v.size), Asker::Vertex) else {
                     return false;
                 };
-                let Some(shadow) = shadow.cloned() else {
+                // Borrowed: `refresh` clones only when it records a new step.
+                let Some(shadow) = shadow else {
                     whole = false;
                     continue;
                 };
@@ -5143,6 +5175,10 @@ impl State {
                     BufferLocation: shadow.gpu(v.address),
                     SizeInBytes: v.size,
                     StrideInBytes: v.stride,
+                };
+                let shadow = match spare.iter().position(|s| std::sync::Arc::ptr_eq(s, shadow)) {
+                    Some(at) => spare.swap_remove(at),
+                    None => shadow.clone(),
                 };
                 self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
             }
@@ -5158,10 +5194,16 @@ impl State {
         }
         if !index_stands {
             self.input_index = None;
-            self.input_copies.retain(|c| !c.0);
+            // The index copy recorded before, its `Arc` kept as for the
+            // vertex copies.
+            let old = self.input_copies.iter().position(|c| c.0).map(|at| self.input_copies.swap_remove(at).1);
             let v = self.index;
-            let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
+            let Some(shadow) = self.memo.find_ref(v.address, u64::from(v.size), Asker::Index).ok().flatten() else {
                 return false;
+            };
+            let shadow = match old {
+                Some(old) if std::sync::Arc::ptr_eq(&old, shadow) => old,
+                _ => shadow.clone(),
             };
             shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
             let view = D3D12_INDEX_BUFFER_VIEW {
@@ -11500,9 +11542,8 @@ fn readable(
     if found == drawstat::OTHER && view.is_buffer() {
         found = drawstat::BUFFER_NONE;
     }
-    // A texture view's host side, asked by the uses below that read it
-    // (`crate::descriptor::host::TextureSide`) unless it was kept.
-    let mut asked = None;
+    // A texture view's host side, kept or asked by the uses below that read
+    // it (`crate::descriptor::host::TextureSide`), borrowed either way.
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
             #[cfg(feature = "diagnostics")]
@@ -11514,8 +11555,8 @@ fn readable(
             // another format that is a view of the texture the host writes
             // there (`crate::formatviews`), its host copy, and an alias.
             let side = match kept {
-                Some(kept) => &kept.side,
-                None => &*asked.insert(crate::descriptor::host::TextureSide::of(view, placed.is_some())),
+                Some(kept) => kept.side.as_ref(),
+                None => crate::descriptor::host::TextureSideRef::of(view, placed.is_some()),
             };
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::TEXTURE_RESOLVED, u64::from(side.copy.is_some()));
@@ -11579,8 +11620,8 @@ fn readable(
             crate::capture::note_target(*resource as This);
             // Its host side: its host copy and a depth texture's twin.
             let side = match kept {
-                Some(kept) => &kept.side,
-                None => &*asked.insert(crate::descriptor::host::TextureSide::of(view, placed.is_some())),
+                Some(kept) => kept.side.as_ref(),
+                None => crate::descriptor::host::TextureSideRef::of(view, placed.is_some()),
             };
             #[cfg(feature = "diagnostics")]
             if let Some(copy) = &side.copy {

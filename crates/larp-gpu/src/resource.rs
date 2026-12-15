@@ -1427,11 +1427,11 @@ pub(crate) enum Left {
 /// castable to `format`, of the shape [`alias_of`] takes: the view is a
 /// view of it. `Err`: why the view is left to the copy. `None`: no such
 /// pair at that address.
-pub(crate) fn cast_at(
+pub(crate) fn cast_at<'a>(
     address: u64,
     desc: &[u32; 14],
     format: u32,
-) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
+) -> Option<Result<(This, &'a std::sync::Arc<HostTexture>), Left>> {
     // SAFETY: 56 bytes in the description's layout.
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let written = {
@@ -1450,7 +1450,8 @@ pub(crate) fn cast_at(
     // shortcut: as for `alias_of`'s answer, the texture is used after the
     // table's lock is let go: the title releases a texture only after the
     // lists that name it ran, and rewrites the views placed at it.
-    match hosted(written, true) {
+    // By reference ([`hosted_ref`]): the caller only looks.
+    match hosted_ref(written, true) {
         Some((copy, _)) if copy.casts().contains(&format) => Some(Ok((written, copy))),
         _ => Some(Err(Left::NotCastable)),
     }
