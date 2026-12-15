@@ -497,6 +497,7 @@ export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStr
 export const postfxFields: string[] = [
   'motion_blur',
   'depth_of_field',
+  'color_filter',
   'vignette',
   'aim_vignette',
   'dark_edges',
@@ -578,6 +579,7 @@ export const friendlyDescriptions: Record<string, string> = {
   texture_detail: 'Lower this if you run out of video memory.',
   motion_blur: '',
   depth_of_field: 'Blurs objects outside the focus area.',
+  color_filter: 'Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% gives the strongest correction.',
   vignette: 'Darkens the corners of the screen.',
   aim_vignette: 'Darkens corners when aiming or driving fast.',
   dark_edges: 'Turn back on if you see blocky edges.',
@@ -813,7 +815,7 @@ export function renderDimensions(profile: string, resolution: string, mode: stri
 }
 
 // Use the backend's discrete choices. Population steps are intentionally uneven.
-export const percentageKeys = new Set(['draw_scale', 'crowd_density', 'traffic_density', 'panel_scale'])
+export const percentageKeys = new Set(['draw_scale', 'crowd_density', 'traffic_density', 'panel_scale', 'color_filter'])
 
 export function percentageSlider(choices: string[], value: string, fallback = '100%') {
   const isDefault = value === 'default'
