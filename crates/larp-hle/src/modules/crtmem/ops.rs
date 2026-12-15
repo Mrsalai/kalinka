@@ -191,3 +191,84 @@ pub unsafe fn set_bytes(d: *mut u8, c: u8, n: usize) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOM: usize = 1200;
+
+    fn pattern() -> Vec<u8> {
+        (0..ROOM).map(|i| (i * 131 + 7) as u8).collect()
+    }
+
+    fn avx2() -> bool {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+
+    /// Every size across the size classes and the aligned loops, at every
+    /// alignment of source and destination, both overlap directions and
+    /// disjoint buffers, against `copy_within` and with the bytes around the
+    /// destination left alone.
+    #[test]
+    fn move_bytes_matches_copy_within() {
+        if !avx2() {
+            return;
+        }
+        let sizes = (0..=300).chain([383, 384, 385, 511, 512, 513, 640, 1000]);
+        for n in sizes {
+            for s_off in 0..32 {
+                for shift in [-200isize, -97, -33, -32, -31, -1, 0, 1, 31, 32, 33, 97, 200, 500] {
+                    let s_at = 300 + s_off;
+                    let d_at = s_at as isize + shift;
+                    if d_at < 0 || d_at as usize + n > ROOM || s_at + n > ROOM {
+                        continue;
+                    }
+                    let d_at = d_at as usize;
+                    let mut got = pattern();
+                    let mut want = got.clone();
+                    want.copy_within(s_at..s_at + n, d_at);
+                    let base = got.as_mut_ptr();
+                    unsafe { move_bytes(base.add(d_at), base.add(s_at), n) };
+                    assert!(got == want, "n {n} src {s_at} dst {d_at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn move_bytes_between_disjoint_buffers() {
+        if !avx2() {
+            return;
+        }
+        let src = pattern();
+        for n in [0, 1, 33, 129, 1000] {
+            for d_off in 0..32 {
+                let mut dst = vec![0xAAu8; ROOM];
+                unsafe { move_bytes(dst.as_mut_ptr().add(d_off), src.as_ptr().add(3), n) };
+                assert!(dst[..d_off].iter().all(|&b| b == 0xAA), "n {n} dst {d_off}: below");
+                assert_eq!(&dst[d_off..d_off + n], &src[3..3 + n], "n {n} dst {d_off}");
+                assert!(dst[d_off + n..].iter().all(|&b| b == 0xAA), "n {n} dst {d_off}: above");
+            }
+        }
+    }
+
+    #[test]
+    fn set_bytes_fills_exactly_the_range() {
+        if !avx2() {
+            return;
+        }
+        for n in (0..=300).chain([511, 512, 513, 1000]) {
+            for d_off in 0..32 {
+                if d_off + n > ROOM {
+                    continue;
+                }
+                let mut got = pattern();
+                let mut want = got.clone();
+                want[d_off..d_off + n].fill(0x5C);
+                unsafe { set_bytes(got.as_mut_ptr().add(d_off), 0x5C, n) };
+                assert!(got == want, "n {n} dst {d_off}");
+            }
+        }
+    }
+}
