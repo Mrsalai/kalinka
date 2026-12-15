@@ -20,7 +20,7 @@ Inside the dialog, use Left/Right to change checks, Up/Down to adjust the curren
 
 ## In game
 
-Levels in the launcher apply to the next game launch. The launcher defaults to **Original** for the grips and **Strong** for the speaker. It keeps any saved selections. Original uses the runtime gain for that channel. The test uses bounded diagnostic signals so it can be repeated without loading a save.
+Levels in the launcher apply to the next game launch. The launcher keeps saved selections. Missing settings, including those in older profiles, use **Original** for the grips (the same +8 dB as v0.7.3) and **Strong** for the speaker (+5 dB). Select **Original** for the speaker to use the runtime's 0 dB gain. The test uses bounded diagnostic signals so it can be repeated without loading a save.
 
 | Level | Grip gain | Speaker gain |
 | --- | ---: | ---: |
@@ -36,17 +36,27 @@ To compare in game, scroll a menu one item at a time, drive over a curb, then ca
 
 Bluetooth keeps normal HID rumble by default. To try experimental Bluetooth haptics, set `LARP_DS_BT_HAPTICS=1`. Use USB for the speaker and the guided tests. Bluetooth has not had equivalent hardware coverage.
 
+### Environment overrides
+
+On Windows the launcher owns `LARP_HAPTICS_GAIN_DB` and `LARP_DS_SPEAKER_GAIN_DB`. It clears inherited values and sets each gain for Play only when the selected level differs from Original and USB haptics are enabled.
+
+The following runtime options pass through from the parent environment. They have no launcher controls. None of these options or the two gains changes the shader cache key.
+
+- `LARP_DS_SPEAKER` and `LARP_DS_POLICE_RADIO` control sound routing.
+- `LARP_DS_RUMBLE_V1`, `LARP_DS_BT_HAPTICS` and `LARP_HAPTICS_RUMBLE_MIX` control legacy rumble, experimental Bluetooth output and motor mixing.
+- `LARP_HAPTICS_LOG` and `LARP_HAPTICS_LEVEL_DB` control diagnostics.
+
 ## Credits
 
-Thanks to the authors of the following LARP changes. These are the revisions used by the local integration, which may differ from the current PR heads.
+Thanks to the authors of the following LARP changes. These are the revisions used by the local integration, which may differ from the current PR heads. The four LARP revisions and the VODKA #518 revision below declare `GPL-3.0-or-later` in their workspace manifests and carry the same root [LICENSE](../LICENSE) as VODKA v0.7.3.
 
 | Source | Contribution adapted here |
 | --- | --- |
-| [scratchyone, #1909](https://github.com/larpcity/larp/pull/1909) · `9cdd243` | USB output mode and motor mixing |
-| [a-elkaim, #3116](https://github.com/larpcity/larp/pull/3116) · `d3a871f` | Controller sounds, headset routing, radio and DualSense behavior |
-| [RomanFama592, #3351](https://github.com/larpcity/larp/pull/3351) · `bb50664` | Optional Bluetooth haptic transport |
-| [hlriffel, #3102](https://github.com/larpcity/larp/pull/3102) · `088add1` | Full trigger input at 95% travel |
+| [scratchyone, #1909](https://github.com/larpcity/larp/pull/1909) · [`9cdd243`](https://github.com/larpcity/larp/tree/9cdd243455c97aa740c908373fb3a633f5984148) | USB output mode and motor mixing |
+| [a-elkaim, #3116](https://github.com/larpcity/larp/pull/3116) · [`d3a871f`](https://github.com/larpcity/larp/tree/d3a871fa9673441b08178f0b1018b9c821f43d5a) | Controller sounds, headset routing, radio and DualSense behavior |
+| [RomanFama592, #3351](https://github.com/larpcity/larp/pull/3351) · [`bb50664`](https://github.com/larpcity/larp/tree/bb50664cec7ec0955644798c6acf1d78dd4275d0) | Optional Bluetooth haptic transport |
+| [hlriffel, #3102](https://github.com/larpcity/larp/pull/3102) · [`088add1`](https://github.com/larpcity/larp/tree/088add15964292a6766eabb0e12d955c223728db) | Full trigger input at 95% travel |
 
-Thanks to [swad231, VODKA #518](https://github.com/skuza-oss/vodka/pull/518) for the surround fold adapted from `55252b6`, independent speaker routing and the cache-key observation. [SwimmingTiger, #1002](https://github.com/skuza-oss/vodka/pull/1002) provided a useful independent comparison of HID behavior and gain. [106399353](https://github.com/skuza-oss/vodka/issues/1892) documented the jack routing problem and [surround case](https://github.com/skuza-oss/vodka/issues/1086).
+Thanks to [swad231, VODKA #518](https://github.com/skuza-oss/vodka/pull/518) for the surround fold adapted from [`55252b6`](https://github.com/skuza-oss/vodka/tree/55252b6adc60faa5e4ca71133f30d7ce0fac4034), independent speaker routing and the cache-key observation. [SwimmingTiger, #1002](https://github.com/skuza-oss/vodka/pull/1002) provided a useful independent comparison of HID behavior and gain. [106399353](https://github.com/skuza-oss/vodka/issues/1892) documented the jack routing problem and [surround case](https://github.com/skuza-oss/vodka/issues/1086).
 
 Thanks also to [Mert Bak and the original touchpad contributors](https://github.com/larpcity/larp/pull/2490), to cparedes and qweeren for the speaker routing notes credited in LARP #3116, and to k-qno1 for [VIctory-xmem #273](https://github.com/lobomfz/VIctory-xmem/pull/273), the basis of the USB mixer. The menu handling builds on [VODKA #1705](https://github.com/skuza-oss/vodka/pull/1705).

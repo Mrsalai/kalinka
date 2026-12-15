@@ -489,6 +489,14 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                 "D3D12_DRED",
                 "DUALSENSE",
                 "DS_SDL",
+                // Runtime overrides, unlike the two gains owned by the launcher.
+                "DS_SPEAKER",
+                "DS_POLICE_RADIO",
+                "DS_RUMBLE_V1",
+                "DS_BT_HAPTICS",
+                "HAPTICS_RUMBLE_MIX",
+                "HAPTICS_LOG",
+                "HAPTICS_LEVEL_DB",
                 "MOUSE_RAW_THREAD",
                 "FUTURE_OVERRIDE",
             ] {
@@ -617,7 +625,9 @@ fn dualsense_levels_apply_independently_and_only_to_play() {
     let gains = |config: &Config, kind| {
         let child = action(config, root, kind, false);
         ["LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB"].map(|key| {
-            child.get_envs().find(|(name, _)| *name == key)
+            child
+                .get_envs()
+                .find(|(name, _)| *name == key)
                 .and_then(|(_, value)| value)
                 .map(|v| v.to_str().unwrap().parse::<i8>().unwrap())
         })
