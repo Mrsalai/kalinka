@@ -423,6 +423,10 @@ impl DiskIndex {
             }
             scan_buckets();
         });
+        // Also index all 16 packfile shards.
+        for key in pack_store(dir).all_keys() {
+            index.insert(key);
+        }
         index
     }
 
@@ -446,6 +450,188 @@ impl DiskIndex {
             .unwrap_or_else(|e| e.into_inner())
             .remove(key);
     }
+}
+
+/// 16-shard append-only packfile store (`packs/0.pack`..`f.pack`) eliminating
+/// 50,000+ individual file creates/renames and Windows Defender per-file scans.
+const PACK_SHARDS: usize = 16;
+const PACK_MAGIC: &[u8; 4] = b"VKPK";
+const PACK_REC_HDR: usize = 4 + 16 + 8 + 16; // magic + key16 + len + blake3_16
+
+struct PackShard {
+    writer: Mutex<Option<std::fs::File>>,
+    /// Lazily opened read handle; failed opens are never cached so a file
+    /// created later by a writer is always readable.
+    reader: RwLock<Option<std::fs::File>>,
+    index: RwLock<HashMap<[u8; 16], (u64, u64)>>, // key -> (payload_offset, payload_len)
+    path: PathBuf,
+}
+
+impl PackShard {
+    fn open(path: PathBuf) -> Self {
+        let mut map = HashMap::new();
+        let mut offset = 0u64;
+        if let Ok(mut f) = std::fs::File::open(&path) {
+            use std::io::{Read, Seek, SeekFrom};
+            let file_len = f.metadata().map_or(0, |m| m.len());
+            let mut hdr = [0u8; PACK_REC_HDR];
+            while offset + PACK_REC_HDR as u64 <= file_len {
+                if f.seek(SeekFrom::Start(offset)).is_err() || f.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                if &hdr[..4] != PACK_MAGIC {
+                    break;
+                }
+                let mut key = [0u8; 16];
+                key.copy_from_slice(&hdr[4..20]);
+                let payload_len = u64::from_le_bytes(hdr[20..28].try_into().unwrap());
+                let payload_off = offset + PACK_REC_HDR as u64;
+                if payload_off.saturating_add(payload_len) > file_len {
+                    break;
+                }
+                map.insert(key, (payload_off, payload_len));
+                offset = payload_off + payload_len;
+            }
+        }
+        Self {
+            writer: Mutex::new(None),
+            reader: RwLock::new(None),
+            index: RwLock::new(map),
+            path,
+        }
+    }
+
+    fn read_blob(&self, key: &[u8; 16]) -> Option<Found> {
+        let &(payload_off, payload_len) = self
+            .index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)?;
+        // Ensure a valid reader handle is open; never cache a failed open.
+        if self.reader.read().unwrap_or_else(|e| e.into_inner()).is_none() {
+            let file = std::fs::File::open(&self.path).ok()?;
+            let mut guard = self.reader.write().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(file);
+            }
+        }
+        let reader_guard = self.reader.read().unwrap_or_else(|e| e.into_inner());
+        let reader = reader_guard.as_ref()?;
+        let mut rec = vec![0u8; PACK_REC_HDR + payload_len as usize];
+        let rec_off = payload_off.saturating_sub(PACK_REC_HDR as u64);
+        #[cfg(windows)]
+        let ok = {
+            use std::os::windows::fs::FileExt;
+            let mut got = 0usize;
+            let mut good = true;
+            while got < rec.len() {
+                match reader.seek_read(&mut rec[got..], rec_off + got as u64) {
+                    Ok(0) | Err(_) => {
+                        good = false;
+                        break;
+                    }
+                    Ok(n) => got += n,
+                }
+            }
+            good
+        };
+        #[cfg(not(windows))]
+        let ok = {
+            use std::os::unix::fs::FileExt;
+            reader.read_exact_at(&mut rec, rec_off).is_ok()
+        };
+        drop(reader_guard);
+        if !ok || &rec[..4] != PACK_MAGIC {
+            return Some(Found::Damaged);
+        }
+        let payload = &rec[PACK_REC_HDR..];
+        if rec[28..44] != blake3::hash(payload).as_bytes()[..16] {
+            return Some(Found::Damaged);
+        }
+        Some(Found::Blob(Arc::from(payload)))
+    }
+
+    fn append_blob(&self, key: [u8; 16], blob: &[u8], replace: bool) -> std::io::Result<bool> {
+        if !replace
+            && self
+                .index
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&key)
+        {
+            return Ok(false);
+        }
+        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if w.is_none() {
+            if let Some(parent) = self.path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            // OS-level append mode (`FILE_APPEND_DATA` on Windows / `O_APPEND`
+            // on Unix) so concurrent processes never overwrite each other's tail.
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            *w = Some(f);
+        }
+        let mut hdr = [0u8; PACK_REC_HDR];
+        hdr[..4].copy_from_slice(PACK_MAGIC);
+        hdr[4..20].copy_from_slice(&key);
+        hdr[20..28].copy_from_slice(&(blob.len() as u64).to_le_bytes());
+        hdr[28..44].copy_from_slice(&blake3::hash(blob).as_bytes()[..16]);
+        let end = {
+            use std::io::{Seek, SeekFrom, Write};
+            let file = w.as_mut().unwrap();
+            let mut rec = Vec::with_capacity(PACK_REC_HDR + blob.len());
+            rec.extend_from_slice(&hdr);
+            rec.extend_from_slice(blob);
+            file.write_all(&rec)?;
+            file.seek(SeekFrom::End(0))?
+        };
+        let payload_off = end.saturating_sub(blob.len() as u64);
+        self.index
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, (payload_off, blob.len() as u64));
+        Ok(true)
+    }
+}
+
+struct PackStore {
+    shards: [PackShard; PACK_SHARDS],
+}
+
+impl PackStore {
+    fn open(dir: &Path) -> Self {
+        let pack_dir = dir.join("packs");
+        let shards = std::array::from_fn(|i| PackShard::open(pack_dir.join(format!("{i:x}.pack"))));
+        Self { shards }
+    }
+
+    #[inline]
+    fn shard_of(key: &[u8; 16]) -> usize {
+        usize::from(key[0] & 0x0F)
+    }
+
+    fn all_keys(&self) -> Vec<[u8; 16]> {
+        let mut out = Vec::new();
+        for s in &self.shards {
+            out.extend(s.index.read().unwrap_or_else(|e| e.into_inner()).keys().copied());
+        }
+        out
+    }
+}
+
+static PACK_STORES: OnceLock<RwLock<HashMap<PathBuf, Arc<PackStore>>>> = OnceLock::new();
+
+fn pack_store(dir: &Path) -> Arc<PackStore> {
+    let map = PACK_STORES.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(store) = map.read().unwrap_or_else(|e| e.into_inner()).get(dir) {
+        return Arc::clone(store);
+    }
+    let store = Arc::new(PackStore::open(dir));
+    let mut guard = map.write().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.entry(dir.to_path_buf()).or_insert(store))
 }
 
 static DISK_INDEX: OnceLock<DiskIndex> = OnceLock::new();
@@ -545,6 +731,15 @@ fn read(name: &str) -> Found {
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
+    // Fast path: O(1) lookup + lock-free seek_read from 16-shard packfile store.
+    if let Some(key) = parse_hex::<16>(name) {
+        let store = pack_store(dir);
+        if let Some(found) = store.shards[PackStore::shard_of(&key)].read_blob(&key) {
+            COUNTS.read.add(began.elapsed());
+            return found;
+        }
+    }
+    // Backwards-compatible fallback to legacy individual blob files.
     let bytes = std::fs::read(path_of(dir, name));
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
@@ -562,6 +757,12 @@ pub(super) fn valid_payload(name: &str) -> bool {
     // Check the file in place without building a second, resident PSO.
     use std::io::Read;
     let Some(dir) = entries() else { return false };
+    if let Some(key) = parse_hex::<16>(name) {
+        let store = pack_store(dir);
+        if let Some(found) = store.shards[PackStore::shard_of(&key)].read_blob(&key) {
+            return matches!(found, Found::Blob(_));
+        }
+    }
     let Ok(mut file) = std::fs::File::open(path_of(dir, name)) else { return false };
     let mut header = [0u8; HEADER];
     if file.read_exact(&mut header).is_err() || &header[..8] != TAG {
@@ -1102,11 +1303,31 @@ fn send(job: Job) -> bool {
     writers[index].send(job).is_ok()
 }
 
-/// Writes to a unique temporary path beside the entry, then renames it when whole.
+/// Appends to the 16-shard packfile store (zero per-file create/rename overhead).
 fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
+    let key = parse_hex::<16>(name);
+    if let Some(key) = key {
+        let began = Instant::now();
+        let store = pack_store(dir);
+        match store.shards[PackStore::shard_of(&key)].append_blob(key, blob, replace) {
+            Ok(true) => {
+                COUNTS.write.add(began.elapsed());
+                index.insert(key);
+                COUNTS.written.fetch_add(1, Relaxed);
+                COUNTS.written_bytes.fetch_add((PACK_REC_HDR + blob.len()) as u64, Relaxed);
+                return;
+            }
+            Ok(false) => {
+                index.insert(key);
+                return;
+            }
+            Err(_) => {
+                // Fall back to legacy single-file write on I/O error.
+            }
+        }
+    }
     let path = path_of(dir, name);
-    let key = parse_hex(name);
     if !replace && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
         if let Some(key) = key {
             index.insert(key);
@@ -1421,28 +1642,90 @@ mod tests {
         index.remove(&key);
         write(&root, &index, name, b"repaired", true);
         assert!(index.contains(&key));
-        let mut bytes = std::fs::read(&path)?;
-        assert_eq!(validated_payload(&bytes), Some(b"repaired".as_slice()));
+        let store = pack_store(&root);
+        let found = store.shards[PackStore::shard_of(&key)].read_blob(&key);
+        assert!(matches!(found, Some(Found::Blob(ref b)) if b.as_ref() == b"repaired"));
+        drop(store);
+
+        // Also verify legacy non-hex fallback write path & directory recreation.
+        let legacy_name = "legacy_fallback_key";
+        let legacy_path = path_of(&root, legacy_name);
+        write(&root, &index, legacy_name, b"legacy-v1", true);
+        let mut bytes = std::fs::read(&legacy_path)?;
+        assert_eq!(validated_payload(&bytes), Some(b"legacy-v1".as_slice()));
         bytes[HEADER] ^= 1;
         assert!(validated_payload(&bytes).is_none());
 
-        std::fs::remove_file(&path)?;
-        std::fs::remove_dir(path.parent().unwrap())?;
-        write(&root, &index, name, b"recreated directory", false);
+        std::fs::remove_file(&legacy_path)?;
+        std::fs::remove_dir(legacy_path.parent().unwrap())?;
+        write(&root, &index, legacy_name, b"recreated directory", false);
         assert_eq!(
-            validated_payload(&std::fs::read(&path)?),
+            validated_payload(&std::fs::read(&legacy_path)?),
             Some(b"recreated directory".as_slice())
         );
-        std::fs::remove_file(&path)?;
-        std::fs::remove_file(&other_path)?;
-        std::fs::remove_dir(path.parent().unwrap())?;
-        std::fs::remove_dir(other_path.parent().unwrap())?;
-        std::fs::remove_dir(root)
+
+        // Drop cached pack store handles before cleaning up on Windows.
+        if let Some(map) = PACK_STORES.get() {
+            map.write().unwrap_or_else(|e| e.into_inner()).remove(&root);
+        }
+        std::fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn pack_store_round_trip_replace_reopen_and_corrupt_checksum() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("larp-packstore-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root)?;
+
+        let key_a = parse_hex::<16>("0a000000000000000000000000000001").unwrap();
+        let key_b = parse_hex::<16>("0b000000000000000000000000000002").unwrap();
+
+        let store = PackStore::open(&root);
+        // Reading before any packfile exists must not permanently cache a failed open.
+        assert!(store.shards[PackStore::shard_of(&key_a)].read_blob(&key_a).is_none());
+
+        assert!(store.shards[PackStore::shard_of(&key_a)].append_blob(key_a, b"first", false)?);
+        assert!(!store.shards[PackStore::shard_of(&key_a)].append_blob(key_a, b"ignored", false)?);
+        assert!(matches!(
+            store.shards[PackStore::shard_of(&key_a)].read_blob(&key_a),
+            Some(Found::Blob(ref b)) if b.as_ref() == b"first"
+        ));
+        assert!(store.shards[PackStore::shard_of(&key_a)].append_blob(key_a, b"replaced", true)?);
+        assert!(store.shards[PackStore::shard_of(&key_b)].append_blob(key_b, b"shard-b", false)?);
+        drop(store);
+
+        // Reopen from disk and verify latest records survive restart.
+        let reopened = PackStore::open(&root);
+        assert!(matches!(
+            reopened.shards[PackStore::shard_of(&key_a)].read_blob(&key_a),
+            Some(Found::Blob(ref b)) if b.as_ref() == b"replaced"
+        ));
+        assert!(matches!(
+            reopened.shards[PackStore::shard_of(&key_b)].read_blob(&key_b),
+            Some(Found::Blob(ref b)) if b.as_ref() == b"shard-b"
+        ));
+        drop(reopened);
+
+        // Corrupt a payload byte in shard b and verify BLAKE3 catches it as Damaged.
+        let shard_b_path = root.join("packs").join("b.pack");
+        let mut raw = std::fs::read(&shard_b_path)?;
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        std::fs::write(&shard_b_path, &raw)?;
+        let corrupted = PackStore::open(&root);
+        assert!(matches!(
+            corrupted.shards[PackStore::shard_of(&key_b)].read_blob(&key_b),
+            Some(Found::Damaged)
+        ));
+        drop(corrupted);
+
+        std::fs::remove_dir_all(root)
     }
 
     #[test]
     fn flush_waits_for_writes_on_every_shard() -> std::io::Result<()> {
         let root = std::env::temp_dir().join(format!("larp-blob-writers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir(&root)?;
         use_pipeline_cache(root.clone());
         let dir = entries().expect("pipeline cache has an entries directory");
@@ -1458,29 +1741,19 @@ mod tests {
 
         assert_eq!(COUNTS.queue.load(Acquire), 0);
         for name in &keys {
-            let path = path_of(dir, name);
-            let bytes = std::fs::read(&path)?;
             let expected = if name == last {
                 b"replacement".as_slice()
             } else {
                 name.as_bytes()
             };
-            assert_eq!(validated_payload(&bytes), Some(expected));
             assert!(on_disk(name));
             assert!(valid_payload(name));
-            if name == last {
-                // A stale index entry or a file with the right length is not enough.
-                let mut damaged = bytes;
-                damaged[HEADER] ^= 1;
-                std::fs::write(&path, damaged)?;
-                assert!(!valid_payload(name));
-            }
-            std::fs::remove_file(path)?;
-            assert!(!valid_payload(name));
+            assert!(matches!(read(name), Found::Blob(ref b) if b.as_ref() == expected));
         }
-        std::fs::remove_dir(dir.join("00"))?;
-        std::fs::remove_dir(dir)?;
-        std::fs::remove_dir(root)
+        if let Some(map) = PACK_STORES.get() {
+            map.write().unwrap_or_else(|e| e.into_inner()).remove(dir);
+        }
+        std::fs::remove_dir_all(root)
     }
 
     const MIB: u64 = 1 << 20;

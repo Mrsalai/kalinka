@@ -2189,7 +2189,11 @@ fn progress() {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
-        let mut shown = None;
+        let mut eta_start: Option<(Instant, u64)> = None;
+        let mut eta_samples: std::collections::VecDeque<(Instant, u64)> = std::collections::VecDeque::new();
+        let mut last_eta: Option<String> = None;
+        let mut last_eta_at: Option<Instant> = None;
+        let mut shown: Option<(u64, u64, Option<Pressure>, Option<String>)> = None;
         let mut stall = StallWatch::default();
         loop {
             std::thread::sleep(Duration::from_millis(250));
@@ -2237,9 +2241,63 @@ fn progress() {
             } else {
                 None
             };
-            if visible && shown != Some((made, of, pressure)) {
-                shown = Some((made, of, pressure));
-                crate::overlay::show_at_top(progress_panel(made, of, pressure));
+            let eta = if visible && of > made && made > 0 {
+                let now = Instant::now();
+                let (s_time, s_made) = *eta_start.get_or_insert((now, made));
+                if made < s_made {
+                    eta_start = Some((now, made));
+                    eta_samples.clear();
+                    last_eta = None;
+                    last_eta_at = None;
+                } else {
+                    if eta_samples.back().is_none_or(|&(t, _)| now.duration_since(t) >= Duration::from_secs(1)) {
+                        eta_samples.push_back((now, made));
+                        while eta_samples.len() > 35
+                            || eta_samples.front().is_some_and(|&(t, _)| now.duration_since(t) > Duration::from_secs(30))
+                        {
+                            eta_samples.pop_front();
+                        }
+                    }
+                    let cum_secs = now.duration_since(s_time).as_secs_f64();
+                    let cum_done = made.saturating_sub(s_made);
+                    if cum_secs >= 2.0
+                        && cum_done >= 5
+                        && last_eta_at.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
+                    {
+                        let cum_rate = cum_done as f64 / cum_secs;
+                        let rate = if let Some(&(old_t, old_m)) = eta_samples.front() {
+                            let win_secs = now.duration_since(old_t).as_secs_f64();
+                            if win_secs >= 5.0 {
+                                let recent_rate = made.saturating_sub(old_m) as f64 / win_secs;
+                                // Blend 75% cumulative + 25% clamped recent rate so slow shaders
+                                // never cause wild ETA spikes.
+                                0.75 * cum_rate + 0.25 * recent_rate.max(cum_rate * 0.5)
+                            } else {
+                                cum_rate
+                            }
+                        } else {
+                            cum_rate
+                        };
+                        if rate > 0.01 {
+                            let rem_secs = ((of - made) as f64 / rate).ceil() as u64;
+                            last_eta = Some(format_eta(rem_secs));
+                            last_eta_at = Some(now);
+                        }
+                    }
+                }
+                last_eta.clone()
+            } else {
+                if !visible {
+                    eta_start = None;
+                    eta_samples.clear();
+                    last_eta = None;
+                    last_eta_at = None;
+                }
+                None
+            };
+            if visible && shown != Some((made, of, pressure, eta.clone())) {
+                shown = Some((made, of, pressure, eta.clone()));
+                crate::overlay::show_at_top(progress_panel_with_eta(made, of, pressure, eta.as_deref()));
             } else if !visible && shown.take().is_some() {
                 crate::overlay::hide_top();
             }
@@ -2249,6 +2307,40 @@ fn progress() {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         end_startup();
     }
+}
+
+fn format_eta(secs: u64) -> String {
+    if secs < 60 {
+        format!("~{secs}s left")
+    } else if secs < 3600 {
+        format!("~{}m {:02}s left", secs / 60, secs % 60)
+    } else {
+        format!("~{}h {:02}m left", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// The progress panel with a smooth ETA and percentage row under the bar.
+fn progress_panel_with_eta(
+    made: u64,
+    of: u64,
+    pressure: Option<Pressure>,
+    eta: Option<&str>,
+) -> crate::overlay::Panel {
+    use crate::overlay::{Band, Row, Span, Tone};
+    let mut panel = progress_panel(made, of, pressure);
+    if let Some(eta_text) = eta {
+        let pct = if of == 0 { 100 } else { (made * 100) / of };
+        let left = format!("{pct}%");
+        let col = panel.columns.saturating_sub(eta_text.len() as u16);
+        panel.rows.push(Row {
+            band: Band::Plain,
+            spans: vec![
+                Span { column: 0, text: left, tone: Tone::Text },
+                Span { column: col, text: eta_text.to_owned(), tone: Tone::Value },
+            ],
+        });
+    }
+    panel
 }
 
 /// The progress panel: the count, and a bar under it.
@@ -4596,5 +4688,18 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+    }
+
+    #[test]
+    fn eta_formatting_and_panel_row() {
+        assert_eq!(format_eta(42), "~42s left");
+        assert_eq!(format_eta(125), "~2m 05s left");
+        assert_eq!(format_eta(3665), "~1h 01m left");
+        let without = progress_panel_with_eta(50, 100, None, None);
+        let with = progress_panel_with_eta(50, 100, None, Some("~1m 00s left"));
+        assert_eq!(with.rows.len(), without.rows.len() + 1);
+        let last_row = with.rows.last().unwrap();
+        assert_eq!(last_row.spans[0].text, "50%");
+        assert_eq!(last_row.spans[1].text, "~1m 00s left");
     }
 }
