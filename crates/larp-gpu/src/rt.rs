@@ -19,8 +19,9 @@
 //!   instance descriptions with every prebuilt bottom level's title address replaced by its
 //!   host structure's (a pass of ours; an instance naming no host structure gets mask 0 and no
 //!   structure, and is counted). An update needs the structure it updates; without one it is
-//!   a full build, counted. Its scratch is the range of the title's scratch buffer the call
-//!   names ([`title_scratch`]);
+//!   a full build, counted. Most builds use the title's scratch ([`title_scratch`]).
+//!   NVIDIA under Wine rebuilds indexed bottom levels with the layer's scratch
+//!   ([`RtHost::mesh_request`]);
 //! - **rehydrate**: a full build from the call's geometry descriptions (the build does not
 //!   read the dehydrated bytes; diagnostics builds count their leaves' opaque bits), with
 //!   scratch of the layer's own (the title gives a rehydrate none);
@@ -788,7 +789,7 @@ fn count(hash: &str, what: usize) {
         }
     }
 }
-/// Bytes of the layer's own scratch (a rehydrate call's builds) of one call, the most.
+/// Maximum bytes of the layer's own scratch used by one call.
 static SCRATCH_MOST: AtomicU64 = AtomicU64::new(0);
 
 /// Why a structure gets no host structure. Those [`header`] and [`describe`] find (a format, a
@@ -1049,6 +1050,32 @@ struct RtHost {
 impl RtHost {
     fn keep_whole(self, updatable: bool) -> bool {
         self.wine && self.nvidia && updatable
+    }
+
+    /// Decide before placement so both the result and scratch use full build sizes.
+    /// A matching layout cannot prove that GPU-produced indices stayed the same
+    /// (VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03768). The title may
+    /// have reserved only update scratch, so use the layer's scratch for a rebuild.
+    fn mesh_request(
+        self,
+        top: bool,
+        flags: u32,
+        geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    ) -> (u32, bool) {
+        let rebuild = self.wine
+            && self.nvidia
+            && !top
+            && flags & PERFORM_UPDATE != 0
+            && geometries.iter().any(|g| {
+                g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES
+                    // SAFETY: the geometry type selects the triangle variant.
+                    && unsafe { g.Anonymous.Triangles.IndexFormat != DXGI_FORMAT_UNKNOWN }
+            });
+        if rebuild {
+            (flags & !PERFORM_UPDATE, true)
+        } else {
+            (flags, false)
+        }
     }
 
     fn order_position_copies(self, copied: bool) -> bool {
@@ -3264,8 +3291,8 @@ struct Job {
     /// retain the exact range checked by [`placed`] until recording.
     placement: Placement,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
-    /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
-    /// and the layer's own is used.
+    /// ([`title_scratch`]). Rehydrations and promoted indexed updates use `None`
+    /// to allocate disjoint ranges of the layer's scratch for this list.
     scratch: Option<(u64, u64)>,
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
@@ -3285,7 +3312,7 @@ struct Job {
 /// Each structure is built at its destination, in the block of the title's structure memory
 /// it lies in, when its host size fits the range the title gave it ([`placed`], decided here,
 /// where no lock of the layer is held: the arena's entries take a lock of the title's), with
-/// the scratch the title gave it ([`title_scratch`]).
+/// title scratch ([`title_scratch`]) or layer scratch ([`RtHost::mesh_request`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let count = u64::from(count.min(4096));
     if off() {
@@ -3307,6 +3334,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let posts = post_asks(d);
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
+            let (flags, private_scratch) =
+                ready.rt_host.mesh_request(job.top, job.flags, &job.geometries);
+            job.flags = flags;
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
@@ -3331,10 +3361,14 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let scratch_need = job.scratch_size(standing.is_some());
-            let Some(scratch) = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need) else { continue };
+            if !private_scratch {
+                let Some(scratch) = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need) else {
+                    continue;
+                };
+                job.scratch = Some(scratch);
+            }
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
             job.placement = placement;
-            job.scratch = Some(scratch);
             jobs.push(job);
         }
     }
@@ -4935,7 +4969,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // around the builds (several builds may share one block resource).
     let mut build_resources: Vec<ID3D12Resource> = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
-    // offset in it, for a rehydrate).
+    // offset in it, for a rehydrate or an indexed rebuild).
     let mut build_memory = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
@@ -5191,7 +5225,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if descs.is_empty() {
         return finish_preparation();
     }
-    // The layer's scratch, for a rehydrate call's builds.
+    // Layer scratch for rehydration and promoted indexed updates.
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
     let scratch = if scratch_len == 0 {
         None
@@ -5436,6 +5470,57 @@ mod uav_barrier_tests {
         let no_scratch = build_barriers(&[], None, false);
         assert_eq!(no_scratch.len(), 1);
         assert!(is_global(&no_scratch[0]));
+    }
+}
+
+#[cfg(test)]
+mod indexed_update_tests {
+    use super::*;
+
+    fn section(triangles: u32, vertices: u32, format: DXGI_FORMAT) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+        let mut g = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            ..Default::default()
+        };
+        g.Anonymous.Triangles.IndexFormat = format;
+        g.Anonymous.Triangles.IndexCount = if format == DXGI_FORMAT_UNKNOWN { 0 } else { triangles * 3 };
+        g.Anonymous.Triangles.VertexCount = vertices;
+        g
+    }
+
+    #[test]
+    fn indexed_update_rebuilds_before_placement_and_uses_private_scratch() {
+        let host = RtHost { wine: true, nvidia: true };
+        let build = ALLOW_UPDATE | ALLOW_COMPACTION;
+        let request = build | PERFORM_UPDATE;
+        // The layout can stay the same even when the GPU produces different indices.
+        let meshes = [section(2, 4, DXGI_FORMAT_R16_UINT), section(3, 5, DXGI_FORMAT_R16_UINT)];
+        let (flags, private) = host.mesh_request(false, request, &meshes);
+        assert_eq!(flags, build);
+        assert!(private);
+        let sig = geom_signature(false, 2, &meshes);
+        let source = Some((false, true, build, sig));
+        assert_eq!(resolved_build_flags(flags, source, false, sig, false), build);
+        assert_eq!(build_write_size(flags, 4096, Some(2048), 2048), None);
+        assert_eq!(build_write_size(flags, 4096, Some(2048), 4096), Some(4096));
+        let mixed = [section(1, 3, DXGI_FORMAT_UNKNOWN), section(1, 3, DXGI_FORMAT_R32_UINT)];
+        assert_eq!(host.mesh_request(false, request, &mixed), (build, true));
+    }
+
+    #[test]
+    fn other_builds_and_hosts_keep_their_flags_and_title_scratch() {
+        let host = RtHost { wine: true, nvidia: true };
+        let request = ALLOW_UPDATE | PERFORM_UPDATE;
+        let indexed = [section(1, 3, DXGI_FORMAT_R16_UINT)];
+        let plain = [section(1, 3, DXGI_FORMAT_UNKNOWN)];
+        assert_eq!(host.mesh_request(false, request, &plain), (request, false));
+        assert_eq!(host.mesh_request(false, request, &[]), (request, false));
+        assert_eq!(host.mesh_request(true, request, &[]), (request, false));
+        assert_eq!(host.mesh_request(false, ALLOW_UPDATE, &indexed), (ALLOW_UPDATE, false));
+        for (wine, nvidia) in [(true, false), (false, true), (false, false)] {
+            let other = RtHost { wine, nvidia };
+            assert_eq!(other.mesh_request(false, request, &indexed), (request, false));
+        }
     }
 }
 
@@ -7096,7 +7181,7 @@ pub(crate) fn report(frames: f64) {
          {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \
          (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
          copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}; structures alive \
-         {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
+         {alive} ({tops} top levels), {:.1} MB; the layer's scratch at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
          of other memory; no buffer {:.2}, not one of our lists {:.2}; rehydrated leaves' opaque bit against \
          their geometry's flag, per frame (since the start): structures read {}, leaves {}, opaque {}, differing \
          {} of which leaf opaque and geometry not {} and geometry opaque and leaf not {}, naming no geometry {}; \
