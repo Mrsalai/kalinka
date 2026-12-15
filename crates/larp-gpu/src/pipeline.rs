@@ -1461,6 +1461,7 @@ pub fn prepare_compute_pipeline(
         || blobs::dir().is_none()
         || crate::host::offline_host().ok()?.device != host.device
         || crate::shader_replace::has(hash, "compute")
+        || !samplers::reusable(&shader.static_samplers)
     {
         return None;
     }
@@ -1474,9 +1475,9 @@ pub fn prepare_compute_pipeline(
     Some(host::HostPipeline::new(&[cs], None, false).is_some())
 }
 
-/// Drain just the offline blob writers, leaving the title's history alone.
-pub fn finish_pipeline_preparation() {
-    blobs::end();
+/// Return the number of incomplete offline writes without saving title history.
+pub fn finish_pipeline_preparation() -> u64 {
+    blobs::finish_preparation()
 }
 
 /// Graphics shader hashes worth a host pipeline check in balanced offline

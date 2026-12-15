@@ -550,7 +550,12 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         Ok((counts, start.elapsed().saturating_sub(blocked + history)))
     });
     if pipelines {
-        larp_gpu::pipeline::finish_pipeline_preparation();
+        let incomplete = larp_gpu::pipeline::finish_pipeline_preparation();
+        if incomplete != 0 {
+            eprintln!(
+                "Shader preparation: {incomplete} pipeline cache writes incomplete. These pipelines may need to compile during play."
+            );
+        }
     }
     let ((total, hashing), discovery) = preparation?;
 
