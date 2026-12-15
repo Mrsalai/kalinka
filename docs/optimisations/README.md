@@ -17,3 +17,24 @@ Suggested order, highest expected gain per effort first:
 | 6 | [Build tuning after PGO](build-tuning.md) (codegen-units, znver4, CSPGO) | build | small | 0–3% each |
 
 Remember that any code change needs a fresh PGO profile when PGO builds are in use.
+
+## A/B switches
+
+Every behaviour change above can be turned off at run time, so one build serves both sides of an
+A/B (put the line in `.tools\vodka-tune.txt`, see [`../tower-testing.md`](../tower-testing.md)):
+
+| Switch | Off restores | From |
+|---|---|---|
+| `LARP_REFRESH_COALESCE=0` | one step per refresh ask | [refresh-coalescing.md](refresh-coalescing.md) |
+| `LARP_REFRESH_GAP=<bytes>` | (tuning, default 0) join plain refreshes up to this far apart | [refresh-coalescing.md](refresh-coalescing.md) |
+| `LARP_COPY_EPOCH_RANGES=0` | an epoch per title copy | [copy-epoch-ranges.md](copy-epoch-ranges.md) |
+| `LARP_VERTEX_DIFF=0` | every vertex slot set from 0 at each recording | [gpu-and-driver.md](gpu-and-driver.md) |
+| `LARP_RT_HEAP_MEMO=0` | full heap-structure pass per dispatch | [per-draw-small-costs.md](per-draw-small-costs.md) |
+| `LARP_INPUT_SHORT_SLEEP=0` | `std::thread::sleep` in the input threads | [wine-sleeps-and-threads.md](wine-sleeps-and-threads.md) |
+| `LARP_SERIAL_DETILE=0` / `=1` | detile helper threads under Wine / none anywhere | [wine-sleeps-and-threads.md](wine-sleeps-and-threads.md) |
+
+The reference-borrowing changes in [per-draw-small-costs.md](per-draw-small-costs.md) have no switch:
+they change no behaviour, only `Arc` traffic.
+
+A quick correctness pass for the risky two: a driving scene with everything on, then with
+`LARP_COPY_EPOCH_RANGES=0`, watching for flicker or wrong textures (stale caches).

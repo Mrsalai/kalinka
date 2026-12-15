@@ -24,15 +24,25 @@ Notes from doing it on the measured rig (Wine, Ryzen 5 7600X):
 - The PGO exe is about 1.3 MB smaller than plain release (29.2 vs 30.5 MB), because cold code is
   optimised for size.
 - A profile only fits the commit it came from. Any source change: redo gen, collection, merge, use.
+  The script now enforces it: `gen` records the source (`<commit>`, `-dirty` if the sources differ
+  from it), `merge` writes it beside the profile (`pgo/vodka.profdata.source`), and `use` refuses a
+  profile of another source unless `PGO_ALLOW_STALE=1`. Commit before `gen` so the ID means something.
+- Build IDs carry the CPU when `RUSTFLAGS_BASE` asks for another than x86-64-v3
+  (`pgo-<commit>-znver4`), so `play.log` tells the two sides of experiment 2 apart.
 
 Results: release vs PGO in `../linux-cpu-tuning.md`. In short, 2.8% lower frame time at 8k draws,
 10th-percentile fps 40.3 → 44.5, and submit-thread `preparing` 6.0 → 5.6 ms.
 
 ## Next experiments (one variable at a time, A/B interleaved)
 
-1. **PGO + `codegen-units = 1`** (`VODKA_PROFILE=local`). With fat LTO already on, the gain from one
-   codegen unit is usually small, but PGO's inlining decisions get to see the whole crate.
+1. ~~**PGO + `codegen-units = 1`**~~ Nothing to test: `[profile.release]` has had
+   `codegen-units = 1` since 24c529a, so every PGO build already uses it, and `profile.local` is the
+   same as release (`build-pgo.sh` builds `--release` either way).
 2. **PGO + `-C target-cpu=znver4`**. The binary is then for Zen 4 only. Keep it a local build.
+   Collect with the same flags (`RUSTFLAGS_BASE='-C target-cpu=znver4'` for `gen`, `merge` and `use`),
+   since `cfg(target_feature)` code differs between the two CPUs and its counters would not match.
+   The A side is the plain x86-64-v3 PGO build of the same commit, so experiment 2 needs two
+   collections: two runs of each, interleaved.
 3. **Instrument C/C++ too**: `CFLAGS=-fprofile-instr-generate` for the `cc` builds. Not worth it
    unless a perf profile shows mimalloc or libdeflate above a few percent.
 4. **Context-sensitive PGO** (`-Cllvm-args=-cspgo...`, a second instrumented pass on top of the PGO
