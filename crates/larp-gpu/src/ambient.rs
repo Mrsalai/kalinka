@@ -107,6 +107,9 @@ pub(crate) const AIR: (u8, u32) = (1, 32);
 /// The miss program's first root constant for opaque surfaces (then the alpha layer's, then
 /// water's).
 pub(crate) const MISS_OPAQUE: u32 = 0;
+/// The miss program's first root constant for the alpha layer (glass and other transparent
+/// surfaces).
+pub(crate) const MISS_ALPHA: u32 = 1;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {

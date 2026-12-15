@@ -6246,18 +6246,36 @@ impl State {
     /// Ported from Darner (TrustNo1 and contributors, GPL-3.0-or-later, `draw.rs`
     /// `sky_miss_left_out`), whose `=0` leaves it out with rays too; here nothing of this
     /// runs with ray tracing on.
+    ///
+    /// The alpha layer's runs are kept as in Darner (left out, its glass reflections formed in
+    /// squares and slow shapes), unless `LARP_RAYMISS_ALPHA=0`: then they are left out too, for
+    /// glass in a room that otherwise mirrors the bright sky (2026-12-14, a glass door indoors).
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let left_out = p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && self.miss_layer(p) == crate::ambient::MISS_OPAQUE
-            && !*KEEP.get_or_init(|| std::env::var_os("LARP_RAYMISS_KEEP").is_some_and(|v| v != "0"));
-        if left_out {
+        static ALPHA_OUT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if p.stages.first().and_then(|s| s.shader.ambient) != Some(crate::ambient::Role::Miss)
+            || *KEEP.get_or_init(|| std::env::var_os("LARP_RAYMISS_KEEP").is_some_and(|v| v != "0"))
+        {
+            return false;
+        }
+        let layer = self.miss_layer(p);
+        if layer == crate::ambient::MISS_OPAQUE {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::info!("rt off: CS_RayMiss left out for opaque surfaces (LARP_RAYMISS_KEEP=1 runs it)");
             });
+            return true;
         }
-        left_out
+        if layer == crate::ambient::MISS_ALPHA
+            && *ALPHA_OUT.get_or_init(|| std::env::var_os("LARP_RAYMISS_ALPHA").is_some_and(|v| v == "0"))
+        {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!("rt off: CS_RayMiss left out for the alpha layer too (LARP_RAYMISS_ALPHA=0)");
+            });
+            return true;
+        }
+        false
     }
 
     /// With ray tracing off, after a direct dispatch of `p`, whose program has part `role` in
