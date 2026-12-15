@@ -295,6 +295,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::FirstPersonFov
         | Target::NeuralRendering
         | Target::NeuralRenderingScale
+        | Target::NeuralRenderingStyle
+        | Target::NeuralRenderingStrength
+        | Target::NeuralRenderingDetail
+        | Target::NeuralRenderingPreset
         | Target::RainFix
         | Target::PerfAlerts => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
@@ -341,6 +345,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
+        Target::NeuralRenderingStyle => larp_gpu::dlss::nr::ask_style(value.map(|v| v as u32)),
+        Target::NeuralRenderingStrength => larp_gpu::dlss::nr::ask_strength(value),
+        Target::NeuralRenderingDetail => larp_gpu::dlss::nr::ask_detail(value),
+        Target::NeuralRenderingPreset => larp_gpu::dlss::nr::ask_preset(value.map(|v| v as u32)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -397,7 +405,12 @@ fn ours_status(def: &Setting) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
-        Target::NeuralRendering | Target::NeuralRenderingScale => larp_gpu::dlss::nr::status(),
+        Target::NeuralRendering
+        | Target::NeuralRenderingScale
+        | Target::NeuralRenderingStyle
+        | Target::NeuralRenderingStrength
+        | Target::NeuralRenderingDetail
+        | Target::NeuralRenderingPreset => larp_gpu::dlss::nr::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
@@ -814,6 +827,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NeuralRenderingStyle
+            | Target::NeuralRenderingStrength
+            | Target::NeuralRenderingDetail
+            | Target::NeuralRenderingPreset
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -858,6 +875,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NeuralRenderingStyle
+            | Target::NeuralRenderingStrength
+            | Target::NeuralRenderingDetail
+            | Target::NeuralRenderingPreset
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
