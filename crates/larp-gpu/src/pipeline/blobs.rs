@@ -459,7 +459,7 @@ const PACK_MAGIC: &[u8; 4] = b"VKPK";
 const PACK_REC_HDR: usize = 4 + 16 + 8 + 16; // magic + key16 + len + blake3_16
 
 struct PackShard {
-    writer: Mutex<Option<std::fs::File>>,
+    writer: Mutex<(Option<std::fs::File>, u64)>,
     /// Lazily opened read handle; failed opens are never cached so a file
     /// created later by a writer is always readable.
     reader: RwLock<Option<std::fs::File>>,
@@ -467,34 +467,56 @@ struct PackShard {
     path: PathBuf,
 }
 
+/// Scans valid `VKPK` records from `start` up to EOF, inserting `(payload_off,
+/// payload_len)` into `map`, and returns `(valid_end, file_len)`. Any partial
+/// header or truncated payload at EOF leaves `valid_end < file_len`.
+fn scan_pack_records(
+    mut f: &std::fs::File,
+    start: u64,
+    map: &mut HashMap<[u8; 16], (u64, u64)>,
+) -> (u64, u64) {
+    use std::io::{Read, Seek, SeekFrom};
+    let file_len = f.metadata().map_or(0, |m| m.len());
+    let mut offset = start.min(file_len);
+    let mut hdr = [0u8; PACK_REC_HDR];
+    while offset + PACK_REC_HDR as u64 <= file_len {
+        if f.seek(SeekFrom::Start(offset)).is_err() || f.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        if &hdr[..4] != PACK_MAGIC {
+            break;
+        }
+        let mut key = [0u8; 16];
+        key.copy_from_slice(&hdr[4..20]);
+        let payload_len = u64::from_le_bytes(hdr[20..28].try_into().unwrap());
+        let payload_off = offset + PACK_REC_HDR as u64;
+        if payload_off.saturating_add(payload_len) > file_len {
+            break;
+        }
+        map.insert(key, (payload_off, payload_len));
+        offset = payload_off + payload_len;
+    }
+    (offset, file_len)
+}
+
+struct FileUnlockGuard<'a>(&'a std::fs::File);
+
+impl Drop for FileUnlockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl PackShard {
     fn open(path: PathBuf) -> Self {
         let mut map = HashMap::new();
-        let mut offset = 0u64;
-        if let Ok(mut f) = std::fs::File::open(&path) {
-            use std::io::{Read, Seek, SeekFrom};
-            let file_len = f.metadata().map_or(0, |m| m.len());
-            let mut hdr = [0u8; PACK_REC_HDR];
-            while offset + PACK_REC_HDR as u64 <= file_len {
-                if f.seek(SeekFrom::Start(offset)).is_err() || f.read_exact(&mut hdr).is_err() {
-                    break;
-                }
-                if &hdr[..4] != PACK_MAGIC {
-                    break;
-                }
-                let mut key = [0u8; 16];
-                key.copy_from_slice(&hdr[4..20]);
-                let payload_len = u64::from_le_bytes(hdr[20..28].try_into().unwrap());
-                let payload_off = offset + PACK_REC_HDR as u64;
-                if payload_off.saturating_add(payload_len) > file_len {
-                    break;
-                }
-                map.insert(key, (payload_off, payload_len));
-                offset = payload_off + payload_len;
-            }
+        let mut valid_end = 0u64;
+        if let Ok(f) = std::fs::File::open(&path) {
+            let (end, _) = scan_pack_records(&f, 0, &mut map);
+            valid_end = end;
         }
         Self {
-            writer: Mutex::new(None),
+            writer: Mutex::new((None, valid_end)),
             reader: RwLock::new(None),
             index: RwLock::new(map),
             path,
@@ -541,7 +563,11 @@ impl PackShard {
             reader.read_exact_at(&mut rec, rec_off).is_ok()
         };
         drop(reader_guard);
-        if !ok || &rec[..4] != PACK_MAGIC {
+        if !ok
+            || &rec[..4] != PACK_MAGIC
+            || &rec[4..20] != key
+            || u64::from_le_bytes(rec[20..28].try_into().unwrap()) != payload_len
+        {
             return Some(Found::Damaged);
         }
         let payload = &rec[PACK_REC_HDR..];
@@ -562,33 +588,67 @@ impl PackShard {
             return Ok(false);
         }
         let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        if w.is_none() {
+        let (file_slot, tracked_end) = &mut *w;
+        if file_slot.is_none() {
             if let Some(parent) = self.path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            // OS-level append mode (`FILE_APPEND_DATA` on Windows / `O_APPEND`
-            // on Unix) so concurrent processes never overwrite each other's tail.
             let f = std::fs::OpenOptions::new()
                 .create(true)
-                .append(true)
+                .read(true)
+                .write(true)
                 .open(&self.path)?;
-            *w = Some(f);
+            *file_slot = Some(f);
         }
+        let file: &std::fs::File = file_slot.as_ref().unwrap();
+        // Serialize offset assignment and torn-tail recovery across processes
+        // under an exclusive OS file lock.
+        file.lock()?;
+        let _unlock = FileUnlockGuard(file);
+
+        let file_len = file.metadata()?.len();
+        if file_len != *tracked_end {
+            let scan_from = if file_len < *tracked_end { 0 } else { *tracked_end };
+            let mut synced = HashMap::new();
+            let (valid_end, actual_len) = scan_pack_records(file, scan_from, &mut synced);
+            if !synced.is_empty() {
+                let mut idx = self.index.write().unwrap_or_else(|e| e.into_inner());
+                idx.extend(synced);
+            }
+            if valid_end < actual_len {
+                // Recover any torn header/body at EOF before appending so new
+                // records remain reachable on reopen.
+                file.set_len(valid_end)?;
+            }
+            *tracked_end = valid_end;
+        }
+        if !replace
+            && self
+                .index
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&key)
+        {
+            return Ok(false);
+        }
+
+        let rec_off = *tracked_end;
+        let payload_off = rec_off + PACK_REC_HDR as u64;
         let mut hdr = [0u8; PACK_REC_HDR];
         hdr[..4].copy_from_slice(PACK_MAGIC);
         hdr[4..20].copy_from_slice(&key);
         hdr[20..28].copy_from_slice(&(blob.len() as u64).to_le_bytes());
         hdr[28..44].copy_from_slice(&blake3::hash(blob).as_bytes()[..16]);
-        let end = {
+        {
             use std::io::{Seek, SeekFrom, Write};
-            let file = w.as_mut().unwrap();
             let mut rec = Vec::with_capacity(PACK_REC_HDR + blob.len());
             rec.extend_from_slice(&hdr);
             rec.extend_from_slice(blob);
-            file.write_all(&rec)?;
-            file.seek(SeekFrom::End(0))?
-        };
-        let payload_off = end.saturating_sub(blob.len() as u64);
+            let mut f = file;
+            f.seek(SeekFrom::Start(rec_off))?;
+            f.write_all(&rec)?;
+        }
+        *tracked_end = payload_off + blob.len() as u64;
         self.index
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -1718,6 +1778,102 @@ mod tests {
             Some(Found::Damaged)
         ));
         drop(corrupted);
+
+        std::fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn pack_store_concurrent_handles_serialize_offsets_and_validate_key_and_len() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("larp-packstore-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root)?;
+
+        let key_a = parse_hex::<16>("0c000000000000000000000000000001").unwrap();
+        let key_b = parse_hex::<16>("0c000000000000000000000000000002").unwrap();
+        let shard = PackStore::shard_of(&key_a);
+        assert_eq!(shard, PackStore::shard_of(&key_b));
+
+        // Two independent handles racing on the same shard with equal-sized payloads.
+        let store_a = PackStore::open(&root);
+        let store_b = PackStore::open(&root);
+        assert!(store_a.shards[shard].append_blob(key_a, b"AAAA1111", false)?);
+        assert!(store_b.shards[shard].append_blob(key_b, b"BBBB2222", false)?);
+
+        // Each handle must read back its own key (never the sibling's payload).
+        assert!(matches!(
+            store_a.shards[shard].read_blob(&key_a),
+            Some(Found::Blob(ref b)) if b.as_ref() == b"AAAA1111"
+        ));
+        assert!(matches!(
+            store_b.shards[shard].read_blob(&key_b),
+            Some(Found::Blob(ref b)) if b.as_ref() == b"BBBB2222"
+        ));
+        drop(store_a);
+        drop(store_b);
+
+        // Reopen and verify both records persist intact.
+        let reopened = PackStore::open(&root);
+        assert!(matches!(
+            reopened.shards[shard].read_blob(&key_a),
+            Some(Found::Blob(ref b)) if b.as_ref() == b"AAAA1111"
+        ));
+        assert!(matches!(
+            reopened.shards[shard].read_blob(&key_b),
+            Some(Found::Blob(ref b)) if b.as_ref() == b"BBBB2222"
+        ));
+
+        // Corrupt the stored key inside record A's header on disk while leaving
+        // magic, length, payload, and BLAKE3 intact; read_blob must reject it.
+        let shard_path = root.join("packs").join(format!("{shard:x}.pack"));
+        let mut raw = std::fs::read(&shard_path)?;
+        raw[4] ^= 0xFF;
+        std::fs::write(&shard_path, &raw)?;
+        assert!(matches!(
+            reopened.shards[shard].read_blob(&key_a),
+            Some(Found::Damaged)
+        ));
+        drop(reopened);
+
+        std::fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn pack_store_recovers_torn_tail_before_appending() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("larp-packstore-torn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root)?;
+
+        let key_a = parse_hex::<16>("0d000000000000000000000000000001").unwrap();
+        let key_b = parse_hex::<16>("0d000000000000000000000000000002").unwrap();
+        let shard = PackStore::shard_of(&key_a);
+
+        let store = PackStore::open(&root);
+        assert!(store.shards[shard].append_blob(key_a, b"before-crash", false)?);
+        drop(store);
+
+        // Append 1 stray byte of a torn header after the valid record.
+        let shard_path = root.join("packs").join(format!("{shard:x}.pack"));
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&shard_path)?;
+            f.write_all(&[b'V'])?;
+        }
+
+        // Reopen, append a valid record B, and reopen again: both A and B must survive.
+        let recovered = PackStore::open(&root);
+        assert!(recovered.shards[shard].append_blob(key_b, b"after-crash", false)?);
+        drop(recovered);
+
+        let final_store = PackStore::open(&root);
+        assert!(matches!(
+            final_store.shards[shard].read_blob(&key_a),
+            Some(Found::Blob(ref b)) if b.as_ref() == b"before-crash"
+        ));
+        assert!(matches!(
+            final_store.shards[shard].read_blob(&key_b),
+            Some(Found::Blob(ref b)) if b.as_ref() == b"after-crash"
+        ));
+        drop(final_store);
 
         std::fs::remove_dir_all(root)
     }
