@@ -370,7 +370,7 @@ struct Change {
     /// allocation can retain one outstanding unit until publication.
     open: u32,
     issued: bool,
-    /// The new levels' pieces detiled from its buffers, (level, slice).
+    /// One mask per slice, with a bit set for each detiled mip level.
     done: PieceMasks,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
