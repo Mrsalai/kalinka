@@ -69,6 +69,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 
 #[cfg(all(windows, feature = "diagnostics"))]
 mod cadence;
+#[cfg(windows)]
+mod speaker_memory;
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
 /// (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`, all
@@ -1643,63 +1645,6 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     }
 }
 
-/// A page of ours within a rel32 reach of the image (below it), for code the
-/// image jumps to with 32-bit displacements.
-///
-/// # Safety
-/// `base` is the mapped image's base.
-#[cfg(windows)]
-unsafe fn alloc_near(base: usize) -> *mut u8 {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
-    };
-    const GRANULE: usize = 0x1_0000;
-    const REACH: usize = 0x6000_0000;
-    let mut at = (base & !(GRANULE - 1)).saturating_sub(GRANULE);
-    let lowest = base.saturating_sub(REACH).max(GRANULE);
-    while at >= lowest {
-        // SAFETY: asks for a fresh page at a free address; fails when taken.
-        let page = unsafe {
-            VirtualAlloc(
-                at as *const _,
-                0x1000,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_EXECUTE_READWRITE,
-            )
-        };
-        if !page.is_null() {
-            return page.cast();
-        }
-        at -= GRANULE;
-    }
-    std::ptr::null_mut()
-}
-
-/// Writes `bytes` over the image's (code or read-only data) at `at`.
-///
-/// # Safety
-/// `at..at + bytes.len()` is inside the mapped image and nothing runs it yet.
-#[cfg(windows)]
-unsafe fn write_image(at: usize, bytes: &[u8]) -> bool {
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    let mut old = 0;
-    // SAFETY: per the contract; protection put back after the write.
-    unsafe {
-        if VirtualProtect(
-            at as *const _,
-            bytes.len(),
-            PAGE_EXECUTE_READWRITE,
-            &mut old,
-        ) == 0
-        {
-            return false;
-        }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
-        VirtualProtect(at as *const _, bytes.len(), old, &mut old);
-    }
-    true
-}
-
 /// Sends route 6 to the `Pad` group (see the module header): points
 /// `PadHaptics`'s tail call at [`after_pad_haptics`] and route 6's jump table
 /// entry at [`speaker_route`], through jumps in a page near the image. Every
@@ -1748,20 +1693,16 @@ unsafe fn hook_pad_speaker(base: usize, size: usize) -> bool {
     {
         return false;
     }
-    // SAFETY: the image's base.
-    let page = unsafe { alloc_near(base) };
-    if page.is_null() {
+    let Some(pages) = speaker_memory::SpeakerPages::near(base) else {
         return false;
-    }
-    let page = page as usize;
-    // Two absolute jumps (`jmp [rip+0]; dq target`), 16 bytes apart; then
-    // the rewrite's stub (`mov edi, [rip+disp]; jmp [rip+0]; dq next`) and
-    // the u32 it loads; then the radio stub's u32 and the stub.
+    };
+    let page = pages.code();
+    // The route and radio flags live on a separate writable, non-executable page.
     let tail_stub = page;
     let route_stub = page + 16;
     let rewrite_stub = page + 32;
-    let slot = page + 64;
-    let radio_flag = page + 72;
+    let slot = pages.flags();
+    let radio_flag = slot + size_of::<u32>();
     let radio_at = page + 96;
     // Then the update's trampoline (its prologue, then a jump back) and the
     // jump to ours.
@@ -1790,7 +1731,7 @@ unsafe fn hook_pad_speaker(base: usize, size: usize) -> bool {
     ) else {
         return false;
     };
-    // SAFETY: our page, sized for both jumps.
+    // SAFETY: the first page fits every stub. The second starts with two aligned u32s.
     unsafe {
         let after =
             jump(after_pad_haptics as unsafe extern "system" fn(usize, usize) -> usize as usize);
@@ -1821,33 +1762,35 @@ unsafe fn hook_pad_speaker(base: usize, size: usize) -> bool {
             jump(radio_update as extern "system" fn(usize, usize, usize, usize) -> usize as usize);
         std::ptr::copy_nonoverlapping(ours.as_ptr(), update_stub as *mut u8, ours.len());
     }
-    ROUTE_SLOT.store(slot, Ordering::Release);
-    RADIO_SLOT.store(radio_flag, Ordering::Release);
-    RADIO_ORIGINAL.store(update_trampoline, Ordering::Release);
-    RADIO_BASE.store(base, Ordering::Release);
     let mut update_jump = [0xe9, 0, 0, 0, 0];
     update_jump[1..].copy_from_slice(&update_rel.to_le_bytes());
-    RADIO.store(
-        parse_radio(&std::env::var("LARP_DS_POLICE_RADIO").unwrap_or_default()),
-        Ordering::Relaxed,
-    );
+    let radio_enabled = parse_radio(&std::env::var("LARP_DS_POLICE_RADIO").unwrap_or_default());
     // `jmp stub` and a 4-byte `nop` over the 9-byte store.
     let mut radio_jump = [0xe9, 0, 0, 0, 0, 0x0f, 0x1f, 0x40, 0x00];
     radio_jump[1..5].copy_from_slice(&radio_rel.to_le_bytes());
     let mut tail = [0xe9, 0, 0, 0, 0];
     tail[1..].copy_from_slice(&tail_rel.to_le_bytes());
-    // SAFETY: sites checked above, in the mapped image, before the title runs.
     let mut rewrite = [0xe9, 0, 0, 0, 0];
     rewrite[1..].copy_from_slice(&rewrite_rel.to_le_bytes());
-    // SAFETY: as above.
-    unsafe {
-        write_image(base + PAD_HAPTICS_TAIL, &tail)
-            && write_image(base + entry(ROUTE_SPEAKER), &route_rel.to_le_bytes())
-            && write_image(base + ROUTE6_BRANCH, &NOP6)
-            && write_image(base + ROUTE_REWRITE, &rewrite)
-            && write_image(base + RADIO_GROUP_STORE, &radio_jump)
-            && write_image(base + RADIO_UPDATE, &update_jump)
+    let sites: [(usize, &[u8]); 6] = [
+        (base + PAD_HAPTICS_TAIL, &tail),
+        (base + entry(ROUTE_SPEAKER), &route_rel.to_le_bytes()),
+        (base + ROUTE6_BRANCH, &NOP6),
+        (base + ROUTE_REWRITE, &rewrite),
+        (base + RADIO_GROUP_STORE, &radio_jump),
+        (base + RADIO_UPDATE, &update_jump),
+    ];
+    // SAFETY: all six sites were checked above, before the title starts.
+    if !unsafe { pages.install(sites) } {
+        return false;
     }
+    // Only a complete installation leaves process-lifetime pointers to publish.
+    RADIO.store(radio_enabled, Ordering::Relaxed);
+    RADIO_ORIGINAL.store(update_trampoline, Ordering::Release);
+    RADIO_BASE.store(base, Ordering::Release);
+    ROUTE_SLOT.store(slot, Ordering::Release);
+    RADIO_SLOT.store(radio_flag, Ordering::Release);
+    true
 }
 
 /// Plays the ring on the controller's audio endpoint.
