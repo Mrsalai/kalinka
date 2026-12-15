@@ -6780,6 +6780,13 @@ fn touches_other(
     from: usize,
     to: usize,
 ) -> bool {
+    // join_copy_ranges sorts by owner first. Matching endpoints rule
+    // out other owners even when this copy wrote many disjoint spans.
+    if let (Some(first), Some(last)) = (by_copy.first(), by_copy.last())
+        && first.0 == copy && last.0 == copy
+    {
+        return false;
+    }
     touches(written, from, to)
         && by_copy
             .iter()
@@ -18871,6 +18878,30 @@ mod target_views_and_card_before_tests {
 mod lazy_touch_and_submit_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn refresh_overlap_tracks_other_owners_across_disjoint_spans() {
+        for writes in [
+            vec![],
+            vec![(7, 0, 3), (7, 5, 6), (7, 8, 11)],
+            vec![(7, 0, 3), (9, 2, 5), (7, 8, 11)],
+            vec![(7, 5, 6), (0, 1, 4), (7, 0, 3), (9, 8, 11)],
+        ] {
+            let mut written = Vec::new();
+            let mut by_copy = Vec::new();
+            join_ranges(&mut written, writes.iter().map(|&(_, a, b)| (a, b)));
+            join_copy_ranges(&mut by_copy, writes.iter().copied());
+            for copy in [7, 9, 11] {
+                for from in 0..=12 {
+                    for to in from..=12 {
+                        let expected = from < to
+                            && writes.iter().any(|&(owner, a, b)| owner != copy && a < to && b > from);
+                        assert_eq!(touches_other(&written, &by_copy, copy, from, to), expected);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn repeated_list_waits_before_its_first_cpu_fill() {
