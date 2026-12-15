@@ -982,8 +982,10 @@ impl Skipped {
     }
 }
 
-fn input_files(paths: &[PathBuf]) -> impl Iterator<Item = walkdir::DirEntry> {
-    paths.iter().flat_map(walkdir::WalkDir::new).filter_map(Result::ok).filter(|entry| {
+fn input_files(
+    paths: impl Iterator<Item = walkdir::Result<walkdir::DirEntry>>,
+) -> impl Iterator<Item = walkdir::DirEntry> {
+    paths.filter_map(Result::ok).filter(|entry| {
         entry.file_type().is_file() && entry.metadata().is_ok_and(|m| m.len() <= MAX_FILE)
     })
 }

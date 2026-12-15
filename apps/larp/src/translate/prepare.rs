@@ -2,7 +2,7 @@
 //! containers to workers as they are decoded. Only the scanner owns the hash set.
 use std::collections::{HashSet, VecDeque};
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -352,18 +352,38 @@ fn check_read(path: &std::path::Path, result: std::io::Result<()>) -> Result<()>
 
 fn scan(
     paths: &[PathBuf],
+    cache: Option<&Path>,
     submit: impl FnMut(Vec<u8>, blake3::Hash, &mut dyn FnMut()) -> Result<()>,
     report: impl FnMut(usize, usize),
 ) -> Result<(usize, Duration)> {
-    scan_with_interval(paths, SCAN_REPORT_INTERVAL, submit, report)
+    scan_with_interval(paths, cache, SCAN_REPORT_INTERVAL, submit, report)
 }
 
 fn scan_with_interval(
     paths: &[PathBuf],
+    cache: Option<&Path>,
     report_interval: Duration,
     mut submit: impl FnMut(Vec<u8>, blake3::Hash, &mut dyn FnMut()) -> Result<()>,
     mut report: impl FnMut(usize, usize),
 ) -> Result<(usize, Duration)> {
+    // A portable install can write translated DXBC back under the input
+    // tree. Prune its configured cache before descending into it. Resolve
+    // once per root, then compare in the walk's original path spelling.
+    let cache = cache.and_then(|dir| dir.canonicalize().ok());
+    let paths = paths.iter().flat_map(|root| {
+        let skip = cache.as_ref().and_then(|cache| {
+            let relative = cache.strip_prefix(root.canonicalize().ok()?).ok()?;
+            Some(root.join(relative))
+        });
+        walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_entry(move |entry| {
+                // Always honor explicit input files and directories.
+                entry.depth() == 0
+                    || !entry.file_type().is_dir()
+                    || Some(entry.path()) != skip.as_deref()
+            })
+    });
     let mut hashing = Duration::ZERO;
     let mut seen = HashSet::new();
     let mut last = Instant::now();
@@ -533,6 +553,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         let mut reporter = ScanReporter::new(print_status);
         let counts = scan(
             &paths,
+            Some(&cfg.cache_dir),
             |bytes, hash, on_wait| {
                 let before = Instant::now();
                 queue.push(bytes, hash, || byte_budget(slots().0), on_wait)?;
@@ -970,6 +991,7 @@ mod tests {
             let mut ids = Vec::new();
             let result = scan(
                 std::slice::from_ref(&path),
+                None,
                 |bytes, _, _| {
                     ids.push(bytes[4]);
                     anyhow::bail!("queue closed")
@@ -1002,6 +1024,7 @@ mod tests {
         let mut prepared = Vec::new();
         let (n, _) = scan(
             &paths,
+            None,
             |bytes, _, _| {
                 prepared.push(bytes);
                 Ok(())
@@ -1033,6 +1056,7 @@ mod tests {
         assert_eq!(
             scan(
                 &paths,
+                None,
                 |bytes, _, _| {
                     prepared.push(bytes);
                     Ok(())
@@ -1051,8 +1075,49 @@ mod tests {
     }
 
     #[test]
+    fn nested_cache_is_skipped_unless_explicitly_requested() -> std::io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("vodka-cache-scan-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let cache = root.join("portable/cache");
+        let output = cache.join("shaders/ab");
+        let content = root.join("content/cache");
+        std::fs::create_dir_all(&output)?;
+        std::fs::create_dir_all(&content)?;
+        std::fs::write(content.join("archive"), dxbc_fixture(1))?;
+        std::fs::write(root.join("portable/game"), dxbc_fixture(2))?;
+        let cached = output.join("entry");
+        std::fs::write(&cached, dxbc_fixture(3))?;
+        std::fs::write(cache.join("other"), b"unrelated")?;
+
+        let collect = |roots: &[PathBuf]| {
+            let mut ids = Vec::new();
+            let mut files = 0;
+            scan_with_interval(
+                roots,
+                Some(&cache),
+                Duration::ZERO,
+                |bytes, _, _| {
+                    ids.push(bytes[4]);
+                    Ok(())
+                },
+                |n, _| files = n,
+            )
+            .unwrap();
+            ids.sort_unstable();
+            (files, ids)
+        };
+        assert_eq!(collect(std::slice::from_ref(&root)), (2, vec![1, 2]));
+        assert_eq!(collect(&[root.join("content/..")]), (2, vec![1, 2]));
+        assert_eq!(collect(&[root.clone(), cached]), (3, vec![1, 2, 3]));
+        assert_eq!(collect(std::slice::from_ref(&cache)), (2, vec![3]));
+        std::fs::remove_dir_all(root)
+    }
+
+    #[test]
     fn empty_scan_ends_immediately() {
-        let (count, _) = scan(&[], |_, _, _| unreachable!(), |_, _| unreachable!()).unwrap();
+        let (count, _) = scan(&[], None, |_, _, _| unreachable!(), |_, _| unreachable!()).unwrap();
         assert_eq!(count, 0);
     }
 
@@ -1292,6 +1357,7 @@ mod tests {
                     });
                     let result = scan_with_interval(
                         std::slice::from_ref(path),
+                        None,
                         Duration::from_millis(10),
                         |bytes, hash, on_wait| {
                             submitted += 1;
@@ -1430,6 +1496,7 @@ mod tests {
                 let mut reporter = ScanReporter::new(|line| lock(reports).push(line));
                 scan_with_interval(
                     std::slice::from_ref(path),
+                    None,
                     Duration::ZERO,
                     |bytes, hash, on_wait| {
                         let n = submitted.fetch_add(1, Ordering::AcqRel) + 1;
