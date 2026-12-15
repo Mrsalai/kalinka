@@ -521,9 +521,12 @@ mod sampler {
                 {
                     work.spare = Some(figures);
                 }
-                match ready {
-                    Some(ready) if work.session == session && work.output == output => work.drawn.replace(ready),
-                    other => other,
+                // A larger panel can fail to fit at the same output size.
+                // Clear the previous upload even when preparation returns None.
+                if work.session == session && work.output == output {
+                    std::mem::replace(&mut work.drawn, ready)
+                } else {
+                    ready
                 }
             };
             drop(previous);
@@ -717,7 +720,8 @@ mod sampler {
                 _ => None,
             };
             let (mut n, mut sum) = (0u32, 0.0f32);
-            for &ms in self.times.iter().rev() {
+            // At high frame rates the graph covers less than one second.
+            for &ms in self.minute.iter().rev() {
                 if sum >= RATE_OVER_MS {
                     break;
                 }
@@ -835,18 +839,26 @@ mod sampler {
         }
     }
 
-    /// Formats 1–2 compact Reflex 2 Frame Warp rows guaranteed to fit in [`COLUMNS`] (30).
+    /// Formats 1–3 compact Reflex 2 Frame Warp rows guaranteed to fit in [`COLUMNS`] (30).
+    /// A blocked or failed warp says why; only a mouse being learned says calibrating.
     fn framewarp_rows(fw: crate::framewarp::OverlayStats) -> Vec<(&'static str, String, Tone)> {
-        let mut out = Vec::with_capacity(2);
-        if fw.missing_dll {
-            out.push(("frame warp", "no latewarp DLL".into(), Tone::Fixed));
+        use crate::framewarp::WarpState;
+        let mut out = Vec::with_capacity(3);
+        let blocked = match fw.state {
+            WarpState::MissingDll => Some(("no latewarp DLL", Tone::Fixed)),
+            WarpState::NgxFailed => Some(("NGX failed", Tone::Fixed)),
+            WarpState::BlockedByFg if !fw.with_fg => Some(("off with FG (env)", Tone::Dim)),
+            WarpState::BlockedByFg => Some(("FG unsupported", Tone::Fixed)),
+            WarpState::FieldRefused => Some(("field refused", Tone::Fixed)),
+            WarpState::Stretched => Some(("off: stretched", Tone::Dim)),
+            WarpState::CalibratingMouse => Some(("calibrating mouse", Tone::Dim)),
+            WarpState::Ready | WarpState::Active => None,
+        };
+        if let Some((text, tone)) = blocked {
+            out.push(("frame warp", text.into(), tone));
             return out;
         }
-        if !fw.trusted {
-            out.push(("frame warp", "calibrating".into(), Tone::Dim));
-            return out;
-        }
-        if fw.backend == 0 && fw.warped_frames == 0 {
+        if fw.state == WarpState::Ready {
             out.push(("frame warp", "Reflex 2 ready".into(), Tone::Dim));
             return out;
         }
@@ -860,7 +872,7 @@ mod sampler {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::framewarp::OverlayStats;
+        use crate::framewarp::{OverlayStats, WarpState};
 
         #[test]
         fn vram_rows_distinguish_target_from_dxgi_budget() {
@@ -885,42 +897,57 @@ mod sampler {
         }
 
         #[test]
+        fn headline_uses_a_second_even_when_the_graph_holds_less() {
+            let mut s = Sampler::new(Size::Simple as u32, Instant::now());
+            // A 100 ms outlier immediately before the window must stay out.
+            s.minute.push_back(100.0);
+            s.minute.extend([10.0; 40]);
+            s.minute.extend([5.0; 120]);
+            s.times.extend([5.0; GRAPH]);
+            let panel = s.panel();
+            let head = &panel.rows[0].spans;
+            assert_eq!(head[0].text, "160");
+            assert_eq!(head.last().unwrap().text, "6.2 ms");
+
+            // At startup only the available intervals contribute.
+            s.minute = VecDeque::from([20.0, 30.0]);
+            s.times.clone_from(&s.minute);
+            let panel = s.panel();
+            assert_eq!(panel.rows[0].spans[0].text, "40");
+        }
+
+        #[test]
         fn framewarp_overlay_rows_fit_columns() {
-            let cases = [
-                OverlayStats {
-                    backend: 0,
-                    missing_dll: true,
-                    trusted: false,
-                    gpu_us: 0,
-                    age_ms: 0.0,
-                    warp_deg: 0.0,
-                    warped_frames: 0,
-                },
-                OverlayStats {
-                    backend: 0,
-                    missing_dll: false,
-                    trusted: false,
-                    gpu_us: 0,
-                    age_ms: 0.0,
-                    warp_deg: 0.0,
-                    warped_frames: 0,
-                },
-                OverlayStats {
-                    backend: 1,
-                    missing_dll: false,
-                    trusted: true,
-                    gpu_us: 120,
-                    age_ms: 21.6,
-                    warp_deg: 1.4,
-                    warped_frames: 100,
-                },
+            let base = OverlayStats {
+                state: WarpState::Ready,
+                with_fg: true,
+                gpu_us: 0,
+                age_ms: 0.0,
+                warp_deg: 0.0,
+            };
+            let mut cases = vec![
+                OverlayStats { state: WarpState::Active, gpu_us: 120, age_ms: 21.6, warp_deg: 1.4, ..base },
+                OverlayStats { state: WarpState::Active, gpu_us: 99_999, age_ms: 100.0, warp_deg: 15.0, ..base },
+                OverlayStats { state: WarpState::Ready, gpu_us: 120, age_ms: 21.6, warp_deg: 1.4, ..base },
+                OverlayStats { with_fg: false, state: WarpState::BlockedByFg, ..base },
             ];
+            cases.extend((0..8).map(|v| OverlayStats { state: WarpState::from_u8(v), ..base }));
             for stats in cases {
-                for (label, value, _) in framewarp_rows(stats) {
+                let rows = framewarp_rows(stats);
+                assert!(!rows.is_empty());
+                for (label, value, _) in &rows {
                     assert!(
                         label.len() + 1 + value.len() <= COLUMNS as usize,
                         "row too wide: '{label}' + '{value}' > {COLUMNS}"
                     );
+                }
+                // Only an uncalibrated mouse may claim calibration.
+                let calibrating = rows.iter().any(|(_, value, _)| value.contains("calibrating"));
+                assert_eq!(calibrating, stats.state == WarpState::CalibratingMouse, "{:?}", stats.state);
+                // Warp metrics only while actively warping; Ready always shows Ready.
+                assert_eq!(rows.len() > 1, stats.state == WarpState::Active, "{:?}", stats.state);
+                if stats.state == WarpState::Ready {
+                    assert_eq!(rows[0].1, "Reflex 2 ready");
                 }
             }
         }
