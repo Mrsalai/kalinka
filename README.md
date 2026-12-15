@@ -69,6 +69,17 @@ $env:LARP_FRAME_RATE = '60'
 
 Run `.\vodka.exe config` to see the active data and cache paths. On Windows they default to `%LOCALAPPDATA%\larp\data` and `%LOCALAPPDATA%\larp\cache`. If a `data` or `cache` folder already exists beside `vodka.exe`, as in a portable installation, that folder is used instead, and the launcher picks it up on first run too. Set `LARP_DATA_DIR` and `LARP_CACHE_DIR` to use other locations outside the source checkout.
 
+### Add-ons you own
+
+In the bundled launcher, select only the add-ons you own under **Settings → Advanced → Overrides & Entitlements**. If you start `vodka.exe` directly or through a third-party launcher, pass the corresponding Store product IDs in the game process's `LARP_OWNED` environment variable.
+
+| Launcher setting | Store product ID |
+| --- | --- |
+| Ultimate Edition | `9PN4LLBR8RCH` |
+| Vice City Pack | `9PLVSSH8849X` |
+
+For one add-on, pass its ID alone. Separate multiple IDs with commas. Leave the variable unset for none. The runtime reads the list once per process, so restart the game after changing it. Third-party launchers must pass the selection on each launch.
+
 ### DLSS 5 Neural Rendering
 
 Neural Rendering is experimental and off by default. It requires native Windows, an active upscaler and a current NVIDIA driver. Use **Get Runtimes** to install the model. GeForce RTX 50 and recognized RTX PRO Blackwell workstation and laptop GPUs require a signed NVIDIA model and confirmation from NGX. GeForce RTX 20/30/40 and recognized RTX A-series and RTX Ada workstation and laptop GPUs prefer the signed model and can use the SHA-256-verified openNR fallback with driver 610.88 or newer. A model number alone, such as RTX 5000, does not identify the architecture.
