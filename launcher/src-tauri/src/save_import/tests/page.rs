@@ -18,7 +18,7 @@ fn overview_and_preview_are_read_only_and_use_real_display_names() {
     let empty = current_saves(&data, None).unwrap();
     assert_eq!((empty.slots, empty.newest, empty.label), (0, None, None));
     assert!(backup::list(&title).unwrap().is_empty());
-    assert!(backup::snapshot(&title, Reason::Manual).is_err());
+    assert!(backup::snapshot(&title, None, Reason::Manual).is_err());
     assert!(!data.exists());
 
     write(&title.join(LEGACY), b"legacy");
@@ -51,8 +51,8 @@ fn overview_and_preview_are_read_only_and_use_real_display_names() {
     assert_eq!(current_saves(&data, None).unwrap().label, None);
 
     let before = snapshot(temp.path());
-    assert!(preview(&data, &data).is_err());
-    assert!(preview(&data, &temp.path().join("new")).is_ok());
+    assert!(preview(&data, &data, None).is_err());
+    assert!(preview(&data, &temp.path().join("new"), None).is_ok());
     assert_eq!(snapshot(temp.path()), before);
 }
 
@@ -76,7 +76,7 @@ fn confirmed_import_replaces_matching_slots_and_restore_can_be_undone() {
     write(&incoming.join("profile/game/SARC0003/save"), b"another");
     set_date(&incoming.join("profile/game/SARC0003/save"), 200);
     let before = snapshot(temp.path());
-    let plan = preview(&source, &data).unwrap();
+    let plan = preview(&source, &data, None).unwrap();
     assert_eq!(snapshot(temp.path()), before);
     assert_eq!((plan.slots, plan.newest, plan.older), (2, Some(200), true));
     assert_eq!(
@@ -89,7 +89,7 @@ fn confirmed_import_replaces_matching_slots_and_restore_can_be_undone() {
     );
     let confirmed: ImportPreview =
         serde_json::from_value(serde_json::to_value(plan).unwrap()).unwrap();
-    let imported = import(&source, &data, Some(&confirmed), Some("LarpCity")).unwrap();
+    let imported = import(&source, &data, None, Some(&confirmed), Some("LarpCity")).unwrap();
     assert_eq!(imported.slots, 2);
     let id = imported.backup_id.unwrap();
     let previous = backup::lookup(&title, &id).unwrap();
@@ -114,7 +114,7 @@ fn confirmed_import_replaces_matching_slots_and_restore_can_be_undone() {
         Some(100)
     );
     let merged = snapshot(&active);
-    let undo = backup::restore(&title, &id).unwrap().unwrap();
+    let undo = backup::restore(&title, None, &id).unwrap().unwrap();
     assert_eq!(snapshot(&active), original);
     assert_eq!(snapshot(&previous.path), original);
     let list = backup::list(&title).unwrap();
@@ -122,7 +122,7 @@ fn confirmed_import_replaces_matching_slots_and_restore_can_be_undone() {
     assert_eq!(list[0].id, undo);
     assert_eq!(list[0].reason, "Before restore");
     assert_eq!(list[0].slots, 4);
-    backup::restore(&title, &undo).unwrap();
+    backup::restore(&title, None, &undo).unwrap();
     assert_eq!(snapshot(&active), merged);
 }
 
@@ -132,12 +132,12 @@ fn stale_confirmation_rejects_new_collisions_before_installing() {
     let source = temp.path().join("source");
     let data = temp.path().join("dest");
     write(&source.join(TITLE).join(LEGACY), b"import");
-    let plan = preview(&source, &data).unwrap();
+    let plan = preview(&source, &data, None).unwrap();
     assert!(!plan.older);
     assert!(plan.replaced_slots.is_empty());
     write(&data.join(TITLE).join(LEGACY), b"new");
     let before = snapshot(temp.path());
-    let error = import(&source, &data, Some(&plan), None).unwrap_err();
+    let error = import(&source, &data, None, Some(&plan), None).unwrap_err();
     assert!(error.to_string().contains("Review the import"));
     assert_eq!(snapshot(temp.path()), before);
 }
@@ -149,9 +149,9 @@ fn first_import_and_legacy_restore_without_active_tree_return_no_undo_id() {
     let data = temp.path().join("dest");
     let title = data.join(TITLE);
     write(&source.join(TITLE).join(LEGACY), b"import");
-    let plan = preview(&source, &data).unwrap();
+    let plan = preview(&source, &data, None).unwrap();
     assert!(
-        import(&source, &data, Some(&plan), None)
+        import(&source, &data, None, Some(&plan), None)
             .unwrap()
             .backup_id
             .is_none()
@@ -160,7 +160,7 @@ fn first_import_and_legacy_restore_without_active_tree_return_no_undo_id() {
     fs::rename(title.join("saves"), title.join(old)).unwrap();
     let list = backup::list(&title).unwrap();
     assert_eq!((list[0].created, list[0].slots), (1234567890, 1));
-    assert!(backup::restore(&title, old).unwrap().is_none());
+    assert!(backup::restore(&title, None, old).unwrap().is_none());
     assert_eq!(fs::read(title.join(LEGACY)).unwrap(), b"import");
 }
 
@@ -180,7 +180,7 @@ fn manual_and_update_backups_preserve_dates_and_do_not_migrate_config() {
     assert!(!data.exists());
     write(&title.join(LEGACY), b"before");
     set_date(&title.join(LEGACY), 100);
-    let manual = backup::snapshot(&title, Reason::Manual).unwrap();
+    let manual = backup::snapshot(&title, None, Reason::Manual).unwrap();
     write(&title.join(LEGACY), b"after");
     before_update(base, "1.0").unwrap();
     assert_eq!(fs::read(&config).unwrap(), bytes);
@@ -189,7 +189,7 @@ fn manual_and_update_backups_preserve_dates_and_do_not_migrate_config() {
     assert_eq!(list[0].reason, "Before update to v1.0");
     assert_eq!(list[1].reason, "Manual backup");
     assert_eq!(list[1].id, manual.id);
-    backup::restore(&title, &manual.id).unwrap();
+    backup::restore(&title, None, &manual.id).unwrap();
     assert_eq!(fs::read(title.join(LEGACY)).unwrap(), b"before");
     assert_eq!(current_saves(&data, None).unwrap().newest, Some(100));
     write(&config, b"invalid");
@@ -202,7 +202,7 @@ fn restore_rejects_paths_missing_records_and_partial_trees_without_displacing_pr
     let temp = tempfile::tempdir().unwrap();
     let title = temp.path();
     write(&title.join(LEGACY), b"original");
-    let backup = backup::snapshot(title, Reason::Manual).unwrap();
+    let backup = backup::snapshot(title, None, Reason::Manual).unwrap();
     fs::remove_file(backup.path.join("profile/game/SARC0001/save")).unwrap();
     let before = snapshot(title);
     for id in [
@@ -212,11 +212,11 @@ fn restore_rejects_paths_missing_records_and_partial_trees_without_displacing_pr
         "",
         &backup.id,
     ] {
-        assert!(backup::restore(title, id).is_err(), "{id}");
+        assert!(backup::restore(title, None, id).is_err(), "{id}");
         assert_eq!(snapshot(title), before);
     }
     write(&title.join(&backup.id).join("backup.json"), b"torn");
-    assert!(backup::restore(title, &backup.id).is_err());
+    assert!(backup::restore(title, None, &backup.id).is_err());
     assert!(backup::list(title).unwrap().is_empty());
     assert_eq!(fs::read(title.join(LEGACY)).unwrap(), b"original");
 }
@@ -238,7 +238,7 @@ fn locked_save_aborts_manual_and_update_backups_without_publishing_partial_files
         .share_mode(0)
         .open(title.join(LEGACY))
         .unwrap();
-    assert!(backup::snapshot(&title, Reason::Manual).is_err());
+    assert!(backup::snapshot(&title, None, Reason::Manual).is_err());
     assert!(before_update(temp.path(), "1.0").is_err());
     drop(lock);
     assert_unchanged(&title);
@@ -255,7 +255,7 @@ fn locked_active_directory_aborts_restore_and_leaves_both_trees_in_place() {
     let temp = tempfile::tempdir().unwrap();
     let title = temp.path();
     write(&title.join(LEGACY), b"old");
-    let old = backup::snapshot(title, Reason::Manual).unwrap();
+    let old = backup::snapshot(title, None, Reason::Manual).unwrap();
     write(&title.join(LEGACY), b"new");
     let before = snapshot(title);
     let lock = fs::File::options()
@@ -264,8 +264,34 @@ fn locked_active_directory_aborts_restore_and_leaves_both_trees_in_place() {
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
         .open(title.join("saves"))
         .unwrap();
-    let error = backup::restore(title, &old.id).unwrap_err();
+    let error = backup::restore(title, None, &old.id).unwrap_err();
     assert!(format!("{error:#}").contains("Backing up"), "{error:#}");
     drop(lock);
     assert_eq!(snapshot(title), before);
+}
+
+#[test]
+fn named_profile_backup_import_and_restore_leave_default_untouched() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let source = temp.path().join("source");
+    let title = data.join(TITLE);
+    let default_saves = title.join("saves");
+    write(&default_saves.join("0009/scid/SARC0000/blob"), b"default-save");
+    let default_before = snapshot(&default_saves);
+
+    let profile = profiles::create(&data, "Hailie").unwrap();
+    write(&profile.path.join("0009/scid/SARC0000/blob"), b"hailie-v1");
+    let snap = backup::snapshot(&title, Some("Hailie"), Reason::Manual).unwrap();
+    assert_eq!(snap.slots, 1);
+
+    write(&source.join(TITLE).join("saves/0009/scid/SARC0001/blob"), b"incoming");
+    let plan = preview(&source, &data, Some("Hailie")).unwrap();
+    assert_eq!(plan.profile.as_deref(), Some("Hailie"));
+    import(&source, &data, Some("Hailie"), Some(&plan), Some("External")).unwrap();
+    assert_eq!(current_saves(&data, Some("Hailie")).unwrap().slots, 2);
+
+    backup::restore(&title, Some("Hailie"), &snap.id).unwrap();
+    assert_eq!(current_saves(&data, Some("Hailie")).unwrap().slots, 1);
+    assert_eq!(snapshot(&default_saves), default_before);
 }

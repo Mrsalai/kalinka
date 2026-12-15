@@ -72,9 +72,10 @@ pub(crate) async fn list_save_backups(data_dir: PathBuf) -> Reply<Vec<backup::Ba
 pub(crate) async fn backup_saves(
     state: State<'_, Launcher>,
     data_dir: PathBuf,
+    profile: Option<String>,
 ) -> Reply<backup::Backup> {
     change(state, SAVE_BUSY, move || {
-        backup::snapshot(&title(&data_dir)?, Reason::Manual)
+        backup::snapshot(&title(&data_dir)?, profile.as_deref(), Reason::Manual)
     })
     .await
 }
@@ -84,9 +85,10 @@ pub(crate) async fn restore_saves(
     state: State<'_, Launcher>,
     data_dir: PathBuf,
     backup_id: String,
+    profile: Option<String>,
 ) -> Reply<Option<String>> {
     change(state, SAVE_BUSY, move || {
-        backup::restore(&title(&data_dir)?, &backup_id)
+        backup::restore(&title(&data_dir)?, profile.as_deref(), &backup_id)
     })
     .await
 }
@@ -95,8 +97,9 @@ pub(crate) async fn restore_saves(
 pub(crate) async fn preview_save_import(
     source: PathBuf,
     data_dir: PathBuf,
+    profile: Option<String>,
 ) -> Reply<ImportPreview> {
-    read(move || preview(&source, &data_dir)).await
+    read(move || preview(&source, &data_dir, profile.as_deref())).await
 }
 
 #[tauri::command]
@@ -109,6 +112,7 @@ pub(crate) async fn import_save_slots(
         import(
             &preview.source,
             &preview.data_dir,
+            preview.profile.as_deref(),
             Some(&preview),
             label.as_deref(),
         )

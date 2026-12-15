@@ -278,7 +278,7 @@ async function importSaveSource(src: SaveSource): Promise<ImportResult | null> {
   const active = () => state.config.paths.dataDir === dataDir && state.tab === tab
   try {
     return await changeSaves('saves-preview', async () => {
-      const preview = await previewSaveImport(dataDir, src.dataDir)
+      const preview = await previewSaveImport(dataDir, src.dataDir, state.config.launch.saveProfile || null)
       if (!active() || !await confirmSaveImport(preview)) return null
       if (!active() || isBusyProcess() || state.updateInstalling || state.runtimeBusy) return null
       state.setupBusy = 'saves-import'
@@ -369,7 +369,7 @@ async function runSaveAction(name: string, triggerBtn?: HTMLButtonElement): Prom
       if (src) await importSaveSource(src)
     } else if (name === 'saves-backup') {
       await changeSaves(name, async () => {
-        await backupSaves(dataDir)
+        await backupSaves(dataDir, state.config.launch.saveProfile || null)
         if (dataDir !== state.config.paths.dataDir) return
         setNotice(t('Saves backed up.'))
         void refreshSaveSources()
@@ -377,7 +377,7 @@ async function runSaveAction(name: string, triggerBtn?: HTMLButtonElement): Prom
     } else if (name === 'saves-restore' && entry) {
       if (!await confirmSaveRestore(entry) || saveChangesBlocked() || dataDir !== state.config.paths.dataDir) return
       await changeSaves(name, async () => {
-        const undo = await restoreSaves(dataDir, entry.id)
+        const undo = await restoreSaves(dataDir, entry.id, state.config.launch.saveProfile || null)
         if (dataDir !== state.config.paths.dataDir) return
         for (const src of state.saveSources ?? []) delete state.setupResults['saves:' + JSON.stringify([dataDir, src.dataDir])]
         setNotice(t('Saves restored.'))

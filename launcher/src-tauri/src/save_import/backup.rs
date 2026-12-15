@@ -152,8 +152,8 @@ fn finish(title: &Path, backup: &Backup) {
     }
 }
 
-pub(super) fn snapshot(title: &Path, reason: Reason) -> Result<Backup> {
-    let current = title.join("saves");
+pub(super) fn snapshot(title: &Path, profile: Option<&str>, reason: Reason) -> Result<Backup> {
+    let current = profiles::saves_root(title, profile)?;
     ensure!(
         regular_directory(&current)?,
         "No saves to back up at {}",
@@ -174,7 +174,14 @@ pub(crate) fn before_update(base: &Path, version: &str) -> Result<()> {
     let title = crate::config::absolute(&dir)?.join(TITLE);
     if regular_directory(&title.join("saves"))? {
         crate::config::data_dir(&dir)?;
-        snapshot(&title, Reason::Update(version.into()))?;
+        snapshot(&title, None, Reason::Update(version.into()))?;
+    }
+    if let Some(profile) = profiles::valid_profile_name(&config.launch.save_profile) {
+        let profile_dir = profiles::saves_root(&title, Some(profile))?;
+        if regular_directory(&profile_dir)? {
+            crate::config::data_dir(&dir)?;
+            snapshot(&title, Some(profile), Reason::Update(version.into()))?;
+        }
     }
     Ok(())
 }
@@ -189,13 +196,21 @@ fn discard_empty(title: &Path, backup: &Backup) {
     }
 }
 
-pub(super) fn install(staged: &Path, title: &Path, reason: Reason) -> Result<Option<Backup>> {
+pub(super) fn install(
+    staged: &Path,
+    title: &Path,
+    profile: Option<&str>,
+    reason: Reason,
+) -> Result<Option<Backup>> {
     let action = if matches!(reason, Reason::Restore) {
         "Installing the restored saves"
     } else {
         "Installing the imported saves"
     };
-    let active = title.join("saves");
+    let active = profiles::saves_root(title, profile)?;
+    if let Some(parent) = active.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let backup = if regular_directory(&active)? {
         let backup = prepare(title, reason, story_slots(&active).0, None)?;
         if let Err(error) = fs::rename(&active, &backup.path) {
@@ -223,7 +238,7 @@ pub(super) fn install(staged: &Path, title: &Path, reason: Reason) -> Result<Opt
     Ok(backup)
 }
 
-pub(super) fn restore(title: &Path, id: &str) -> Result<Option<String>> {
+pub(super) fn restore(title: &Path, profile: Option<&str>, id: &str) -> Result<Option<String>> {
     let backup = lookup(title, id)?;
     let staging = tempfile::tempdir_in(title)?;
     let staged = staging.path().join("saves");
@@ -238,7 +253,7 @@ pub(super) fn restore(title: &Path, id: &str) -> Result<Option<String>> {
         backup.slots,
         slots
     );
-    Ok(install(&staged, title, Reason::Restore)
+    Ok(install(&staged, title, profile, Reason::Restore)
         .with_context(|| format!("Restoring backup from {}", backup.path.display()))?
         .map(|b| b.id))
 }
