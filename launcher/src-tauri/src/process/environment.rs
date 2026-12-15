@@ -79,6 +79,8 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DLSS_INT8",
     "LARP_DLSS_INT8_DIR",
     "LARP_OWNED",
+    // Clear inherited values first. Only the explicit off/hardware modes
+    // validated by build() are reapplied to both Play and shader preparation.
     "LARP_RT",
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
