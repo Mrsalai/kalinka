@@ -954,7 +954,7 @@ impl PoseTracker {
         let mouse = [(c.mouse_x - p.mouse_x) as f64, (c.mouse_y - p.mouse_y) as f64];
         let stick = [(c.stick_x - p.stick_x) as f64 / STICK_SCALE, (c.stick_y - p.stick_y) as f64 / STICK_SCALE];
         let observed = [yaw, pitch];
-        let error = [yaw - self.correction[0], pitch - self.correction[1]];
+        let error = [yaw - self.held[0], pitch - self.held[1]];
         if stick == [0.0; 2] {
             self.mouse_yaw.observe_mouse(mouse[0], yaw, c.scale[0], p.scale[0]);
             self.mouse_pitch.observe_mouse(mouse[1], pitch, c.scale[1], p.scale[1]);
@@ -1069,13 +1069,22 @@ impl PoseTracker {
                 let moving = self.mouse_rate(now.saturating_sub(delay)).unwrap_or([0.0; 2]);
                 let exact = ((remaining[0].hypot(remaining[1]) - 2.0) / 6.0).clamp(0.0, 1.0);
                 let scale = [self.mouse_yaw.weighted_scale(), self.mouse_pitch.weighted_scale()];
-                // A slow pan has too few counts a frame to learn or keep the mouse's scale
-                // from, and its weight falls. The camera's own rate stands in for the weight
-                // that is missing, while the mouse still moves the way it did for this frame:
-                // else the turn falls to nothing on every frame without a newer view.
+                // The scale can lose its weight even on a steady pan, and the turn then falls
+                // to nothing on every frame without a newer view. The camera's own rate stands
+                // in for the weight that is missing, unless the counts since the input go the
+                // other way. A known scale bounds it, as the deflection bounds the stick's:
+                // the camera's rate trails a mouse that slows or turns round.
                 let missing = [1.0 - self.mouse_yaw.weight(), 1.0 - self.mouse_pitch.weight()];
+                let per_unit = [self.mouse_yaw.per_unit, self.mouse_pitch.per_unit];
                 let turn: [f64; 2] = std::array::from_fn(|i| {
-                    let seen = if moving[i] != 0.0 && moving[i] * mouse[i] >= 0.0 { self.cam_rate[i] } else { 0.0 };
+                    let most = 1.25 * per_unit[i] * moving[i];
+                    let seen = if moving[i] == 0.0 || moving[i] * remaining[i] < 0.0 {
+                        0.0
+                    } else if most == 0.0 {
+                        self.cam_rate[i]
+                    } else {
+                        self.cam_rate[i].clamp(most.min(0.0), most.max(0.0))
+                    };
                     exact * scale[i] * remaining[i] * even
                         + ((1.0 - exact) * scale[i] * moving[i] + missing[i] * seen) * reach
                 });
@@ -1110,7 +1119,7 @@ impl PoseTracker {
         if mag > limit {
             self.correction = self.correction.map(|x| x * limit / mag);
         }
-        self.held = held_turn(self.held, self.correction);
+        self.held = held_turn(self.held, self.correction, view.fov as f64);
         // The stick needs no calibration. The mouse does, until its scale is
         // known and held.
         let trusted = newer.is_some() || !use_mouse
@@ -1164,12 +1173,13 @@ fn slow_fade(speed: f64) -> f64 {
 }
 
 /// The turn to make after `held` for the correction `now`: the last one, until the
-/// correction is more than 0.02 degrees from it, then just close enough. NVIDIA's
-/// warp moves the picture by whole pixels, so a wobble of a hundredth of a degree on
-/// a steady pan steps it by one pixel, then three, where two are due. The slack is at
-/// most a quarter of the correction, so that a turn that stops comes back to nothing.
-fn held_turn(held: [f64; 2], now: [f64; 2]) -> [f64; 2] {
-    let slack = 0.02f64.to_radians().min(0.25 * now[0].hypot(now[1]));
+/// correction is more than 0.02 degrees from it, then just close enough. In captures
+/// (RTX 5070 Ti) the warp moves the picture by whole pixels, so a wobble of a hundredth
+/// of a degree on a steady pan steps it by one pixel, then three, where two are due. A
+/// zoomed view spreads a degree over more pixels and gets less slack. It is at most a
+/// quarter of the correction, so that a turn that stops comes back to nothing.
+fn held_turn(held: [f64; 2], now: [f64; 2], fov: f64) -> [f64; 2] {
+    let slack = (0.02f64.to_radians() * (fov / 0.95).min(1.0)).min(0.25 * now[0].hypot(now[1]));
     let off = [held[0] - now[0], held[1] - now[1]];
     let far = off[0].hypot(off[1]);
     if far <= slack { return held; }
