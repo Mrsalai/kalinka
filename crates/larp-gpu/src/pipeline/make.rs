@@ -2421,7 +2421,7 @@ impl Queue {
 
     fn finish_spawning(&mut self, initial: usize, started: usize) {
         if started > initial && !self.reserves_retired {
-            self.recovery = Some(StartupRecovery::new(initial, started));
+            self.recovery = Some(StartupRecovery::new(initial, started, self.bulk.resume));
             tracing::info!(initial, ceiling = started, "host pipeline workers: startup recovery enabled");
         }
     }
@@ -3032,6 +3032,8 @@ struct StartupRecovery {
     initial: usize,
     slots: usize,
     ceiling: usize,
+    // The bulk throttle's resume line, so recovery and throttling agree.
+    resume: u64,
     // First and most recent qualifying samples for the next slot.
     healthy: Option<(Instant, Instant)>,
 }
@@ -3042,8 +3044,8 @@ impl StartupRecovery {
     // stall between two good samples as sustained headroom.
     const MAX_GAP: Duration = Duration::from_millis(500);
 
-    fn new(initial: usize, ceiling: usize) -> Self {
-        Self { initial, slots: initial, ceiling, healthy: None }
+    fn new(initial: usize, ceiling: usize, resume: u64) -> Self {
+        Self { initial, slots: initial, ceiling, resume, healthy: None }
     }
 
     fn observe(&mut self, headroom: Option<u64>, now: Instant) {
@@ -3053,7 +3055,7 @@ impl StartupRecovery {
         };
         // Drop speculative additions in the pressure band. BulkLimit
         // still cuts the fitted pool to two or one immediately.
-        if bytes < RESUME_BYTES {
+        if bytes < self.resume {
             self.slots = self.initial;
             self.healthy = None;
             return;
@@ -3120,12 +3122,16 @@ const BULK_16G: BulkThresholds = BulkThresholds {
     resume: 1536 << 20,
 };
 
-fn bulk_thresholds() -> BulkThresholds {
-    static T: OnceLock<BulkThresholds> = OnceLock::new();
-    *T.get_or_init(|| match total_ram_gib() {
+fn bulk_thresholds_for(ram_gib: Option<u64>) -> BulkThresholds {
+    match ram_gib {
         Some(gb) if gb <= 16 => BULK_16G,
         _ => BULK_DEFAULT,
-    })
+    }
+}
+
+fn bulk_thresholds() -> BulkThresholds {
+    static T: OnceLock<BulkThresholds> = OnceLock::new();
+    *T.get_or_init(|| bulk_thresholds_for(total_ram_gib()))
 }
 
 impl BulkLimit {
@@ -4192,7 +4198,7 @@ mod tests {
 
     #[test]
     fn startup_recovery_requires_a_full_interval_for_each_slot() {
-        let mut recovery = StartupRecovery::new(3, 5);
+        let mut recovery = StartupRecovery::new(3, 5, RESUME_BYTES);
         let start = Instant::now();
         let tick = Duration::from_millis(250);
         for i in 0..=8 {
@@ -4215,7 +4221,7 @@ mod tests {
         let tick = Duration::from_millis(250);
         let needed = 5 * PHYS_PER_WORKER;
         for interruption in [Some(needed - 1), None, Some(CRITICAL_BYTES - 1)] {
-            let mut recovery = StartupRecovery::new(4, 8);
+            let mut recovery = StartupRecovery::new(4, 8, RESUME_BYTES);
             for i in 0..8 {
                 recovery.observe(Some(needed), start + tick * i);
             }
@@ -4348,6 +4354,42 @@ mod tests {
             assert_eq!(limit.slots(8), count);
         }
         assert_eq!(BulkLimit::Critical.update(None, BULK_16G), BulkLimit::Full);
+    }
+
+    #[test]
+    fn sixteen_gib_thresholds_are_halved_and_used_by_the_queue() {
+        assert_eq!(BULK_DEFAULT.critical, CRITICAL_BYTES);
+        assert_eq!(BULK_DEFAULT.low, COMMIT_LOW_BYTES);
+        assert_eq!(BULK_DEFAULT.resume, RESUME_BYTES);
+        assert_eq!(BULK_16G.critical, 512 << 20);
+        assert_eq!(BULK_16G.low, 1 << 30);
+        assert_eq!(BULK_16G.resume, 1536 << 20);
+        assert_eq!(bulk_thresholds_for(Some(15)), BULK_16G);
+        assert_eq!(bulk_thresholds_for(Some(16)), BULK_16G);
+        assert_eq!(bulk_thresholds_for(Some(32)), BULK_DEFAULT);
+        assert_eq!(bulk_thresholds_for(None), BULK_DEFAULT);
+
+        // A 16 GiB queue keeps every worker at 1 GiB of headroom and two below it.
+        let mut queue = Queue::new();
+        queue.bulk = BULK_16G;
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(queue.push(&p, QUEUED), Some(true));
+        assert!(!queue.pause_for_memory(2, || Some((8 * GIB, 1 << 30))));
+        assert!(queue.pause_for_memory(2, || Some((8 * GIB, (1 << 30) - 1))));
+        assert_eq!(queue.bulk_limit, BulkLimit::Low);
+        assert!(queue.pause_for_memory(1, || Some((8 * GIB, (512 << 20) - 1))));
+        assert_eq!(queue.bulk_limit, BulkLimit::Critical);
+
+        // Recovery uses the same resume line.
+        let start = Instant::now();
+        let tick = Duration::from_millis(250);
+        let mut recovery = StartupRecovery::new(3, 5, BULK_16G.resume);
+        for i in 0..=8 {
+            recovery.observe(Some(4 * PHYS_PER_WORKER), start + tick * i);
+        }
+        assert_eq!(recovery.slots, 4);
+        recovery.observe(Some(BULK_16G.resume - 1), start + tick * 9);
+        assert_eq!(recovery.slots, 3);
     }
 
     #[test]
