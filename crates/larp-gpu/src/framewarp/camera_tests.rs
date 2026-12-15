@@ -460,6 +460,22 @@ fn a_slow_mouse_pan_keeps_its_lead_when_the_scale_is_not_trusted() {
 }
 
 #[test]
+fn a_steady_turn_is_held_through_its_wobble_and_let_go_when_it_stops() {
+    let mut held = [0.0; 2];
+    let mut made = Vec::new();
+    for n in 0..60 {
+        held = held_turn(held, [deg(0.128 + if n % 2 == 0 { 0.009 } else { -0.009 }), 0.0]);
+        made.push(held[0]);
+    }
+    assert!(made[2..].iter().all(|&x| x == made[2]), "{made:?}");
+    // A faster or reversed turn is followed at once, to within the slack.
+    for turn in [1.0, -1.0] {
+        assert!((held_turn(held, [deg(turn), 0.0])[0] - deg(turn)).abs() <= deg(0.02) + 1e-12);
+    }
+    assert_eq!(held_turn(held, [0.0; 2]), [0.0; 2]);
+}
+
+#[test]
 fn an_uncalibrated_mouse_reports_calibrating_only_once_it_moved() {
     let mut t = PoseTracker::new(CameraTuning::parse(None, None));
     let v = test_view([0.0; 3], 0.0, 0.0);

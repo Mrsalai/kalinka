@@ -733,6 +733,8 @@ struct PoseTracker {
     consumed: ConsumedInput,
     live_mouse: (i64, i64),
     correction: [f64; 2],
+    /// The turn that is made: `correction` less its wobble (`held_turn`).
+    held: [f64; 2],
     orbit: Orbit,
     latest: Option<(View, ConsumedInput)>,
     budget: f64,
@@ -772,6 +774,7 @@ impl PoseTracker {
             consumed: ConsumedInput::default(),
             live_mouse: (0, 0),
             correction: [0.0; 2],
+            held: [0.0; 2],
             orbit: Orbit::default(),
             latest: None,
             budget: 0.7,
@@ -848,6 +851,7 @@ impl PoseTracker {
     fn reset_prediction(&mut self) {
         self.orbit = Orbit::default();
         self.correction = [0.0; 2];
+        self.held = [0.0; 2];
         self.cam_rate = [0.0; 2];
         self.cam_rate_ns = 0;
         self.frame_s = 0.0;
@@ -1106,12 +1110,13 @@ impl PoseTracker {
         if mag > limit {
             self.correction = self.correction.map(|x| x * limit / mag);
         }
+        self.held = held_turn(self.held, self.correction);
         // The stick needs no calibration. The mouse does, until its scale is
         // known and held.
         let trusted = newer.is_some() || !use_mouse
             || [&self.mouse_yaw, &self.mouse_pitch].iter().any(|a| a.known && a.eased > 0.05);
         // At zero, rotate in place. orbit_view still limits the resulting shift to 5 cm.
-        Prediction { turn: self.correction, radius: self.orbit.effective() * self.tuning.orbit, trusted,
+        Prediction { turn: self.held, radius: self.orbit.effective() * self.tuning.orbit, trusted,
             // Only a mouse that has ever moved can be calibrating.
             calibrating: !trusted && !self.mouse_history.is_empty(),
             age_ms: if ts == 0 { 0.0 } else { (now.saturating_sub(ts) as f64 * 1e-6).min(100.0) },
@@ -1156,6 +1161,19 @@ struct Prediction {
 fn slow_fade(speed: f64) -> f64 {
     let t = ((speed.to_degrees() - 1.0) / 3.0).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// The turn to make after `held` for the correction `now`: the last one, until the
+/// correction is more than 0.02 degrees from it, then just close enough. NVIDIA's
+/// warp moves the picture by whole pixels, so a wobble of a hundredth of a degree on
+/// a steady pan steps it by one pixel, then three, where two are due. The slack is at
+/// most a quarter of the correction, so that a turn that stops comes back to nothing.
+fn held_turn(held: [f64; 2], now: [f64; 2]) -> [f64; 2] {
+    let slack = 0.02f64.to_radians().min(0.25 * now[0].hypot(now[1]));
+    let off = [held[0] - now[0], held[1] - now[1]];
+    let far = off[0].hypot(off[1]);
+    if far <= slack { return held; }
+    std::array::from_fn(|i| now[i] + off[i] * slack / far)
 }
 
 fn radial_clamp(turn: [f64; 2], limit: f64) -> [f64; 2] {
