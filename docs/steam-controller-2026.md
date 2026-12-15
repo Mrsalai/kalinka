@@ -137,7 +137,7 @@ The current experimental output path uses SDL's public HIDAPI functions rather t
 
 The gamepad input handle remains owned by SDL. The additional handle is intended only for output. No DualSense WASAPI/audio-channel transport is reused, and no continuous rumble is used for the trackpad effects.
 
-The attempted command report follows SDL's Triton `MsgHapticCommand` layout:
+The output command report follows SDL's Triton `MsgHapticCommand` layout:
 
 | Byte | Meaning |
 |---|---|
@@ -146,7 +146,7 @@ The attempted command report follows SDL's Triton `MsgHapticCommand` layout:
 | `0x01` / `0x02` | Tick / click command |
 | signed byte | Gain in dB (`-23..=24`) |
 
-**Important:** the `0x82` command report uses zero-based trackpad indexes: `0x00` = left and `0x01` = right. Do not copy the `0x01`/`0x02` side mask used by other Triton message formats. This report-specific mapping is documented by the [SC2 haptics protocol cross-reference](https://github.com/CouchTurtle/sc2-research/blob/main/docs/HAPTICS.md) and appears in the [hardware-tested SteamlessController writer](https://github.com/ddeverill/SteamlessController/blob/main/src/steam/SteamController.cpp#L468-L493). The gain defaults follow the observed Steam profile; the same hardware-tested writer uses `0 dB` for direct test pulses.
+**Important:** the `0x82` command report uses zero-based trackpad indexes: `0x00` = left and `0x01` = right. Do not copy the `0x01`/`0x02` side mask used by other Triton message formats. This report-specific mapping is documented by the [SC2 haptics protocol cross-reference](https://github.com/CouchTurtle/sc2-research/blob/main/docs/HAPTICS.md) and appears in the [hardware-tested SteamlessController writer](https://github.com/ddeverill/SteamlessController/blob/main/src/steam/SteamController.cpp#L468-L493). The `-3 dB` tick and `-14 dB` click defaults match the Steam client values noted in [PadForge's protocol investigation](https://github.com/hifihedgehog/PadForge/issues/622); the same hardware-tested SteamlessController writer uses `0 dB` for direct test pulses.
 
 The four-byte report layout follows SDL's Triton `MsgHapticCommand` definition. The separate HID handle still opens the path SDL assigned to the joystick, and this branch has not yet verified the output collection on a physical USB/Puck setup. A complete HID write only proves that the host HID API accepted the data, not that the controller executed the effect. If the joystick path does not expose the output-capable collection, the backend will need to enumerate and open the correct Triton HID interface explicitly.
 
