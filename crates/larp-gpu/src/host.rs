@@ -15349,6 +15349,8 @@ const BUFFERS: u32 = 2;
 fn buffers() -> u32 {
     if !crate::xefg::on() && crate::streamline::active() {
         crate::streamline::buffers()
+    } else if !crate::xefg::on() && crate::fsrfg::swapchain_wanted() {
+        crate::fsrfg::buffers()
     } else {
         BUFFERS
     }
@@ -16204,12 +16206,15 @@ impl Host {
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
-        let dlssfg_t0 = std::time::Instant::now();
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
-        note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
-        if dlssfg_presented {
-            p.meter.frame(p.hwnd);
-            return Some(false);
+        let fsr_sc = crate::fsrfg::swapchain_active();
+        if !xefg && !fsr_sc {
+            let dlssfg_t0 = std::time::Instant::now();
+            let dlssfg_presented = crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
+            note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
+            if dlssfg_presented {
+                p.meter.frame(p.hwnd);
+                return Some(false);
+            }
         }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
@@ -16294,6 +16299,10 @@ impl Host {
             if xefg {
                 if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
                     copy.hold(Box::new(inputs));
+                }
+            } else if fsr_sc {
+                if let Some(held) = crate::fsrfg::prepare_frame(&self.device, list, texture, [width, height], format, read_now) {
+                    copy.hold(held);
                 }
             }
             if drawn {
@@ -16459,6 +16468,11 @@ impl Host {
                 crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
             {
                 intel
+            } else if !crate::streamline::active()
+                && let Some(amd) =
+                    crate::fsrfg::swap_chain(&factory, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
+            {
+                amd
             } else {
                 factory
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
