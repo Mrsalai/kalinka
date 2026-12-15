@@ -198,6 +198,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ALIAS_WHOLE",
     "LARP_ALIAS_SHARE_MIN",
     "LARP_LATEWARP_PATH",
+    // Keyboard and mouse input (bindings.ini work, PR #1084 / #1868): input
+    // and diagnostics only, nothing a pipeline is described from.
+    "LARP_KBM_DIAG",
+    "LARP_MOUSE_AXES",
+    "LARP_MOUSE_AXIS_COUNTS",
+    "LARP_NATIVE_KEYS",
+    "LARP_NATIVE_MOUSE",
     // Skips draws while a new pipeline is made; never changes one.
     "LARP_PIPELINE_SKIP_NEW_MS",
     // Frame generation's depth without wire meshes (fgwires), our own compute passes.

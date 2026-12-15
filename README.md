@@ -140,7 +140,7 @@ Use the top row of number keys. Release the number to keep that pressure, then r
 
 **Aircraft** — With keyboard driving enabled, pilots use **W/S** to pitch, **A/D** to roll, **Q/E** to yaw, **Shift/Ctrl** for throttle, **Space** or **left mouse** to fire and **G** for landing gear. Every one of these is its own row under **Vehicles & Aircraft** (launcher Keybinds and **F10 → Controls**) and only applies in the pilot seat, so on-foot keys are unchanged. Clearing a row falls back to the on-foot key it replaces; a `bindings.ini` that set pitch to Shift/Ctrl before these rows existed keeps W/S as throttle.
 
-- **Live hotkeys:** `F5` Force On-Foot toggle · `F6` cursor lock/unlock · `F7` First-Person View · `F8` cycle vehicle camera auto-center (`auto` 1.5 s / `off` / `on`) · `[` / `]` live AimSensitivity · `F9` performance HUD · `F10` settings & live Controls · `Alt+Enter` borderless fullscreen toggle.
+- **Live hotkeys:** `Ctrl+F5` Force On-Foot toggle · `F6` cursor lock/unlock · `F7` First-Person View · `F8` cycle vehicle camera auto-center (`auto` 1.5 s / `off` / `on`) · `[` / `]` live AimSensitivity · `F9` performance HUD · `F10` settings & live Controls · `Alt+Enter` borderless fullscreen toggle.
 
 ### Post-Processing & Screen Effects
 
