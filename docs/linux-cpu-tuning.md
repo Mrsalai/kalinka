@@ -5,7 +5,24 @@ This fork's branch `cpu-wine-tuning` targets the case where the layer runs under
 and the game is CPU-bound: frame rate falls as draws per frame rise
 (about 58 fps below 3k draws, 51 at 5–7k, 44–46 above 7k; `linux/fps-summary.py` on stock v0.7.3 logs).
 
-## Measured (same scene, 12-minute unattended runs, `linux/fps-summary.py --min-draws 3000`)
+## Against stock v0.7.5
+
+12-minute unattended gameplay runs, 3 per build (stock: 3 usable of 4, one never got past the account screen).
+Each build's gameplay samples are pooled and compared at equal draw counts, because the runs did not spend the
+same time in heavy scenes. The branch build is this PR's code merged with v0.7.5.
+
+| Draws per frame | stock v0.7.5 fps (median / slowest 10%) | this branch (median / slowest 10%) | gain |
+|---|---|---|---|
+| 3–5k | 51.5 / 49.0 | 52.5 / 50.4 | +1.9% |
+| 5–7k | 50.2 / 48.3 | 51.2 / 49.1 | +2.0% |
+| 7k and up | 41.5 / 38.0 | 42.8 / 40.0 | +3.1% (slowest 10%: +5%) |
+| frame time vs draws fit, fps at 4k / 6k / 8k | 52.9 / 49.2 / 46.0 | 54.1 / 50.1 / 46.7 | +1.5–2.3% |
+
+About 2–3% faster, most in heavy scenes and in the slowest frames. Every per-run result of the branch at 5–7k
+draws (50.8–51.8 fps) is above every stock run in that range (50.0–50.4), and the same holds above 7k draws.
+Against v0.7.3 the gain was about 6% (below): v0.7.5's own scheduler changes already take part of it.
+
+## Against stock v0.7.3 (same scene, 12-minute unattended runs, `linux/fps-summary.py --min-draws 3000`)
 
 | Build / settings | median fps | 10th pct | worst 5 s | fit at 8k draws |
 |---|---|---|---|---|
