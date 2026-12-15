@@ -52,8 +52,16 @@ pub(crate) fn is_wrapper_runner(exe: &Path) -> bool {
 
 /// Hard links `larp.exe` to `exe` in the same folder (copies it where a link
 /// is not possible) and returns its path, so the game process carries the
-/// image name recorders recognize. The alias is replaced whenever `exe` no
-/// longer matches it, so updates of vodka.exe carry over.
+/// image name recorders recognize.
+///
+/// An existing `larp.exe` is reused only when it provably is the alias
+/// (same size and modification time as `exe`: a hard link to it, or the
+/// copy fallback made from it). Anything else - a real runner from another
+/// build placed in this folder, or a stale alias left by an older `exe` -
+/// is left untouched and reported as an error, so the caller starts `exe`
+/// itself; delete the foreign file by hand to re-enable the alias.
+/// Creation never truncates a racing file: the link fails if the name
+/// appeared meanwhile, and the copy fallback opens with create-new.
 ///
 /// A runner that is already a wrapper (the Medal shim) must never be linked
 /// or copied over `larp.exe`: that target is the real build the wrapper starts,
@@ -74,16 +82,36 @@ pub(crate) fn recording_alias(exe: &Path) -> std::io::Result<PathBuf> {
     if let Ok(current) = fs::metadata(&alias) {
         if current.is_file()
             && current.len() == source.len()
+            && source.modified().is_ok()
             && current.modified().ok() == source.modified().ok()
         {
+            mirror_gpu_preference(exe, &alias);
             return Ok(alias);
         }
-        fs::remove_file(&alias)?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "larp.exe already exists and is not the recording alias for this vodka.exe",
+        ));
     }
     if fs::hard_link(exe, &alias).is_err() {
-        fs::copy(exe, &alias)?;
+        let mut dest = fs::OpenOptions::new().write(true).create_new(true).open(&alias)?;
+        let mut src = fs::File::open(exe)?;
+        std::io::copy(&mut src, &mut dest)?;
     }
+    mirror_gpu_preference(exe, &alias);
     Ok(alias)
+}
+
+/// The per-app GPU preference is keyed by image path, so where `source`
+/// itself is set to High performance the alias needs the same setting on
+/// multi-GPU PCs. Best effort, like the Medal shim's sync.
+fn mirror_gpu_preference(source: &Path, alias: &Path) {
+    let high = super::checks::gpu_pref_value(source)
+        .map(|value| value.split(';').find_map(super::checks::gpu_preference) == Some("2"))
+        .unwrap_or(false);
+    if high {
+        let _ = super::checks::set_gpu_pref_high(alias);
+    }
 }
 
 pub(crate) struct LaunchContext;

@@ -752,7 +752,7 @@ fn powershell_quoting_doubles_every_quote_powershell_reads_as_one() {
 }
 
 #[test]
-fn recording_alias_links_larp_exe_and_follows_updates() {
+fn recording_alias_links_larp_exe_and_never_deletes_a_foreign_one() {
     let temp = tempfile::tempdir().unwrap();
     let exe = temp.path().join("vodka.exe");
     fs::write(&exe, b"one").unwrap();
@@ -761,9 +761,23 @@ fn recording_alias_links_larp_exe_and_follows_updates() {
     assert_eq!(fs::read(&alias).unwrap(), b"one");
     assert_eq!(recording_alias(&exe).unwrap(), alias);
 
-    // An update writes a new vodka.exe; the alias follows it.
+    // A different build's larp.exe in the same folder is never deleted:
+    // the alias is refused and the file is left exactly as it was.
+    fs::remove_file(&alias).unwrap();
+    fs::write(&alias, b"other build").unwrap();
+    assert!(recording_alias(&exe).is_err());
+    assert_eq!(fs::read(&alias).unwrap(), b"other build");
+
+    // Once it is removed by hand the alias is created again. An update
+    // of vodka.exe then makes the stale alias refuse (leftover from an
+    // older build) instead of being silently replaced.
+    fs::remove_file(&alias).unwrap();
+    assert_eq!(fs::read(recording_alias(&exe).unwrap()).unwrap(), b"one");
     fs::remove_file(&exe).unwrap();
     fs::write(&exe, b"two!").unwrap();
+    assert!(recording_alias(&exe).is_err());
+    assert_eq!(fs::read(&alias).unwrap(), b"one");
+    fs::remove_file(&alias).unwrap();
     assert_eq!(fs::read(recording_alias(&exe).unwrap()).unwrap(), b"two!");
 
     // A core already named larp.exe is started as it is.

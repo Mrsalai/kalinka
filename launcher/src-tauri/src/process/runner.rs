@@ -287,7 +287,7 @@ impl Runner {
                     && !crate::platform::is_wrapper_runner(&program)
                 {
                     output.note(
-                        "Could not create larp.exe beside vodka.exe; starting vodka.exe instead.",
+                        "Could not create larp.exe beside vodka.exe; starting vodka.exe instead. An existing larp.exe was left untouched - delete it manually if it is a stale alias.",
                     );
                 }
                 if nvidia {
