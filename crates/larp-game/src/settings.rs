@@ -97,6 +97,8 @@ pub enum Target {
     /// (`larp_gpu::overlay::advisor::Mode`): 0 off, 1 auto (problems only,
     /// default), 2 always.
     PerfAlerts,
+    /// F9 performance overlay corner on the screen.
+    PanelCorner,
 }
 
 impl Target {
@@ -128,6 +130,7 @@ impl Target {
             Target::RainFix => Some("launcher"),
             Target::PerfAlerts => Some("auto"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::PanelCorner => Some("top_left"),
         }
     }
 
@@ -159,7 +162,8 @@ impl Target {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::RainFix
-            | Target::PerfAlerts => false,
+            | Target::PerfAlerts
+            | Target::PanelCorner => false,
         }
     }
 }
@@ -372,6 +376,12 @@ const PANEL_SCALES: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
     c("200%", 2.0),
+];
+const PANEL_CORNERS: &[Choice] = &[
+    c("top_left", 0.0),
+    c("top_right", 1.0),
+    c("bottom_left", 2.0),
+    c("bottom_right", 3.0),
 ];
 
 /// `perf_alerts`, in the order the launcher and F10 offer them.
@@ -912,6 +922,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "panel_corner",
+        page: Page::Picture,
+        label: "Performance overlay corner",
+        about: "Which corner of the screen shows the F9 performance overlay.",
+        target: Target::PanelCorner,
+        choices: PANEL_CORNERS,
+        when: When::Now,
+        env: Some("LARP_PANEL_CORNER"),
+    },
+    Setting {
         key: "panel_scale",
         page: Page::Picture,
         label: "Performance overlay size",
@@ -1211,6 +1231,20 @@ mod tests {
             assert_eq!(choice.text.parse::<f64>().unwrap(), choice.value);
         }
         assert!(SETTINGS.iter().all(|s| !s.ini_only()));
+    }
+
+    #[test]
+    fn panel_corner_is_a_live_picture_setting() {
+        let def = SETTINGS.iter().find(|s| s.key == "panel_corner").unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::PanelCorner);
+        assert_eq!(def.target.layer_default(), Some("top_left"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert_eq!(def.when, When::Now);
+        assert_eq!(def.env, Some("LARP_PANEL_CORNER"));
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
+        let texts: Vec<&str> = def.choices.iter().map(|c| c.text).collect();
+        assert_eq!(texts, ["top_left", "top_right", "bottom_left", "bottom_right"]);
     }
 
     #[test]

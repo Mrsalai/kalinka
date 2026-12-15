@@ -484,6 +484,7 @@ export const graphicsTabFields: string[] = [
   'perfOverlay',
   'panel_scale',
   'perf_alerts',
+  'panel_corner',
   'hidePipelineBanner',
 ]
 
@@ -586,6 +587,7 @@ export const friendlyDescriptions: Record<string, string> = {
   crowd_density: 'Fewer pedestrians can improve FPS in busy areas.',
   traffic_density: 'Fewer vehicles can improve FPS in busy areas.',
   panel_scale: 'Size of the F9 performance overlay. Smaller covers less of the HUD.',
+  panel_corner: 'Which corner of the screen shows the F9 performance overlay.',
   gamma: '',
   scaling_mode: 'Sets the render resolution when upscaling is off.',
   taa: 'Smooths jagged edges over several frames.',

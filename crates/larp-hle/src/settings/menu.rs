@@ -175,7 +175,7 @@ fn picture_page(key: &str) -> usize {
         | "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
         | "aim_vignette" | "dark_edges" | "heat_haze" | "motion_blur" | "motion_blur_limit"
         | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval" | "rain_fix"
-        | "panel_scale" | "perf_alerts" => HDR_FX_PAGE,
+        | "panel_corner" | "panel_scale" | "perf_alerts" => HDR_FX_PAGE,
         _ => PICTURE_PAGE,
     }
 }
@@ -1187,7 +1187,7 @@ mod tests {
             "gamma", "first_person", "first_person_fov", "depth_of_field", "vignette",
             "aim_vignette", "dark_edges", "heat_haze", "motion_blur", "motion_blur_limit",
             "motion_blur_scale", "scaling_mode", "taa", "sync_interval", "rain_fix",
-            "panel_scale", "perf_alerts",
+            "panel_corner", "panel_scale", "perf_alerts",
         ] {
             assert!(fx.contains(&key), "{key}");
         }

@@ -26,6 +26,10 @@ import { esc, renderChoices, renderSwitch } from './ui'
 
 const TITLE_CASE: Values = {
   default: 'Auto',
+  top_left: 'Top left',
+  top_right: 'Top right',
+  bottom_left: 'Bottom left',
+  bottom_right: 'Bottom right',
   borderless: 'Borderless',
   windowed: 'Windowed',
   dlss: 'DLSS',

@@ -181,6 +181,50 @@ pub fn panel_scale() -> u32 {
     PANEL_PERCENT.load(Ordering::Relaxed)
 }
 
+/// Screen corner where the F9 performance panel is placed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum PanelCorner {
+    #[default]
+    TopLeft = 0,
+    TopRight = 1,
+    BottomLeft = 2,
+    BottomRight = 3,
+}
+
+impl PanelCorner {
+    pub fn from_u32(value: u32) -> Self {
+        match value {
+            1 => Self::TopRight,
+            2 => Self::BottomLeft,
+            3 => Self::BottomRight,
+            _ => Self::TopLeft,
+        }
+    }
+
+    /// The corner is on the screen's right-hand side.
+    pub fn is_right(self) -> bool {
+        matches!(self, Self::TopRight | Self::BottomRight)
+    }
+
+    /// The corner is on the screen's top edge.
+    pub fn is_top(self) -> bool {
+        matches!(self, Self::TopLeft | Self::TopRight)
+    }
+}
+
+static PANEL_CORNER: AtomicU32 = AtomicU32::new(0);
+
+/// Move the F9 panel to `corner` on its next present.
+pub fn ask_panel_corner(corner: PanelCorner) {
+    PANEL_CORNER.store(corner as u32, Ordering::Relaxed);
+}
+
+/// The current F9 panel corner.
+pub fn panel_corner() -> PanelCorner {
+    PanelCorner::from_u32(PANEL_CORNER.load(Ordering::Relaxed))
+}
+
 /// Shows `panel` in the middle of the top from the next present on, in
 /// place of the one shown there.
 pub(crate) fn show_at_top(panel: Panel) {
@@ -858,14 +902,33 @@ mod copy {
 
     /// What the advisor's panel keeps clear of, in the output's pixels,
     /// from the panels recorded before it in the same present: the F9
-    /// panel's right and bottom edges, and the bottom of the top's panel
-    /// (0 for a panel not drawn).
+    /// panel's inner edge (its right edge, or with `corner_mirrored` its
+    /// distance from the output's right edge to its left edge), its top and
+    /// bottom edges, and the bottom of the top's panel (0 for a panel not
+    /// drawn).
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     struct Room {
         reserve_alert: bool,
         corner_right: u32,
         corner_bottom: u32,
+        corner_top: u32,
+        /// F9 is in a right-hand corner: the advisor panel's "beside" side
+        /// is its left.
+        corner_mirrored: bool,
         top_bottom: u32,
+        /// Where F9 goes this present, read once so its place and the
+        /// room it leaves agree.
+        corner: super::PanelCorner,
+    }
+
+    impl Room {
+        /// Records the F9 panel drawn at `[x, y, w, h]` in an output
+        /// `width` wide, in `self.corner`.
+        fn set_corner(&mut self, width: u32, [x, y, w, h]: [u32; 4]) {
+            self.corner_mirrored = self.corner.is_right();
+            self.corner_right = if self.corner_mirrored { width - x } else { x + w };
+            (self.corner_top, self.corner_bottom) = (y, y + h);
+        }
     }
 
     /// Both drawing paths key their uploads by the same snapshot. A size or
@@ -1022,7 +1085,9 @@ mod copy {
         let mut y = if room.top_bottom > 0 { room.top_bottom + pad / 2 } else { pad };
         let mut left = pad;
         let right = width.checked_sub(pad)?;
-        if room.corner_bottom > y {
+        // Laid out as if F9 were on the left; mirrored back for a right-hand
+        // corner. An F9 panel entirely below the alert leaves it alone.
+        if room.corner_bottom > y && room.corner_top < y + h + pad / 2 {
             match spot {
                 Spot::Beside => left = room.corner_right + pad,
                 Spot::Under => y = room.corner_bottom + pad / 2,
@@ -1031,7 +1096,8 @@ mod copy {
         if left + w > right || y + h + pad / 2 > height {
             return None;
         }
-        Some((((width - w) / 2).clamp(left, right - w), y))
+        let x = ((width - w) / 2).clamp(left, right - w);
+        Some((if room.corner_mirrored { width - x - w } else { x }, y))
     }
 
     /// The first of [`SPOTS`] where the advisor's panel fits, and its place.
@@ -1090,7 +1156,7 @@ mod copy {
         // The settings menu has the advisor's `Limiter:` row itself: no
         // alert or bar over the game while it shows.
         let menu = shown(Place::Middle);
-        let mut room = Room { reserve_alert: !menu && shown(Place::Alert), ..Room::default() };
+        let mut room = Room { reserve_alert: !menu && shown(Place::Alert), corner: super::panel_corner(), ..Room::default() };
         let mut buffers = Vec::new();
         // All visible panels share one snapshot, even during a live adjustment.
         let hdr_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
@@ -1109,7 +1175,7 @@ mod copy {
                 continue;
             };
             match place {
-                Place::Corner => (room.corner_right, room.corner_bottom) = (x + w, y + h),
+                Place::Corner => room.set_corner(width, [x, y, w, h]),
                 Place::Top => room.top_bottom = y + h,
                 Place::Middle | Place::Alert => {}
             }
@@ -1205,7 +1271,13 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, corner_y(width, height, f.Width, f.Height, inset, room.reserve_alert)),
+            Place::Corner => {
+                let corner = room.corner;
+                let (x, y) = corner_xy(corner, width, height, f.Width, f.Height, inset);
+                // At the top, borrow F9's inset for an alert as before.
+                let y = if corner.is_top() { corner_y(width, height, f.Width, f.Height, inset, room.reserve_alert) } else { y };
+                (x, y)
+            }
             Place::Top => ((width - f.Width) / 2, inset),
             Place::Alert => alert_at(width, height, room, f.Width, f.Height, inset).map(|(_, x, y)| (x, y))?,
         };
@@ -1228,9 +1300,20 @@ mod copy {
         Some((buffer.clone(), [x, y, f.Width, f.Height]))
     }
 
+    fn corner_xy(corner: super::PanelCorner, width: u32, height: u32, panel_w: u32, panel_h: u32, inset: u32) -> (u32, u32) {
+        match corner {
+            super::PanelCorner::TopLeft => (inset, inset),
+            super::PanelCorner::TopRight => (width.saturating_sub(panel_w + inset), inset),
+            super::PanelCorner::BottomLeft => (inset, height.saturating_sub(panel_h + inset)),
+            super::PanelCorner::BottomRight => {
+                (width.saturating_sub(panel_w + inset), height.saturating_sub(panel_h + inset))
+            }
+        }
+    }
+
     #[cfg(test)]
     mod panel_scale_tests {
-        use super::super::{Band, Row, Span, Tone, ask_panel_scale, panel_scale};
+        use super::super::{Band, PanelCorner, Row, Span, Tone, ask_panel_corner, ask_panel_scale, panel_corner, panel_scale};
         use super::*;
 
         #[test]
@@ -1479,6 +1562,40 @@ mod copy {
             // Too small an output fits it nowhere.
             let tiny = Output { width: 320, height: 200, ..output };
             assert_eq!(fit_alert(&alert, tiny, Room::default(), 96, 200), None);
+        }
+
+        #[test]
+        fn the_advisor_panel_avoids_f9_in_every_corner() {
+            let apart = |a: [u32; 4], b: [u32; 4]| {
+                a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0] || a[1] + a[3] <= b[1] || b[1] + b[3] <= a[1]
+            };
+            let (width, height, pad, w, h) = (1280, 720, 36, 600, 120);
+            let f9 = (864, 300);
+            for corner in [PanelCorner::TopLeft, PanelCorner::TopRight, PanelCorner::BottomLeft, PanelCorner::BottomRight] {
+                let (x, y) = corner_xy(corner, width, height, f9.0, f9.1, pad);
+                let rect = [x, y, f9.0, f9.1];
+                let mut room = Room { corner, ..Room::default() };
+                room.set_corner(width, rect);
+                let (spot, ax, ay) = alert_at(width, height, room, w, h, pad).expect("fits somewhere");
+                assert!(apart([ax, ay, w, h], rect), "{corner:?} {spot:?} at {ax},{ay} covers F9 {rect:?}");
+                assert!(ax + w <= width && ay + h <= height, "{corner:?}");
+            }
+            // A short F9 panel at the bottom leaves the middle of the top free.
+            let mut room = Room { corner: PanelCorner::BottomRight, ..Room::default() };
+            room.set_corner(width, [width - 300 - pad, height - 200 - pad, 300, 200]);
+            assert_eq!(alert_at(width, height, room, w, h, pad), Some((Spot::Beside, (width - w) / 2, pad)));
+        }
+
+        #[test]
+        fn corner_xy_places_panel_in_each_corner_with_inset() {
+            assert_eq!(corner_xy(PanelCorner::TopLeft, 2560, 1440, 300, 200, 16), (16, 16));
+            assert_eq!(corner_xy(PanelCorner::TopRight, 2560, 1440, 300, 200, 16), (2244, 16));
+            assert_eq!(corner_xy(PanelCorner::BottomLeft, 2560, 1440, 300, 200, 16), (16, 1224));
+            assert_eq!(corner_xy(PanelCorner::BottomRight, 2560, 1440, 300, 200, 16), (2244, 1224));
+            ask_panel_corner(PanelCorner::TopRight);
+            assert_eq!(panel_corner(), PanelCorner::TopRight);
+            ask_panel_corner(PanelCorner::TopLeft);
+            assert_eq!(panel_corner(), PanelCorner::TopLeft);
         }
     }
 }
