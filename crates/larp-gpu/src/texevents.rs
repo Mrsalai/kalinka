@@ -1200,9 +1200,8 @@ impl Late {
         if panic.is_some() {
             tracing::warn!("texture events: reader panicked, leaving unread bytes to the drain");
         }
-        if settled {
-            self.wake_shard();
-        }
+        // The shard is already advancing this address. Only external
+        // settlement needs to wake it and scan the blocked queues again.
         settled
     }
 
@@ -1422,14 +1421,16 @@ impl Shard {
     ) {
         let mut blocked: std::collections::HashMap<u64, VecDeque<Arc<Late>>> = std::collections::HashMap::new();
         loop {
-            Self::drain_unblocked(&mut blocked, &mut read);
+            if self.deferred_woken.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                Self::drain_unblocked(&mut blocked, &mut read);
+            }
             let next = {
                 let mut waiting = lock(&self.waiting);
                 loop {
                     if let Some((late, _)) = waiting.pop_front() {
                         break Some(late);
                     }
-                    if self.deferred_woken.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    if self.deferred_woken.load(std::sync::atomic::Ordering::Acquire) {
                         break None;
                     }
                     if stop(&blocked) {
