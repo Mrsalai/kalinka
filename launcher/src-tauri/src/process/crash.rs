@@ -419,6 +419,7 @@ mod tests {
         let note = " (image has no relocations; its preferred base may be taken)";
         assert_eq!(card(1, &[line], None).id, "image-format");
         assert_eq!(card(1, &[&format!("{line}{note}")], None).id, "image-format");
+        assert_eq!(card(1, &[&format!("  {line}{note}  \r")], None).id, "image-format");
         assert_eq!(card(1, &[line, "Error: different"], None).id, "unknown");
         assert_eq!(card(1, &[&line.replace("193", "1930")], None).id, "load-image");
         let path = r"Error: LoadLibraryExW(C:\(os error 193)\larp-image-a.dll) failed: (os error 998)";
