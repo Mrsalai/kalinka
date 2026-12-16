@@ -371,7 +371,7 @@ $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part
 $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 
-$rootFiles = @('vodka.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
+$rootFiles = @('vodka.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md', 'recomplauncher.json')
 $subfolders = @{
     'linux' = '^((setup|run|common)\.sh|README\.md)$'
     'scripts' = '^get-runtimes\.ps1$'
@@ -386,6 +386,7 @@ $copies = [ordered]@{
     'LICENSE' = 'LICENSE'
     'README.md' = 'README.md'
     'CHANGELOG.md' = 'CHANGELOG.md'
+    'recomplauncher.json' = 'recomplauncher.json'
     'scripts/get-runtimes.ps1' = 'scripts\get-runtimes.ps1'
     'licenses/D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
     'licenses/D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
