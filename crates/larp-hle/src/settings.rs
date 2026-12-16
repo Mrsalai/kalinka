@@ -586,6 +586,17 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     opts
 }
 
+/// A rejected value as the summary shows it: at most [`IGNORED_SHOWN`]
+/// characters, so a stray path or pasted text cannot flood the line.
+fn ignored_value(value: &str) -> String {
+    match value.char_indices().nth(IGNORED_SHOWN) {
+        Some((cut, _)) => format!("{}…", &value[..cut]),
+        None => value.to_owned(),
+    }
+}
+
+const IGNORED_SHOWN: usize = 48;
+
 fn summary_line(path: &Path, file: &file::File, opts: &[Opt]) -> String {
     let set: Vec<String> = opts
         .iter()
@@ -610,7 +621,7 @@ fn summary_line(path: &Path, file: &file::File, opts: &[Opt]) -> String {
                 .iter()
                 .any(|later| later.key == e.key && parse(def, later.value).is_some());
             (!def.at_launch() && parse(def, e.value).is_none() && !has_later_valid)
-                .then(|| format!("{}={}", e.key, e.value))
+                .then(|| format!("{}={}", e.key, ignored_value(e.value)))
         })
         .collect();
     format!(
@@ -1892,6 +1903,15 @@ mod tests {
         let line = summary_line(path, &file, &opts);
         let (_, ignored_part) = line.split_once("; ignored: ").unwrap();
         assert_eq!(ignored_part, "upscaler_sharpening=0.35");
+        // A long rejected value is cut, on a character boundary.
+        let long = format!("C:\\Users\\someone\\{}", "é".repeat(60));
+        let file = file::File::parse(&format!("[picture]\nmirror_quality = {long}\n"));
+        let opts = options(path, &file);
+        let line = summary_line(path, &file, &opts);
+        let (_, ignored_part) = line.split_once("; ignored: ").unwrap();
+        let shown: String = long.chars().take(IGNORED_SHOWN).collect();
+        assert_eq!(ignored_part, format!("mirror_quality={shown}…"));
+        assert_eq!(ignored_value("medium-ish"), "medium-ish");
     }
 
     #[test]
