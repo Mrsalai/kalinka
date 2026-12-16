@@ -46,7 +46,18 @@ To watch the opening videos, turn off **Settings → Game & Paths → Skip Intro
 
 ### First-person camera
 
-First-person FOV requires the supported 1.0.2.1 game executable. Open **Settings → Graphics → First-person FOV** or use **F10 → Picture** in the game. Select **Default** to keep the original camera, or choose 70° to 120°. The number is the base horizontal angle on a 16:9 screen. Zoom and camera effects can change the visible angle. **F7** switches camera mode on supported builds.
+First-person FOV requires the supported 1.0.2.1 game executable. Open **Settings → Graphics → First-person FOV** or use **F10 → HDR & FX** in the game. Select **Default** to keep the original camera, or choose 70° to 120°. The number is the base horizontal angle on a 16:9 screen. Zoom and camera effects can change the visible angle. **F7** switches camera mode on supported builds.
+
+### HDR
+
+Turn on HDR in Windows, enable **HDR10** in **Settings → Graphics**, then restart the game. Adjust the four sliders there or use **F10 → HDR & FX** for live changes. **Default** keeps the game's own picture settings. Other values override the game's HDR menu each time it applies settings.
+
+- **HDR peak brightness** (`hdr_peak_brightness`) sets the brightest highlights. Match your display's peak brightness. Choose 400 to 2000 nits in steps of 100, or 2500, 3000 or 4000. The game defaults to 1000.
+- **HDR black level** (`hdr_black_level`) controls shadow depth. Lower values give deeper blacks.
+- **HDR brightness** (`hdr_brightness`) controls overall brightness within the peak limit. Both brightness and black level range from 0 to 100 in steps of 5 and default to 50.
+- **HDR HUD brightness** (`hdr_paper_white`) sets the brightness of the HUD, menus and overlays. Choose 80, 100, 120, 150 (default), 180, 203, 250, 300, 400 or 500 nits. Direct `vodka.exe` launches also accept `LARP_HDR_PAPER_WHITE` from 80 to 500. The launcher clears this variable, so use the slider when launching from there.
+
+If the picture starts dim, change an HDR picture value in F10 and change it back. The game normally gets a one-frame black level adjustment shortly after the world appears to refresh its HDR settings. Set `LARP_HDR_REFRESH=0` to disable this startup workaround for troubleshooting.
 
 ### Linux launcher
 
@@ -69,6 +80,10 @@ $env:LARP_FRAME_RATE = '60'
 
 Run `.\vodka.exe config` to see the active data and cache paths. On Windows they default to `%LOCALAPPDATA%\larp\data` and `%LOCALAPPDATA%\larp\cache`. If a `data` or `cache` folder already exists beside `vodka.exe`, as in a portable installation, that folder is used instead, and the launcher picks it up on first run too. Set `LARP_DATA_DIR` and `LARP_CACHE_DIR` to use other locations outside the source checkout.
 
+### DLSS 5 Neural Rendering
+
+Neural Rendering is experimental and off by default. It requires native Windows, an active upscaler and a current NVIDIA driver. Use **Get Runtimes** to install the model. GeForce RTX 50 and recognized RTX PRO Blackwell workstation and laptop GPUs require a signed NVIDIA model and confirmation from NGX. GeForce RTX 20/30/40 and recognized RTX A-series and RTX Ada workstation and laptop GPUs prefer the signed model and can use the SHA-256-verified openNR fallback with driver 610.88 or newer. A model number alone, such as RTX 5000, does not identify the architecture.
+
 ### Native DLSS Frame Generation on RTX 20/30/40/50 (Built-in MFG-Unlocker)
 
 On NVIDIA RTX GPUs (including RTX 20/30/40 series), the launcher integrates [Universal MFG-Unlocker v1.7.3](https://github.com/dashdogy/MFG-Unlocker) directly alongside NVIDIA Streamline so you get **native DLSS Frame Generation (2×–4×) + NVIDIA Reflex** with much higher visual quality than FSR Frame Generation:
@@ -87,9 +102,9 @@ Game Default (TAAU) uses the game’s own upscaler. At 1920×1080 it renders at 
 
 For Series S DLAA, select an output resolution up to 2560×1440, then choose DLSS and Native / DLAA. Auto works if it selects DLSS. Native mode is experimental on Series S and falls back to Quality if the memory checks fail.
 
-On either profile, DLSS at 1920×1080 uses 1920×1080 for DLAA, 1280×720 for Quality and 960×544 for Performance. Scaled modes round to whole 16-pixel tiles to keep reflection buffers aligned. The launcher shows the expected input size beside each mode. Press F9 to see the game’s actual render and output sizes. The separate DLSS model preset changes how DLSS processes the image.
+With DLSS, FSR or XeSS, Auto selects Quality on Series S and Performance on Series X. Scaled render sizes round to whole 16-pixel tiles to keep reflection buffers aligned: at 1920×1080, Quality renders at 1280×720 and Performance renders at 960×544 on either profile (1920×1088 for Series X Performance at 3840×2160). DLAA uses the exact output resolution. The launcher shows the expected input size beside each mode. Press F9 to see the game’s actual render and output sizes. The separate DLSS model preset changes how DLSS processes the image.
 
-Choose **Performance overlay size** in **Graphics** or **F10 → Picture** to resize the F9 panel from 75% to 200%. The panel shrinks to fit smaller windows. The default is 100%. An explicit `LARP_PANEL_SCALE` value such as `125%` overrides the saved size.
+Choose **Performance overlay size** in **Graphics** or **F10 → HDR & FX** to resize the F9 panel from 75% to 200%. The panel shrinks to fit smaller windows. The default is 100%. An explicit `LARP_PANEL_SCALE` value such as `125%` overrides the saved size.
 
 **XeSS frame generation** — Install **Intel XeSS** under **Runtimes**, set **Frame generation** to **2x**, then select **XeSS** as the **Frame generator** on NVIDIA or AMD. Restart the game. You can keep DLSS as your upscaler. This selects Intel’s swap chain and skips MFG Unlocker. It does not load a separate XeSS engine from an external SM86 pack.
 
@@ -117,19 +132,19 @@ With **Dynamic Weather Fix** on (`LARP_WEATHER_FIX=1`), the season no longer sta
 |---|---|
 | `vanilla` | The story's seasons, as the game (Chapter 1 stays in the dry season). |
 | `0`–`7` | Hold that season (0 is the dry season the story starts in; 5 and 6 are the wet season). |
-| `random` | A new season every `LARP_WEATHER_SEASON_DAYS` in-game days (1–30, default 2), switched at 06:00. Every season comes up before any repeats, weighted towards the wet season. |
+| `random` | A new season every `LARP_WEATHER_SEASON_DAYS` in-game days (1–30, default 2), drawn at 06:00. Every season comes up before any repeats, weighted towards the wet season. |
 | `florida` | Like `random`, but drawn as Florida weather: the next season is mostly a neighbouring one, so the weather drifts between dry and wet instead of jumping. `LARP_WEATHER_RAIN` sets how often it lands in the wet season: `low` (20%), `normal` (35%, the default), `high` (55%) or a percentage from `0` to `100`. |
 | `year` | A compressed calendar year: the seasons in order with their real relative lengths, one year every `LARP_WEATHER_YEAR_DAYS` in-game days (8–365, default 24). |
 
-The season changes only in free roam, never during a mission or while a script holds the weather. Set the variable before starting `vodka.exe` (the launcher passes it through). The log notes each change.
+The season changes only in free roam, never during a mission or while a script holds the weather. Its light changes with it at once, so a new season waits until that is not seen: after a load, when the clock jumps (sleep), after a few seconds inside a building, or at night (00:00–04:00). The weather then fades to the new season over a minute. Changes made in F10 do not wait. Set the variable before starting `vodka.exe` (the launcher passes it through). The log notes each change.
 
-#### FloridaWeatherFix options in F10
+#### Dynamic Weather & Seasons options in F10
 
 With **Dynamic Weather Fix** on, the F10 menu's Weather page has these, and they apply at once, without a restart. Left at *default*, the environment variables above count, else the game's own (vanilla) behaviour, except the season mode, which then is *florida overhaul*. The weather choices apply in free roam only: missions, cutscenes and scripts keep the weather they set. Your choices are kept in VODKA's settings file, never in the game's saves.
 
 | Option | What it does |
 |---|---|
-| **Weather: seasons** | *florida overhaul* (the default when neither F10 nor `LARP_WEATHER_SEASON` sets a mode; the `florida` mode above: the season drifts month to month, dry to wet and back), *random jumps* (any season) or *vanilla* (the story's season, as the game). Both change every 2 in-game days at 06:00, or as **Weather: season length** says. Switching to *vanilla* returns to the story's season at once. |
+| **Weather: seasons** | *florida overhaul* (the default when neither F10 nor `LARP_WEATHER_SEASON` sets a mode; the `florida` mode above: the season drifts month to month, dry to wet and back), *random jumps* (any season) or *vanilla* (the story's season, as the game). Both draw a new season every 2 in-game days at 06:00 (it comes in at the next moment described above), or as **Weather: season length** says. Switching to *vanilla* returns to the story's season at once. |
 | **Weather: season length** | 1, 2, 3, 5 or 7 in-game days per season for *florida overhaul* and *random jumps* (default: `LARP_WEATHER_SEASON_DAYS`, else 2). |
 | **Weather: shuffle season** | Set it to either choice (*shuffle*, *shuffle again*) to draw a new season at once, without sleeping. Changing the season mode does the same. |
 | **Weather: rainy season chance** | For *florida overhaul* and *random jumps*: how often the next season is wet, 0–100% (*random jumps* then goes by this chance instead of its bag). At 0% only the dry winter months (mid-December to March) come. Even at 100% a wet day is not rain all day: the game's own schedule brings storms and clear spells, so pair it with **wet season rain** and a longer **rain length** for more rain. It counts from the next season change on; use **Weather: shuffle season** to draw one now. |
@@ -142,11 +157,11 @@ With **Dynamic Weather Fix** on, the F10 menu's Weather page has these, and they
 | **Weather: rain fix** | The Rain Fix below, on or off. |
 | **Time: day length** / **Time: night length** | 100% (as the game) up to 400%: how long the day (06:00–20:00) and the night (20:00–06:00) last. The weather and the season days stretch with them. Not kept in saves. |
 
-The F10 weather line shows the weather and season, and below it the fix's version, the rain fix and the options in use.
+The F10 weather line shows the weather and season, and below it the fix's name, the rain fix and the options in use.
 
 ### Rain Fix
 
-In game 1.0.2.1 the weather types the seasons use point at precipitation presets that do not rain, so rain clouds and thunder come but little or nothing falls. Turn on **Rain Fix (Experimental)** in the launcher's Game & Paths page (or set `LARP_RAIN_FIX=1`, or switch **Weather: rain fix** on in F10) to point each wet weather type at the game's own rainy preset of that kind and let the falling rain follow the weather. Missions and cutscenes keep their own rain. It works on its own or together with the season override. The F10 panel then shows the current weather, the season and the rain fix's state under its title (also with `LARP_WEATHER_STATUS=1` alone). The rain fix is **Enlil**'s (from his ReShade add-on, after KetcappDev's Larp Universal Rain Fix, MIT), ported to VODKA. Off by default.
+In game 1.0.2.1 the weather types the seasons use point at precipitation presets that do not rain, so rain clouds and thunder come but little or nothing falls. Turn on **Rain Fix (Experimental)** in the launcher's Game & Paths page (or set `LARP_RAIN_FIX=1`, or switch **Weather: rain fix** on in F10) to point each wet weather type at the game's own rainy preset of that kind and let the falling rain follow the weather. Missions and cutscenes keep their own rain. It works on its own or together with the season override. With the Dynamic Weather Fix on, the F10 panel shows the current weather, the season and the rain fix's state under its title. The rain fix is **Enlil**'s (from his ReShade add-on, after KetcappDev's Larp Universal Rain Fix, MIT), ported to VODKA. Off by default.
 
 ### Ultrawide (built-in VI-Ultrawide)
 
@@ -256,6 +271,7 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
+| `LARP_THIN_PRIORITY=normal-unthrottled` | Keep translator threads at normal priority while requesting the same Windows power policy as the default demand mode. Use this to test priority inheritance separately from power throttling. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
 | `LARP_ADAPTIVE_MIP_LIMITS=1` | Experimental. Allow up to four times as many texture requests per frame after two slow frames. Keeps the game's page budget and returns to normal under RAM or VRAM pressure. Off by default. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
@@ -263,7 +279,7 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |
 | `LARP_KEEP_GRAPHICS_PIPELINES=base` | Keep extra base pipelines in RAM. `all` adds quad variants. Both can increase startup time and memory use. Extra retention stops below 4 GiB of physical or commit headroom. Leave unset for selective preloading. |
 | `LARP_RR_PREWARM_SR=0` | Skip early creation of the fallback upscaler on high-memory GPUs. |
-| `LARP_DLSS_KEEP_SR=0` | Release Super Resolution while Ray Reconstruction is active to conserve VRAM. A transition can take longer. |
+| `LARP_DLSS_KEEP_SR=1` | Keep Super Resolution resident alongside Ray Reconstruction on all GPUs. By default, GPUs under 10 GiB DXGI budget (or with under 1 GiB headroom) release idle Super Resolution after 3 s of clean Ray Reconstruction to avoid duplicate VRAM use, with a 15 s backoff if the game alternates rapidly. Set `=0` to always release on any GPU. |
 
 Scheduling, pipeline retention and long-frame diagnostics incorporate work from [recompdev/Tequila v0.1.0](https://github.com/recompdev/tequila/tree/b1bafc74a939a183e36f98b175cb277c15a50b1f) under the GNU GPL.
 

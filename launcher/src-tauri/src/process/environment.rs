@@ -405,11 +405,12 @@ pub(super) fn build(
         child.env("LARP_OWNED", owned.join(","));
     }
 
+    if launch.subrender_workers == 0 {
+        child.env_remove("LARP_SUBRENDER_WORKERS");
+    } else {
+        child.env("LARP_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
+    }
     child
-        .env(
-            "LARP_SUBRENDER_WORKERS",
-            launch.subrender_workers.to_string(),
-        )
         .env(
             "LARP_LAZY_PIPELINES",
             if launch.lazy_pipelines { "1" } else { "0" },
@@ -436,8 +437,10 @@ pub(super) fn build(
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
     }
-    if launch.rain_fix {
+    if kind == Kind::Play && launch.rain_fix {
         child.env("LARP_RAIN_FIX", "1");
+    } else {
+        child.env_remove("LARP_RAIN_FIX");
     }
     // DualSense: left unset when on, so they turn on only while a PlayStation
     // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).

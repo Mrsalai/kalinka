@@ -1,4 +1,4 @@
-//! FloridaWeatherFix extras from the F10 menu, on the title's thread after its
+//! Dynamic Weather & Seasons extras from the F10 menu, on the title's thread after its
 //! dynamic weather update (`hook_update_dynamic`):
 //!
 //! - **Day and night length.** The title's clock lasts a game minute for
@@ -27,10 +27,10 @@ use super::{
     At, DateTime, SeasonDayState, WeatherEvalOut, add_shifted_offset, clock_is_valid, get, get_active_preset_count,
     get_f32_atomic, put, put_f32_atomic,
 };
-use crate::rain::Look;
+use crate::sky::Look;
 
 /// Shown in the F10 weather line.
-pub(super) const VERSION: &str = "FloridaWeatherFix v6.0";
+pub(super) const VERSION: &str = "Dynamic Weather & Seasons";
 
 /// The clock's minute scale (1: as the title).
 const MINUTE_SCALE: usize = 0x07F0_28E0;
@@ -199,7 +199,7 @@ unsafe fn preview(t: &At, now: &Now) {
         let first = c.preview.is_none();
         c.preview_steps = Some(steps);
         if c.preview_list.is_empty() || first {
-            c.preview_list = unsafe { crate::rain::kinds_to_preview(t.base) };
+            c.preview_list = unsafe { crate::sky::kinds_to_preview(t.base) };
             c.preview_at = 0;
         } else {
             c.preview_at = (c.preview_at + 1) % c.preview_list.len();
@@ -217,7 +217,7 @@ unsafe fn preview(t: &At, now: &Now) {
             tracing::info!(
                 "weather: preview {at}/{of}: type #{ty}, kind {kind:#010x} ({}), {} types in all",
                 name.unwrap_or("no known name"),
-                crate::rain::type_count(t.base)
+                crate::sky::type_count(t.base)
             );
         }
         if release {
@@ -284,7 +284,7 @@ unsafe fn longer_rain(t: &At, now: &Now) {
     let g = &t.w.globals;
     let addr = t.g(g.time_offset);
     let length = larp_hle::settings::rain_length();
-    let wet = unsafe { crate::rain::wet_level(t.base) }.unwrap_or(0.0);
+    let wet = unsafe { crate::sky::wet_level(t.base) }.unwrap_or(0.0);
     with(|c| {
         if c.save_depth > 0 {
             return;
@@ -435,7 +435,7 @@ pub(super) unsafe fn remap_types(t: &At) {
         if !quiet {
             return;
         }
-        let Some(looks) = crate::rain::current_looks(t.base) else { return };
+        let Some(looks) = crate::sky::current_looks(t.base) else { return };
         let day = t.days_since_year(&clk, 1970);
         let rank = (get::<u32>(t.g(g.active_cycle_idx)) * 2 + get::<u32>(t.g(g.active_season_idx))) as i32;
         for (slot, (ty, look)) in looks.into_iter().enumerate() {
@@ -443,8 +443,8 @@ pub(super) unsafe fn remap_types(t: &At) {
                 continue;
             }
             let Some(name) = replacement(look, ty, day, rank, choices) else { continue };
-            if let Some(to) = crate::rain::base_type_named(t.base, name) {
-                crate::rain::replace_current(t.base, slot, to);
+            if let Some(to) = crate::sky::base_type_named(t.base, name) {
+                crate::sky::replace_current(t.base, slot, to);
                 note_replaced(slot, ty, name);
             }
         }
@@ -507,7 +507,7 @@ unsafe fn hurricanes(t: &At, now: &Now) {
             return;
         }
         if on && now.quiet && c.preview.is_none() && window.as_ref().is_some_and(|w| w.contains(&hour)) {
-            match unsafe { crate::rain::base_type_named(t.base, "hurricane") } {
+            match unsafe { crate::sky::base_type_named(t.base, "hurricane") } {
                 Some(ty) => start = Some(ty as i32),
                 None => {
                     if !c.hurricane_missing_warned {

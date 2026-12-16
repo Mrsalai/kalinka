@@ -378,7 +378,7 @@ fn menu_choice_changed() -> (bool, bool) {
     (draw, mask)
 }
 
-/// The fix's name and version for the F10 line, when the weather fix is in.
+/// The fix's name for the F10 line, when the weather fix is in.
 pub(crate) fn fix_version() -> Option<&'static str> {
     AT.get().map(|_| climate::VERSION)
 }
@@ -415,6 +415,10 @@ enum Chooser {
     /// The Florida way, with this rain chance.
     Florida(f32),
 }
+
+/// The first season of a session only waits for the clock to hold this long, so
+/// that it comes in with the loading.
+const FIRST_SEASON_SETTLE: Duration = Duration::from_secs(1);
 
 struct SeasonPlan {
     bag: Vec<i32>,
@@ -526,7 +530,10 @@ impl SeasonPlan {
         }
         let settled = self
             .seen_since
-            .is_some_and(|t0| now.saturating_duration_since(t0) >= SEASON_DAY_SETTLE);
+            .is_some_and(|t0| {
+                let wait = if self.current < 0 { FIRST_SEASON_SETTLE } else { SEASON_DAY_SETTLE };
+                now.saturating_duration_since(t0) >= wait
+            });
         if !settled {
             return (self.current, false);
         }
@@ -550,6 +557,148 @@ impl SeasonPlan {
         (self.current, due)
     }
 }
+
+/// Bytes of the title's data (build 1.0.2.1) that are 0 outside and 1 while
+/// the player is inside a building (a vehicle does not count): found by
+/// comparing outside and indoor snapshots, then followed live through doors.
+const INDOORS: [usize; 4] = [0x76d_57b2, 0x926_e83c, 0x92d_ef65, 0x99a_ae18];
+
+/// Whether the player is inside a building: at least two of [`INDOORS`] say
+/// so (one odd byte alone does not).
+///
+/// # Safety
+/// `base` is the mapped image of build 1.0.2.1.
+unsafe fn indoors(base: usize) -> bool {
+    // SAFETY: bytes of the title's own data section, mapped for as long as it runs.
+    INDOORS.iter().filter(|&&rva| unsafe { *((base + rva) as *const u8) } == 1).count() >= 2
+}
+
+/// What [`SeasonGate::step`] goes by, read every tick.
+#[derive(Clone, Copy)]
+struct GateTick {
+    now: Instant,
+    /// The season wanted and the one the title has.
+    want: i32,
+    cur: i32,
+    /// Free roam with nothing holding the weather.
+    quiet: bool,
+    /// A choice in F10 changed on this tick.
+    chosen: bool,
+    indoors: bool,
+    /// The clock, in seconds since 1970, and its hour.
+    clock_sec: i64,
+    hour: i32,
+}
+
+/// When a season may change. The light follows the season at once (its date
+/// moves the sun) and only the weather can fade, so a season waits for a moment
+/// when the jump is not seen: a load, a jump of the clock (sleep), inside a
+/// building, or the dead of night. A choice made in F10 does not wait.
+struct SeasonGate {
+    loaded: bool,
+    quiet_since_load: Option<Instant>,
+    chosen: bool,
+    last_cur: i32,
+    last_want: i32,
+    flipped_at: Option<Instant>,
+    last_clock_sec: Option<i64>,
+    jumped_at: Option<Instant>,
+    indoors_since: Option<Instant>,
+    waiting: bool,
+}
+
+/// How long after a load's first free tick a season may still change.
+const GATE_LOAD: Duration = Duration::from_secs(5);
+/// The same after the title put its own season back, or the clock jumped.
+const GATE_JUMP: Duration = Duration::from_secs(3);
+/// The clock moving this far between two ticks is a jump (sleep, a skip).
+const CLOCK_JUMP_SEC: i64 = 30 * 60;
+/// Inside for this long before it counts: not just passing a doorway.
+const GATE_INDOORS: Duration = Duration::from_secs(4);
+/// In-game hours with no sun in any season.
+const GATE_NIGHT: std::ops::Range<i32> = 0..4;
+
+impl SeasonGate {
+    const fn new() -> Self {
+        Self {
+            loaded: true,
+            quiet_since_load: None,
+            chosen: false,
+            last_cur: -1,
+            last_want: -1,
+            flipped_at: None,
+            last_clock_sec: None,
+            jumped_at: None,
+            indoors_since: None,
+            waiting: false,
+        }
+    }
+
+    fn on_load(&mut self) {
+        *self = Self { chosen: self.chosen, ..Self::new() };
+    }
+
+    /// Why the season may change on this tick, if it may.
+    fn step(&mut self, k: GateTick) -> Option<&'static str> {
+        let within = |t: Option<Instant>, d: Duration| t.is_some_and(|t0| k.now.saturating_duration_since(t0) < d);
+        if self.last_clock_sec.is_some_and(|c| (k.clock_sec - c).abs() >= CLOCK_JUMP_SEC) {
+            self.jumped_at = Some(k.now);
+        }
+        self.last_clock_sec = Some(k.clock_sec);
+        // The title left the season we held: its light has just jumped anyway.
+        if k.want == self.last_want && self.last_cur == k.want && k.cur != k.want {
+            self.flipped_at = Some(k.now);
+        }
+        self.last_cur = k.cur;
+        self.last_want = k.want;
+        if !k.indoors {
+            self.indoors_since = None;
+        } else if self.indoors_since.is_none() {
+            self.indoors_since = Some(k.now);
+        }
+        if self.loaded && k.quiet {
+            let since = *self.quiet_since_load.get_or_insert(k.now);
+            self.loaded = k.now.saturating_duration_since(since) < GATE_LOAD;
+        }
+        self.chosen |= k.chosen;
+        if k.want == k.cur {
+            self.chosen = false;
+            self.waiting = false;
+            return None;
+        }
+        if !k.quiet {
+            return None;
+        }
+        let inside = self.indoors_since.is_some_and(|t0| k.now.saturating_duration_since(t0) >= GATE_INDOORS);
+        let why = if self.chosen {
+            GATE_CHOSEN
+        } else if self.loaded {
+            "after a load"
+        } else if within(self.flipped_at, GATE_JUMP) {
+            "the title had put its own back"
+        } else if within(self.jumped_at, GATE_JUMP) {
+            "the clock jumped"
+        } else if inside {
+            "inside a building"
+        } else if GATE_NIGHT.contains(&k.hour) {
+            "at night"
+        } else {
+            if !self.waiting {
+                self.waiting = true;
+                tracing::info!(
+                    "weather: season rank {} waits for a load, sleep, a building or the night (now rank {})",
+                    k.want,
+                    k.cur
+                );
+            }
+            return None;
+        };
+        Some(why)
+    }
+}
+
+/// [`SeasonGate::step`]'s reason for a choice made in F10.
+const GATE_CHOSEN: &str = "chosen in F10";
 
 /// Day debounce for the Florida year (same reason as in `SeasonPlan`).
 #[derive(Default)]
@@ -644,6 +793,7 @@ struct WatchdogState {
     tracked_lock_type: i32,
     tracked_frozen: u8,
     last_override_sync_at: Option<Instant>,
+    gate: SeasonGate,
 }
 
 impl Default for WatchdogState {
@@ -661,6 +811,7 @@ impl Default for WatchdogState {
             tracked_lock_type: -2,
             tracked_frozen: 0,
             last_override_sync_at: None,
+            gate: SeasonGate::new(),
         }
     }
 }
@@ -1320,6 +1471,86 @@ extern "system" fn hook_eval_offset_hours(hours_ahead: f32, out: *mut WeatherEva
     orig(hours_ahead + time_off_hours, out);
 }
 
+/// Fades from the weather shown now to what the schedule has `fade_sec` from
+/// now, with the title's own overtime change, then leaves it to the schedule
+/// (held until the schedule itself has reached that weather). Returns the type
+/// faded to. `lock` takes the title's weather lock for the change itself: not
+/// from inside its own overtime update.
+///
+/// # Safety
+/// On the title's thread with the weather tables loaded and `clk` valid.
+unsafe fn fade_to_schedule(t: &At, clk: &DateTime, fade_sec: f32, lock: bool) -> u32 {
+    unsafe {
+        let g = &t.w.globals;
+        let mut ms_per_min = t.get_ms_per_game_min();
+        if ms_per_min <= 0 {
+            ms_per_min = 5000;
+        }
+        let base_game_sec = (fade_sec * 60_000.0) / (ms_per_min as f32);
+        let mut cur_scale = get::<f32>(t.g(g.clock_time_scale));
+        if cur_scale <= 0.0 {
+            cur_scale = 1.0;
+        }
+
+        let day_off = get::<i32>(t.g(g.day_offset));
+        let time_off = get_f32_atomic(t.g(g.time_offset));
+        let time_off_sec = if time_off.is_finite() { (time_off * 86_400.0).round() as i32 } else { 0 };
+
+        let mut probe = *clk;
+        t.add_seconds(&mut probe, (cur_scale * base_game_sec) as i32);
+        let future_scale = t.get_time_scale_for_tod(time_of_day_fraction(&probe));
+        if future_scale > cur_scale {
+            probe = *clk;
+            t.add_seconds(&mut probe, (future_scale * base_game_sec) as i32);
+        }
+
+        // Include `time_offset` before probing dynamic weather.
+        t.add_seconds(&mut probe, time_off_sec);
+        let mut probe_copy = probe;
+        let mut sd_state = SeasonDayState::default();
+        let mut eval_out = WeatherEvalOut::default();
+        t.eval_dynamic_at_date(&mut probe_copy, &mut sd_state, &mut eval_out);
+
+        if lock {
+            t.lock_mutex();
+        }
+        t.start_overtime_weather(eval_out.next_type, fade_sec, 0);
+        if lock {
+            t.unlock_mutex();
+        }
+        put::<u8>(t.g(g.release_pending), 0);
+        put::<i32>(t.g(g.hold_until_epoch_sec), 0);
+
+        if eval_out.interp < 1.0 {
+            let shifted_frac = time_of_day_fraction(&probe_copy);
+            let seg_end = t.find_segment_end_time(&sd_state, shifted_frac);
+            let seg_start = t.find_segment_start_time(&sd_state, shifted_frac);
+            let trans_frac = get::<f32>(t.g(g.transition_frac));
+            let hold_frac = (seg_start + trans_frac * (seg_end - seg_start)).clamp(0.0, 0.9999);
+
+            let (mut h, mut m, mut s) = (0u32, 0u32, 0u32);
+            t.frac_day_to_hms(hold_frac, &mut h, &mut m, &mut s);
+
+            // Compute `hold_until` in the same shifted clock domain as expiry checks.
+            let mut shifted_now = *clk;
+            t.add_days(&mut shifted_now, day_off);
+            t.add_seconds(&mut shifted_now, time_off_sec);
+
+            let mut hold_date = shifted_now;
+            hold_date.hour = h.min(23) as i32;
+            hold_date.minute = m.min(59) as i32;
+            hold_date.second = s.min(59) as i32;
+            hold_date.ms = 0;
+
+            if t.diff_seconds(&shifted_now, &hold_date) < 0 {
+                t.add_days(&mut hold_date, 1);
+            }
+            put::<i32>(t.g(g.hold_until_epoch_sec), t.epoch_seconds(&hold_date, 1970));
+        }
+        eval_out.next_type
+    }
+}
+
 /// Fix 3a: Align Stage-2 overtime release probe and `hold_until_epoch_sec` to
 /// the shifted `(clock + day_offset + time_offset)` domain.
 extern "system" fn hook_update_overtime(allow_complete: u8) -> u8 {
@@ -1389,69 +1620,11 @@ extern "system" fn hook_update_overtime(allow_complete: u8) -> u8 {
             return 1;
         }
 
-        let mut ms_per_min = t.get_ms_per_game_min();
-        if ms_per_min <= 0 {
-            ms_per_min = 5000;
-        }
-        let base_game_sec = (rel_dur * 60_000.0) / (ms_per_min as f32);
-        let mut cur_scale = get::<f32>(t.g(g.clock_time_scale));
-        if cur_scale <= 0.0 {
-            cur_scale = 1.0;
-        }
-
-        let day_off = get::<i32>(t.g(g.day_offset));
-        let time_off = get_f32_atomic(t.g(g.time_offset));
-        let time_off_sec = if time_off.is_finite() { (time_off * 86_400.0).round() as i32 } else { 0 };
-
-        let mut probe = cur_clock;
-        t.add_seconds(&mut probe, (cur_scale * base_game_sec) as i32);
-        let future_scale = t.get_time_scale_for_tod(time_of_day_fraction(&probe));
-        if future_scale > cur_scale {
-            probe = cur_clock;
-            t.add_seconds(&mut probe, (future_scale * base_game_sec) as i32);
-        }
-
-        // Include `time_offset` before probing dynamic weather.
-        t.add_seconds(&mut probe, time_off_sec);
-        let mut probe_copy = probe;
-        let mut sd_state = SeasonDayState::default();
-        let mut eval_out = WeatherEvalOut::default();
-        t.eval_dynamic_at_date(&mut probe_copy, &mut sd_state, &mut eval_out);
-
-        t.start_overtime_weather(eval_out.next_type, rel_dur, 0);
-        put::<u8>(t.g(g.release_pending), 0);
-        put::<i32>(t.g(g.hold_until_epoch_sec), 0);
-
-        if eval_out.interp < 1.0 {
-            let shifted_frac = time_of_day_fraction(&probe_copy);
-            let seg_end = t.find_segment_end_time(&sd_state, shifted_frac);
-            let seg_start = t.find_segment_start_time(&sd_state, shifted_frac);
-            let trans_frac = get::<f32>(t.g(g.transition_frac));
-            let hold_frac = (seg_start + trans_frac * (seg_end - seg_start)).clamp(0.0, 0.9999);
-
-            let (mut h, mut m, mut s) = (0u32, 0u32, 0u32);
-            t.frac_day_to_hms(hold_frac, &mut h, &mut m, &mut s);
-
-            // Compute `hold_until` in the same shifted clock domain as expiry checks.
-            let mut shifted_now = cur_clock;
-            t.add_days(&mut shifted_now, day_off);
-            t.add_seconds(&mut shifted_now, time_off_sec);
-
-            let mut hold_date = shifted_now;
-            hold_date.hour = h.min(23) as i32;
-            hold_date.minute = m.min(59) as i32;
-            hold_date.second = s.min(59) as i32;
-            hold_date.ms = 0;
-
-            if t.diff_seconds(&shifted_now, &hold_date) < 0 {
-                t.add_days(&mut hold_date, 1);
-            }
-            put::<i32>(t.g(g.hold_until_epoch_sec), t.epoch_seconds(&hold_date, 1970));
-        }
+        let next_type = fade_to_schedule(t, &cur_clock, rel_dur, false);
 
         tracing::debug!(
             "weather: synced Stage-2 release -> type #{} (rel={rel_dur:.0}s, hold={})",
-            eval_out.next_type,
+            next_type,
             get::<i32>(t.g(g.hold_until_epoch_sec))
         );
     }
@@ -1477,11 +1650,13 @@ extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
     let ret = orig(save_buf);
     climate::on_load();
     STORY_RECHECK.store(true, Ordering::Release);
-    crate::rain::on_load();
+    crate::sky::on_load();
     PENDING_SEASON_SYNC.store(true, Ordering::Release);
     if let Ok(mut wd) = watchdog().lock() {
         wd.lock_accum_sec = 0.0;
         wd.mission_ended_at = None;
+        wd.gate.on_load();
+        wd.last_override_sync_at = None;
     }
     ret
 }
@@ -1510,7 +1685,12 @@ unsafe fn release_weather_lock_on_game_thread(t: &At, reason: &str) {
     }
 }
 
-unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32) {
+/// Seconds the weather takes to follow a season switch.
+const SEASON_FADE_SEC: f32 = 60.0;
+/// The same for a season chosen or shuffled in F10.
+const SEASON_FADE_CHOSEN_SEC: f32 = 5.0;
+
+unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32, clk: &DateTime, fade_sec: f32, why: &str) {
     if !(0..MAX_SUBSEASONS as i32).contains(&target_rank) {
         return;
     }
@@ -1534,8 +1714,11 @@ unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32) {
         t.lock_mutex();
         t.set_weather_cycle_season(set.hash, cyc.hash);
         t.unlock_mutex();
+        // The new season's schedule would show its weather on the very next
+        // frame (a clear sky turning dark with rain at once): fade to it.
+        let to = fade_to_schedule(t, clk, fade_sec, true);
         tracing::info!(
-            "weather: synced season ({cur_ci}, {cur_si}) -> ({dst_ci}, {dst_si}) (DOY {})",
+            "weather: synced season ({cur_ci}, {cur_si}) -> ({dst_ci}, {dst_si}) (DOY {}), fading to type #{to} over {fade_sec:.0} s ({why})",
             cyc.day_of_year
         );
     }
@@ -1577,7 +1760,8 @@ extern "system" fn hook_update_dynamic() {
     }
     // Apply the rain fix before reading `wet_level`; the F10 status line is
     // refreshed after `climate::tick` so preview/hurricane changes show immediately.
-    crate::rain::tick_rain();
+    // SAFETY: still on the title thread, immediately after its dynamic update.
+    unsafe { crate::rain::tick() };
 
     unsafe {
         if !weather_tables_ready(t) {
@@ -1721,7 +1905,7 @@ extern "system" fn hook_update_dynamic() {
         let script_trans_active = script_prev != -1 && script_next != -1;
 
         let mut release_reason: Option<&'static str> = None;
-        let mut sync_target: Option<i32> = None;
+        let mut sync_target: Option<(i32, &'static str)> = None;
 
         if let Ok(mut wd) = watchdog().lock() {
             let elapsed_sec = wd
@@ -1767,15 +1951,27 @@ extern "system" fn hook_update_dynamic() {
                 // Season override (fixed or random): hold `want` exactly, in either
                 // direction, switching only in quiet free roam.
                 PENDING_SEASON_SYNC.store(false, Ordering::Release);
-                // At most one retry every 10 s if a switch fails, while explicit F10
-                // mode/shuffle changes apply immediately.
-                let attempt_ok = draw
-                    || wd
-                        .last_override_sync_at
-                        .is_none_or(|t0| now.saturating_duration_since(t0) >= Duration::from_secs(10));
-                if want != cur_rank && freeroam_quiet && attempt_ok {
+                let why = wd.gate.step(GateTick {
+                    now,
+                    want,
+                    cur: cur_rank,
+                    quiet: freeroam_quiet,
+                    chosen: draw || mask,
+                    indoors: t.is_1021 && indoors(t.base),
+                    clock_sec: i64::from(t.days_since_year(&clk, 1970)) * 86_400 + i64::from(sec_key),
+                    hour: clk.hour,
+                });
+                // At most one retry every 10 s if a switch fails (1 s while loading, when
+                // the title may still set its own), while explicit F10 changes apply at once.
+                let retry = Duration::from_secs(if wd.gate.loaded { 1 } else { 10 });
+                if let Some(why) = why
+                    && (draw
+                        || wd
+                            .last_override_sync_at
+                            .is_none_or(|t0| now.saturating_duration_since(t0) >= retry))
+                {
                     wd.last_override_sync_at = Some(now);
-                    sync_target = Some(want);
+                    sync_target = Some((want, why));
                 }
             } else if PENDING_SEASON_SYNC.load(Ordering::Acquire) {
                 // Fix 6: Monotonic season reconciliation (never demotes subseasons).
@@ -1789,7 +1985,7 @@ extern "system" fn hook_update_dynamic() {
                     && !script_trans_active
                 {
                     PENDING_SEASON_SYNC.store(false, Ordering::Release);
-                    sync_target = Some(story_min_rank);
+                    sync_target = Some((story_min_rank, "the story moved on"));
                 }
             }
 
@@ -1898,10 +2094,12 @@ extern "system" fn hook_update_dynamic() {
                 cur_rank,
             },
         );
-        crate::rain::refresh_status();
+        crate::sky::refresh_status();
 
-        if let Some(target_rank) = sync_target {
-            sync_season_on_game_thread(t, target_rank);
+        if let Some((target_rank, why)) = sync_target {
+            // A choice made in F10 shows at once; any other change comes in slowly.
+            let fade_sec = if why == GATE_CHOSEN { SEASON_FADE_CHOSEN_SEC } else { SEASON_FADE_SEC };
+            sync_season_on_game_thread(t, target_rank, &clk, fade_sec, why);
             DIAG_AFTER_SWITCH.store(true, Ordering::Release);
         }
         if let Some(why) = release_reason {
@@ -2104,7 +2302,7 @@ pub fn install(blake3_hex: &str, base: usize) {
     ) {
         Ok(placed) => {
             // Publish `AT` ONLY after all 11 hooks succeed atomically.
-            let _ = AT.set(At { w, base, is_1021: crate::rain::is_target_build(blake3_hex) });
+            let _ = AT.set(At { w, base, is_1021: crate::sky::is_target_build(blake3_hex) });
             tracing::info!("weather: dynamic weather & season fixes installed ({placed}/11 hooks)");
         }
         Err(why) => {
@@ -2176,6 +2374,58 @@ mod tests {
     }
 
     /// A clock flickering between two days never draws; days and older saves do.
+    #[test]
+    fn a_season_changes_only_when_it_is_not_seen() {
+        use super::{GATE_CHOSEN, GateTick, SeasonGate};
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let k = |s: u64, want: i32, cur: i32| GateTick {
+            now: t0 + Duration::from_secs(s),
+            want,
+            cur,
+            quiet: true,
+            chosen: false,
+            indoors: false,
+            clock_sec: 1_000_000 + s as i64 * 12,
+            hour: 14,
+        };
+        let mut g = SeasonGate::new();
+        // Not quiet yet (loading), then quiet: at once, for a few seconds.
+        assert_eq!(g.step(GateTick { quiet: false, ..k(0, 4, 2) }), None);
+        assert_eq!(g.step(k(60, 4, 2)), Some("after a load"));
+        assert_eq!(g.step(k(61, 4, 4)), None);
+        // By day, outside: a new season waits, however long.
+        for s in 70..200 {
+            assert_eq!(g.step(k(s, 5, 4)), None, "{s}");
+        }
+        // Through a doorway is not inside; staying in is.
+        assert_eq!(g.step(GateTick { indoors: true, ..k(200, 5, 4) }), None);
+        assert_eq!(g.step(k(202, 5, 4)), None);
+        assert_eq!(g.step(GateTick { indoors: true, ..k(203, 5, 4) }), None);
+        assert_eq!(g.step(GateTick { indoors: true, ..k(207, 5, 4) }), Some("inside a building"));
+        // At night; never with a mission or a weather lock on.
+        assert_eq!(g.step(GateTick { hour: 1, ..k(210, 5, 4) }), Some("at night"));
+        assert_eq!(g.step(GateTick { hour: 1, quiet: false, ..k(211, 5, 4) }), None);
+        // Sleep.
+        assert_eq!(g.step(k(212, 5, 4)), None);
+        let slept = |s| GateTick { clock_sec: 1_030_000 + s as i64 * 12, ..k(s, 5, 4) };
+        assert_eq!(g.step(slept(213)), Some("the clock jumped"));
+        assert_eq!(g.step(slept(217)), None);
+        // The title puts its own season back: undone at once.
+        assert_eq!(g.step(GateTick { cur: 5, ..slept(218) }), None);
+        assert_eq!(g.step(slept(219)), Some("the title had put its own back"));
+        assert_eq!(g.step(slept(230)), None);
+        // An F10 choice waits only for a mission or a running change to end.
+        assert_eq!(g.step(GateTick { chosen: true, quiet: false, want: 6, ..slept(231) }), None);
+        assert_eq!(g.step(GateTick { want: 6, ..slept(240) }), Some(GATE_CHOSEN));
+        assert_eq!(g.step(GateTick { want: 6, cur: 6, ..slept(241) }), None);
+        assert_eq!(g.step(GateTick { want: 7, cur: 6, ..slept(242) }), None);
+        // A load opens it again.
+        g.on_load();
+        assert_eq!(g.step(slept(250)), Some("after a load"));
+        assert_eq!(g.step(slept(256)), None);
+    }
+
     #[test]
     fn season_plan_ignores_flicker() {
         use std::time::{Duration, Instant};
