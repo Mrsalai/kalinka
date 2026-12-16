@@ -2335,6 +2335,10 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         larp_shader::emit::set_host_nvidia(nvidia);
         larp_shader::emit::set_host_amd(amd);
         larp_shader::emit::set_host_rdna2(rdna2);
+        // Under Wine (vkd3d-proton) the programs listed for AMD's Windows driver keep every
+        // lane going on past their kills (`LARP_KILLS_GO_ON` unset).
+        let wine = on_wine();
+        larp_shader::emit::set_host_wine(wine);
         let rx_9000 = larp_shader::emit::set_host_rx_9000(desc.VendorId, desc.DeviceId);
         if amd {
             crate::pipeline::set_glass_safe_device(desc.DeviceId);
@@ -2407,6 +2411,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             tracing::info!(
                 rdna2,
                 rx_9000,
+                wine,
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
                 coherent_views = larp_shader::emit::coherent_views_enabled(),

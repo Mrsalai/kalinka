@@ -138,7 +138,7 @@ pub use lower::{
     set_host_nvidia, promote_bindings_enabled, root_budget_guard, with_promote_cbvs_disabled,
 };
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
-pub use lower::{host_is_rdna2, set_host_rdna2};
+pub use lower::{host_is_rdna2, host_is_wine, set_host_rdna2, set_host_wine};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES,
@@ -869,7 +869,8 @@ pub fn no_live_quads() -> bool {
 /// does where AMD's Windows driver removed the device (larp #353).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KillsGoOn {
-    /// Not set, or not readable: every such program where [`kills_go_on_default`] holds.
+    /// Not set, or not readable: every such program where [`kills_go_on_default`] holds, but
+    /// [`RDNA_DISCARD_PROGRAMS`] off Wine ([`discard_programs_left_out`]).
     ByHost,
     /// Keep the host policy except on five reported AMD driver hangs.
     RdnaExclusions,
@@ -894,6 +895,27 @@ const RDNA_DISCARD_PROGRAMS: [u64; 5] = [
     0xb375_6505_5f2f_7d3b,
     0xc10e_7d95_d826_6d2a,
 ];
+
+/// Whether `LARP_KILLS_GO_ON` unset leaves [`RDNA_DISCARD_PROGRAMS`] out: on AMD's Windows
+/// driver, whose device removals the list is for, and not under Wine ([`lower::host_is_wine`]).
+/// Under Wine (vkd3d-proton on RADV, RX 9070 XT) the glass program `b37565055f2f7d3b` with its
+/// killed lanes leaving at the kill sparkles, and whole frames go black while it does; with
+/// every lane going on it draws right there, and no device is removed.
+fn discard_programs_left_out() -> bool {
+    !lower::host_is_wine()
+}
+
+/// What unset ([`KillsGoOn::ByHost`]) takes: every program where `default` holds, but those of
+/// [`RDNA_DISCARD_PROGRAMS`] where `left_out` says so ([`discard_programs_left_out`]).
+fn by_host_takes(default: bool, left_out: bool, hash: u64) -> bool {
+    default && !(left_out && RDNA_DISCARD_PROGRAMS.contains(&hash))
+}
+
+/// The cache key of unset: `rdna-exclusions` where it leaves the list out (it then takes what
+/// that asks for), `all` where it takes every program, so the two never share translations.
+fn by_host_key(default: bool, left_out: bool) -> Option<String> {
+    default.then(|| if left_out { "rdna-exclusions" } else { "all" }.to_owned())
+}
 
 /// [`KillsGoOn`] of a `LARP_KILLS_GO_ON` value, and the entries of a list that are no program
 /// hash and no word for every program, as written (for the log, [`kills_go_on_unread`]).
@@ -946,8 +968,9 @@ impl KillsGoOn {
     fn takes(&self, default: bool, hash: u64) -> bool {
         match self {
             // Unset: the programs known to remove the device on AMD's compiler stay out
-            // (`RDNA_DISCARD_PROGRAMS`), as `rdna-exclusions` asks.
-            KillsGoOn::ByHost | KillsGoOn::RdnaExclusions => default && !RDNA_DISCARD_PROGRAMS.contains(&hash),
+            // (`RDNA_DISCARD_PROGRAMS`), as `rdna-exclusions` asks, but not under Wine.
+            KillsGoOn::ByHost => by_host_takes(default, discard_programs_left_out(), hash),
+            KillsGoOn::RdnaExclusions => by_host_takes(default, true, hash),
             KillsGoOn::None => false,
             KillsGoOn::All => true,
             KillsGoOn::Named(named) => named.binary_search(&hash).is_ok(),
@@ -957,9 +980,11 @@ impl KillsGoOn {
     /// What the translation cache keys: nothing when no program is taken.
     fn key(&self, default: bool) -> Option<String> {
         match self {
-            // Unset takes what `rdna-exclusions` takes, so the two share a key (and a
-            // translation keyed "all" before the exclusions is not reused).
-            KillsGoOn::ByHost | KillsGoOn::RdnaExclusions => default.then(|| "rdna-exclusions".to_owned()),
+            // Unset takes what `rdna-exclusions` takes off Wine, so the two share a key there
+            // (and a translation keyed "all" before the exclusions is not reused); under Wine
+            // it takes what `all` takes.
+            KillsGoOn::ByHost => by_host_key(default, discard_programs_left_out()),
+            KillsGoOn::RdnaExclusions => by_host_key(default, true),
             KillsGoOn::None => None,
             KillsGoOn::All => Some("all".to_owned()),
             KillsGoOn::Named(named) => {
@@ -2112,10 +2137,33 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod kills_go_on_tests {
-    use super::{KillsGoOn, kills_go_on_default_for, kills_go_on_key_of, kills_go_on_takes, rdna2_device, read_kills_go_on};
+    use super::{
+        KillsGoOn, by_host_key, by_host_takes, kills_go_on_default_for, kills_go_on_key_of,
+        kills_go_on_takes, rdna2_device, read_kills_go_on,
+    };
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;
+
+    /// Unset, the programs listed for AMD's Windows driver are left out there and taken under
+    /// Wine (the glass sparkled on RADV without them), and the two keys differ, so a cache made
+    /// on one is not read on the other. Under Wine unset keys as `all`, which it then matches.
+    #[test]
+    fn discard_programs_are_left_out_off_wine_only() {
+        const SAFE: u64 = 0x1111_2222_3333_4444;
+        const GLASS: u64 = 0xb375_6505_5f2f_7d3b;
+        assert!(super::RDNA_DISCARD_PROGRAMS.contains(&GLASS));
+        for &h in &super::RDNA_DISCARD_PROGRAMS {
+            assert!(!by_host_takes(true, true, h), "{h:016x}");
+            assert!(by_host_takes(true, false, h), "{h:016x}");
+            assert!(!by_host_takes(false, false, h) && !by_host_takes(false, true, h), "{h:016x}");
+        }
+        assert!(by_host_takes(true, true, SAFE) && by_host_takes(true, false, SAFE));
+        assert_eq!(by_host_key(true, true).as_deref(), Some("rdna-exclusions"));
+        assert_eq!(by_host_key(true, false), KillsGoOn::All.key(true));
+        assert_eq!(by_host_key(false, true), None);
+        assert_eq!(by_host_key(false, false), None);
+    }
 
     #[test]
     fn rdna_exclusions_only_change_the_five_programs_on_an_enabled_amd_host() {
