@@ -1,5 +1,6 @@
 //! Optional work only. Never relax a tighter existing limit or change the
 //! reported budget, required draws or the lifetime of in-flight buffers.
+#[cfg(not(test))]
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -12,8 +13,31 @@ pub(crate) enum Tier {
     NoWarmReserve,
 }
 
+// Use the effective budget, including a lower launcher cap on a larger card.
+// Tests opt in on their own thread without changing the environment or OnceLock.
+#[cfg(test)]
+thread_local! {
+    static TEST_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_mode(enabled: bool, test: impl FnOnce()) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_ENABLED.set(self.0);
+        }
+    }
+    let _reset = Restore(TEST_ENABLED.replace(enabled));
+    test();
+}
+
 pub(crate) fn tier(used: u64, budget: u64) -> Tier {
+    #[cfg(test)]
+    let enabled = TEST_ENABLED.get();
+    #[cfg(not(test))]
     static ENABLED: OnceLock<bool> = OnceLock::new();
+    #[cfg(not(test))]
     let enabled = *ENABLED.get_or_init(|| std::env::var_os("LARP_VRAM_8GB").is_some_and(|v| v == "1"));
     select(enabled, used, budget)
 }

@@ -108,6 +108,10 @@ fn arena_limit(tight: bool, card: Option<crate::cardmem::Figures>) -> usize {
     card.map_or(limit, |f| crate::vram8::tier(f.used, f.budget).limit(limit))
 }
 
+fn skip_prewarm(f: crate::cardmem::Figures) -> bool {
+    f.over_budget() || crate::vram8::tier(f.used, f.budget) >= crate::vram8::Tier::NoPrewarm
+}
+
 fn skip_reserve(f: crate::cardmem::Figures) -> bool {
     f.over_budget() || crate::vram8::tier(f.used, f.budget) == crate::vram8::Tier::NoWarmReserve
 }
@@ -303,9 +307,7 @@ fn make_scratch(size: u64) -> Option<ID3D12Resource> {
 /// Call after gameplay host initialization. A full-size reservation cannot
 /// consume space in an active arena. Dropping it leaves the whole arena idle.
 pub(crate) fn prewarm() {
-    if !enabled() || crate::cardmem::figures().is_some_and(|f| {
-        f.over_budget() || crate::vram8::tier(f.used, f.budget) >= crate::vram8::Tier::NoPrewarm
-    }) || pass().is_none() {
+    if !enabled() || crate::cardmem::figures().is_some_and(skip_prewarm) || pass().is_none() {
         return;
     }
     drop(output_buffer_in(&SCRATCH, SCRATCH_BYTES, crate::frame::current(), 1, make_scratch));
@@ -752,6 +754,29 @@ mod tests {
         let reused = output_buffer_in(&pool, 1 << 20, 4, 2, |_| panic!("reuse idle")).unwrap();
         assert_eq!(reused.1, 0);
         assert!(!Arc::ptr_eq(&frame2.2, &reused.2));
+    }
+
+    #[test]
+    fn effective_budget_controls_detile_growth_prewarm_and_idle_reserve() {
+        let card = |percent: u64| crate::cardmem::Figures {
+            system: 12_u64 << 30,
+            budget: 7000_u64 << 20,
+            used: (70_u64 << 20) * percent,
+        };
+        crate::vram8::with_mode(false, || {
+            assert_eq!(arena_limit(false, Some(card(90_u64))), 4);
+            assert!(!skip_prewarm(card(97)));
+            assert!(!skip_reserve(card(97)));
+        });
+        crate::vram8::with_mode(true, || {
+            assert_eq!(arena_limit(false, Some(card(80))), 2);
+            assert_eq!(arena_limit(true, Some(card(88))), 1);
+            assert!(!skip_prewarm(card(92)));
+            assert!(skip_prewarm(card(93)));
+            assert!(!skip_reserve(card(96)));
+            assert!(skip_reserve(card(97)));
+            assert_eq!(arena_limit(false, None), SCRATCH_ARENAS_MAX);
+        });
     }
 
     #[test]

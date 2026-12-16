@@ -4334,6 +4334,18 @@ mod tests {
     }
 
     #[test]
+    fn predictions_obey_the_effective_eight_gib_limit() {
+        let ram = Some((PRELOAD_UNSEEN_FLOOR_BYTES, PRELOAD_UNSEEN_FLOOR_BYTES));
+        let card = crate::cardmem::Figures { budget: 7000 << 20, system: 12 * GIB, used: 5600 << 20 };
+        crate::vram8::with_mode(false, || assert!(prediction_room(ram, Some(card))));
+        crate::vram8::with_mode(true, || {
+            assert!(!prediction_room(ram, Some(card)));
+            assert!(prediction_room(ram, Some(crate::cardmem::Figures { used: card.used - 1, ..card })));
+            assert!(prediction_room(ram, Some(crate::cardmem::Figures { budget: card.system, ..card })));
+        });
+    }
+
+    #[test]
     fn predictions_need_both_ram_limits_and_the_cards_streaming_reserve() {
         let floor = PRELOAD_UNSEEN_FLOOR_BYTES;
         let ram = Some((floor, floor));
