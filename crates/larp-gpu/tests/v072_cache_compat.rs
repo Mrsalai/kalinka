@@ -287,7 +287,7 @@ fn shipped_replacements() {
     assert_eq!(
         expected.insert(
             "07c93bfb77fecebb.compute.dxil",
-            "4ea9108dfb216e9262effdcf329a0240bea4dbbea3dd7002fa00fd5d3611b672",
+            "892295ba195c17b764f8d2c6fbe281fdd094bd9204feaa1b4ead236ee704a9c8",
         ),
         Some("7cc196a3f7decc337f35036853e84d75bc9d219c416569f6efc86e17f7ddb150")
     );
