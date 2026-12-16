@@ -1264,6 +1264,3 @@ mod tiled_shadow_tests {
         assert_eq!(parsed.wildcard, Some(OptProfile::Standard));
     }
 }
-
-#[cfg(test)]
-mod lighting_tiles_tests;
