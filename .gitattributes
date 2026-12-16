@@ -1,3 +1,6 @@
+# Replacement metadata is copied byte-for-byte into the shipped shader pack.
+shaders/replace/** text eol=lf
+
 # These Rust sources are embedded with include_str! for the shader cache key.
 # Match release builds even on checkouts with core.autocrlf enabled.
 crates/larp-shader/src/**/*.rs text eol=lf
