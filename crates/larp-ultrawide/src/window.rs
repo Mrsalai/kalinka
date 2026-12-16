@@ -33,17 +33,51 @@ fn pump() {
     }
 }
 
+/// What the backdrop lifecycle did on one watcher frame.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum BackdropAction { None, Create, Destroy }
+
+/// One frame of the letterbox backdrop's state machine: `state` is whether the
+/// backdrop exists, `bars` whether letterbox bars exist this frame, `game`
+/// whether the game window was found. The backdrop is created on the first
+/// bars frame, destroyed when the bars go away or the game window is gone, and
+/// kept otherwise.
+fn backdrop_step(state: bool, bars: bool, game: bool) -> (bool, BackdropAction) {
+    if !game {
+        return (false, if state { BackdropAction::Destroy } else { BackdropAction::None });
+    }
+    if bars {
+        (true, if state { BackdropAction::None } else { BackdropAction::Create })
+    } else {
+        (false, if state { BackdropAction::Destroy } else { BackdropAction::None })
+    }
+}
+
 /// `want`: the picture's size from the options; without it, the window's own shape is kept.
 pub fn borderless_watcher(mode: Borderless, want: Option<(u32, u32)>) {
     let pid = unsafe { GetCurrentProcessId() };
     let mut aspect = want.map(|(w, h)| w as f64 / h as f64);
     let mut backdrop: Hwnd = std::ptr::null_mut();
+    let mut bars_state = false;
+    let mut logged = false;
+    let mut had_game = false;
     loop {
         std::thread::sleep(std::time::Duration::from_millis(250));
         pump();
         let mut f = Find { pid, hwnd: std::ptr::null_mut() };
         unsafe { EnumWindows(each, &mut f as *mut _ as isize) };
-        if f.hwnd.is_null() { continue; }
+        if f.hwnd.is_null() {
+            let (st, act) = backdrop_step(bars_state, false, false);
+            bars_state = st;
+            if act == BackdropAction::Destroy {
+                // SAFETY: `backdrop` is non-null here; DestroyWindow frees the backdrop we created.
+                unsafe { DestroyWindow(backdrop); }
+                backdrop = std::ptr::null_mut();
+            }
+            if had_game { return; } // the game window is gone; the watcher is done
+            continue;
+        }
+        had_game = true;
         unsafe {
             let mut now = Rect::default();
             GetWindowRect(f.hwnd, &mut now);
@@ -57,9 +91,22 @@ pub fn borderless_watcher(mode: Borderless, want: Option<(u32, u32)>) {
             let target = match (mode, aspect) { (Borderless::Fit, Some(a)) => fit(m, a), _ => m };
             let bars = (target.l, target.t, target.r, target.b) != (m.l, m.t, m.r, m.b);
             let fg = GetForegroundWindow() == f.hwnd;
-            if bars && backdrop.is_null() {
+            let (st, act) = backdrop_step(bars_state, bars, true);
+            bars_state = st;
+            if act == BackdropAction::Create {
                 // WS_POPUP | WS_VISIBLE | SS_BLACKRECT on a STATIC control; WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
                 backdrop = CreateWindowExW(0x80 | 0x0800_0000, wide("STATIC").as_ptr(), wide("").as_ptr(), 0x8000_0000 | 0x1000_0000 | 0x4, m.l, m.t, m.r - m.l, m.b - m.t, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+                if backdrop.is_null() {
+                    bars_state = false; // creation failed: retry on the next frame
+                    if !logged {
+                        logged = true;
+                        eprintln!("uw: cannot create the letterbox backdrop; bars will be missing");
+                    }
+                }
+            } else if act == BackdropAction::Destroy {
+                // SAFETY: `backdrop` is non-null here; DestroyWindow frees the backdrop we created.
+                DestroyWindow(backdrop);
+                backdrop = std::ptr::null_mut();
             }
             // 0x10 NOACTIVATE | 0x40 SHOWWINDOW; topmost only while the game has focus, so alt-tab still works
             let band = if bars && fg { -1isize } else { -2isize } as Hwnd;
@@ -73,5 +120,43 @@ pub fn borderless_watcher(mode: Borderless, want: Option<(u32, u32)>) {
             }
             if bars && fg { SetWindowPos(f.hwnd, -1isize as Hwnd, 0, 0, 0, 0, 0x2 | 0x1 | 0x10); } // topmost, above the backdrop
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run the state machine over a frame sequence and collect the actions.
+    fn run(frames: &[(bool, bool)]) -> (bool, Vec<BackdropAction>) {
+        let mut st = false;
+        let mut acts = Vec::new();
+        for &(bars, game) in frames {
+            let (s, a) = backdrop_step(st, bars, game);
+            st = s;
+            if a != BackdropAction::None { acts.push(a); }
+        }
+        (st, acts)
+    }
+
+    #[test]
+    fn bars_nobars_bars_destroys_and_recreates_exactly_once() {
+        let (st, acts) = run(&[(true, true), (true, true), (false, true), (true, true)]);
+        assert_eq!(acts, vec![BackdropAction::Create, BackdropAction::Destroy, BackdropAction::Create]);
+        assert!(st);
+    }
+
+    #[test]
+    fn missing_game_window_after_creation_destroys_the_backdrop() {
+        let (st, acts) = run(&[(true, true), (true, true), (false, false)]);
+        assert_eq!(acts, vec![BackdropAction::Create, BackdropAction::Destroy]);
+        assert!(!st);
+    }
+
+    #[test]
+    fn no_bars_never_creates_and_no_game_never_destroys() {
+        let (st, acts) = run(&[(false, true), (false, true), (false, false)]);
+        assert_eq!(acts, Vec::new());
+        assert!(!st);
     }
 }
