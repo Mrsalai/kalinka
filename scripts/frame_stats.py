@@ -8,6 +8,7 @@ from itertools import groupby
 import json
 from pathlib import Path
 import re
+from statistics import median
 
 
 START = re.compile(r"\bvodka build (?:version|build)=|^\[launcher\] Play (?:•|finished\b)")
@@ -18,6 +19,10 @@ REPORT = re.compile(
 
 
 HITCH = "hitch: frame interval exceeded threshold"
+TIMING = re.compile(
+    r"\b((?:dt|present|dlssfg|prep|pre_prep|gpu_wait|thin_wait|reflex|frame_wait|heapfeed|pso_wait|"
+    r"copies|copyback)_ms)=([0-9]{1,20}(?:\.[0-9]{1,6})?)(?=\s|$)"
+)
 TOTAL = re.compile(r"; hitches ([0-9]{1,20}) at threshold ([0-9]{1,20}) us\b")
 
 
@@ -25,16 +30,16 @@ TOTAL = re.compile(r"; hitches ([0-9]{1,20}) at threshold ([0-9]{1,20}) us\b")
 class Window:
     frames: int
     us: int
-    warnings: int
+    warnings: list[dict[str, float]]
     hitches: int | None
     threshold_us: int | None
 
 
 def windows(lines):
-    warnings = 0
+    warnings = []
     for line in lines:
         if HITCH in line:
-            warnings += 1
+            warnings.append({k: float(v) for k, v in TIMING.findall(line)})
             continue
         match = REPORT.search(line)
         if match:
@@ -51,12 +56,19 @@ def windows(lines):
                 if hitches > frames or threshold >= 2**64 or (hitches and not threshold):
                     raise ValueError("invalid hitch totals")
             yield Window(frames, us, warnings, hitches, threshold)
-            warnings = 0
+            warnings = []
     # Warnings after the final complete interval have no matching duration.
 
 
 def hitch_summary(samples, us):
-    warnings = sum(w.warnings for w in samples)
+    # These counters can overlap, both across workers and within a wait.
+    # Preserve missing fields as gaps rather than zero-time observations.
+    fields = {}
+    for window in samples:
+        for warning in window.warnings:
+            for name, value in warning.items():
+                fields.setdefault(name, []).append(value)
+    warnings = sum(len(w.warnings) for w in samples)
     thresholds = {w.threshold_us for w in samples}
     if len(thresholds) != 1:
         raise ValueError("hitch reporting changed within a run")
@@ -69,6 +81,10 @@ def hitch_summary(samples, us):
         "hitches": count,
         "hitches_per_minute": count * 60_000_000 / us if count is not None else None,
         "logged_warnings": warnings,
+        "warning_timings": {
+            name: {"samples": len(values), "median": median(values), "max": max(values)}
+            for name, values in sorted(fields.items())
+        },
     }
 
 

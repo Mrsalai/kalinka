@@ -98,3 +98,25 @@ class FrameStats(unittest.TestCase):
                 stats.select([report() + "; hitches " + suffix])
         with self.assertRaisesRegex(ValueError, "changed"):
             stats.select([report() + f"; hitches 0 at threshold {n} us" for n in (1000, 2000)])
+
+    def test_wait_counters_can_overlap_and_have_different_sample_counts(self):
+        warn = "WARN larp_gpu::host: hitch: frame interval exceeded threshold "
+        r = stats.select([
+            warn + "dt_ms=80.0 prep_ms=15.0 pre_prep_ms=2.0 thin_wait_ms=60.0 gpu_wait_ms=55.0",
+            warn + "dt_ms=120.0 thin_wait_ms=0.0 gpu_wait_ms=na private_ms=10.0",
+            report(), warn + "dt_ms=999.0",
+        ])
+        self.assertEqual(r["logged_warnings"], 2)
+        t = r["warning_timings"]
+        self.assertEqual(t["dt_ms"], {"samples": 2, "median": 100, "max": 120})
+        self.assertEqual(t["thin_wait_ms"]["median"], 30)
+        self.assertEqual(t["gpu_wait_ms"], {"samples": 1, "median": 55, "max": 55})
+        self.assertEqual(t["prep_ms"]["max"], 15)
+        self.assertNotIn("private_ms", t)
+
+    def test_partial_warning_and_restart_do_not_pollute_the_next_run(self):
+        warn = "hitch: frame interval exceeded threshold dt_ms=90.3oops thin_wait_ms=1."
+        r = stats.select([warn, report(), warn, 'vodka build version="0.7.6"', report()], list_runs=True)
+        self.assertEqual(r[0]["logged_warnings"], 1)
+        self.assertEqual(r[0]["warning_timings"], {})
+        self.assertEqual(r[1]["logged_warnings"], 0)
