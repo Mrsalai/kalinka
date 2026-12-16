@@ -2358,9 +2358,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
+        // Keep scoped buffer barrier shadows alive on the command list through GPU completion.
+        for copy in read.buffer_copies.drain(..) {
+            list.hold_copy(&copy);
+        }
         // (The list holds the textures from here: `HostList::stated`.)
         read.buffers.clear();
-        read.buffer_copies.clear();
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();

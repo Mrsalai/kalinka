@@ -73,7 +73,8 @@ fn parse_mode(v: &str) -> Mode {
 }
 
 /// Parses lag cap in microseconds from `VODKA_SUBMIT_AHEAD_MAX_LAG_MS` (preferred)
-/// or `VODKA_SUBMIT_AHEAD_MAX_LAG_US`, defaulting to [`DEFAULT_MAX_LAG_US`] (2 ms).
+/// or `VODKA_SUBMIT_AHEAD_MAX_LAG_US`, defaulting to `0` (disabled — preserves
+/// queue-full-only backpressure for `LARP_SUBMIT_AHEAD=1` unless opted in).
 fn parse_max_lag_us(ms_env: Option<&str>, us_env: Option<&str>) -> u64 {
     if let Some(ms) = ms_env.and_then(|v| v.trim().parse::<u64>().ok()) {
         return ms.saturating_mul(1_000);
@@ -81,7 +82,7 @@ fn parse_max_lag_us(ms_env: Option<&str>, us_env: Option<&str>) -> u64 {
     if let Some(us) = us_env.and_then(|v| v.trim().parse::<u64>().ok()) {
         return us;
     }
-    DEFAULT_MAX_LAG_US
+    0
 }
 
 /// Effective lag cap in microseconds (0 disables the lag cap).
@@ -600,13 +601,13 @@ mod tests {
 
     #[test]
     fn max_lag_parsing_defaults_and_overrides() {
-        assert_eq!(parse_max_lag_us(None, None), DEFAULT_MAX_LAG_US);
+        assert_eq!(parse_max_lag_us(None, None), 0);
         assert_eq!(parse_max_lag_us(Some("2"), None), 2_000);
         assert_eq!(parse_max_lag_us(Some(" 5 "), Some("1234")), 5_000);
         assert_eq!(parse_max_lag_us(None, Some("1500")), 1_500);
         assert_eq!(parse_max_lag_us(Some("0"), None), 0);
         assert_eq!(parse_max_lag_us(Some("bad"), Some("3000")), 3_000);
-        assert_eq!(parse_max_lag_us(Some("bad"), Some("bad")), DEFAULT_MAX_LAG_US);
+        assert_eq!(parse_max_lag_us(Some("bad"), Some("bad")), 0);
     }
 
     #[test]
