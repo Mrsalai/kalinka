@@ -93,6 +93,7 @@ pub struct LaunchOptions {
     /// Zero lets the runtime choose based on the available CPU threads.
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
+    pub vram_8gb: bool,
     pub prepare_mode: String,
     pub perf_overlay: bool,
     pub hide_pipeline_banner: bool,
@@ -135,6 +136,7 @@ impl Default for LaunchOptions {
             mip_bias: None,
             subrender_workers: 0,
             lazy_pipelines: false,
+            vram_8gb: false,
             prepare_mode: "full".into(),
             perf_overlay: false,
             hide_pipeline_banner: false,

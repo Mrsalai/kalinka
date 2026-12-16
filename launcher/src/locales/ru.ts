@@ -842,6 +842,8 @@ export default {
   "Launcher": "Лаунчер",
   "Launcher Language": "Язык лаунчера",
   "Launcher navigation": "Навигация по лаунчеру",
+  "8 GB VRAM mode (experimental)": "Режим 8 ГБ видеопамяти (экспериментальный)",
+  "Limits temporary GPU buffers and speculative compilation as VRAM fills. CPU load may increase.": "Ограничивает временные буферы GPU и упреждающую компиляцию при заполнении видеопамяти. Может вырасти нагрузка на ЦП.",
   "Lazy Pipeline Compilation": "Компиляция конвейеров по требованию",
   "Leave blank to use bundled shader-replace/": "Оставьте пустым, чтобы использовать встроенную папку shader-replace/",
   "Leave blank to use the built-in file.": "Оставьте поле пустым, чтобы использовать встроенный файл.",

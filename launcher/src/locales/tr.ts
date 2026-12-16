@@ -756,6 +756,8 @@ export default {
   "Launcher": "Başlatıcı",
   "Launcher Language": "Başlatıcı dili",
   "Launcher navigation": "Başlatıcıda gezinme",
+  "8 GB VRAM mode (experimental)": "8 GB VRAM modu (deneysel)",
+  "Limits temporary GPU buffers and speculative compilation as VRAM fills. CPU load may increase.": "VRAM dolarken geçici GPU arabelleklerini ve spekülatif derlemeyi sınırlar. CPU yükü artabilir.",
   "Lazy Pipeline Compilation": "İşlem hatlarını gerektiğinde derle",
   "Leave blank to use bundled shader-replace/": "Paketteki shader-replace/ klasörünü kullanmak için boş bırakın",
   "Leave blank to use the built-in file.": "Dahili dosyayı kullanmak için boş bırakın.",

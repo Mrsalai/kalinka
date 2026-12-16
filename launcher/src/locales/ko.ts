@@ -827,6 +827,8 @@ export default {
   "Launcher": "런처",
   "Launcher Language": "런처 언어",
   "Launcher navigation": "런처 탐색",
+  "8 GB VRAM mode (experimental)": "8GB VRAM 모드(실험적)",
+  "Limits temporary GPU buffers and speculative compilation as VRAM fills. CPU load may increase.": "VRAM이 차면 임시 GPU 버퍼와 추측 컴파일을 제한합니다. CPU 부하가 늘어날 수 있습니다.",
   "Lazy Pipeline Compilation": "지연 파이프라인 컴파일",
   "Leave blank to use bundled shader-replace/": "비워 두면 내장 shader-replace/ 폴더 사용",
   "Leave blank to use the built-in file.": "비워 두면 내장 파일을 사용합니다.",

@@ -1755,7 +1755,10 @@ static PREDICTIONS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 fn prediction_room(memory: Option<(u64, u64)>, card: Option<crate::cardmem::Figures>) -> bool {
     memory.is_some_and(|(commit, ram)| commit.min(ram) >= PRELOAD_UNSEEN_FLOOR_BYTES)
-        && card.is_some_and(|f| f.target().saturating_sub(f.used) >= f.reserve())
+        && card.is_some_and(|f| {
+            f.target().saturating_sub(f.used) >= f.reserve()
+                && crate::vram8::tier(f.used, f.budget) == crate::vram8::Tier::Normal
+        })
 }
 
 fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &AtomicUsize) {

@@ -776,6 +776,8 @@ export default {
   "Launcher": "Launcher",
   "Launcher Language": "Idioma do launcher",
   "Launcher navigation": "Navegação do launcher",
+  "8 GB VRAM mode (experimental)": "Modo de 8 GB de VRAM (experimental)",
+  "Limits temporary GPU buffers and speculative compilation as VRAM fills. CPU load may increase.": "Limita buffers temporários da GPU e compilação especulativa quando a VRAM está cheia. Pode aumentar a carga da CPU.",
   "Lazy Pipeline Compilation": "Compilação de pipelines sob demanda",
   "Leave blank to use bundled shader-replace/": "Deixe em branco para usar a pasta shader-replace/ incluída",
   "Leave blank to use the built-in file.": "Deixe em branco para usar o arquivo incluído.",

@@ -756,6 +756,8 @@ export default {
   "Launcher": "المشغّل",
   "Launcher Language": "لغة المشغّل",
   "Launcher navigation": "التنقل في المشغّل",
+  "8 GB VRAM mode (experimental)": "وضع ذاكرة رسومية 8 جيجابايت (تجريبي)",
+  "Limits temporary GPU buffers and speculative compilation as VRAM fills. CPU load may increase.": "يحد من مخازن الرسومات المؤقتة والترجمة الاستباقية عند امتلاء الذاكرة الرسومية. قد يزداد حمل المعالج.",
   "Lazy Pipeline Compilation": "تجميع مسارات الرسم عند الحاجة",
   "Leave blank to use bundled shader-replace/": "اتركه فارغًا لاستخدام المجلد المرفق shader-replace/",
   "Leave blank to use the built-in file.": "اتركه فارغًا لاستخدام الملف المدمج.",

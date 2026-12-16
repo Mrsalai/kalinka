@@ -99,8 +99,17 @@ fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>)
 
 fn current_arena_limit() -> usize {
     let tight = crate::cardmem::tight_budget();
-    let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
-    arena_limit_for(tight, figures)
+    arena_limit(tight, crate::cardmem::figures())
+}
+
+fn arena_limit(tight: bool, card: Option<crate::cardmem::Figures>) -> usize {
+    let figures = card.map(|f| (f, crate::cardmem::compaction_threshold(f)));
+    let limit = arena_limit_for(tight, figures);
+    card.map_or(limit, |f| crate::vram8::tier(f.used, f.budget).limit(limit))
+}
+
+fn skip_reserve(f: crate::cardmem::Figures) -> bool {
+    f.over_budget() || crate::vram8::tier(f.used, f.budget) == crate::vram8::Tier::NoWarmReserve
 }
 
 fn output_buffer(
@@ -191,9 +200,8 @@ fn output_buffer_in<T: Clone>(
 /// when VRAM is over budget). Called periodically off the hot streaming path.
 pub(crate) fn trim_idle() {
     let figures = crate::cardmem::figures();
-    let over_budget = figures.is_some_and(|f| f.over_budget());
-    let limit = current_arena_limit();
-    let keep = if over_budget { 0 } else { 1 };
+    let limit = arena_limit(crate::cardmem::tight_budget(), figures);
+    let keep = if figures.is_some_and(skip_reserve) { 0 } else { 1 };
     let dropped = trim_idle_in(&SCRATCH, crate::host::now_ms(), limit, keep, SCRATCH_IDLE_MS);
     drop(dropped);
 }
@@ -295,7 +303,9 @@ fn make_scratch(size: u64) -> Option<ID3D12Resource> {
 /// Call after gameplay host initialization. A full-size reservation cannot
 /// consume space in an active arena. Dropping it leaves the whole arena idle.
 pub(crate) fn prewarm() {
-    if !enabled() || crate::cardmem::figures().is_some_and(|f| f.over_budget()) || pass().is_none() {
+    if !enabled() || crate::cardmem::figures().is_some_and(|f| {
+        f.over_budget() || crate::vram8::tier(f.used, f.budget) >= crate::vram8::Tier::NoPrewarm
+    }) || pass().is_none() {
         return;
     }
     drop(output_buffer_in(&SCRATCH, SCRATCH_BYTES, crate::frame::current(), 1, make_scratch));

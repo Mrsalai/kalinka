@@ -689,6 +689,8 @@ export default {
   "Launcher": "ランチャー",
   "Launcher Language": "ランチャーの言語",
   "Launcher navigation": "ランチャーのナビゲーション",
+  "8 GB VRAM mode (experimental)": "8 GB VRAM モード（試験的）",
+  "Limits temporary GPU buffers and speculative compilation as VRAM fills. CPU load may increase.": "VRAM の空き容量が減ると一時 GPU バッファーと投機的コンパイルを制限します。CPU 負荷が上がる場合があります。",
   "Lazy Pipeline Compilation": "パイプラインの遅延コンパイル",
   "Leave blank to use bundled shader-replace/": "空欄の場合は同梱の shader-replace/ を使います",
   "Leave blank to use the built-in file.": "空欄の場合は内蔵のファイルを使います。",
