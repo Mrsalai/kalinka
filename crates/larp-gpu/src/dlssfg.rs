@@ -75,7 +75,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -1545,11 +1545,15 @@ fn switch(
                 give_up(generator, format_args!("no fence"));
                 return 0;
             };
-            *presenting = Some(made);
-            static PACER: Once = Once::new();
-            PACER.call_once(|| {
-                let _ = std::thread::Builder::new().name("larp-frame-pacer".into()).spawn(pacer);
+            static PACER: OnceLock<std::io::Result<()>> = OnceLock::new();
+            let started = PACER.get_or_init(|| {
+                std::thread::Builder::new().name("larp-frame-pacer".into()).spawn(pacer).map(drop)
             });
+            if let Err(error) = started {
+                give_up(generator, format_args!("could not start the frame pacer: {error}"));
+                return 0;
+            }
+            *presenting = Some(made);
         }
     }
     GENERATED_EACH.store(wanted, Relaxed);
