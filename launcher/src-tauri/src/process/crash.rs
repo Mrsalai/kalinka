@@ -414,6 +414,18 @@ mod tests {
     }
 
     #[test]
+    fn image_format_requires_the_terminal_windows_code() {
+        let line = r"Error: LoadLibraryExW(C:\cache\larp-image-123.dll) failed: Formato incorrecto (os error 193)";
+        let note = " (image has no relocations; its preferred base may be taken)";
+        assert_eq!(card(1, &[line], None).id, "image-format");
+        assert_eq!(card(1, &[&format!("{line}{note}")], None).id, "image-format");
+        assert_eq!(card(1, &[line, "Error: different"], None).id, "unknown");
+        assert_eq!(card(1, &[&line.replace("193", "1930")], None).id, "load-image");
+        let path = r"Error: LoadLibraryExW(C:\(os error 193)\larp-image-a.dll) failed: (os error 998)";
+        assert_eq!(card(1, &[path], None).id, "load-image");
+    }
+
+    #[test]
     fn earlier_children_never_supply_the_primary_fault() {
         let earlier = format!(
             "unix time 16, process 42\n{DRIVER_AV}\n  #0  nvwgf2umx.dll+0x460be7\n\
@@ -431,18 +443,6 @@ mod tests {
         // On stderr a later fault replaces an earlier one of the same child.
         let crash = card(FAST_FAIL, &[DRIVER_AV, "larp: unhandled exception 0xc0000409 at vodka.exe+0x10"], None);
         assert_eq!((crash.exception_code, crash.faulting_module.as_deref()), (None, Some("vodka.exe")));
-    }
-
-    #[test]
-    fn image_format_requires_the_terminal_windows_code() {
-        let line = r"Error: LoadLibraryExW(C:\cache\larp-image-123.dll) failed: Formato incorrecto (os error 193)";
-        let note = " (image has no relocations; its preferred base may be taken)";
-        assert_eq!(card(1, &[line], None).id, "image-format");
-        assert_eq!(card(1, &[&format!("{line}{note}")], None).id, "image-format");
-        assert_eq!(card(1, &[line, "Error: different"], None).id, "unknown");
-        assert_eq!(card(1, &[&line.replace("193", "1930")], None).id, "load-image");
-        let path = r"Error: LoadLibraryExW(C:\(os error 193)\larp-image-a.dll) failed: (os error 998)";
-        assert_eq!(card(1, &[path], None).id, "load-image");
     }
 
     #[test]
