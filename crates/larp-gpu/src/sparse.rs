@@ -22,7 +22,7 @@
 //! the call, so that a want of heap memory is known where the work can still be refused. The
 //! span's drop counts the users down. A chunk is unmapped (no memory), taken (its piece, the
 //! mapping not yet on a queue) or mapped. A taken chunk whose users go to none gives its piece
-//! back at once: nothing on a queue maps it. A mapped chunk with no user for [`IDLE_US`] is
+//! back at once: nothing on a queue maps it. A mapped chunk past its idle deadline is
 //! unmapped: a structure freed and another built in its place a frame later costs no queue
 //! operation.
 //!
@@ -157,6 +157,65 @@ struct Entry {
     dead: bool,
 }
 
+// A short geometry grace period must not be blocked by a positional or
+// structure chunk still inside its normal two-second reuse window.
+const HOT_GEOMETRY_US: u64 = 250_000;
+type IdleChunk = (u64, u64, u32);
+
+#[derive(Default)]
+struct Idle {
+    normal: VecDeque<IdleChunk>,
+    geometry: VecDeque<IdleChunk>,
+}
+
+impl Idle {
+    const fn new() -> Self {
+        Self { normal: VecDeque::new(), geometry: VecDeque::new() }
+    }
+
+    fn push(&mut self, item: IdleChunk, geometry: bool, pressure: u32) {
+        if geometry && pressure >= crate::cardmem::MOST_PRESSURE {
+            self.geometry.push_back(item);
+        } else {
+            self.normal.push_back(item);
+        }
+    }
+
+    fn deadlines(&self) -> (u64, u64) {
+        let due = |q: &VecDeque<IdleChunk>, delay| q.front().map_or(u64::MAX, |v| v.0.saturating_add(delay));
+        (due(&self.normal, IDLE_US), due(&self.geometry, HOT_GEOMETRY_US))
+    }
+
+    fn next(&self) -> u64 {
+        let (normal, geometry) = self.deadlines();
+        normal.min(geometry)
+    }
+
+    fn pop_due(&mut self, now: u64) -> Option<IdleChunk> {
+        let (normal, geometry) = self.deadlines();
+        if now < normal.min(geometry) {
+            return None;
+        }
+        if geometry < normal { self.geometry.pop_front() } else { self.normal.pop_front() }
+    }
+}
+
+#[test]
+fn pressured_geometry_can_pass_older_idle_rt_chunks() {
+    let mut idle = Idle::new();
+    idle.push((0, 1, 0), false, 4);
+    idle.push((1, 2, 0), true, 3);
+    idle.push((2, 3, 0), true, 4);
+    assert_eq!(idle.next(), 2 + HOT_GEOMETRY_US);
+    assert_eq!(idle.pop_due(1 + HOT_GEOMETRY_US), None);
+    assert_eq!(idle.pop_due(2 + HOT_GEOMETRY_US), Some((2, 3, 0)));
+    assert_eq!(idle.next(), IDLE_US);
+    assert_eq!(idle.pop_due(IDLE_US), Some((0, 1, 0)));
+    assert_eq!(idle.pop_due(IDLE_US), None);
+    assert_eq!(idle.pop_due(IDLE_US + 1), Some((1, 2, 0)));
+    assert_eq!(idle.next(), u64::MAX);
+}
+
 /// The buffers alive and the work for the next [`send`]: chunks taken (to be mapped), chunks
 /// whose last user went (by that time, oldest first; one used again since is passed over), and
 /// buffers ended with chunks mapped.
@@ -164,7 +223,7 @@ struct Registry {
     buffers: BTreeMap<u64, Entry>,
     next: u64,
     to_map: BTreeSet<(u64, u32)>,
-    idle: VecDeque<(u64, u64, u32)>,
+    idle: Idle,
     dead: Vec<u64>,
 }
 
@@ -172,7 +231,7 @@ struct Registry {
 unsafe impl Send for Registry {}
 
 static SPARSE: Mutex<Registry> =
-    Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new() });
+    Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: Idle::new(), dead: Vec::new() });
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
@@ -424,10 +483,8 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         }
         if k.mapped {
             k.idle_at = Some(now);
-            idle.push_back((now, id, c));
-            if let Some(&(front_at, _, _)) = idle.front() {
-                NEXT_IDLE_US.store(front_at.saturating_add(IDLE_US), Ordering::Release);
-            }
+            idle.push((now, id, c), entry.class == Class::Geometry, crate::cardmem::pressure_level());
+            NEXT_IDLE_US.store(idle.next(), Ordering::Release);
         } else {
             entry.chunks.remove(&c);
             to_map.remove(&(id, c));
@@ -446,8 +503,8 @@ struct Op {
 }
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
-/// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
-/// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
+/// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk past its
+/// idle deadline, and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     let urgent = URGENT.load(Ordering::Acquire);
@@ -493,11 +550,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
-        while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
-                break;
-            }
-            idle.pop_front();
+        while let Some((at, id, c)) = idle.pop_due(now) {
             let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
             if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
                 continue;
@@ -527,10 +580,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             ended.push(e.resource);
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
-        NEXT_IDLE_US.store(
-            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US)),
-            Ordering::Release,
-        );
+        NEXT_IDLE_US.store(idle.next(), Ordering::Release);
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
@@ -701,10 +751,10 @@ pub(crate) mod idle_test {
             let r = registry();
             assert!(!URGENT.load(Ordering::Acquire));
             assert!(r.to_map.is_empty() && r.dead.is_empty());
-            assert_eq!(r.idle.len(), 1);
-            let (at, id, chunk) = r.idle[0];
+            assert_eq!(r.idle.normal.len() + r.idle.geometry.len(), 1);
+            let (at, id, chunk) = *r.idle.normal.front().or(r.idle.geometry.front()).unwrap();
             assert_eq!((id, chunk), (buffer.id, 0));
-            assert_eq!(deadline, at + IDLE_US);
+            assert_eq!(deadline, at + if r.idle.geometry.is_empty() { IDLE_US } else { HOT_GEOMETRY_US });
         }
         // Inject only the next non-urgent send's clock sample on this thread.
         NOW.set(Some(deadline));
@@ -712,7 +762,7 @@ pub(crate) mod idle_test {
         assert_eq!(NOW.take(), None, "missed the idle-only path");
         let r = registry();
         let entry = &r.buffers[&buffer.id];
-        assert!(!entry.dead && r.idle.is_empty());
+        assert!(!entry.dead && r.idle.next() == u64::MAX);
         assert_eq!(entry.chunks.len(), 1);
         assert!(entry.chunks[&1].mapped && entry.chunks[&1].users == 1);
     }
