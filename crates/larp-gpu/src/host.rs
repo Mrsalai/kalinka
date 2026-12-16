@@ -11358,6 +11358,10 @@ impl Host {
         self.run_own(list, fence, value)
     }
 
+    pub(crate) fn graphics_queue(&self) -> &ID3D12CommandQueue {
+        &self.queues[crate::queues::GRAPHICS]
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. The caller keeps the list and does not reset it before the
@@ -16361,6 +16365,9 @@ impl Host {
             invalidate_target_views();
             crate::dlssfg::before_resize();
             crate::framewarp::before_resize();
+            if let Some(show) = crate::showqueue::get() {
+                show.wait();
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -16538,6 +16545,10 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
+            let show = crate::showqueue::get();
+            if let Some(show) = show {
+                show.before_copy(self);
+            }
             let flown = match slot {
                 Some(i) => {
                     let flown = self.execute_own(copy);
@@ -16549,6 +16560,9 @@ impl Host {
                     0
                 }
             };
+            if let Some(show) = show {
+                show.after_copy(self);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -16568,7 +16582,7 @@ impl Host {
                 }
                 let (sync_interval, flags) = present_params();
                 let present_t0 = std::time::Instant::now();
-                presented(p.swap_chain.Present(sync_interval, flags));
+                presented(crate::showqueue::present(&p.swap_chain, sync_interval, flags));
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {
                     crate::xefg::after_present();
@@ -16670,9 +16684,14 @@ impl Host {
             {
                 intel
             } else {
-                factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?
+                let own = crate::showqueue::for_swap_chain(&self.device);
+                let made = factory
+                    .CreateSwapChainForHwnd(own.unwrap_or(&self.queues[crate::queues::GRAPHICS]), hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?;
+                if own.is_some() {
+                    crate::showqueue::taken();
+                }
+                made
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
@@ -19392,6 +19411,9 @@ mod lazy_touch_and_submit_tests {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+#[cfg(test)]
+pub(crate) mod pacing_bench;
 
 #[cfg(test)]
 mod in_air_seqlock_tests {

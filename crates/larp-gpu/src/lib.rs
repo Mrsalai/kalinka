@@ -50,6 +50,10 @@ mod bufobj;
 pub mod slotfree;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
 mod shows;
+/// The queue the swap chain is on, apart from the title's.
+mod showqueue;
+/// When frame generation's pictures go to the screen.
+mod pace;
 /// Diagnostics: the slots a material's texture-index table names, by what each names.
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
