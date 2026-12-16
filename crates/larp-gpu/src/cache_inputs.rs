@@ -95,6 +95,7 @@ fn glass_policy_is_all_or_nothing_and_unrelated_edits_stay_visible() {
 // above, leaving the full encoding, translation and key code in the stream.
 fn cache_input(source: &str) -> Vec<u8> {
     let text = String::from_utf8(normalized(source)).expect("normalized Rust source");
+    let text = storage_input(text);
     text.replacen(
         "fn normalize_lf(source: &str) -> Vec<u8> {",
         "fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {",
@@ -197,4 +198,39 @@ mod release_cache_tests {
         drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+// Only the three blocks moved by #2102 need their historical bytes.
+// Keep hashing the live code around them. In particular a change to
+// cache_key(), the format or encode/decode must never reuse the old key.
+fn storage_input(text: String) -> String {
+    const STORE: &str = r#"include!("shader_cache_store.rs");"#;
+    const TESTS: &str = r#"include!("shader_cache_tests.rs");"#;
+    const FORMAT: &str = "const MAGIC:";
+    if !text.contains(STORE) || !text.contains(TESTS) || !text.contains(FORMAT) {
+        return text;
+    }
+    let old = |source| String::from_utf8(normalized(source)).expect("v0.7.3 Rust source");
+    let state = old(include_str!("v073/state.txt"));
+    let io = old(include_str!("v073/io.txt"));
+    let tests = old(include_str!("v073/tests.txt"));
+    text.replacen(STORE, &state, 1)
+        .replacen(FORMAT, &format!("{io} {FORMAT}"), 1)
+        .replacen(TESTS, &tests, 1)
+}
+
+#[test]
+fn storage_split_keeps_surrounding_code_in_the_key() {
+    let source = r#"include!("shader_cache_store.rs"); fn key() { host(); } const MAGIC: u32 = 1; #[cfg(test)] include!("shader_cache_tests.rs");"#;
+    let before = cache_input(source);
+    assert_eq!(
+        before,
+        cache_input(&source.replace("fn key", "/* note */ fn    key"))
+    );
+    assert_ne!(before, cache_input(&source.replace("host()", "other()")));
+    assert_ne!(before, cache_input(&source.replace("u32 = 1", "u32 = 2")));
+    assert_ne!(
+        before,
+        cache_input(&source.replace("shader_cache_store", "other_store"))
+    );
 }
