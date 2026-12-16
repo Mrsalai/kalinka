@@ -764,7 +764,7 @@ impl Alerts {
     pub fn banner(&self, mode: Mode, diagnosis: &Diagnosis) -> Option<Panel> {
         match (self.shown, mode) {
             (Some(kind), _) => self.tracks[kind as usize].cause.map(alert_panel),
-            (None, Mode::Always) if !self.bar_hidden => Some(bar_panel(diagnosis)),
+            (None, Mode::Always) if !self.bar_hidden => Some(bar_panel(diagnosis, super::russian())),
             _ => None,
         }
     }
@@ -909,10 +909,10 @@ pub(super) fn alert_panel(cause: Cause) -> Panel {
     Panel { columns: ALERT_COLUMNS, rows }
 }
 
-fn bar_panel(diagnosis: &Diagnosis) -> Panel {
+fn bar_panel(diagnosis: &Diagnosis, ru: bool) -> Panel {
     let spans = vec![
-        Span { column: 0, text: if super::russian() { "Лимит:" } else { "Limiter:" }.into(), tone: Tone::Dim },
-        Span { column: BAR_VALUE_AT, text: if super::russian() { russian_summary(*diagnosis) } else { diagnosis.summary() }, tone: diagnosis.tone() },
+        Span { column: 0, text: if ru { "Лимит:" } else { "Limiter:" }.into(), tone: Tone::Dim },
+        Span { column: BAR_VALUE_AT, text: if ru { russian_summary(*diagnosis) } else { diagnosis.summary() }, tone: diagnosis.tone() },
     ];
     Panel { columns: BAR_COLUMNS, rows: vec![Row { band: Band::Plain, spans }] }
 }
@@ -1619,6 +1619,18 @@ mod tests {
         assert!(shown.iter().all(Option::is_none));
         assert!(!alerts.hotkey(Mode::Auto));
         assert!(!alerts.hotkey(Mode::Off));
+    }
+
+    #[test]
+    fn russian_limiter_bar_has_localized_label_and_summary() {
+        let d = Diagnosis::CompilingShaders { left: 42 };
+        let panel = bar_panel(&d, true);
+        let spans = &panel.rows[0].spans;
+        assert_eq!(spans[0].text, "Лимит:");
+        assert_eq!(spans[1].text, "Компиляция шейдеров. Осталось: 42");
+        assert!(spans[0].text.chars().count() < usize::from(spans[1].column));
+        assert!(usize::from(spans[1].column) + spans[1].text.chars().count() <= usize::from(panel.columns));
+        assert_eq!(bar_panel(&d, false).rows[0].spans[0].text, "Limiter:");
     }
 
     #[test]

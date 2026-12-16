@@ -560,6 +560,10 @@ fn translate(s: &str) -> &str {
         "1-button LS + RS press simultaneously." => "Одновременное нажатие LS и RS одной клавишей.",
         "Pause / Menu (Start)" => "Пауза / меню (Start)",
         "Open pause menu." => "Открыть меню паузы.",
+        "View (Controller)" => "View (геймпад)",
+        "Sends the View button using the active controller layout. For Quick Navigation, hold D-Pad Down and press Space to cycle cameras. Press F7 for first-person view." => {
+            "Кнопка View в текущей раскладке. Для быстрой навигации удерживайте крестовину вниз. Пробел меняет камеру. F7 - вид от первого лица."
+        }
         "Map / View" => "Карта / View",
         "Sends the View button to open the map. For Quick Navigation, hold D-Pad Down and press Space to cycle cameras. Press F7 for first-person view." => {
             "View открывает карту. Удерживайте крестовину вниз для навигации и нажимайте пробел для смены камеры. F7 - вид от первого лица."
@@ -831,6 +835,15 @@ mod tests {
             assert!(translate(mode).starts_with("Сейчас:"));
         }
         assert!(translate("First-person FOV").chars().count() + 2 < 21);
+    }
+
+    #[test]
+    fn view_binding_supports_both_label_versions() {
+        assert_eq!(translate("Map / View"), "Карта / View");
+        assert_eq!(translate("View (Controller)"), "View (геймпад)");
+        let about = "Sends the View button using the active controller layout. For Quick Navigation, hold D-Pad Down and press Space to cycle cameras. Press F7 for first-person view.";
+        assert!(translate(about).starts_with("Кнопка View"));
+        assert!(super::super::wrap(translate(about), 74).len() <= 2);
     }
 
     #[test]
