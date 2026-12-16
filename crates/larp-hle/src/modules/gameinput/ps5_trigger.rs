@@ -280,8 +280,7 @@ pub(super) struct Options {
     pub aim: u8,
     /// A vehicle's brake (L2): 0 off, 1 light, 2 medium, 3 firm.
     pub brake: u8,
-    /// A vehicle's throttle (R2): 0 off, 1 a gentle stop at its very end, 2
-    /// the lightest resistance all the way.
+    /// A vehicle's throttle (R2): 0 off, 1 the lightest resistance all the way.
     pub throttle: u8,
     /// A vehicle's brake buzzes gently once pressed to its end.
     pub brake_buzz: bool,
@@ -301,7 +300,7 @@ impl Default for Options {
             bursts: 2,
             aim: 2,
             brake: 2,
-            throttle: 2,
+            throttle: 1,
             brake_buzz: true,
             throw_click: true,
             wheel_free: true,
@@ -310,13 +309,9 @@ impl Default for Options {
     }
 }
 
-/// [`Options::throttle`]: free, then the lightest resistance the pad has in
-/// its last zones, with no notch.
-pub(super) const THROTTLE: Trigger = Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 0, 0, 1, 1]);
-
-/// [`Options::throttle`] all the way: the lightest resistance the pad has,
-/// even from the start (no step).
-pub(super) const THROTTLE_LIGHT: Trigger = Trigger::Feedback {
+/// [`Options::throttle`]: the lightest resistance the pad has, even from the
+/// start (no step).
+pub(super) const THROTTLE: Trigger = Trigger::Feedback {
     position: 0,
     strength: 1,
 };
@@ -325,8 +320,7 @@ pub(super) const THROTTLE_LIGHT: Trigger = Trigger::Feedback {
 pub(super) fn throttle(options: Options) -> Option<Trigger> {
     match options.throttle {
         0 => None,
-        1 => Some(THROTTLE),
-        _ => Some(THROTTLE_LIGHT),
+        _ => Some(THROTTLE),
     }
 }
 
@@ -713,14 +707,13 @@ mod tests {
         assert!(is_vehicle_brake(Trigger::MultiFeedback([0, 0, 0, 0, 0, 2, 3, 3, 2, 2])));
         assert!(!is_vehicle_brake(aim) && !is_vehicle_brake(Trigger::Off));
         assert!(is_throttle_notch(notch) && !is_throttle_notch(aim));
-        // The throttle: light all the way; or free; or with a gentle stop at its very end.
-        assert_eq!(enhance_on(notch, false, 0, o), THROTTLE_LIGHT);
+        // The throttle: light all the way; or free.
+        assert_eq!(enhance_on(notch, false, 0, o), THROTTLE);
         assert_eq!(enhance_on(notch, false, 0, Options { throttle: 0, ..o }), Trigger::Off);
-        assert_eq!(enhance_on(notch, false, 0, Options { throttle: 1, ..o }), THROTTLE);
         assert_eq!(Style::parse(Some("off")), Style::Off);
         let pedal = encode(THROTTLE);
         assert_eq!(pedal[0], 0x21);
-        assert_eq!(u16::from_le_bytes([pedal[1], pedal[2]]), 0b11_0000_0000);
+        assert_eq!(u16::from_le_bytes([pedal[1], pedal[2]]), 0b11_1111_1111);
         // The brake: firmer when the title asks for more, and as the option asks.
         let end_of = |t| match t {
             Trigger::Slope { end_strength, .. } => end_strength,
