@@ -141,11 +141,20 @@ fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verd
         Verdict::FlatLod
     } else if filter & 0x40 == 0 && filter & 0x14 == 0 {
         Verdict::Point
+    } else if desc.MipLODBias.is_nan() {
+        // A NaN bias would reach CreateSampler as-is; normalise it so the
+        // verdict matches what the sampler actually gets.
+        desc.MipLODBias = 0.0;
+        if offset == 0.0 {
+            Verdict::Same
+        } else {
+            desc.MipLODBias = offset.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+            Verdict::Changed
+        }
     } else if offset == 0.0 {
         Verdict::Same
     } else {
-        let bias = if desc.MipLODBias.is_nan() { 0.0 } else { desc.MipLODBias };
-        let new = (bias + offset).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+        let new = (desc.MipLODBias + offset).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
         if new == desc.MipLODBias {
             Verdict::Same
         } else {
@@ -307,6 +316,17 @@ mod tests {
         // A bias already at the end the offset pushes towards stays.
         let at_min = desc(|w| w[11] = (-16.0f32).to_bits());
         assert_eq!(apply(at_min, -1.0).1, Verdict::Same);
+    }
+
+    #[test]
+    fn a_nan_bias_is_normalised_so_the_verdict_matches_the_sampler() {
+        let nan = desc(|w| w[11] = f32::NAN.to_bits());
+        let (d, v) = apply(nan, -2.0);
+        assert_eq!(v, Verdict::Changed);
+        assert_eq!(d.MipLODBias, -2.0);
+        let (d, v) = apply(nan, 0.0);
+        assert_eq!(v, Verdict::Same);
+        assert_eq!(d.MipLODBias, 0.0);
     }
 
     #[test]
