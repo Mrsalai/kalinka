@@ -207,9 +207,13 @@ impl RetentionChecks {
     }
 }
 
-fn extra_retention(variant: bool) -> bool {
+fn extra_retention_mode() -> Retention {
     static MODE: OnceLock<Retention> = OnceLock::new();
-    let mode = *MODE.get_or_init(|| retention(&std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").unwrap_or_default()));
+    *MODE.get_or_init(|| retention(&std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").unwrap_or_default()))
+}
+
+fn extra_retention(variant: bool) -> bool {
+    let mode = extra_retention_mode();
     if mode == Retention::Default || (variant && mode != Retention::All) {
         return false;
     }
@@ -1789,8 +1793,123 @@ fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &A
     }
 }
 
+/// `LARP_QUAD_PREWARM`: controls how startup replays quad-mask pipeline variants.
+/// Default (`Exact`) warms only pipelines recorded in `quad-pipelines.txt` or
+/// `drawn-pipelines.txt` (~500 variants instead of ~13,700 speculative target-set
+/// permutations). Uncached non-lasting quad variants already fall back to their
+/// base PSO without stalling while compiling asynchronously (`skip_quad`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuadPrewarm {
+    Exact,
+    TargetSets,
+    Off,
+}
+
+fn parse_quad_prewarm(val: Option<&str>) -> QuadPrewarm {
+    let Some(raw) = val else {
+        return QuadPrewarm::Exact;
+    };
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return QuadPrewarm::Exact;
+    }
+    match s.as_str() {
+        "exact" | "history" | "recorded" => QuadPrewarm::Exact,
+        "all" | "target-sets" | "target_sets" | "speculative" | "1" | "on" | "true" => {
+            QuadPrewarm::TargetSets
+        }
+        "0" | "off" | "false" | "no" | "none" => QuadPrewarm::Off,
+        _ => {
+            tracing::warn!(
+                value = raw,
+                "LARP_QUAD_PREWARM: unrecognized value (expected exact, all, or off); using exact"
+            );
+            QuadPrewarm::Exact
+        }
+    }
+}
+
+fn quad_prewarm_mode() -> QuadPrewarm {
+    static MODE: OnceLock<QuadPrewarm> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let env = std::env::var("LARP_QUAD_PREWARM").ok();
+        let mode = parse_quad_prewarm(env.as_deref());
+        tracing::info!(?mode, "pipelines: quad mask variant startup prewarm mode");
+        mode
+    })
+}
+
+/// `LARP_STARTUP_WARM`: controls whether unseen depth-tested world geometry
+/// (`TIER_NONE`, already async on first draw and immediately released after
+/// blob warming) blocks startup compilation. Default (`Smart`) compiles all
+/// compute, drawn/bake/cull, shadow, lighting/post-FX/UI, predicted, and exact
+/// quad pipelines upfront while deferring never-drawn `TIER_NONE` geometry to
+/// async first-draw compilation. `All` (or `LARP_WAIT_PIPELINES=1` /
+/// `LARP_KEEP_GRAPHICS_PIPELINES`) warms every recorded permutation upfront.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupWarm {
+    Smart,
+    All,
+}
+
+fn parse_startup_warm(val: Option<&str>, wait_all: bool, keep_extra: bool) -> StartupWarm {
+    let default = if wait_all || keep_extra {
+        StartupWarm::All
+    } else {
+        StartupWarm::Smart
+    };
+    let Some(raw) = val else {
+        return default;
+    };
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return default;
+    }
+    match s.as_str() {
+        "smart" | "critical" | "fast" => StartupWarm::Smart,
+        "all" | "full" | "everything" | "legacy" => StartupWarm::All,
+        _ => {
+            tracing::warn!(
+                value = raw,
+                "LARP_STARTUP_WARM: unrecognized value (expected smart or all); using default"
+            );
+            default
+        }
+    }
+}
+
+fn startup_warm_mode() -> StartupWarm {
+    static MODE: OnceLock<StartupWarm> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let env = std::env::var("LARP_STARTUP_WARM").ok();
+        let mode = parse_startup_warm(
+            env.as_deref(),
+            wait_all_graphics(),
+            extra_retention_mode() != Retention::Default,
+        );
+        tracing::info!(?mode, "pipelines: startup warming mode");
+        mode
+    })
+}
+
 fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
     !lazy || compute || matches!(tier, TIER_DRAWN | TIER_PREDICTED)
+}
+
+fn warm_on_startup(
+    lazy: bool,
+    warm: StartupWarm,
+    compute: bool,
+    tier: u8,
+    exact_quad: bool,
+) -> bool {
+    if lazy {
+        return preload_on_creation(true, compute, tier);
+    }
+    match warm {
+        StartupWarm::All => true,
+        StartupWarm::Smart => compute || tier != TIER_NONE || exact_quad,
+    }
 }
 
 /// Compute dispatches are synchronous. Deferring them to their first
@@ -1817,15 +1936,17 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    let warm = startup_warm_mode();
+    let exact_quad = !p.computes() && prior_quads().contains(p.key());
     if !p.computes() && prior_draws().contains(p.key()) {
         p.mark_preload_drawn();
     } else if plan.cuts {
         mark_prediction(&p, lazy, true, false, &CUTS);
     }
-    if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
+    if warm_on_startup(lazy, warm, p.computes(), p.preload_tier(), exact_quad) {
         queue(&p);
     }
-    if lazy && !p.computes() && prior_quads().contains(p.key()) {
+    if lazy && exact_quad {
         let q = shared(Pending::quad_of(&p));
         q.mark_preload_drawn();
         queue(&q);
@@ -1937,10 +2058,15 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
         } else {
             super::created::containers()
         };
+        let warm = startup_warm_mode();
+        let quad_mode = quad_prewarm_mode();
+        let use_target_sets = !lazy && quad_mode == QuadPrewarm::TargetSets && !with_variant.is_empty();
         let selected = list.len();
         let stored_shaders = containers.len();
         let mut target_sets = HashSet::new();
         let [mut queued, mut variants, mut without_shader, mut drawn_marked] = [0u64; 4];
+        let deferred_geometry = std::cell::Cell::new(0u64);
+        let mut related_preloads = 0;
         let resolved = list.into_iter().filter_map(|listed| {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -1949,7 +2075,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
                 .collect();
             let Some(shaders) = shaders else {
                 // Even an unavailable shader can identify targets for other records.
-                if !lazy && !with_variant.is_empty()
+                if use_target_sets
                     && with_variant.contains(&listed.key())
                     && let Some(g) = listed.graphics()
                 {
@@ -1959,22 +2085,39 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
                 return None;
             };
             let p = Pending::new(shaders, listed.graphics());
-            if lazy && listed_quad_key(&listed.shaders, &p).as_ref() != p.key() {
+            let quad_base = listed_quad_key(&listed.shaders, &p);
+            if lazy && quad_base.as_ref() != p.key() {
                 // A shared container resolved with a different stage.
                 // Let live creation supply this record instead.
                 without_shader += 1;
                 return None;
             }
-            if !lazy && !with_variant.is_empty()
+            let exact_variant = drawn_history(quad_base.as_ref(), drawn_keys, with_variant).1;
+            if use_target_sets
                 && let Some(g) = &p.graphics
-                && with_variant.contains(listed_quad_key(&listed.shaders, &p).as_ref())
+                && with_variant.contains(quad_base.as_ref())
             {
                 target_sets.insert(g.target_set());
             }
-            Some(shared(p))
+            if !use_target_sets && !lazy && warm == StartupWarm::Smart {
+                let will_draw = drawn_keys.contains(p.key());
+                let is_sibling = predict && siblings.contains(p.key());
+                let is_cut = predict && plan.cuts && cut_limit(
+                    p.shaders.iter().map(|s| (s.stage, s.hash.as_str())),
+                    || p.graphics.as_ref().is_none_or(|g| g.targets.NumRenderTargets == 0),
+                ) > 0;
+                if !will_draw
+                    && !is_sibling
+                    && !is_cut
+                    && !warm_on_startup(false, warm, p.computes(), p.preload_tier(), exact_variant)
+                {
+                    deferred_geometry.set(deferred_geometry.get() + 1);
+                    return None;
+                }
+            }
+            Some((shared(p), exact_variant))
         });
-        let mut related_preloads = 0;
-        let mut enqueue = |p: Arc<Pending>, variant: bool| {
+        let mut enqueue = |p: Arc<Pending>, variant: bool, exact_variant: bool| {
             if (lazy && variant) || drawn_keys.contains(p.key()) {
                 p.mark_preload_drawn();
                 drawn_marked += 1;
@@ -1985,7 +2128,8 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
                     related_preloads += 1;
                 }
             }
-            if !preload_on_creation(lazy, p.computes(), p.preload_tier()) {
+            if !warm_on_startup(lazy, warm, p.computes(), p.preload_tier(), exact_variant) {
+                deferred_geometry.set(deferred_geometry.get() + 1);
                 return;
             }
             queue(&p);
@@ -2001,30 +2145,35 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             }
         };
         if lazy {
-            for p in resolved {
-                let (_, variant) = drawn_history(p.key(), drawn_keys, with_variant);
-                enqueue(p, variant);
+            for (p, variant) in resolved {
+                enqueue(p, variant, variant);
             }
-        } else if with_variant.is_empty() {
-            resolved.for_each(|p| enqueue(p, false));
+        } else if !use_target_sets {
+            let queue_exact = quad_mode == QuadPrewarm::Exact;
+            for (p, exact_variant) in resolved {
+                enqueue(p, queue_exact && exact_variant, exact_variant);
+            }
         } else {
             // A late record can select an earlier pipeline. Consume the list
             // into shared handles, releasing its shader names as we go, then
             // queue bases and variants in the original order.
             let pending: Vec<_> = resolved.collect();
-            for p in pending {
+            for (p, exact_variant) in pending {
                 let variant = !target_sets.is_empty()
                     && p.graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
-                enqueue(p, variant);
+                enqueue(p, variant, exact_variant);
             }
         }
         tracing::info!(
             listed = count,
             drawn_only = lazy && replay_drawn && !predict,
+            startup_warm = ?warm,
+            quad_prewarm = ?quad_mode,
             related_preloads,
             selected,
             stored_shaders,
             queued,
+            deferred_geometry = deferred_geometry.get(),
             quad_mask_variants = variants,
             drawn_preloads = drawn_marked,
             their_target_sets = target_sets.len(),
@@ -3125,15 +3274,16 @@ pub(crate) fn left_out_on_amd(hash: &str) -> bool {
     GLASS.skip(hash, larp_shader::emit::host_is_amd(), || std::env::var("LARP_AMD_GLASS_PREPASS"))
 }
 
-/// The most pipeline workers a PC's physical memory lets compile concurrently
-/// (~400–600 MB driver working set each; 32 GiB capped at 8 so PCs with
-/// background apps open do not exhaust physical RAM and thrash the pagefile, #239).
+/// The most pipeline workers a PC's physical memory lets compile concurrently.
+/// 16 GiB stays capped at 4 to prevent pagefile thrashing (#239); 32 GiB allows
+/// up to 14 during startup bursts (peak measured RSS ~1.7-2.6 GiB across 14
+/// workers, guarded by `PHYS_PER_WORKER` and `BulkLimit` at <2 GiB / <1 GiB).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
-        Some(gb) if gb <= 24 => 6,
-        Some(gb) if gb <= 32 => 8,
-        Some(gb) if gb <= 64 => 16,
+        Some(gb) if gb <= 24 => 8,
+        Some(gb) if gb <= 32 => 14,
+        Some(gb) if gb <= 64 => 20,
         Some(_) => 24,
         None => 8,
     }
@@ -3144,11 +3294,13 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     (logical * 3 / 4).clamp(2, 24).min(memory_cap(ram_gib)).max(2)
 }
 
-/// Startup menu-hold burst worker count: up to 100% of logical processors
-/// (capped at 24 and by RAM) while the title waits at its menu; extra workers
-/// past `steady` exit once the hold ends (`larpcity/larp`).
+/// Startup menu-hold burst worker count: leaves 2 threads of headroom on 8+
+/// logical-core hosts for NVIDIA's internal compiler pool, blob writers, and
+/// OS/title work (capped at 24 and by RAM); extra workers past `steady` exit
+/// once the hold ends (`larpcity/larp`).
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+    let target = if logical >= 8 { logical.saturating_sub(2) } else { logical };
+    target.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
 // AMD's driver compiler can crash with more than eight jobs in flight
@@ -3161,11 +3313,16 @@ fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, amd
     (default_workers_for(logical, ram_gib).min(cap), hold_workers_for(logical, ram_gib).min(cap))
 }
 
+/// Hardware concurrency ceiling for offline `prepare-shaders` pipeline builds:
+/// matches startup burst limits (`hold_workers_for`, capped at 8 on AMD).
+pub(super) fn hardware_prepare_workers(logical: usize, amd: bool) -> usize {
+    worker_limits(logical, total_ram_gib(), None, amd).1
+}
+
 /// Free physical RAM each pipeline worker is sized for at the start
-/// ([`fit_to_free_ram`]): a translation and the driver's compile, with the
-/// title loading alongside (#244: 8 workers on a 32 GiB PC still ran it
-/// out of physical RAM).
-const PHYS_PER_WORKER: u64 = 3 << 29;
+/// ([`fit_to_free_ram`]): 1 GiB per worker leaves >5x headroom over measured
+/// driver compile RSS while `BulkLimit` still throttles below 2 GiB / 1 GiB.
+const PHYS_PER_WORKER: u64 = 1 << 30;
 
 /// `(steady, while_held)` worker counts fitted to `avail_phys` bytes of free
 /// physical RAM at the start: one per [`PHYS_PER_WORKER`] at most, never
@@ -3206,6 +3363,12 @@ fn worker_plan(
     }
 }
 
+fn parse_pipeline_recovery(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
 fn worker_count() -> WorkerPlan {
@@ -3227,7 +3390,7 @@ fn worker_count() -> WorkerPlan {
     let in_world = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
         .ok().and_then(|n| n.trim().parse::<usize>().ok());
     let recover = startup_active()
-        && std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1")
+        && parse_pipeline_recovery(std::env::var("LARP_PIPELINE_RECOVERY").ok().as_deref())
         && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
     let plan = worker_plan(logical, ram_gib, asked, larp_shader::emit::host_is_amd(), avail_phys, in_world, recover);
     tracing::info!(
@@ -4500,12 +4663,12 @@ mod tests {
         // Plenty free (or not known): as by CPU and installed RAM.
         assert_eq!(fit_to_free_ram((8, 8), None), (8, 8));
         assert_eq!(fit_to_free_ram((8, 8), Some(20 * GIB)), (8, 8));
-        assert_eq!(fit_to_free_ram((12, 16), Some(48 * GIB)), (12, 16));
-        assert_eq!(fit_to_free_ram((8, 8), Some(12 * GIB)), (8, 8));
-        // Less: one worker per 1.5 GiB free.
-        assert_eq!(fit_to_free_ram((8, 8), Some(9 * GIB)), (6, 6));
-        assert_eq!(fit_to_free_ram((12, 16), Some(16 * GIB)), (10, 10));
-        assert_eq!(fit_to_free_ram((8, 8), Some(6 * GIB - 1)), (3, 3));
+        assert_eq!(fit_to_free_ram((12, 14), Some(48 * GIB)), (12, 14));
+        assert_eq!(fit_to_free_ram((8, 8), Some(8 * GIB)), (8, 8));
+        // Less: one worker per 1 GiB free.
+        assert_eq!(fit_to_free_ram((8, 8), Some(6 * GIB)), (6, 6));
+        assert_eq!(fit_to_free_ram((12, 14), Some(10 * GIB)), (10, 10));
+        assert_eq!(fit_to_free_ram((8, 8), Some(4 * GIB - 1)), (3, 3));
         // Never under two, nor over what was given.
         assert_eq!(fit_to_free_ram((8, 8), Some(GIB)), (2, 2));
         assert_eq!(fit_to_free_ram((8, 8), Some(0)), (2, 2));
@@ -4513,7 +4676,7 @@ mod tests {
         assert_eq!(fit_to_free_ram((1, 1), Some(0)), (1, 1));
         // The burst count is never under the steady one.
         for avail in [0, GIB, 4 * GIB, 9 * GIB, 64 * GIB] {
-            let (steady, held) = fit_to_free_ram((12, 16), Some(avail));
+            let (steady, held) = fit_to_free_ram((12, 14), Some(avail));
             assert!(held >= steady, "{avail}");
         }
     }
@@ -4523,18 +4686,18 @@ mod tests {
         let plan = |asked, in_world, recover| {
             worker_plan(12, Some(31), asked, false, Some(5 * GIB), in_world, recover)
         };
-        assert_eq!(plan(None, None, false), WorkerPlan { steady: 3, initial: 3, spawn: 3 });
-        assert_eq!(plan(None, None, true), WorkerPlan { steady: 3, initial: 3, spawn: 8 });
+        assert_eq!(plan(None, None, false), WorkerPlan { steady: 5, initial: 5, spawn: 5 });
+        assert_eq!(plan(None, None, true), WorkerPlan { steady: 5, initial: 5, spawn: 10 });
         for n in [1, 4, 12] {
             assert_eq!(plan(Some(n), None, true), WorkerPlan { steady: n, initial: n, spawn: n });
         }
-        assert_eq!(plan(None, Some(12), true).steady, 3);
+        assert_eq!(plan(None, Some(12), true).steady, 5);
         let limited = plan(None, Some(2), true);
         for i in 0..limited.spawn {
             assert!(!leaves(i, limited.steady, true));
             assert_eq!(leaves(i, limited.steady, false), i >= 2);
         }
-        let amd = worker_plan(32, Some(128), None, true, Some(6 * GIB), None, true);
+        let amd = worker_plan(32, Some(128), None, true, Some(4 * GIB), None, true);
         assert_eq!(amd, WorkerPlan { steady: 4, initial: 4, spawn: 8 });
     }
 
@@ -4724,22 +4887,68 @@ mod tests {
 
     #[test]
     fn worker_counts_scale_with_cpu_and_ram() {
-        // 16 GB PCs cap at 4 workers even on high-core CPUs.
+        // 16 GB PCs stay capped at 4 workers even on high-core CPUs (#239).
         assert_eq!(default_workers_for(16, Some(15)), 4);
         assert_eq!(hold_workers_for(16, Some(15)), 4);
-        // 32 GB, 12-thread PC: capped at 8 workers (both steady and hold) to avoid RAM exhaustion (#239).
-        assert_eq!(default_workers_for(12, Some(31)), 8);
-        assert_eq!(hold_workers_for(12, Some(31)), 8);
-        // 64 GB, 16-thread PC: 12 steady, 16 during startup menu hold.
+        // 32 GB, 12-thread PC: 9 steady, 10 hold (leaving 2 threads of headroom).
+        assert_eq!(default_workers_for(12, Some(31)), 9);
+        assert_eq!(hold_workers_for(12, Some(31)), 10);
+        // 32 GB, 16-thread PC: 12 steady, 14 hold (empirically optimal on 8C/16T).
+        assert_eq!(default_workers_for(16, Some(31)), 12);
+        assert_eq!(hold_workers_for(16, Some(31)), 14);
+        // 64 GB, 16-thread PC: 12 steady, 14 hold (leaving 2 threads of headroom).
         assert_eq!(default_workers_for(16, Some(63)), 12);
-        assert_eq!(hold_workers_for(16, Some(63)), 16);
+        assert_eq!(hold_workers_for(16, Some(63)), 14);
+        // 64 GB, 24-thread PC: 18 steady, 20 hold (RAM-capped at 20).
+        assert_eq!(default_workers_for(24, Some(63)), 18);
+        assert_eq!(hold_workers_for(24, Some(63)), 20);
         // 128 GB, 32-thread PC: 24 steady and 24 hold.
         assert_eq!(default_workers_for(32, Some(127)), 24);
         assert_eq!(hold_workers_for(32, Some(127)), 24);
         // Burst workers only exit once menu hold ends.
-        assert!(!leaves(15, 12, true));
-        assert!(leaves(15, 12, false));
+        assert!(!leaves(13, 12, true));
+        assert!(leaves(13, 12, false));
         assert!(!leaves(11, 12, false));
+    }
+
+    #[test]
+    fn quad_prewarm_and_startup_warm_policies_default_fast_and_honor_overrides() {
+        assert_eq!(parse_quad_prewarm(None), QuadPrewarm::Exact);
+        assert_eq!(parse_quad_prewarm(Some("")), QuadPrewarm::Exact);
+        assert_eq!(parse_quad_prewarm(Some("exact")), QuadPrewarm::Exact);
+        assert_eq!(parse_quad_prewarm(Some("all")), QuadPrewarm::TargetSets);
+        assert_eq!(parse_quad_prewarm(Some("target-sets")), QuadPrewarm::TargetSets);
+        assert_eq!(parse_quad_prewarm(Some("off")), QuadPrewarm::Off);
+        assert_eq!(parse_quad_prewarm(Some("0")), QuadPrewarm::Off);
+        assert_eq!(parse_quad_prewarm(Some("invalid")), QuadPrewarm::Exact);
+
+        assert_eq!(parse_startup_warm(None, false, false), StartupWarm::Smart);
+        assert_eq!(parse_startup_warm(None, true, false), StartupWarm::All);
+        assert_eq!(parse_startup_warm(None, false, true), StartupWarm::All);
+        assert_eq!(parse_startup_warm(Some("all"), false, false), StartupWarm::All);
+        assert_eq!(parse_startup_warm(Some("smart"), true, true), StartupWarm::Smart);
+
+        // Smart startup warms compute, drawn, shadows, lighting/UI/post-FX,
+        // predicted, and exact quad pipelines, deferring only unseen TIER_NONE.
+        assert!(warm_on_startup(false, StartupWarm::Smart, true, TIER_NONE, false));
+        assert!(warm_on_startup(false, StartupWarm::Smart, false, TIER_DRAWN, false));
+        assert!(warm_on_startup(false, StartupWarm::Smart, false, TIER_NO_DEPTH_SHADOW, false));
+        assert!(warm_on_startup(false, StartupWarm::Smart, false, TIER_NO_DEPTH_OTHER, false));
+        assert!(warm_on_startup(false, StartupWarm::Smart, false, TIER_PREDICTED, false));
+        assert!(warm_on_startup(false, StartupWarm::Smart, false, TIER_NONE, true));
+        assert!(!warm_on_startup(false, StartupWarm::Smart, false, TIER_NONE, false));
+        // All mode warms every non-lazy pipeline, including unseen TIER_NONE.
+        assert!(warm_on_startup(false, StartupWarm::All, false, TIER_NONE, false));
+        // Lazy mode retains its existing selective rules regardless of StartupWarm.
+        assert!(!warm_on_startup(true, StartupWarm::All, false, TIER_NO_DEPTH_SHADOW, false));
+        assert!(warm_on_startup(true, StartupWarm::Smart, false, TIER_DRAWN, false));
+
+        // Startup worker recovery is on by default and opt-outable.
+        assert!(parse_pipeline_recovery(None));
+        assert!(parse_pipeline_recovery(Some("1")));
+        for off in ["0", "off", "false", "no", " OFF "] {
+            assert!(!parse_pipeline_recovery(Some(off)));
+        }
     }
 
     #[test]

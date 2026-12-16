@@ -464,6 +464,9 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// Offline hardware preparation populates blobs only (including compute),
+    /// passing over entries already on disk without altering live Play semantics.
+    static OFFLINE_BLOB_ONLY: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
     /// The last graphics or mesh pipeline name for the warm manifest
     /// on this thread ([`take_last_name`]).
     static LAST_NAME: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -493,16 +496,41 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     (made, passed)
 }
 
+/// Offline hardware preparation helper: passes over any pipeline (including
+/// compute) whose blob is already queued or on disk, without touching the
+/// live `WARMING` / warm-manifest path.
+pub(super) fn prepare_blob_only<T>(make: impl FnOnce() -> T) -> (T, bool) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            OFFLINE_BLOB_ONLY.set((false, false));
+        }
+    }
+    OFFLINE_BLOB_ONLY.set((true, false));
+    let _reset = Reset;
+    let made = make();
+    let (_, passed) = OFFLINE_BLOB_ONLY.replace((false, false));
+    (made, passed)
+}
+
 /// Whether [`pipeline`] passed over the creation it was last asked for on
-/// this thread ([`unless_on_disk`]): not a failure, and not to be tried
-/// another way.
+/// this thread ([`unless_on_disk`] or [`prepare_blob_only`]): not a failure,
+/// and not to be tried another way.
 pub(crate) fn passed_over() -> bool {
-    WARMING.get().1
+    WARMING.get().1 || OFFLINE_BLOB_ONLY.get().1
 }
 
 /// Record the name once for the manifest and check the cache when warming.
-/// A compute pipeline always needs its host object and never uses the manifest.
+/// A compute pipeline always needs its host object during Play and never uses
+/// the manifest; offline preparation may skip it when its blob is already on disk.
 fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
+    if OFFLINE_BLOB_ONLY.get().0 {
+        if on_disk(name) {
+            OFFLINE_BLOB_ONLY.set((true, true));
+            return true;
+        }
+        return false;
+    }
     if kind == "compute" {
         return false;
     }
@@ -543,6 +571,11 @@ fn read(name: &str) -> Found {
         return Found::Blob(blob.clone());
     }
     let Some(dir) = entries() else { return Found::Absent };
+    if let Some(key) = parse_hex(name)
+        && !disk_index(dir).contains(&key)
+    {
+        return Found::Absent;
+    }
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
     let bytes = std::fs::read(path_of(dir, name));
@@ -957,7 +990,7 @@ static CREATED_DIRS: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn writer_count(logical: usize) -> usize {
-    (logical / 4).clamp(2, 4)
+    (logical / 4).clamp(2, 6)
 }
 
 fn shard(name: &str, count: usize) -> usize {
@@ -1255,18 +1288,28 @@ fn request_save() {
     send(Job::Created);
 }
 
-/// At the end (`end_title`): waits up to 2 s for the
-/// writer's queue to be written, then says the counts.
-pub(crate) fn end() {
+fn end_with(timeout: Duration) {
     let (lock, done) = &FLUSH;
     let held = lock.lock().unwrap_or_else(|e| e.into_inner());
     drop(
-        done.wait_timeout_while(held, Duration::from_secs(2), |_| {
+        done.wait_timeout_while(held, timeout, |_| {
             COUNTS.queue.load(Acquire) > 0
         })
         .unwrap_or_else(|e| e.into_inner()),
     );
     say("the end");
+}
+
+/// At the end (`end_title`): waits up to 2 s for the
+/// writer's queue to be written, then says the counts.
+pub(crate) fn end() {
+    end_with(Duration::from_secs(2));
+}
+
+/// At the end of offline shader preparation: waits up to 30 s so every
+/// compiled blob finishes flushing to disk before the process exits.
+pub(crate) fn flush_all() {
+    end_with(Duration::from_secs(30));
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the
@@ -1397,6 +1440,19 @@ mod tests {
             assert!(!skipped && !passed);
             assert_eq!(take_last_name().as_deref(), (kind != "compute").then_some("name"));
         }
+    }
+
+    #[test]
+    fn offline_blob_only_does_not_alter_live_manifest_or_passed_over_state() {
+        let _ = take_last_name();
+        let ((), passed) = prepare_blob_only(|| {
+            // An unindexed name is not skipped and leaves LAST_NAME untouched.
+            assert!(!pass_over_if_on_disk("compute", "ffffffffffffffffffffffffffffffff"));
+            assert!(!passed_over());
+        });
+        assert!(!passed);
+        assert!(take_last_name().is_none());
+        assert!(!passed_over());
     }
 
     #[test]

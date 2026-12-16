@@ -749,14 +749,26 @@ pub fn shader_for_preparation(
     hash: &str,
     translated: Result<larp_shader::emit::HostShader, String>,
 ) -> Result<larp_shader::emit::HostShader, String> {
+    shader_for_preparation_checked(container, hash, translated).map(|(host, _)| host)
+}
+
+/// Same as [`shader_for_preparation`], also returning whether a replacement
+/// supplied the final code (so offline hardware compute compilation can reuse
+/// the translation directly without double-reading the shader cache).
+pub fn shader_for_preparation_checked(
+    container: &[u8],
+    hash: &str,
+    translated: Result<larp_shader::emit::HostShader, String>,
+) -> Result<(larp_shader::emit::HostShader, bool), String> {
     let (mut host, without) = match translated {
         Ok(host) => (host, false),
         Err(e) => (untranslated(container, hash, None, None).ok_or(e)?.host, true),
     };
-    if let Some(stage) = crate::shader_replace::stage_name(host.stage) {
-        replace(container, hash, stage, &mut host, without)?;
-    }
-    Ok(host)
+    let replaced = match crate::shader_replace::stage_name(host.stage) {
+        Some(stage) => replace(container, hash, stage, &mut host, without)?,
+        None => false,
+    };
+    Ok((host, replaced))
 }
 
 /// For a program that does not translate, what its replacement binds when
@@ -1496,6 +1508,126 @@ fn worker_stack_override_preserves_zero_and_caps_large_requests() {
 /// Before the host device is made (`blobs::prepare_host`).
 pub(crate) fn prepare_host() {
     blobs::prepare_host();
+}
+
+/// Whether offline shader preparation selected the software WARP device.
+pub fn offline_warp() -> bool {
+    crate::shader_cache::offline_warp()
+}
+
+/// Hardware worker ceiling for offline pipeline compilation: matches startup
+/// burst sizing (`make::hardware_prepare_workers`, AMD capped at 8).
+pub fn hardware_prepare_workers(logical: usize, amd: bool) -> usize {
+    make::hardware_prepare_workers(logical, amd)
+}
+
+/// Starts the NVIDIA DXCache working-set trimmer during offline hardware
+/// preparation so large mapped caches do not starve physical RAM.
+pub fn start_driver_cache_trim() {
+    crate::drivercache::start();
+}
+
+/// Precompiles a real compute pipeline using the exact gameplay root signature,
+/// primed static samplers, and `blobs/` cache format. Returns:
+/// - `None` if skipped by policy (console ray-tracing structure builder or AMD exclusion)
+/// - `Some(true)` if its blob was already on disk or newly compiled and queued for writing
+/// - `Some(false)` if the driver refused pipeline creation.
+pub fn prepare_hardware_compute_pipeline(
+    container: &[u8],
+    hash: &str,
+    host: larp_shader::emit::HostShader,
+    replaced: bool,
+) -> Option<bool> {
+    if left_out_on_amd(hash) {
+        return None;
+    }
+    use larp_shader::{Container, FourCC};
+    let programs = Container::parse(container)
+        .ok()
+        .and_then(|c| larp_shader::native_programs(c.part(FourCC::DXIL)?.data).ok())
+        .unwrap_or_default();
+    if programs.iter().any(larp_shader::spill::is_spilled) {
+        return None;
+    }
+    let mut translated_val = native_half(host, programs);
+    translated_val.replaced = replaced;
+    translated_val.store_dxil();
+    let translated = OnceLock::new();
+    let _ = translated.set(Some(translated_val));
+    let builder_spilled = OnceLock::new();
+    let _ = builder_spilled.set(false);
+    let shader = Arc::new(Shader {
+        stage: "compute",
+        hash: hash.to_owned(),
+        cull: false,
+        container: container.to_vec(),
+        builder_spilled,
+        compile_started: Default::default(),
+        translated,
+        unreplaced: OnceLock::new(),
+        quad: OnceLock::new(),
+    });
+    blobs::waits_for_room();
+    let (made, passed) = blobs::prepare_blob_only(|| host::HostPipeline::new(&[shader], None, false));
+    let ok = made.is_some() || passed;
+    drop(made);
+    Some(ok)
+}
+
+/// Pre-translates pixel shaders referenced by exact `quad-pipelines.txt`
+/// history into the shader cache so `Play` avoids live quad-mask translation misses.
+pub fn warm_recorded_quad_shaders(threads: usize) -> usize {
+    let quads = created::quads();
+    if quads.is_empty() {
+        return 0;
+    }
+    let mut pixel_hashes = std::collections::HashSet::new();
+    for item in created::list() {
+        if quads.contains(&item.key()) {
+            for (stage, hash) in item.shaders {
+                if stage == "pixel" {
+                    pixel_hashes.insert(hash);
+                }
+            }
+        }
+    }
+    if pixel_hashes.is_empty() {
+        return 0;
+    }
+    let wanted: std::collections::HashSet<&str> =
+        pixel_hashes.iter().map(String::as_str).collect();
+    let containers: Vec<Vec<u8>> = created::selected_containers(&wanted)
+        .into_values()
+        .map(|stored| match stored {
+            created::StoredShader::Bytes(_, bytes) => bytes,
+            created::StoredShader::Shared(shader) => shader.container.clone(),
+        })
+        .collect();
+    if containers.is_empty() {
+        return 0;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let warmed = std::sync::atomic::AtomicUsize::new(0);
+    let workers = threads.clamp(1, containers.len());
+    std::thread::scope(|scope| {
+        let run = || {
+            while let Some(bytes) = containers.get(next.fetch_add(1, Ordering::Relaxed)) {
+                if crate::shader_cache::host_shader_quad_masked(bytes).is_ok() {
+                    warmed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        };
+        for _ in 1..workers {
+            let _ = worker_builder().spawn_scoped(scope, run);
+        }
+        run();
+    });
+    warmed.into_inner()
+}
+
+/// Waits up to 30 s for all queued offline pipeline blobs to finish writing to disk.
+pub fn flush_pipeline_cache() {
+    blobs::flush_all();
 }
 
 /// At the end of a run: the pipelines' blobs still queued are written
