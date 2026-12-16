@@ -1335,8 +1335,18 @@ fn texture_threads(logical: usize, setting: Option<&str>) -> usize {
         .unwrap_or_else(|| crate::mips::pool_workers(logical))
 }
 
+/// The reader for a texture's address. Mixed (splitmix64's finalizer)
+/// rather than `(address >> 12) ^ (address >> 24)`: textures are 64 KiB
+/// aligned, so their low page bits are zero and that sum sent every texture
+/// of one 16 MiB range to the same reader.
 fn shard_index(address: u64, count: usize) -> usize {
-    ((address >> 12) ^ (address >> 24)) as usize % count
+    let mut x = address >> 12;
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (x as usize) % count
 }
 
 /// Route only over successful starts. With no readers the drain still
@@ -6097,9 +6107,18 @@ mod registry_tests {
         for invalid in ["0", "9", "bogus"] {
             assert_eq!(texture_threads(12, Some(invalid)), 2);
         }
-        assert_eq!(shard_index(0x1000, 2), 1);
-        assert_eq!(shard_index(0x100_0000, 2), 1);
-        assert_eq!(shard_index(0x100_1000, 2), 0);
+        // Stable for one address, in range, and one reader takes all.
+        assert_eq!(shard_index(0x1234_5000, 4), shard_index(0x1234_5000, 4));
+        assert!(shard_index(0x1234_5000, 4) < 4);
+        assert_eq!(shard_index(0x1234_5000, 1), 0);
+        // 64 KiB-aligned textures of one 16 MiB range reach every reader.
+        for count in [2, 3, 4] {
+            let mut seen = vec![false; count];
+            for i in 0..16u64 {
+                seen[shard_index(0x1000_0000 + i * 0x1_0000, count)] = true;
+            }
+            assert!(seen.iter().all(|&s| s), "{count} readers: {seen:?}");
+        }
     }
 
     #[test]
@@ -6108,6 +6127,7 @@ mod registry_tests {
         let shape = Arc::new(make_shape(&key, 0, true).unwrap());
         let hosted = Hosted::for_compaction_test(0);
         let shards = [Shard::default(), Shard::default()];
+        // Three addresses over two shards: at least two share one.
         let events = [0x1000, 0x2000, 0x3000, 0x1000, 0x2000, 0x1000]
             .map(|address| Late::new(hosted.clone(), shape.clone(), address, ReadBy::Either));
         for late in &events {
@@ -6115,9 +6135,11 @@ mod registry_tests {
         }
         // Drain the second shard first. Same-address events and collisions
         // both retain their original order, independently of the first.
-        for (index, expected) in [(1, &[0, 2, 3, 5][..]), (0, &[1, 4][..])] {
+        for index in [1, 0] {
+            let expected: Vec<usize> =
+                (0..events.len()).filter(|&i| shard_index(events[i].address, shards.len()) == index).collect();
             assert_eq!(lock(&shards[index].waiting).len(), expected.len());
-            for &i in expected {
+            for i in expected {
                 assert!(Arc::ptr_eq(&shards[index].pop(), &events[i]));
             }
         }
