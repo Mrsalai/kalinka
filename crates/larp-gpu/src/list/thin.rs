@@ -1860,8 +1860,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
     let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    // Match promote_pending's inline batch. Only out escapes this call.
+    let mut slots = smallvec::SmallVec::<[Option<Arc<Recording>>; 8]>::with_capacity(lists.len());
+    let mut pending = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     // Pre-mark every incomplete recording in this batch before closing any list
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
@@ -3124,6 +3125,16 @@ mod scheduler_tests {
             [direct_ptr, back_ptr, std::ptr::null(), back_ptr]
         );
         assert!(submitted(&[gap]).is_empty());
+        // The last translated slot must survive compaction on either side
+        // of the inline capacity, even with repeated references.
+        for count in [7, 8, 9, 33] {
+            let mut lists = vec![front; count];
+            lists[0] = gap;
+            lists[1] = direct_ptr;
+            let mut expected = vec![back_ptr; count - 1];
+            expected[0] = direct_ptr;
+            assert_eq!(submitted(&lists), expected);
+        }
     }
 
     #[test]
