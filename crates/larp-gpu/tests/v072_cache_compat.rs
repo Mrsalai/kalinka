@@ -108,7 +108,7 @@ fn translation_inputs() {
     pin(
         "IR construction and lowering",
         [ir, sources[19]],
-        "24cf4ad44de67e7c9c6d5372150a0c209bd627b9a02b2461533621328920e4fa",
+        "ca7feca1db41eca38a7594ab45d1f5e59a88a8500178b147751a034df8800f6a",
     );
     pin(
         "classifier and shader cache",
