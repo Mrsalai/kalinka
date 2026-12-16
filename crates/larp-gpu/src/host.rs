@@ -18222,7 +18222,7 @@ fn switch_borderless(hwnd: HWND) {
         let Some(fit) = fit_borderless(hwnd) else {
             SetWindowLongPtrW(hwnd, GWL_STYLE, style);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
-            tracing::warn!("display mode: the window's monitor is not known; staying windowed");
+            tracing::warn!("display mode: could not fit the window to its monitor; staying windowed");
             return;
         };
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
@@ -18269,7 +18269,7 @@ struct Fit {
 
 /// Sizes the frameless `hwnd` to the swap chain's aspect inside the monitor
 /// it is on, with the black backdrop over the rest of the monitor when that
-/// leaves bars; `None` if the monitor is not known. On the window's thread.
+/// leaves bars; `None` if lookup or placement fails. On the window's thread.
 fn fit_borderless(hwnd: HWND) -> Option<Fit> {
     let _dpi = PerMonitorDpiAwareness::enter();
     use windows::Win32::Graphics::Gdi::{
@@ -18333,7 +18333,7 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
             (true, true) => (Some(HWND_TOPMOST), SET_WINDOW_POS_FLAGS(0)),
             (true, false) => (Some(HWND_NOTOPMOST), SET_WINDOW_POS_FLAGS(0)),
         };
-        let _ = SetWindowPos(
+        if let Err(error) = SetWindowPos(
             hwnd,
             z_after,
             m.left + ox,
@@ -18341,7 +18341,12 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
             fit_w,
             borderless_h,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED | z_flags,
-        );
+        ) {
+            // The monitor can change between the lookup and placement.
+            // Keep the previous fit so a later window event can retry.
+            tracing::warn!(%error, "display mode: borderless window placement failed");
+            return None;
+        }
         if letterboxed {
             // Made inside the Per-Monitor v2 scope above, so it measures
             // the monitor in the same pixels as the game window.
@@ -19560,6 +19565,14 @@ mod borderless_tests {
         assert!(!Borderless { exact: false, composed: true, wine: true }.stays_short());
         assert!(!Borderless { exact: false, composed: false, wine: true }.stays_short());
         assert!(!Borderless { exact: true, composed: true, wine: true }.stays_short());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_borderless_placement_does_not_publish_a_fit() {
+        // MonitorFromWindow can return the nearest monitor even when the
+        // target is gone. SetWindowPos must still succeed before publishing.
+        assert!(super::fit_borderless(super::HWND::default()).is_none());
     }
 
     #[test]
