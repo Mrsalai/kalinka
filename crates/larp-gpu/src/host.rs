@@ -1968,7 +1968,10 @@ pub(crate) fn frame_thread() {
 
 // Localized DXGI descriptions can contain line breaks before the HRESULT.
 // The launcher parses only the failure header, never arbitrary later output.
-fn append_removal_reason(text: &mut String, reason: &str) {
+fn append_removal_reason(text: &mut String, code: u32, reason: &str) {
+    // Preserve the actual query result even if the DRED list exceeds
+    // the launcher's line limit (#2070).
+    text.insert_str(0, &format!("removed_hr=0x{code:08X}; "));
     text.push_str("; device removed: ");
     text.push_str(&reason.replace(['\r', '\n'], " "));
 }
@@ -1977,9 +1980,9 @@ fn append_removal_reason(text: &mut String, reason: &str) {
 fn the_removal_hresult_stays_on_the_failure_header() {
     for newline in ["\r", "\n", "\r\n"] {
         let mut text = String::from("host GPU device removed");
-        append_removal_reason(&mut text, &format!("Problema interno{newline}del driver (0x887A0020)"));
+        append_removal_reason(&mut text, 0x887a0020, &format!("Problema interno{newline}del driver (0x887A0020)"));
         assert!(!text.contains(['\r', '\n']));
-        assert!(text.starts_with("host GPU device removed; device removed: Problema interno"));
+        assert!(text.starts_with("removed_hr=0x887A0020; host GPU device removed; device removed: Problema interno"));
         assert!(text.ends_with("del driver (0x887A0020)"));
     }
 }
@@ -1994,7 +1997,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
-            append_removal_reason(&mut text, &e.to_string());
+            append_removal_reason(&mut text, e.code().0 as u32, &e.to_string());
             log_removal_context();
         }
         match host.log_messages() {
