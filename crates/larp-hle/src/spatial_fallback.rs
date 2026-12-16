@@ -203,7 +203,7 @@ unsafe extern "system" fn hook_spatial_init(
     {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: inside the title's audio init call with valid arguments.
-            unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config) }
+            unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config, started) }
         })) {
             Ok(recovered) => recovered,
             Err(_) => {
@@ -376,6 +376,7 @@ mod win_probe {
         headphones: u32,
         device_changed: u32,
         config: *const c_void,
+        started: std::time::Instant,
     ) -> u32 {
         let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *mut u8;
         let mut failed_id: Option<String> = None;
@@ -408,6 +409,9 @@ mod win_probe {
                 if ret & 0xFF != 0 {
                     tracing::info!(
                         endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
+                        headphones = super::logged_flag(headphones),
+                        device_changed = super::logged_flag(device_changed),
+                        init_us = started.elapsed().as_micros() as u64,
                         "audio: recovered spatial audio on selected endpoint with force_stereo=1"
                     );
                     return ret;
@@ -474,6 +478,8 @@ mod win_probe {
                     endpoint_id = info.id.as_deref().unwrap_or("<unknown>"),
                     form_factor = ?info.form_factor,
                     headphones = super::logged_flag(fallback_headphones),
+                    device_changed = super::logged_flag(device_changed),
+                    init_us = started.elapsed().as_micros() as u64,
                     "audio: recovered spatial audio using fallback endpoint"
                 );
                 return ret;
@@ -489,6 +495,8 @@ mod win_probe {
                     endpoint_id = info.id.as_deref().unwrap_or("<unknown>"),
                     form_factor = ?info.form_factor,
                     headphones = super::logged_flag(fallback_headphones),
+                    device_changed = super::logged_flag(device_changed),
+                    init_us = started.elapsed().as_micros() as u64,
                     "audio: recovered spatial audio using fallback endpoint with force_stereo=1"
                 );
                 return stereo_ret;
@@ -652,6 +660,11 @@ mod tests {
         assert_eq!(headphones_flag_for_form_factor(Some(9), 1), 0);
         assert_eq!(headphones_flag_for_form_factor(Some(10), 1), 1);
         assert_eq!(headphones_flag_for_form_factor(None, 0), 0);
+        for form_factor in [None, Some(10)] {
+            let raw = headphones_flag_for_form_factor(form_factor, 0x1234_5601);
+            assert_eq!(raw, 0x1234_5601);
+            assert_eq!(logged_flag(raw), 1);
+        }
     }
 
     #[test]
