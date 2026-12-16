@@ -100,6 +100,8 @@ pub mod overlay;
 mod perf_flags;
 pub mod pipeline;
 mod presentqueue;
+pub mod antilag;
+mod latency;
 mod primitive;
 pub mod query;
 pub mod queue;
