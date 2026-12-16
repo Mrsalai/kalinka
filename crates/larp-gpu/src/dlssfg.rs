@@ -295,15 +295,21 @@ fn unavailable_status(why: &str) -> String {
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
     if crate::xefg::presents() {
+        if crate::xefg::asked() == 0 {
+            if asked() > 0 && ASKED_GENERATOR.load(Relaxed) != 3 {
+                return "Restart the game to switch from XeSS to another frame generator.".to_owned();
+            }
+            return "XeSS frame generation off.".to_owned();
+        }
         let cap_note = match crate::xefg::capped() {
             Some((req, cap)) => format!(" ({req}x requested; Intel caps XeSS FG at {cap}x on non-Intel GPUs — 3x/4x require Intel Arc)"),
             None => String::new(),
         };
         return match crate::xefg::status() {
             Some((version, shown)) => {
-                format!("Intel XeSS {version} {shown}x generates (chosen at startup){cap_note}; these entries count in a run without it.")
+                format!("Intel XeSS {version} {shown}x generates{cap_note}.")
             }
-            None => format!("Intel XeSS frame generation is on (chosen at startup){cap_note}, waiting for the upscaler's frames; these entries count in a run without it."),
+            None => format!("Intel XeSS frame generation is on{cap_note}, waiting for the upscaler's frames."),
         };
     }
     let asked = asked();

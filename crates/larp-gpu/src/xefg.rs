@@ -143,23 +143,32 @@ static VERSION: OnceLock<String> = OnceLock::new();
 
 /// The multiplier asked for (`LARP_XESS_FG` or `settings.ini` `frame_generator = xess`:
 /// 2 to 4; anything else: off).
-fn asked() -> u32 {
-    static ASKED: OnceLock<u32> = OnceLock::new();
-    *ASKED.get_or_init(|| match std::env::var("LARP_XESS_FG") {
-        Ok(v) if !v.trim().is_empty() => v
-            .trim()
-            .trim_end_matches(['x', 'X'])
-            .parse()
-            .ok()
-            .filter(|n| (2..=4).contains(n))
-            .unwrap_or(0),
-        _ => crate::dlssfg::asked_xess_multiplier(),
-    })
+pub(crate) fn asked() -> u32 {
+    static ENV: OnceLock<Option<u32>> = OnceLock::new();
+    resolve_request(&ENV, || std::env::var("LARP_XESS_FG").ok(), crate::dlssfg::asked_xess_multiplier)
 }
 
-/// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
+fn resolve_request(
+    env: &OnceLock<Option<u32>>,
+    read_env: impl FnOnce() -> Option<String>,
+    menu: impl FnOnce() -> u32,
+) -> u32 {
+    let fixed = env.get_or_init(|| {
+        let value = read_env()?;
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        let multiplier = value.trim_end_matches(['x', 'X']).parse().unwrap_or(0);
+        Some(if (2..=4).contains(&multiplier) { multiplier } else { 0 })
+    });
+    fixed.unwrap_or_else(menu)
+}
+
+/// Swap chain ownership stays fixed even when the menu pauses interpolation.
 pub(crate) fn on() -> bool {
-    asked() > 0
+    static STARTUP: OnceLock<bool> = OnceLock::new();
+    *STARTUP.get_or_init(|| asked() > 0)
 }
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
@@ -172,10 +181,8 @@ static PRESENTS: AtomicBool = AtomicBool::new(false);
 
 /// The frames shown to each of the title's while XeSS FG generates now (0: not generating).
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
-/// If the user asked for a higher multiplier than Intel's SDK allows on this GPU
-/// (e.g. 3x/4x on NVIDIA/AMD, where Intel caps `libxess_fg` to 2x), stores the
-/// capped multiplier (`> 0`) so the overlay and logs can explain why.
-static CAPPED_TO: AtomicU32 = AtomicU32::new(0);
+/// Maximum multiplier supported by the initialized XeSS swap chain.
+static MAX_MULTIPLIER: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 
 /// For the overlay: XeSS FG's version and the multiplier while it generates.
@@ -187,8 +194,9 @@ pub(crate) fn status() -> Option<(String, u32)> {
 /// If XeSS FG was clamped below the requested multiplier (Intel caps non-Intel
 /// GPUs at 2x), returns `(requested, active)`.
 pub(crate) fn capped() -> Option<(u32, u32)> {
-    let cap = CAPPED_TO.load(Relaxed);
-    (cap > 0 && asked() > cap).then(|| (asked(), cap))
+    let cap = MAX_MULTIPLIER.load(Relaxed);
+    let requested = asked();
+    (cap > 0 && requested > cap).then_some((requested, cap))
 }
 
 fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
@@ -292,7 +300,8 @@ struct Running {
     id: u32,
     flags: u32,
     enabled: bool,
-    tagged: bool,
+    max_interpolated: u32,
+    interpolated: u32,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
     meter: Meter,
@@ -433,24 +442,8 @@ pub(crate) fn swap_chain(
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
     unsafe { (api.properties)(fg, &mut props) };
-    let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
-    let most = props.max_supported_interpolations.saturating_add(1);
-    let actual = interpolated.saturating_add(1);
-    if asked() > most {
-        CAPPED_TO.store(actual, Relaxed);
-        tracing::warn!(
-            asked = asked(),
-            most,
-            "XeSS frame generation: requested {}x, but Intel libxess_fg caps non-Intel GPUs at {}x (3x/4x require Intel Arc); running at {}x",
-            asked(),
-            most,
-            actual,
-        );
-    } else {
-        CAPPED_TO.store(0, Relaxed);
-    }
-    // SAFETY: as above.
-    unsafe { (api.set_interpolated)(fg, interpolated) };
+    let max_interpolated = props.max_supported_interpolations.max(1);
+    MAX_MULTIPLIER.store(max_interpolated.saturating_add(1), Relaxed);
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
     let swap_chain: IDXGISwapChain3 = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast() {
         Ok(sc) => sc,
@@ -463,10 +456,12 @@ pub(crate) fn swap_chain(
         version = VERSION.get().map_or("?", String::as_str),
         asked = asked(),
         most = props.max_supported_interpolations.saturating_add(1),
-        multiplier = interpolated.saturating_add(1),
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
+    *held() = Some(Running {
+        fg, xell, id: 0, flags, enabled: false, max_interpolated,
+        interpolated: 0, slept: None, meter: Meter::new(),
+    });
     SHOWN_EACH.store(0, Relaxed);
     PRESENTS.store(true, Release);
     Some(swap_chain)
@@ -509,8 +504,27 @@ pub(crate) fn tag(
             (api.xell_marker)(r.xell, id, marker);
         }
     }
-    r.tagged = false;
-    let Some(input) = crate::dlssfg::take_for_xefg() else {
+    // Drain the submitted inputs even while off so resume uses the current frame.
+    let input = crate::dlssfg::take_for_xefg();
+    let count = asked().saturating_sub(1).min(r.max_interpolated);
+    if count == 0 {
+        set_enabled(api, r, false);
+        return None;
+    }
+    if count != r.interpolated {
+        // SAFETY: a live context and a count within its initialization limit.
+        let result = unsafe { (api.set_interpolated)(r.fg, count) };
+        if result < 0 {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Relaxed) {
+                tracing::warn!(result, count, "XeSS frame generation: multiplier change failed");
+            }
+            set_enabled(api, r, false);
+            return None;
+        }
+        r.interpolated = count;
+    }
+    let Some(input) = input else {
         r.meter.untagged += 1;
         set_enabled(api, r, false);
         return None;
@@ -569,7 +583,6 @@ pub(crate) fn tag(
         // Some may have been tagged (recorded into the list) before the failure.
         return Some([input.depth, input.vectors]);
     }
-    r.tagged = true;
     set_enabled(api, r, true);
     Some([input.depth, input.vectors])
 }
@@ -590,7 +603,14 @@ fn sleep(api: &Api, r: &mut Running) {
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
     if r.enabled != on {
         // SAFETY: a live context.
-        unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
+        let result = unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
+        if result < 0 {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Relaxed) {
+                tracing::warn!(result, on, "XeSS frame generation: toggle failed");
+            }
+            return;
+        }
         r.enabled = on;
         if !on {
             r.meter.pauses += 1;
@@ -638,10 +658,29 @@ pub(crate) fn after_present() {
         set_enabled(api, r, false);
         return;
     }
-    if status.frames_presented > 1 {
+    if r.enabled && status.frames_presented > 1 {
         if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::{OnceLock, resolve_request};
+
+    #[test]
+    fn menu_changes_remain_live_without_an_environment_override() {
+        let env = OnceLock::new();
+        for value in [2, 0, 2, 3, 4, 0] {
+            assert_eq!(resolve_request(&env, || None, || value), value);
+        }
+    }
+
+    #[test]
+    fn explicit_environment_override_stays_fixed() {
+        let env = OnceLock::new();
+        assert_eq!(resolve_request(&env, || Some(" 3x ".into()), || 2), 3);
+        assert_eq!(resolve_request(&env, || None, || 0), 3);
     }
 }
