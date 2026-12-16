@@ -316,7 +316,11 @@ pub(super) fn diagnose_run(
             } else if game_offset == Some(0x2219650) {
                 "Game assertion at +0x2219650 (0x80000003). If you use Native/DLAA on Series S, try Quality or Performance. Otherwise check crashes.log for details.".into()
             } else if matches!(game_offset, Some(0x1ce6e13 | 0x29defb1)) {
-                "Game Assertion (0x80000003): Corrupted or truncated .rpf archive in your game folder. Re-copy your game files.".into()
+                "Game assertion (0x80000003). An .rpf archive may be incomplete. Compare archive sizes and hashes with a known-good copy of the same build.".into()
+            } else if site == Some(("larp-image-b99f876b74d4a77f.dll", 0x4ffd8b8)) {
+                // An incomplete audio.rpf reproduced this site in #3228. The offset alone
+                // cannot identify a bad file, so suggest a comparison before replacing it.
+                "Game assertion (0x80000003 at +0x4ffd8b8). Check audio.rpf first. Compare its size and hash with a known-good copy of the same build.".into()
             } else if matches!(game_offset, Some(0x2215c35 | 0x23cf683)) {
                 "30-Second Hang Watchdog (0x80000003): First-time shader/pipeline compile took over 30s. Simply click Play again — compiled shaders are already saved!".into()
             } else {
