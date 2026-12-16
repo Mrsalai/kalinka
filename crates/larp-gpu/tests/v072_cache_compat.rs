@@ -95,19 +95,29 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn translation_inputs() {
-    // build() hashes both the translator and shader_cache.rs itself.
+    // #1246 adds coordinate lowering and a host-specific rule bit to the
+    // translator. build() includes those sources globally, so even unchanged
+    // programs incur a one-time translation cache miss on this revision.
+    // The disk format and pipeline snapshots below remain at v0.7.2.
     pin(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]),
-        "aba1603635fa847a1d9eab5da26648e0e869f393133aea6599a73d11b53b8bba",
+        "57a5c7bf9d8ae4c7a16d74f5a711a821f6974622adb979d5e229bf06125b277b",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
+    // Keep the original table snapshot independent of the new entry.
+    pin(
+        "rounded point sample rule",
+        [include_str!("../../larp-shader/src/emit/by_hash/rounded_point_samples.rs")],
+        "49f22090ba8d9f60b227ebbe349cfece31cd14cd3c3bdfd86ebdba0bb7937e99",
+    );
     let rules = files(&src.join("by_hash"))
         .into_iter()
         .filter(|path| {
             path.extension().is_some_and(|e| e == "rs")
                 && !path.ends_with("reflection_tests.rs")
+                && path != &src.join("by_hash/rounded_point_samples.rs")
                 && !path.ends_with("sun_tile_tests.rs")
         })
         .chain([src.join("sites/table.rs")])
