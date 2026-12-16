@@ -26,6 +26,7 @@ pub const PARAMETER: u32 = 6;
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
 pub const QUERY_GET_VERSIONS: u64 = 4;
+pub const OVERRIDE_VERSION: u64 = 5;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 pub const CREATE_UPSCALE: u64 = 0x0001_0000;
@@ -244,6 +245,14 @@ pub struct ProviderVersion {
     pub header: Header,
     pub id: u64,
     pub name: *const u8,
+}
+
+/// `ffxOverrideVersion`: chained to an effect's creation, the id of the
+/// provider to make it with (one of [`versions`]) in place of the newest.
+#[repr(C)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub version_id: u64,
 }
 
 pub type Context = *mut c_void;
