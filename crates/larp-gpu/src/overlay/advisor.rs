@@ -502,7 +502,7 @@ impl Diagnosis {
                 }
             }
             Diagnosis::LowMemory { left, shared: false } => {
-                format!("LOW MEMORY ({:.1} GB left) - close background apps", gb(left))
+                format!("LOW COMMIT SPACE ({:.1} GiB left) - close background apps", gb(left))
             }
             Diagnosis::LowMemory { left, shared: true } => {
                 format!("LOW MEMORY ({:.1} GB shared GPU left) - close background apps", gb(left))
@@ -538,7 +538,7 @@ impl Diagnosis {
             Diagnosis::Measuring => "-".into(),
             Diagnosis::VramFull { usage: Some(u), .. } => format!("VRAM {:.1}/{:.1} GB", gb(u.used), gb(u.budget)),
             Diagnosis::VramFull { usage: None, .. } => "VRAM full".into(),
-            Diagnosis::LowMemory { left, shared: false } => format!("RAM {:.1} GB left", gb(left)),
+            Diagnosis::LowMemory { left, shared: false } => format!("commit {:.1} GiB", gb(left)),
             Diagnosis::LowMemory { left, shared: true } => format!("shared {:.1} GB left", gb(left)),
             Diagnosis::CompilingShaders { left } => format!("shaders {} left", left.min(99_999)),
             Diagnosis::FrameCap { cap } => format!("FPS cap {cap}"),
@@ -774,7 +774,7 @@ impl Alerts {
 pub fn alert_lines(cause: Cause) -> [String; 3] {
     const VRAM_EFFECT: &str = "FPS drops, stutters & slow/blurry textures";
     const MEMORY_EFFECT: &str = "risk of heavy stutters or crash";
-    const MEMORY_FIX: &str = "Fix: Close browser/background apps, or free disk space for Windows pagefile";
+
     let (what, fix) = match cause {
         Cause::Vram { usage, fix } => (
             match usage {
@@ -793,16 +793,17 @@ pub fn alert_lines(cause: Cause) -> [String; 3] {
                 }
             },
         ),
-        Cause::LowCommit { left } => {
-            (format!("LOW MEMORY ({:.1} GB RAM + pagefile left) - {MEMORY_EFFECT}", gb(left)), MEMORY_FIX)
-        }
+        Cause::LowCommit { left } => (
+            format!("LOW COMMIT SPACE ({:.1} GiB left) - {MEMORY_EFFECT}", gb(left)),
+            "Close background apps or check the Windows pagefile limit",
+        ),
         Cause::SharedFull { usage } => (
             format!(
                 "GPU SHARED MEMORY NEARLY FULL ({:.1} / {:.1} GB) - {MEMORY_EFFECT}",
                 gb(usage.used),
                 gb(usage.budget)
             ),
-            MEMORY_FIX,
+            "Close apps using shared GPU memory or lower texture detail",
         ),
         Cause::Shaders { left } => (
             format!("COMPILING SHADERS ({left} left) - brief stutters or pop-in until done"),
@@ -1189,6 +1190,8 @@ mod tests {
         assert_eq!(diagnose(&shared), Diagnosis::LowMemory { left: GB, shared: true });
         let commit = AdvisorSample { commit_left: Some(GB + GB / 2), ..shared };
         assert_eq!(diagnose(&commit), Diagnosis::LowMemory { left: GB + GB / 2, shared: false });
+        assert_eq!(diagnose(&commit).short(), "commit 1.5 GiB");
+        assert!(diagnose(&commit).summary().contains("COMMIT SPACE"));
         // Past its budget the card spills whatever the frame rate.
         let vram = AdvisorSample { vram: usage(15 * GB + 1, 15 * GB), ..commit };
         assert_eq!(diagnose(&vram), Diagnosis::VramFull { usage: vram.vram, fix: VramFix::TextureDetail });
@@ -1384,7 +1387,7 @@ mod tests {
         }
         assert_eq!(alerts.shown, Some(AlertKind::Memory));
         let said = alerts.banner(Mode::Auto, &diagnose(&low)).unwrap().rows[0].spans[0].text.clone();
-        assert!(said.starts_with("LOW MEMORY (1.4 GB RAM + pagefile left)"), "{said}");
+        assert!(said.starts_with("LOW COMMIT SPACE (1.4 GiB left)"), "{said}");
         // Solved: while the alert clears it says the same, never something
         // made of the healthy sample's figures.
         let fine = healthy();
@@ -1402,7 +1405,7 @@ mod tests {
         }
         alerts.step(t0 + TICK * 11, conditions(&lower), Mode::Auto);
         let banner = alerts.banner(Mode::Auto, &diagnose(&lower)).unwrap();
-        assert!(banner.rows[0].spans[0].text.starts_with("LOW MEMORY (0.5 GB"));
+        assert!(banner.rows[0].spans[0].text.starts_with("LOW COMMIT SPACE (0.5 GiB"));
     }
 
     #[test]
@@ -1637,9 +1640,12 @@ mod tests {
             ]
         );
         let low = Cause::LowCommit { left: (1.4 * GB as f64) as u64 };
-        assert_eq!(alert_lines(low)[0], "LOW MEMORY (1.4 GB RAM + pagefile left) - risk of heavy stutters or crash");
+        assert_eq!(alert_lines(low)[0], "LOW COMMIT SPACE (1.4 GiB left) - risk of heavy stutters or crash");
         let shared = Cause::SharedFull { usage: Usage { used: 15 * GB, budget: 16 * GB } };
         assert!(alert_lines(shared)[0].starts_with("GPU SHARED MEMORY NEARLY FULL (15.0 / 16.0 GB)"));
+        assert!(alert_lines(low)[1].contains("pagefile limit"));
+        assert!(!alert_lines(low)[1].contains("disk space"));
+        assert!(!alert_lines(shared)[1].contains("pagefile"));
         let shaders = Cause::Shaders { left: 42 };
         assert_eq!(alert_lines(shaders)[0], "COMPILING SHADERS (42 left) - brief stutters or pop-in until done");
         // The largest figures still fit the banner.
