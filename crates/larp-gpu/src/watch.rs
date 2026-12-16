@@ -1497,14 +1497,14 @@ struct Guards {
     /// Incremented whenever [`unguarded`] invalidates covered ranges.
     remap_epoch: u64,
     /// Other addresses of guarded blocks' bytes, made read-only with them:
-    /// alias block â†’ the guarded blocks whose bytes it shows. The title
+    /// alias block → the guarded blocks whose bytes it shows. The title
     /// maps some physical pages twice and writes them through the other
     /// address (Bink decodes its video planes 0x600000000 below the
     /// textures the GPU samples); guarding only the texture's address saw
     /// none of those writes, and the planes changed only at the hash every
     /// eighth frame (three decode slots shown in turn, two of them stale).
     alias: BTreeMap<usize, Aliases>,
-    /// Guarded block â†’ its alias blocks (the reverse of `alias`).
+    /// Guarded block → its alias blocks (the reverse of `alias`).
     alias_of: BTreeMap<usize, Aliases>,
     /// Blocks found to be view memory by a guarding,
     /// kept until the runtime maps or unmaps them ([`title_memory_remapped`]).
@@ -1512,7 +1512,7 @@ struct Guards {
     /// When each guarded block was last made read-only, kept only with
     /// [`hot`] on: a write fault soon after makes the block hot.
     guarded_at: BTreeMap<usize, std::time::Instant>,
-    /// Hot blocks â†’ until when they rest unguarded ([`hot`]).
+    /// Hot blocks → until when they rest unguarded ([`hot`]).
     hot: BTreeMap<usize, std::time::Instant>,
 }
 
