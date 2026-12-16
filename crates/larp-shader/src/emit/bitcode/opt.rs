@@ -10695,18 +10695,23 @@ impl Module {
             }
         }
         let mut fmad_decl: Option<(u32, V)> = None;
+        let f32t = self.float();
+        let neg_zero = self.f32((-0.0f32).to_bits());
         let num_blocks = self.blocks.len();
         for b in 0..num_blocks {
             if !reached[b] {
                 continue;
             }
-            for pos in 0..self.blocks[b].body.len() {
-                let i = self.blocks[b].body[pos];
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut new_body = Vec::with_capacity(body.len());
+            for i in body {
                 if strict_fp[i as usize]
                     || !matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float)
                 {
+                    new_body.push(i);
                     continue;
                 }
+                let mut pre_inst: Option<u32> = None;
                 let fmad_operands = match self.insts[i as usize].op {
                     Op::Bin(Bin::Add, a, b_op) => {
                         let single_mul = |v: V| -> Option<(V, V)> {
@@ -10744,17 +10749,31 @@ impl Module {
                                 _ => None,
                             }
                         };
-                        if let Some((x, y)) = single_mul(a)
-                            && let Some(kb) = self.f32_value(b_op).filter(|v| v.is_finite())
-                        {
-                            Some((x, y, self.f32((-kb).to_bits())))
+                        if let Some((x, y)) = single_mul(a) {
+                            if let Some(kb) = self.f32_value(b_op).filter(|v| v.is_finite()) {
+                                Some((x, y, self.f32((-kb).to_bits())))
+                            } else {
+                                let neg_id = self.insts.len() as u32;
+                                self.insts.push(Inst {
+                                    ty: f32t,
+                                    op: Op::Bin(Bin::Sub, neg_zero, b_op),
+                                });
+                                pre_inst = Some(neg_id);
+                                Some((x, y, V::Inst(neg_id)))
+                            }
                         } else if let Some((x, y)) = single_mul(b_op) {
                             if let Some(kx) = self.f32_value(x).filter(|v| v.is_finite()) {
                                 Some((self.f32((-kx).to_bits()), y, a))
                             } else if let Some(ky) = self.f32_value(y).filter(|v| v.is_finite()) {
                                 Some((x, self.f32((-ky).to_bits()), a))
                             } else {
-                                None
+                                let neg_id = self.insts.len() as u32;
+                                self.insts.push(Inst {
+                                    ty: f32t,
+                                    op: Op::Bin(Bin::Sub, neg_zero, x),
+                                });
+                                pre_inst = Some(neg_id);
+                                Some((V::Inst(neg_id), y, a))
                             }
                         } else {
                             None
@@ -10764,7 +10783,6 @@ impl Module {
                 };
                 if let Some((x, y, z)) = fmad_operands {
                     let (fmad_fn, k46) = *fmad_decl.get_or_insert_with(|| {
-                        let f32t = self.float();
                         let i32t = self.int(32);
                         let sig = self.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
                         let V::Func(f) =
@@ -10774,9 +10792,14 @@ impl Module {
                         };
                         (f, self.i32(46))
                     });
+                    if let Some(neg_id) = pre_inst {
+                        new_body.push(neg_id);
+                    }
                     self.insts[i as usize].op = Op::Call(fmad_fn, vec![k46, x, y, z]);
                 }
+                new_body.push(i);
             }
+            self.blocks[b].body = new_body;
         }
     }
 
@@ -18975,6 +18998,59 @@ mod pr3145_tests {
                 && s.m.int_value(args[0]) == Some(46)
         ));
         let _ = i32t;
+    }
+
+    #[test]
+    fn fsub_variable_fmul_contracts_both_operands_to_fmad() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let i8t = s.m.int(8);
+        let void = s.t.void;
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let k2 = s.m.i32(2);
+        let c0 = s.m.int_const(i8t, 0);
+        let c1 = s.m.int_const(i8t, 1);
+        let c2 = s.m.int_const(i8t, 2);
+        let x = s.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &[k0, k0, c0, k0]);
+        let y = s.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &[k0, k0, c1, k0]);
+        let z = s.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &[k0, k0, c2, k0]);
+
+        // Strict SV_Position (sigId 0): must stay unfused Bin::Sub.
+        let strict_mul = s.m.bin(b, Bin::Mul, x, y);
+        let strict_sub = s.m.bin(b, Bin::Sub, strict_mul, z);
+
+        // Non-strict lhs fmul: fsub(fmul(x, y), z) -> FMad(x, y, -z).
+        let lhs_mul = s.m.bin(b, Bin::Mul, x, y);
+        let lhs_sub = s.m.bin(b, Bin::Sub, lhs_mul, z);
+
+        // Non-strict rhs fmul: fsub(z, fmul(x, y)) -> FMad(-x, y, z).
+        let rhs_mul = s.m.bin(b, Bin::Mul, x, y);
+        let rhs_sub = s.m.bin(b, Bin::Sub, z, rhs_mul);
+
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k0, k0, c0, strict_sub]);
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k1, k0, c0, lhs_sub]);
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &[k2, k0, c0, rhs_sub]);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.set_fast_fp(true);
+        s.m.set_strict_outputs(vec![0]);
+        s.m.set_allow_fmad_contract(true);
+        s.m.optimise(FOLD | DEAD);
+
+        let is_fmad = |v: V| {
+            let V::Inst(id) = v else { return false };
+            matches!(
+                &s.m.insts[id as usize].op,
+                Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.tertiary.f32"
+                    && s.m.int_value(args[0]) == Some(46)
+            )
+        };
+        let V::Inst(ss) = strict_sub else { unreachable!() };
+        assert!(matches!(s.m.insts[ss as usize].op, Op::Bin(Bin::Sub, ..)), "strict fsub must stay unfused");
+        assert!(is_fmad(lhs_sub), "fsub(fmul(x, y), z) must contract to FMad");
+        assert!(is_fmad(rhs_sub), "fsub(z, fmul(x, y)) must contract to FMad");
     }
 
     #[test]
