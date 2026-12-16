@@ -169,7 +169,20 @@ pub struct Usage {
     pub budget: u64,
 }
 
+// Keep the configuration model and live usage on the same streaming margin.
+const STREAMING_MARGIN_GB: f64 = 0.55;
+
 impl Usage {
+    fn observed_fit(self) -> &'static str {
+        if self.used >= self.budget {
+            "over"
+        } else if gb(self.budget - self.used) <= STREAMING_MARGIN_GB {
+            "tight"
+        } else {
+            "fits"
+        }
+    }
+
     fn share_at_least(self, share: f64) -> bool {
         self.used as f64 >= self.budget as f64 * share
     }
@@ -427,7 +440,7 @@ impl Config {
         let est_gb = self.estimate_gb();
         if est_gb >= budget_gb {
             "over"
-        } else if est_gb >= (budget_gb - 0.55).max(0.0) || self.heavy_preset(arch) {
+        } else if est_gb >= (budget_gb - STREAMING_MARGIN_GB).max(0.0) || self.heavy_preset(arch) {
             "tight"
         } else {
             "fits"
@@ -438,7 +451,7 @@ impl Config {
         !self.rr && matches!(arch, "turing" | "ampere") && matches!(self.preset.as_deref(), Some("M" | "L"))
     }
 
-    fn log(&self, budget: u64, arch: &str) {
+    fn log(&self, usage: Usage, arch: &str) {
         let console = if self.console == Console::SeriesX { "series_x" } else { "series_s" };
         let (w, h) = self.output;
         let mut features = vec![console.to_owned(), format!("{w}x{h}")];
@@ -461,23 +474,24 @@ impl Config {
             features.push("heavy_compute".into());
         }
         tracing::info!(
-            config_fit = %self.fit(budget, arch), est_gb = format_args!("{:.2}", self.estimate_gb()),
-            budget_gb = format_args!("{:.2}", gb(budget)), %arch,
+            config_fit = %self.fit(usage.budget, arch), est_gb = format_args!("{:.2}", self.estimate_gb()),
+            budget_gb = format_args!("{:.2}", gb(usage.budget)), %arch,
+            observed_fit = usage.observed_fit(), used_gb = format_args!("{:.2}", gb(usage.used)),
             features = format_args!("[{}]", features.join(",")), "performance advisor: configuration estimate"
         );
     }
 }
 
-fn current_fit() -> Option<(Config, u64, &'static str)> {
+fn current_fit() -> Option<(Config, Usage, &'static str)> {
     let config = Config::current()?;
-    let budget = crate::cardmem::fresh_figures()?.budget;
+    let crate::cardmem::Figures { used, budget, .. } = crate::cardmem::fresh_figures()?;
     if budget == 0 {
         return None;
     }
     let arch = crate::host::host()
         .and_then(|h| h.nr_adapter())
         .map_or("unknown", |desc| architecture(&String::from_utf16_lossy(&desc.Description)));
-    Some((config, budget, arch))
+    Some((config, Usage { used, budget }, arch))
 }
 
 // Let frame generation, neural rendering and the in-world budget settle.
@@ -950,9 +964,9 @@ fn run() {
                 if stamped.get().is_none()
                     && !crate::pipeline::startup_active()
                     && ready_to_stamp(crate::world_drawn_for())
-                    && let Some((config, budget, arch)) = current_fit()
+                    && let Some((config, usage, arch)) = current_fit()
                 {
-                    stamped.get_or_init(|| config.log(budget, arch));
+                    stamped.get_or_init(|| config.log(usage, arch));
                 }
                 tick(now, (seconds > 0.0).then(|| presented as f32 / seconds));
             }
@@ -994,8 +1008,10 @@ fn tick(now: Instant, fps: Option<f32>) {
     drop(state);
     if let Some(kind) = shown && shown != previous {
         if kind == AlertKind::Vram {
-            let config_fit = current_fit().map_or("unknown", |(config, budget, arch)| config.fit(budget, arch));
-            tracing::info!(?kind, %config_fit, summary = %diagnosis.summary(), "performance advisor: alert shown");
+            let config_fit = current_fit().map_or("unknown", |(config, usage, arch)| config.fit(usage.budget, arch));
+            // Use the alert sample itself, even when the configuration is unavailable.
+            let observed_fit = sample.vram.map_or("unknown", Usage::observed_fit);
+            tracing::info!(?kind, %config_fit, %observed_fit, summary = %diagnosis.summary(), "performance advisor: alert shown");
         } else {
             tracing::info!(?kind, summary = %diagnosis.summary(), "performance advisor: alert shown");
         }
@@ -1037,6 +1053,17 @@ mod tests {
         assert!(!ready_to_stamp(None));
         assert!(!ready_to_stamp(Some(Duration::from_millis(4999))));
         assert!(ready_to_stamp(Some(Duration::from_secs(5))));
+    }
+
+    #[test]
+    fn observed_fit_distinguishes_rx6600_pressure_from_the_estimate() {
+        let config = Config { console: Console::SeriesS, output: (1664, 936), ..Default::default() };
+        let entry = Usage { used: 6867 << 20, budget: 6983 << 20 };
+        assert_eq!(config.fit(entry.budget, "rdna2"), "fits");
+        assert_eq!(entry.observed_fit(), "tight");
+        assert_eq!(Usage { used: 8973 << 20, budget: 6981 << 20 }.observed_fit(), "over");
+        assert_eq!(Usage { used: entry.budget, ..entry }.observed_fit(), "over");
+        assert_eq!(Usage { used: 5 * GB, ..entry }.observed_fit(), "fits");
     }
 
     #[test]
