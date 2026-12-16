@@ -59,7 +59,7 @@ impl Cache {
         let looking = larp_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
-        let found = path.is_file();
+        let found = path.is_file() && Self::intact(&path);
         drop(looking);
         if found {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
@@ -96,8 +96,54 @@ impl Cache {
                 return Err(error.into());
             }
         }
+        // The sidecar lets a hit verify content, not just presence.
+        let side = digest_path(&path);
+        let side_tmp = tempfile_in(dir);
+        let published = std::fs::write(&side_tmp, blake3::hash(output).to_hex().as_bytes())
+            .and_then(|()| std::fs::rename(&side_tmp, &side));
+        if let Err(error) = published {
+            let _ = std::fs::remove_file(&side_tmp);
+            // Without a sidecar every later hit re-converts; say so.
+            tracing::warn!(key = %key.to_hex(), "cache: digest sidecar not published: {error}");
+        }
         Ok(())
     }
+
+    /// True when `path` holds the entry its sidecar digests. A file truncated
+    /// by an interruption, or one another process left at the hashed path,
+    /// fails this and is re-converted.
+    fn intact(path: &Path) -> bool {
+        let Some(digest) = digest_of(path) else {
+            return false;
+        };
+        std::fs::read_to_string(digest_path(path))
+            .is_ok_and(|hex| hex.trim() == digest.to_hex().as_str())
+    }
+}
+
+/// The sidecar holding the BLAKE3 digest of the entry at `path`.
+fn digest_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".blake3");
+    PathBuf::from(name)
+}
+
+/// BLAKE3 of the file at `path`, streamed so a large entry costs no buffer.
+fn digest_of(path: &Path) -> Option<blake3::Hash> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                hasher.update(&buffer[..read]);
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(hasher.finalize())
 }
 
 fn tempfile_in(dir: &Path) -> PathBuf {
@@ -238,7 +284,7 @@ mod tests {
         cache.store(&key, b"tupni").unwrap();
         assert!(cache.store(&key, b"other").is_err());
         assert_eq!(std::fs::read(path).unwrap(), b"tupni");
-        assert_eq!(files(&scratch.0).len(), 1);
+        assert_eq!(files(&scratch.0).len(), 2);
     }
 
     #[test]
@@ -265,8 +311,8 @@ mod tests {
         assert_eq!(newer.runs(), 1);
         assert_eq!(
             files(&scratch.0).len(),
-            3,
-            "outputs only, no temporary files"
+            6,
+            "outputs and their digest sidecars only"
         );
     }
 
@@ -311,6 +357,46 @@ mod tests {
     }
 
     #[test]
+    fn a_truncated_entry_is_not_a_hit_and_is_converted_again() {
+        let scratch = Scratch::new("truncated");
+        let cache = Cache::open(&scratch.0).unwrap();
+        let reverse = Reverse::new("reverse", 1);
+        let key = CacheKey::new(&reverse, b"input");
+        let path = cache.path_for(&key);
+        // An interrupted write, or a file another process left at the hashed
+        // path: the entry is there but holds none of the converter's output.
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"tu").unwrap();
+
+        assert_eq!(cache.get_or_convert(&reverse, b"input").unwrap(), path);
+        assert_eq!(reverse.runs(), 1, "the truncated entry was re-converted");
+        assert_eq!(std::fs::read(&path).unwrap(), b"tupni");
+        // The repaired entry is now a hit.
+        assert_eq!(cache.get_or_convert(&reverse, b"input").unwrap(), path);
+        assert_eq!(reverse.runs(), 1);
+    }
+
+    #[test]
+    fn a_stale_sidecar_is_rewritten_and_the_entry_converted_again() {
+        let scratch = Scratch::new("stale-sidecar");
+        let cache = Cache::open(&scratch.0).unwrap();
+        let reverse = Reverse::new("reverse", 1);
+        let path = cache.get_or_convert(&reverse, b"input").unwrap();
+        let side = path.with_extension("blake3");
+        // The entry is whole but its sidecar names another output.
+        std::fs::write(&side, "00").unwrap();
+
+        assert_eq!(cache.get_or_convert(&reverse, b"input").unwrap(), path);
+        assert_eq!(reverse.runs(), 2, "the stale sidecar forced re-conversion");
+        assert_eq!(
+            std::fs::read_to_string(&side).unwrap(),
+            blake3::hash(b"tupni").to_hex().to_string()
+        );
+        assert_eq!(cache.get_or_convert(&reverse, b"input").unwrap(), path);
+        assert_eq!(reverse.runs(), 2);
+    }
+
+    #[test]
     fn threads_converting_the_same_input_all_get_the_whole_output() {
         let scratch = Scratch::new("threads");
         let cache = Cache::open(&scratch.0).unwrap();
@@ -328,7 +414,7 @@ mod tests {
                 });
             }
         });
-        assert_eq!(files(&scratch.0).len(), 1);
+        assert_eq!(files(&scratch.0).len(), 2);
     }
 
     #[test]
