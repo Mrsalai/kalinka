@@ -363,23 +363,28 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             return;
         };
         let named = title.resources.map(|r| r.resource as This);
-        // Each resource stated as the title states it, where that holds
-        // the runtime's use; else moved for the dispatch (module comment).
-        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, ffx::legacy_state(title.resources[i].state), ffx::legacy_state(needs(i))))
-            .collect();
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
-        }
+        // The host resources first: a view the title placed in another
+        // texture's memory in another format is brought up to date by a
+        // copy (`crate::texture::alias`), which must be recorded while the
+        // textures are in the layouts the title left them in, before any
+        // of them is moved to the runtime's read below.
         let host: Vec<_> = (0..7)
             .map(|i| match i {
                 OUTPUT => crate::dlss::output_resource(list, named[i]),
                 _ => crate::dlss::input_resource(list, named[i]),
             })
             .collect();
+        // Each resource stated as the title states it, where that holds
+        // the runtime's use; else moved for the dispatch (module comment).
+        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+        let moved: Vec<(usize, u32, u32)> = (0..7)
+            .filter(|&i| !named[i].is_null() && host[i].is_some() && crate::resource::host_side(named[i]).is_some())
+            .filter(|&i| title.resources[i].state & needs(i) == 0)
+            .map(|i| (i, ffx::legacy_state(title.resources[i].state), ffx::legacy_state(needs(i))))
+            .collect();
+        for &(i, from, to) in &moved {
+            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+        }
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
         if missing.is_empty() {
