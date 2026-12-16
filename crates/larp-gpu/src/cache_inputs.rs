@@ -186,10 +186,10 @@ mod release_cache_tests {
         assert_eq!(reopened.hits.load(Ordering::Relaxed), 1);
         assert_eq!(reopened.misses.load(Ordering::Relaxed), 0);
         assert_eq!(reopened.cached_dxil(|| key(&current.finalize())), None);
+        // A new translation must be encoded with its own key checksum.
+        reopened.cached(b"container", || key(&current.finalize()), |_| Ok(hit)).unwrap();
+        assert_eq!(reopened.misses.load(Ordering::Relaxed), 1);
         drop(reopened);
-        let disk = Cache::open(dir.clone()).unwrap();
-        disk.store(&key(&current.finalize()), ENTRY).unwrap();
-        drop(disk);
         let reopened = ShaderCache::new();
         reopened.open(dir.clone());
         assert_eq!(reopened.cached_dxil(|| key(&current.finalize())), Some(vec![1, 2, 3, 4]));
