@@ -380,11 +380,18 @@ fn parse_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
 
 /// The 256 pipeline key prefixes. The scan records candidate files from
 /// directory metadata; a normal load verifies the header and payload hash.
-struct DiskIndex([RwLock<HashSet<[u8; 16]>>; 256]);
+struct DiskIndex {
+    entries: [RwLock<HashSet<[u8; 16]>>; 256],
+    // Lock-free 256-bit bitmap tracking which `00`..`ff` bucket dirs exist.
+    created_buckets: [AtomicU64; 4],
+}
 
 impl DiskIndex {
     fn scan(dir: &Path) -> Self {
-        let index = Self(std::array::from_fn(|_| RwLock::new(HashSet::new())));
+        let index = Self {
+            entries: std::array::from_fn(|_| RwLock::new(HashSet::new())),
+            created_buckets: [const { AtomicU64::new(0) }; 4],
+        };
         let Ok(entries) = std::fs::read_dir(dir) else {
             return index;
         };
@@ -398,6 +405,10 @@ impl DiskIndex {
                 Some((prefix, entry.path()))
             })
             .collect();
+
+        for &(prefix, _) in &buckets {
+            index.mark_bucket(prefix);
+        }
 
         let next = AtomicUsize::new(0);
         let scan_buckets = || {
@@ -422,7 +433,7 @@ impl DiskIndex {
                         Some(key)
                     })
                     .collect();
-                index.0[usize::from(*prefix)]
+                index.entries[usize::from(*prefix)]
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .extend(keys);
@@ -437,22 +448,45 @@ impl DiskIndex {
         index
     }
 
+    fn mark_bucket(&self, prefix: u8) {
+        let word = usize::from(prefix >> 6);
+        let mask = 1u64 << (prefix & 63);
+        self.created_buckets[word].fetch_or(mask, Relaxed);
+    }
+
+    fn clear_bucket(&self, prefix: u8) {
+        let word = usize::from(prefix >> 6);
+        let mask = 1u64 << (prefix & 63);
+        self.created_buckets[word].fetch_and(!mask, Relaxed);
+    }
+
+    fn ensure_bucket(&self, prefix: u8, parent: &Path) -> std::io::Result<()> {
+        let word = usize::from(prefix >> 6);
+        let mask = 1u64 << (prefix & 63);
+        if self.created_buckets[word].load(Relaxed) & mask != 0 {
+            return Ok(());
+        }
+        std::fs::create_dir_all(parent)?;
+        self.created_buckets[word].fetch_or(mask, Relaxed);
+        Ok(())
+    }
+
     fn contains(&self, key: &[u8; 16]) -> bool {
-        self.0[usize::from(key[0])]
+        self.entries[usize::from(key[0])]
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .contains(key)
     }
 
     fn insert(&self, key: [u8; 16]) {
-        self.0[usize::from(key[0])]
+        self.entries[usize::from(key[0])]
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key);
     }
 
     fn remove(&self, key: &[u8; 16]) {
-        self.0[usize::from(key[0])]
+        self.entries[usize::from(key[0])]
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(key);
@@ -1011,7 +1045,7 @@ static CREATED_DIRS: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn writer_count(logical: usize) -> usize {
-    (logical / 4).clamp(2, 6)
+    (logical / 2).clamp(2, 8)
 }
 
 fn shard(name: &str, count: usize) -> usize {
@@ -1162,7 +1196,10 @@ fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) 
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
     let key = parse_hex(name);
-    if !replace && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
+    if !replace
+        && key.is_none_or(|k| index.contains(&k))
+        && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+    {
         if let Some(key) = key {
             index.insert(key);
         }
@@ -1173,14 +1210,26 @@ fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) 
     let tmp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
     let written = (|| -> std::io::Result<()> {
         let parent = path.parent().expect("blob path has a parent");
-        ensure_parent_dir(parent)?;
+        let ensure_dir = |recreate: bool| -> std::io::Result<()> {
+            if let Some(key) = key {
+                if recreate {
+                    index.clear_bucket(key[0]);
+                }
+                index.ensure_bucket(key[0], parent)
+            } else {
+                if recreate {
+                    created_dirs()
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(parent);
+                }
+                ensure_parent_dir(parent)
+            }
+        };
+        ensure_dir(false)?;
         let mut file = match std::fs::File::create(&tmp) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                created_dirs()
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(parent);
-                ensure_parent_dir(parent)?;
+                ensure_dir(true)?;
                 std::fs::File::create(&tmp)?
             }
             result => result?,

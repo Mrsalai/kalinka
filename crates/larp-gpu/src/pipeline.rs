@@ -449,7 +449,10 @@ impl Shader {
             }
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, false, false, spill_cell);
+            let done = match self.translated.get().and_then(Option::as_ref) {
+                Some(base) => translate_with_native(&self.container, false, false, base),
+                None => translate(&self.container, false, false, spill_cell),
+            };
             drop(zone);
             match done {
                 Ok(mut t) => { t.store_dxil(); Some(t) },
@@ -504,7 +507,10 @@ impl Shader {
                 self.stage,
                 self.hash
             );
-            let done = translate(&self.container, quad, true, spill_cell);
+            let done = match self.translated.get().and_then(Option::as_ref) {
+                Some(base) => translate_with_native(&self.container, quad, true, base),
+                None => translate(&self.container, quad, true, spill_cell),
+            };
             drop(zone);
             match done {
                 Ok(mut t) => {
@@ -545,18 +551,20 @@ impl Shader {
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
-                    }
+                if self.stage != "pixel" || self.container.is_empty() {
+                    return None;
+                }
+                let base = self.translated()?;
+                if base.replaced {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
+                         mask are drawn whole"
+                    );
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, false, None);
+                let done = translate_with_native(&self.container, true, false, base);
                 drop(zone);
                 match done {
                     Ok(mut t) => { t.store_dxil();
@@ -827,6 +835,38 @@ fn translate(
         crate::shader_cache::host_shader(container)?
     };
     Ok(native_half(host, programs))
+}
+
+/// Translates `container` reusing the console-program metadata (`used`,
+/// `stores*`, `threads`) already decoded for `base` from the same container,
+/// avoiding duplicate DXBC parse, zlib inflate and GFX10 ISA decode.
+fn translate_with_native(
+    container: &[u8],
+    quad_masked: bool,
+    unpromoted: bool,
+    base: &Translated,
+) -> Result<Translated, String> {
+    crate::descriptor::host::probe_view_limit();
+    let host = if quad_masked && unpromoted {
+        crate::shader_cache::host_shader_quad_unpromoted(container)?
+    } else if quad_masked {
+        crate::shader_cache::host_shader_quad_masked(container)?
+    } else if unpromoted {
+        crate::shader_cache::host_shader_unpromoted(container)?
+    } else {
+        crate::shader_cache::host_shader(container)?
+    };
+    Ok(Translated {
+        host,
+        used: base.used.clone(),
+        stores: base.stores,
+        stores_by_address: base.stores_by_address,
+        stores_images: base.stores_images,
+        threads: base.threads,
+        replaced: false,
+        dxil: Mutex::new(None),
+        plan: OnceLock::new(),
+    })
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
@@ -1605,9 +1645,6 @@ fn recorded_pixels(
 /// Use Play's pixel selection so an accepted replacement has no mask variant,
 /// while a stripped or refused replacement can still use the translation.
 pub fn warm_recorded_quad_shaders(threads: usize) -> usize {
-    if !make::prewarm_quads() {
-        return 0;
-    }
     let quads = created::quads();
     let drawn = created::drawn();
     if quads.is_empty() && drawn.is_empty() {
@@ -1618,18 +1655,21 @@ pub fn warm_recorded_quad_shaders(threads: usize) -> usize {
         return 0;
     }
     let wanted = pixels.iter().map(String::as_str).collect();
-    let shaders: Vec<_> = created::selected_containers(&wanted)
+    let mut shaders: Vec<_> = created::selected_containers(&wanted)
         .into_values()
         .map(|mut stored| stored.resolve("pixel"))
         .collect();
     if shaders.is_empty() {
         return 0;
     }
+    // Schedule largest quad pixel containers first (LPT) to minimize tail wait.
+    shaders.sort_unstable_by_key(|a| std::cmp::Reverse(a.container.len()));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let warmed = std::sync::atomic::AtomicUsize::new(0);
     let workers = compile_budget(threads.min(shaders.len())).0;
     std::thread::scope(|scope| {
         let run = || {
+            disable_thread_power_throttling();
             while let Some(shader) = shaders.get(next.fetch_add(1, Ordering::Relaxed)) {
                 if shader.quad_translated().is_some() {
                     warmed.fetch_add(1, Ordering::Relaxed);

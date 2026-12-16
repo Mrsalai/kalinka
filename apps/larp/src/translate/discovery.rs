@@ -18,6 +18,9 @@ const BLOCK: usize = 1 << 20;
 // Match larp-shader/src/dxbc.rs. Reject impossible tables before a large
 // body can coalesce every other valid candidate into a single read.
 const MAX_DXBC_PARTS: usize = 256;
+// RAGE DirectStorage tiled texture databases (.ttpf) hold only GPU mip tiles,
+// never SGD5 archives or DXBC shader containers.
+const TILED_TEXTURE_MAGIC: &[u8; 4] = b"RDS5";
 
 fn reserve(buf: &mut Vec<u8>, size: usize) -> io::Result<()> {
     buf.try_reserve_exact(size)
@@ -86,12 +89,20 @@ pub(super) fn visit(path: &Path, mut emit: impl FnMut(Cow<'_, [u8]>) -> bool) ->
         let mut data = Vec::new();
         reserve(&mut data, len)?;
         file.take(len as u64).read_to_end(&mut data)?;
+        if data.starts_with(TILED_TEXTURE_MAGIC) {
+            return Ok(());
+        }
         if sgd5::is_sgd5(&data) && !visit_slice(&data, true, &mut emit) {
             return Ok(());
         }
         visit_slice(&data, false, &mut emit);
         return Ok(());
     }
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_ok() && &magic == TILED_TEXTURE_MAGIC {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(0))?;
     scan(&mut file, len, emit)
 }
 
@@ -376,5 +387,34 @@ mod tests {
         })
         .unwrap();
         assert_eq!(second, first);
+    }
+
+    #[test]
+    fn tiled_texture_databases_are_skipped_by_header_magic() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("vodka-rds5-{}-{nonce}", std::process::id()));
+        for padding in [0usize, BLOCK] {
+            let mut rds5 = b"RDS5".to_vec();
+            rds5.extend_from_slice(&raw(1, 32));
+            rds5.resize(rds5.len() + padding, 0);
+            std::fs::write(&path, &rds5)?;
+            let mut found = 0usize;
+            visit(&path, |_| {
+                found += 1;
+                true
+            })?;
+            assert_eq!(found, 0, "RDS5 file with padding {padding} must be skipped");
+
+            let mut other = b"9FPR".to_vec();
+            other.extend_from_slice(&raw(2, 32));
+            other.resize(other.len() + padding, 0);
+            std::fs::write(&path, &other)?;
+            visit(&path, |_| {
+                found += 1;
+                true
+            })?;
+            assert_eq!(found, 1, "non-RDS5 file with padding {padding} must be scanned");
+        }
+        std::fs::remove_file(&path)
     }
 }

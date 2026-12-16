@@ -68,8 +68,23 @@ impl Cache {
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
-        let hex = key.to_hex();
-        self.root.join(&hex[..2]).join(&hex[2..])
+        let hex = hex_bytes(key.as_bytes());
+        let hex = std::str::from_utf8(&hex).expect("hex is ASCII");
+        let mut out = std::ffi::OsString::with_capacity(self.root.as_os_str().len() + 66);
+        out.push(&self.root);
+        let needs_sep = !self
+            .root
+            .as_os_str()
+            .as_encoded_bytes()
+            .last()
+            .is_some_and(|&b| b == b'/' || b == b'\\');
+        if needs_sep {
+            out.push(std::path::MAIN_SEPARATOR_STR);
+        }
+        out.push(&hex[..2]);
+        out.push(std::path::MAIN_SEPARATOR_STR);
+        out.push(&hex[2..]);
+        PathBuf::from(out)
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
@@ -133,11 +148,33 @@ impl Cache {
     }
 }
 
+fn hex_bytes(bytes: &[u8; 32]) -> [u8; 64] {
+    const TABLE: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = TABLE[(b >> 4) as usize];
+        out[i * 2 + 1] = TABLE[(b & 0x0f) as usize];
+    }
+    out
+}
+
 fn tempfile_in(dir: &Path) -> PathBuf {
+    use std::fmt::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!(".tmp-{}-{n}", std::process::id()))
+    let mut out = std::ffi::OsString::with_capacity(dir.as_os_str().len() + 32);
+    out.push(dir);
+    let needs_sep = !dir
+        .as_os_str()
+        .as_encoded_bytes()
+        .last()
+        .is_some_and(|&b| b == b'/' || b == b'\\');
+    if needs_sep {
+        out.push(std::path::MAIN_SEPARATOR_STR);
+    }
+    let _ = write!(out, ".tmp-{}-{n}", std::process::id());
+    PathBuf::from(out)
 }
 
 #[cfg(test)]

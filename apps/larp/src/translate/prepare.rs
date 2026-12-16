@@ -323,6 +323,16 @@ impl Queue {
         }
     }
 
+    fn abort(&self) {
+        let mut q = lock(&self.state);
+        q.closed = true;
+        q.aborted = true;
+        q.waiting.clear();
+        self.ready.notify_all();
+        self.space.notify_all();
+        self.limit_changed.notify_all();
+    }
+
     fn finish(&self, size: usize) {
         let mut q = lock(&self.state);
         q.bytes -= size;
@@ -366,6 +376,7 @@ struct Stats {
     pipeline_time: Duration,
     total: Option<usize>,
     last_reported: Option<usize>,
+    printing_ready: bool,
 }
 
 impl Stats {
@@ -506,10 +517,18 @@ fn scan_parallel_with_interval(
     submit: &(impl Fn(Vec<u8>, blake3::Hash, &mut dyn FnMut()) -> Result<()> + Sync),
     report: &(impl Fn(usize, usize) + Sync),
 ) -> Result<(usize, Duration)> {
-    let files: Vec<PathBuf> = super::input_files(paths).map(|e| e.into_path()).collect();
+    let mut files: Vec<(PathBuf, u64)> = super::input_files(paths)
+        .map(|e| {
+            let len = e.metadata().map_or(0, |m| m.len());
+            (e.into_path(), len)
+        })
+        .collect();
     if files.is_empty() {
         return Ok((0, Duration::ZERO));
     }
+    // Scan largest files first (LPT) so large shader archives begin immediately
+    // across scanners without leaving a multi-GB archive as a late tail.
+    files.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
     let scanners = scanner_threads(files.len(), max_scanners);
     let next_file = AtomicUsize::new(0);
     let files_started = AtomicUsize::new(0);
@@ -548,7 +567,7 @@ fn scan_parallel_with_interval(
         larp_gpu::pipeline::disable_thread_power_throttling();
         while !stop.load(AtomicOrdering::Acquire) {
             let index = next_file.fetch_add(1, AtomicOrdering::Relaxed);
-            let Some(path) = files.get(index) else {
+            let Some((path, _)) = files.get(index) else {
                 break;
             };
             files_started.fetch_add(1, AtomicOrdering::Release);
@@ -695,152 +714,241 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     larp_hle::settings::prepare_screen_effects(&settings_path(&cfg, &paths));
     let cache_dir = cfg.cache_subdir("shaders")?;
     d3d12x::use_shader_cache(cache_dir.clone());
-    d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
-    let device = preparation_device(mode, d3d12x::prepare_host_for_cache, larp_gpu::shader_cache::pipeline_host)?;
-    let hardware_real = device.is_some() && !larp_gpu::pipeline::offline_warp();
-    let warp = device.filter(|_| !hardware_real).map(|h| (h, host::stub_ps()));
-    struct OfflinePreparingGuard(bool);
+
+    struct OfflinePreparingGuard;
     impl Drop for OfflinePreparingGuard {
         fn drop(&mut self) {
-            if self.0 {
-                larp_gpu::pipeline::set_offline_preparing(false);
-            }
+            larp_gpu::pipeline::set_offline_preparing(false);
         }
     }
-    let _offline_guard = OfflinePreparingGuard(hardware_real);
-    if hardware_real {
-        larp_gpu::pipeline::set_offline_preparing(true);
-        larp_gpu::pipeline::start_driver_cache_trim();
-    }
-    let mesh_support = warp
-        .as_ref()
-        .and_then(|(h, _)| larp_gpu::mesh_shader_support(&h.device));
-    #[cfg(feature = "diagnostics")]
-    if pipelines {
-        tracing::debug!(?mesh_support, hardware_real, "shader preparation: selected device validation capability");
-    }
-
-    println!("cache_dir    {}", cache_dir.display());
-    println!(
-        "host         wave32={} view_heap_limit={} view_title_limit={}",
-        larp_shader::emit::host_uses_wave32(),
-        larp_shader::emit::view_heap_limit(),
-        larp_shader::emit::view_title_limit()
-    );
-    println!("containers   scanning for shaders");
-    let _ = std::io::stdout().flush();
+    let _offline_guard = OfflinePreparingGuard;
 
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    // This pool starts before discovery, so unlike a batch it cannot cap
-    // an excessive --jobs value by the number of containers in advance.
-    let amd = emit::host_is_amd();
-    let hardware_cap = larp_gpu::pipeline::hardware_prepare_workers(logical, amd);
-    let (threads, compile_cap) =
-        prepare_worker_counts(jobs, logical, pipelines, hardware_real, amd, hardware_cap);
-    let slots = || larp_gpu::pipeline::compile_budget(threads);
-    let compile_slots = || larp_gpu::pipeline::compile_budget(compile_cap).0;
-    let compile_gate = CompileGate::default();
-    let queue = Queue::new(hardware_real);
+    let scan_cap = jobs.unwrap_or(logical).clamp(1, logical.max(24));
+    let queue = Queue::new(true);
     let stats = Mutex::new(Stats::default());
-    // A failed stub pair does not identify a failing gameplay pipeline.
-    // Keep a small sample of actual check errors, even on software devices
-    // that bypass the native compiler guard.
-    #[cfg(feature = "diagnostics")]
-    let rejection_samples = std::sync::atomic::AtomicUsize::new(0);
-    let start = Instant::now();
-    let drawn = if mode == PrepareMode::Balanced && !hardware_real {
-        larp_gpu::pipeline::drawn_shaders_to_prepare()
-    } else {
-        HashSet::new()
-    };
-    let history = start.elapsed();
+    let can_report = AtomicBool::new(false);
     let blocked_us = AtomicU64::new(0);
-    let ((total, hashing), discovery) = std::thread::scope(|scope| -> Result<_> {
-        let _producer = Close(&queue);
-        std::thread::Builder::new().name("larp-prepare-limits".into()).spawn_scoped(scope, || {
-            queue.report_status(PROGRESS_INTERVAL, print_status, || lock(&stats).report(print_status));
-        })?;
-        super::spawn_workers(scope, threads, || {
-            larp_gpu::pipeline::disable_thread_power_throttling();
-            let _worker = Close(&queue);
-            let mut stubs = VertexStubs::default();
-            while let Some((bytes, hash)) = queue.take(&slots) {
-                let size = bytes.capacity();
-                let before = Instant::now();
-                let mut shader = d3d12x::warm_container(&bytes);
-                let shader_time = before.elapsed();
-                let before = Instant::now();
-                let mut check = PipelineCheck::NotRequested;
-                let failure = if hardware_real && shader.as_ref().map_or(true, |s| s.stage == HwStage::Cs) {
-                    // An untranslated container can still have an interface-only
-                    // replacement. Its stage is only known after resolution.
-                    let hex = hash.to_hex();
-                    let name = &hex[..16];
-                    let _permit = compile_gate.acquire(&compile_slots);
-                    match larp_gpu::pipeline::prepare_hardware_compute_pipeline(bytes, name, shader) {
-                        Ok(result) => {
-                            if let Some(ok) = result {
-                                check = PipelineCheck::Attempted(ok);
-                            }
-                            None
+    let reporter = Mutex::new(ScanReporter::new(print_status));
+
+    // Overlap file discovery and replacement loading with D3D12 device
+    // initialization (~4.5s on NVIDIA). Progress output waits until the header
+    // lines are printed, and any initialization error aborts discovery cleanly.
+    let (hardware_real, threads, compile_cap, start, history, (total, hashing), discovery) =
+        std::thread::scope(|scope| -> Result<_> {
+            let replace_handle =
+                scope.spawn(|| d3d12x::shader_replace::open().map_err(anyhow::Error::msg));
+            let scanner_handle = scope.spawn(|| -> Result<_> {
+                let _producer = Close(&queue);
+                let scan_started = Instant::now();
+                let counts = scan_parallel_with_interval(
+                    &paths,
+                    scan_cap,
+                    SCAN_REPORT_INTERVAL,
+                    &|bytes, hash, on_wait| {
+                        let before = Instant::now();
+                        queue.push(
+                            bytes,
+                            hash,
+                            || byte_budget(larp_gpu::pipeline::compile_budget(scan_cap).0),
+                            on_wait,
+                        )?;
+                        blocked_us.fetch_add(
+                            before.elapsed().as_micros() as u64,
+                            AtomicOrdering::Relaxed,
+                        );
+                        Ok(())
+                    },
+                    &|files, unique| {
+                        if can_report.load(AtomicOrdering::Acquire) {
+                            lock(&reporter).report(files, unique, lock(&stats).done);
                         }
-                        Err(err) => Some(err),
-                    }
-                } else {
-                    if let Some(device) = &warp {
-                        let hex = hash.to_hex();
-                        let name = &hex[..16];
-                        let used = !drawn.is_empty() && drawn.contains(name);
-                        if (!amd || !larp_gpu::pipeline::left_out_on_amd(name))
-                            && shader.as_ref().map_or(true, |s| mode.wants_pipeline(s.stage, used))
-                        {
-                            shader = larp_gpu::pipeline::shader_for_preparation(&bytes, name, shader);
-                            if let Ok(s) = &shader {
-                                check = mode.check_resolved(s.stage, used, mesh_support, || {
-                                    let result = check_pipeline(device, name, s, &mut stubs);
-                                    #[cfg(feature = "diagnostics")]
-                                    if let Err(error) = &result
-                                        && rejection_samples.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4
-                                    {
-                                        tracing::debug!(container = name, stage = ?s.stage, %error, "shader preparation: pipeline check failed");
-                                    }
-                                    result.is_ok()
-                                });
-                            }
-                        }
-                    }
-                    drop(bytes);
-                    shader.err()
-                };
-                let pipeline_time = if pipelines { before.elapsed() } else { Duration::ZERO };
-                queue.finish(size);
+                    },
+                )?;
+                let scan_wall = scan_started.elapsed();
                 let mut s = lock(&stats);
-                s.record(failure.as_deref().map(|why| (why, hash)), check);
-                s.shader_time += shader_time;
-                s.pipeline_time += pipeline_time;
-                s.report_completion(print_status);
+                s.total = Some(counts.0);
+                if s.printing_ready {
+                    s.report(print_status);
+                }
+                Ok((counts, scan_wall))
+            });
+
+            let device_res = preparation_device(
+                mode,
+                d3d12x::prepare_host_for_cache,
+                larp_gpu::shader_cache::pipeline_host,
+            );
+            let replace_res = replace_handle
+                .join()
+                .expect("shader replacement loader panicked");
+            let device = match (replace_res, device_res) {
+                (Ok(()), Ok(device)) => device,
+                (Err(err), _) | (Ok(()), Err(err)) => {
+                    queue.abort();
+                    let _ = scanner_handle.join();
+                    return Err(err);
+                }
+            };
+            let hardware_real = device.is_some() && !larp_gpu::pipeline::offline_warp();
+            let warp = device.filter(|_| !hardware_real).map(|h| (h, host::stub_ps()));
+            if hardware_real {
+                larp_gpu::pipeline::set_offline_preparing(true);
+                larp_gpu::pipeline::start_driver_cache_trim();
             }
-        })?;
-        let reporter = Mutex::new(ScanReporter::new(print_status));
-        let scan_started = Instant::now();
-        let counts = scan_parallel_with_interval(
-            &paths,
-            threads,
-            SCAN_REPORT_INTERVAL,
-            &|bytes, hash, on_wait| {
-                let before = Instant::now();
-                queue.push(bytes, hash, || byte_budget(slots().0), on_wait)?;
-                blocked_us.fetch_add(before.elapsed().as_micros() as u64, AtomicOrdering::Relaxed);
+            let mesh_support = warp
+                .as_ref()
+                .and_then(|(h, _)| larp_gpu::mesh_shader_support(&h.device));
+            #[cfg(feature = "diagnostics")]
+            if pipelines {
+                tracing::debug!(?mesh_support, hardware_real, "shader preparation: selected device validation capability");
+            }
+
+            println!("cache_dir    {}", cache_dir.display());
+            println!(
+                "host         wave32={} view_heap_limit={} view_title_limit={}",
+                larp_shader::emit::host_uses_wave32(),
+                larp_shader::emit::view_heap_limit(),
+                larp_shader::emit::view_title_limit()
+            );
+            println!("containers   scanning for shaders");
+            let _ = std::io::stdout().flush();
+
+            can_report.store(true, AtomicOrdering::Release);
+            {
+                let mut s = lock(&stats);
+                s.printing_ready = true;
+                s.report(print_status);
+            }
+
+            // This pool starts while discovery runs, so unlike a batch it cannot cap
+            // an excessive --jobs value by the number of containers in advance.
+            let amd = emit::host_is_amd();
+            let hardware_cap = larp_gpu::pipeline::hardware_prepare_workers(logical, amd);
+            let (threads, compile_cap) =
+                prepare_worker_counts(jobs, logical, pipelines, hardware_real, amd, hardware_cap);
+            let slots = || larp_gpu::pipeline::compile_budget(threads);
+            let compile_slots = || larp_gpu::pipeline::compile_budget(compile_cap).0;
+            let compile_gate = CompileGate::default();
+            // A failed stub pair does not identify a failing gameplay pipeline.
+            // Keep a small sample of actual check errors, even on software devices
+            // that bypass the native compiler guard.
+            #[cfg(feature = "diagnostics")]
+            let rejection_samples = std::sync::atomic::AtomicUsize::new(0);
+            let start = Instant::now();
+            let drawn = if mode == PrepareMode::Balanced && !hardware_real {
+                larp_gpu::pipeline::drawn_shaders_to_prepare()
+            } else {
+                HashSet::new()
+            };
+            let history = start.elapsed();
+
+            let work_res = std::thread::scope(|work_scope| -> Result<_> {
+                std::thread::Builder::new()
+                    .name("larp-prepare-limits".into())
+                    .spawn_scoped(work_scope, || {
+                        queue.report_status(PROGRESS_INTERVAL, print_status, || {
+                            lock(&stats).report(print_status)
+                        });
+                    })?;
+                super::spawn_workers(work_scope, threads, || {
+                    larp_gpu::pipeline::disable_thread_power_throttling();
+                    let _worker = Close(&queue);
+                    let mut stubs = VertexStubs::default();
+                    while let Some((bytes, hash)) = queue.take(&slots) {
+                        let size = bytes.capacity();
+                        let before = Instant::now();
+                        let mut shader = d3d12x::warm_container(&bytes);
+                        let shader_time = before.elapsed();
+                        let before = Instant::now();
+                        let mut check = PipelineCheck::NotRequested;
+                        let failure = if hardware_real
+                            && shader.as_ref().map_or(true, |s| s.stage == HwStage::Cs)
+                        {
+                            // An untranslated container can still have an interface-only
+                            // replacement. Its stage is only known after resolution.
+                            let hex = hash.to_hex();
+                            let name = &hex[..16];
+                            let _permit = compile_gate.acquire(&compile_slots);
+                            match larp_gpu::pipeline::prepare_hardware_compute_pipeline(
+                                bytes, name, shader,
+                            ) {
+                                Ok(result) => {
+                                    if let Some(ok) = result {
+                                        check = PipelineCheck::Attempted(ok);
+                                    }
+                                    None
+                                }
+                                Err(err) => Some(err),
+                            }
+                        } else {
+                            if let Some(device) = &warp {
+                                let hex = hash.to_hex();
+                                let name = &hex[..16];
+                                let used = !drawn.is_empty() && drawn.contains(name);
+                                if (!amd || !larp_gpu::pipeline::left_out_on_amd(name))
+                                    && shader
+                                        .as_ref()
+                                        .map_or(true, |s| mode.wants_pipeline(s.stage, used))
+                                {
+                                    shader = larp_gpu::pipeline::shader_for_preparation(
+                                        &bytes, name, shader,
+                                    );
+                                    if let Ok(s) = &shader {
+                                        check =
+                                            mode.check_resolved(s.stage, used, mesh_support, || {
+                                                let result =
+                                                    check_pipeline(device, name, s, &mut stubs);
+                                                #[cfg(feature = "diagnostics")]
+                                                if let Err(error) = &result
+                                                    && rejection_samples.fetch_add(
+                                                        1,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    ) < 4
+                                                {
+                                                    tracing::debug!(container = name, stage = ?s.stage, %error, "shader preparation: pipeline check failed");
+                                                }
+                                                result.is_ok()
+                                            });
+                                    }
+                                }
+                            }
+                            drop(bytes);
+                            shader.err()
+                        };
+                        let pipeline_time = if pipelines {
+                            before.elapsed()
+                        } else {
+                            Duration::ZERO
+                        };
+                        queue.finish(size);
+                        let mut s = lock(&stats);
+                        s.record(failure.as_deref().map(|why| (why, hash)), check);
+                        s.shader_time += shader_time;
+                        s.pipeline_time += pipeline_time;
+                        s.report_completion(print_status);
+                    }
+                })?;
                 Ok(())
-            },
-            &|files, unique| lock(&reporter).report(files, unique, lock(&stats).done),
-        )?;
-        let scan_wall = scan_started.elapsed();
-        let mut s = lock(&stats);
-        s.total = Some(counts.0);
-        s.report(print_status);
-        Ok((counts, scan_wall))
-    })?;
+            });
+            if let Err(err) = work_res {
+                queue.abort();
+                let _ = scanner_handle.join();
+                return Err(err);
+            }
+            let (counts, scan_wall) = scanner_handle
+                .join()
+                .expect("shader discovery thread panicked")?;
+            Ok((
+                hardware_real,
+                threads,
+                compile_cap,
+                start,
+                history,
+                counts,
+                scan_wall,
+            ))
+        })?;
     let blocked = Duration::from_micros(blocked_us.load(AtomicOrdering::Relaxed));
 
     if total == 0 {
