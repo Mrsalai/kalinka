@@ -227,7 +227,10 @@ impl ImageInfo {
                 continue;
             }
             // Header values are untrusted: an offset near 4 GiB overflows.
-            let offset = s.file_offset.checked_add(delta)?;
+            let offset = match s.file_offset.checked_add(delta) {
+                Some(o) => o,
+                None => continue,
+            };
             match best {
                 Some((best_rva, _)) if best_rva >= s.rva => {}
                 _ => best = Some((s.rva, offset)),
@@ -479,6 +482,16 @@ mod tests {
         let high = section(".high", 0x1000, 0x2000, 0x2000, 0x2000);
         let img = info(vec![low, high]);
         assert_eq!(img.rva_to_file_offset(0x1800), Some(0x2800));
+    }
+
+    #[test]
+    fn rva_to_file_offset_overflowing_section_is_skipped() {
+        // An untrusted header with a file_offset near 4 GiB must not abort the
+        // whole scan: a later valid section covering the same RVA still wins.
+        let bad = section(".bad", 0x0, 0x2000, u32::MAX - 0x100, 0x2000);
+        let good = section(".good", 0x1000, 0x1000, 0x800, 0x1000);
+        let img = info(vec![bad, good]);
+        assert_eq!(img.rva_to_file_offset(0x1000), Some(0x800));
     }
 
     #[test]
