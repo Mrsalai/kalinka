@@ -31,6 +31,11 @@ use std::time::SystemTime;
 mod shader_output;
 
 fn main() {
+    // Match the native shader worker stack for threads created by the C++ runtime.
+    #[cfg(feature = "spm")]
+    if std::env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-msvc") {
+        println!("cargo:rustc-link-arg-bin=vodka=/STACK:8388608");
+    }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support/shader_output.rs");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {

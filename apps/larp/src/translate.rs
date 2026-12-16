@@ -879,6 +879,13 @@ fn open_host<H>(pipelines: bool, make: impl FnOnce() -> Result<H, String>) -> Re
 /// Runs `work` on `threads` threads at once, each given the one `host`.
 fn pool<H: Sync>(threads: usize, host: Option<&H>, work: impl Fn(Option<&H>) -> Result<()> + Sync) -> Result<()> {
     let failure = std::sync::OnceLock::new();
+    if larp_formats::runtime::enabled() {
+        let n = larp_formats::runtime::background(threads);
+        larp_formats::runtime::drain(n, || {
+            if let Err(error) = work(host) { let _ = failure.set(error); }
+        });
+        return failure.into_inner().map_or(Ok(()), Err);
+    }
     std::thread::scope(|scope| {
         spawn_workers(scope, threads, || {
             if let Err(error) = work(host) {

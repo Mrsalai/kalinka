@@ -19,9 +19,9 @@ extern "C" fn execute<F: FnOnce() + Send>(ctx: *mut c_void, index: i32) {
 
 fn dispatch<F: FnOnce() + Send>(jobs: impl ExactSizeIterator<Item = F>) {
     let count = jobs.len();
-    assert!((1..=4).contains(&count));
+    assert!((1..=8).contains(&count));
     let mut slots = jobs.map(|job| Slot(Some(job), Ok(())));
-    let mut batch: [_; 4] = std::array::from_fn(|_| slots.next().unwrap_or(Slot(None, Ok(()))));
+    let mut batch: [_; 8] = std::array::from_fn(|_| slots.next().unwrap_or(Slot(None, Ok(()))));
     // SAFETY: Both backends join before returning. Stack storage stays live through the barrier.
     unsafe {
         spm_bands(
@@ -49,6 +49,27 @@ pub(super) fn texture(jobs: impl ExactSizeIterator<Item = impl FnOnce() + Send>)
         return jobs.for_each(|job| job());
     };
     timed(count, |_| dispatch(jobs));
+}
+
+pub(crate) fn drain(n: usize, work: &(impl Fn() + Sync)) {
+    admitted(n, |count| {
+        if count < 2 {
+            work()
+        } else {
+            dispatch((0..count).map(|_| work))
+        }
+    });
+}
+
+fn admitted(n: usize, run: impl FnOnce(usize)) {
+    if n < 2 {
+        return run(1);
+    }
+    let Ok(_guard) = ACTIVE.try_lock() else {
+        return run(1);
+    };
+    let lease = crate::runtime::acquire(n);
+    timed(lease.count().max(1), run);
 }
 
 fn timed(n: usize, run: impl FnOnce(usize)) {

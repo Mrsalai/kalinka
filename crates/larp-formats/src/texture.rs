@@ -943,7 +943,8 @@ impl Layout {
             1
         };
         let helpers = Helpers::take(&DETILE_HELPERS_BUSY, wanted.saturating_sub(1));
-        let workers = 1 + helpers.0;
+        let permits = crate::runtime::helpers(helpers.0);
+        let workers = 1 + permits.count();
         if workers <= 1 {
             for u in 0..units {
                 tile_row(src, dst, 0, (u / tile_rows) as u32, u % tile_rows);
