@@ -214,13 +214,13 @@ fn replacement_inputs() {
         });
     let build = include_str!("../../../apps/larp/build.rs");
     pin(
-        "replacement sources and compiler options including Full tile reduction",
+        "replacement sources and compiler options including Full tile reduction and atlas broadcasts",
         sources.chain([
             section(build, "const STAGES:", "fn modified(").to_owned(),
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "2a1d28888c56f7560f73506fd7015eafc31693f569d1fe37cb861cbd9a868e66",
+        "de1ed286d085f02992a2f37b5b621bece5bb234eb3b5a1faab2d39b7f06137dd",
     );
 }
 
@@ -283,7 +283,7 @@ fn shipped_replacements() {
         })
         .collect();
     // Keep the published list intact. Full now reduces both Wave32 halves
-    // of the tile. Its interface, views and all other programs must match.
+    // of the tile. Its interface and views must still match.
     assert_eq!(
         expected.insert(
             "07c93bfb77fecebb.compute.dxil",
@@ -292,6 +292,36 @@ fn shipped_replacements() {
         Some("7cc196a3f7decc337f35036853e84d75bc9d219c416569f6efc86e17f7ddb150")
     );
     assert_eq!(expected.len(), 182);
+    // Only the four atlas shaders change with the shared wave reduction.
+    assert_eq!(
+        expected.insert(
+            "002e93a6cc2aa355.compute.dxil",
+            "4acb8c74c1ef58f8ac8c932005b8ff78b2d35c4418c2f721c3e4a527318206ff",
+        ),
+        Some("29a9b3b7e9771f6f13161212b82cc83ec6afad7132f9e17a9f675b0e4d6799e3")
+    );
+    assert_eq!(
+        expected.insert(
+            "0e64f14fae060d04.compute.dxil",
+            "11a4b4eaf90f26e33d3834c4238827ab0f687c7b9e156a7c32878fdd6797abee",
+        ),
+        Some("a036d1497769df4aa1af18259cc45afaea24ea9f6331abd96c7150272bc164e7")
+    );
+    assert_eq!(
+        expected.insert(
+            "96ccb14ef981fd85.compute.dxil",
+            "05c6552e8122994dd100fdb4096ab1f2b83803082714a51203714f00a01ab2cf",
+        ),
+        Some("d7c036663398cc2d890d7d87cb618006ae2762d3f50148b7dd0c4cc923721ba0")
+    );
+    assert_eq!(
+        expected.insert(
+            "dbdbf36298727135.compute.dxil",
+            "8d8bf3bafef3137e2828fbe93189c31f4daf16491ce48d1b25976f169ba18ee7",
+        ),
+        Some("0d7b22c15933e3129e7c94c99827ac9f7b6239e4e39bbfa8a007d493a5178862")
+    );
+
     let mut names = Vec::new();
     for path in files(&dir) {
         let name = path
