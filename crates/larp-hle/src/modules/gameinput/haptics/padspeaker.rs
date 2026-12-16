@@ -10,17 +10,15 @@
 //! `LARP_PADSPEAKER_MOVE=1`. Those groups run hot (peaks above 0 dBFS before
 //! the mix's gain), hence the default gain of -12 dB and a soft clip.
 //!
-//! Solo (for finding which group carries a sound, only with `LARP_MIXLOG=1`):
-//! the live meter (`scripts/channel-meter.pyw`) sends `SOLO` + a group index (i16, -1 off) to
-//! UDP 127.0.0.1:47801. While a group is soloed, the main output groups are
-//! silenced and only that group plays, on the pad's speaker. `1000 + c`
-//! solos channel `c` of group 0 (Bed Channels) alone.
-//!
 //! The ringtone: the phone's ring plays straight into group 0 (Bed
 //! Channels), front left and right, next to the submixes that feed it. Bed
 //! minus SFX Mix (2) and Speech (3) on those two channels leaves the sounds
-//! put there directly, which is the ring (`LARP_PADSPEAKER_RING=0` drops it;
-//! the meter's solo code 2000 plays it alone).
+//! put there directly, which is the ring (`LARP_PADSPEAKER_RING=0` drops it).
+//!
+//! The group indices belong to one build of the title. The mixer hook already
+//! needs that build's code at its address; on top of that nothing is taken
+//! unless the mixer has that build's [`TITLE_GROUPS`] groups, with
+//! `PadHaptics` at [`TITLE_PAD_HAPTICS`].
 //!
 //! The police scanner shares the voice groups with GPS and calls; while
 //! ScannerFE (79) carries sound, the voice groups are softened on the pad:
@@ -41,11 +39,15 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_GROUPS: usize = 256;
 const MAX_SLOTS: usize = 16;
+/// The mix groups of the build the indices here are from, and the index of
+/// its `PadHaptics`.
+const TITLE_GROUPS: usize = 129;
+const TITLE_PAD_HAPTICS: usize = 126;
 /// Input samples (48 kHz) per report: 64/3000 s.
 const IN_PER_REPORT: usize = 1024;
 /// Speaker frames per report after resampling to 45 kHz.
@@ -70,13 +72,6 @@ static MOVE: AtomicBool = AtomicBool::new(false);
 /// Group index -> ring slot + 1 (0: not taken).
 static SLOT_OF: [AtomicU8; MAX_GROUPS] = [const { AtomicU8::new(0) }; MAX_GROUPS];
 static RINGS: Mutex<Vec<VecDeque<f32>>> = Mutex::new(Vec::new());
-/// The soloed group's index, -1 for none.
-static SOLO: AtomicI32 = AtomicI32::new(-1);
-/// The ring the soloed group plays from (after the configured ones).
-static SOLO_RING: AtomicUsize = AtomicUsize::new(0);
-const SOLO_PORT: u16 = 47801;
-/// Solo code for the ringtone (Bed minus its submixes).
-const SOLO_RING_CODE: i32 = 2000;
 /// Groups subtracted from Bed Channels' front pair.
 const BED_SUBMIXES: [usize; 2] = [2, 3];
 const SCANNER_GROUP: usize = 79;
@@ -147,8 +142,6 @@ fn scanner_active() -> bool {
 static RING_ON: AtomicBool = AtomicBool::new(false);
 /// The ring's ring buffer index.
 static RING_SLOT: AtomicUsize = AtomicUsize::new(0);
-/// The ring's peak since the meter last read it, f32 bits.
-pub(super) static RING_PEAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The submixes' latest front-left/right frames.
 static SUBMIX_FRONT: Mutex<[[[f32; super::FRAME]; 2]; 2]> =
     Mutex::new([[[0.0; super::FRAME]; 2]; 2]);
@@ -191,8 +184,7 @@ pub(super) fn init() {
             SLOT_OF[g].store(slots as u8, Ordering::Relaxed);
         }
     }
-    SOLO_RING.store(slots, Ordering::Relaxed);
-    RING_SLOT.store(slots + 1, Ordering::Relaxed);
+    RING_SLOT.store(slots, Ordering::Relaxed);
     RING_ON.store(
         flag("LARP_PADSPEAKER_RING") != Some(false),
         Ordering::Relaxed,
@@ -209,7 +201,7 @@ pub(super) fn init() {
         scanner_eq_db,
         "padspeaker: scanner softening (1.7 kHz cut)"
     );
-    *rings() = vec![VecDeque::with_capacity(BACKLOG + 256); slots + 2];
+    *rings() = vec![VecDeque::with_capacity(BACKLOG + 256); slots + 1];
     MOVE.store(
         flag("LARP_PADSPEAKER_MOVE") == Some(true),
         Ordering::Relaxed,
@@ -226,7 +218,6 @@ pub(super) fn init() {
     );
     let gain = 10f32.powf(gain_db / 20.0);
     ENABLED.store(true, Ordering::Release);
-    #[cfg(windows)]
     if let Err(e) = std::thread::Builder::new()
         .name("larp-padspeaker".into())
         .spawn(move || sender::run(gain))
@@ -235,14 +226,6 @@ pub(super) fn init() {
         tracing::warn!(error = %e, "padspeaker: the sender thread did not start");
         return;
     }
-    // Solo is a diagnostic for the live meter: only with `LARP_MIXLOG=1`.
-    if std::env::var("LARP_MIXLOG").is_ok_and(|v| v.trim() == "1")
-        && let Err(e) = std::thread::Builder::new()
-            .name("larp-padspeaker-solo".into())
-            .spawn(listen_solo)
-    {
-        tracing::warn!(error = %e, "padspeaker: the solo listener did not start");
-    }
     tracing::info!(
         groups = %list,
         haptics = HAPTICS_ON.load(Ordering::Relaxed),
@@ -250,41 +233,6 @@ pub(super) fn init() {
         gain_db,
         "padspeaker: these mix groups go to the DualSense speaker over Bluetooth (LARP_PADSPEAKER, LARP_PADSPEAKER_GROUPS, LARP_PADSPEAKER_MOVE, LARP_PADSPEAKER_GAIN_DB)"
     );
-}
-
-/// Takes solo requests from the meter.
-fn listen_solo() {
-    let socket = match std::net::UdpSocket::bind(("127.0.0.1", SOLO_PORT)) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(error = %e, "padspeaker: solo port not bound");
-            return;
-        }
-    };
-    let mut buf = [0u8; 16];
-    loop {
-        let Ok((n, _)) = socket.recv_from(&mut buf) else {
-            continue;
-        };
-        if n < 6 || &buf[..4] != b"SOLO" {
-            continue;
-        }
-        let g = i32::from(i16::from_le_bytes([buf[4], buf[5]]));
-        let g = if (0..MAX_GROUPS as i32).contains(&g)
-            || (1000..1016).contains(&g)
-            || g == SOLO_RING_CODE
-        {
-            g
-        } else {
-            -1
-        };
-        if SOLO.swap(g, Ordering::Relaxed) != g {
-            if let Some(r) = rings().get_mut(SOLO_RING.load(Ordering::Relaxed)) {
-                r.clear();
-            }
-            tracing::info!(group = g, "padspeaker: solo (-1: off)");
-        }
-    }
 }
 
 /// The group's frame mixed to mono (its first two channels).
@@ -394,9 +342,7 @@ unsafe fn silence(group: usize) {
 /// # Safety
 /// `base` is the mapped title image and `group` a live group.
 pub(super) unsafe fn observe(base: usize, group: usize) {
-    let connected = CONNECTED.load(Ordering::Relaxed);
-    // The live meter shows the ring with or without a pad.
-    if !ENABLED.load(Ordering::Relaxed) || !(connected || super::mixlog::on()) {
+    if !ENABLED.load(Ordering::Relaxed) || !CONNECTED.load(Ordering::Relaxed) {
         return;
     }
     // SAFETY: as `pad_haptics_group` and `take` read them.
@@ -407,11 +353,12 @@ pub(super) unsafe fn observe(base: usize, group: usize) {
         }
         let count = std::ptr::read_volatile((manager + super::GROUP_COUNT) as *const u32) as usize;
         let groups = std::ptr::read_volatile((manager + super::GROUPS) as *const usize);
-        if groups == 0 || group < groups || (group - groups) % super::GROUP_SIZE != 0 {
+        let Some(index) = super::group_index(groups, count.min(MAX_GROUPS), group) else {
             return;
-        }
-        let index = (group - groups) / super::GROUP_SIZE;
-        if index >= count.min(MAX_GROUPS) {
+        };
+        // Another build's indices (or a mixer still being set up): hands off.
+        let haptics_at = groups + TITLE_PAD_HAPTICS * super::GROUP_SIZE;
+        if count != TITLE_GROUPS || super::pad_haptics_group(base) != Some(haptics_at) {
             return;
         }
         // Submixes' front pair, then the ring out of Bed Channels.
@@ -423,41 +370,13 @@ pub(super) unsafe fn observe(base: usize, group: usize) {
                 front[k][c] = channel_of(group, c).unwrap_or([0.0; super::FRAME]);
             }
         }
-        let ring = if index == 0 { ring_of(group) } else { None };
-        if let Some(ring) = &ring {
-            let peak = ring.iter().fold(0f32, |m, s| m.max(s.abs()));
-            if peak > f32::from_bits(RING_PEAK.load(Ordering::Relaxed)) {
-                RING_PEAK.store(peak.to_bits(), Ordering::Relaxed);
-            }
+        if index == 0
+            && RING_ON.load(Ordering::Relaxed)
+            && let Some(ring) = ring_of(group)
+        {
+            push(RING_SLOT.load(Ordering::Relaxed), &ring);
         }
-        let solo = SOLO.load(Ordering::Relaxed);
-        if solo >= 0 {
-            if solo == SOLO_RING_CODE {
-                if let Some(ring) = &ring {
-                    push(SOLO_RING.load(Ordering::Relaxed), ring);
-                }
-            } else if solo >= 1000 {
-                if index == 0 {
-                    if let Some(one) = channel_of(group, (solo - 1000) as usize) {
-                        push(SOLO_RING.load(Ordering::Relaxed), &one);
-                    }
-                }
-            } else if index == solo as usize {
-                if let Some(mono) = mono_of(group) {
-                    push(SOLO_RING.load(Ordering::Relaxed), &mono);
-                }
-            }
-            if std::ptr::read_volatile((group + super::GROUP_OUTPUT) as *const usize) != 0 {
-                silence(group);
-            }
-            return;
-        }
-        if let Some(ring) = &ring {
-            if RING_ON.load(Ordering::Relaxed) {
-                push(RING_SLOT.load(Ordering::Relaxed), ring);
-            }
-        }
-        if HAPTICS_ON.load(Ordering::Relaxed) && super::pad_haptics_group(base) == Some(group) {
+        if HAPTICS_ON.load(Ordering::Relaxed) && group == haptics_at {
             take_haptics(group);
             return;
         }
@@ -496,7 +415,7 @@ pub(super) unsafe fn observe(base: usize, group: usize) {
             }
         }
         push(slot - 1, &mono);
-        if connected && MOVE.load(Ordering::Relaxed) {
+        if MOVE.load(Ordering::Relaxed) {
             silence(group);
         }
     }
@@ -607,7 +526,6 @@ fn build_report(
     report[REPORT_BYTES - 4..].copy_from_slice(&crc.to_le_bytes());
 }
 
-#[cfg(windows)]
 mod sender {
     use super::*;
     use opus_pure::{Application, OpusEncoder, RateControl};
@@ -933,5 +851,249 @@ mod tests {
         let mut out = [0f32; OUT_PER_REPORT];
         resample(&input, &mut out);
         assert!(out.iter().all(|&s| (s - 0.5).abs() < 1e-6));
+    }
+
+    /// Runs the calling test alone in a child process, as these tests set
+    /// the module's globals. True in the child.
+    fn isolated(child: &str) -> bool {
+        if std::env::var_os(child).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(child, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    /// The title's mixer as `observe` reads it: an image with the manager
+    /// pointer and `PadHaptics`'s index, and stereo groups with buffers.
+    struct Mixer {
+        image: Vec<u64>,
+        manager: Vec<u64>,
+        groups: Vec<u64>,
+        buffers: Vec<[f32; super::super::FRAME]>,
+    }
+
+    impl Mixer {
+        fn new() -> Self {
+            use super::super as h;
+            let mut m = Self {
+                image: vec![0; h::PAD_HAPTICS_ID.max(h::MANAGER) / 8 + 2],
+                manager: vec![0; 8],
+                groups: vec![0; TITLE_GROUPS * h::GROUP_SIZE / 8],
+                buffers: vec![[0.0; h::FRAME]; TITLE_GROUPS * 2],
+            };
+            let manager = m.manager.as_mut_ptr() as usize;
+            let groups = m.groups.as_mut_ptr() as usize;
+            let buffers = m.buffers.as_mut_ptr();
+            // SAFETY: all inside the vectors above, at the title's offsets.
+            unsafe {
+                ((m.base() + h::MANAGER) as *mut usize).write(manager);
+                ((manager + h::GROUPS) as *mut usize).write(groups);
+                for g in 0..TITLE_GROUPS {
+                    let at = groups + g * h::GROUP_SIZE;
+                    ((at + h::GROUP_CHANNELS) as *mut u32).write(2);
+                    for c in 0..2 {
+                        ((at + h::GROUP_BUFFERS) as *mut *mut f32)
+                            .add(c)
+                            .write(buffers.add(g * 2 + c).cast());
+                    }
+                }
+            }
+            m.identify(TITLE_GROUPS, TITLE_PAD_HAPTICS);
+            m
+        }
+
+        fn base(&self) -> usize {
+            self.image.as_ptr() as usize
+        }
+
+        fn identify(&mut self, count: usize, pad_haptics: usize) {
+            let id = self.image.as_mut_ptr() as usize + super::super::PAD_HAPTICS_ID;
+            let at = self.manager.as_mut_ptr() as usize + super::super::GROUP_COUNT;
+            // SAFETY: inside the image and the manager.
+            unsafe {
+                (id as *mut u16).write(pad_haptics as u16);
+                (at as *mut u32).write(count as u32);
+            }
+        }
+
+        fn set(&mut self, group: usize, left: f32, right: f32) {
+            self.buffers[group * 2].fill(left);
+            self.buffers[group * 2 + 1].fill(right);
+        }
+
+        fn step(&self, group: usize) {
+            self.step_at(group, 0);
+        }
+
+        fn step_at(&self, group: usize, off: usize) {
+            let at = self.groups.as_ptr() as usize + group * super::super::GROUP_SIZE + off;
+            // SAFETY: a group of ours; `off` is refused before any read of it.
+            unsafe { observe(self.base(), at) };
+        }
+    }
+
+    fn taken() -> Vec<f32> {
+        rings()
+            .iter_mut()
+            .flat_map(|r| r.drain(..).collect::<Vec<_>>())
+            .collect()
+    }
+
+    #[test]
+    fn only_the_pads_sounds_are_taken_and_only_for_a_connected_pad() {
+        if !isolated("LARP_TEST_PADSPEAKER_ROUTING") {
+            return;
+        }
+        // As `init` sets it up, without the sender: voice group 120 and the ring.
+        SLOT_OF[120].store(1, Ordering::Relaxed);
+        RING_SLOT.store(1, Ordering::Relaxed);
+        RING_ON.store(true, Ordering::Relaxed);
+        HAPTICS_ON.store(true, Ordering::Relaxed);
+        MOVE.store(true, Ordering::Relaxed);
+        SCANNER_GAIN.store(0.5f32.to_bits(), Ordering::Relaxed);
+        *rings() = vec![VecDeque::new(); 2];
+        ENABLED.store(true, Ordering::Relaxed);
+        let mut m = Mixer::new();
+        for g in 0..TITLE_GROUPS {
+            m.set(g, 0.25, 0.25);
+        }
+
+        // No pad: nothing is taken, and MOVE leaves the voice on the main mix.
+        for g in 0..TITLE_GROUPS {
+            m.step(g);
+        }
+        assert!(taken().is_empty() && haptics().is_empty());
+        assert_eq!(m.buffers[240][0], 0.25);
+
+        CONNECTED.store(true, Ordering::Relaxed);
+        // Another build's mixer, and a pointer that is not a group's start.
+        for (count, id) in [(TITLE_GROUPS - 1, 126), (TITLE_GROUPS, 125)] {
+            m.identify(count, id);
+            m.step(120);
+            m.step(id);
+        }
+        m.identify(TITLE_GROUPS, TITLE_PAD_HAPTICS);
+        m.step_at(120, 8);
+        assert!(taken().is_empty() && haptics().is_empty());
+
+        // Music, radio and the world's sounds (43: the helicopter) stay off the pad.
+        for g in [1, 43, 112] {
+            m.step(g);
+        }
+        assert!(taken().is_empty());
+
+        // The voice goes to its ring and, with MOVE, off the main mix.
+        m.step(120);
+        assert_eq!(*rings()[0].make_contiguous(), [0.25; super::super::FRAME]);
+        assert_eq!(m.buffers[240], [0.0; super::super::FRAME]);
+        taken();
+
+        // The ring is what Bed Channels holds beyond SFX Mix and Speech.
+        m.set(2, 0.1, 0.2);
+        m.set(3, 0.2, 0.1);
+        m.set(0, 0.7, 0.5);
+        for g in [2, 3, 0] {
+            m.step(g);
+        }
+        let ring = taken();
+        assert_eq!(ring.len(), super::super::FRAME);
+        assert!(ring.iter().all(|s| (s - 0.3).abs() < 1e-6));
+
+        // PadHaptics goes to the actuators, in stereo, not to the speaker.
+        m.set(126, 0.5, -0.5);
+        m.step(126);
+        assert_eq!(haptics().len(), super::super::FRAME);
+        assert_eq!(haptics()[0], [0.5, -0.5]);
+        assert!(taken().is_empty());
+
+        // While the scanner plays, the voice is softened.
+        m.step(79);
+        m.set(120, 0.25, 0.25);
+        m.step(120);
+        assert!(taken().iter().all(|s| (s - 0.125).abs() < 1e-6));
+    }
+
+    #[test]
+    fn the_sender_plays_routes_and_sleeps() {
+        use super::super::super::playstation::{
+            BT_DUALSENSE, BT_DUALSENSE_SET, SPEAKER_ROUTE, Sony, Triggers,
+            rumble_report_with_lightbar,
+        };
+        use std::os::windows::ffi::OsStrExt;
+        if !isolated("LARP_TEST_PADSPEAKER_SENDER") {
+            return;
+        }
+        fn wait(what: &str, mut done: impl FnMut() -> bool) {
+            let start = Instant::now();
+            while !done() {
+                assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // A file in the pad's place; each report is written over the last.
+        let file = std::env::temp_dir().join(format!("larp-padspeaker-{}", std::process::id()));
+        let connect = |on: bool| {
+            let path = on.then(|| file.as_os_str().encode_wide().collect::<Vec<u16>>());
+            *BT_DUALSENSE.lock().unwrap() = path;
+            BT_DUALSENSE_SET.notify_all();
+        };
+        let output = || {
+            rumble_report_with_lightbar(Sony::DualSense, true, 0, 0, 0, Triggers::default(), None)
+        };
+        let quiet = output();
+        *rings() = vec![VecDeque::new()];
+        std::thread::spawn(|| sender::run(1.0));
+
+        // Two connections: the second is the pad coming back mid-game.
+        for _ in 0..2 {
+            std::fs::write(&file, []).unwrap();
+            assert!(!CONNECTED.load(Ordering::Relaxed));
+            connect(true);
+            wait("connected", || CONNECTED.load(Ordering::Relaxed));
+            // Silence sends nothing.
+            std::thread::sleep(PERIOD * 4);
+            assert_eq!(std::fs::metadata(&file).unwrap().len(), 0);
+            assert!(!SPEAKER_ROUTE.load(Ordering::Relaxed));
+
+            let tone: Vec<f32> = (0..BACKLOG)
+                .map(|i| (i as f32 * 0.06).sin() * 0.5)
+                .collect();
+            let mut sent = Vec::new();
+            wait("a whole report", || {
+                push(0, &tone);
+                sent = std::fs::read(&file).unwrap_or_default();
+                sent.len() == REPORT_BYTES && sent[543..] == crc32(&sent[..543]).to_le_bytes()
+            });
+            assert_eq!((sent[0], sent[140], sent[141]), (0x39, 0xd3, 200));
+            assert!(sent[142..542].iter().any(|&b| b != 0));
+
+            // The pad's ordinary report now sends the audio to its speaker.
+            let routed = output();
+            assert_eq!(routed[3], quiet[3] | 0xa0);
+            assert_eq!(routed[4], quiet[4] | 0x80);
+            assert_eq!((routed[8], routed[10], routed[40]), (0x64, 0x30, 0x02));
+            assert_eq!(routed[74..78], crc32(&routed[..74]).to_le_bytes());
+
+            connect(false);
+            wait("asleep", || {
+                !CONNECTED.load(Ordering::Relaxed) && !SPEAKER_ROUTE.load(Ordering::Relaxed)
+            });
+            assert_eq!(output(), quiet);
+        }
+        let _ = std::fs::remove_file(&file);
     }
 }

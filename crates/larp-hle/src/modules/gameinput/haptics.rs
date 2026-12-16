@@ -37,7 +37,6 @@ use std::sync::Mutex;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod cadence;
 #[cfg(windows)]
-mod mixlog;
 mod padspeaker;
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
@@ -247,6 +246,14 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
     }
 }
 
+/// The index of the group at `group` in the `count` groups at `groups`;
+/// `None` when it is not the start of one of them.
+#[cfg(windows)]
+fn group_index(groups: usize, count: usize, group: usize) -> Option<usize> {
+    let offset = group.checked_sub(groups).filter(|_| groups != 0)?;
+    (offset % GROUP_SIZE == 0 && offset / GROUP_SIZE < count).then_some(offset / GROUP_SIZE)
+}
+
 /// In front of the mixer's per-group output step.
 unsafe extern "system" fn output_step(group: usize) -> usize {
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -257,7 +264,6 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
     #[cfg(windows)]
     // SAFETY: the title's live group on its mixer thread, image mapped.
     unsafe {
-        mixlog::observe(IMAGE.load(Ordering::Relaxed), group);
         padspeaker::observe(IMAGE.load(Ordering::Relaxed), group);
     }
     let feedback = super::Feedback::current();
@@ -605,7 +611,6 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
     HOOKED.store(true, Ordering::Release);
-    mixlog::init();
     padspeaker::init();
     #[cfg(feature = "diagnostics")]
     cadence::on_hook(Ok(()));
@@ -925,6 +930,18 @@ pub(super) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_groups_start_has_an_index() {
+        let at = 0x1_0000;
+        assert_eq!(group_index(at, 3, at), Some(0));
+        assert_eq!(group_index(at, 3, at + 2 * GROUP_SIZE), Some(2));
+        assert_eq!(group_index(at, 3, at + 3 * GROUP_SIZE), None);
+        assert_eq!(group_index(at, 3, at + GROUP_SIZE + 8), None);
+        assert_eq!(group_index(at, 3, at - GROUP_SIZE), None);
+        assert_eq!(group_index(0, 3, GROUP_SIZE), None);
+    }
 
     #[test]
     fn title_slider_mutes_all_feedback_and_discards_pending_data() {
