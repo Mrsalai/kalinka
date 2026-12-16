@@ -1251,7 +1251,7 @@ impl Request {
     /// Our file object for a file-backed request (`None` for memory sources,
     /// unsupported options that never dereference `source`, or null; larp #5461).
     fn file_source(&self) -> Option<*mut Instance<File>> {
-        (self.options & !(ZLIB | BCPACK) == 0 && !self.source.is_null())
+        (self.options & !(ZLIB | BCPACK) == 0 && self.options & MEMORY_SOURCE == 0 && !self.source.is_null())
             .then(|| self.source.cast_mut().cast())
     }
 }
@@ -2246,6 +2246,25 @@ mod queue_tests {
             tag: 0,
             name: std::ptr::null(),
         }
+    }
+
+    /// A `MEMORY_SOURCE` request's `source` is a title memory address, not a
+    /// file instance, so it is never refcounted (larp #5461).
+    #[test]
+    fn a_memory_source_is_not_refcounted_as_a_file() {
+        let source = 0x8c00_0000usize as *const c_void;
+        let memory = Request {
+            options: ZLIB | MEMORY_SOURCE,
+            source,
+            ..test_req(4, 0)
+        };
+        assert!(memory.file_source().is_none());
+        let file = Request {
+            options: ZLIB,
+            source,
+            ..test_req(4, 0)
+        };
+        assert_eq!(file.file_source(), Some(source.cast_mut().cast()));
     }
 
     fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
