@@ -1728,10 +1728,11 @@ fn cut_limit<'a>(
 // A stage pair can describe many states. Give the first occurrence of
 // each measured stall a head start before the bounded list is filtered.
 // These keys affect ordering only. Normal validation and quotas still apply.
-const STREET_KEYS: [&str; 3] = [
+const STREET_KEYS: [&str; 4] = [
     "3d87cd48a815f4789d647754e874326b",
     "df3964934dfb6ec93a972100db8cb1c1",
     "10199eec0965590cb71d34fc058c4b13",
+    "e02b1c9de39a66598c2654b335039ca2",
 ];
 
 fn prioritize_street<T>(list: &mut [T], mut identify: impl FnMut(&T) -> Option<String>) {
@@ -1756,12 +1757,14 @@ fn street_pair(a: (&str, &str), b: (&str, &str)) -> bool {
         (stage, ("pixel", ps)) | (("pixel", ps), stage) => (stage, ps),
         _ => return false,
     };
-    // First-use stalls on the street. Restrict these to the observed
+    // Recorded first-use stalls in gameplay. Restrict these to the observed
     // zero-target pass, including when a material has other render states.
     matches!((first, pixel),
         (("mesh", "31613f728a8d1b31"), "0f48a5ffcdc36d9a") |
         (("mesh", "b72347041b006e92"), "f6fb5d0c99ca49c2") |
-        (("mesh", "2cbda451a35c5306"), "6cd8843e64e7e16f")
+        (("mesh", "2cbda451a35c5306"), "6cd8843e64e7e16f") |
+        // 3.4 s first-use wait on RTX 5080, VODKA #2994.
+        (("mesh", "70d588acad8f62c4"), "c47edcfd483669bc")
     )
 }
 
@@ -4330,12 +4333,13 @@ mod tests {
 
     #[test]
     fn street_priority_is_stable_and_only_promotes_one_copy_per_key() {
+        let reported = "e02b1c9de39a66598c2654b335039ca2";
         let mut list = vec!["other"; CUT_LIMIT];
-        list.extend([STREET_KEYS[2], "middle", STREET_KEYS[2], STREET_KEYS[1], STREET_KEYS[0]]);
+        list.extend([STREET_KEYS[2], "middle", STREET_KEYS[2], STREET_KEYS[1], STREET_KEYS[0], reported]);
         prioritize_street(&mut list, |s| Some(s.to_string()));
-        assert_eq!(&list[..3], &[STREET_KEYS[2], STREET_KEYS[1], STREET_KEYS[0]]);
-        assert!(list[3..3 + CUT_LIMIT].iter().all(|s| *s == "other"));
-        assert_eq!(&list[3 + CUT_LIMIT..], &["middle", STREET_KEYS[2]]);
+        assert_eq!(&list[..4], &[STREET_KEYS[2], STREET_KEYS[1], STREET_KEYS[0], reported]);
+        assert!(list[4..4 + CUT_LIMIT].iter().all(|s| *s == "other"));
+        assert_eq!(&list[4 + CUT_LIMIT..], &["middle", STREET_KEYS[2]]);
     }
 
     #[test]
@@ -4344,6 +4348,7 @@ mod tests {
             ("31613f728a8d1b31", "0f48a5ffcdc36d9a"),
             ("b72347041b006e92", "f6fb5d0c99ca49c2"),
             ("2cbda451a35c5306", "6cd8843e64e7e16f"),
+            ("70d588acad8f62c4", "c47edcfd483669bc"),
         ] {
             let mesh = ("mesh", ms);
             let pixel = ("pixel", ps);
