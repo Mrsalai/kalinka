@@ -702,7 +702,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             // At whole scales each output pixel belongs to exactly one font
             // pixel. Leave the background untouched where the glyph is clear.
             if k >= 1.0 && k.fract() == 0.0 {
-                draw_whole_glyph(&mut pixels, width, &glyph, [x0, y0, x1, y1], k as u32, colour);
+                draw_whole_glyph(&mut pixels, width, glyph.as_slice(), [x0, y0, x1, y1], k as u32, colour);
                 continue;
             }
             for y in y0..y1 {
