@@ -1,0 +1,6 @@
+*.cbvs text eol=lf
+*.interface text eol=lf
+*.srvs text eol=lf
+*.tsrvs text eol=lf
+*.tuavs text eol=lf
+*.views text eol=lf
