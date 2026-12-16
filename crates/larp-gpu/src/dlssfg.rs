@@ -1164,7 +1164,7 @@ impl<K: Copy + PartialEq, T: Send + 'static> Behind<K, T> {
     /// One is made at a time: what is under way for something else is let
     /// finish, and dropped.
     fn poll(slot: &mut Option<Self>, wanted: K, make: impl FnOnce() -> Option<T> + Send + 'static) -> Option<Option<T>> {
-        if let Some(under_way) = slot {
+        let stale = if let Some(under_way) = slot {
             let made = match under_way.from.try_recv() {
                 Ok(made) => made,
                 Err(TryRecvError::Empty) => return None,
@@ -1175,10 +1175,17 @@ impl<K: Copy + PartialEq, T: Send + 'static> Behind<K, T> {
             if for_this {
                 return Some(made);
             }
-        }
+            made
+        } else {
+            None
+        };
         let (send, from) = mpsc::channel();
         // Nobody may be there to take it any more: it is dropped then.
-        let work = move || _ = send.send(make());
+        let work = move || {
+            // Destroy the unused context on the worker before creating its replacement.
+            drop(stale);
+            let _ = send.send(make());
+        };
         if let Err(error) = std::thread::Builder::new().name("larp-fsr-framegen".into()).spawn(work) {
             tracing::error!(%error, "FSR frame generation: no thread to make its context on");
             return Some(None);
@@ -2747,6 +2754,35 @@ mod tests {
             Behind::poll(&mut slot, 5, || panic!("made twice"))
         });
         assert_eq!(failed, Some(None));
+    }
+
+    #[test]
+    fn stale_context_is_destroyed_on_the_worker_before_replacement() {
+        use super::{Behind, mpsc};
+        use std::{thread, time::Duration};
+
+        struct Trace(mpsc::Sender<(&'static str, thread::ThreadId)>);
+
+        impl Drop for Trace {
+            fn drop(&mut self) {
+                let _ = self.0.send(("destroy", thread::current().id()));
+            }
+        }
+
+        let (events, observed) = mpsc::channel();
+        let (send, from) = mpsc::channel();
+        assert!(send.send(Some(Trace(events.clone()))).is_ok());
+        let mut slot = Some(Behind { made_for: 1, from });
+        assert!(
+            Behind::poll(&mut slot, 2, move || {
+                events.send(("create", thread::current().id())).unwrap();
+                None
+            }).is_none()
+        );
+        let (destroy, worker) = observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(destroy, "destroy");
+        assert_ne!(worker, thread::current().id());
+        assert_eq!(observed.recv_timeout(Duration::from_secs(5)).unwrap(), ("create", worker));
     }
 
     #[test]
