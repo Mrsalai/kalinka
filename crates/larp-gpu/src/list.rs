@@ -246,7 +246,6 @@ fn recording_host<'a>(this: This) -> Option<&'a crate::host::HostList> {
 }
 
 /// Queue diagnostics can overlap a detach by another queue.
-#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     let this = thin::for_external(this);
     if this.is_null() {
@@ -260,12 +259,18 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// All parts in recording order. Queue planning and synchronous execution
 /// finish using the returned references before the title can reset the list.
 pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
+    let mut hosts = Vec::new();
+    append_hosts(this, &mut hosts);
+    hosts
+}
+
+pub(crate) fn append_hosts<'a>(this: This, hosts: &mut Vec<&'a crate::host::HostList>) {
     if this.is_null() {
-        return Vec::new();
+        return;
     }
     let mut list = locked_recording(this);
     list.borrowed = true;
-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).map(borrowed_host).collect()
+    hosts.extend(list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).map(borrowed_host));
 }
 
 pub(crate) fn has_setup_sync(this: This) -> bool {
@@ -279,7 +284,16 @@ pub(crate) fn with_recording<R>(
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
 ) -> Option<R> {
-    // A title list written down (its table is not one of the two below): the list of ours.
+    with_external_recording(this, |list| {
+        let host = list.host.as_ref()?;
+        host.note_gpu_work();
+        host.bump_indirect_epoch();
+        host.note_rt_use();
+        Some(f(host, &mut list.state))
+    })
+}
+
+fn with_external_recording<R>(this: This, f: impl FnOnce(&mut Recorded) -> Option<R>) -> Option<R> {
     let this = if this.is_null() { this } else { thin::for_external(this) };
     if this.is_null() {
         return None;
@@ -291,11 +305,46 @@ pub(crate) fn with_recording<R>(
         return None;
     }
     // SAFETY: one of our lists, by its table; exclusively recorded on this thread.
-    let list = unsafe { recording(this) };
-    let host = list.host.as_ref()?;
-    host.note_gpu_work();
-    host.bump_indirect_epoch();
-    Some(f(host, &mut list.state))
+    f(unsafe { recording(this) })
+}
+
+pub(crate) struct RtSplit {
+    pub(crate) build: crate::host::HostList,
+    pub(crate) resume: crate::host::HostList,
+    pub(crate) used: bool,
+}
+
+pub(crate) fn with_rt_recording(
+    this: This,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State, &mut Option<RtSplit>),
+) -> Option<()> {
+    if !crate::rt::async_builds() || !crate::host::host().is_some_and(|host| host.has_rtas_queue()) {
+        return with_recording(this, |host, state| f(host, state, &mut None));
+    }
+    with_external_recording(this, |list| {
+        let current = list.host.as_ref()?;
+        current.note_gpu_work();
+        current.bump_indirect_epoch();
+        current.note_rt_use();
+        let mut split = fresh_list(current.compute).zip(fresh_list(true)).map(|(resume, build)| RtSplit {
+            resume,
+            build,
+            used: false,
+        });
+        f(current, &mut list.state, &mut split);
+        if let Some(RtSplit { build, resume, used: true }) = split {
+            list.state.flush_kept(current);
+            let open = crate::query::hand_over(current);
+            build.close();
+            current.set_rtas_build(build);
+            current.close();
+            list.state.replay(&resume);
+            crate::query::take_over(&resume, open);
+            let host = list.host.replace(HostLease::new(resume)).expect("validated RT recording");
+            list.earlier.push(Part { waits: std::mem::take(&mut list.gate), host });
+        }
+        Some(())
+    })
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -998,6 +1047,51 @@ extern "system" fn close(this: This) -> HRESULT {
         }
     }
     S_OK
+}
+
+/// Flushes kept draw state onto `this`'s host list without closing the host
+/// `ID3D12GraphicsCommandList` (used between merged title lists under
+/// `VODKA_MERGE_SUBMIT_LISTS=1`).
+pub(super) fn flush_kept_only(this: This) {
+    with_state(this, |host, state| {
+        state.flush_kept(host);
+    });
+}
+
+/// Closes `this`'s host `ID3D12GraphicsCommandList` after the last merged title
+/// list in a run (`VODKA_MERGE_SUBMIT_LISTS=1`).
+pub(super) fn close_host_only(this: This) {
+    if let Some(host) = crate::list::host_list(this) {
+        host.close_title();
+    }
+}
+
+/// Resets only the title-side draw state on an already-open host command list
+/// when continuing a merged run (`VODKA_MERGE_SUBMIT_LISTS=1`).
+pub(super) fn reset_for_merged_list(this: This, pipeline: This) {
+    with_state(this, |_host, state| {
+        state.reset_for_merged_list(pipeline);
+    });
+}
+
+/// Whether `this`'s host list currently ends at a bottom-of-pipe value write
+/// (which requires a fence signal boundary in `Host::submit`).
+pub(super) fn host_ends_at_write(this: This) -> bool {
+    crate::list::host_list(this).is_some_and(|host| host.ends_at_write())
+}
+
+/// Whether `this`'s host list carries submit-time prelude setup (card fills or
+/// repeat syncs) that must not be merged across list boundaries.
+pub(super) fn host_has_prelude_setup(this: This) -> bool {
+    crate::list::host_list(this).is_some_and(|host| host.has_prelude_setup())
+}
+
+/// Marks `this`'s host list as merged so `fold_barriers` does not re-emit
+/// barriers that were already recorded inline into the merged host list.
+pub(super) fn mark_host_merged(this: This) {
+    if let Some(host) = crate::list::host_list(this) {
+        host.mark_merged();
+    }
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
@@ -3021,6 +3115,8 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 
 /// [`defer_write`] into host list `list`.
 fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, bytes: usize) {
+    // At a direct-alloc ReBAR piece's address: into its mapping, the card's memory.
+    let address = crate::pieces::rebar::system_of(address).unwrap_or(address);
     // At a piece's address (`crate::pieces`): not memory; refused (counted).
     if crate::pieces::holds(address, bytes as u64) {
         crate::pieces::refused(crate::pieces::Refused::ListWrite, address, bytes as u64);
@@ -3190,6 +3286,26 @@ pub(crate) fn thin_frame(now: std::time::Instant) {
 /// written down, the lists of ours they were translated into (waited for).
 pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
     thin::submitted(lists)
+}
+
+/// Whether `VODKA_THIN_STREAM_SUBMIT=1` is enabled.
+pub(crate) fn thin_stream_submit() -> bool {
+    thin::stream_submit()
+}
+
+/// Whether `VODKA_THIN_STREAM_V2=1` is enabled.
+pub(crate) fn thin_stream_submit_v2() -> bool {
+    thin::stream_submit_v2()
+}
+
+pub(crate) fn thin_prefix_sched() -> bool {
+    thin::prefix_sched()
+}
+
+/// Begins a thin-list submission without blocking yet, allowing `queue::execute`
+/// to stream a finished prefix under `VODKA_THIN_STREAM_SUBMIT=1`.
+pub(crate) fn thin_submit_begin(lists: &[This], prefix_sched: bool) -> thin::SubmittedBatch {
+    thin::submit_begin(lists, prefix_sched)
 }
 
 /// Before the title rewrites a global block's table (the caller lets one

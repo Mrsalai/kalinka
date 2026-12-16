@@ -92,6 +92,374 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Parses `VODKA_THIN_STREAM_SUBMIT` (default off; enabled by `1`/`on`/`true`/`yes`).
+fn parse_stream_submit(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// Whether multi-list graphics submissions stream an already-translated prefix
+/// immediately while later lists finish translating (`VODKA_THIN_STREAM_SUBMIT=1`,
+/// default off).
+pub(crate) fn stream_submit() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = parse_stream_submit(std::env::var("VODKA_THIN_STREAM_SUBMIT").ok().as_deref());
+        if enabled {
+            tracing::info!("VODKA_THIN_STREAM_SUBMIT=1: streaming finished prefixes while tail lists translate");
+        }
+        enabled
+    })
+}
+
+pub(crate) fn prefix_sched() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse_stream_submit(std::env::var("VODKA_PREFIX_SCHED").ok().as_deref()))
+}
+
+/// Parses `VODKA_THIN_STREAM_V2` (default off; enabled by `1`/`on`/`true`/`yes`).
+fn parse_stream_submit_v2(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// Default-off opt-in (`VODKA_THIN_STREAM_V2=1`, composes with/upgrades
+/// `VODKA_THIN_STREAM_SUBMIT=1`): stops treating `SYNC_CACHE` (which records
+/// nothing on the host list) as a stream blocker, and loops/re-checks for newly
+/// finished contiguous prefixes while waiting on straggler lists.
+pub(crate) fn stream_submit_v2() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = parse_stream_submit_v2(std::env::var("VODKA_THIN_STREAM_V2").ok().as_deref());
+        if enabled {
+            tracing::info!(
+                "VODKA_THIN_STREAM_V2=1: ignoring SYNC_CACHE hazard and re-checking finished prefixes while waiting"
+            );
+        }
+        enabled
+    })
+}
+
+/// Default ready-queue backlog threshold for `VODKA_THIN_BACKLOG_PRIO=1`.
+const DEFAULT_BACKLOG_THRESHOLD: usize = 4;
+
+/// Parses `VODKA_THIN_BACKLOG_PRIO` (default off; enabled by `1`/`on`/`true`/`yes`).
+fn parse_backlog_prio(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// Parses `VODKA_THIN_BACKLOG_THRESHOLD` (default `4`, minimum `1`).
+fn parse_backlog_threshold(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_BACKLOG_THRESHOLD)
+}
+
+/// Whether `demand_above_normal` translator workers gently boost to `ABOVE_NORMAL`
+/// when the ready queue backlog reaches [`backlog_threshold`] (`VODKA_THIN_BACKLOG_PRIO=1`,
+/// default off).
+fn backlog_prio() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = parse_backlog_prio(std::env::var("VODKA_THIN_BACKLOG_PRIO").ok().as_deref());
+        if enabled {
+            tracing::info!(
+                threshold = backlog_threshold(),
+                "VODKA_THIN_BACKLOG_PRIO=1: boosting demand translators when ready backlog reaches threshold"
+            );
+        }
+        enabled
+    })
+}
+
+/// Ready-queue backlog threshold for `VODKA_THIN_BACKLOG_PRIO=1`
+/// (`VODKA_THIN_BACKLOG_THRESHOLD`, default `4`).
+fn backlog_threshold() -> usize {
+    static THRESHOLD: OnceLock<usize> = OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        parse_backlog_threshold(std::env::var("VODKA_THIN_BACKLOG_THRESHOLD").ok().as_deref())
+    })
+}
+
+/// Hysteresis rule for `VODKA_THIN_BACKLOG_PRIO=1`:
+/// - When not boosted, boost once `queue_len >= threshold` (high mark).
+/// - Once boosted, stay boosted while `queue_len > 0`, and drop back to `NORMAL`
+///   as soon as the ready queue drains (`queue_len == 0`, low mark).
+#[inline]
+fn backlog_should_boost(currently_boosted: bool, queue_len: usize, threshold: usize) -> bool {
+    let high = threshold.max(1);
+    if currently_boosted {
+        queue_len > 0
+    } else {
+        queue_len >= high
+    }
+}
+
+/// Mode for parallel chunked command-list merging (`VODKA_MERGE_SUBMIT_CHUNKS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MergeChunksMode {
+    /// Disabled (default).
+    Off,
+    /// Split each consecutive run evenly across up to `threads()` worker chunks
+    /// (each chunk having at least 2 title lists when possible).
+    Auto,
+    /// Split each consecutive run into balanced chunks of at most `N` (`>= 2`)
+    /// title lists per merged host command list.
+    MaxPerList(usize),
+}
+
+/// Parses `VODKA_MERGE_SUBMIT_CHUNKS` (default off; `auto` or integer `N >= 2`).
+fn parse_merge_submit_chunks(raw: Option<&str>) -> MergeChunksMode {
+    let Some(val) = raw.map(|v| v.trim().to_ascii_lowercase()) else {
+        return MergeChunksMode::Off;
+    };
+    match val.as_str() {
+        "" | "0" | "1" | "off" | "false" | "no" => MergeChunksMode::Off,
+        "auto" => MergeChunksMode::Auto,
+        other => match other.parse::<usize>() {
+            Ok(n) if n >= 2 => MergeChunksMode::MaxPerList(n),
+            _ => MergeChunksMode::Off,
+        },
+    }
+}
+
+/// Returns the configured parallel chunked merge mode (`VODKA_MERGE_SUBMIT_CHUNKS`,
+/// default off).
+fn merge_submit_chunks() -> MergeChunksMode {
+    static MODE: OnceLock<MergeChunksMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_merge_submit_chunks(std::env::var("VODKA_MERGE_SUBMIT_CHUNKS").ok().as_deref());
+        match mode {
+            MergeChunksMode::Off => {}
+            MergeChunksMode::Auto => {
+                tracing::info!("VODKA_MERGE_SUBMIT_CHUNKS=auto: parallel chunked merging across worker threads");
+            }
+            MergeChunksMode::MaxPerList(n) => {
+                tracing::info!(
+                    max_per_list = n,
+                    "VODKA_MERGE_SUBMIT_CHUNKS={n}: parallel chunked merging (max {n} title lists per host list)"
+                );
+            }
+        }
+        mode
+    })
+}
+
+/// Parses `VODKA_MERGE_SUBMIT_LISTS` (default off; enabled by `1`/`on`/`true`/`yes`).
+fn parse_merge_submit_lists(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// Whether consecutive thin-recorded title lists in the same
+/// `ExecuteCommandLists` batch are merged into host `ID3D12GraphicsCommandList`s
+/// (`VODKA_MERGE_SUBMIT_LISTS=1` or `VODKA_MERGE_SUBMIT_CHUNKS=N|auto`, default off).
+pub(crate) fn merge_submit_lists() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if merge_submit_chunks() != MergeChunksMode::Off {
+            return true;
+        }
+        let enabled = parse_merge_submit_lists(std::env::var("VODKA_MERGE_SUBMIT_LISTS").ok().as_deref());
+        if enabled {
+            tracing::info!("VODKA_MERGE_SUBMIT_LISTS=1: merging consecutive title lists per ExecuteCommandLists batch");
+        }
+        enabled
+    })
+}
+
+/// Default per-thread bound on held small lists for `VODKA_CHAIN_SMALL_LISTS=1`.
+const DEFAULT_CHAIN_SMALL_MAX: usize = 4;
+
+/// Default maximum word count for a small list to be held in `HELD_SMALL`
+/// (`VODKA_CHAIN_SMALL_WORDS`, default 192 words = half a chunk).
+const DEFAULT_CHAIN_SMALL_WORDS: usize = 192;
+
+/// Parses `VODKA_CHAIN_SMALL_LISTS` (default off; enabled by `1`/`on`/`true`/`yes`).
+fn parse_chain_small_lists(raw: Option<&str>) -> bool {
+    parse_merge_submit_lists(raw)
+}
+
+/// Parses `VODKA_CHAIN_SMALL_MAX` (default 4; minimum 1).
+fn parse_chain_small_max(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_CHAIN_SMALL_MAX)
+}
+
+/// Parses `VODKA_CHAIN_SMALL_WORDS` (default 192; minimum 1).
+fn parse_chain_small_words(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_CHAIN_SMALL_WORDS)
+}
+
+/// Whether small thin-recorded lists (those closing inside their first chunk)
+/// are held per recording thread up to [`chain_small_max`] and merged at
+/// `ExecuteCommandLists` while large lists stay eagerly translated in parallel
+/// (`VODKA_CHAIN_SMALL_LISTS=1`, default off).
+pub(crate) fn chain_small() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = parse_chain_small_lists(std::env::var("VODKA_CHAIN_SMALL_LISTS").ok().as_deref());
+        if enabled {
+            tracing::info!(
+                max_held = chain_small_max(),
+                max_words = chain_small_words(),
+                "VODKA_CHAIN_SMALL_LISTS=1: holding small lists for submit-time chaining"
+            );
+        }
+        enabled
+    })
+}
+
+/// Maximum number of small lists held per recording thread when
+/// `VODKA_CHAIN_SMALL_LISTS=1` (`VODKA_CHAIN_SMALL_MAX`, default 4).
+pub(crate) fn chain_small_max() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| parse_chain_small_max(std::env::var("VODKA_CHAIN_SMALL_MAX").ok().as_deref()))
+}
+
+/// Maximum word count of a small list held per recording thread when
+/// `VODKA_CHAIN_SMALL_LISTS=1` (`VODKA_CHAIN_SMALL_WORDS`, default 192).
+pub(crate) fn chain_small_words() -> usize {
+    static MAX_WORDS: OnceLock<usize> = OnceLock::new();
+    *MAX_WORDS.get_or_init(|| parse_chain_small_words(std::env::var("VODKA_CHAIN_SMALL_WORDS").ok().as_deref()))
+}
+
+struct ChainStats {
+    held: AtomicU64,
+    flushed_eager: AtomicU64,
+    merged_runs: AtomicU64,
+    merged_lists: AtomicU64,
+    submit_inline_us: AtomicU64,
+    last_report_ms: AtomicU64,
+}
+
+impl ChainStats {
+    const fn new() -> Self {
+        Self {
+            held: AtomicU64::new(0),
+            flushed_eager: AtomicU64::new(0),
+            merged_runs: AtomicU64::new(0),
+            merged_lists: AtomicU64::new(0),
+            submit_inline_us: AtomicU64::new(0),
+            last_report_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn record_submit(&self, runs: u64, lists: u64, inline_us: u64) {
+        self.merged_runs.fetch_add(runs, Relaxed);
+        self.merged_lists.fetch_add(lists, Relaxed);
+        self.submit_inline_us.fetch_add(inline_us, Relaxed);
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+        let prev = self.last_report_ms.load(Relaxed);
+        if now_ms.saturating_sub(prev) >= 5_000
+            && self.last_report_ms.compare_exchange(prev, now_ms, AcqRel, Relaxed).is_ok()
+        {
+            let held = self.held.swap(0, Relaxed);
+            let flushed_eager = self.flushed_eager.swap(0, Relaxed);
+            let merged_runs = self.merged_runs.swap(0, Relaxed);
+            let merged_lists = self.merged_lists.swap(0, Relaxed);
+            let submit_inline_us = self.submit_inline_us.swap(0, Relaxed);
+            tracing::info!(
+                held,
+                flushed_eager,
+                merged_runs,
+                merged_lists,
+                submit_inline_us,
+                "VODKA_CHAIN_SMALL_LISTS: 5s summary"
+            );
+        }
+    }
+}
+
+static CHAIN_STATS: ChainStats = ChainStats::new();
+
+thread_local! {
+    /// Small lists held back on this recording thread for submit-time chaining.
+    static HELD_SMALL: std::cell::RefCell<VecDeque<Arc<Recording>>> = const { std::cell::RefCell::new(VecDeque::new()) };
+}
+
+fn schedule_recording(recording: Arc<Recording>) {
+    // Not deferring: translated here, at once, as without the deferral
+    // ([`adapt`]). Not while this thread rewrites a global table: the
+    // translation would wait for the rewrite it is inside.
+    if !deferring() && !REWRITING.get() {
+        recording.run_guarded();
+        return;
+    }
+    let wake = {
+        let mut ready = held(&READY);
+        if recording.required.load(Acquire) {
+            ready.queue.push_front(recording);
+        } else {
+            ready.queue.push_back(recording);
+        }
+        ready.idle != 0
+    };
+    if wake {
+        WORK.notify_one();
+    }
+}
+
+fn flush_held_to_ready() -> usize {
+    let mut flushed = 0usize;
+    loop {
+        let next = HELD_SMALL.with(|h| h.borrow_mut().pop_front());
+        let Some(rec) = next else { break };
+        if rec.claim_unscheduled() {
+            CHAIN_STATS.flushed_eager.fetch_add(1, Relaxed);
+            flushed += 1;
+            schedule_recording(rec);
+        }
+    }
+    flushed
+}
+
+fn hold_small_recording(recording: Arc<Recording>, max_held: usize) {
+    CHAIN_STATS.held.fetch_add(1, Relaxed);
+    let overflow = HELD_SMALL.with(|h| {
+        let mut q = h.borrow_mut();
+        q.push_back(recording);
+        let mut evicted = Vec::new();
+        while q.len() > max_held {
+            if let Some(old) = q.pop_front() {
+                evicted.push(old);
+            }
+        }
+        evicted
+    });
+    for old in overflow {
+        if old.claim_unscheduled() {
+            CHAIN_STATS.flushed_eager.fetch_add(1, Relaxed);
+            schedule_recording(old);
+        }
+    }
+}
+
+fn drop_held_recording(recording: &Arc<Recording>) {
+    let removed = HELD_SMALL.with(|h| {
+        let mut q = h.borrow_mut();
+        let before = q.len();
+        q.retain(|r| !Arc::ptr_eq(r, recording));
+        q.len() != before
+    });
+    if removed && recording.claim_unscheduled() {
+        recording.run_guarded();
+    }
+}
+
 mod adapt;
 mod trace;
 use trace::RecordingTrace;
@@ -189,6 +557,23 @@ pub(super) struct Front {
     last_ref: usize,
     closed: bool,
     submitted: bool,
+    /// Op-class tracking for submit-time chaining (`VODKA_CHAIN_SMALL_LISTS=1`):
+    /// published into `Recording::prelude_hazard` when the list closes.
+    has_barrier: bool,
+    has_non_barrier_op: bool,
+    has_prelude_setup: bool,
+    /// Set when `WAIT_VALUE*` or `WRITE32`/`WRITE64` is recorded; excludes the
+    /// list from `HELD_SMALL` so value-sync lists stay eagerly translated.
+    has_sync: bool,
+    /// Set when the list records any pipeline sync wait, value wait/write, copy,
+    /// or query resolve; published as `HAZARD_STREAM` on close so
+    /// `VODKA_THIN_STREAM_SUBMIT=1` / `VODKA_THIN_STREAM_V2=1` never streams a
+    /// prefix ahead of such a tail.
+    has_stream_hazard: bool,
+    /// Set when the list records `SYNC_CACHE` (which records nothing on the host
+    /// list); published as `HAZARD_SYNC_CACHE` so v1 keeps blocking on it while
+    /// `VODKA_THIN_STREAM_V2=1` allows streaming past it.
+    has_sync_cache: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
     /// list closed): kept until the next reset, as without the deferral.
     unrecorded: Vec<Vec<u8>>,
@@ -226,6 +611,9 @@ impl Front {
             && !self.submitted
         {
             recording.abandoned.store(true, Release);
+            if chain_small() {
+                drop_held_recording(&recording);
+            }
         }
         // Only this unfinished chunk is still ours. Handed-off chunks move
         // out of self.words and their uploads belong to the translator.
@@ -254,8 +642,48 @@ impl Front {
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
+        self.has_barrier = false;
+        self.has_non_barrier_op = false;
+        self.has_prelude_setup = false;
+        self.has_sync = false;
+        self.has_stream_hazard = false;
+        self.has_sync_cache = false;
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
+    }
+
+    #[inline]
+    fn note_op(&mut self, op: u64) {
+        match op {
+            RESET | CLOSE => {}
+            BARRIER | BARRIER_GROUPS => self.has_barrier = true,
+            UPLOAD => self.has_prelude_setup = true,
+            op if op == Plain::WRITE32 as u64
+                || op == Plain::WRITE64 as u64
+                || op == Plain::WAIT_VALUE as u64
+                || op == Plain::WAIT_VALUE64 as u64 =>
+            {
+                self.has_sync = true;
+                self.has_stream_hazard = true;
+                self.has_non_barrier_op = true;
+            }
+            op if op == Plain::SYNC_CACHE as u64 => {
+                self.has_sync_cache = true;
+                self.has_non_barrier_op = true;
+            }
+            op if op == Plain::SYNC_WAIT as u64
+                || op == Plain::COPY_BUFFER as u64
+                || op == Plain::COPY_RESOURCE as u64
+                || op == Plain::COPY_RESOURCE_X as u64
+                || op == Plain::COPY_MEMORY as u64
+                || op == Plain::RESOLVE_QUERIES as u64
+                || op == COPY_TEXTURE =>
+            {
+                self.has_stream_hazard = true;
+                self.has_non_barrier_op = true;
+            }
+            _ => self.has_non_barrier_op = true,
+        }
     }
 
     #[inline]
@@ -263,10 +691,11 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.note_op(op);
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= chunk() {
-            self.hand_over();
+            self.hand_over(false);
         }
     }
 
@@ -275,6 +704,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.note_op(op);
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -289,12 +719,32 @@ impl Front {
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
         if self.words.len() >= chunk() {
-            self.hand_over();
+            self.hand_over(false);
         }
     }
 
-    fn hand_over(&mut self) {
+    fn hand_over(&mut self, closing: bool) {
+        self.hand_over_with(closing, chain_small(), chain_small_max());
+    }
+
+    fn hand_over_with(&mut self, closing: bool, chain: bool, max_held: usize) {
         let Some(recording) = &self.recording else { return };
+        if closing {
+            let mut flags = HAZARD_NONE;
+            if self.has_prelude_setup {
+                flags |= HAZARD_PRELUDE_SETUP;
+            }
+            if self.has_barrier && !self.has_non_barrier_op && !self.has_prelude_setup {
+                flags |= HAZARD_BARRIER_ONLY;
+            }
+            if self.has_stream_hazard {
+                flags |= HAZARD_STREAM;
+            }
+            if self.has_sync_cache {
+                flags |= HAZARD_SYNC_CACHE;
+            }
+            recording.prelude_hazard.store(flags, Release);
+        }
         if self.words.is_empty() {
             return;
         }
@@ -307,6 +757,14 @@ impl Front {
         };
         let word_count = words.len() as u64;
         let refs = std::mem::take(&mut self.refs);
+        let merge = merge_submit_lists();
+        let max_words = chain_small_words().min(chunk());
+        let hold = chain
+            && !merge
+            && closing
+            && !self.has_sync
+            && recording.handed.load(Relaxed) == 0
+            && words.len() <= max_words;
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push(words);
@@ -315,12 +773,23 @@ impl Front {
             if !refs.is_empty() {
                 inner.refs.extend(refs);
             }
-            let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
-            if newly_scheduled && let Some(t) = inner.trace_mut() {
-                t.queued = Some(std::time::Instant::now());
+            if merge || hold {
+                false
+            } else {
+                let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
+                if newly_scheduled && let Some(t) = inner.trace_mut() {
+                    t.queued = Some(std::time::Instant::now());
+                }
+                newly_scheduled
             }
-            newly_scheduled
         };
+        if hold {
+            hold_small_recording(recording.clone(), max_held);
+            return;
+        }
+        if !closing && chain && !merge {
+            flush_held_to_ready();
+        }
         if !schedule {
             // A thread (of ours, or the title's) is on it and takes this
             // chunk too, in order.
@@ -353,7 +822,7 @@ impl Front {
         }
         self.put(CLOSE, &[]);
         self.closed = true;
-        self.hand_over();
+        self.hand_over(true);
     }
 }
 
@@ -482,6 +951,68 @@ impl ReadyQueue {
 /// Recordings with words to translate, waiting for a thread.
 static READY: Mutex<ReadyQueue> = Mutex::new(ReadyQueue::new());
 static WORK: Condvar = Condvar::new();
+
+/// Parallel merged-chunk translation jobs dispatched by `VODKA_MERGE_SUBMIT_CHUNKS`.
+/// Workers check `MERGE_JOBS` while holding `READY` before waiting on `WORK`.
+static MERGE_JOBS: Mutex<VecDeque<Arc<MergeJob>>> = Mutex::new(VecDeque::new());
+
+struct MergeBatch {
+    remaining: Mutex<usize>,
+    done: Condvar,
+}
+
+impl MergeBatch {
+    fn new(count: usize) -> Self {
+        Self {
+            remaining: Mutex::new(count),
+            done: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let mut rem = held(&self.remaining);
+        while *rem > 0 {
+            rem = self.done.wait(rem).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct BatchGuard<'a>(&'a MergeBatch);
+
+impl Drop for BatchGuard<'_> {
+    fn drop(&mut self) {
+        let mut rem = held(&self.0.remaining);
+        *rem = rem.saturating_sub(1);
+        if *rem == 0 {
+            self.0.done.notify_all();
+        }
+    }
+}
+
+struct MergeJob {
+    kind: u32,
+    recordings: Vec<Arc<Recording>>,
+    merged_runs: std::sync::atomic::AtomicUsize,
+    merged_lists: std::sync::atomic::AtomicUsize,
+    batch: Arc<MergeBatch>,
+}
+
+impl MergeJob {
+    fn run(&self) {
+        let _guard = BatchGuard(&self.batch);
+        let (runs, lists) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_merged_chunk(self.kind, &self.recordings)
+        }))
+        .unwrap_or_else(|_| {
+            for rec in &self.recordings {
+                rec.finish_on_panic();
+            }
+            crate::host::fail(format_args!("a thread that merges lists panicked"))
+        });
+        self.merged_runs.store(runs, Release);
+        self.merged_lists.store(lists, Release);
+    }
+}
 
 // Ordinary hand-offs stay FIFO. When a blocking submission is waiting, a worker
 // draining a non-required background list yields at the very next chunk boundary
@@ -684,6 +1215,32 @@ impl Drop for DetileQueued {
     }
 }
 
+/// Parses `VODKA_THIN_QUANTUM_1` (default off; enabled by `1`/`on`/`true`/`yes`).
+fn parse_thin_quantum_1(raw: Option<&str>) -> bool {
+    parse_merge_submit_lists(raw)
+}
+
+/// Whether worker threads drop their handoff quantum to `1` chunk whenever
+/// `SUBMITTING != 0` so blocked submissions preempt background translation
+/// immediately (`VODKA_THIN_QUANTUM_1=1`, default off).
+fn thin_quantum_1() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = parse_thin_quantum_1(std::env::var("VODKA_THIN_QUANTUM_1").ok().as_deref());
+        if enabled {
+            tracing::info!(
+                "VODKA_THIN_QUANTUM_1=1: dropping worker quantum to 1 chunk while SUBMITTING != 0"
+            );
+        }
+        enabled
+    })
+}
+
+/// Effective worker handoff quantum in chunks.
+#[inline]
+fn worker_quantum(quantum_1: bool, submitting: bool) -> usize {
+    if quantum_1 && submitting { 1 } else { WORKER_QUANTUM }
+}
 fn early_priority() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -715,7 +1272,7 @@ fn work_key(r: &Recording, by_size: bool) -> (bool, u64) {
 fn take_required(ready: &mut VecDeque<Arc<Recording>>, by_size: bool) -> Option<Arc<Recording>> {
     let (index, _) = ready.iter().enumerate()
         .filter(|(_, r)| r.required.load(Acquire))
-        .min_by_key(|(_, r)| std::cmp::Reverse(work_key(r, by_size)))?;
+        .min_by_key(|(_, r)| std::cmp::Reverse((r.prefix_blocker.load(Acquire), work_key(r, by_size))))?;
     ready.remove(index)
 }
 
@@ -1170,6 +1727,7 @@ pub(crate) struct Recording {
     done: AtomicBool,
     /// Set before submission closes this recording. A reset gets a fresh one.
     required: AtomicBool,
+    prefix_blocker: AtomicBool,
     /// Number of threads currently waiting on [`Self::moved`]; avoids calling
     /// `Condvar::notify_all()` on every chunk when no submitter is waiting.
     waiters: std::sync::atomic::AtomicU32,
@@ -1181,6 +1739,11 @@ pub(crate) struct Recording {
     /// Chunks handed over, and translated.
     handed: AtomicU64,
     translated: AtomicU64,
+    /// Bitflags (`HAZARD_*`) published when the recording closes, describing
+    /// whether it is barrier-only or carries submit-time prelude setup.
+    prelude_hazard: std::sync::atomic::AtomicU8,
+    /// True once this recording participated in a multi-list merge.
+    merged: AtomicBool,
     /// Command words handed over, and translated (finer-grained LPT estimate).
     handed_words: AtomicU64,
     translated_words: AtomicU64,
@@ -1188,6 +1751,12 @@ pub(crate) struct Recording {
     /// this recording (0 when none), for instant priority inheritance.
     owner: AtomicU64,
 }
+
+const HAZARD_NONE: u8 = 0;
+const HAZARD_BARRIER_ONLY: u8 = 1 << 0;
+const HAZARD_PRELUDE_SETUP: u8 = 1 << 1;
+const HAZARD_STREAM: u8 = 1 << 2;
+const HAZARD_SYNC_CACHE: u8 = 1 << 3;
 
 #[derive(Default)]
 struct Inner {
@@ -1282,12 +1851,15 @@ impl Recording {
             }),
             done: AtomicBool::new(false),
             required: AtomicBool::new(false),
+            prefix_blocker: AtomicBool::new(false),
             waiters: std::sync::atomic::AtomicU32::new(0),
             back_ptr: std::sync::atomic::AtomicUsize::new(0),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
             handed: AtomicU64::new(0),
             translated: AtomicU64::new(0),
+            prelude_hazard: std::sync::atomic::AtomicU8::new(HAZARD_NONE),
+            merged: AtomicBool::new(false),
             handed_words: AtomicU64::new(0),
             translated_words: AtomicU64::new(0),
             owner: AtomicU64::new(0),
@@ -1304,6 +1876,33 @@ impl Recording {
         } else {
             self.handed.load(Relaxed).saturating_sub(self.translated.load(Relaxed))
         }
+    }
+
+    fn has_prelude_hazard(&self) -> bool {
+        self.prelude_hazard.load(Acquire) & HAZARD_PRELUDE_SETUP != 0
+    }
+
+    fn has_stream_hazard(&self) -> bool {
+        self.prelude_hazard.load(Acquire) & (HAZARD_STREAM | HAZARD_SYNC_CACHE | HAZARD_PRELUDE_SETUP) != 0
+    }
+
+    fn has_stream_hazard_v2(&self) -> bool {
+        self.prelude_hazard.load(Acquire) & (HAZARD_STREAM | HAZARD_PRELUDE_SETUP) != 0
+    }
+
+    #[cfg(test)]
+    fn is_barrier_only(&self) -> bool {
+        self.prelude_hazard.load(Acquire) & HAZARD_BARRIER_ONLY != 0
+    }
+
+    #[cfg(test)]
+    fn is_merged(&self) -> bool {
+        self.merged.load(Acquire)
+    }
+
+    #[cfg(test)]
+    fn set_prelude_hazard(&self, bits: u8) {
+        self.prelude_hazard.store(bits, Release);
     }
 
     fn done(&self) -> bool {
@@ -1379,22 +1978,137 @@ impl Recording {
 
     fn run_guarded(self: &Arc<Self>) {
         // An inline caller must finish its work before returning.
-        let _ = self.run_slice(None);
+        let _ = self.run_slice(None, false);
     }
 
-    fn run_slice(self: &Arc<Self>, active: Option<&mut ActiveWorker>) -> Option<Arc<Self>> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_inner(active.is_some(), active)))
+    /// Claims an unscheduled recording with pending chunks for inline
+    /// translation (used when `VODKA_MERGE_SUBMIT_LISTS=1` defers scheduling).
+    fn claim_unscheduled(&self) -> bool {
+        let mut inner = held(&self.inner);
+        if inner.scheduled || !inner.has_pending() {
+            return false;
+        }
+        inner.scheduled = true;
+        true
+    }
+
+    /// Atomically claims an unscheduled, untranslated recording with no back
+    /// list yet for submit-time merging. Setting `inner.scheduled = true`
+    /// under the same `inner` lock closes the TOCTOU window where `HELD_SMALL`
+    /// eviction could hand the recording to a worker before `run_merged_into`
+    /// runs.
+    fn try_claim_for_merge(&self) -> bool {
+        // RTAS recording goes through for_external, which materializes its own
+        // back list before attaching the build. It cannot enter a merged run.
+        if self.done() || self.back_ptr.load(Acquire) != 0 {
+            return false;
+        }
+        let mut inner = held(&self.inner);
+        if inner.scheduled || inner.back != 0 || inner.finished != 0 || !inner.has_pending() {
+            return false;
+        }
+        inner.scheduled = true;
+        true
+    }
+
+    /// Non-mutating check used only in tests to inspect whether a recording is
+    /// still unscheduled and eligible for submit-time merging.
+    #[cfg(test)]
+    fn is_mergeable(&self) -> bool {
+        if self.done() || self.back_ptr.load(Acquire) != 0 {
+            return false;
+        }
+        let inner = held(&self.inner);
+        !inner.scheduled && inner.back == 0 && inner.finished == 0 && inner.has_pending()
+    }
+
+    /// Translates all pending chunks of this recording onto `back` using `mode`.
+    /// Caller MUST have already claimed this recording via [`Self::try_claim_for_merge`].
+    /// When `assign_back` is true, this recording takes ownership of `back`
+    /// (for recycling on `Drop`); otherwise `inner.back` stays 0 so only the
+    /// run's first recording owns and recycles `back`.
+    fn run_merged_into(self: &Arc<Self>, back: This, mode: TranslateMode, assign_back: bool) {
+        if mode == TranslateMode::MergedContinue {
+            self.merged.store(true, Release);
+        }
+        let chunks = {
+            let mut inner = held(&self.inner);
+            debug_assert!(
+                inner.scheduled && inner.back == 0 && inner.finished == 0 && inner.has_pending(),
+                "run_merged_into requires a recording claimed via try_claim_for_merge"
+            );
+            if assign_back {
+                let b = back as usize;
+                inner.back = b;
+                self.back_ptr.store(b, Release);
+            }
+            let mut taken = Vec::new();
+            while let Some(chunk) = inner.next_chunk() {
+                taken.push(chunk);
+                inner.finished += 1;
+            }
+            taken
+        };
+        let mut kept = Vec::with_capacity(chunks.len());
+        let mut closed = false;
+        for chunk in chunks {
+            let (_, c) = translate_with_mode(back, &chunk, &self.abandoned, mode);
+            closed |= c;
+            kept.push(chunk);
+        }
+        let (refs, wake) = {
+            let mut inner = held(&self.inner);
+            let n = kept.len() as u64;
+            let prev = self.translated.load(Relaxed);
+            self.translated.store(prev.wrapping_add(n), Release);
+            inner.closed = closed;
+            inner.scheduled = false;
+            let wake = inner.needs_wake(closed, &self.waiters);
+            let refs = std::mem::take(&mut inner.refs);
+            self.done.store(true, Release);
+            (refs, wake)
+        };
+        if wake {
+            self.moved.notify_all();
+        }
+        give_back(kept);
+        if !refs.is_empty() {
+            release_refs(refs);
+        }
+    }
+
+    /// Marks this recording finished if a merge worker panicked mid-chunk so
+    /// the submitting thread can never spin forever waiting on `done`.
+    fn finish_on_panic(&self) {
+        if self.done() {
+            return;
+        }
+        let refs = {
+            let mut inner = held(&self.inner);
+            inner.scheduled = false;
+            let refs = std::mem::take(&mut inner.refs);
+            self.done.store(true, Release);
+            refs
+        };
+        self.moved.notify_all();
+        if !refs.is_empty() {
+            release_refs(refs);
+        }
+    }
+
+    fn run_slice(self: &Arc<Self>, active: Option<&mut ActiveWorker>, backlog_boost: bool) -> Option<Arc<Self>> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_inner(active.is_some(), active, backlog_boost)))
             .unwrap_or_else(|_| crate::host::fail(format_args!("a thread that translates lists panicked")))
     }
 
     #[cfg(test)]
     fn run(self: &Arc<Self>, worker: bool) -> Option<Arc<Self>> {
-        self.run_inner(worker, None)
+        self.run_inner(worker, None, false)
     }
 
     /// Translates what there is. Combines recording the previous chunk's
     /// completion with taking the next chunk under a single `self.inner` lock.
-    fn run_inner(self: &Arc<Self>, worker: bool, mut active: Option<&mut ActiveWorker>) -> Option<Arc<Self>> {
+    fn run_inner(self: &Arc<Self>, worker: bool, mut active: Option<&mut ActiveWorker>, backlog_boost: bool) -> Option<Arc<Self>> {
         let slot = active.as_ref().map(|worker| worker.slot);
         let mode = priority_mode();
         let demand_prio = slot.is_some() && mode == PriorityMode::Demand;
@@ -1410,8 +2124,7 @@ impl Recording {
         });
         if demand_prio
             && let Some((s, ep)) = active_epoch
-            && self.required.load(Acquire)
-            && SUBMITTING.load(Acquire) != 0
+            && (backlog_boost || (self.required.load(Acquire) && SUBMITTING.load(Acquire) != 0))
         {
             WORKER_SLOTS[s].boost_if_epoch(ep, true, false);
         }
@@ -1477,9 +2190,11 @@ impl Recording {
                                 return None;
                             }
                         }
+                        let submitting = SUBMITTING.load(Acquire) != 0;
+                        let quantum = worker_quantum(thin_quantum_1(), submitting);
                         if worker
-                            && SUBMITTING.load(Acquire) != 0
-                            && completed.is_multiple_of(WORKER_QUANTUM)
+                            && submitting
+                            && completed.is_multiple_of(quantum)
                             && !self.required.load(Acquire)
                             && inner.has_pending()
                             && !wake
@@ -1671,6 +2386,7 @@ fn start() {
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
+            crate::topology::translator(i);
             let slot = i.min(MOST_THREADS - 1);
             SHARD.set(slot);
             if fast_cores {
@@ -1681,18 +2397,24 @@ fn start() {
             }
             let _registration = (prio_mode.peak_priority() > 0)
                 .then(|| WORKER_SLOTS[slot].register_current_thread());
+            let check_merge_jobs = merge_submit_lists();
+            let use_backlog_prio = prio_mode == PriorityMode::Demand && backlog_prio();
+            let backlog_high = backlog_threshold();
             loop {
-                let (mut recording, mut active) = {
+                let work = {
                     let mut ready = held(&READY);
                     let mut tried_restore = false;
                     loop {
+                        if check_merge_jobs && let Some(job) = held(&MERGE_JOBS).pop_front() {
+                            break Err(job);
+                        }
                         let submitting = SUBMITTING.load(Acquire) != 0;
                         let capped = !ready.queue.is_empty() && !submitting
                             && ACTIVE_WORKERS.load(Acquire) >= background_limit(n, stream_pressure());
                         if !capped && let Some(r) = take_ready(&mut ready.queue, submitting, by_size) {
                             // Admissions are serialized by READY. Count calm work too so a
                             // pressure transition sees already-running background slices.
-                            break (r, ActiveWorker::admit(slot));
+                            break Ok((r, ActiveWorker::admit(slot), ready.queue.len()));
                         }
                         // Only a worker about to park must restore unconditionally.
                         // Recheck READY after the OS call, even if it failed.
@@ -1714,16 +2436,36 @@ fn start() {
                         ready.idle -= 1;
                     }
                 };
-                loop {
-                    if prio_mode == PriorityMode::Demand
-                        && WORKER_SLOTS[slot].is_boosted()
-                        && (!recording.required.load(Acquire) || SUBMITTING.load(Acquire) == 0)
-                    {
-                        WORKER_SLOTS[slot].ensure_normal();
+                match work {
+                    Ok((mut recording, mut active, backlog_len)) => {
+                        let mut backlog_boost = use_backlog_prio
+                            && backlog_should_boost(WORKER_SLOTS[slot].is_boosted(), backlog_len, backlog_high);
+                        loop {
+                            let keep_boost = backlog_boost
+                                || (recording.required.load(Acquire) && SUBMITTING.load(Acquire) != 0);
+                            if prio_mode == PriorityMode::Demand
+                                && WORKER_SLOTS[slot].is_boosted()
+                                && !keep_boost
+                            {
+                                WORKER_SLOTS[slot].ensure_normal();
+                            }
+                            match recording.run_slice(Some(&mut active), backlog_boost) {
+                                Some(next) => {
+                                    recording = next;
+                                    // Re-evaluate backlog on handoff without holding READY.
+                                    backlog_boost = use_backlog_prio
+                                        && backlog_should_boost(
+                                            WORKER_SLOTS[slot].is_boosted(),
+                                            held(&READY).queue.len(),
+                                            backlog_high,
+                                        );
+                                }
+                                None => break,
+                            }
+                        }
                     }
-                    match recording.run_slice(Some(&mut active)) {
-                        Some(next) => recording = next,
-                        None => break,
+                    Err(job) => {
+                        job.run();
                     }
                 }
             }
@@ -1780,10 +2522,13 @@ pub(crate) fn for_external(this: This) -> This {
     }
     let recording = {
         let mut front = locked_front(this);
-        front.hand_over();
+        front.hand_over(false);
         front.recording.clone()
     };
     let Some(recording) = recording else { return std::ptr::null() };
+    if (merge_submit_lists() || chain_small()) && recording.claim_unscheduled() {
+        recording.run_guarded();
+    }
     recording.wait(false);
     recording.back()
 }
@@ -1807,12 +2552,32 @@ fn largest_first() -> bool {
     })
 }
 
+// Only target a cut one completion away, with actual work left to overlap.
+// A clean, already finished prefix can go straight to the normal stream path.
+fn prefix_blocker(slots: &[Option<Arc<Recording>>]) -> Option<&Arc<Recording>> {
+    let i = slots.iter().position(|s| s.as_ref().is_some_and(|r| !r.done()))?;
+    let blocker = slots[i].as_ref()?;
+    if i != 0 && !blocker.has_stream_hazard() {
+        return None;
+    }
+    let mut unfinished = false;
+    for slot in &slots[i + 1..] {
+        let rec = slot.as_ref()?;
+        if rec.has_stream_hazard() {
+            return None;
+        }
+        unfinished |= !rec.done();
+    }
+    unfinished.then_some(blocker)
+}
+
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
 // submission slots. Cache each key once as workers advance during the sort.
 fn promote_pending(
     pending: &mut [Arc<Recording>],
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
+    blocker: Option<&Arc<Recording>>,
 ) -> (Option<Arc<Recording>>, usize) {
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
@@ -1830,14 +2595,231 @@ fn promote_pending(
             promoted.push(r);
         }
     }
+    // Keep the size ordering of pending for the normal drain. Only READY
+    // needs the blocker first, and removing it consumes the preference.
+    if let Some(target) = blocker
+        && let Some(i) = promoted.iter().position(|r| Arc::ptr_eq(r, target))
+    {
+        promoted[..=i].rotate_right(1);
+    }
     let mut ordered = promoted.into_iter();
-    let first = ordered.next();
+    let first = if blocker.is_none() { ordered.next() } else { None };
     let remaining = ordered.len();
     for r in ordered.rev() {
         ready.queue.push_front(r);
     }
     let wake = remaining.min(ready.idle);
     (first, wake)
+}
+
+/// Splits a consecutive run of `run_len` mergeable recordings into balanced
+/// `(start, end)` sub-ranges according to `mode` and `workers`.
+fn plan_merge_chunks(run_len: usize, mode: MergeChunksMode, workers: usize) -> Vec<(usize, usize)> {
+    if run_len == 0 {
+        return Vec::new();
+    }
+    let num_chunks = match mode {
+        MergeChunksMode::Off => 1,
+        MergeChunksMode::Auto => (run_len / 2).min(workers.max(1)).max(1),
+        MergeChunksMode::MaxPerList(max_per_list) => run_len.div_ceil(max_per_list.max(2)),
+    };
+    if num_chunks <= 1 {
+        return vec![(0, run_len)];
+    }
+    let base = run_len / num_chunks;
+    let extra = run_len % num_chunks;
+    let mut chunks = Vec::with_capacity(num_chunks);
+    let mut offset = 0;
+    for idx in 0..num_chunks {
+        let len = base + usize::from(idx < extra);
+        if len > 0 {
+            chunks.push((offset, offset + len));
+            offset += len;
+        }
+    }
+    chunks
+}
+
+/// Replays `recordings` (all of `kind`) into a shared host `ID3D12GraphicsCommandList`,
+/// splitting only if a recording ends at a bottom-of-pipe value write (which
+/// requires a fence signal boundary in `Host::submit`).
+fn run_merged_chunk(kind: u32, recordings: &[Arc<Recording>]) -> (usize, usize) {
+    let mut merged_runs = 0usize;
+    let mut merged_lists = 0usize;
+    let end = recordings.len();
+    let mut cur = 0;
+    while cur < end {
+        if end - cur < 2 {
+            let tail = &recordings[cur];
+            // Already claimed via `try_claim_for_merge()` (`inner.scheduled = true`).
+            tail.run_guarded();
+            break;
+        }
+        let head = &recordings[cur];
+        let back = back_list(kind);
+        head.run_merged_into(back, TranslateMode::MergedFirst, true);
+        cur += 1;
+        let mut run_lists = 1usize;
+        while cur < end && !super::host_ends_at_write(back) && !super::host_has_prelude_setup(back) {
+            let rec = &recordings[cur];
+            rec.run_merged_into(back, TranslateMode::MergedContinue, false);
+            run_lists += 1;
+            cur += 1;
+        }
+        super::close_host_only(back);
+        if run_lists >= 2 {
+            head.merged.store(true, Release);
+            super::mark_host_merged(back);
+            merged_runs += 1;
+            merged_lists += run_lists;
+        }
+    }
+    (merged_runs, merged_lists)
+}
+
+/// Merges consecutive untranslated recordings of the same command-list kind in
+/// `slots` into host `ID3D12GraphicsCommandList`s.
+///
+/// With `mode == MergeChunksMode::Off` (`VODKA_MERGE_SUBMIT_LISTS=1` or
+/// `VODKA_CHAIN_SMALL_LISTS=1`), each consecutive run is merged into one host
+/// list inline. With `VODKA_MERGE_SUBMIT_CHUNKS=N|auto`, runs are split into
+/// balanced chunks and dispatched in parallel across Vodka's `larp-list-*`
+/// worker pool (with the calling thread also executing chunks inline),
+/// preserving exact submission order via `slots`.
+fn merge_submitted_slots_with_mode(
+    slots: &[Option<Arc<Recording>>],
+    mode: MergeChunksMode,
+    workers: usize,
+) -> (usize, usize) {
+    let n = slots.len();
+    let is_unique = |idx: usize, rec: &Arc<Recording>| {
+        slots
+            .iter()
+            .enumerate()
+            .all(|(j, other)| j == idx || !other.as_ref().is_some_and(|o| Arc::ptr_eq(o, rec)))
+    };
+
+    let mut chunks: Vec<(u32, Vec<Arc<Recording>>)> = Vec::new();
+    let mut singletons: Vec<Arc<Recording>> = Vec::new();
+
+    let mut i = 0;
+    while i < n {
+        let Some(first) = &slots[i] else {
+            i += 1;
+            continue;
+        };
+        if !is_unique(i, first) || !first.try_claim_for_merge() {
+            i += 1;
+            continue;
+        }
+        if first.has_prelude_hazard() {
+            singletons.push(first.clone());
+            i += 1;
+            continue;
+        }
+        let kind = first.kind;
+        let mut run: Vec<Arc<Recording>> = vec![first.clone()];
+        let mut end = i + 1;
+        while end < n {
+            let Some(next) = &slots[end] else {
+                break;
+            };
+            if next.kind != kind || next.has_prelude_hazard() || !is_unique(end, next) {
+                break;
+            }
+            if !next.try_claim_for_merge() {
+                break;
+            }
+            run.push(next.clone());
+            end += 1;
+        }
+        if run.len() < 2 {
+            singletons.push(run.pop().unwrap());
+            i = end;
+            continue;
+        }
+        let planned = plan_merge_chunks(run.len(), mode, workers);
+        for (start, stop) in planned {
+            chunks.push((kind, run[start..stop].to_vec()));
+        }
+        i = end;
+    }
+
+    let mut merged_runs = 0usize;
+    let mut merged_lists = 0usize;
+    if chunks.len() <= 1 {
+        for (kind, recs) in chunks {
+            let (runs, lists) = run_merged_chunk(kind, &recs);
+            merged_runs += runs;
+            merged_lists += lists;
+        }
+        for rec in singletons {
+            // Already claimed via `try_claim_for_merge()` (`inner.scheduled = true`).
+            rec.run_guarded();
+        }
+        return (merged_runs, merged_lists);
+    }
+
+    // Dispatch all but the first chunk to the `larp-list-*` worker pool, run
+    // the first chunk inline, then help drain any still-queued chunks and
+    // singletons before waiting for in-flight worker chunks to finish.
+    let batch = Arc::new(MergeBatch::new(chunks.len()));
+    let mut jobs: Vec<Arc<MergeJob>> = Vec::with_capacity(chunks.len());
+    for (kind, recordings) in chunks {
+        jobs.push(Arc::new(MergeJob {
+            kind,
+            recordings,
+            merged_runs: std::sync::atomic::AtomicUsize::new(0),
+            merged_lists: std::sync::atomic::AtomicUsize::new(0),
+            batch: batch.clone(),
+        }));
+    }
+    let first_job = jobs[0].clone();
+    {
+        let mut queue = held(&MERGE_JOBS);
+        for job in &jobs[1..] {
+            queue.push_back(job.clone());
+        }
+    }
+    {
+        // Synchronize with workers sleeping on `WORK` under `READY`.
+        let _ready = held(&READY);
+        WORK.notify_all();
+    }
+
+    // Execute the first chunk inline on the submitting thread.
+    first_job.run();
+
+    // Help drain any queued chunks from `MERGE_JOBS` so we never sit idle
+    // (and never deadlock if no background workers are running, e.g. in tests).
+    // Pop into a local so the `MERGE_JOBS` mutex drops before `job.run()`.
+    loop {
+        let next = { held(&MERGE_JOBS).pop_front() };
+        let Some(job) = next else { break };
+        job.run();
+    }
+
+    // Translate any singleton recordings inline while workers finish.
+    // Already claimed via `try_claim_for_merge()` (`inner.scheduled = true`).
+    for rec in singletons {
+        rec.run_guarded();
+    }
+
+    batch.wait();
+    for job in &jobs {
+        merged_runs += job.merged_runs.load(Acquire);
+        merged_lists += job.merged_lists.load(Acquire);
+    }
+    (merged_runs, merged_lists)
+}
+
+/// Merges consecutive untranslated recordings of the same command-list kind in
+/// `slots` into a single host `ID3D12GraphicsCommandList` (`VODKA_MERGE_SUBMIT_LISTS=1`).
+/// Returns the number of merged runs created (each run of `m >= 2` lists
+/// eliminates `m - 1` host command lists and their inter-list boundaries).
+#[cfg(test)]
+fn merge_submitted_slots(slots: &[Option<Arc<Recording>>]) -> usize {
+    merge_submitted_slots_with_mode(slots, MergeChunksMode::Off, 1).0
 }
 
 /// The lists of ours for the title lists of a submission, in order, each
@@ -1848,7 +2830,354 @@ fn promote_pending(
 /// and inherit `ABOVE_NORMAL` priority on demand, promotes still-queued recordings
 /// largest-first to the front of [`READY`], wakes idle workers, and lets the
 /// submitting thread steal & translate queued work before waiting on in-flight lists.
-pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+/// In-progress thin-list submission returned by [`submit_begin`].
+///
+/// Allows `queue::execute` (under `VODKA_THIN_STREAM_SUBMIT=1`) to inspect and
+/// submit a contiguous already-translated prefix while remaining lists finish
+/// translating on worker threads, before calling [`Self::finish`] for the tail.
+pub(crate) struct SubmittedBatch {
+    thin_t0: std::time::Instant,
+    threshold: u64,
+    demand_boost: bool,
+    priority: Option<Submission>,
+    closed_us: u64,
+    inline_us: u64,
+    sleep_us: u64,
+    inline_lists: usize,
+    waits: usize,
+    incomplete: usize,
+    total_lists: usize,
+    has_duplicate: bool,
+    merged: bool,
+    out: Vec<This>,
+    slots: Vec<Option<Arc<Recording>>>,
+    pending: Vec<Arc<Recording>>,
+    first_inline: Option<Arc<Recording>>,
+    resolved_prefix: usize,
+}
+
+impl SubmittedBatch {
+    /// Returns the length `k` (`1 <= k < total_lists`) of a contiguous prefix
+    /// of lists that are already finished translating and safe to stream ahead
+    /// of the still-translating tail (`VODKA_THIN_STREAM_SUBMIT=1`).
+    pub(crate) fn ready_prefix_for_stream(&self, prefix_sched: bool) -> Option<usize> {
+        let ready = self.ready_prefix_for_stream_with(prefix_sched || stream_submit());
+        if ready.is_some() || !prefix_sched || self.has_duplicate || self.merged {
+            return ready;
+        }
+        // Only help the blocker. wait uses the same exclusive READY claim as
+        // the drain, or waits for its owner. Revalidate the full cut once.
+        if let Some(target) = prefix_blocker(&self.slots) {
+            target.wait(true);
+        }
+        self.ready_prefix_for_stream_with(true)
+    }
+
+    fn ready_prefix_for_stream_with(&self, enabled: bool) -> Option<usize> {
+        if !enabled
+            || self.total_lists < 2
+            || self.has_duplicate
+            || self.merged
+            || self.resolved_prefix != 0
+            || self.pending.is_empty()
+        {
+            return None;
+        }
+        // Find the longest contiguous prefix whose recordings are already done.
+        let mut prefix = 0usize;
+        for slot in &self.slots {
+            match slot {
+                None => prefix += 1,
+                Some(rec) if rec.done() => prefix += 1,
+                Some(_) => break,
+            }
+        }
+        if prefix == 0 || prefix >= self.slots.len() {
+            return None;
+        }
+        // Tail safety: never stream a prefix ahead of any tail list that
+        // records a pipeline sync, value wait/write, setup upload, copy, or query resolve,
+        // or a non-front list whose ops were not tracked by `Front`.
+        for slot in &self.slots[prefix..] {
+            match slot {
+                Some(rec) if !rec.has_stream_hazard() => {}
+                _ => return None,
+            }
+        }
+        Some(prefix)
+    }
+
+    /// Returns the end index `end` (`resolved_prefix < end < total_lists`) of a
+    /// contiguous finished prefix starting at `resolved_prefix` that is safe to
+    /// stream ahead of the still-translating tail under `VODKA_THIN_STREAM_V2=1`.
+    /// Unlike v1, ignores `SYNC_CACHE` (which records nothing on the host list)
+    /// and supports multi-step prefix streaming via the moving `resolved_prefix`.
+    fn ready_prefix_for_stream_v2_with(&self, enabled: bool) -> Option<usize> {
+        if !enabled
+            || self.total_lists < 2
+            || self.has_duplicate
+            || self.merged
+            || self.pending.is_empty()
+            || self.resolved_prefix >= self.slots.len()
+        {
+            return None;
+        }
+        // Find the longest contiguous finished prefix starting at `resolved_prefix`.
+        let mut end = self.resolved_prefix;
+        for slot in &self.slots[self.resolved_prefix..] {
+            match slot {
+                None => end += 1,
+                Some(rec) if rec.done() => end += 1,
+                Some(_) => break,
+            }
+        }
+        if end == self.resolved_prefix || end >= self.slots.len() {
+            return None;
+        }
+        // Tail safety: never stream a prefix ahead of any tail list with a real
+        // stream hazard (`SYNC_WAIT`, `WAIT_VALUE*`, `WRITE32`/`WRITE64`,
+        // `COPY_*`/`COPY_TEXTURE`, `RESOLVE_QUERIES`), or a non-front list.
+        // `SYNC_CACHE` records nothing on the host list and does not block v2.
+        for slot in &self.slots[end..] {
+            match slot {
+                Some(rec) if !rec.has_stream_hazard_v2() => {}
+                _ => return None,
+            }
+        }
+        Some(end)
+    }
+
+    /// Whether the remaining unresolved suffix `resolved_prefix..` could still
+    /// yield a streamable v2 prefix once earlier slots finish translating.
+    fn can_stream_future_prefix_v2(&self) -> bool {
+        if self.total_lists < 2
+            || self.has_duplicate
+            || self.merged
+            || self.pending.is_empty()
+            || self.resolved_prefix + 1 >= self.slots.len()
+        {
+            return false;
+        }
+        // If any incomplete slot (or the last slot) has a real stream hazard or
+        // is a non-front list, no prefix before it can ever be streamed.
+        let mut first_incomplete = None;
+        for (i, slot) in self.slots.iter().enumerate().skip(self.resolved_prefix) {
+            if let Some(rec) = slot
+                && !rec.done()
+            {
+                first_incomplete = Some(i);
+                break;
+            }
+        }
+        let Some(first_inc) = first_incomplete else {
+            return false;
+        };
+        // Even if `first_inc` finishes, any slot after `first_inc` must be clean
+        // for a prefix ending at `first_inc + 1` (or later) to be streamable.
+        // If `first_inc` is already the last slot, completing it finishes the batch.
+        if first_inc + 1 >= self.slots.len() {
+            return false;
+        }
+        self.slots[first_inc + 1..]
+            .iter()
+            .all(|slot| matches!(slot, Some(rec) if !rec.has_stream_hazard_v2()))
+    }
+
+    /// Resolves and returns the translated host-side lists for `resolved_prefix..end`.
+    /// Must only be called with `end` returned by [`Self::ready_prefix_for_stream`]
+    /// or [`Self::ready_prefix_for_stream_v2`].
+    pub(crate) fn take_prefix(&mut self, end: usize) -> Vec<This> {
+        debug_assert!(self.resolved_prefix < end && end <= self.slots.len());
+        let start = self.resolved_prefix;
+        let mut prefix = Vec::with_capacity(end - start);
+        for i in start..end {
+            let list = match &self.slots[i] {
+                None => self.out[i],
+                Some(recording) => {
+                    let back = recording.back();
+                    if back.is_null() {
+                        continue;
+                    }
+                    back
+                }
+            };
+            prefix.push(list);
+        }
+        self.resolved_prefix = end;
+        prefix
+    }
+
+    /// Drains pending translations until either all recordings are done, or
+    /// (when `stop_on_prefix` is true) a newly finished contiguous v2 prefix is
+    /// ready to stream ahead of still-translating stragglers.
+    fn drain_until(&mut self, stop_on_prefix: bool) -> Option<usize> {
+        if stop_on_prefix {
+            self.pending.retain(|r| !r.done());
+            if let Some(end) = self.ready_prefix_for_stream_v2_with(true) {
+                return Some(end);
+            }
+            if !self.can_stream_future_prefix_v2() {
+                return None;
+            }
+        }
+        if self.pending.is_empty() {
+            return None;
+        }
+        let threshold = self.threshold;
+        let mut inline_us = self.inline_us;
+        let mut inline_lists = self.inline_lists;
+        let mut run_inline = |rec: Arc<Recording>| {
+            let start = (threshold != 0).then(std::time::Instant::now);
+            rec.run_guarded();
+            if let Some(start) = start {
+                inline_us += start.elapsed().as_micros() as u64;
+                inline_lists += 1;
+            }
+        };
+        if let Some(rec) = self.first_inline.take() {
+            run_inline(rec);
+            if stop_on_prefix {
+                self.pending.retain(|r| !r.done());
+                if let Some(end) = self.ready_prefix_for_stream_v2_with(true) {
+                    self.inline_us = inline_us;
+                    self.inline_lists = inline_lists;
+                    return Some(end);
+                }
+            }
+        }
+        // Drain remaining incomplete recordings: prefer stealing any queued
+        // item in this batch over sleeping on an in-flight item.
+        let mut check_ready = true;
+        let mut result = None;
+        loop {
+            self.pending.retain(|r| !r.done());
+            if stop_on_prefix {
+                if let Some(end) = self.ready_prefix_for_stream_v2_with(true) {
+                    result = Some(end);
+                    break;
+                }
+                if !self.can_stream_future_prefix_v2() {
+                    break;
+                }
+            }
+            if self.pending.is_empty() {
+                break;
+            }
+            if check_ready {
+                let claimed = {
+                    let mut ready = held(&READY);
+                    let mut found = None;
+                    for rec in &self.pending {
+                        if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
+                            found = ready.queue.remove(pos);
+                            break;
+                        }
+                    }
+                    found
+                };
+                if let Some(rec) = claimed {
+                    run_inline(rec);
+                    continue;
+                }
+                // All remaining recordings are closed and actively running on
+                // workers (none can be re-queued while `required` or with
+                // `SUBMITTING == 0`); skip re-locking `READY` unless a wait times out.
+                check_ready = false;
+            }
+            if self.demand_boost {
+                for rec in &self.pending {
+                    boost_owner(rec, false);
+                }
+            }
+            // Wait on the first incomplete slot when streaming so completing it
+            // unlocks the next contiguous prefix as early as possible; otherwise
+            // wait on the first (largest) pending recording.
+            let target = if stop_on_prefix {
+                self.slots[self.resolved_prefix..]
+                    .iter()
+                    .filter_map(|s| s.as_ref().filter(|r| !r.done()))
+                    .next()
+                    .unwrap_or(&self.pending[0])
+            } else {
+                &self.pending[0]
+            };
+            let inner = held(&target.inner);
+            if !target.done() {
+                let start = (threshold != 0).then(std::time::Instant::now);
+                let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
+                if !notified {
+                    check_ready = true;
+                }
+                if let Some(start) = start {
+                    self.sleep_us += start.elapsed().as_micros() as u64;
+                    self.waits += 1;
+                }
+            }
+        }
+        self.inline_us = inline_us;
+        self.inline_lists = inline_lists;
+        result
+    }
+
+    /// Waits/drains until a contiguous v2 prefix starting at `resolved_prefix`
+    /// is finished and safe to stream, or returns `None` if no further prefix
+    /// can be streamed (the caller should then call [`Self::finish`]).
+    pub(crate) fn wait_next_prefix_for_stream_v2(&mut self) -> Option<usize> {
+        self.drain_until(true)
+    }
+
+    /// Finishes waiting/translating all remaining lists in the batch and
+    /// returns the resolved lists from `resolved_prefix..`.
+    pub(crate) fn finish(mut self) -> Vec<This> {
+        let _ = self.drain_until(false);
+        drop(self.priority.take());
+        let last_done = if self.threshold != 0 && self.thin_t0.elapsed().as_micros() >= u128::from(self.threshold) {
+            trace::last_done(&self.slots, self.thin_t0)
+        } else {
+            None
+        };
+        // Resolve placeholders in submission order from `resolved_prefix..`.
+        let mut resolved = Vec::with_capacity(self.slots.len().saturating_sub(self.resolved_prefix));
+        for (i, slot) in self.slots.into_iter().enumerate().skip(self.resolved_prefix) {
+            let list = match slot {
+                None => self.out[i],
+                Some(recording) => {
+                    let back = recording.back();
+                    if back.is_null() {
+                        continue;
+                    }
+                    back
+                }
+            };
+            resolved.push(list);
+        }
+        let total_us = self.thin_t0.elapsed().as_micros() as u64;
+        crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
+        if self.threshold != 0 && total_us >= self.threshold {
+            tracing::info!(
+                total_us,
+                closed_us = self.closed_us,
+                inline_us = self.inline_us,
+                sleep_us = self.sleep_us,
+                inline_lists = self.inline_lists,
+                waits = self.waits,
+                incomplete = self.incomplete,
+                lists = self.total_lists,
+                other_us = total_us.saturating_sub(self.closed_us + self.inline_us + self.sleep_us),
+                "deferred lists: submission time on the calling thread"
+            );
+            if let Some(t) = last_done {
+                t.report(self.thin_t0);
+            }
+        }
+        resolved
+    }
+}
+
+/// Closes all fronts in `lists`, marks incomplete recordings `required`,
+/// promotes queued work, and wakes idle workers without yet blocking on
+/// in-flight translations.
+pub(crate) fn submit_begin(lists: &[This], prefix_sched: bool) -> SubmittedBatch {
     let thin_t0 = std::time::Instant::now();
     let threshold = trace_us();
     let prioritize = early_priority();
@@ -1856,12 +3185,24 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let demand_boost = priority_mode() == PriorityMode::Demand;
     let mut priority = None;
     let mut inline_us = 0u64;
-    let mut sleep_us = 0u64;
-    let mut inline_lists = 0usize;
-    let mut waits = 0usize;
     let mut out = Vec::with_capacity(lists.len());
     let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
     let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let mut has_duplicate = false;
+    if lists.len() > 1 {
+        'dup: for i in 0..lists.len() {
+            let a = lists[i];
+            if a.is_null() {
+                continue;
+            }
+            for &b in &lists[i + 1..] {
+                if a == b {
+                    has_duplicate = true;
+                    break 'dup;
+                }
+            }
+        }
+    }
     // Pre-mark every incomplete recording in this batch before closing any list
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
@@ -1899,7 +3240,30 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
+    let merge = merge_submit_lists();
+    let chain = chain_small();
+    let mut merged = false;
+    if (merge || chain) && !pending.is_empty() {
+        let mode = if merge { merge_submit_chunks() } else { MergeChunksMode::Off };
+        let merge_t0 = chain.then(std::time::Instant::now);
+        let (runs, lists_merged) = merge_submitted_slots_with_mode(&slots, mode, threads());
+        if lists_merged > 0 {
+            merged = true;
+        }
+        for rec in &pending {
+            if !rec.done() && rec.claim_unscheduled() {
+                rec.run_guarded();
+            }
+        }
+        if let Some(t0) = merge_t0 {
+            let us = t0.elapsed().as_micros() as u64;
+            inline_us += us;
+            CHAIN_STATS.record_submit(runs as u64, lists_merged as u64, us);
+        }
+        pending.retain(|r| !r.done());
+    }
     let incomplete = pending.len();
+    let mut first_inline = None;
     if !pending.is_empty() {
         // Immediately elevate any worker already translating an in-flight
         // recording from this batch so it runs in parallel with our inline work.
@@ -1908,110 +3272,49 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 boost_owner(rec, false);
             }
         }
-        let mut run_inline = |rec: Arc<Recording>| {
-            let start = (threshold != 0).then(std::time::Instant::now);
-            rec.run_guarded();
-            if let Some(start) = start {
-                inline_us += start.elapsed().as_micros() as u64;
-                inline_lists += 1;
-            }
-        };
         // Claim the first (largest) queued recording and leave the rest at the
         // front of `READY` for workers, waking any idle workers immediately.
-        let (first, wake) = promote_pending(&mut pending, &READY, by_size);
-        wake_workers(wake);
-        if let Some(rec) = first {
-            run_inline(rec);
-        }
-        // Drain all remaining incomplete recordings: prefer stealing any
-        // queued item in this batch over sleeping on an in-flight item.
-        let mut check_ready = true;
-        loop {
-            pending.retain(|r| !r.done());
-            if pending.is_empty() {
-                break;
-            }
-            if check_ready {
-                let claimed = {
-                    let mut ready = held(&READY);
-                    let mut found = None;
-                    for rec in &pending {
-                        if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                            found = ready.queue.remove(pos);
-                            break;
-                        }
-                    }
-                    found
-                };
-                if let Some(rec) = claimed {
-                    run_inline(rec);
-                    continue;
-                }
-                // All remaining recordings are closed and actively running on
-                // workers (none can be re-queued while `required` or with
-                // `SUBMITTING == 0`); skip re-locking `READY` unless a wait times out.
-                check_ready = false;
-            }
-            if demand_boost {
-                for rec in &pending {
-                    boost_owner(rec, false);
-                }
-            }
-            // All remaining recordings are actively running on `larp-list-*`
-            // threads; wait on the first (largest) one.
-            let target = &pending[0];
-            let inner = held(&target.inner);
-            if !target.done() {
-                let start = (threshold != 0).then(std::time::Instant::now);
-                let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
-                if !notified {
-                    check_ready = true;
-                }
-                if let Some(start) = start {
-                    sleep_us += start.elapsed().as_micros() as u64;
-                    waits += 1;
-                }
-            }
-        }
-    }
-    drop(priority);
-    let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
-        trace::last_done(&slots, thin_t0)
-    } else {
-        None
-    };
-    // Resolve placeholders in submission order in the original output buffer.
-    // Only a missing translated list removes a slot, so written never passes i.
-    let mut written = 0;
-    for (i, slot) in slots.into_iter().enumerate() {
-        let list = match slot {
-            None => out[i],
-            Some(recording) => {
-                let back = recording.back();
-                if back.is_null() {
-                    continue;
-                }
-                back
-            }
+        let blocker = if prefix_sched && !has_duplicate && !merged {
+            prefix_blocker(&slots)
+        } else {
+            None
         };
-        out[written] = list;
-        written += 1;
-    }
-    out.truncate(written);
-    let total_us = thin_t0.elapsed().as_micros() as u64;
-    crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
-    if threshold != 0 && total_us >= threshold {
-        tracing::info!(
-            total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
-            lists = lists.len(),
-            other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
-            "deferred lists: submission time on the calling thread"
-        );
-        if let Some(t) = last_done {
-            t.report(thin_t0);
+        if let Some(target) = blocker {
+            target.prefix_blocker.store(true, Release);
         }
+        let (first, wake) = promote_pending(&mut pending, &READY, by_size, blocker);
+        wake_workers(wake);
+        first_inline = first;
     }
-    out
+    SubmittedBatch {
+        thin_t0,
+        threshold,
+        demand_boost,
+        priority,
+        closed_us,
+        inline_us,
+        sleep_us: 0,
+        inline_lists: 0,
+        waits: 0,
+        incomplete,
+        total_lists: lists.len(),
+        has_duplicate,
+        merged,
+        out,
+        slots,
+        pending,
+        first_inline,
+        resolved_prefix: 0,
+    }
+}
+
+/// Closes all fronts in `lists`, pre-marks every incomplete recording as
+/// `required` upfront so workers immediately preempt background/next-frame lists
+/// and inherit `ABOVE_NORMAL` priority on demand, promotes still-queued recordings
+/// largest-first to the front of [`READY`], wakes idle workers, and lets the
+/// submitting thread steal & translate queued work before waiting on in-flight lists.
+pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    submit_begin(lists, false).finish()
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the
@@ -2656,6 +3959,13 @@ fn commands(mut stream: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TranslateMode {
+    Normal,
+    MergedFirst,
+    MergedContinue,
+}
+
 #[inline(always)]
 fn word(w: &[u64], i: usize) -> u64 {
     w.get(i).copied().unwrap_or(0)
@@ -2683,6 +3993,10 @@ fn at_slice<T>(w: &[u64], from: usize, count: usize) -> &[T] {
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+    translate_with_mode(list, stream, abandoned, TranslateMode::Normal)
+}
+
+fn translate_with_mode(list: This, stream: &[u64], abandoned: &AtomicBool, mode: TranslateMode) -> (u64, bool) {
     let (mut calls, mut closed) = (0u64, false);
     let mut counts = ChunkCounts::default();
     let mut skip = abandoned.load(Acquire);
@@ -2907,12 +4221,20 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 super::with_back_state(back_mut(), |host, s| s.set_targets(host, &handles[..count], depth));
             }
             RESET => {
-                // (Only whether there is an allocator is looked at.)
-                let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
+                if mode == TranslateMode::MergedContinue {
+                    super::reset_for_merged_list(list, w[0] as This);
+                } else {
+                    // (Only whether there is an allocator is looked at.)
+                    let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+                    super::reset(list, allocator, w[0] as This);
+                }
             }
             CLOSE => {
-                super::close(list);
+                if mode == TranslateMode::Normal {
+                    super::close(list);
+                } else {
+                    super::flush_kept_only(list);
+                }
                 closed = true;
             }
             BARRIER => {
@@ -3332,7 +4654,7 @@ mod scheduler_tests {
                 assert!(Arc::ptr_eq(&take_required(&mut queue, by_size).unwrap(), r));
             }
             let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3 });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+            let (first, wake) = promote_pending(&mut pending, &queue, by_size, None);
             assert!(Arc::ptr_eq(&first.unwrap(), &compute));
             assert_eq!(wake, 3);
             for (got, want) in pending.iter().zip(expected) {
@@ -3383,7 +4705,7 @@ mod scheduler_tests {
                 queue: VecDeque::from([other.clone(), tie.clone(), small.clone(), big.clone()]),
                 idle: 4,
             });
-            let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+            let (first, wake) = promote_pending(&mut pending, &queue, by_size, None);
             let first = first.unwrap();
             assert_eq!(wake, 2);
             let expected = if by_size { [&big, &tie, &small] } else { [&small, &big, &tie] };
@@ -3412,7 +4734,7 @@ mod scheduler_tests {
             queue: VecDeque::from([tiny_one_chunk.clone(), heavy_one_chunk.clone(), multi_chunk.clone()]),
             idle: 1,
         });
-        let (first, wake) = promote_pending(&mut pending, &queue, true);
+        let (first, wake) = promote_pending(&mut pending, &queue, true, None);
         assert!(Arc::ptr_eq(&first.unwrap(), &multi_chunk));
         // 2 remaining promoted items, but only 1 idle worker -> wake == 1.
         assert_eq!(wake, 1);
@@ -3493,6 +4815,43 @@ mod scheduler_tests {
         for expected in [&a, &b, &c, &d] {
             assert!(Arc::ptr_eq(&take_ready(&mut fifo, false, true).unwrap(), expected));
         }
+    }
+
+    #[test]
+    fn prefix_sched_uses_opt_in_stream_parser() {
+        for raw in [None, Some("0"), Some("false"), Some("unknown")] {
+            assert!(!parse_stream_submit(raw));
+        }
+        assert!(parse_stream_submit(Some("1")));
+        assert!(parse_stream_submit(Some(" On ")));
+    }
+
+    #[test]
+    fn prefix_preference_leaves_tail_largest_first() {
+        let [first, mid, big] = std::array::from_fn(|_| job(true));
+        mid.handed_words.store(20, Release);
+        big.handed_words.store(100, Release);
+        let mut pending = [first.clone(), mid.clone(), big.clone()];
+        let slots = pending.clone().map(Some);
+        let target = prefix_blocker(&slots).unwrap();
+        assert!(Arc::ptr_eq(target, &first));
+        assert!(prefix_blocker(&slots[..1]).is_none());
+        assert!(prefix_blocker(&[Some(first.clone()), None, Some(big.clone())]).is_none());
+        big.prelude_hazard.store(HAZARD_STREAM, Release);
+        assert!(prefix_blocker(&slots).is_none());
+        big.prelude_hazard.store(0, Release);
+        target.prefix_blocker.store(true, Release);
+        let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3 });
+        let (inline, wake) = promote_pending(&mut pending, &queue, true, Some(target));
+        assert!(inline.is_none());
+        assert_eq!(wake, 3);
+        let mut ready = held(&queue);
+        assert!(Arc::ptr_eq(ready.queue.front().unwrap(), &first));
+        for expected in [&first, &big, &mid] {
+            assert!(Arc::ptr_eq(&take_required(&mut ready.queue, true).unwrap(), expected));
+        }
+        first.done.store(true, Release);
+        assert!(prefix_blocker(&slots).is_none());
     }
 
     #[test]
@@ -3956,8 +5315,8 @@ mod chunk_tests {
         // Reserve the job here so no global worker races either drain.
         held(&recording.inner).scheduled = true;
         let words = front.words.as_ptr();
-        front.hand_over();
-        front.hand_over();
+        front.hand_over(false);
+        front.hand_over(false);
         assert_eq!(recording.handed.load(Acquire), 1);
         assert!(recording.run(true).is_none());
         assert_eq!(recording.translated.load(Acquire), 1);
@@ -4091,7 +5450,7 @@ mod upload_tests {
         let this: This = (&raw mut *list).cast_const().cast();
         let place = super::allocate_upload(this, 64, 16);
         assert!(!place.is_null());
-        list.thin.get_mut().unwrap().hand_over();
+        list.thin.get_mut().unwrap().hand_over(false);
         drop(list);
         // No worker was scheduled. Only this drain can take the upload.
         assert!(recording.run(false).is_none());
@@ -4156,6 +5515,509 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.get_mut().unwrap().leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+
+    #[test]
+    fn merge_submit_lists_switch_defaults_off_and_parses_enabled() {
+        use crate::list::thin::parse_merge_submit_lists;
+        assert!(!parse_merge_submit_lists(None));
+        assert!(!parse_merge_submit_lists(Some("")));
+        assert!(!parse_merge_submit_lists(Some("0")));
+        assert!(!parse_merge_submit_lists(Some("off")));
+        assert!(!parse_merge_submit_lists(Some("false")));
+        assert!(!parse_merge_submit_lists(Some("no")));
+        assert!(parse_merge_submit_lists(Some("1")));
+        assert!(parse_merge_submit_lists(Some("on")));
+        assert!(parse_merge_submit_lists(Some("true")));
+        assert!(parse_merge_submit_lists(Some("YES")));
+        assert!(parse_merge_submit_lists(Some("  1  ")));
+    }
+
+    #[test]
+    fn merge_submitted_slots_merges_consecutive_same_kind_and_splits_on_boundaries() {
+        use crate::list::thin::{CLOSE, RESET, Recording, held, merge_submitted_slots};
+        use std::sync::Arc;
+        let make_unscheduled = |kind: u32| {
+            let rec = Arc::new(Recording::new(kind));
+            let mut words = Vec::new();
+            words.push(RESET | (1u64 << 16));
+            words.push(0);
+            words.push(CLOSE);
+            let mut inner = held(&rec.inner);
+            inner.chunks.push(words);
+            inner.advance(&rec.handed);
+            drop(inner);
+            rec
+        };
+
+        let r0 = make_unscheduled(0);
+        let r1 = make_unscheduled(0);
+        let r2 = make_unscheduled(0);
+        let r_compute = make_unscheduled(2);
+        let r_dup = make_unscheduled(0);
+        let slots = vec![
+            Some(r0.clone()),
+            Some(r1.clone()),
+            Some(r2.clone()),
+            Some(r_compute.clone()),
+            None,
+            Some(r_dup.clone()),
+            Some(r_dup.clone()),
+        ];
+
+        let runs = merge_submitted_slots(&slots);
+        assert_eq!(runs, 1, "r0..=r2 should merge into 1 run");
+
+        // r0 owns the shared back list; r1 and r2 are done with null back().
+        assert!(r0.done());
+        assert!(!r0.back().is_null());
+        assert!(r1.done());
+        assert!(r1.back().is_null());
+        assert!(r2.done());
+        assert!(r2.back().is_null());
+
+        // r_compute is a different kind singleton: translated inline with its own back().
+        assert!(r_compute.done());
+        assert!(!r_compute.back().is_null());
+
+        // Duplicate r_dup is NOT merged (left untouched for the normal path).
+        assert!(!r_dup.done());
+        assert!(r_dup.back().is_null());
+    }
+
+    #[test]
+    fn merge_submit_chunks_switch_defaults_off_and_parses_modes() {
+        use crate::list::thin::{MergeChunksMode, parse_merge_submit_chunks};
+        assert_eq!(parse_merge_submit_chunks(None), MergeChunksMode::Off);
+        assert_eq!(parse_merge_submit_chunks(Some("")), MergeChunksMode::Off);
+        assert_eq!(parse_merge_submit_chunks(Some("0")), MergeChunksMode::Off);
+        assert_eq!(parse_merge_submit_chunks(Some("1")), MergeChunksMode::Off);
+        assert_eq!(parse_merge_submit_chunks(Some("off")), MergeChunksMode::Off);
+        assert_eq!(parse_merge_submit_chunks(Some("false")), MergeChunksMode::Off);
+        assert_eq!(parse_merge_submit_chunks(Some("no")), MergeChunksMode::Off);
+        assert_eq!(parse_merge_submit_chunks(Some("invalid")), MergeChunksMode::Off);
+        assert_eq!(parse_merge_submit_chunks(Some("auto")), MergeChunksMode::Auto);
+        assert_eq!(parse_merge_submit_chunks(Some("  AUTO  ")), MergeChunksMode::Auto);
+        assert_eq!(parse_merge_submit_chunks(Some("2")), MergeChunksMode::MaxPerList(2));
+        assert_eq!(parse_merge_submit_chunks(Some("4")), MergeChunksMode::MaxPerList(4));
+        assert_eq!(parse_merge_submit_chunks(Some(" 6 ")), MergeChunksMode::MaxPerList(6));
+    }
+
+    #[test]
+    fn plan_merge_chunks_splits_balanced_and_preserves_coverage() {
+        use crate::list::thin::{MergeChunksMode, plan_merge_chunks};
+        assert_eq!(plan_merge_chunks(0, MergeChunksMode::Auto, 8), vec![]);
+        assert_eq!(plan_merge_chunks(10, MergeChunksMode::Off, 8), vec![(0, 10)]);
+        assert_eq!(
+            plan_merge_chunks(5, MergeChunksMode::MaxPerList(4), 8),
+            vec![(0, 3), (3, 5)]
+        );
+        assert_eq!(
+            plan_merge_chunks(8, MergeChunksMode::MaxPerList(4), 8),
+            vec![(0, 4), (4, 8)]
+        );
+        assert_eq!(
+            plan_merge_chunks(10, MergeChunksMode::MaxPerList(4), 8),
+            vec![(0, 4), (4, 7), (7, 10)]
+        );
+        assert_eq!(
+            plan_merge_chunks(8, MergeChunksMode::Auto, 4),
+            vec![(0, 2), (2, 4), (4, 6), (6, 8)]
+        );
+        assert_eq!(
+            plan_merge_chunks(3, MergeChunksMode::Auto, 8),
+            vec![(0, 3)]
+        );
+    }
+
+    #[test]
+    fn merge_submitted_slots_with_mode_splits_chunks_and_preserves_submission_order() {
+        use crate::list::thin::{
+            CLOSE, MergeChunksMode, RESET, Recording, held, merge_submitted_slots_with_mode,
+        };
+        use std::sync::Arc;
+        let make_unscheduled = |kind: u32| {
+            let rec = Arc::new(Recording::new(kind));
+            let mut words = Vec::new();
+            words.push(RESET | (1u64 << 16));
+            words.push(0);
+            words.push(CLOSE);
+            let mut inner = held(&rec.inner);
+            inner.chunks.push(words);
+            inner.advance(&rec.handed);
+            drop(inner);
+            rec
+        };
+
+        // 10 consecutive direct lists with MaxPerList(4) -> 3 chunks: [0..4], [4..7], [7..10].
+        let recs: Vec<Arc<Recording>> = (0..10).map(|_| make_unscheduled(0)).collect();
+        let slots: Vec<Option<Arc<Recording>>> = recs.iter().cloned().map(Some).collect();
+        let (runs, lists_merged) = merge_submitted_slots_with_mode(&slots, MergeChunksMode::MaxPerList(4), 8);
+        assert_eq!(runs, 3, "10 lists with max_per_list=4 should produce 3 merged chunks");
+        assert_eq!(lists_merged, 10);
+
+        let mut head_indices = Vec::new();
+        for (idx, rec) in recs.iter().enumerate() {
+            assert!(rec.done(), "recording {idx} should be done");
+            if !rec.back().is_null() {
+                head_indices.push(idx);
+            }
+        }
+        assert_eq!(
+            head_indices,
+            vec![0, 4, 7],
+            "chunk heads must preserve exact submission order"
+        );
+
+        // 8 consecutive direct lists with Auto and 4 workers -> 4 chunks: [0..2], [2..4], [4..6], [6..8].
+        let auto_recs: Vec<Arc<Recording>> = (0..8).map(|_| make_unscheduled(0)).collect();
+        let auto_slots: Vec<Option<Arc<Recording>>> = auto_recs.iter().cloned().map(Some).collect();
+        let (auto_runs, auto_lists) = merge_submitted_slots_with_mode(&auto_slots, MergeChunksMode::Auto, 4);
+        assert_eq!(auto_runs, 4);
+        assert_eq!(auto_lists, 8);
+        let auto_heads: Vec<usize> = auto_recs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, r)| (!r.back().is_null()).then_some(idx))
+            .collect();
+        assert_eq!(auto_heads, vec![0, 2, 4, 6]);
+    }
+
+    #[test]
+    fn parse_chain_small_lists_and_max_defaults() {
+        assert!(!super::parse_chain_small_lists(None));
+        assert!(!super::parse_chain_small_lists(Some("0")));
+        assert!(!super::parse_chain_small_lists(Some("off")));
+        assert!(!super::parse_chain_small_lists(Some("false")));
+        assert!(super::parse_chain_small_lists(Some("1")));
+        assert!(super::parse_chain_small_lists(Some("on")));
+        assert!(super::parse_chain_small_lists(Some("true")));
+        assert!(super::parse_chain_small_lists(Some("YES")));
+
+        assert_eq!(super::parse_chain_small_max(None), super::DEFAULT_CHAIN_SMALL_MAX);
+        assert_eq!(super::parse_chain_small_max(Some("0")), super::DEFAULT_CHAIN_SMALL_MAX);
+        assert_eq!(super::parse_chain_small_max(Some("abc")), super::DEFAULT_CHAIN_SMALL_MAX);
+        assert_eq!(super::parse_chain_small_max(Some("2")), 2);
+        assert_eq!(super::parse_chain_small_max(Some("8")), 8);
+    }
+
+    #[test]
+    fn chain_small_holds_first_chunk_and_overflows_oldest() {
+        use std::sync::Arc;
+        // Clear thread-local HELD_SMALL before starting.
+        super::HELD_SMALL.with(|h| h.borrow_mut().clear());
+
+        let make_small = || {
+            let mut front = super::Front::default();
+            front.begin(0, std::ptr::null());
+            front.put(super::CLOSE, &[]);
+            front.closed = true;
+            let rec = front.recording.clone().unwrap();
+            front.hand_over_with(true, true, 2);
+            front.submitted = true;
+            rec
+        };
+
+        let r0 = make_small();
+        let r1 = make_small();
+        assert!(r0.is_mergeable(), "r0 should be held unscheduled");
+        assert!(r1.is_mergeable(), "r1 should be held unscheduled");
+        assert_eq!(super::HELD_SMALL.with(|h| h.borrow().len()), 2);
+
+        // 3rd small list with K=2 overflows r0 to READY.
+        let r2 = make_small();
+        assert!(!r0.is_mergeable(), "r0 should have been evicted and scheduled");
+        assert!(r1.is_mergeable(), "r1 should remain held");
+        assert!(r2.is_mergeable(), "r2 should be held");
+        assert_eq!(super::HELD_SMALL.with(|h| h.borrow().len()), 2);
+
+        // Remove r0 from READY so we leave global state clean.
+        super::held(&super::READY).queue.retain(|r| !Arc::ptr_eq(r, &r0));
+        // Merge r1 and r2 together via merge_submitted_slots_with_mode.
+        let slots = vec![Some(r1.clone()), Some(r2.clone())];
+        let (runs, lists_merged) = super::merge_submitted_slots_with_mode(&slots, super::MergeChunksMode::Off, 1);
+        assert_eq!(runs, 1);
+        assert_eq!(lists_merged, 2);
+        assert!(r1.done() && r2.done());
+        assert!(!r1.back().is_null() && r2.back().is_null());
+
+        super::HELD_SMALL.with(|h| h.borrow_mut().clear());
+    }
+
+    #[test]
+    fn chain_small_large_chunk_flushes_held_and_drop_cleans_up() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::Release;
+        super::HELD_SMALL.with(|h| h.borrow_mut().clear());
+
+        let mut f0 = super::Front::default();
+        f0.begin(0, std::ptr::null());
+        f0.put(super::CLOSE, &[]);
+        f0.closed = true;
+        let r0 = f0.recording.clone().unwrap();
+        f0.hand_over_with(true, true, 4);
+        f0.submitted = true;
+
+        let mut f1 = super::Front::default();
+        f1.begin(0, std::ptr::null());
+        f1.put(super::CLOSE, &[]);
+        f1.closed = true;
+        let r1 = f1.recording.clone().unwrap();
+        f1.hand_over_with(true, true, 4);
+        assert_eq!(super::HELD_SMALL.with(|h| h.borrow().len()), 2);
+
+        // Dropping an unsubmitted held recording removes it from HELD_SMALL and drains it.
+        r1.abandoned.store(true, Release);
+        super::drop_held_recording(&r1);
+        assert_eq!(super::HELD_SMALL.with(|h| h.borrow().len()), 1);
+        assert!(r1.done());
+
+        // Non-closing hand_over (large list) flushes remaining HELD_SMALL to READY.
+        let mut f_large = super::Front::default();
+        f_large.begin(0, std::ptr::null());
+        let r_large = f_large.recording.clone().unwrap();
+        f_large.hand_over_with(false, true, 4);
+        f_large.submitted = true;
+
+        assert_eq!(super::HELD_SMALL.with(|h| h.borrow().len()), 0);
+        assert!(!r0.is_mergeable(), "r0 should be flushed to READY when large list hands over");
+        assert!(!r_large.is_mergeable(), "large list should be scheduled eagerly");
+
+        // Clean up READY.
+        super::held(&super::READY).queue.retain(|r| !Arc::ptr_eq(r, &r0) && !Arc::ptr_eq(r, &r_large));
+    }
+
+    #[test]
+    fn chain_merge_absorbs_barrier_only_and_breaks_on_prelude_setup() {
+        use std::sync::Arc;
+        use super::{CLOSE, RESET, Recording, held};
+
+        let make_unscheduled = |kind: u32, hazard: u8| {
+            let rec = Arc::new(Recording::new(kind));
+            let mut words = Vec::new();
+            words.push(RESET | (1u64 << 16));
+            words.push(0);
+            words.push(CLOSE);
+            let mut inner = held(&rec.inner);
+            inner.chunks.push(words);
+            inner.advance(&rec.handed);
+            drop(inner);
+            rec.set_prelude_hazard(hazard);
+            rec
+        };
+
+        // [work, barrier-only, work] merges cleanly into a single host list run.
+        let w0 = make_unscheduled(0, super::HAZARD_NONE);
+        let b1 = make_unscheduled(0, super::HAZARD_BARRIER_ONLY);
+        let w2 = make_unscheduled(0, super::HAZARD_NONE);
+        let slots = vec![Some(w0.clone()), Some(b1.clone()), Some(w2.clone())];
+        let (runs, lists_merged) = super::merge_submitted_slots_with_mode(&slots, super::MergeChunksMode::Off, 1);
+        assert_eq!(runs, 1, "barrier-only list should be absorbed into the surrounding run");
+        assert_eq!(lists_merged, 3);
+        assert!(w0.done() && b1.done() && w2.done());
+        assert!(b1.is_barrier_only());
+        assert!(w0.is_merged() && b1.is_merged() && w2.is_merged());
+        assert!(!w0.back().is_null() && b1.back().is_null() && w2.back().is_null());
+
+        // [work, prelude-setup, work] must never merge across the setup boundary.
+        let s0 = make_unscheduled(0, super::HAZARD_NONE);
+        let s1 = make_unscheduled(0, super::HAZARD_PRELUDE_SETUP);
+        let s2 = make_unscheduled(0, super::HAZARD_NONE);
+        let setup_slots = vec![Some(s0.clone()), Some(s1.clone()), Some(s2.clone())];
+        let (runs, lists_merged) =
+            super::merge_submitted_slots_with_mode(&setup_slots, super::MergeChunksMode::Off, 1);
+        assert_eq!(runs, 0, "must not merge across a submit-time prelude setup boundary");
+        assert_eq!(lists_merged, 0);
+        assert!(s0.done() && s1.done() && s2.done());
+        assert!(!s0.is_merged() && !s1.is_merged() && !s2.is_merged());
+        assert!(!s0.back().is_null() && !s1.back().is_null() && !s2.back().is_null());
+
+        // [work, work, prelude-setup, work, work] splits into 2 merged runs + 1 standalone setup list.
+        let recs = vec![
+            make_unscheduled(0, super::HAZARD_NONE),
+            make_unscheduled(0, super::HAZARD_NONE),
+            make_unscheduled(0, super::HAZARD_PRELUDE_SETUP),
+            make_unscheduled(0, super::HAZARD_NONE),
+            make_unscheduled(0, super::HAZARD_NONE),
+        ];
+        let split_slots: Vec<Option<Arc<Recording>>> = recs.iter().cloned().map(Some).collect();
+        let (runs, lists_merged) =
+            super::merge_submitted_slots_with_mode(&split_slots, super::MergeChunksMode::Off, 1);
+        assert_eq!(runs, 2);
+        assert_eq!(lists_merged, 4);
+        assert!(recs.iter().all(|r| r.done()));
+        assert!(!recs[0].back().is_null() && recs[1].back().is_null());
+        assert!(!recs[2].back().is_null() && !recs[2].is_merged());
+        assert!(!recs[3].back().is_null() && recs[4].back().is_null());
+    }
+
+    #[test]
+    fn front_classifies_barrier_only_and_prelude_setup_hazards() {
+        super::HELD_SMALL.with(|h| h.borrow_mut().clear());
+
+        // Barrier-only recording.
+        let mut f_barrier = super::Front::default();
+        f_barrier.begin(0, std::ptr::null());
+        f_barrier.put(super::BARRIER, &[0]);
+        f_barrier.put(super::CLOSE, &[]);
+        f_barrier.closed = true;
+        let r_barrier = f_barrier.recording.clone().unwrap();
+        f_barrier.hand_over_with(true, true, 4);
+        f_barrier.submitted = true;
+        assert!(r_barrier.is_barrier_only());
+        assert!(!r_barrier.has_prelude_hazard());
+
+        // Recording with both barrier and non-barrier work is not barrier-only.
+        let mut f_mixed = super::Front::default();
+        f_mixed.begin(0, std::ptr::null());
+        f_mixed.put(super::BARRIER, &[0]);
+        f_mixed.put(0, &[3, 1, 0, 0]);
+        f_mixed.put(super::CLOSE, &[]);
+        f_mixed.closed = true;
+        let r_mixed = f_mixed.recording.clone().unwrap();
+        f_mixed.hand_over_with(true, true, 4);
+        f_mixed.submitted = true;
+        assert!(!r_mixed.is_barrier_only());
+        assert!(!r_mixed.has_prelude_hazard());
+
+        // Recording with UPLOAD is marked as carrying submit-time prelude setup.
+        let mut f_upload = super::Front::default();
+        f_upload.begin(0, std::ptr::null());
+        f_upload.note_op(super::UPLOAD);
+        f_upload.put(super::CLOSE, &[]);
+        f_upload.closed = true;
+        let r_upload = f_upload.recording.clone().unwrap();
+        f_upload.hand_over_with(true, true, 4);
+        f_upload.submitted = true;
+        assert!(!r_upload.is_barrier_only());
+        assert!(r_upload.has_prelude_hazard());
+
+        super::HELD_SMALL.with(|h| h.borrow_mut().clear());
+    }
+
+    #[test]
+    fn parse_thin_quantum_1_and_worker_quantum_gating() {
+        assert!(!super::parse_thin_quantum_1(None));
+        assert!(!super::parse_thin_quantum_1(Some("0")));
+        assert!(!super::parse_thin_quantum_1(Some("off")));
+        assert!(!super::parse_thin_quantum_1(Some("false")));
+        assert!(super::parse_thin_quantum_1(Some("1")));
+        assert!(super::parse_thin_quantum_1(Some("on")));
+        assert!(super::parse_thin_quantum_1(Some("true")));
+        assert!(super::parse_thin_quantum_1(Some("YES")));
+
+        // Default off: always WORKER_QUANTUM (4), even while SUBMITTING != 0.
+        assert_eq!(super::worker_quantum(false, false), super::WORKER_QUANTUM);
+        assert_eq!(super::worker_quantum(false, true), super::WORKER_QUANTUM);
+        // Enabled: 4 while idle, drops to 1 while SUBMITTING != 0.
+        assert_eq!(super::worker_quantum(true, false), super::WORKER_QUANTUM);
+        assert_eq!(super::worker_quantum(true, true), 1);
+    }
+
+    #[test]
+    fn chain_small_excludes_sync_ops_and_caps_words_at_192() {
+        use std::sync::Arc;
+        super::HELD_SMALL.with(|h| h.borrow_mut().clear());
+
+        assert_eq!(super::parse_chain_small_words(None), 192);
+        assert_eq!(super::parse_chain_small_words(Some("0")), 192);
+        assert_eq!(super::parse_chain_small_words(Some("128")), 128);
+
+        // WAIT_VALUE / WRITE32 lists must never be held in HELD_SMALL.
+        let mut f_wait = super::Front::default();
+        f_wait.begin(0, std::ptr::null());
+        f_wait.put(super::Plain::WAIT_VALUE as u64, &[0, 0, 0, 0, 0]);
+        f_wait.put(super::CLOSE, &[]);
+        f_wait.closed = true;
+        let r_wait = f_wait.recording.clone().unwrap();
+        f_wait.hand_over_with(true, true, 4);
+        f_wait.submitted = true;
+        assert!(!r_wait.is_mergeable(), "WAIT_VALUE list must be scheduled eagerly");
+
+        let mut f_write = super::Front::default();
+        f_write.begin(0, std::ptr::null());
+        f_write.put(super::Plain::WRITE32 as u64, &[0, 0, 0, 0]);
+        f_write.put(super::CLOSE, &[]);
+        f_write.closed = true;
+        let r_write = f_write.recording.clone().unwrap();
+        f_write.hand_over_with(true, true, 4);
+        f_write.submitted = true;
+        assert!(!r_write.is_mergeable(), "WRITE32 list must be scheduled eagerly");
+
+        // A list exceeding 192 words must not be held in HELD_SMALL even if < chunk().
+        let mut f_med = super::Front::default();
+        f_med.begin(0, std::ptr::null());
+        // Pad words above 192 (and below chunk() = 384).
+        for _ in 0..40 {
+            f_med.put(0, &[1, 2, 3, 4]);
+        }
+        f_med.put(super::CLOSE, &[]);
+        f_med.closed = true;
+        assert!(f_med.words.len() > super::DEFAULT_CHAIN_SMALL_WORDS);
+        let r_med = f_med.recording.clone().unwrap();
+        f_med.hand_over_with(true, true, 4);
+        f_med.submitted = true;
+        assert!(!r_med.is_mergeable(), "list > 192 words must be scheduled eagerly");
+        assert_eq!(super::HELD_SMALL.with(|h| h.borrow().len()), 0);
+
+        // Clean up READY.
+        super::held(&super::READY)
+            .queue
+            .retain(|r| !Arc::ptr_eq(r, &r_wait) && !Arc::ptr_eq(r, &r_write) && !Arc::ptr_eq(r, &r_med));
+    }
+
+    #[test]
+    fn try_claim_for_merge_rejects_concurrent_worker_claim_race() {
+        use std::sync::{Arc, Barrier};
+        use super::{CLOSE, RESET, Recording, held};
+
+        let make_unscheduled = || {
+            let rec = Arc::new(Recording::new(0));
+            let mut words = Vec::new();
+            words.push(RESET | (1u64 << 16));
+            words.push(0);
+            words.push(CLOSE);
+            let mut inner = held(&rec.inner);
+            inner.chunks.push(words);
+            inner.advance(&rec.handed);
+            drop(inner);
+            rec
+        };
+
+        // Direct single-thread double-claim rejection.
+        let r = make_unscheduled();
+        assert!(r.try_claim_for_merge(), "first atomic merge claim must succeed");
+        assert!(!r.try_claim_for_merge(), "second merge claim must be rejected");
+        assert!(!r.claim_unscheduled(), "worker eviction claim must be rejected after merge claim");
+        r.run_guarded();
+        assert!(r.done());
+
+        // Multi-threaded race: HELD_SMALL eviction (`claim_unscheduled` + `run_guarded`)
+        // vs `merge_submitted_slots_with_mode` across 64 iterations.
+        for _ in 0..64 {
+            let recs: Vec<Arc<Recording>> = (0..4).map(|_| make_unscheduled()).collect();
+            let slots: Vec<Option<Arc<Recording>>> = recs.iter().cloned().map(Some).collect();
+            let evict_recs = recs.clone();
+            let barrier = Arc::new(Barrier::new(2));
+            let b_worker = barrier.clone();
+
+            let worker = std::thread::spawn(move || {
+                b_worker.wait();
+                for rec in evict_recs {
+                    if rec.claim_unscheduled() {
+                        rec.run_guarded();
+                    }
+                }
+            });
+
+            barrier.wait();
+            let _ = super::merge_submitted_slots_with_mode(&slots, super::MergeChunksMode::Off, 1);
+            worker.join().unwrap();
+
+            for rec in &recs {
+                assert!(rec.done(), "every raced recording must finish cleanly without double-translation");
+            }
+        }
     }
 
     #[test]
@@ -4305,5 +6167,355 @@ mod upload_tests {
             assert_eq!(calls, 1);
             assert!(!closed);
         }
+    }
+
+    #[test]
+    fn parse_stream_submit_and_backlog_prio_switches_default_off() {
+        // VODKA_THIN_STREAM_SUBMIT defaults off
+        assert!(!super::parse_stream_submit(None));
+        assert!(!super::parse_stream_submit(Some("")));
+        assert!(!super::parse_stream_submit(Some("0")));
+        assert!(!super::parse_stream_submit(Some("false")));
+        assert!(super::parse_stream_submit(Some("1")));
+        assert!(super::parse_stream_submit(Some("TRUE")));
+        assert!(super::parse_stream_submit(Some("on")));
+        assert!(super::parse_stream_submit(Some("yes")));
+
+        // VODKA_THIN_BACKLOG_PRIO defaults off
+        assert!(!super::parse_backlog_prio(None));
+        assert!(!super::parse_backlog_prio(Some("0")));
+        assert!(!super::parse_backlog_prio(Some("off")));
+        assert!(super::parse_backlog_prio(Some("1")));
+        assert!(super::parse_backlog_prio(Some("true")));
+
+        // VODKA_THIN_BACKLOG_THRESHOLD defaults to 4 and rejects 0 / invalid
+        assert_eq!(super::parse_backlog_threshold(None), 4);
+        assert_eq!(super::parse_backlog_threshold(Some("")), 4);
+        assert_eq!(super::parse_backlog_threshold(Some("0")), 4);
+        assert_eq!(super::parse_backlog_threshold(Some("abc")), 4);
+        assert_eq!(super::parse_backlog_threshold(Some("1")), 1);
+        assert_eq!(super::parse_backlog_threshold(Some("6")), 6);
+    }
+
+    #[test]
+    fn backlog_priority_hysteresis_boosts_at_threshold_and_drops_when_drained() {
+        let threshold = 4;
+        // Below threshold while not boosted -> stays NORMAL
+        assert!(!super::backlog_should_boost(false, 0, threshold));
+        assert!(!super::backlog_should_boost(false, 3, threshold));
+        // Reaches threshold -> boosts to ABOVE_NORMAL
+        assert!(super::backlog_should_boost(false, 4, threshold));
+        assert!(super::backlog_should_boost(false, 10, threshold));
+        // While boosted, stays boosted as backlog shrinks above 0 (hysteresis)
+        assert!(super::backlog_should_boost(true, 3, threshold));
+        assert!(super::backlog_should_boost(true, 1, threshold));
+        // Drops back to NORMAL as soon as queue drains to 0
+        assert!(!super::backlog_should_boost(true, 0, threshold));
+
+        // Verify WorkerSlot boost + restore cycle with hysteresis
+        let slot = super::WorkerSlot::new();
+        let mut os_level = 0i32;
+        let ep = slot.begin_recording();
+        assert!(super::backlog_should_boost(slot.is_boosted(), 4, threshold));
+        assert!(slot.boost_if_epoch_with(ep, true, |_, _, above| {
+            os_level = i32::from(above);
+            true
+        }));
+        assert!(slot.is_boosted());
+        assert_eq!(os_level, 1);
+        // Queue drains to 0 -> hysteresis says drop back to NORMAL
+        assert!(!super::backlog_should_boost(slot.is_boosted(), 0, threshold));
+        assert!(slot.ensure_normal_with(|_, _, above| {
+            os_level = i32::from(above);
+            true
+        }));
+        assert!(!slot.is_boosted());
+        assert_eq!(os_level, 0);
+        slot.end_recording();
+    }
+
+    #[test]
+    fn front_classifies_stream_hazards_on_sync_and_copy_ops() {
+        // Pure draw/barrier list has no stream hazard.
+        let mut clean = super::Front::default();
+        clean.begin(0, std::ptr::null());
+        clean.put(super::BARRIER, &[1]);
+        clean.put(super::Plain::DRAW as u64, &[3, 1, 0, 0]);
+        let clean_rec = clean.recording.clone().unwrap();
+        clean.hand_over_with(true, false, 0);
+        assert!(!clean_rec.has_stream_hazard());
+
+        // Pipeline sync, value wait/write, copy, and query resolve all set HAZARD_STREAM.
+        for hazard_op in [
+            super::Plain::SYNC_CACHE as u64,
+            super::Plain::SYNC_WAIT as u64,
+            super::Plain::WAIT_VALUE as u64,
+            super::Plain::WRITE64 as u64,
+            super::Plain::COPY_BUFFER as u64,
+            super::Plain::COPY_RESOURCE as u64,
+            super::Plain::COPY_MEMORY as u64,
+            super::Plain::RESOLVE_QUERIES as u64,
+            super::COPY_TEXTURE,
+        ] {
+            let mut f = super::Front::default();
+            f.begin(0, std::ptr::null());
+            f.put(hazard_op, &[0]);
+            let rec = f.recording.clone().unwrap();
+            f.hand_over_with(true, false, 0);
+            assert!(rec.has_stream_hazard(), "expected HAZARD_STREAM for op {hazard_op}");
+        }
+    }
+
+    #[test]
+    fn upload_only_tail_blocks_both_stream_modes() {
+        let mut front = super::Front::default();
+        front.begin(0, std::ptr::null());
+        let upload = Box::new(super::Upload {
+            block: vec![0; 64],
+            place: 0,
+            size: 64,
+            _lifetime: None,
+        });
+        front.put(super::UPLOAD, &[Box::into_raw(upload) as u64]);
+        let rec = front.recording.clone().unwrap();
+        front.hand_over_with(true, false, 0);
+        assert!(rec.has_stream_hazard());
+        assert!(rec.has_stream_hazard_v2());
+    }
+
+    #[test]
+    fn stream_submit_prefix_eligibility_and_order_preservation() {
+        let make_rec = |done: bool, hazard: u8, back_addr: usize| {
+            let rec = Arc::new(super::Recording::new(0));
+            rec.prelude_hazard.store(hazard, super::Release);
+            if done {
+                rec.back_ptr.store(back_addr, super::Release);
+                rec.done.store(true, super::Release);
+                let mut inner = super::held(&rec.inner);
+                inner.closed = true;
+            } else {
+                rec.back_ptr.store(back_addr, super::Release);
+            }
+            rec
+        };
+
+        let make_batch = |slots: Vec<Option<Arc<super::Recording>>>, has_duplicate: bool, merged: bool| {
+            let total_lists = slots.len();
+            let pending: Vec<Arc<super::Recording>> = slots
+                .iter()
+                .filter_map(|s| s.as_ref().filter(|r| !r.done()).cloned())
+                .collect();
+            let out = vec![std::ptr::null(); total_lists];
+            super::SubmittedBatch {
+                thin_t0: std::time::Instant::now(),
+                threshold: 0,
+                demand_boost: false,
+                priority: None,
+                closed_us: 0,
+                inline_us: 0,
+                sleep_us: 0,
+                inline_lists: 0,
+                waits: 0,
+                incomplete: pending.len(),
+                total_lists,
+                has_duplicate,
+                merged,
+                out,
+                slots,
+                pending,
+                first_inline: None,
+                resolved_prefix: 0,
+            }
+        };
+
+        // [done, done, pending(clean)] -> prefix of 2 when enabled, None when disabled.
+        let r0 = make_rec(true, super::HAZARD_NONE, 0x1000);
+        let r1 = make_rec(true, super::HAZARD_NONE, 0x2000);
+        let r2 = make_rec(false, super::HAZARD_NONE, 0x3000);
+        let mut batch = make_batch(vec![Some(r0), Some(r1), Some(r2.clone())], false, false);
+        assert_eq!(batch.ready_prefix_for_stream_with(false), None);
+        assert_eq!(batch.ready_prefix_for_stream_with(true), Some(2));
+
+        // Taking prefix resolves [0x1000, 0x2000], then completing r2 and calling finish resolves [0x3000].
+        let prefix = batch.take_prefix(2);
+        assert_eq!(prefix, vec![0x1000 as This, 0x2000 as This]);
+        // Once prefix is taken, cannot stream again.
+        assert_eq!(batch.ready_prefix_for_stream_with(true), None);
+        {
+            r2.done.store(true, super::Release);
+            let mut inner = super::held(&r2.inner);
+            inner.closed = true;
+        }
+        let tail = batch.finish();
+        assert_eq!(tail, vec![0x3000 as This]);
+
+        // Duplicate list in batch -> rejected.
+        let d0 = make_rec(true, super::HAZARD_NONE, 0x1000);
+        let d1 = make_rec(false, super::HAZARD_NONE, 0x2000);
+        let dup_batch = make_batch(vec![Some(d0), Some(d1)], true, false);
+        assert_eq!(dup_batch.ready_prefix_for_stream_with(true), None);
+
+        // Tail with HAZARD_STREAM (copy/sync/wait/write) -> rejected.
+        let h0 = make_rec(true, super::HAZARD_NONE, 0x1000);
+        let h1 = make_rec(false, super::HAZARD_STREAM, 0x2000);
+        let haz_batch = make_batch(vec![Some(h0), Some(h1)], false, false);
+        assert_eq!(haz_batch.ready_prefix_for_stream_with(true), None);
+
+        // Non-front list in tail (`None`) -> rejected conservatively.
+        let n0 = make_rec(true, super::HAZARD_NONE, 0x1000);
+        let n1 = make_rec(false, super::HAZARD_NONE, 0x2000);
+        let non_front_tail = make_batch(vec![Some(n0), Some(n1), None], false, false);
+        assert_eq!(non_front_tail.ready_prefix_for_stream_with(true), None);
+
+        // All done -> no need to stream (None).
+        let a0 = make_rec(true, super::HAZARD_NONE, 0x1000);
+        let a1 = make_rec(true, super::HAZARD_NONE, 0x2000);
+        let all_done = make_batch(vec![Some(a0), Some(a1)], false, false);
+        assert_eq!(all_done.ready_prefix_for_stream_with(true), None);
+
+        // None done -> no prefix to stream (None).
+        let p0 = make_rec(false, super::HAZARD_NONE, 0x1000);
+        let p1 = make_rec(false, super::HAZARD_NONE, 0x2000);
+        let none_done = make_batch(vec![Some(p0), Some(p1)], false, false);
+        assert_eq!(none_done.ready_prefix_for_stream_with(true), None);
+    }
+
+    #[test]
+    fn stream_v2_switch_default_off_and_sync_cache_non_blocking() {
+        // VODKA_THIN_STREAM_V2 defaults off.
+        assert!(!super::parse_stream_submit_v2(None));
+        assert!(!super::parse_stream_submit_v2(Some("")));
+        assert!(!super::parse_stream_submit_v2(Some("0")));
+        assert!(!super::parse_stream_submit_v2(Some("false")));
+        assert!(super::parse_stream_submit_v2(Some("1")));
+        assert!(super::parse_stream_submit_v2(Some("TRUE")));
+        assert!(super::parse_stream_submit_v2(Some("on")));
+        assert!(super::parse_stream_submit_v2(Some("yes")));
+
+        // SYNC_CACHE sets HAZARD_SYNC_CACHE (blocked in v1, non-blocking in v2).
+        let mut sc = super::Front::default();
+        sc.begin(0, std::ptr::null());
+        sc.put(super::Plain::SYNC_CACHE as u64, &[0]);
+        let sc_rec = sc.recording.clone().unwrap();
+        sc.hand_over_with(true, false, 0);
+        assert!(sc_rec.has_stream_hazard(), "v1 should still block on SYNC_CACHE");
+        assert!(!sc_rec.has_stream_hazard_v2(), "v2 must not treat SYNC_CACHE as a hazard");
+
+        // All real hazards remain blocked in v2.
+        for hazard_op in [
+            super::Plain::SYNC_WAIT as u64,
+            super::Plain::WAIT_VALUE as u64,
+            super::Plain::WAIT_VALUE64 as u64,
+            super::Plain::WRITE32 as u64,
+            super::Plain::WRITE64 as u64,
+            super::Plain::COPY_BUFFER as u64,
+            super::Plain::COPY_RESOURCE as u64,
+            super::Plain::COPY_RESOURCE_X as u64,
+            super::Plain::COPY_MEMORY as u64,
+            super::Plain::RESOLVE_QUERIES as u64,
+            super::COPY_TEXTURE,
+        ] {
+            let mut f = super::Front::default();
+            f.begin(0, std::ptr::null());
+            f.put(hazard_op, &[0]);
+            let rec = f.recording.clone().unwrap();
+            f.hand_over_with(true, false, 0);
+            assert!(rec.has_stream_hazard_v2(), "v2 must block on real hazard op {hazard_op}");
+        }
+    }
+
+    #[test]
+    fn stream_v2_multi_step_prefix_streaming_and_sync_cache_tail() {
+        let make_rec = |done: bool, hazard: u8, back_addr: usize| {
+            let rec = Arc::new(super::Recording::new(0));
+            rec.prelude_hazard.store(hazard, super::Release);
+            rec.back_ptr.store(back_addr, super::Release);
+            if done {
+                rec.done.store(true, super::Release);
+                let mut inner = super::held(&rec.inner);
+                inner.closed = true;
+            }
+            rec
+        };
+
+        let make_batch = |slots: Vec<Option<Arc<super::Recording>>>| {
+            let total_lists = slots.len();
+            let pending: Vec<Arc<super::Recording>> = slots
+                .iter()
+                .filter_map(|s| s.as_ref().filter(|r| !r.done()).cloned())
+                .collect();
+            let out = vec![std::ptr::null(); total_lists];
+            super::SubmittedBatch {
+                thin_t0: std::time::Instant::now(),
+                threshold: 0,
+                demand_boost: false,
+                priority: None,
+                closed_us: 0,
+                inline_us: 0,
+                sleep_us: 0,
+                inline_lists: 0,
+                waits: 0,
+                incomplete: pending.len(),
+                total_lists,
+                has_duplicate: false,
+                merged: false,
+                out,
+                slots,
+                pending,
+                first_inline: None,
+                resolved_prefix: 0,
+            }
+        };
+
+        // Tail with only HAZARD_SYNC_CACHE: blocked in v1, allowed in v2.
+        let s0 = make_rec(true, super::HAZARD_NONE, 0x1000);
+        let s1 = make_rec(false, super::HAZARD_SYNC_CACHE, 0x2000);
+        let sync_cache_batch = make_batch(vec![Some(s0), Some(s1)]);
+        assert_eq!(sync_cache_batch.ready_prefix_for_stream_with(true), None);
+        assert_eq!(sync_cache_batch.ready_prefix_for_stream_v2_with(false), None);
+        assert_eq!(sync_cache_batch.ready_prefix_for_stream_v2_with(true), Some(1));
+
+        // Multi-step streaming: 3 pending lists complete one by one on a worker.
+        let r0 = make_rec(false, super::HAZARD_NONE, 0x1000);
+        let r1 = make_rec(false, super::HAZARD_SYNC_CACHE, 0x2000);
+        let r2 = make_rec(false, super::HAZARD_NONE, 0x3000);
+        let mut batch = make_batch(vec![Some(r0.clone()), Some(r1.clone()), Some(r2.clone())]);
+        assert_eq!(batch.ready_prefix_for_stream_v2_with(true), None);
+
+        // Complete r0 from another thread while `wait_next_prefix_for_stream_v2` waits.
+        let r0_w = r0.clone();
+        let t0 = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let mut inner = super::held(&r0_w.inner);
+            inner.closed = true;
+            r0_w.done.store(true, super::Release);
+            r0_w.moved.notify_all();
+        });
+        assert_eq!(batch.wait_next_prefix_for_stream_v2(), Some(1));
+        t0.join().unwrap();
+        assert_eq!(batch.take_prefix(1), vec![0x1000 as This]);
+
+        // Now complete r1 while `wait_next_prefix_for_stream_v2` waits for the second prefix.
+        let r1_w = r1.clone();
+        let t1 = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let mut inner = super::held(&r1_w.inner);
+            inner.closed = true;
+            r1_w.done.store(true, super::Release);
+            r1_w.moved.notify_all();
+        });
+        assert_eq!(batch.wait_next_prefix_for_stream_v2(), Some(2));
+        t1.join().unwrap();
+        assert_eq!(batch.take_prefix(2), vec![0x2000 as This]);
+
+        // Only the last list r2 remains: no further prefix can be streamed, finish resolves r2.
+        assert_eq!(batch.wait_next_prefix_for_stream_v2(), None);
+        {
+            let mut inner = super::held(&r2.inner);
+            inner.closed = true;
+            r2.done.store(true, super::Release);
+            r2.moved.notify_all();
+        }
+        assert_eq!(batch.finish(), vec![0x3000 as This]);
     }
 }

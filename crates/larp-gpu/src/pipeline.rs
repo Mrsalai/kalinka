@@ -80,6 +80,8 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// A vertex or mesh program's depth-only variant ([`Shader::depth_only_translated`]).
+    depth_only: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -187,6 +189,7 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 compile_started: Default::default(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                depth_only: OnceLock::new(),
             });
             entry.insert(Arc::clone(&shader));
             shader
@@ -212,6 +215,10 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// For pixel shaders, whether the console `NativeProgram`'s `DB_SHADER_CONTROL`
+    /// proves no depth/stencil/coverage export or `KILL_ENABLE` (discard/clip).
+    /// Fails closed (`false`) when unknown, replaced, or non-PS.
+    pub(crate) ps_depth_only_safe: bool,
     /// Host DXIL bytecode; shed after warmup ([`shed_dxil`]) and reloaded from the on-disk shader cache on demand.
     dxil: Mutex<Option<Arc<[u8]>>>,
     plan: OnceLock<Arc<host::Plan>>,
@@ -254,6 +261,24 @@ impl Shader {
     pub(crate) fn dxil_bytes(&self, quad: bool, fallback: bool) -> Option<Arc<[u8]>> {
         self.dxil_bytes_with(quad, fallback, &reload_dxil)
     }
+    /// Host DXIL for the depth-only VS/MS variant (`Shader::depth_only_translated`).
+    pub(crate) fn dxil_bytes_depth_only(&self) -> Option<Arc<[u8]>> {
+        let t = self.depth_only_translated()?;
+        if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Some(Arc::clone(bytes));
+        }
+        if t.replaced || self.container.is_empty() {
+            return None;
+        }
+        match crate::shader_cache::host_shader_depth_only(&self.container) {
+            Ok(host) => Some(Arc::from(host.dxil)),
+            Err(e) => {
+                tracing::warn!(error = %e, "shader: depth-only DXIL could not be reloaded from shader cache");
+                None
+            }
+        }
+    }
+
     /// Like [`Self::dxil_bytes`], also selecting the unpromoted (`lean`) translation when
     /// requested by the 64-DWORD root-signature budget guard.
     pub(crate) fn dxil_bytes_for(&self, quad: bool, fallback: bool, lean: bool) -> Option<Arc<[u8]>> {
@@ -584,6 +609,48 @@ impl Shader {
             },
         )
     }
+
+    /// A vertex or mesh program's depth-only variant
+    /// (`larp_shader::emit::translate_depth_only`), which drops dead
+    /// `Target::Param` / `PrimitiveParam` (`kind == 0`) exports while keeping
+    /// rasterizer-consumed system values intact. None for other stages or
+    /// replaced shaders.
+    #[inline(always)]
+    pub(crate) fn depth_only_translated(&self) -> Option<&Translated> {
+        if let Some(t) = self.depth_only.get() {
+            return t.as_ref();
+        }
+        self.depth_only_translated_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn depth_only_translated_slow(&self) -> Option<&Translated> {
+        timed(&self.depth_only, || {
+            if (self.stage != "vertex" && self.stage != "mesh") || self.translated()?.replaced {
+                return None;
+            }
+            let zone = larp_tracy::zone!("shader translation (depth-only variant)", "{}", self.hash);
+            let done = translate_depth_only(&self.container);
+            drop(zone);
+            match done {
+                Ok(mut t) => {
+                    t.store_dxil();
+                    tracing::trace!(hash = %self.hash, stage = %self.stage, "depth-only variant: translated");
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        stage = %self.stage,
+                        error = %e,
+                        "depth-only variant: does not translate, using regular variant"
+                    );
+                    None
+                }
+            }
+        })
+    }
 }
 
 /// Only a read of the persisted variant can justify dropping the held bytes.
@@ -674,6 +741,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        ps_depth_only_safe: false,
         dxil: Mutex::new(Some(dxil)),
         plan: OnceLock::new(),
     }));
@@ -688,6 +756,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         compile_started: Default::default(),
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        depth_only: OnceLock::new(),
     }))
 }
 
@@ -812,6 +881,20 @@ fn translate(
     Ok(native_half(host, programs))
 }
 
+/// Depth-only VS/MS translation of `container`
+/// (`larp_shader::emit::translate_depth_only`).
+fn translate_depth_only(container: &[u8]) -> Result<Translated, String> {
+    use larp_shader::{Container, FourCC};
+    crate::descriptor::host::probe_view_limit();
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = match c.part(FourCC::DXIL) {
+        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let host = crate::shader_cache::host_shader_depth_only(container)?;
+    Ok(native_half(host, programs))
+}
+
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;
@@ -833,6 +916,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
     });
+    let ps_depth_only_safe = ps_depth_only_safe(&programs);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -843,7 +927,36 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, ps_depth_only_safe, dxil: Mutex::new(None), plan: OnceLock::new() }
+}
+
+/// Whether every pixel program in `programs` has a `DB_SHADER_CONTROL` with no
+/// depth/stencil/coverage export, kill/discard, or exec-on-fail/noop bits set.
+/// Fails closed (`false`) when `programs` has no PS stage.
+fn ps_depth_only_safe(programs: &[larp_shader::NativeProgram]) -> bool {
+    // AMD GFX10 DB_SHADER_CONTROL bits:
+    //   0: Z_EXPORT_ENABLE
+    //   1: STENCIL_TEST_VAL_EXPORT_ENABLE
+    //   2: STENCIL_OP_VAL_EXPORT_ENABLE
+    //   6: KILL_ENABLE (discard / clip)
+    //   8: MASK_EXPORT_ENABLE (SV_Coverage)
+    //  13: EXEC_ON_HIER_FAIL
+    //  14: EXEC_ON_NOOP
+    const PS_SIDE_EFFECT_BITS: u32 =
+        (1 << 0) | (1 << 1) | (1 << 2) | (1 << 6) | (1 << 8) | (1 << 13) | (1 << 14);
+    let mut saw_ps = false;
+    for p in programs {
+        if p.stage != larp_shader::HwStage::Ps {
+            continue;
+        }
+        saw_ps = true;
+        match p.io {
+            larp_shader::native::StageIo::Ps { db_shader_control, .. }
+                if (db_shader_control & PS_SIDE_EFFECT_BITS) == 0 => {}
+            _ => return false,
+        }
+    }
+    saw_ps
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -1575,6 +1688,45 @@ pub(crate) fn live_quads_report() {
     );
 }
 #[cfg(test)]
+pub(crate) fn test_translated(replaced: bool) -> Translated {
+    Translated {
+        host: larp_shader::emit::HostShader {
+            stage: larp_shader::HwStage::Ps,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
+        },
+        used: Vec::new(),
+        stores: false,
+        stores_by_address: false,
+        stores_images: false,
+        threads: None,
+        replaced,
+        ps_depth_only_safe: false,
+        dxil: Mutex::new(None),
+        plan: OnceLock::new(),
+    }
+}
+
+#[cfg(test)]
 mod shed_tests {
     use super::*;
     // Each fixture changes the same process-wide retained blob and byte counts.
@@ -1609,7 +1761,7 @@ mod shed_tests {
         }
     }
     fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
-        let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, ps_depth_only_safe: false, dxil: Mutex::new(None), plan: OnceLock::new() };
         t.store_dxil();
         t
     }
@@ -1618,7 +1770,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock, depth_only: OnceLock::new() }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {
@@ -1638,7 +1790,7 @@ mod shed_tests {
     #[test]
     fn store_dxil_moves_host_dxil_into_sheddable_slot() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, ps_depth_only_safe: false, dxil: Mutex::new(None), plan: OnceLock::new() };
         let before = kept();
         t.store_dxil();
         assert!(t.host.dxil.is_empty());

@@ -128,6 +128,27 @@ pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
 /// [`super::HostShader::slot_views`].
 pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
 
+/// Mask of the host view-heap slot index in a non-heap [`SLOT_TABLES`] word
+/// when [`super::inline_shifts`] is enabled (bits 0..28; bits 29..30 hold
+/// `(shift >> 2) & 3` and bit 31 is [`BYTES_IN_HEAP`]).
+pub const INLINE_SHIFT_SLOT_MASK: u32 = 0x1fff_ffff;
+
+/// Bit position of the 2-bit `(shift >> 2)` field in a non-heap [`SLOT_TABLES`]
+/// word when [`super::inline_shifts`] is enabled.
+pub const INLINE_SHIFT_BIT: u32 = 29;
+
+/// Pack a host view-heap `slot` (`< 2^29`) and raw view `shift` (`0`, `4`, `8`,
+/// or `12`) into a non-heap [`SLOT_TABLES`] word. Other shift values (such as
+/// [`SHIFT_STRUCTURE`]) leave bits 29..30 zero.
+#[inline]
+pub const fn pack_inline_shift(slot: u32, shift: u32) -> u32 {
+    if shift <= 12 && (shift & 3) == 0 {
+        (slot & INLINE_SHIFT_SLOT_MASK) | ((shift >> 2) << INLINE_SHIFT_BIT)
+    } else {
+        slot & INLINE_SHIFT_SLOT_MASK
+    }
+}
+
 /// The most bytes the view at [`heap_view_slot`] may show: a list's dword
 /// names an offset in 28 bits of 16 bytes ([`CONSTANTS_IN_HEAP`]), and the
 /// translation keeps the byte offset of every raw load below 2^31 - 64.
@@ -376,6 +397,10 @@ pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
     pub pixel: bool,
+    /// Depth-only VS/MS variant (`lower::with_depth_only`): compact output
+    /// signature rows after DCE so `OSG1`/`PSG1`/`PSV0`/`dx.viewIdState`
+    /// exclude stripped `kind == 0` parameters.
+    pub depth_only: bool,
     pub inputs: Vec<SigElement>,
     pub outputs: Vec<SigElement>,
     /// A mesh shader's per-primitive outputs.
@@ -488,6 +513,7 @@ impl Shader {
                 res_ret,
             },
             pixel,
+            depth_only: false,
             inputs: Vec::new(),
             outputs: Vec::new(),
             prims: Vec::new(),
@@ -582,32 +608,36 @@ impl Shader {
         // is bounded as before.
         let mut bounded_stack = [V::Const(0); 16];
         let bounded_heap: Vec<V>;
-        let args = match opcode {
-            // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
-            // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
-            // the first coordinate.
-            139 | 140 | 68 | 69 | 79 | 78 => {
-                let at = if opcode == 78 { 2 } else { 1 };
-                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
-                let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
-                    let last = self.m.i32(most);
-                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
-                    if args.len() <= bounded_stack.len() {
-                        bounded_stack[..args.len()].copy_from_slice(args);
-                        bounded_stack[at] = v;
-                        &bounded_stack[..args.len()]
+        let args = if super::native_bounds() {
+            args
+        } else {
+            match opcode {
+                // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
+                // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
+                // the first coordinate.
+                139 | 140 | 68 | 69 | 79 | 78 => {
+                    let at = if opcode == 78 { 2 } else { 1 };
+                    let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
+                    let i32t = self.t.i32;
+                    if args.len() > at && self.m.type_of(args[at]) == i32t {
+                        let last = self.m.i32(most);
+                        let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
+                        if args.len() <= bounded_stack.len() {
+                            bounded_stack[..args.len()].copy_from_slice(args);
+                            bounded_stack[at] = v;
+                            &bounded_stack[..args.len()]
+                        } else {
+                            let mut all = args.to_vec();
+                            all[at] = v;
+                            bounded_heap = all;
+                            &bounded_heap[..]
+                        }
                     } else {
-                        let mut all = args.to_vec();
-                        all[at] = v;
-                        bounded_heap = all;
-                        &bounded_heap[..]
+                        args
                     }
-                } else {
-                    args
                 }
+                _ => args,
             }
-            _ => args,
         };
         let f = if let Some(f) = self.m.existing_dx_op(name, ret, self.t.i32, args) {
             f
@@ -1389,6 +1419,26 @@ impl Shader {
             self.m.named_md("dx.resources", vec![r]);
         }
 
+        if self.depth_only {
+            fn compact_sig_rows(els: &mut [SigElement]) {
+                let mut row_map: Vec<(u32, u32)> = Vec::new();
+                for el in els.iter_mut() {
+                    if let Some(old_row) = el.row {
+                        let new_row = if let Some(&(_, mapped)) = row_map.iter().find(|&&(r, _)| r == old_row) {
+                            mapped
+                        } else {
+                            let next = row_map.len() as u32;
+                            row_map.push((old_row, next));
+                            next
+                        };
+                        el.row = Some(new_row);
+                    }
+                }
+            }
+            compact_sig_rows(&mut self.outputs);
+            compact_sig_rows(&mut self.prims);
+        }
+
         let graphics = self.threads.is_none() || self.mesh.is_some();
         let mut view_id_deps: Option<Vec<u128>> = None;
         if graphics {
@@ -1796,6 +1846,58 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn depth_only_keeps_position_and_drops_param_outputs() {
+        let mut s = Shader::new(false);
+        s.depth_only = true;
+        s.outputs = vec![
+            SigElement {
+                name: "TEXCOORD".into(),
+                index: 0,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            },
+            SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(1),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            },
+        ];
+        // Depth-only lowering retains only non-zero system values before
+        // emitting storeOutput, then finish() compacts their signature rows.
+        s.outputs.retain(|o| o.kind != 0);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let fzero = s.m.f32(0);
+        for col in 0..4u8 {
+            let c = s.m.i8(col);
+            let voidt = s.t.void;
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, voidt, 5, &[zero, zero, c, fzero]);
+        }
+        s.m.terminate(b, Term::Ret);
+        let dxil = s.finish();
+        let container = crate::Container::parse(&dxil).expect("valid DXBC container");
+        let osg = container.part(crate::FourCC::OSG1).expect("OSG1 part");
+        let sig = crate::emit::signature(osg.data).expect("valid OSG1 signature");
+        assert_eq!(sig.len(), 1);
+        assert_eq!(sig[0].name, "SV_Position");
+        assert_eq!(sig[0].kind, 3);
+        assert_eq!(sig[0].row, Some(0));
     }
 
     #[test]

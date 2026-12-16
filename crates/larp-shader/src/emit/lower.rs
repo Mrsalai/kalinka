@@ -86,6 +86,110 @@ fn round_rpi(s: &mut Shader, c: usize, a: V) -> V {
     s.m.select(c, up, next, down)
 }
 
+/// Backward SSA reachability from every `v_cmp*_class_f32/f16` operand.
+///
+/// Any SSA value in the returned set can transitively influence a float-class
+/// check (including conservatively through LDS or scratch memory if the walk
+/// reaches a `ds_read*` / `scratch_load*`). `v_mul_legacy_f32` instructions
+/// whose outputs are outside this set cannot affect any `v_cmp*_class_*`
+/// check and can safely use the host `FAST_MUL_LEGACY` path (still guarded by
+/// `may_be_non_finite`).
+fn class_check_reach(p: &Program) -> HashSet<Value> {
+    #[derive(Clone, Copy)]
+    enum Def {
+        Inst(usize, usize),
+        Phi(usize, usize),
+    }
+
+    let mut defs: HashMap<Value, Def> = HashMap::new();
+    let mut worklist: Vec<Value> = Vec::new();
+    let mut marked: HashSet<Value> = HashSet::new();
+
+    let push = |v: Value, marked: &mut HashSet<Value>, worklist: &mut Vec<Value>| {
+        if marked.insert(v) {
+            worklist.push(v);
+        }
+    };
+
+    for (bi, block) in p.blocks.iter().enumerate() {
+        for (pi, phi) in block.phis.iter().enumerate() {
+            defs.insert(phi.value, Def::Phi(bi, pi));
+        }
+        for (ii, inst) in block.insts.iter().enumerate() {
+            for &(_, v) in &inst.writes {
+                defs.insert(v, Def::Inst(bi, ii));
+            }
+            if matches!(
+                inst.name(),
+                "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
+            ) {
+                for &(reg, v) in &inst.reads {
+                    if reg != Reg::S(EXEC) && reg != Reg::S(EXEC + 1) {
+                        push(v, &mut marked, &mut worklist);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut seeded_lds = false;
+    let mut seeded_scratch = false;
+
+    while let Some(v) = worklist.pop() {
+        let Some(&def) = defs.get(&v) else {
+            continue;
+        };
+        match def {
+            Def::Phi(bi, pi) => {
+                for &input in &p.blocks[bi].phis[pi].args {
+                    push(input, &mut marked, &mut worklist);
+                }
+            }
+            Def::Inst(bi, ii) => {
+                let inst = &p.blocks[bi].insts[ii];
+                let name = inst.name();
+                if !seeded_lds && (name.starts_with("ds_read") || name.starts_with("ds_load")) {
+                    seeded_lds = true;
+                    for blk in &p.blocks {
+                        for store in &blk.insts {
+                            if store.name().starts_with("ds_write")
+                                || store.name().starts_with("ds_store")
+                            {
+                                for &(reg, sv) in &store.reads {
+                                    if reg != Reg::S(EXEC) && reg != Reg::S(EXEC + 1) {
+                                        push(sv, &mut marked, &mut worklist);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !seeded_scratch && name.starts_with("scratch_load") {
+                    seeded_scratch = true;
+                    for blk in &p.blocks {
+                        for store in &blk.insts {
+                            if store.name().starts_with("scratch_store") {
+                                for &(reg, sv) in &store.reads {
+                                    if reg != Reg::S(EXEC) && reg != Reg::S(EXEC + 1) {
+                                        push(sv, &mut marked, &mut worklist);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for &(reg, rv) in &inst.reads {
+                    if reg != Reg::S(EXEC) && reg != Reg::S(EXEC + 1) {
+                        push(rv, &mut marked, &mut worklist);
+                    }
+                }
+            }
+        }
+    }
+
+    marked
+}
+
 fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
     let product = m.bin(block, Bin::Mul, a, b);
     if fast {
@@ -144,6 +248,44 @@ fn host_float_bits_gating_and_legacy_mul_shortcut() {
     assert_eq!(r_norm, V::Inst(4));
     assert_eq!(r_sub, V::Inst(9));
     assert_eq!(r_dyn, V::Inst(14));
+}
+
+#[cfg(test)]
+#[test]
+fn is_provably_finite_recognizes_safe_f32_producers() {
+    let mut m = Module::default();
+    let b = m.new_block();
+    let f32t = m.float();
+    let i32t = m.int(32);
+    let ptr_f = m.global("f", f32t, 3);
+    let ptr_i = m.global("i", i32t, 3);
+    let dyn_f = m.load(b, ptr_f);
+    let dyn_i = m.load(b, ptr_i);
+
+    let finite_k = m.f32(1.5f32.to_bits());
+    let inf_k = m.f32(f32::INFINITY.to_bits());
+    let nan_k = m.f32(f32::NAN.to_bits());
+    assert!(m.is_provably_finite(finite_k, 3));
+    assert!(!m.is_provably_finite(inf_k, 3));
+    assert!(!m.is_provably_finite(nan_k, 3));
+    assert!(!m.is_provably_finite(dyn_f, 3));
+
+    let from_u = m.cast(b, Cast::UiToFp, dyn_i, f32t);
+    let from_s = m.cast(b, Cast::SiToFp, dyn_i, f32t);
+    assert!(m.is_provably_finite(from_u, 3));
+    assert!(m.is_provably_finite(from_s, 3));
+
+    let zero = m.f32(0);
+    let neg_finite = m.bin(b, Bin::Sub, zero, from_u);
+    let neg_dyn = m.bin(b, Bin::Sub, zero, dyn_f);
+    assert!(m.is_provably_finite(neg_finite, 3));
+    assert!(!m.is_provably_finite(neg_dyn, 3));
+
+    let cond = m.bool(true);
+    let sel_finite = m.select(b, cond, finite_k, from_s);
+    let sel_mixed = m.select(b, cond, finite_k, dyn_f);
+    assert!(m.is_provably_finite(sel_finite, 3));
+    assert!(!m.is_provably_finite(sel_mixed, 3));
 }
 
 #[cfg(test)]
@@ -1502,6 +1644,10 @@ struct Lower<'a> {
     /// Whether this shader explicitly classifies NaN/Inf (`v_cmp*_class_f32/f16`),
     /// requiring exact `0 * anything = 0` legacy multiplication semantics.
     has_class_check: bool,
+    /// SSA values that can transitively reach a `v_cmp*_class_f32/f16` operand
+    /// (populated when `SCOPED_CLASS_LEGACY_MUL` is enabled and `has_class_check`
+    /// is true).
+    class_check_values: HashSet<Value>,
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -1994,6 +2140,11 @@ pub(super) fn branches_around_of(
 ) -> Option<Vec<usize>> {
     if super::by_hash::current_lowering().alike {
         return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);
+    }
+    if super::by_hash::global_wave64_opt()
+        && let Some(a) = super::alike::find(p, st, &res.waterfall.reads)
+    {
+        return a.branches_around(p, st, needs);
     }
     branches_around(st, needs)
 }
@@ -2823,6 +2974,14 @@ struct LdsLeft {
 #[derive(PartialEq)]
 enum LdsUse {
     Read,
+    /// A commutative non-returning LDS atomic (`ds_add_u32`, `ds_or_b32`, `ds_and_b32`,
+    /// `ds_xor_b32`, `ds_min_i32`, `ds_min_u32`, `ds_max_i32`, `ds_max_u32`). Two such
+    /// atomics with no intervening non-atomic read or write need no synthetic group barrier
+    /// between them when `VODKA_GLOBAL_WAVE64_OPT=1`.
+    /// Non-returning commutative LDS atomic (`ds_add_u32`, `ds_or_b32`, etc.),
+    /// tagged with its exact op kind so barriers are only elided between
+    /// identical commutative ops.
+    CommutativeAtomic(u16),
     Write,
     /// The program's own `s_barrier`.
     Barrier,
@@ -2835,7 +2994,17 @@ fn lds_use(inst: &Inst) -> LdsUse {
         Fields::Ds { .. } if name.starts_with("ds_swizzle") || name.contains("permute") => LdsUse::None,
         // (as `lds_meetings` and `Lower::inst` tell them)
         Fields::Ds { .. } if name.starts_with("ds_read") => LdsUse::Read,
-        Fields::Ds { .. } => LdsUse::Write,
+        Fields::Ds { .. } => match name {
+            "ds_add_u32" => LdsUse::CommutativeAtomic(1),
+            "ds_or_b32" => LdsUse::CommutativeAtomic(2),
+            "ds_and_b32" => LdsUse::CommutativeAtomic(3),
+            "ds_xor_b32" => LdsUse::CommutativeAtomic(4),
+            "ds_min_i32" => LdsUse::CommutativeAtomic(5),
+            "ds_min_u32" => LdsUse::CommutativeAtomic(6),
+            "ds_max_i32" => LdsUse::CommutativeAtomic(7),
+            "ds_max_u32" => LdsUse::CommutativeAtomic(8),
+            _ => LdsUse::Write,
+        },
         // (a load into LDS, which the lowering refuses: taken to write all the same)
         Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. } => LdsUse::Write,
         Fields::Sopp { .. } if name == "s_barrier" => LdsUse::Barrier,
@@ -2855,6 +3024,16 @@ fn lds_use(inst: &Inst) -> LdsUse {
 /// `s_barrier` in such a block counts as a meeting kept; the barriers the lowering adds for its
 /// own dwords (`group_sync`) do not count.
 fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meetings]>) -> LdsLeft {
+    lds_left_out_with_atomic_elide(p, st, all, meet, super::by_hash::global_wave64_opt())
+}
+
+fn lds_left_out_with_atomic_elide(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    meet: Option<&[Meetings]>,
+    atomic_elide: bool,
+) -> LdsLeft {
     let n = p.blocks.len().min(st.exits.len()).min(all.len());
     let none = Meetings::default();
     let meet_at = |b: usize| meet.map_or(none, |m| m.get(b).copied().unwrap_or(none));
@@ -2874,50 +3053,114 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
             LaneExit::End | LaneExit::Indirect => Vec::new(),
         }
     };
-    // Through block `b` entered with `dirty` (a write may lie after the last meeting kept): the
-    // state at its exit; with `left`, the meetings left out on the way are noted.
-    let walk = |b: usize, mut dirty: bool, mut left: Option<&mut LdsLeft>| -> bool {
+    // Through block `b` entered with `(dirty_write, dirty_non_atomic, dirty_atomic_op)`:
+    // - `dirty_write`: any write or atomic may lie after the last meeting kept.
+    // - `dirty_non_atomic`: a non-atomic read or write (or conflicting commutative atomics
+    //   along different CFG paths) may lie after the last meeting kept.
+    // - `dirty_atomic_op`: when `!dirty_non_atomic`, the single commutative atomic op kind
+    //   that may have run since the last meeting kept (if any). Used under
+    //   `VODKA_GLOBAL_WAVE64_OPT=1` to elide barriers only between identical commutative
+    //   non-returning atomics.
+    let walk = |b: usize,
+                (mut dirty_write, mut dirty_non_atomic, mut dirty_atomic_op): (bool, bool, Option<u16>),
+                mut left: Option<&mut LdsLeft>|
+     -> (bool, bool, Option<u16>) {
         let m = meet_at(b);
         if m.start {
-            if !dirty && let Some(l) = left.as_deref_mut() {
+            if !dirty_write && let Some(l) = left.as_deref_mut() {
                 l.start[b] = true;
             }
-            dirty = false;
+            dirty_write = false;
+            dirty_non_atomic = false;
+            dirty_atomic_op = None;
         }
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             let lowered = !inside[b].contains(&i);
             match lds_use(inst) {
-                LdsUse::Write => dirty = true,
-                LdsUse::Read if lowered && own(b) => {
-                    if !dirty && let Some(l) = left.as_deref_mut() {
+                LdsUse::Write => {
+                    dirty_write = true;
+                    dirty_non_atomic = true;
+                    dirty_atomic_op = None;
+                }
+                LdsUse::CommutativeAtomic(op) if atomic_elide && lowered && own(b) => {
+                    let same_or_clean = dirty_atomic_op.is_none_or(|prev| prev == op);
+                    if !dirty_non_atomic && same_or_clean && let Some(l) = left.as_deref_mut() {
                         l.reads.insert((b, i));
                     }
-                    dirty = false;
+                    // If `dirty_non_atomic` was true or a different commutative atomic ran
+                    // since the last barrier, a barrier is emitted here; either way, after
+                    // this atomic only `op` has run since the last barrier, and `dirty_write`
+                    // is true so any later read will still get its barrier.
+                    dirty_write = true;
+                    dirty_non_atomic = false;
+                    dirty_atomic_op = Some(op);
                 }
-                LdsUse::Barrier if lowered && all[b] => dirty = false,
+                LdsUse::CommutativeAtomic(_) => {
+                    dirty_write = true;
+                    dirty_non_atomic = true;
+                    dirty_atomic_op = None;
+                }
+                LdsUse::Read if lowered && own(b) => {
+                    if !dirty_write && let Some(l) = left.as_deref_mut() {
+                        l.reads.insert((b, i));
+                    }
+                    dirty_write = false;
+                    dirty_non_atomic = true;
+                    dirty_atomic_op = None;
+                }
+                LdsUse::Barrier if lowered && all[b] => {
+                    dirty_write = false;
+                    dirty_non_atomic = false;
+                    dirty_atomic_op = None;
+                }
                 _ => {}
             }
         }
         if m.exit {
-            if !dirty && !m.exit_writes && let Some(l) = left.as_deref_mut() {
+            if !dirty_write && !m.exit_writes && let Some(l) = left.as_deref_mut() {
                 l.exit[b] = true;
             }
-            dirty = false;
+            dirty_write = false;
+            dirty_non_atomic = false;
+            dirty_atomic_op = None;
         }
-        dirty
+        (dirty_write, dirty_non_atomic, dirty_atomic_op)
     };
     // to the fixpoint: a block's entry is dirty if the exit of a block before it is
-    let mut dirty_in = vec![false; n];
+    let mut dirty_in: Vec<(bool, bool, Option<u16>)> = vec![(false, false, None); n];
     loop {
         let mut changed = false;
         for b in 0..n {
-            if !walk(b, dirty_in[b], None) {
+            let (out_w, out_na, out_op) = walk(b, dirty_in[b], None);
+            if !out_w && !out_na && out_op.is_none() {
                 continue;
             }
             for t in succ(b) {
-                if t < n && !dirty_in[t] {
-                    dirty_in[t] = true;
-                    changed = true;
+                if t < n {
+                    let (ref mut in_w, ref mut in_na, ref mut in_op) = dirty_in[t];
+                    if out_w && !*in_w {
+                        *in_w = true;
+                        changed = true;
+                    }
+                    if out_na && !*in_na {
+                        *in_na = true;
+                        *in_op = None;
+                        changed = true;
+                    }
+                    if let Some(op) = out_op && !*in_na {
+                        match *in_op {
+                            None => {
+                                *in_op = Some(op);
+                                changed = true;
+                            }
+                            Some(existing) if existing != op => {
+                                *in_na = true;
+                                *in_op = None;
+                                changed = true;
+                            }
+                            Some(_) => {}
+                        }
+                    }
                 }
             }
         }
@@ -2930,6 +3173,13 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
         walk(b, dirty_in[b], Some(&mut left));
     }
     left
+}
+
+/// Whether adding `need` batching dwords to `lds_dwords` leaves at least 128
+/// dwords of headroom below the 32 KiB (8192-dword) D3D12 groupshared limit for
+/// the wave-half slot and `gone_slot` allocated after batching.
+fn batch_fits_lds(lds_dwords: u32, need: u32) -> bool {
+    lds_dwords.saturating_add(need).saturating_add(128) <= 8192
 }
 
 /// The value of the lanes' numbers (0..63) in a console wave64 compute program whose thread
@@ -3139,9 +3389,38 @@ fn user_zero_wanted(stage: HwStage) -> bool {
     user_zero_for(host_nvidia(), stage)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SCOPED_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `VODKA_SCOPED_USER_ZERO=1` is enabled (default off): restricts
+/// NVIDIA's `USER_ZERO` dynamic cbuffer indexing workaround (LarpCity #2811)
+/// from all graphics stages (`stage != Cs`) to pixel shaders only (`stage == Ps`),
+/// allowing VS, MS, and GS to use direct constant-buffer row indexing.
+fn scoped_user_zero() -> bool {
+    #[cfg(test)]
+    if let Some(scoped) = TEST_SCOPED_USER_ZERO.get() {
+        return scoped;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_SCOPED_USER_ZERO").is_some_and(|v| v == "1"))
+}
+
 /// [`user_zero_wanted`] on a host that is NVIDIA's (`nvidia`) or not.
 fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
-    nvidia && stage != HwStage::Cs
+    user_zero_for_scoped(nvidia, stage, scoped_user_zero())
+}
+
+fn user_zero_for_scoped(nvidia: bool, stage: HwStage, scoped: bool) -> bool {
+    if !nvidia {
+        return false;
+    }
+    if scoped {
+        stage == HwStage::Ps
+    } else {
+        stage != HwStage::Cs
+    }
 }
 
 #[cfg(test)]
@@ -3306,6 +3585,8 @@ thread_local! {
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_depth_only`].
+    static DEPTH_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_kills_going_on`].
     static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -3328,6 +3609,17 @@ pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
 /// stencil). Every other translation is as before.
 pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
     crate::with_translation_setting(&QUAD_MASK, true, f)
+}
+
+/// Runs `f` with vertex and mesh programs lowered as depth-only variants
+/// ([`super::translate_depth_only`]): non-system-value (`kind == 0`) vertex
+/// and primitive parameter exports are dropped so DCE eliminates unused
+/// attribute fetches and ALU, while system values (`SV_Position`,
+/// `SV_ClipDistance`, `SV_CullDistance`, `SV_RenderTargetArrayIndex`,
+/// `SV_ViewportArrayIndex`, `SV_CullPrimitive`, and mesh `emitIndices`) are
+/// preserved intact.
+pub(super) fn with_depth_only<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&DEPTH_ONLY, true, f)
 }
 
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and
@@ -3632,6 +3924,23 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
 }
 
+/// Whether a pixel shader's `abort_block` can return cleanly without emitting
+/// `dx.op.discard(true)` (`VODKA_PS_ABORT_NO_KILL=1`): requires a pixel shader
+/// without `quad_mask` whose console `DB_SHADER_CONTROL` has `KILL_ENABLE`
+/// (bit 6), `EXEC_ON_HIER_FAIL` (bit 10), and `EXEC_ON_NOOP` (bit 11) clear.
+pub(super) fn ps_abort_without_discard_for(pixel: bool, io: &StageIo) -> bool {
+    if !pixel || !super::ps_abort_no_kill() || QUAD_MASK.get() {
+        return false;
+    }
+    const KILL_ENABLE: u32 = 1 << 6;
+    const EXEC_ON_HIER_FAIL: u32 = 1 << 10;
+    const EXEC_ON_NOOP: u32 = 1 << 11;
+    let StageIo::Ps { db_shader_control, .. } = *io else {
+        return false;
+    };
+    db_shader_control & (KILL_ENABLE | EXEC_ON_HIER_FAIL | EXEC_ON_NOOP) == 0
+}
+
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
@@ -3647,6 +3956,11 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        let depth_only = DEPTH_ONLY.get() && matches!(x.native.stage, HwStage::Vs | HwStage::Ms);
+        s.depth_only = depth_only;
+        if depth_only {
+            s.outputs.retain(|o| o.kind != 0);
+        }
         let quad_mask = s.pixel && QUAD_MASK.get();
         s.quad_mask = quad_mask;
         if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
@@ -3763,7 +4077,7 @@ impl<'a> Lower<'a> {
                         matches!(i.fields, Fields::Ds { .. })
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
                     };
-                    if super::by_hash::current_lowering().alike {
+                    if super::by_hash::current_lowering().alike || super::by_hash::global_wave64_opt() {
                         alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
                     }
                     let every = match &alike {
@@ -3859,8 +4173,8 @@ impl<'a> Lower<'a> {
                                 }
                                 let explicit_batch = super::by_hash::current_lowering().batch;
                                 let auto_batch = !explicit_batch
-                                    && Self::ping_pong_exchange_enabled()
-                                    && !LOCAL_WAVES.get();
+                                    && ((Self::ping_pong_exchange_enabled() && !LOCAL_WAVES.get())
+                                        || super::by_hash::global_wave64_opt());
                                 if (explicit_batch || auto_batch) && group > 32 {
                                     let raw_most = p
                                         .blocks
@@ -3870,9 +4184,13 @@ impl<'a> Lower<'a> {
                                         .unwrap_or(0) as u32;
                                     let most = if explicit_batch { raw_most } else { raw_most.min(8) };
                                     if most > 1 {
-                                        let batch_dw = most * group.div_ceil(64);
+                                        let batch_dw = most.saturating_mul(group.div_ceil(64));
                                         let extra = 2 * group.div_ceil(32) + 1;
-                                        if explicit_batch || s.lds_dwords + 2 * batch_dw + extra <= 4096 {
+                                        let fits = explicit_batch
+                                            || s.lds_dwords + 2 * batch_dw + extra <= 4096
+                                            || (super::by_hash::global_wave64_opt()
+                                                && batch_fits_lds(s.lds_dwords, batch_dw));
+                                        if fits {
                                             batch_slots = Some((s.lds_dwords, most));
                                             if Self::ping_pong_exchange_enabled()
                                                 && !LOCAL_WAVES.get()
@@ -3892,9 +4210,20 @@ impl<'a> Lower<'a> {
                 }
             }
             if wave == 32 && x.native.wave64 {
-                // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                // On native Windows NVIDIA (`host_nvidia()`), CTA warp scheduling assigns
+                // `flattenedThreadIdInGroup` linearly across 32-lane warps when the X dimension
+                // is a multiple of 32 (or flattened via `s.flat_group()`). Under
+                // `VODKA_WAVE64_FAST_FORMS=1`, skip the 1-dword LDS counter + prologue `BAR.SYNC`
+                // + atomic in `wave_base()` and let `console_thread()` derive `base` directly.
+                let elide_wave_base = super::wave64_fast_forms()
+                    && host_nvidia()
+                    && group % 32 == 0
+                    && (cs.threads[0] % 32 == 0 || s.flat_group());
+                if !elide_wave_base {
+                    // console threads go to host waves in the order the waves take them (`wave_base`)
+                    halves = Some(s.lds_dwords);
+                    s.lds_dwords += 1;
+                }
             }
             // a stripped form: one dword per host wave of a group, for the waves to say
             // together whether a lane is left at a branch the form left out (`gone`)
@@ -3930,6 +4259,9 @@ impl<'a> Lower<'a> {
                 }
             }
             s.prims = x.prims.clone();
+            if depth_only {
+                s.prims.retain(|o| o.kind != 0);
+            }
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
             s.mesh = Some(super::shader::Mesh {
@@ -3987,9 +4319,13 @@ impl<'a> Lower<'a> {
             _ => Made::default(),
         };
         // a console wave in two host waves that exchange: the first-lane reads that need no
-        // exchange ([`with_made`])
+        // exchange ([`with_made`] or `VODKA_GLOBAL_WAVE64_OPT=1`)
         let scalars = match &exchange {
-            Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
+            Some((_, false, all))
+                if !LOCAL_WAVES.get() && (MADE.get() || super::by_hash::global_wave64_opt()) =>
+            {
+                super::made::find(p, x.st, all)
+            }
             _ => Default::default(),
         };
         // Where a native wave runs on one host wave, a uniform lane read can be
@@ -4008,6 +4344,13 @@ impl<'a> Lower<'a> {
                 "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
             )
         });
+        let class_check_values = if has_class_check
+            && super::shader_opt() & super::SCOPED_CLASS_LEGACY_MUL != 0
+        {
+            class_check_reach(p)
+        } else {
+            HashSet::new()
+        };
         Lower {
             s,
             x,
@@ -4178,6 +4521,7 @@ impl<'a> Lower<'a> {
             mesh_writes: Vec::new(),
             f16_sites: Default::default(),
             has_class_check,
+            class_check_values,
         }
     }
 
@@ -5671,7 +6015,8 @@ impl<'a> Lower<'a> {
         let k3 = k(self, 3);
         let at = self.s.m.bin(c, Bin::Shl, page, k3);
         let directory = self.s.root_srv_handle(SLOT_MEMORY);
-        let (iu, both, align) = (self.s.m.undef(i32t), self.s.m.i8(3), k(self, 4));
+        let align_bytes = if super::aligned_raw_loads() { 8 } else { 4 };
+        let (iu, both, align) = (self.s.m.undef(i32t), self.s.m.i8(3), k(self, align_bytes));
         let entry = self.s.op(
             c,
             "rawBufferLoad.f32",
@@ -8092,11 +8437,39 @@ impl<'a> Lower<'a> {
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
         self.mesh_counted(e);
-        self.mesh_pre_cull(mesh, p, false);
+        if !self.can_skip_mesh_pre_cull(mesh, 0) {
+            self.mesh_pre_cull(mesh, p, false);
+        }
         if self.mesh_mode.counts() && self.mesh_plan.is_none() {
             self.mesh_fallback_group();
         }
         Ok(())
+    }
+
+    /// `VODKA_MESH_OPT=1`: whether `mesh_pre_cull` is provably redundant from
+    /// IR block `start_block` onward because every lane `flat < p` is
+    /// guaranteed to execute an unconditional `Target::Primitive` export
+    /// (`emitIndices`) on every path to exit.
+    pub(super) fn can_skip_mesh_pre_cull(&self, mesh: super::shader::Mesh, start_block: usize) -> bool {
+        if !super::meshexact::mesh_opt() {
+            return false;
+        }
+        let threads = self.s.threads.map_or(0, |t| t[0]);
+        if mesh.max_primitives > threads {
+            return false;
+        }
+        let prim_blocks: HashSet<usize> = self
+            .exports
+            .iter()
+            .filter_map(|(&(b, i), e)| {
+                (e.target == Target::Primitive
+                    && self.inner.get(b).copied().flatten().is_none()
+                    && self.all_lanes(b)
+                    && self.x.st.guards[b][i].is_none())
+                .then_some(b)
+            })
+            .collect();
+        super::meshexact::can_skip_pre_cull(self.x.p, start_block, &prim_blocks)
     }
 
     /// Mesh: the culls of every primitive of the declared count before any
@@ -11304,7 +11677,7 @@ impl<'a> Lower<'a> {
         let byte = self.s.m.bin(c, Bin::Add, at, k);
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(15);
-        let align = self.s.m.i32(4);
+        let align = self.s.m.i32(if super::aligned_raw_loads() { 16 } else { 4 });
         self.s.op(
             c,
             "rawBufferLoad.f32",
@@ -12802,6 +13175,12 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let slot = self.heap_index(*load, *first, false)?;
+        let slot = if super::inline_shifts() && self.through_tables(src, false) {
+            let mask = self.s.m.i32(super::shader::INLINE_SHIFT_SLOT_MASK);
+            self.s.m.bin(c, Bin::And, slot, mask)
+        } else {
+            slot
+        };
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
@@ -17708,6 +18087,9 @@ impl<'a> Lower<'a> {
                 stores.push((id, col, value, None));
             }
         }
+        if stores.is_empty() {
+            return Ok(());
+        }
         fn elements<'l>(l: &'l mut Lower, primitive: bool) -> &'l mut Vec<SigElement> {
             if primitive {
                 &mut l.s.prims
@@ -18136,13 +18518,17 @@ impl<'a> Lower<'a> {
         over
     }
 
+    fn ps_abort_without_discard(&self) -> bool {
+        ps_abort_without_discard_for(self.s.pixel, &self.x.native.io)
+    }
+
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
     fn abort_block(&mut self) -> usize {
         if let Some(a) = self.abort {
             return a;
         }
         let a = self.s.m.new_block();
-        if self.s.pixel {
+        if self.s.pixel && !self.ps_abort_without_discard() {
             let t = self.s.m.bool(true);
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
@@ -19259,15 +19645,54 @@ pub(super) mod int_image_load_tests {
 
 #[cfg(test)]
 mod user_zero_tests {
-    use super::user_zero_for;
+    use super::{TEST_SCOPED_USER_ZERO, scoped_user_zero, user_zero_for, user_zero_for_scoped};
     use crate::native::HwStage;
 
     #[test]
     fn only_nvidia_graphics_stages_add_the_host_zero() {
         assert!(user_zero_for(true, HwStage::Ps));
         assert!(user_zero_for(true, HwStage::Vs));
+        assert!(user_zero_for(true, HwStage::Ms));
+        assert!(user_zero_for(true, HwStage::Gs));
         assert!(!user_zero_for(true, HwStage::Cs));
         assert!(!user_zero_for(false, HwStage::Ps));
+    }
+
+    #[test]
+    fn scoped_user_zero_defaults_off_and_is_in_switches() {
+        assert!(crate::SWITCHES.contains(&"VODKA_SCOPED_USER_ZERO"));
+        assert!(!scoped_user_zero(), "VODKA_SCOPED_USER_ZERO must default off");
+    }
+
+    #[test]
+    fn scoped_user_zero_restricts_to_pixel_stage_only() {
+        // Direct helper check
+        assert!(user_zero_for_scoped(true, HwStage::Ps, true));
+        assert!(!user_zero_for_scoped(true, HwStage::Vs, true));
+        assert!(!user_zero_for_scoped(true, HwStage::Ms, true));
+        assert!(!user_zero_for_scoped(true, HwStage::Gs, true));
+        assert!(!user_zero_for_scoped(true, HwStage::Ls, true));
+        assert!(!user_zero_for_scoped(true, HwStage::Hs, true));
+        assert!(!user_zero_for_scoped(true, HwStage::Es, true));
+        assert!(!user_zero_for_scoped(true, HwStage::Cs, true));
+        assert!(!user_zero_for_scoped(false, HwStage::Ps, true));
+
+        // Thread-local switch override check through user_zero_for
+        let prev = TEST_SCOPED_USER_ZERO.replace(Some(true));
+        let ps = user_zero_for(true, HwStage::Ps);
+        let vs = user_zero_for(true, HwStage::Vs);
+        let ms = user_zero_for(true, HwStage::Ms);
+        let gs = user_zero_for(true, HwStage::Gs);
+        let cs = user_zero_for(true, HwStage::Cs);
+        let non_nv_ps = user_zero_for(false, HwStage::Ps);
+        TEST_SCOPED_USER_ZERO.set(prev);
+
+        assert!(ps, "PS must keep USER_ZERO when VODKA_SCOPED_USER_ZERO=1");
+        assert!(!vs, "VS must use direct cbuffer indexing when VODKA_SCOPED_USER_ZERO=1");
+        assert!(!ms, "MS must use direct cbuffer indexing when VODKA_SCOPED_USER_ZERO=1");
+        assert!(!gs, "GS must use direct cbuffer indexing when VODKA_SCOPED_USER_ZERO=1");
+        assert!(!cs, "CS must not use USER_ZERO");
+        assert!(!non_nv_ps, "non-NVIDIA PS must not use USER_ZERO");
     }
 }
 
@@ -19333,6 +19758,105 @@ mod worker_unwind {
             catch_unwind(|| with_lane_pairs(|| panic_any(host_uses_wave32()))).unwrap_err();
         assert_eq!(failed.downcast_ref(), Some(&false));
         assert!(host_uses_wave32());
+    }
+}
+
+#[cfg(test)]
+mod wave64_lds_audit_tests {
+    use super::*;
+
+    fn ds_inst(op: u32, addr: u32, data0: u32) -> [u32; 2] {
+        let w0 = (0x36 << 26) | (op << 18);
+        let w1 = (data0 << 8) | addr;
+        [w0, w1]
+    }
+
+    #[test]
+    fn mixed_commutative_atomics_preserve_barrier() {
+        // ds_add_u32 (0x000), ds_add_u32 (0x000), ds_and_b32 (0x009), ds_and_b32 (0x009), s_endpgm
+        let mut words = Vec::new();
+        words.extend_from_slice(&ds_inst(0x000, 0, 1));
+        words.extend_from_slice(&ds_inst(0x000, 0, 1));
+        words.extend_from_slice(&ds_inst(0x009, 0, 1));
+        words.extend_from_slice(&ds_inst(0x009, 0, 1));
+        words.push(0xbf81_0000); // s_endpgm
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&bytes, true, 124).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let all = vec![true; p.blocks.len()];
+        let left = lds_left_out_with_atomic_elide(&p, &st, &all, None, true);
+        // inst 0: first ds_add_u32 (clean entry -> elided)
+        assert!(left.reads.contains(&(0, 0)), "first ds_add_u32 should be elided");
+        // inst 1: second ds_add_u32 (same op -> elided)
+        assert!(left.reads.contains(&(0, 1)), "same-op ds_add_u32 should be elided");
+        // inst 2: ds_and_b32 after ds_add_u32 (different op -> barrier MUST be preserved)
+        assert!(
+            !left.reads.contains(&(0, 2)),
+            "barrier between ds_add_u32 and ds_and_b32 must NOT be elided"
+        );
+        // inst 3: second ds_and_b32 (same op -> elided)
+        assert!(left.reads.contains(&(0, 3)), "same-op ds_and_b32 should be elided");
+    }
+
+    #[test]
+    fn batch_lds_reserves_headroom_below_32kib() {
+        assert!(batch_fits_lds(0, 8192 - 128));
+        assert!(!batch_fits_lds(0, 8192 - 127));
+        assert!(batch_fits_lds(8000, 64));
+        assert!(!batch_fits_lds(8000, 65));
+        assert!(!batch_fits_lds(u32::MAX, 1));
+    }
+}
+
+#[cfg(test)]
+mod ps_abort_no_kill_tests {
+    use super::*;
+
+    fn ps_io(db_shader_control: u32) -> StageIo {
+        StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control,
+            cb_shader_mask: 0xf,
+            patches: vec![],
+        }
+    }
+
+    #[test]
+    fn switch_defaults_off_and_is_in_cache_key_switches() {
+        assert!(
+            crate::SWITCHES.contains(&"VODKA_PS_ABORT_NO_KILL"),
+            "VODKA_PS_ABORT_NO_KILL must be in SWITCHES for shader cache isolation"
+        );
+        assert!(
+            !super::super::ps_abort_no_kill(),
+            "VODKA_PS_ABORT_NO_KILL must default off"
+        );
+    }
+
+    #[test]
+    fn ps_abort_no_kill_respects_switch_kill_enable_and_quad_mask() {
+        let clean = ps_io(0);
+        let kill = ps_io(1 << 6);
+        let exec_hier = ps_io(1 << 10);
+        let exec_noop = ps_io(1 << 11);
+
+        // Default off: always false
+        super::super::with_ps_abort_no_kill(false, || {
+            assert!(!ps_abort_without_discard_for(true, &clean));
+        });
+
+        // Enabled: true only for clean non-kill PS without quad_mask
+        super::super::with_ps_abort_no_kill(true, || {
+            assert!(ps_abort_without_discard_for(true, &clean));
+            assert!(!ps_abort_without_discard_for(false, &clean));
+            assert!(!ps_abort_without_discard_for(true, &kill));
+            assert!(!ps_abort_without_discard_for(true, &exec_hier));
+            assert!(!ps_abort_without_discard_for(true, &exec_noop));
+            with_quad_mask(|| {
+                assert!(!ps_abort_without_discard_for(true, &clean));
+            });
+        });
     }
 }
 

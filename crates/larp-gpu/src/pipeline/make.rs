@@ -4253,6 +4253,7 @@ mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            depth_only: OnceLock::new(),
         })
     }
 

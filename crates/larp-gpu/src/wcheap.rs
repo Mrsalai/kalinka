@@ -191,6 +191,85 @@ pub fn creating(bind: u16, mem_flags: u16, allocates: bool, initial_data: bool) 
     OBJECT.with(|o| o.borrow_mut().take());
 }
 
+/// Why a buffer creation was not classified as a direct-alloc ReBAR candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RebarMiss {
+    /// No `gbuf_create_resource` creation under way on this thread.
+    NoCreation,
+    /// Caller supplied existing memory (`init->memory != 0`).
+    CallerMemory,
+    /// Non-WC heap (CPU-cached, `cpu_kind > 1`).
+    Cached,
+    /// Texture resource (`mem_flags & 0x1F80 == 0x980`).
+    Texture,
+    /// Readback mark (`(mem_flags >> 3) & 2 != 0`).
+    Readback,
+    /// GPU-write / UAV bind on a non-taken ring member.
+    Uav,
+}
+
+/// Classification result for a WC-heap buffer creation under way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RebarCandidate {
+    /// Class bit (`UPLOADED`, `REC64`, `TAKEN`).
+    pub(crate) class: u32,
+    /// Pure GPU-only UAV buffer: non-ring, no initial CPU data, UAV bind
+    /// (`0x80`), WC-heap allocated, not texture, not readback. Safe for
+    /// `D3D12_HEAP_TYPE_DEFAULT` (`VODKA_DIRECT_ALLOC_UAV=1`).
+    pub(crate) uav_default: bool,
+}
+
+/// `VODKA_DIRECT_ALLOC` / `VODKA_DIRECT_ALLOC_UAV` (`crate::pieces::rebar`):
+/// classify the creation under way on this thread before it allocates,
+/// returning either a [`RebarCandidate`] or the specific [`RebarMiss`] reason
+/// it falls back to the title's allocator.
+pub(crate) fn rebar_candidate() -> Result<RebarCandidate, RebarMiss> {
+    use crate::pieces::rebar::{REC64, TAKEN, UPLOADED};
+    let Some(c) = CREATING.with(Cell::get) else {
+        return Err(RebarMiss::NoCreation);
+    };
+    if !c.allocates {
+        return Err(RebarMiss::CallerMemory);
+    }
+    if c.mem_flags & 0x1F80 == 0x980 {
+        return Err(RebarMiss::Texture);
+    }
+    if (c.mem_flags >> 3) & 2 != 0 {
+        return Err(RebarMiss::Readback);
+    }
+    if c.mem_flags & 3 > 1 {
+        return Err(RebarMiss::Cached);
+    }
+    let bind = class_bind(&c);
+    if take_bind(bind) {
+        return if !c.ring || c.taken_ring {
+            let uav_default = !c.ring && !c.initial_data && bind & 0x80 != 0;
+            Ok(RebarCandidate { class: TAKEN, uav_default })
+        } else {
+            Err(RebarMiss::Uav)
+        };
+    }
+    Ok(RebarCandidate { class: if c.object_ring { REC64 } else { UPLOADED }, uav_default: false })
+}
+
+/// `VODKA_DIRECT_ALLOC` (`crate::pieces::rebar`): classify the creation under
+/// way on this thread before it allocates, returning either a class bit
+/// (`UPLOADED`, `REC64`, `TAKEN`) or the specific [`RebarMiss`] reason it falls
+/// back to the title's allocator.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn rebar_classify() -> Result<u32, RebarMiss> {
+    rebar_candidate().map(|c| c.class)
+}
+
+/// `VODKA_DIRECT_ALLOC` (`crate::pieces::rebar`): the class of the creation
+/// under way on this thread, asked before it allocates, as a bit of
+/// `VODKA_DIRECT_ALLOC_CLASSES` (`UPLOADED`, `REC64`, `TAKEN`); `None` where
+/// its memory is to come from the title's allocator as before.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn rebar_class() -> Option<u32> {
+    rebar_classify().ok()
+}
+
 /// Why a candidate of the creation under way is not taken (diagnostics).
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -652,6 +731,11 @@ pub fn locked(lock: Lock) {
     if lock.ptr == 0 || lock.size == 0 {
         return;
     }
+    // Direct-alloc ReBAR memory (`crate::pieces::rebar`): the card's, nothing to track.
+    if crate::pieces::rebar::is_system(lock.ptr) {
+        crate::pieces::rebar::locked(lock.mode == 1);
+        return;
+    }
     // A readback object: a read lock finds the newest copy landed, counted
     // by what that is (`crate::copyback::readbacks`).
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
@@ -749,6 +833,14 @@ const NOT_FINALS: usize = 5;
 /// nothing says otherwise ([`NotFinal`]).
 pub fn unlocking(lock: Lock) {
     if lock.ptr == 0 || lock.size == 0 {
+        return;
+    }
+    // Transient CPU staging lock opened over a direct-alloc DEFAULT UAV piece
+    // (`VODKA_DIRECT_ALLOC_UAV=1`): upload written bytes and release staging.
+    if crate::pieces::rebar::unlock_uav_default(lock.ptr, lock.mode != 1) {
+        return;
+    }
+    if crate::pieces::rebar::is_system(lock.ptr) {
         return;
     }
     // A readback object: a CPU write found at the close goes up whole.

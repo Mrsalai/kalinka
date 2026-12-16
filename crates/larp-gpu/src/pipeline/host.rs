@@ -566,6 +566,116 @@ fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dx
     true
 }
 
+/// Parses `VODKA_SHADOW_PS_STRIP` (default off).
+fn parse_shadow_ps_strip(val: Option<&str>) -> bool {
+    matches!(
+        val.map(str::trim),
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("yes")
+    )
+}
+
+/// Opt-in (`VODKA_SHADOW_PS_STRIP=1`, default off): strip provably
+/// side-effect-free pixel shaders from depth-only graphics/mesh pipelines
+/// (`NumRenderTargets == 0` and `DSVFormat != UNKNOWN`) so the GPU runs
+/// pure hardware depth-only rasterization at 2x pixel rate.
+pub(super) fn shadow_ps_strip_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_shadow_ps_strip(std::env::var("VODKA_SHADOW_PS_STRIP").ok().as_deref());
+        if on {
+            tracing::info!("host pipeline: depth-only shadow PS stripping enabled (VODKA_SHADOW_PS_STRIP=1)");
+        }
+        on
+    })
+}
+
+fn parse_shadow_geom_strip(val: Option<&str>) -> bool {
+    parse_shadow_ps_strip(val)
+}
+
+/// Opt-in (`VODKA_SHADOW_GEOM_STRIP=1`, default off): for depth-only graphics
+/// and mesh pipelines with no pixel shader (including those whose PS was
+/// stripped by `VODKA_SHADOW_PS_STRIP=1`), swap the VS/MS to its depth-only
+/// translation variant that drops dead `Target::Param`/`PrimitiveParam` exports.
+fn shadow_geom_strip_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_shadow_geom_strip(std::env::var("VODKA_SHADOW_GEOM_STRIP").ok().as_deref());
+        if on {
+            tracing::info!("host pipeline: depth-only VS/MS export stripping enabled (VODKA_SHADOW_GEOM_STRIP=1)");
+        }
+        on
+    })
+}
+
+/// Conservative DXIL/DXBC container check for depth-only pixel shader stripping.
+/// Rejects any container that fails to parse, lacks valid `OSG1`/`PSV0`/8-byte
+/// `SFI0` parts, exports any non-`SV_Target` system value (`SV_Depth*`,
+/// `SV_Coverage`, `SV_StencilRef`, etc.), sets `PSV0` `DepthOutput`, or sets
+/// `SFI0` UAV/ROV/stencil-ref/inner-coverage feature bits.
+fn dxil_ps_depth_only_safe(ps_dxil: &[u8]) -> bool {
+    let Ok(ps) = larp_shader::Container::parse(ps_dxil) else {
+        return false;
+    };
+    let Some(osg) = ps.part(larp_shader::FourCC::OSG1) else {
+        return false;
+    };
+    let Some(outputs) = parse_dxbc_sig(osg.data) else {
+        return false;
+    };
+    if outputs.iter().any(|e| e.sys_val != 0) {
+        return false;
+    }
+    let Some(psv) = ps.part(larp_shader::FourCC::PSV0) else {
+        return false;
+    };
+    let Some(&depth_output) = psv.data.get(4) else {
+        return false;
+    };
+    if depth_output != 0 {
+        return false;
+    }
+    // D3D_SHADER_REQUIRES_STENCIL_REF (0x0200), INNER_COVERAGE (0x0400),
+    // ROVS (0x1000), 64_UAVS (0x0008), UAVS_AT_EVERY_STAGE (0x0004).
+    const FORBIDDEN_SFI0: u64 = 0x0200 | 0x0400 | 0x1000 | 0x0008 | 0x0004;
+    let Some(sfi) = ps.part(larp_shader::FourCC::SFI0) else {
+        return false;
+    };
+    let Some(flags) = sfi.data.get(0..8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes) else {
+        return false;
+    };
+    if flags & FORBIDDEN_SFI0 != 0 {
+        return false;
+    }
+    true
+}
+
+/// Conservative eligibility check for stripping the pixel shader from a
+/// depth-only graphics or mesh pipeline (`VODKA_SHADOW_PS_STRIP=1`).
+fn shadow_ps_strip_eligible(g: &GraphicsState, quad: bool, ps_translated: &Translated, ps_dxil: &[u8]) -> bool {
+    if quad
+        || g.targets.NumRenderTargets != 0
+        || g.depth_format == DXGI_FORMAT_UNKNOWN
+        || g.blend.AlphaToCoverageEnable.as_bool()
+    {
+        return false;
+    }
+    if ps_translated.replaced
+        || ps_translated.stores
+        || ps_translated.stores_by_address
+        || ps_translated.stores_images
+        || !ps_translated.host.root_uavs.is_empty()
+        || !ps_translated.ps_depth_only_safe
+    {
+        return false;
+    }
+    dxil_ps_depth_only_safe(ps_dxil)
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -605,6 +715,8 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// The stage runs its program's depth-only variant (`Shader::depth_only_translated`).
+    pub(crate) depth_only: bool,
     /// The stage fell back to the unreplaced translation after D3D12 refused
     /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
     pub(crate) fallback: bool,
@@ -801,6 +913,8 @@ impl Stage {
             self.shader.unpromoted_translated(self.quad)
         } else if self.quad {
             self.shader.quad_translated()
+        } else if self.depth_only {
+            self.shader.depth_only_translated()
         } else if self.fallback {
             self.shader.unreplaced_translated()
         } else {
@@ -867,6 +981,7 @@ impl BindTrace {
 }
 
 pub(crate) struct HostPipeline {
+    pub(crate) vrs_safe: bool,
     pub(crate) bind_trace: Option<Box<BindTrace>>,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -988,28 +1103,31 @@ impl HostPipeline {
             (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
             _ => None,
         };
-        // Each stage, and whether it runs its program's quad mask variant.
-        let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
+        // Each stage, whether it runs its program's quad mask variant, and
+        // whether it runs its depth-only VS/MS variant.
+        let mut stages = if let Some(cs) = compute {
+            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false, false)]
         } else {
             let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
+                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false, false),
+                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false, false),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
             let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
-            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
+            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad, false)));
+            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false, false)));
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool, fallback: bool, lean: bool) -> Option<&Translated> {
+        fn translation(s: &Shader, quad: bool, depth_only: bool, fallback: bool, lean: bool) -> Option<&Translated> {
             if lean {
                 s.unpromoted_translated(quad)
             } else if quad {
                 s.quad_translated()
+            } else if depth_only {
+                s.depth_only_translated()
             } else if fallback && s.translated().is_some_and(|t| t.replaced) {
                 s.unreplaced_translated()
             } else {
@@ -1018,18 +1136,18 @@ impl HostPipeline {
         }
         let can_fallback = !fallback
             && !lean
-            && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(|t| t.replaced));
-        for &(s, _, quad) in &stages {
-            translation(s, quad, fallback, lean)?;
+            && stages.iter().any(|&(s, _, q, d)| !q && !d && s.translated().is_some_and(|t| t.replaced));
+        for &(s, _, quad, depth_only) in &stages {
+            translation(s, quad, depth_only, fallback, lean)?;
         }
         let mut dxils: Vec<Option<Arc<[u8]>>> =
-            stages.iter().map(|&(s, _, quad)| s.dxil_bytes_for(quad, fallback, lean)).collect();
+            stages.iter().map(|&(s, _, quad, _)| s.dxil_bytes_for(quad, fallback, lean)).collect();
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
         }
         if let Some(ms) = mesh.filter(|_| dxils.len() == 2) {
-            let original = translation(ms, false, fallback, lean)?;
+            let original = translation(ms, false, false, fallback, lean)?;
             if !original.replaced && !ms.container.is_empty() {
                 let linked = larp_shader::emit::link_mesh(
                     &ms.container, dxils[0].as_deref()?, dxils[1].as_deref()?, lean,
@@ -1042,8 +1160,8 @@ impl HostPipeline {
                             return refuse("linked mesh binding ABI changed", shaders);
                         }
                         dxils[0] = Some(Arc::from(bytes));
-                        let (ps, _, masked) = stages[1];
-                        let pixel = translation(ps, masked, fallback, lean)?;
+                        let (ps, _, masked, ps_depth_only) = stages[1];
+                        let pixel = translation(ps, masked, ps_depth_only, fallback, lean)?;
                         if !pixel.replaced && !ps.container.is_empty() {
                             let mut compact = larp_shader::emit::link_pixel(&ps.container, masked, lean)
                                 .map_err(|e| tracing::warn!(?shaders, %e, "pixel signature link failed")).ok()?;
@@ -1064,10 +1182,47 @@ impl HostPipeline {
         if compute.is_none() && g.is_none() {
             return refuse("graphics state not kept (plain description)", shaders);
         }
+        if shadow_ps_strip_enabled()
+            && compute.is_none()
+            && quad_stage.is_none()
+            && stages.len() == 2
+            && stages[1].1 == D3D12_SHADER_VISIBILITY_PIXEL
+            && let Some(g) = g
+            && let Some(ps_t) = translation(stages[1].0, stages[1].2, stages[1].3, fallback, lean)
+            && let Some(ps_dxil) = dxils[1].as_deref()
+            && shadow_ps_strip_eligible(g, quad, ps_t, ps_dxil)
+        {
+            stages.pop();
+            dxils.pop();
+            tracing::debug!(
+                ?shaders,
+                mesh = mesh.is_some(),
+                "host pipeline: stripped depth-only shadow PS (VODKA_SHADOW_PS_STRIP=1)"
+            );
+        }
+        if shadow_geom_strip_enabled()
+            && compute.is_none()
+            && quad_stage.is_none()
+            && stages.len() == 1
+            && let Some(g) = g
+            && g.targets.NumRenderTargets == 0
+            && g.depth_format != DXGI_FORMAT_UNKNOWN
+            && g.topology.0 != RECTANGLES
+            && !translation(stages[0].0, stages[0].2, stages[0].3, fallback, lean).is_none_or(|t| t.replaced)
+            && let Some(depth_dxil) = stages[0].0.dxil_bytes_depth_only()
+        {
+            stages[0].3 = true;
+            dxils[0] = Some(depth_dxil);
+            tracing::debug!(
+                ?shaders,
+                mesh = mesh.is_some(),
+                "host pipeline: swapped depth-only VS/MS variant (VODKA_SHADOW_GEOM_STRIP=1)"
+            );
+        }
         let host = host()?;
         let any_stage_stores = stages
             .iter()
-            .any(|&(s, _, quad)| translation(s, quad, fallback, lean).is_none_or(|t| t.stores));
+            .any(|&(s, _, quad, depth_only)| translation(s, quad, depth_only, fallback, lean).is_none_or(|t| t.stores));
         // System root SRVs bound to the same GPU VA in every stage (the heap's
         // shifts/strides tables and the title-memory directory): when both
         // stages of a graphics pipeline declare one, share a single root
@@ -1082,8 +1237,8 @@ impl HostPipeline {
             compute.is_none()
                 && stages.len() >= 2
                 && is_shared_sys_srv(slot)
-                && stages.iter().all(|&(s, _, q)| {
-                    translation(s, q, fallback, lean).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
+                && stages.iter().all(|&(s, _, q, d)| {
+                    translation(s, q, d, fallback, lean).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
                 })
         };
         let mut shared_sys_srvs: Vec<(u8, u32)> = Vec::new();
@@ -1097,11 +1252,11 @@ impl HostPipeline {
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places: Vec<u8> = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad, fallback, lean)?;
+        for &(shader, visibility, quad, depth_only) in &stages {
+            let translated = translation(shader, quad, depth_only, fallback, lean)?;
             let t = &translated.host;
             let stage_fallback =
-                fallback && !quad && !lean && shader.translated().is_some_and(|t| t.replaced);
+                fallback && !quad && !depth_only && !lean && shader.translated().is_some_and(|t| t.replaced);
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -1121,6 +1276,7 @@ impl HostPipeline {
                     && !lean
                     && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
+                depth_only,
                 fallback: stage_fallback,
                 lean,
                 plan: translated.plan(),
@@ -1473,7 +1629,7 @@ impl HostPipeline {
                     AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
                     AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
                     MipLODBias: s.mip_lod_bias,
-                    MaxAnisotropy: s.max_anisotropy,
+                    MaxAnisotropy: crate::sampler::capped(s.filter as u32, s.max_anisotropy),
                     ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
                     BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
                     MinLOD: s.min_lod,
@@ -1485,12 +1641,12 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
+        let has_pixel = stages.iter().any(|&(_, vis, _, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
         let zero_gs_rect = compute.is_none()
             && mesh.is_none()
             && g.is_some_and(|g| g.topology.0 == RECTANGLES)
-            && stages.first().is_some_and(|&(vs_shader, _, vs_quad)| {
-                let Some(vs_t) = translation(vs_shader, vs_quad, fallback, lean) else {
+            && stages.first().is_some_and(|&(vs_shader, _, vs_quad, vs_depth_only)| {
+                let Some(vs_t) = translation(vs_shader, vs_quad, vs_depth_only, fallback, lean) else {
                     return false;
                 };
                 let ps_dxil = dxils.get(1).and_then(|o| o.as_deref());
@@ -1625,6 +1781,7 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                vrs_safe: false,
                 bind_trace: BindTrace::new(name),
                 compute: true,
                 mesh: false,
@@ -1672,6 +1829,29 @@ impl HostPipeline {
         } else {
             Cow::Borrowed(g.describe())
         };
+        // Both graphics paths require a known non-discarding pixel shader.
+        let vrs_safe = crate::draw::vrs_pipeline_enabled(
+            mesh.is_some(), crate::draw::mesh_vrs_on(), crate::draw::vrs_rate().is_some(),
+        )
+            && g.is_depth_tested_geometry()
+            && g.targets.NumRenderTargets >= 2
+            && g.samples.Count == 1
+            && vrs_depth_allowed(mesh.is_some(), g.depth.DepthWriteMask, g.depth.DepthFunc)
+            && !g.blend.AlphaToCoverageEnable.as_bool()
+            && !g.blend.RenderTarget.iter().any(|t| t.BlendEnable.as_bool())
+            && bound.get(1).is_some_and(|s| {
+                let t = s.translated();
+                t.ps_depth_only_safe && !t.replaced && !t.stores && !t.stores_by_address
+                    && !t.stores_images && t.host.root_uavs.is_empty()
+                    && !t.used.iter().any(|u| u.kind == larp_shader::native::ResourceType::Uav)
+            })
+            && dxils.get(1).and_then(|d| d.as_deref()).is_some_and(|bytes| {
+                larp_shader::Container::parse(bytes).ok()
+                    .and_then(|ps| ps.part(larp_shader::FourCC::ISG1)
+                        .and_then(|p| parse_dxbc_sig(p.data))
+                        .map(|inputs| inputs.iter().all(|e| e.sys_val == 0 || e.rw_mask == 0)))
+                    .unwrap_or(false)
+            });
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
@@ -1692,6 +1872,7 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                vrs_safe,
                 bind_trace: BindTrace::new(name),
                 compute: false,
                 mesh: true,
@@ -1840,6 +2021,7 @@ impl HostPipeline {
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
+            vrs_safe,
             bind_trace: BindTrace::new(blob),
             compute: false,
             mesh: false,
@@ -2335,6 +2517,7 @@ mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            depth_only: OnceLock::new(),
         })
     }
 
@@ -2826,6 +3009,160 @@ mod tests {
     }
 
     #[test]
+    fn parse_shadow_ps_strip_env_values() {
+        assert!(!parse_shadow_ps_strip(None));
+        assert!(!parse_shadow_ps_strip(Some("")));
+        assert!(!parse_shadow_ps_strip(Some("0")));
+        assert!(!parse_shadow_ps_strip(Some("false")));
+        assert!(!parse_shadow_ps_strip(Some("off")));
+        assert!(parse_shadow_ps_strip(Some("1")));
+        assert!(parse_shadow_ps_strip(Some(" 1 ")));
+        assert!(parse_shadow_ps_strip(Some("true")));
+        assert!(parse_shadow_ps_strip(Some("TRUE")));
+        assert!(parse_shadow_ps_strip(Some("on")));
+        assert!(parse_shadow_ps_strip(Some("yes")));
+    }
+
+    #[test]
+    fn parse_shadow_geom_strip_env_values() {
+        assert!(!parse_shadow_geom_strip(None));
+        assert!(!parse_shadow_geom_strip(Some("")));
+        assert!(!parse_shadow_geom_strip(Some("0")));
+        assert!(!parse_shadow_geom_strip(Some("false")));
+        assert!(!parse_shadow_geom_strip(Some("off")));
+        assert!(parse_shadow_geom_strip(Some("1")));
+        assert!(parse_shadow_geom_strip(Some(" 1 ")));
+        assert!(parse_shadow_geom_strip(Some("true")));
+        assert!(parse_shadow_geom_strip(Some("TRUE")));
+        assert!(parse_shadow_geom_strip(Some("on")));
+        assert!(parse_shadow_geom_strip(Some("yes")));
+    }
+
+    #[test]
+    fn shadow_ps_strip_eligibility_is_conservative() {
+        let mut depth_only = GraphicsState::default();
+        depth_only.targets.NumRenderTargets = 0;
+        depth_only.depth_format = DXGI_FORMAT_D32_FLOAT;
+
+        let ps_clean = dxbc_container(&[
+            (*b"ISG1", sig_part(&[(b"SV_Position", 0, 1, 0xf, 0xf)])),
+            (*b"OSG1", sig_part(&[])),
+            (*b"PSV0", vec![24, 0, 0, 0, 0, 0, 0, 0]),
+            (*b"SFI0", 0u64.to_le_bytes().to_vec()),
+        ]);
+        let clean_osg = sig_part(&[(b"SV_Target", 0, 0, 15, 0)]);
+        let clean_psv = vec![24, 0, 0, 0, 0, 0, 0, 0];
+        let clean_sfi = 0u64.to_le_bytes().to_vec();
+        let ps_sv_depth = dxbc_container(&[
+            (*b"OSG1", sig_part(&[(b"SV_Depth", 0, 15, 1, 1)])),
+            (*b"PSV0", clean_psv.clone()),
+            (*b"SFI0", clean_sfi.clone()),
+        ]);
+        let ps_sv_coverage = dxbc_container(&[
+            (*b"OSG1", sig_part(&[(b"SV_Coverage", 0, 14, 1, 1)])),
+            (*b"PSV0", clean_psv.clone()),
+            (*b"SFI0", clean_sfi.clone()),
+        ]);
+        let ps_sv_stencil = dxbc_container(&[
+            (*b"OSG1", sig_part(&[(b"SV_StencilRef", 0, 19, 1, 1)])),
+            (*b"PSV0", clean_psv.clone()),
+            (*b"SFI0", clean_sfi.clone()),
+        ]);
+        let ps_psv_depth_out = dxbc_container(&[
+            (*b"OSG1", clean_osg.clone()),
+            (*b"PSV0", vec![24, 0, 0, 0, 1, 0, 0, 0]),
+            (*b"SFI0", clean_sfi.clone()),
+        ]);
+        let ps_missing_osg = dxbc_container(&[
+            (*b"PSV0", clean_psv.clone()),
+            (*b"SFI0", clean_sfi.clone()),
+        ]);
+        let ps_missing_psv = dxbc_container(&[
+            (*b"OSG1", clean_osg.clone()),
+            (*b"SFI0", clean_sfi.clone()),
+        ]);
+        let ps_missing_sfi = dxbc_container(&[
+            (*b"OSG1", clean_osg.clone()),
+            (*b"PSV0", clean_psv.clone()),
+        ]);
+        let ps_short_sfi = dxbc_container(&[
+            (*b"OSG1", clean_osg.clone()),
+            (*b"PSV0", clean_psv.clone()),
+            (*b"SFI0", vec![0; 4]),
+        ]);
+
+        let make_translated = |ps_depth_only_safe: bool| {
+            let mut t = super::super::test_translated(false);
+            t.ps_depth_only_safe = ps_depth_only_safe;
+            t
+        };
+
+        // Pure depth-only PS is eligible.
+        let clean_t = make_translated(true);
+        assert!(shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_clean));
+
+        // Reject if RTVs are bound, DSV is unknown, alpha-to-coverage is on, or quad variant.
+        let mut with_rtv = GraphicsState::default();
+        with_rtv.targets.NumRenderTargets = 1;
+        with_rtv.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert!(!shadow_ps_strip_eligible(&with_rtv, false, &clean_t, &ps_clean));
+
+        let mut no_dsv = GraphicsState::default();
+        no_dsv.targets.NumRenderTargets = 0;
+        no_dsv.depth_format = DXGI_FORMAT_UNKNOWN;
+        assert!(!shadow_ps_strip_eligible(&no_dsv, false, &clean_t, &ps_clean));
+
+        let mut a2c = GraphicsState::default();
+        a2c.targets.NumRenderTargets = 0;
+        a2c.depth_format = DXGI_FORMAT_D32_FLOAT;
+        a2c.blend.AlphaToCoverageEnable = true.into();
+        assert!(!shadow_ps_strip_eligible(&a2c, false, &clean_t, &ps_clean));
+
+        assert!(!shadow_ps_strip_eligible(&depth_only, true, &clean_t, &ps_clean));
+
+        // Reject if DB_SHADER_CONTROL indicated discard/kill/depth export (ps_depth_only_safe=false).
+        let unsafe_t = make_translated(false);
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &unsafe_t, &ps_clean));
+
+        // Reject if PS stores to buffers/images/addresses, has root UAVs, or is replaced.
+        let mut store_t = make_translated(true);
+        store_t.stores = true;
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &store_t, &ps_clean));
+
+        let mut img_t = make_translated(true);
+        img_t.stores_images = true;
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &img_t, &ps_clean));
+
+        let mut uav_t = make_translated(true);
+        uav_t.host.root_uavs.push(0);
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &uav_t, &ps_clean));
+
+        let mut replaced_t = make_translated(true);
+        replaced_t.replaced = true;
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &replaced_t, &ps_clean));
+
+        // Reject DXIL with SV_Depth, SV_Coverage, SV_StencilRef, PSV0 DepthOutput,
+        // missing/truncated required parts, each forbidden SFI0 bit independently, or malformed bytes.
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_sv_depth));
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_sv_coverage));
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_sv_stencil));
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_psv_depth_out));
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_missing_osg));
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_missing_psv));
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_missing_sfi));
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_short_sfi));
+        for bit in [0x0004u64, 0x0008, 0x0200, 0x0400, 0x1000] {
+            let ps_sfi_bit = dxbc_container(&[
+                (*b"OSG1", clean_osg.clone()),
+                (*b"PSV0", clean_psv.clone()),
+                (*b"SFI0", bit.to_le_bytes().to_vec()),
+            ]);
+            assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, &ps_sfi_bit), "expected SFI0 bit {bit:#x} to be rejected");
+        }
+        assert!(!shadow_ps_strip_eligible(&depth_only, false, &clean_t, b"not-dxbc"));
+    }
+
+    #[test]
     fn table_srv_range_flags_keep_buffer_bounds_checks() {
         let fixed = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
         let volatile = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
@@ -2927,4 +3264,24 @@ mod tests {
         };
         assert_ne!(k1, k14);
     }
+}
+
+// Mesh G-buffers can write depth or consume a prepass with EQUAL. Keep
+// the existing vertex policy unchanged.
+fn vrs_depth_allowed(mesh: bool, writes: D3D12_DEPTH_WRITE_MASK, test: D3D12_COMPARISON_FUNC) -> bool {
+    (mesh || writes == D3D12_DEPTH_WRITE_MASK_ZERO)
+        && (matches!(test, D3D12_COMPARISON_FUNC_LESS | D3D12_COMPARISON_FUNC_GREATER
+            | D3D12_COMPARISON_FUNC_LESS_EQUAL | D3D12_COMPARISON_FUNC_GREATER_EQUAL)
+            || (mesh && test == D3D12_COMPARISON_FUNC_EQUAL))
+}
+
+#[test]
+fn mesh_vrs_depth_policy() {
+    let all = D3D12_DEPTH_WRITE_MASK_ALL;
+    let zero = D3D12_DEPTH_WRITE_MASK_ZERO;
+    assert!(vrs_depth_allowed(true, all, D3D12_COMPARISON_FUNC_GREATER));
+    assert!(vrs_depth_allowed(true, zero, D3D12_COMPARISON_FUNC_EQUAL));
+    assert!(!vrs_depth_allowed(true, zero, D3D12_COMPARISON_FUNC_ALWAYS));
+    assert!(!vrs_depth_allowed(false, all, D3D12_COMPARISON_FUNC_GREATER));
+    assert!(!vrs_depth_allowed(false, zero, D3D12_COMPARISON_FUNC_EQUAL));
 }

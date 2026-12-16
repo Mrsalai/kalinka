@@ -17,6 +17,7 @@ mod rain;
 mod run;
 mod shader;
 mod subrender;
+mod title_waits;
 mod translate;
 mod weather;
 

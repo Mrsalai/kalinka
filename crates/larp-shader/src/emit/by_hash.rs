@@ -548,10 +548,52 @@ pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
     if let Some(prof) = env.wildcard {
         return prof;
     }
+    static HOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let hot = *HOT.get_or_init(|| parse_hot_profiles(std::env::var("VODKA_HOT_PROFILES_V75").ok().as_deref()));
+    builtin_profile(h, hot)
+}
+
+fn parse_hot_profiles(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+// Experimental 4K DLSS Quality profiles. Explicit user overrides still win.
+// Tag 12 in rules_for fingerprints the resolved profile for each program.
+fn builtin_profile(h: u64, hot: bool) -> OptProfile {
+    if hot {
+        match h {
+            0x5cf00dc39042edaf | 0x2dc364df5d3278b8 => return OptProfile::BalancedSinkRemat,
+            0x34fb51b8a0312e82 => return OptProfile::BalancedRemat,
+            0x48e74d16cbfa45e3 => return OptProfile::BalancedSinkRematWide,
+            0x6318f669e4f17d65 => return OptProfile::RematOnly,
+            _ => {}
+        }
+    }
     PROFILES
         .iter()
         .find(|e| e.0 == h)
         .map_or(OptProfile::Auto, |e| e.1)
+}
+
+#[test]
+fn hot_profiles_v75_are_opt_in_and_scoped() {
+    use OptProfile::*;
+    for value in [None, Some(""), Some("0"), Some("true"), Some("2")] {
+        assert!(!parse_hot_profiles(value));
+    }
+    assert!(parse_hot_profiles(Some("1")));
+    for (hash, normal, hot) in [
+        (0x5cf00dc39042edaf, BalancedRemat, BalancedSinkRemat),
+        (0x2dc364df5d3278b8, Auto, BalancedSinkRemat),
+        (0x34fb51b8a0312e82, Auto, BalancedRemat),
+        (0x48e74d16cbfa45e3, BalancedRematWide, BalancedSinkRematWide),
+        (0x6318f669e4f17d65, Standard, RematOnly),
+        (0x922e1d0ee1e19a85, NoHoist, NoHoist),
+        (0, Auto, Auto),
+    ] {
+        assert_eq!(builtin_profile(hash, false), normal);
+        assert_eq!(builtin_profile(hash, true), hot);
+    }
 }
 
 /// The resolved optimization profile of the program currently being emitted on this thread.
@@ -703,6 +745,40 @@ pub fn classifier_uint() -> bool {
         super::lighting_override(std::env::var("LARP_CLASSIFIER_UINT").ok().as_deref())
     });
     asked.unwrap_or_else(super::host_is_amd)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_GLOBAL_WAVE64_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VODKA_GLOBAL_WAVE64_OPT=1`: promotes the verified safe Wave64-on-Wave32 barrier-elision
+/// passes (`alike`, `made`, `BATCHED_LANE_READS` with 32 KiB LDS budget guard, and atomic-only
+/// LDS phase barrier elision in `lds_left_out`) from per-hash whitelists to all Wave64 compute
+/// shaders. Default off; included in `crate::SWITCHES` so the shader cache keys on it.
+pub fn global_wave64_opt() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_GLOBAL_WAVE64_OPT.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VODKA_GLOBAL_WAVE64_OPT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_global_wave64_opt<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_GLOBAL_WAVE64_OPT.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_GLOBAL_WAVE64_OPT.replace(Some(on)));
+    f()
 }
 
 fn classifier_flags(hash: u64, enabled: bool) -> Option<(u8, u32)> {
@@ -1262,5 +1338,28 @@ mod tiled_shadow_tests {
             Some(&OptProfile::Aggressive)
         );
         assert_eq!(parsed.wildcard, Some(OptProfile::Standard));
+    }
+}
+
+#[cfg(test)]
+mod global_wave64_opt_tests {
+    use super::{global_wave64_opt, lowering_of, with_global_wave64_opt};
+
+    #[test]
+    fn global_wave64_opt_default_off_and_cache_keyed() {
+        assert!(!global_wave64_opt());
+        assert!(crate::SWITCHES.contains(&"VODKA_GLOBAL_WAVE64_OPT"));
+        assert!(crate::SWITCHES.contains(&"VODKA_VGPR_LICM_CAP"));
+
+        with_global_wave64_opt(true, || {
+            assert!(global_wave64_opt());
+        });
+        assert!(!global_wave64_opt());
+
+        // Non-whitelisted hash stays untouched in per-hash lowering table.
+        let l = lowering_of(0x1234_5678_9abc_def0);
+        assert!(!l.alike);
+        assert!(!l.batch);
+        assert!(l.own_barriers.is_none());
     }
 }

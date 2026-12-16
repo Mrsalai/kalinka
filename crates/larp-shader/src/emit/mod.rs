@@ -141,14 +141,14 @@ pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enab
 pub use lower::{host_is_rdna2, set_host_rdna2};
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, INLINE_SHIFT_BIT, INLINE_SHIFT_SLOT_MASK, MEMORY_FAULTS, MEMORY_PAGES,
     PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE,
     SAMPLER_SPACE, SHIFT_PACK_SHIFT, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS,
     SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, TABLE_SLOT_MASK,
     USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SRV_SHIFTS,
-    USER_QUAD_MASK, USER_ZERO, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED,
-    VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,
-    view_heap_limit, view_title_limit,
+    USER_QUAD_MASK, USER_ZERO, pack_inline_shift,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
+    heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
@@ -218,6 +218,13 @@ pub(crate) const FAST_FP: u32 = 512;
 /// multiply elsewhere as programs without a check do.
 pub(crate) const CLASS_CONE_MUL: u32 = 16384;
 
+/// Scoped legacy-multiply fast path (`VODKA_SHADER_OPT=1`): in shaders that
+/// contain `v_cmp*_class_f32/f16`, keep exact `0 * anything = 0` only for
+/// `v_mul_legacy_f32` instructions whose result can transitively reach a
+/// float-class check, instead of disabling `FAST_MUL_LEGACY` for the entire
+/// shader. Default off.
+pub(crate) const SCOPED_CLASS_LEGACY_MUL: u32 = 1 << 20;
+
 static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // VGLALALA, vodka-rdna #76. Keep v0.7.0's default pass mask on the
@@ -268,7 +275,8 @@ pub fn shader_opt() -> u32 {
     let passes = PASSES.get_or_init(|| {
         let mask = std::env::var("LARP_SHADER_OPT").ok();
         let fast = std::env::var("LARP_AMD_FAST_FP").ok();
-        ShaderPasses::new(mask.as_deref(), fast.as_deref())
+        let vodka = std::env::var("VODKA_SHADER_OPT").ok();
+        ShaderPasses::new(mask.as_deref(), fast.as_deref(), vodka.as_deref())
     });
     if !host_is_amd() {
         passes.other
@@ -286,9 +294,9 @@ struct ShaderPasses {
 }
 
 impl ShaderPasses {
-    fn new(mask: Option<&str>, fast: Option<&str>) -> Self {
-        let other = shader_passes(mask, fast, false);
-        let radeon = shader_passes(mask, fast, true);
+    fn new(mask: Option<&str>, fast: Option<&str>, vodka: Option<&str>) -> Self {
+        let other = shader_passes_with_vodka(mask, fast, vodka, false);
+        let radeon = shader_passes_with_vodka(mask, fast, vodka, true);
         // Both masks already honor an explicit LARP_SHADER_OPT. Only a
         // recognized AMD override should replace the family default.
         let rx_9000 = if lighting_override(fast).is_some() { radeon } else { other };
@@ -306,7 +314,17 @@ fn lighting_override(value: Option<&str>) -> Option<bool> {
 
 /// Adapted from VGLALALA/vodka-rdna 91aa79c. Fast math can spread NaN/Inf
 /// through indirect lighting on Radeon. A valid explicit mask still wins.
+#[cfg_attr(not(test), allow(dead_code))]
 fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 {
+    shader_passes_with_vodka(value, amd_fast, None, amd)
+}
+
+fn shader_passes_with_vodka(
+    value: Option<&str>,
+    amd_fast: Option<&str>,
+    vodka_opt: Option<&str>,
+    amd: bool,
+) -> u32 {
     let parsed = value
         .map(str::trim)
         .and_then(|v| match v.strip_prefix("0x") {
@@ -319,7 +337,29 @@ fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 
     } else {
         all
     };
-    parsed.map_or(default, |n| n & all)
+    let mut mask = parsed.map_or(default, |n| n & (all | SCOPED_CLASS_LEGACY_MUL));
+    if lighting_override(vodka_opt) == Some(true) && mask & FAST_MUL_LEGACY != 0 {
+        mask |= SCOPED_CLASS_LEGACY_MUL;
+    }
+    mask
+}
+
+#[cfg(test)]
+#[test]
+fn vodka_shader_opt_is_off_by_default_and_gates_scoped_class_legacy_mul() {
+    assert_eq!(shader_passes_with_vodka(None, None, None, false) & SCOPED_CLASS_LEGACY_MUL, 0);
+    assert_eq!(shader_passes_with_vodka(None, None, Some("0"), false) & SCOPED_CLASS_LEGACY_MUL, 0);
+    assert_ne!(shader_passes_with_vodka(None, None, Some("1"), false) & SCOPED_CLASS_LEGACY_MUL, 0);
+    assert_ne!(
+        shader_passes_with_vodka(None, None, Some("true"), false) & SCOPED_CLASS_LEGACY_MUL,
+        0
+    );
+    // Respects explicit LARP_SHADER_OPT=0 and AMD default-off FAST_MUL_LEGACY.
+    assert_eq!(shader_passes_with_vodka(Some("0"), None, Some("1"), false), 0);
+    assert_eq!(
+        shader_passes_with_vodka(None, None, Some("1"), true) & SCOPED_CLASS_LEGACY_MUL,
+        0
+    );
 }
 
 #[cfg(test)]
@@ -378,15 +418,15 @@ fn rx_9000_passes_preserve_the_release_mask_and_honor_explicit_settings() {
     let strict = all & !(FAST_FP | FAST_MUL_LEGACY | CLASS_CONE_MUL);
     for mask in [None, Some(""), Some("bad")] {
         for fast in [None, Some(""), Some("invalid"), Some("1"), Some(" ON ")] {
-            assert_eq!(ShaderPasses::new(mask, fast).rx_9000, all);
+            assert_eq!(ShaderPasses::new(mask, fast, None).rx_9000, all);
         }
         for fast in ["0", "false", " OFF "] {
-            let passes = ShaderPasses::new(mask, Some(fast));
+            let passes = ShaderPasses::new(mask, Some(fast), None);
             assert_eq!((passes.other, passes.radeon, passes.rx_9000), (all, strict, strict));
         }
     }
     for fast in [None, Some("1"), Some("0")] {
-        let passes = ShaderPasses::new(Some("0x100"), fast);
+        let passes = ShaderPasses::new(Some("0x100"), fast, None);
         assert_eq!((passes.other, passes.radeon, passes.rx_9000), (256, 256, 256));
     }
 }
@@ -693,6 +733,15 @@ pub fn link_mesh(
 /// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_quad_mask(|| translate(container))
+}
+
+/// [`translate`] of a vertex or mesh program's container, as a depth-only
+/// variant that drops non-system-value (`kind == 0`) vertex and primitive
+/// parameter exports so dead attribute fetches and ALU are eliminated by DCE
+/// (`lower::with_depth_only`). Programs of other stages translate as by
+/// [`translate`].
+pub fn translate_depth_only(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_depth_only(|| translate(container))
 }
 
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
@@ -1267,6 +1316,16 @@ fn choose_form(
             return local.map(|(shader, _)| shader);
         }
     }
+    // Wave-M2 (`VODKA_L_PAIR_HOT=1`, default off): for exchange-heavy Wave64
+    // compute shaders within the VGPR cap, try the exact `lane_pairs` form
+    // first (eliminates two barriers per cross-half exchange) and fall through
+    // to the normal form on any refusal.
+    if should_try_pair_hot(by_hash::hash(c), native.stage, native.wave64, native.vgprs, host_uses_wave32()) {
+        let paired = lane_pairs(c, native, p);
+        if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
+            return paired.map(|(shader, _)| Form::resolved(shader));
+        }
+    }
     let original = emit_program(c, native, p, st, io, res);
     let original_needs = lower::take_needs();
     // A console wave64 compute program on a host of 32-lane waves that
@@ -1768,6 +1827,243 @@ fn corner_index_mask() -> u32 {
     } else {
         0x3FF
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static NATIVE_BOUNDS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static INLINE_SHIFTS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static PS_ABORT_NO_KILL_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static SMART_LOOP_BOUNDS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static ALIGNED_RAW_LOADS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static WAVE64_FAST_FORMS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static PAIR_HOT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `VODKA_NATIVE_BOUNDS=1` is enabled (default off): on native Windows
+/// D3D12, skip injecting the vkd3d-proton `umin(off, 0x7fff_ffc0)` /
+/// `0x07ff_ffff` buffer-offset clamp in [`shader::Shader::op`]. Included in
+/// [`crate::SWITCHES`].
+#[inline]
+pub fn native_bounds() -> bool {
+    #[cfg(test)]
+    if let Some(v) = NATIVE_BOUNDS_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_NATIVE_BOUNDS").is_some_and(|v| v == "1"))
+}
+
+/// Whether `VODKA_INLINE_SHIFTS=1` is enabled (default off): pack the 2-bit
+/// `(shift >> 2)` raw view shift (`shift ∈ {0, 4, 8, 12}`) into bits 29..30 of
+/// non-heap [`SLOT_TABLES`] (`t252`) words and extract it directly in the
+/// shader instead of loading from [`SLOT_SHIFTS`] (`t253`). Included in
+/// [`crate::SWITCHES`].
+#[inline]
+pub fn inline_shifts() -> bool {
+    #[cfg(test)]
+    if let Some(v) = INLINE_SHIFTS_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_INLINE_SHIFTS").is_some_and(|v| v == "1"))
+}
+
+/// Whether `VODKA_PS_ABORT_NO_KILL=1` is enabled (default off): in pixel
+/// shaders whose console `DB_SHADER_CONTROL` does not enable kill (`KILL_ENABLE
+/// == 0`, no `EXEC_ON_HIER_FAIL`/`EXEC_ON_NOOP`, no `quad_mask`), omit the
+/// synthetic `dx.op.discard(true)` in `Lower::abort_block` so DXIL does not
+/// mark the shader as using discard and hardware Early-Z / Hi-Z stays enabled.
+/// Included in [`crate::SWITCHES`].
+#[inline]
+pub fn ps_abort_no_kill() -> bool {
+    #[cfg(test)]
+    if let Some(v) = PS_ABORT_NO_KILL_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_PS_ABORT_NO_KILL").is_some_and(|v| v == "1"))
+}
+
+/// Whether `VODKA_SMART_LOOP_BOUNDS=1` is enabled (default off): widen
+/// [`counted::Counted::passes`] to recognize provably bounded loops (bit-scan /
+/// bit-clearing `m & (m - 1)`, `m >> k`, `ff1`+clear loops bounded by 32/64
+/// iterations, and masked/clamped uniform upper-bound scalar loops) so
+/// synthetic `LOOP_LIMIT` counter PHIs and abort branches are elided cleanly.
+/// Included in [`crate::SWITCHES`].
+#[inline]
+pub fn smart_loop_bounds() -> bool {
+    #[cfg(test)]
+    if let Some(v) = SMART_LOOP_BOUNDS_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_SMART_LOOP_BOUNDS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+pub(crate) fn with_ps_abort_no_kill<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = PS_ABORT_NO_KILL_OVERRIDE.with(|c| c.replace(Some(on)));
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PS_ABORT_NO_KILL_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_smart_loop_bounds<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = SMART_LOOP_BOUNDS_OVERRIDE.with(|c| c.replace(Some(on)));
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SMART_LOOP_BOUNDS_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_native_bounds<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = NATIVE_BOUNDS_OVERRIDE.with(|c| c.replace(Some(on)));
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            NATIVE_BOUNDS_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_inline_shifts<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = INLINE_SHIFTS_OVERRIDE.with(|c| c.replace(Some(on)));
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            INLINE_SHIFTS_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Whether `VODKA_ALIGNED_RAW_LOADS=1` is enabled (default off): upgrade
+/// `rawBufferLoad`/`rawBufferStore` alignment from `4` to provably safe `8` or
+/// `16` bytes when the byte offset is provably 8- or 16-byte aligned. Included
+/// in [`crate::SWITCHES`].
+#[inline]
+pub fn aligned_raw_loads() -> bool {
+    #[cfg(test)]
+    if let Some(v) = ALIGNED_RAW_LOADS_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_ALIGNED_RAW_LOADS").is_some_and(|v| v == "1"))
+}
+
+/// Whether `VODKA_WAVE64_FAST_FORMS=1` is enabled (default off): enable
+/// TGSM-only `dedup_barriers` across non-LDS reads and elide the 1-dword LDS +
+/// prologue `BAR.SYNC` `wave_base` on native Windows NVIDIA. Included in
+/// [`crate::SWITCHES`].
+#[inline]
+pub fn wave64_fast_forms() -> bool {
+    #[cfg(test)]
+    if let Some(v) = WAVE64_FAST_FORMS_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_WAVE64_FAST_FORMS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+pub(crate) fn with_aligned_raw_loads<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = ALIGNED_RAW_LOADS_OVERRIDE.with(|c| c.replace(Some(on)));
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ALIGNED_RAW_LOADS_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_wave64_fast_forms<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = WAVE64_FAST_FORMS_OVERRIDE.with(|c| c.replace(Some(on)));
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            WAVE64_FAST_FORMS_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Maximum native VGPR count eligible for `VODKA_L_PAIR_HOT=1`. Lane-pair
+/// lowering doubles per-thread VGPRs, so capping at 110 stays safely below the
+/// 255-VGPR hardware spill cliff.
+pub(crate) const PAIR_HOT_MAX_VGPRS: u16 = 110;
+
+/// Hot cross-half Wave64 compute shader hashes (Wave-L L4) that benefit from
+/// trying exact [`lane_pairs`] first when `VODKA_L_PAIR_HOT=1`.
+pub(crate) const PAIR_HOT_HASHES: &[u64] = &[
+    0xa53a7977fe762268, // 145 cross-half exchanges (graphics queue)
+    0x0a5ecfee6b79e13b, // 34 cross-half exchanges
+    0x17af15c4015cb4b6, // 140 cross-half exchanges (compute queue)
+    0x55679a0547649d0b, // 160 cross-half exchanges
+    0xcf7a9d328289d2a8, // 194 cross-half exchanges
+];
+
+#[inline]
+fn parse_pair_hot(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
+/// Whether `VODKA_L_PAIR_HOT=1` is enabled (default off): try exact
+/// [`lane_pairs`] first for hot cross-half Wave64 compute shaders within
+/// [`PAIR_HOT_MAX_VGPRS`] on Wave32 hosts, eliminating two barriers per
+/// cross-half exchange. Included in [`crate::SWITCHES`].
+#[inline]
+pub fn pair_hot() -> bool {
+    #[cfg(test)]
+    if let Some(v) = PAIR_HOT_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_pair_hot(std::env::var_os("VODKA_L_PAIR_HOT").as_deref()))
+}
+
+#[cfg(test)]
+pub(crate) fn with_pair_hot<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = PAIR_HOT_OVERRIDE.with(|c| c.replace(Some(on)));
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PAIR_HOT_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Returns `true` when `VODKA_L_PAIR_HOT=1` should try [`lane_pairs`] ahead of
+/// the default Wave64-on-Wave32 exchange form.
+#[inline]
+fn should_try_pair_hot(hash: u64, stage: HwStage, wave64: bool, vgprs: u16, wave32_host: bool) -> bool {
+    pair_hot()
+        && stage == HwStage::Cs
+        && wave64
+        && wave32_host
+        && vgprs <= PAIR_HOT_MAX_VGPRS
+        && PAIR_HOT_HASHES.contains(&hash)
 }
 
 /// A console wave64 compute program for a host of 32-lane waves, exact and without a group
@@ -2373,5 +2669,104 @@ mod paired_retry_tests {
         }));
         let result = paired_or_refused(Ok(host_shader()), paired, 0x1234, false);
         assert!(matches!(result, Ok(shader) if shader.stage == HwStage::Cs));
+    }
+
+    #[test]
+    fn pack_inline_shift_round_trips_all_valid_shifts_and_ignores_structure() {
+        assert!(crate::SWITCHES.contains(&"VODKA_INLINE_SHIFTS"));
+        assert!(crate::SWITCHES.contains(&"VODKA_NATIVE_BOUNDS"));
+        assert!(!inline_shifts(), "VODKA_INLINE_SHIFTS must default off");
+        assert!(!native_bounds(), "VODKA_NATIVE_BOUNDS must default off");
+        with_inline_shifts(true, || assert!(inline_shifts()));
+        for slot in [0u32, 1, 42, 999_999, INLINE_SHIFT_SLOT_MASK] {
+            for shift in [0u32, 4, 8, 12] {
+                let word = pack_inline_shift(slot, shift);
+                assert_eq!(word & BYTES_IN_HEAP, 0, "must never set BYTES_IN_HEAP");
+                assert_eq!(word & INLINE_SHIFT_SLOT_MASK, slot);
+                assert_eq!((word >> (INLINE_SHIFT_BIT - 2)) & 12, shift);
+                if shift == 0 {
+                    assert_eq!(word, slot, "zero shift must be bit-identical");
+                }
+            }
+            let rt_word = pack_inline_shift(slot, SHIFT_STRUCTURE);
+            assert_eq!(rt_word, slot, "SHIFT_STRUCTURE must leave bits 29..30 zero");
+        }
+    }
+
+    #[test]
+    fn native_bounds_toggles_raw_buffer_load_offset_clamp() {
+        let has_clamp = |on: bool| {
+            with_native_bounds(on, || {
+                let mut s = shader::Shader::new(false);
+                let b = s.entry;
+                let h = s.root_srv_handle(SLOT_TABLES);
+                let off = s.m.i32(64);
+                let iu = s.m.undef(s.t.i32);
+                let mask = s.m.i8(1);
+                let align = s.m.i32(4);
+                let ret = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
+                let _ = s.op(b, "rawBufferLoad.i32", bitcode::Attr::ReadOnly, ret, 139, &[h, off, iu, mask, align]);
+                let last = s.m.i32(0x7fff_ffc0);
+                s.m.existing_dx_op("binary.i32", s.t.i32, s.t.i32, &[off, last]).is_some()
+            })
+        };
+        assert!(has_clamp(false), "default off must emit umin offset clamp");
+        assert!(!has_clamp(true), "VODKA_NATIVE_BOUNDS=1 must omit umin offset clamp");
+    }
+
+    #[test]
+    fn inline_shift_slot_mask_recovers_stride_index_before_umin_clamp() {
+        let last = shader::SLOT_STRIDES_COUNT - 1;
+        for slot in [0u32, 1, 42, 1024, last] {
+            for shift in [4u32, 8, 12] {
+                let packed = pack_inline_shift(slot, shift);
+                // Without masking, packed >= (1 << 29) > last so umin would wrongly clamp to `last`.
+                assert_eq!(packed.min(last), last);
+                // With INLINE_SHIFT_SLOT_MASK before umin, the exact slot is preserved.
+                assert_eq!((packed & INLINE_SHIFT_SLOT_MASK).min(last), slot);
+            }
+        }
+    }
+
+    #[test]
+    fn pair_hot_env_parsing_and_cache_key_isolation() {
+        use std::ffi::OsStr;
+        assert!(crate::SWITCHES.contains(&"VODKA_L_PAIR_HOT"));
+        assert!(!pair_hot(), "VODKA_L_PAIR_HOT must default off");
+        assert!(!parse_pair_hot(None));
+        assert!(!parse_pair_hot(Some(OsStr::new(""))));
+        assert!(!parse_pair_hot(Some(OsStr::new("0"))));
+        assert!(!parse_pair_hot(Some(OsStr::new("true"))));
+        assert!(parse_pair_hot(Some(OsStr::new("1"))));
+        with_pair_hot(true, || assert!(pair_hot()));
+        assert!(!pair_hot(), "with_pair_hot must restore previous override");
+    }
+
+    #[test]
+    fn pair_hot_selection_and_vgpr_cap_gating() {
+        let hot = PAIR_HOT_HASHES[0]; // 0xa53a7977fe762268
+        let cold = 0x1111_2222_3333_4444u64;
+
+        // Default off: never triggers even for hot hash within VGPR cap.
+        with_pair_hot(false, || {
+            assert!(!should_try_pair_hot(hot, HwStage::Cs, true, 64, true));
+        });
+
+        with_pair_hot(true, || {
+            // Every listed hot hash within VGPR cap on Wave64 CS + Wave32 host triggers.
+            for &h in PAIR_HOT_HASHES {
+                assert!(should_try_pair_hot(h, HwStage::Cs, true, PAIR_HOT_MAX_VGPRS, true), "{h:016x}");
+                assert!(should_try_pair_hot(h, HwStage::Cs, true, 0, true), "{h:016x}");
+            }
+            // VGPR cap boundary: > 110 must be rejected to avoid register spills.
+            assert!(!should_try_pair_hot(hot, HwStage::Cs, true, PAIR_HOT_MAX_VGPRS + 1, true));
+            assert!(!should_try_pair_hot(hot, HwStage::Cs, true, 128, true));
+            // Unlisted hash must not trigger.
+            assert!(!should_try_pair_hot(cold, HwStage::Cs, true, 64, true));
+            // Non-CS stage, Wave32 console program, or Wave64 host must not trigger.
+            assert!(!should_try_pair_hot(hot, HwStage::Ps, true, 64, true));
+            assert!(!should_try_pair_hot(hot, HwStage::Cs, false, 64, true));
+            assert!(!should_try_pair_hot(hot, HwStage::Cs, true, 64, false));
+        });
     }
 }

@@ -38,6 +38,11 @@ struct Queue {
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     held: std::sync::Mutex<VecDeque<Held>>,
+    /// Per-queue ordering lock held across prefix+tail submission when
+    /// `VODKA_THIN_STREAM_SUBMIT=1` streams a finished prefix early, and
+    /// also taken by `signal` and `wait` so no concurrent queue call can
+    /// interleave between the two pieces. Always acquired before `held`.
+    stream_lock: std::sync::Mutex<()>,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
@@ -234,14 +239,24 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// lists. [`release_held`] runs the queue's line as far as the values are
 /// there, now and whenever a submission has run.
 fn submit_cut(this: This, lists: &[This]) {
+    submit_cut_inner(this, lists, true);
+}
+
+fn submit_cut_inner(this: This, lists: &[This], notify_dlssfg: bool) {
     let Some(host) = crate::host::host() else {
         return;
     };
     // `LARP_SUBMIT_AHEAD`: detach host lists on the title thread and prepare/submit on the layer thread.
-    if crate::submitahead::on() {
+    // `VODKA_SUBMIT_PIPE`: the same hand-off per piece, but only once the lists are translated
+    // (the streaming caller waits for them) and with the frame-generation note left to the
+    // caller (`notify_dlssfg`), which makes it once per call, in the call's original order.
+    // Every piece of a call takes this branch, so none overtakes a piece already queued.
+    if crate::submitahead::on() || crate::submitahead::pipe_on() {
         let began = std::time::Instant::now();
         let ahead = Ahead::take(this, lists);
-        crate::dlssfg::submitted(lists);
+        if notify_dlssfg {
+            crate::dlssfg::submitted(lists);
+        }
         crate::submitahead::push_lists(ahead, began);
         return;
     }
@@ -296,7 +311,9 @@ fn submit_cut(this: This, lists: &[This]) {
     // An upscaler dispatch among them is the one the next present's frame
     // generation goes by, whether its list runs now or is held at a wait:
     // the present runs what the queues still hold before it shows anything.
-    crate::dlssfg::submitted(lists);
+    if notify_dlssfg {
+        crate::dlssfg::submitted(lists);
+    }
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -718,6 +735,7 @@ pub(crate) extern "system" fn create(
         kind: desc.kind,
         desc,
         held: Default::default(),
+        stream_lock: Default::default(),
     });
     object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
 }
@@ -795,9 +813,157 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
+    let _stream = (!this.is_null()).then(|| lock(&queue(this).stream_lock));
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // `VODKA_THIN_STREAM_SUBMIT=1` / `VODKA_THIN_STREAM_V2=1`: on a graphics
+        // queue with `late` on and `LARP_SUBMIT_AHEAD` off, submit contiguous
+        // already-translated prefixes immediately while remaining lists finish
+        // translating on workers.
+        let stream_v2 = crate::list::thin_stream_submit_v2();
+        // An outstanding pipe call is a conservative proxy for existing lead.
+        // V2 already owns its multi-prefix drain and uses different hazard rules.
+        let prefix_sched = !stream_v2
+            && crate::list::thin_prefix_sched()
+            && crate::submitahead::pipe_on()
+            && !crate::submitahead::busy();
+        if crate::list::thin_on()
+            && (crate::list::thin_stream_submit() || stream_v2 || prefix_sched)
+            && !this.is_null()
+            && !crate::submitahead::on()
+            && crate::host::late()
+            && crate::queues::for_kind(queue(this).kind) == 0
+            && lists.len() >= 2
+        {
+            let mut batch = crate::list::thin_submit_begin(lists, prefix_sched);
+            if stream_v2 {
+                let mut streamed_all: Vec<This> = Vec::new();
+                let mut streamed_pieces = 0usize;
+                // Stream at most two prefixes (at most three pieces total including tail).
+                while streamed_pieces < 2 {
+                    let Some(end) = batch.wait_next_prefix_for_stream_v2() else {
+                        break;
+                    };
+                    if !lock(&queue(this).held).is_empty() {
+                        break;
+                    }
+                    let prefix = batch.take_prefix(end);
+                    if crate::host::sendprep::prefix_safe_for_stream(&prefix) {
+                        larp_tracy::title_thread_name("title: submits");
+                        let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+                        #[cfg(feature = "diagnostics")]
+                        crate::passes::submitted(
+                            this as usize,
+                            queue(this).kind,
+                            prefix.iter().flat_map(|&l| crate::list::host_parts(l)),
+                        );
+                        submit_cut_inner(this, &prefix, false);
+                        streamed_all.extend_from_slice(&prefix);
+                        streamed_pieces += 1;
+                    } else {
+                        // Prefix failed readback/wait/sync check: finish tail and submit
+                        // the remaining batch together in original order.
+                        let tail = batch.finish();
+                        let mut rest = prefix;
+                        rest.extend_from_slice(&tail);
+                        larp_tracy::title_thread_name("title: submits");
+                        let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+                        #[cfg(feature = "diagnostics")]
+                        crate::passes::submitted(
+                            this as usize,
+                            queue(this).kind,
+                            rest.iter().flat_map(|&l| crate::list::host_parts(l)),
+                        );
+                        if streamed_pieces == 0 {
+                            submit_cut(this, &rest);
+                        } else {
+                            if !rest.is_empty() {
+                                submit_cut_inner(this, &rest, false);
+                            }
+                            streamed_all.extend_from_slice(&rest);
+                            crate::dlssfg::submitted(&streamed_all);
+                        }
+                        return;
+                    }
+                }
+                let tail = batch.finish();
+                larp_tracy::title_thread_name("title: submits");
+                let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+                #[cfg(feature = "diagnostics")]
+                crate::passes::submitted(
+                    this as usize,
+                    queue(this).kind,
+                    tail.iter().flat_map(|&l| crate::list::host_parts(l)),
+                );
+                if streamed_pieces > 0 {
+                    if !tail.is_empty() {
+                        submit_cut_inner(this, &tail, false);
+                    }
+                    streamed_all.extend_from_slice(&tail);
+                    crate::dlssfg::submitted(&streamed_all);
+                } else {
+                    submit_cut(this, &tail);
+                }
+                return;
+            }
+            if let Some(k) = batch.ready_prefix_for_stream(prefix_sched)
+                && lock(&queue(this).held).is_empty()
+            {
+                let prefix = batch.take_prefix(k);
+                if crate::host::sendprep::prefix_safe_for_stream(&prefix) {
+                    larp_tracy::title_thread_name("title: submits");
+                    let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+                    #[cfg(feature = "diagnostics")]
+                    crate::passes::submitted(
+                        this as usize,
+                        queue(this).kind,
+                        prefix.iter().flat_map(|&l| crate::list::host_parts(l)),
+                    );
+                    submit_cut_inner(this, &prefix, false);
+                    let tail = batch.finish();
+                    #[cfg(feature = "diagnostics")]
+                    crate::passes::submitted(
+                        this as usize,
+                        queue(this).kind,
+                        tail.iter().flat_map(|&l| crate::list::host_parts(l)),
+                    );
+                    if !tail.is_empty() {
+                        submit_cut_inner(this, &tail, false);
+                    }
+                    let mut all = prefix;
+                    all.extend_from_slice(&tail);
+                    crate::dlssfg::submitted(&all);
+                    return;
+                }
+                // Prefix failed readback/wait/sync check: finish tail and submit
+                // the full batch together in original order.
+                let tail = batch.finish();
+                let mut all = prefix;
+                all.extend_from_slice(&tail);
+                larp_tracy::title_thread_name("title: submits");
+                let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+                #[cfg(feature = "diagnostics")]
+                crate::passes::submitted(
+                    this as usize,
+                    queue(this).kind,
+                    all.iter().flat_map(|&l| crate::list::host_parts(l)),
+                );
+                submit_cut(this, &all);
+                return;
+            }
+            let made = batch.finish();
+            larp_tracy::title_thread_name("title: submits");
+            let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+            #[cfg(feature = "diagnostics")]
+            crate::passes::submitted(
+                this as usize,
+                queue(this).kind,
+                made.iter().flat_map(|&l| crate::list::host_parts(l)),
+            );
+            submit_cut(this, &made);
+            return;
+        }
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on() {
@@ -897,6 +1063,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    let _stream = (!this.is_null()).then(|| lock(&queue(this).stream_lock));
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
@@ -934,6 +1101,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    let _stream = (!this.is_null()).then(|| lock(&queue(this).stream_lock));
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
     if !this.is_null() && crate::submitahead::busy() {
@@ -1103,7 +1271,7 @@ pub(crate) fn presented() -> u64 {
 /// placement its parameters give; the sources expected in the common
 /// state.
 extern "system" fn present(
-    _: This,
+    this: This,
     planes: u32,
     plane_parameters: *const Plane,
     _parameters: *const u8,
@@ -1111,7 +1279,9 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    let _stream = (!this.is_null()).then(|| lock(&queue(this).stream_lock));
     crate::submitahead::drain(crate::submitahead::Drain::Present);
+    crate::submitahead::present_frame();
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]

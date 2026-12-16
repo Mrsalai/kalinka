@@ -365,6 +365,14 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, Variant::Quad, translate)
 }
 
+/// The depth-only variant of a vertex or mesh program's translation
+/// (`larp_shader::emit::translate_depth_only`), from the cache when there
+/// is one: an entry of its own, beside the program's color-pass translation.
+pub(crate) fn host_shader_depth_only(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_depth_only(c).map_err(|e| e.to_string());
+    translation(container, Variant::DepthOnly, translate)
+}
+
 /// Retain the per-pixel coverage test even when promotions were the
 /// reason the masked graphics pipeline exceeded the device root limit.
 /// Never share cache entries with the normal or promoted mask variants.
@@ -380,6 +388,7 @@ pub(crate) fn host_shader_quad_unpromoted(container: &[u8]) -> Result<HostShader
 enum Variant {
     Base,
     Quad,
+    DepthOnly,
     BaseUnpromoted,
     QuadUnpromoted,
 }
@@ -388,6 +397,7 @@ fn variant_id(variant: Variant) -> &'static str {
     match variant {
         Variant::Base => "shader.dxil",
         Variant::Quad => "shader-quad-mask.dxil",
+        Variant::DepthOnly => "shader-depth-only.dxil",
         Variant::BaseUnpromoted => "shader-replace-base.dxil",
         Variant::QuadUnpromoted => "shader-quad-mask-lean.dxil",
     }
@@ -997,6 +1007,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hot_profiles_switch_is_in_shader_build_key() {
+        assert!(larp_shader::SWITCHES.contains(&"VODKA_HOT_PROFILES_V75"));
+        assert!(!larp_shader::SWITCHES.contains(&"VODKA_RT_OPAQUE_FAST"));
+    }
+
+    #[test]
     fn preparation_and_live_translation_choose_the_same_binding_abi() {
         for actual in ["vertex", "pixel", "compute", "mesh"] {
             for replacement in [None, Some(actual), Some("compute")] {
@@ -1351,6 +1367,18 @@ mod tests {
             strips_of(false, false, false, false),
             Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
         );
+    }
+
+    #[test]
+    fn depth_only_variant_has_distinct_cache_key() {
+        let normal = cache_key(variant_id(Variant::Base), &[1; 32], true, false, &[2; 32], b"vs-container");
+        let quad =
+            cache_key(variant_id(Variant::Quad), &[1; 32], true, false, &[2; 32], b"vs-container");
+        let depth_only =
+            cache_key(variant_id(Variant::DepthOnly), &[1; 32], true, false, &[2; 32], b"vs-container");
+        assert_ne!(depth_only, normal);
+        assert_ne!(depth_only, quad);
+        assert_ne!(normal, quad);
     }
 
     #[test]

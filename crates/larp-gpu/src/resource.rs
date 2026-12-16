@@ -2048,7 +2048,9 @@ impl HostTexture {
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface as _;
         crate::host::invalidate_target_views();
+        crate::host::invalidate_depth_twin_on_drop(self.texture.as_raw() as usize);
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if !self.casts.is_empty() {
@@ -3383,7 +3385,10 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
         // A buffer at a piece's address (`crate::pieces`): its system copy.
         let data = resource(this).data();
         let data = if resource(this).desc.dimension == BUFFER && crate::pieces::holds(data as u64, 1) {
-            crate::pieces::readable(data as u64, resource(this).desc.width, crate::pieces::Reader::Map) as *mut u8
+            let Some(mapped) = crate::pieces::readable(data as u64, resource(this).desc.width, crate::pieces::Reader::Map) else {
+                return E_INVALIDARG;
+            };
+            mapped as *mut u8
         } else {
             data
         };

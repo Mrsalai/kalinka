@@ -61,6 +61,193 @@ use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
 
+/// The title's built-in context-track slot capacity (render thread + 5 workers × 2 = 11 <= 12).
+const BUILT_CONTEXT_SLOTS: usize = 12;
+
+/// Number of context-track slots required for `threads` recording workers.
+/// With title async compute enabled, each worker needs both a graphics and an
+/// async-compute context (`1 + 2 * threads`); without it, `1 + threads`.
+fn contexts_needed(threads: usize, async_compute: bool) -> usize {
+    if async_compute {
+        1 + threads.saturating_mul(2)
+    } else {
+        1 + threads
+    }
+}
+
+/// Whether title async compute can safely remain enabled for `threads` workers.
+fn can_keep_async_compute(threads: usize, has_relocation_table: bool) -> bool {
+    contexts_needed(threads, true) <= BUILT_CONTEXT_SLOTS || has_relocation_table
+}
+
+fn parse_env_flag(val: Option<&str>) -> bool {
+    val.map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+fn env_flag(name: &str) -> bool {
+    parse_env_flag(std::env::var(name).ok().as_deref())
+}
+
+/// Default-off `VODKA_ASYNC_8W=1`: request keeping title async compute enabled
+/// alongside >5 recording threads when the 12-slot context-track table can be
+/// safely relocated.
+fn async_8w_enabled() -> bool {
+    env_flag("VODKA_ASYNC_8W")
+}
+
+/// Recording thread count supported by `VODKA_ASYNC_6W=1`: 6 graphics workers
+/// with 5 async-compute contexts (`1 render + 6 graphics + 5 async = 12`).
+const ASYNC_6W_THREADS: usize = BUILT + 1;
+
+/// Number of workers that receive an async-compute context under `VODKA_ASYNC_6W=1`.
+const ASYNC_6W_ASYNC_WORKERS: usize = BUILT;
+
+/// Context-track slots needed under `VODKA_ASYNC_6W=1` (1 render + `threads`
+/// graphics + up to 5 async contexts).
+fn contexts_needed_async_6w(threads: usize) -> usize {
+    1 + threads + threads.min(ASYNC_6W_ASYNC_WORKERS)
+}
+
+/// Whether `VODKA_ASYNC_6W=1` fits in the built-in 12 context-track slots
+/// without relocating any title table.
+fn can_keep_async_compute_6w(threads: usize) -> bool {
+    threads == ASYNC_6W_THREADS && contexts_needed_async_6w(threads) <= BUILT_CONTEXT_SLOTS
+}
+
+/// Default-off `VODKA_ASYNC_6W=1`: keep all 6 recording workers AND title async
+/// compute enabled by giving worker 6 (index 5) no async context, fitting in
+/// `1 + 6 + 5 = 12` built-in context slots with zero table relocation.
+fn async_6w_enabled() -> bool {
+    env_flag("VODKA_ASYNC_6W")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AsyncComputeMode {
+    /// Disable title async compute (`g_rdev_async_compute_enabled_q = 0`).
+    Off,
+    /// Keep async compute on for all workers (`VODKA_ASYNC_8W=1` with table relocation).
+    Full,
+    /// Keep async compute on for the first five workers, none for worker 6 (`VODKA_ASYNC_6W=1`).
+    SixWorkerFiveAsync,
+}
+
+static ASYNC_6W_ACTIVE: AtomicBool = AtomicBool::new(false);
+static ASYNC_6W_TLS_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
+static TITLE_INDEX_AT: AtomicUsize = AtomicUsize::new(0);
+static TITLE_ADDED_FIRST: AtomicU8 = AtomicU8::new(0);
+
+/// Returns true if the current thread is worker 6 (index 5, no async context)
+/// under `VODKA_ASYNC_6W=1`.
+fn current_worker_is_no_async() -> bool {
+    if !ASYNC_6W_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    let tls_idx = ASYNC_6W_TLS_INDEX.load(Ordering::Relaxed);
+    let index_at = TITLE_INDEX_AT.load(Ordering::Relaxed);
+    let added_first = TITLE_ADDED_FIRST.load(Ordering::Relaxed);
+    if tls_idx == u32::MAX || index_at == 0 || added_first == 0 {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let tls_array: *const *const u8;
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) tls_array, options(nostack, readonly, preserves_flags));
+        if tls_array.is_null() {
+            return false;
+        }
+        let tls_block = *tls_array.add(tls_idx as usize);
+        if tls_block.is_null() {
+            return false;
+        }
+        let idx_byte = *tls_block.add(index_at);
+        idx_byte >= added_first
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Returns true when a render phase is on the graphics-only allowlist that
+/// worker 6 (no async context) is eligible to execute under `VODKA_ASYNC_6W=1`.
+///
+/// Covers the heavy shadow, G-buffer, lighting, and post-FX phases; excludes
+/// RT BVH (`0x0093_cd10`, `pid=78`) and any unproven phase.
+fn is_graphics_only_phase(fn_rva: usize, pid: u32) -> bool {
+    matches!(
+        (fn_rva, pid),
+        (0x015b_4aa0, 1) // lighting
+            | (0x0125_8ad0, 11) // scene/water/SSR
+            | (0x0111_c540, 23..=25) // G-buffer / shadows
+            | (0x0065_7280, 21) // paraboloid shadows
+            | (0x004a_db60, 15) // postfx
+    )
+}
+
+/// The title uses NULL entries to end a worker's wave. They carry a
+/// queue credit, just like phases, and must still be consumed.
+enum Worker6Head {
+    Empty,
+    WaveEnd,
+    Phase { routine: usize, id: u32 },
+}
+
+fn worker6_lock_eligible<R>(
+    mut lock_and_read: impl FnMut() -> (R, Worker6Head),
+    mut yield_credit: impl FnMut(),
+) -> R {
+    loop {
+        let (locked, head) = lock_and_read();
+        match head {
+            Worker6Head::WaveEnd => return locked,
+            Worker6Head::Phase { routine, id } if is_graphics_only_phase(routine, id) => return locked,
+            _ => yield_credit(),
+        }
+    }
+}
+
+/// The title queue's semaphore packs its credit count into the high word.
+/// Mirror the worker acquire and producer release paths, including the
+/// title helpers for the contended states of the packed word.
+unsafe fn worker6_queue_credit(base: usize, acquire: bool) {
+    const CREDIT: i64 = 1 << 32;
+    let counter = unsafe { &*((base + 0x9C3_BE58) as *const std::sync::atomic::AtomicI64) };
+    let slow: extern "system" fn(usize, u32, *mut i64) -> u8 =
+        unsafe { std::mem::transmute(base + if acquire { 0x6180 } else { 0x62D0 }) };
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        if (acquire && current < CREDIT) || (!acquire && current < 0) {
+            if slow(counter.as_ptr() as usize, 1, &mut current) != 0 {
+                return;
+            }
+        } else {
+            let next = if acquire { current - CREDIT } else { current + CREDIT };
+            match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+/// Default-off `VODKA_SUBRENDER_SMART_THREADS=1`: choose recording thread count
+/// from logical CPU count when `LARP_SUBRENDER_WORKERS` is unset, avoiding
+/// oversubscription on 6C/12T and smaller CPUs.
+fn smart_threads_enabled() -> bool {
+    env_flag("VODKA_SUBRENDER_SMART_THREADS")
+}
+
+/// Recommended recording worker count for a given logical CPU count.
+fn smart_worker_count(logical_cpus: usize, most: usize) -> usize {
+    let target = match logical_cpus {
+        0..=8 => BUILT,
+        9..=12 => 6,
+        _ => 8,
+    };
+    target.clamp(BUILT, most)
+}
+
 struct Live {
     table: &'static Subrender,
     base: usize,
@@ -284,6 +471,121 @@ mod tests {
         // SAFETY: the same view was refreshed by shadow_view.
         assert_eq!(unsafe { (view as *const [u8; 32]).read() }, replacement);
         assert_ne!(shadow_view(row, (BUILT + 1) * 16, 0), view);
+    }
+
+    #[test]
+    fn context_slot_math_and_async_8w_safety_gate() {
+        assert_eq!(contexts_needed(5, true), 11);
+        assert_eq!(contexts_needed(6, true), 13);
+        assert_eq!(contexts_needed(8, true), 17);
+        assert_eq!(contexts_needed(8, false), 9);
+
+        assert!(can_keep_async_compute(5, false));
+        assert!(!can_keep_async_compute(6, false));
+        assert!(!can_keep_async_compute(8, false));
+        assert!(can_keep_async_compute(8, true));
+    }
+
+    #[test]
+    fn async_6w_env_parsing_and_twelve_slot_budget() {
+        assert!(!parse_env_flag(None));
+        assert!(!parse_env_flag(Some("")));
+        assert!(!parse_env_flag(Some("0")));
+        assert!(!parse_env_flag(Some("false")));
+        assert!(parse_env_flag(Some("1")));
+        assert!(parse_env_flag(Some("true")));
+        assert!(parse_env_flag(Some("YES")));
+        assert!(parse_env_flag(Some(" on ")));
+
+        // 1 render + 6 graphics + 5 async = 12 built-in context slots.
+        assert_eq!(contexts_needed_async_6w(5), 11);
+        assert_eq!(contexts_needed_async_6w(6), BUILT_CONTEXT_SLOTS);
+        assert_eq!(contexts_needed_async_6w(6), 12);
+        assert_eq!(contexts_needed_async_6w(7), 13);
+        assert_eq!(contexts_needed_async_6w(8), 14);
+
+        assert!(!can_keep_async_compute_6w(5));
+        assert!(can_keep_async_compute_6w(6));
+        assert!(!can_keep_async_compute_6w(7));
+        assert!(!can_keep_async_compute_6w(8));
+    }
+
+    #[test]
+    fn worker_async_flag_stub_encodes_exact_flag_address_and_preserves_rax() {
+        let base = 0x1_4000_0000usize;
+        let site = larp_game::subrender::Site {
+            rva: 0x43C_390A,
+            old: &[0x8A, 0x0D, 0x49, 0x00, 0x58, 0x06],
+        };
+        let stub = worker_async_flag_stub(base, &site);
+        assert_eq!(stub.len(), 22);
+        assert_eq!(stub[0], 0x50); // push rax
+        assert_eq!(&stub[1..3], &[0x30, 0xC9]); // xor cl, cl
+        assert_eq!(&stub[3..6], &[0x83, 0xFF, 0x05]); // cmp edi, 5
+        assert_eq!(&stub[6..8], &[0x73, 0x0C]); // jae +12
+        assert_eq!(&stub[8..10], &[0x48, 0xB8]); // movabs rax, flag_addr
+        let encoded_addr = u64::from_le_bytes(stub[10..18].try_into().unwrap());
+        assert_eq!(encoded_addr, (base + 0x0A94_3959) as u64);
+        assert_eq!(&stub[18..20], &[0x8A, 0x08]); // mov cl, [rax]
+        assert_eq!(stub[20], 0x58); // pop rax
+        assert_eq!(stub[21], 0xC3); // ret
+    }
+
+    #[test]
+    fn worker6_phase_eligibility() {
+        // Graphics-only phases are eligible; RT BVH (0x0093_cd10) and unknown phases are not.
+        assert!(is_graphics_only_phase(0x015b_4aa0, 1));
+        assert!(is_graphics_only_phase(0x0125_8ad0, 11));
+        assert!(is_graphics_only_phase(0x0111_c540, 25));
+        assert!(is_graphics_only_phase(0x0065_7280, 21));
+        assert!(is_graphics_only_phase(0x004a_db60, 15));
+        assert!(!is_graphics_only_phase(0x0093_cd10, 78));
+        assert!(!is_graphics_only_phase(0x00f0_8d20, 76));
+        assert!(!is_graphics_only_phase(0x0111_c540, 76));
+    }
+
+    #[test]
+    fn worker6_retries_ineligible_heads_without_lpt() {
+        use std::cell::Cell;
+
+        let next = Cell::new(0);
+        let handbacks = Cell::new(0);
+        let result = worker6_lock_eligible(
+            || {
+                let index = next.get();
+                assert_eq!(index, handbacks.get());
+                next.set(index + 1);
+                let head = match index {
+                    0 => Worker6Head::Phase { routine: 0x0093_cd10, id: 78 },
+                    1 => Worker6Head::Phase { routine: 0x00f0_8d20, id: 76 },
+                    2 => Worker6Head::Empty,
+                    3 => Worker6Head::Phase { routine: 0x0111_c540, id: 25 },
+                    _ => panic!("eligible head was skipped"),
+                };
+                (index, head)
+            },
+            || handbacks.set(handbacks.get() + 1),
+        );
+        assert_eq!(result, 3);
+        assert_eq!(handbacks.get(), 3);
+    }
+
+    #[test]
+    fn worker6_can_finish_its_wave_without_lpt() {
+        assert_eq!(
+            worker6_lock_eligible(|| (7, Worker6Head::WaveEnd), || panic!("yielded the wave sentinel")),
+            7
+        );
+    }
+
+    #[test]
+    fn smart_worker_count_avoids_oversubscription() {
+        assert_eq!(smart_worker_count(4, 8), 5);
+        assert_eq!(smart_worker_count(8, 8), 5);
+        assert_eq!(smart_worker_count(12, 8), 6);
+        assert_eq!(smart_worker_count(16, 8), 8);
+        assert_eq!(smart_worker_count(24, 8), 8);
+        assert_eq!(smart_worker_count(16, 6), 6);
     }
 
     #[test]
@@ -2487,13 +2789,50 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: `base + 0x4e9b640` is the queue mutex lock function.
     let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x4E9_B640) };
-    let res = lock_fn(mutex);
+    let graphics_only = current_worker_is_no_async();
+    let res = if graphics_only {
+        let unlock: extern "system" fn(usize) = unsafe { std::mem::transmute(base + 0x4E9_B630) };
+        worker6_lock_eligible(
+            || {
+                let res = lock_fn(mutex);
+                // SAFETY: the title mutex protects the ring and task pointers.
+                let head = unsafe {
+                    if ((base + 0x9C3_BE50) as *const u32).read_volatile() == 0 {
+                        Worker6Head::Empty
+                    } else {
+                        let read = ((base + 0x9C3_BE4C) as *const u32).read_volatile() as usize;
+                        let task = ((base + 0x9C3_BA30) as *const usize).add((read + 1) & 127).read();
+                        if task == 0 {
+                            Worker6Head::WaveEnd
+                        } else {
+                            let phase = (task as *const usize).read();
+                            Worker6Head::Phase {
+                                routine: ((phase + 8) as *const usize).read().wrapping_sub(base),
+                                id: ((phase + 0x1C) as *const u32).read(),
+                            }
+                        }
+                    }
+                };
+                (res, head)
+            },
+            || {
+                unlock(mutex);
+                // Return the title credit before backing off so another worker
+                // can drain the head. Reacquire before retrying under the mutex.
+                unsafe { worker6_queue_credit(base, false) };
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                unsafe { worker6_queue_credit(base, true) };
+            },
+        )
+    } else {
+        lock_fn(mutex)
+    };
 
-    if base == 0 || lpt_mode() == LptMode::Off || !CREDIT_HOOKS_READY.load(Ordering::Relaxed) {
+    if lpt_mode() == LptMode::Off || !CREDIT_HOOKS_READY.load(Ordering::Relaxed) {
         return res;
     }
 
-    // SAFETY: we exclusively hold `queue_mutex` right before `0x43c42b1` pops `ring[(read_idx + 1) % 128]`.
+    // SAFETY: we hold the queue mutex through the title's pop.
     unsafe {
         let count = ((base + 0x9C3_BE50) as *const u32).read_volatile() as usize;
         let fast = fast_pop_enabled();
@@ -2521,7 +2860,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
                 return res;
             }
             PopCredit::Fifo => return res,
-            PopCredit::MayHoist if !lpt_dynamic_pop_enabled() => return res,
+            PopCredit::MayHoist if graphics_only || !lpt_dynamic_pop_enabled() => return res,
             PopCredit::MayHoist => {}
         }
 
@@ -3985,6 +4324,7 @@ fn split_part_bits(kind: ExecKind) -> (u32, u32) {
 /// split roles / profiling cleanly, release each split part's in-flight bit
 /// after its last signal, and feed the live dynamic EMA LPT table.
 extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> u64 {
+    larp_gpu::topology::recorder();
     let base = LPT_BASE.load(Ordering::Relaxed);
     let mut kind = ExecKind::default();
     let mut ema_slot: Option<usize> = None;
@@ -4140,10 +4480,22 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
 }
 
 /// Installs the Dynamic LPT scheduler, 4-way Lighting split, P11 split, and
+fn install_worker_pop_hook(base: usize) -> bool {
+    LPT_BASE.store(base, Ordering::Release);
+    // SAFETY: callers verify the retail image before patching.
+    match unsafe { install_sites(base, &[(SITE_POP_LOCK, SiteHook::Call(lpt_worker_lock_and_pick as *const () as usize))]) } {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("subrender: worker pop-lock hook not placed: {e}");
+            false
+        }
+    }
+}
+
 /// RT P78 / Lighting priority boost on retail `1.0.2.1`. Every feature group
 /// pre-verifies all its byte signatures before patching any site and fails
 /// closed cleanly on any mismatch.
-fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: usize) {
+fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: usize, pop_hook_ready: bool) {
     if !is_retail_1_0_2_1(blake3_hex, s.run_phases) {
         tracing::info!("subrender LPT/splits: skipping (build is not byte-verified retail 1.0.2.1)");
         return;
@@ -4154,7 +4506,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     let want_p11_split = p11_split_enabled();
     let want_light_boost = lighting_boost_enabled();
     let want_rt_boost = rt_phase_boost_enabled();
-    let want_exec = want_lpt || want_light_split || want_p11_split || want_light_boost || want_rt_boost || lighting_prof_enabled();
+    let want_exec = larp_gpu::topology::enabled() || want_lpt || want_light_split || want_p11_split || want_light_boost || want_rt_boost || lighting_prof_enabled();
     if !want_exec {
         tracing::info!("subrender LPT/splits: all features disabled by environment");
         return;
@@ -4215,10 +4567,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
         }
 
         if lpt_wave_ok {
-            match install_sites(base, &[(SITE_POP_LOCK, call(lpt_worker_lock_and_pick as *const () as usize))]) {
-                Ok(()) => CREDIT_HOOKS_READY.store(true, Ordering::Release),
-                Err(e) => tracing::warn!("subrender LPT: worker pop-lock hook not placed: {e}"),
-            }
+            CREDIT_HOOKS_READY.store(pop_hook_ready || install_worker_pop_hook(base), Ordering::Release);
         }
 
         // 3. Phase splitting prerequisites: `run_phases` detour, `lpt_exec_task`
@@ -4595,6 +4944,28 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
+/// Replaces `0x43C390A: mov cl, [g_rdev_async_compute_enabled_q]` under
+/// `VODKA_ASYNC_6W=1`. Sets `cl` to the global async-compute flag when
+/// `edi < 5` (workers 0..5), or `0` for worker 6 (`edi >= 5`) so worker 6
+/// gets NULL at `[worker+0x30]` and uses no async context slot.
+/// Preserves `rax` and all other registers.
+fn worker_async_flag_stub(base: usize, site: &larp_game::subrender::Site) -> Vec<u8> {
+    let disp = i32::from_le_bytes(site.old[2..6].try_into().expect("6-byte mov cl, [rip+disp32]"));
+    let flag_rva = (site.rva + site.old.len()).wrapping_add_signed(disp as isize);
+    let flag_addr = (base + flag_rva) as u64;
+    let mut stub = Vec::with_capacity(22);
+    stub.push(0x50); // push rax
+    stub.extend([0x30, 0xC9]); // xor cl, cl
+    stub.extend([0x83, 0xFF, BUILT as u8]); // cmp edi, 5
+    stub.extend([0x73, 0x0C]); // jae +12 (skip movabs + mov cl, [rax])
+    stub.extend([0x48, 0xB8]); // movabs rax, flag_addr
+    stub.extend(flag_addr.to_le_bytes());
+    stub.extend([0x8A, 0x08]); // mov cl, byte ptr [rax]
+    stub.push(0x58); // pop rax
+    stub.push(0xC3); // ret
+    stub
+}
+
 /// Default recording-thread count when `LARP_SUBRENDER_WORKERS` is unset.
 ///
 /// Scales with half the effective title/frame logical processors (`6` on 6C/12T
@@ -4640,8 +5011,17 @@ fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usiz
 /// `LARP_SUBRENDER_WORKERS` asks for, else [`default_workers`] for the
 /// effective title/frame processor pool.
 fn asked(most: usize) -> Option<usize> {
+    let env_val = std::env::var("LARP_SUBRENDER_WORKERS").ok();
+    if env_val.is_none() && smart_threads_enabled() {
+        let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+        let chosen = smart_worker_count(logical, most);
+        tracing::info!(
+            "recording threads: VODKA_SUBRENDER_SMART_THREADS=1 picked {chosen} workers for {logical} logical CPUs"
+        );
+        return (chosen > BUILT).then_some(chosen);
+    }
     let logical = larp_hle::modules::placement::effective_frame_threads();
-    resolve_workers(std::env::var("LARP_SUBRENDER_WORKERS").ok().as_deref(), most, logical)
+    resolve_workers(env_val.as_deref(), most, logical)
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -4656,7 +5036,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
     let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
-        install_lpt_scheduler(blake3_hex, s, base, BUILT);
+        install_lpt_scheduler(blake3_hex, s, base, BUILT, false);
         return;
     };
     let added = &s.added[..threads - BUILT];
@@ -4691,11 +5071,57 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         }
     }
 
-    match place(s, base, tls, threads) {
+    let async_mode = if async_6w_enabled() {
+        if can_keep_async_compute_6w(threads) {
+            AsyncComputeMode::SixWorkerFiveAsync
+        } else {
+            let needed = contexts_needed_async_6w(threads);
+            tracing::warn!(
+                "recording threads: VODKA_ASYNC_6W=1 requested for {threads} workers (requires exactly {ASYNC_6W_THREADS} workers, \
+                 budget {needed}/{BUILT_CONTEXT_SLOTS}); keeping async compute off for safety"
+            );
+            AsyncComputeMode::Off
+        }
+    } else if async_8w_enabled() {
+        if can_keep_async_compute(threads, s.context_track_table.is_some()) {
+            AsyncComputeMode::Full
+        } else {
+            let needed = contexts_needed(threads, true);
+            tracing::warn!(
+                "recording threads: VODKA_ASYNC_8W=1 requested for {threads} workers (needs {needed} context-track slots > {BUILT_CONTEXT_SLOTS}), \
+                 but context_track_table RVAs are not populated for this build; keeping async compute off for safety"
+            );
+            AsyncComputeMode::Off
+        }
+    } else {
+        AsyncComputeMode::Off
+    };
+
+    let mut async_mode = async_mode;
+    let pop_hook_ready = async_mode == AsyncComputeMode::SixWorkerFiveAsync
+        && is_retail_1_0_2_1(blake3_hex, s.run_phases)
+        && install_worker_pop_hook(base);
+    if async_mode == AsyncComputeMode::SixWorkerFiveAsync && !pop_hook_ready {
+        tracing::warn!("recording threads: worker 6 eligibility hook unavailable, keeping async compute off");
+        async_mode = AsyncComputeMode::Off;
+    }
+
+    match place(s, base, tls, threads, async_mode) {
         Ok(replayed) => {
-            install_lpt_scheduler(blake3_hex, s, base, threads);
+            if async_mode == AsyncComputeMode::SixWorkerFiveAsync {
+                ASYNC_6W_TLS_INDEX.store(tls, Ordering::Relaxed);
+                TITLE_INDEX_AT.store(s.index_at, Ordering::Relaxed);
+                TITLE_ADDED_FIRST.store(s.added[0], Ordering::Relaxed);
+                ASYNC_6W_ACTIVE.store(true, Ordering::Release);
+            }
+            install_lpt_scheduler(blake3_hex, s, base, threads, pop_hook_ready);
+            let async_state = match async_mode {
+                AsyncComputeMode::Off => "off",
+                AsyncComputeMode::Full => "on (VODKA_ASYNC_8W=1)",
+                AsyncComputeMode::SixWorkerFiveAsync => "on (VODKA_ASYNC_6W=1: 6 graphics + 5 async = 12 slots)",
+            };
             tracing::info!(
-                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute {async_state}"
             );
         }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
@@ -4704,7 +5130,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
 /// its five threads.
-fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {
+fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize, async_mode: AsyncComputeMode) -> Result<usize, String> {
     // SAFETY (every call below): the table is for this exact image (its
     // hash), mapped at `base`; each patch compares the bytes it replaces,
     // each detour decodes the function it is placed in, and no title code
@@ -4806,7 +5232,22 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    match async_mode {
+        AsyncComputeMode::Off => {
+            patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+        }
+        AsyncComputeMode::SixWorkerFiveAsync => {
+            unsafe {
+                larp_loader::call_stub(
+                    base + s.worker_async_flag.rva,
+                    s.worker_async_flag.old,
+                    &worker_async_flag_stub(base, &s.worker_async_flag),
+                )
+            }
+            .map_err(|e| format!("worker 6 async flag at title+{:#x} not patched: {e}", s.worker_async_flag.rva))?;
+        }
+        AsyncComputeMode::Full => {}
+    }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }

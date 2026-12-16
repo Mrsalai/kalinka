@@ -899,6 +899,15 @@ struct Structure {
     refitted: bool,
     /// An updated structure: where its newest update's compacted size is written.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// Conservative fingerprint of CPU-fed BLAS inputs (geometry, flags, transforms,
+    /// and `watch::region_epoch`s) when `VODKA_RTAS_OPT_V2=1`; `None` for TLASes or
+    /// any BLAS with GPU-written / unwatched / unverified inputs.
+    cpu_blas_key: Option<u64>,
+    /// Instance count (`NumDescs`) for a TLAS (0 for BLAS), checked directly before
+    /// `VODKA_TLAS_REFIT=1` promotes a full TLAS build to `PERFORM_UPDATE`.
+    instance_count: u32,
+    /// Consecutive `VODKA_TLAS_REFIT=1` refits performed since the last full TLAS build.
+    tlas_refit_streak: u32,
 }
 
 impl Structure {
@@ -1361,7 +1370,7 @@ mod generation_tests {
             access.recheck_scratch(dest, gpu, range, 1024)?;
             Some(v.record_on(1024, true, 3))
         };
-        assert!(prepare(super::title_scratch(0, &[], 256)).is_none());
+        assert!(prepare(super::title_scratch(0, &[], 256).map(|(g, r, _)| (g, r))).is_none());
         assert!(prepare(super::checked_title_scratch(0x1001, 1024, 256)).is_none());
         assert!(prepare(super::checked_title_scratch(0x1000, 512, 256)).is_none());
         assert!(!COPY_ACCESS.lock().unwrap().contains_key(&dest));
@@ -3263,10 +3272,12 @@ struct Job {
     /// Rehydrates and oversized bottom levels use a slab. Other builds
     /// retain the exact range checked by [`placed`] until recording.
     placement: Placement,
-    /// A build's: its range of the title's scratch buffer, the host address and the bytes
-    /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
-    /// and the layer's own is used.
-    scratch: Option<(u64, u64)>,
+    /// A build's: its range of the title's scratch buffer, the host address, the bytes,
+    /// and its backing host resource ([`title_scratch`]). `None` for a rehydrate's: the
+    /// title gives a rehydrate no scratch, and the layer's own is used.
+    scratch: Option<(u64, u64, ID3D12Resource)>,
+    /// Bottom level: input shadow copies for `VODKA_RTAS_OPT_V2=1` unchanged-BLAS check.
+    input_copies: Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
@@ -3308,6 +3319,22 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
             size_job(ready, &mut job);
+            if blas_fit_enabled() && static_blas(job.top, job.flags) {
+                let original = (job.flags, job.info);
+                let promoted = fast_trace_flags_with(false, job.flags, FastTraceMode::All, false);
+                if promoted != job.flags {
+                    job.flags = promoted;
+                    size_job(ready, &mut job);
+                    // A later copy may target a pool slot sized for the original build (#66).
+                    // Keep its upper bound even if the current staging allocation is larger.
+                    let capacity = range_at(dest).map_or(0, |(_, bytes, _)| bytes);
+                    if !blas_fits(job.info.ResultDataMaxSizeInBytes, capacity, original.1.ResultDataMaxSizeInBytes)
+                        || job.info.ScratchDataSizeInBytes > original.1.ScratchDataSizeInBytes
+                    {
+                        (job.flags, job.info) = original;
+                    }
+                }
+            }
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
             // input"), not a full build's: the title updates a compacted structure in the range
@@ -3373,7 +3400,7 @@ fn checked_title_scratch(gpu: u64, range: u64, need: u64) -> Option<(u64, u64)> 
 /// (`crate::shadow`, `owned_copy`), kept by the list it is used on; between batches that
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted, when missing, unowned, misaligned or too short.
-fn title_scratch(at: u64, all: &[u64], need: u64) -> Option<(u64, u64)> {
+fn title_scratch(at: u64, all: &[u64], need: u64) -> Option<(u64, u64, ID3D12Resource)> {
     if at == 0 {
         C[C_SCRATCH_NONE].fetch_add(1, Ordering::Relaxed);
         return None;
@@ -3392,8 +3419,9 @@ fn title_scratch(at: u64, all: &[u64], need: u64) -> Option<(u64, u64)> {
     let left = copy.left(at);
     let range = scratch_range(all, at, left);
     let scratch = checked_title_scratch(copy.gpu(at), range, need)?;
+    let resource = copy.buffer.clone();
     COPIES.with(|c| c.borrow_mut().push((copy, at, range)));
-    Some(scratch)
+    Some((scratch.0, scratch.1, resource))
 }
 
 fn ordered_scratch_addresses(addresses: &[u64]) -> std::borrow::Cow<'_, [u64]> {
@@ -3668,6 +3696,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compacted,
                 refitted: from.refitted,
                 updated,
+                cpu_blas_key: None,
+                instance_count: 0,
+                tlas_refit_streak: 0,
             });
         }
         l.hold(Box::new(access));
@@ -3759,6 +3790,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         Ok(h) => h,
         Err(r) => return refuse(r),
     };
+    let flags = effective_tlas_flags(top, flags, tlas_refit_on());
     let mut job = Job {
         dest,
         top,
@@ -3774,6 +3806,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         geom_sig: 0,
         placement: Placement::Slab,
         scratch: None,
+        input_copies: Vec::new(),
         posts: Vec::new(),
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
@@ -3832,6 +3865,9 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
             }
             Err(r) => return refuse(r),
         }
+    }
+    if rtas_opt_v2_on() {
+        job.input_copies = copies.clone();
     }
     COPIES.with(|c| c.borrow_mut().extend(copies));
     Some(job)
@@ -3941,6 +3977,37 @@ struct Described {
     swap: bool,
 }
 
+fn parse_rt_opaque_fast(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+// The guest OPAQUE bit is the only proof available to both prebuild and build.
+// Preserve it even if host translation drops it. Never infer opacity from the
+// vertex format or NO_DUPLICATE_ANYHIT_INVOCATION, or override ray flags.
+fn preserve_rt_opaque(guest: u32, mut host: D3D12_RAYTRACING_GEOMETRY_FLAGS, enabled: bool)
+    -> D3D12_RAYTRACING_GEOMETRY_FLAGS
+{
+    if enabled && guest & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0 as u32 != 0 {
+        host.0 |= D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0;
+    }
+    host
+}
+
+#[test]
+fn rt_opaque_fast_requires_explicit_opt_in_and_guest_proof() {
+    for value in [None, Some("0"), Some(""), Some("true"), Some("census")] {
+        assert!(!parse_rt_opaque_fast(value));
+    }
+    assert!(parse_rt_opaque_fast(Some("1")));
+    for guest in 0..8 {
+        let translated = D3D12_RAYTRACING_GEOMETRY_FLAGS(guest as i32 & 2);
+        assert_eq!(preserve_rt_opaque(guest, translated, false), translated);
+        let restored = preserve_rt_opaque(guest, translated, true);
+        assert_eq!(restored.0, guest as i32 & 3);
+        assert_eq!(preserve_rt_opaque(guest, restored, true), restored);
+    }
+}
+
 /// The geometry description (56 bytes: type, flags, transform, index format, vertex format,
 /// index count, vertex count, index buffer, vertex buffer, stride) at `g` in host form, reading
 /// no buffer: what the build takes ([`geometry`] sets its addresses) and the prebuild sizes
@@ -3980,10 +4047,12 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
         53 => (DXGI_FORMAT_R16_UINT, indices / 3 * 3),
         _ => return Err(Refusal::IndexFormat),
     };
+    static OPAQUE_FAST: OnceLock<bool> = OnceLock::new();
+    let opaque_fast = *OPAQUE_FAST.get_or_init(|| parse_rt_opaque_fast(std::env::var("VODKA_RT_OPAQUE_FAST").ok().as_deref()));
     let present = |yes: bool| if yes { stand_in } else { 0 };
     let desc = D3D12_RAYTRACING_GEOMETRY_DESC {
         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32 & 3),
+        Flags: preserve_rt_opaque(flags, D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32 & 3), opaque_fast),
         Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
             Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                 Transform3x4: present(transform != 0),
@@ -4002,28 +4071,289 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
-/// Keep the traversal preference consistent between sizing, builds and updates.
-/// Default promotes TLAS (`top`) only: forcing `PREFER_FAST_TRACE` on static BLASes
-/// inflates their size by ~1.47x on NVIDIA, causing BLAS copies into the title's fixed
-/// pool slots to be refused and leaving holes in RT shadows (issue #66). Set
-/// `LARP_RT_FAST_TRACE=all` to opt back into BLAS promotion or `0`/`off` to disable.
-fn fast_trace_flags(top: bool, flags: u32) -> u32 {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Mode {
-        Off,
-        TlasOnly,
-        All,
+/// Opt-in (`VODKA_RTAS_OPT=1`, default off):
+/// 1. Keeps the title's `PREFER_FAST_BUILD` on TLAS builds instead of forcing
+///    `PREFER_FAST_TRACE` (unless `LARP_RT_FAST_TRACE` is explicitly set).
+/// 2. Avoids an unnecessary level-change UAV barrier on `TLAS -> BLAS` in
+///    `BuildBatch` (BLAS builds never read a TLAS; only `BLAS -> TLAS` needs
+///    the level barrier).
+fn rtas_opt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VODKA_RTAS_OPT").is_some_and(|v| v == "1"))
+}
+
+fn parse_rtas_opt_v2(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
+/// Opt-in (`VODKA_RTAS_OPT_V2=1`, default off; composes cleanly with `VODKA_RTAS_OPT=1`):
+/// 1. Scopes inter-build UAV barriers when `title_scratch` is used to the resolved
+///    title scratch `ID3D12Resource`s (plus destination and layer scratch resources),
+///    falling back to a global UAV barrier only when a resource cannot be resolved.
+/// 2. Epoch-gates unchanged CPU-fed BLASes: skips redundant `BuildRaytracingAccelerationStructure`
+///    calls when all geometry/index/transform inputs are verified CPU-fed with unchanged
+///    `watch::region_epoch`, identical descriptor/params, and already built in the same dest buffer.
+fn rtas_opt_v2_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_rtas_opt_v2(std::env::var_os("VODKA_RTAS_OPT_V2").as_deref()))
+}
+
+fn parse_rtas_scoped_barriers(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
+/// Opt-in (`VODKA_RTAS_SCOPED_BARRIERS=1`, default off):
+/// Scopes inter-build RTAS UAV barriers to the actual resolved destination,
+/// layer scratch, and title scratch `ID3D12Resource`s (falling back to a global
+/// `NULL` UAV barrier whenever any resource is unresolved), while preserving
+/// both level barriers (`TLAS <-> BLAS`) and without any BLAS skipping.
+fn rtas_scoped_barriers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_rtas_scoped_barriers(std::env::var_os("VODKA_RTAS_SCOPED_BARRIERS").as_deref())
+    })
+}
+
+const DEFAULT_TLAS_REFIT_INTERVAL: u32 = 8;
+
+fn parse_tlas_refit(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
+fn parse_tlas_refit_interval(val: Option<&std::ffi::OsStr>) -> u32 {
+    val.and_then(|v| v.to_str())
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_TLAS_REFIT_INTERVAL)
+}
+
+/// Opt-in (`VODKA_TLAS_REFIT=1`, default off; composes cleanly with `VODKA_RTAS_OPT=1` and
+/// `VODKA_RTAS_OPT_V2=1`):
+/// 1. Ensures TLAS builds request `ALLOW_UPDATE` and size dest/scratch for both build and update.
+/// 2. Periodically refits (`PERFORM_UPDATE` with `SourceAccelerationStructureData = dest_gpu`)
+///    when a TLAS targets the same destination buffer with the exact same `NumDescs` and base
+///    build flags, forcing a fresh full rebuild every `VODKA_TLAS_REFIT_INTERVAL` frames
+///    (default 8) to prevent BVH quality degradation.
+fn tlas_refit_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_tlas_refit(std::env::var_os("VODKA_TLAS_REFIT").as_deref()))
+}
+
+fn tlas_refit_interval() -> u32 {
+    static INTERVAL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *INTERVAL.get_or_init(|| parse_tlas_refit_interval(std::env::var_os("VODKA_TLAS_REFIT_INTERVAL").as_deref()))
+}
+
+#[inline]
+fn effective_tlas_flags(top: bool, flags: u32, tlas_refit: bool) -> u32 {
+    if top && tlas_refit { flags | ALLOW_UPDATE } else { flags }
+}
+
+#[inline]
+fn tlas_prebuild_scratch(top: bool, result: u64, build_scratch: u64, update_scratch: u64, tlas_refit: bool) -> u64 {
+    let base = if top && tlas_refit { build_scratch.max(update_scratch) } else { build_scratch };
+    if result > 0 { base.max(256) } else { base }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExistingTlasState {
+    top: bool,
+    updatable: bool,
+    gpu: u64,
+    resource_raw: usize,
+    build_flags: u32,
+    geom_sig: u64,
+    instance_count: u32,
+    refit_streak: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TlasRefitCandidate {
+    top: bool,
+    rehydrate: bool,
+    requested_flags: u32,
+    gpu: u64,
+    resource_raw: usize,
+    geom_sig: u64,
+    instance_count: u32,
+    scratch_available: Option<u64>,
+    update_scratch_needed: u64,
+}
+
+fn can_refit_tlas(
+    tlas_refit: bool,
+    interval: u32,
+    existing: Option<ExistingTlasState>,
+    candidate: TlasRefitCandidate,
+) -> bool {
+    if !tlas_refit || interval <= 1 || !candidate.top || candidate.rehydrate || candidate.instance_count == 0 {
+        return false;
     }
-    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
-        Some("0" | "off") => Mode::Off,
-        Some("all" | "blas") => Mode::All,
-        _ => Mode::TlasOnly,
-    });
+    if candidate.requested_flags & PERFORM_UPDATE != 0
+        || candidate.requested_flags & ALLOW_UPDATE == 0
+        || candidate.requested_flags & ALLOW_COMPACTION != 0
+    {
+        return false;
+    }
+    if candidate.scratch_available.is_some_and(|avail| avail < candidate.update_scratch_needed) {
+        return false;
+    }
+    let Some(prev) = existing else {
+        return false;
+    };
+    let base_flags = candidate.requested_flags & !PERFORM_UPDATE;
+    prev.top
+        && prev.updatable
+        && prev.gpu == candidate.gpu
+        && prev.resource_raw == candidate.resource_raw
+        && prev.instance_count == candidate.instance_count
+        && prev.geom_sig == candidate.geom_sig
+        && prev.build_flags == base_flags
+        && prev.refit_streak.saturating_add(1) < interval
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlasSkipCandidate {
+    top: bool,
+    rehydrate: bool,
+    has_post_asks: bool,
+    gpu: u64,
+    resource_raw: usize,
+    build_flags: u32,
+    geom_sig: u64,
+    cpu_blas_key: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExistingBlasState {
+    top: bool,
+    gpu: u64,
+    resource_raw: usize,
+    build_flags: u32,
+    geom_sig: u64,
+    cpu_blas_key: Option<u64>,
+}
+
+fn can_skip_unchanged_blas(
+    rtas_opt_v2: bool,
+    existing: Option<ExistingBlasState>,
+    candidate: BlasSkipCandidate,
+) -> bool {
+    if !rtas_opt_v2 || candidate.top || candidate.rehydrate || candidate.has_post_asks {
+        return false;
+    }
+    let Some(key) = candidate.cpu_blas_key else {
+        return false;
+    };
+    let Some(prev) = existing else {
+        return false;
+    };
+    !prev.top
+        && prev.gpu == candidate.gpu
+        && prev.resource_raw == candidate.resource_raw
+        && prev.build_flags == candidate.build_flags
+        && prev.geom_sig == candidate.geom_sig
+        && prev.cpu_blas_key == Some(key)
+}
+
+fn compute_cpu_blas_key(job: &Job, flags: u32) -> Option<u64> {
+    if job.top || job.input_copies.is_empty() {
+        return None;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(job.geom_sig);
+    mix(u64::from(flags & !PERFORM_UPDATE));
+    mix(u64::from(job.count));
+    for (copy, at, len) in &job.input_copies {
+        if copy.owned() || copy.unwatched() || copy.writes_pending() || *len == 0 {
+            return None;
+        }
+        let end = at.checked_add(*len)?;
+        let start_usize = usize::try_from(*at).ok()?;
+        let end_usize = usize::try_from(end).ok()?;
+        mix(copy.id());
+        mix(*at);
+        mix(*len);
+        mix(crate::watch::region_epoch(start_usize, end_usize));
+    }
+    for (g, _, bytes) in &job.transforms {
+        mix(*g as u64);
+        for &w in bytes {
+            mix(u64::from(w));
+        }
+    }
+    for (g, (src_gpu, bias), triangles, swap, ib_bytes) in &job.decodes {
+        mix(*g as u64);
+        mix(*src_gpu);
+        mix(*bias);
+        mix(u64::from(*triangles));
+        mix(u64::from(*swap));
+        mix(u64::from(*ib_bytes));
+    }
+    for (g, (src_gpu, bias), vertices, stride) in &job.positions {
+        mix(*g as u64);
+        mix(*src_gpu);
+        mix(*bias);
+        mix(u64::from(*vertices));
+        mix(u64::from(*stride));
+    }
+    for g in &job.geometries {
+        // SAFETY: `geometry` only creates triangle descriptions.
+        let t = unsafe { g.Anonymous.Triangles };
+        mix(t.VertexBuffer.StartAddress);
+        mix(t.IndexBuffer);
+    }
+    Some(h)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastTraceMode {
+    Off,
+    Default,
+    All,
+}
+
+fn blas_fit_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::perf_flags::opt_in(std::env::var("VODKA_BLAS_FAST_TRACE_FIT").ok().as_deref())
+            && !matches!(std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim), Some("0" | "off"))
+    })
+}
+
+fn static_blas(top: bool, flags: u32) -> bool {
+    !top && flags & (PERFORM_UPDATE | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32) == 0
+}
+
+fn blas_fits(bytes: u64, capacity: u64, original: u64) -> bool {
+    bytes != 0 && bytes <= capacity.min(original)
+}
+
+#[test]
+fn blas_fast_trace_fit_guards() {
+    assert!(!crate::perf_flags::opt_in(None));
+    assert!(!crate::perf_flags::opt_in(Some("0")));
+    assert!(crate::perf_flags::opt_in(Some("1")));
+    assert!(static_blas(false, 0));
+    assert!(!static_blas(true, 0));
+    assert!(!static_blas(false, PERFORM_UPDATE));
+    assert!(!static_blas(false, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32));
+    assert!(blas_fits(256, 256, 256));
+    assert!(!blas_fits(257, 256, 512));
+    assert!(!blas_fits(257, 512, 256));
+    assert!(!blas_fits(0, 0, 0));
+}
+
+fn fast_trace_flags_with(top: bool, flags: u32, mode: FastTraceMode, rtas_opt: bool) -> u32 {
+    let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
     let promote = match mode {
-        Mode::Off => false,
-        Mode::TlasOnly => top,
-        Mode::All => top || flags & ALLOW_UPDATE == 0,
+        FastTraceMode::Off => false,
+        FastTraceMode::Default => top && !rtas_opt,
+        FastTraceMode::All => top || flags & allow_update == 0,
     };
     if promote {
         let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
@@ -4032,6 +4362,23 @@ fn fast_trace_flags(top: bool, flags: u32) -> u32 {
     } else {
         flags
     }
+}
+
+/// Keep the traversal preference consistent between sizing, builds and updates.
+/// Default promotes TLAS (`top`) only: forcing `PREFER_FAST_TRACE` on static BLASes
+/// inflates their size by ~1.47x on NVIDIA, causing BLAS copies into the title's fixed
+/// pool slots to be refused and leaving holes in RT shadows (issue #66). Set
+/// `LARP_RT_FAST_TRACE=all` to opt back into BLAS promotion or `0`/`off` to disable.
+fn fast_trace_flags(top: bool, flags: u32) -> u32 {
+    static MODE: std::sync::OnceLock<FastTraceMode> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
+        Some("0" | "off") => FastTraceMode::Off,
+        Some("all" | "blas") => FastTraceMode::All,
+        _ => FastTraceMode::Default,
+    });
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *KEEP.get_or_init(|| crate::perf_flags::opt_in(std::env::var("VODKA_TLAS_FAST_TRACE").ok().as_deref()));
+    fast_trace_flags_with(top, flags, mode, rtas_opt_on() && !keep)
 }
 
 /// Adapted from iceboerg00/larp-amd 5414ec2 via VGLALALA/vodka-rdna 6b35050
@@ -4321,7 +4668,8 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+        let flags = effective_tlas_flags(h.top, h.flags, tlas_refit_on());
+        let inputs = host_inputs(h.top, flags, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
@@ -4339,7 +4687,13 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             // D3D12 may need none for a structure it builds: the title is told 256 bytes (the
             // scratch's alignment) for it.
             let result = info.ResultDataMaxSizeInBytes;
-            let scratch = if result > 0 { info.ScratchDataSizeInBytes.max(256) } else { info.ScratchDataSizeInBytes };
+            let scratch = tlas_prebuild_scratch(
+                top,
+                result,
+                info.ScratchDataSizeInBytes,
+                info.UpdateScratchDataSizeInBytes,
+                tlas_refit_on(),
+            );
             Some([result, scratch, info.UpdateScratchDataSizeInBytes])
         }
         Err(r) => {
@@ -4400,7 +4754,8 @@ fn geometry(
             // read (`crate::pieces`), and a header outside the vertex
             // buffer's piece is counted.
             crate::pieces::header(header, vb);
-            read::<[u32; 8]>(crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header)).ok_or(Refusal::Header)?;
+            let header_cpu = crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header).ok_or(Refusal::Header)?;
+            read::<[u32; 8]>(header_cpu).ok_or(Refusal::Header)?;
             copy_of(header, HEADER + len)? + HEADER
         } else {
             copy_of(vb, len)?
@@ -4550,6 +4905,46 @@ const T_CHANGED: usize = 1;
 #[cfg(feature = "diagnostics")]
 const T_UNREADABLE: usize = 2;
 
+fn parse_rtas_async(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|value| {
+        ["1", "on", "true", "yes"].iter().any(|enabled| value.eq_ignore_ascii_case(enabled))
+    })
+}
+
+pub(crate) fn async_builds() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| parse_rtas_async(std::env::var("VODKA_RTAS_ASYNC").ok().as_deref()))
+}
+
+fn parse_rtas_defer_wait(async_enabled: bool, raw: Option<&str>) -> bool {
+    async_enabled && parse_rtas_async(raw)
+}
+
+pub(crate) fn defer_async_build_wait() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_rtas_defer_wait(async_builds(), std::env::var("VODKA_RTAS_ASYNC_DEFER_WAIT").ok().as_deref())
+    })
+}
+
+#[test]
+fn rtas_defer_wait_requires_both_switches() {
+    assert!(!parse_rtas_defer_wait(false, Some("1")));
+    assert!(!parse_rtas_defer_wait(true, None));
+    assert!(!parse_rtas_defer_wait(true, Some("off")));
+    assert!(parse_rtas_defer_wait(true, Some(" YES ")));
+}
+
+#[test]
+fn rtas_async_requires_an_explicit_enable() {
+    for raw in [None, Some(""), Some("0"), Some("OFF"), Some("invalid")] {
+        assert!(!parse_rtas_async(raw));
+    }
+    for raw in ["1", " ON ", "true", "YES"] {
+        assert!(parse_rtas_async(Some(raw)));
+    }
+}
+
 /// Records `jobs` on the host list of the title's list `list`: the decodes and instance
 /// passes, then the builds and the compacted sizes.
 fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
@@ -4558,11 +4953,11 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         return;
     }
     let Some(ready) = made() else { return };
-    let done = crate::list::with_recording(list as crate::object::This, |l, state| {
+    let done = crate::list::with_rt_recording(list as crate::object::This, |l, state, split| {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        let passes = record_jobs(ready, l, jobs, rehydrate);
+        let passes = record_jobs(ready, l, jobs, rehydrate, split);
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
@@ -4805,7 +5200,13 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
 }
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
-fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
+fn record_jobs(
+    ready: &Ready,
+    l: &HostList,
+    mut jobs: Vec<Job>,
+    rehydrate: bool,
+    split: &mut Option<crate::list::RtSplit>,
+) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
@@ -4934,6 +5335,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // The distinct destination resources of `descs`, for scoped UAV barriers
     // around the builds (several builds may share one block resource).
     let mut build_resources: Vec<ID3D12Resource> = Vec::new();
+    // Resolved title scratch resources when `VODKA_RTAS_SCOPED_BARRIERS=1`
+    // (or `VODKA_RTAS_OPT_V2=1`), so inter-build barriers can be scoped rather
+    // than falling back to a global UAV barrier.
+    let mut title_scratch_resources: Vec<ID3D12Resource> = Vec::new();
+    let mut unresolved_title_scratch = false;
+    let rtas_opt_v2 = rtas_opt_v2_on();
+    let rtas_scoped_barriers = rtas_scoped_barriers_on() || rtas_opt_v2;
+    let tlas_refit = tlas_refit_on();
+    let tlas_interval = tlas_refit_interval();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
     let mut build_memory = Vec::new();
@@ -4986,20 +5396,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let (source, was_compactable, old_lease) = previous.as_ref()
                 .map_or((None, false, None), |s| (Some(s.update_source()), s.compactable, s.lease.clone()));
             let geom_sig = job.geom_sig;
-            let flags = resolved_build_flags(job.flags, source, job.top, geom_sig, amd);
-            let updating = flags & PERFORM_UPDATE != 0;
+            let mut flags = resolved_build_flags(job.flags, source, job.top, geom_sig, amd);
+            let mut updating = flags & PERFORM_UPDATE != 0;
             if job.flags & PERFORM_UPDATE != 0 && !updating {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
             }
             let need = job.scratch_size(updating);
             // The title's scratch (a host address), or `None`: a range of
             // the layer's buffer, its offset given at publication.
-            let title_scratch = match job.scratch {
-                Some((gpu, range)) => {
-                    let Some(at) = access.recheck_scratch(job.dest, gpu, range, need) else { continue };
-                    Some(at)
+            let (title_scratch, title_scratch_res) = match &job.scratch {
+                Some((gpu, range, scratch_res)) => {
+                    let Some(at) = access.recheck_scratch(job.dest, *gpu, *range, need) else { continue };
+                    (Some(at), Some(scratch_res.clone()))
                 }
-                None => None,
+                None => (None, None),
             };
             let instances = next_indexed(&tables, &mut table_cursor, k);
             if job.top {
@@ -5094,6 +5504,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 (_, _, true) => C_UPDATES,
                 _ => C_BUILDS,
             };
+            if let Some(scratch_res) = &title_scratch_res {
+                if rtas_scoped_barriers {
+                    collect_build_resource(&mut title_scratch_resources, scratch_res);
+                } else {
+                    unresolved_title_scratch = true;
+                }
+            }
             accepted.push(AcceptedBuild {
                 k,
                 dest: job.dest,
@@ -5127,6 +5544,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compacted: None,
                     refitted: updating,
                     updated: None,
+                    cpu_blas_key: None,
+                    instance_count: 0,
+                    tlas_refit_streak: 0,
                 },
             });
         }
@@ -5263,6 +5683,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
+    let async_build = split.as_mut().and_then(|split| {
+        let build = split.build.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+        split.used = true;
+        Some(build)
+    });
     // If a preparation pass started this batch, it already ordered prior
     // title work. The output transitions above order the decoded build inputs.
     let mut before = Vec::new();
@@ -5270,7 +5695,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // Unknown title inputs, prior traversals, scratch and position-pool reads.
         before.push(uav_barrier());
     }
-    if let Some(p) = &post {
+    if async_build.is_none()
+        && let Some(p) = &post
+    {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
     if !before.is_empty() {
@@ -5290,15 +5717,28 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // SAFETY: an open list, after the position copies and before any build.
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
     }
-    crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    let build = async_build.as_ref().unwrap_or(&l4);
+    if let Some(build) = &async_build
+        && let Some(p) = &post
+    {
+        // SAFETY: the post-build buffer starts in common on the compute queue.
+        unsafe {
+            build.ResourceBarrier(&[transition(
+                &p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        l.keep(&p.resource);
+    }
+    let build_host = split.as_ref().filter(|split| split.used).map_or(l, |split| &split.build);
+    crate::cardzones::own(build_host, "layer: ray-tracing structure builds");
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        // Whether any build's scratch is the title's (its resource is not
-        // known here, so an inter-build barrier then stays global).
-        let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
+        // Whether any build's scratch is the title's without a resolved resource
+        // (always true when both `VODKA_RTAS_SCOPED_BARRIERS=0` and
+        // `VODKA_RTAS_OPT_V2=0`, so an inter-build barrier stays global).
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
         for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
             desc.ScratchAccelerationStructureData = match at {
@@ -5314,13 +5754,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     scratch_size,
                 )
             }) {
-                l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref(), title_scratch));
+                build.ResourceBarrier(&build_barriers_with_scratch(
+                    &build_resources,
+                    scratch.as_ref(),
+                    &title_scratch_resources,
+                    unresolved_title_scratch,
+                ));
             }
             let info = slot.filter(|s| s.query).map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s.index),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
-            l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            build.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
         // Also order the shared position/instance pool, counters, title scratch
         // and later title writes to inputs read here, including on rehydrate.
@@ -5328,10 +5773,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         if let Some(p) = &post {
             after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
         }
-        l4.ResourceBarrier(&after);
+        build.ResourceBarrier(&after);
     }
     recording.attach(l);
-    give_sizes(l, post.as_ref(), &jobs, &descs);
+    // The post-build buffer decays at the compute submission boundary and
+    // promotes to COPY_SOURCE if the continuation copies out a size.
+    let sizes = split.as_ref().filter(|split| split.used).map_or(l, |split| {
+        split.resume.note_gpu_work();
+        split.resume.note_rt_use();
+        &split.resume
+    });
+    give_sizes(sizes, post.as_ref(), &jobs, &descs);
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }
@@ -5375,10 +5827,13 @@ impl InstanceBatch {
 
 /// Builds at one level can overlap while both results and scratch are
 /// disjoint. Updates in this path read their own destination. A TLAS can
-/// read any mapped BLAS, so changing levels ends the batch.
+/// read any mapped BLAS, so changing levels ends the batch (under
+/// `VODKA_RTAS_OPT=1`, only `BLAS -> TLAS` ends the batch since BLAS builds
+/// never read a TLAS).
 #[derive(Default)]
 struct BuildBatch {
     top: Option<bool>,
+    has_blas: bool,
     results: BTreeMap<u64, u64>,
     scratch: BTreeMap<u64, u64>,
 }
@@ -5386,21 +5841,39 @@ struct BuildBatch {
 impl BuildBatch {
     /// Adds a build and says whether a UAV barrier must precede it.
     fn push(&mut self, top: bool, dest: u64, result_size: u64, scratch: u64, scratch_size: u64) -> bool {
+        self.push_with_opt(top, dest, result_size, scratch, scratch_size, rtas_opt_on())
+    }
+
+    fn push_with_opt(
+        &mut self,
+        top: bool,
+        dest: u64,
+        result_size: u64,
+        scratch: u64,
+        scratch_size: u64,
+        rtas_opt: bool,
+    ) -> bool {
         let dest_end = dest.saturating_add(result_size.max(1));
         let scratch_end = scratch.saturating_add(scratch_size.max(1));
         let overlaps = |ranges: &BTreeMap<u64, u64>, at, end| {
             ranges.range(..end).next_back().is_some_and(|(_, &last_end)| at < last_end)
         };
-        let barrier = self.top.is_some_and(|old| old != top)
+        let level_barrier = self.top.is_some_and(|old| old != top);
+        let _ = rtas_opt;
+        let barrier = level_barrier
             || overlaps(&self.results, dest, dest_end)
             || overlaps(&self.scratch, scratch, scratch_end)
             || overlaps(&self.results, scratch, scratch_end)
             || overlaps(&self.scratch, dest, dest_end);
         if barrier {
+            self.has_blas = false;
             self.results.clear();
             self.scratch.clear();
         }
         self.top = Some(top);
+        if !top {
+            self.has_blas = true;
+        }
         self.results.insert(dest, dest_end);
         self.scratch.insert(scratch, scratch_end);
         barrier
@@ -5409,8 +5882,50 @@ impl BuildBatch {
 
 #[cfg(test)]
 mod uav_barrier_tests {
-    use super::{build_barriers, scoped_uav_barriers, uav_barrier, uav_barriers_or_global};
-    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV, ID3D12Resource};
+    use super::{
+        BlasSkipCandidate, BuildBatch, ExistingBlasState, FastTraceMode, build_barriers, build_barriers_with_scratch,
+        can_skip_unchanged_blas, fast_trace_flags_with, parse_rtas_opt_v2, parse_rtas_scoped_barriers, rtas_opt_on,
+        rtas_opt_v2_on, rtas_scoped_barriers_on, scoped_uav_barriers, uav_barrier, uav_barriers_or_global,
+    };
+    use std::ffi::OsStr;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE, D3D12_RESOURCE_BARRIER,
+        D3D12_RESOURCE_BARRIER_TYPE_UAV, ID3D12Resource,
+    };
+
+    #[test]
+    fn rtas_opt_default_off_and_enabled_behavior() {
+        if std::env::var_os("VODKA_RTAS_OPT").is_none() {
+            assert!(!rtas_opt_on());
+        }
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+
+        for (value, expected) in [(None, fast_build), (Some("0"), fast_build), (Some("1"), fast_trace)] {
+            let suppress = !crate::perf_flags::opt_in(value);
+            assert_eq!(fast_trace_flags_with(true, fast_build, FastTraceMode::Default, suppress), expected);
+            assert_eq!(fast_trace_flags_with(false, fast_build, FastTraceMode::Default, suppress), fast_build);
+        }
+        // Default off: TLAS is promoted to PREFER_FAST_TRACE.
+        assert_eq!(fast_trace_flags_with(true, fast_build, FastTraceMode::Default, false), fast_trace);
+        // Enabled: TLAS keeps PREFER_FAST_BUILD.
+        assert_eq!(fast_trace_flags_with(true, fast_build, FastTraceMode::Default, true), fast_build);
+        // Explicit LARP_RT_FAST_TRACE=all still promotes TLAS even when rtas_opt is on.
+        assert_eq!(fast_trace_flags_with(true, fast_build, FastTraceMode::All, true), fast_trace);
+
+        // Default off: TLAS -> BLAS triggers a level-change barrier.
+        let mut legacy = BuildBatch::default();
+        assert!(!legacy.push_with_opt(true, 0x1000, 0x100, 0x5000, 0x100, false));
+        assert!(legacy.push_with_opt(false, 0x2000, 0x100, 0x6000, 0x100, false));
+
+        // Even with VODKA_RTAS_OPT=1, TLAS -> BLAS still triggers a level-change barrier
+        // so a subsequent BLAS rebuild cannot overwrite a BLAS the TLAS build is reading.
+        let mut opt = BuildBatch::default();
+        assert!(!opt.push_with_opt(true, 0x1000, 0x100, 0x5000, 0x100, true));
+        assert!(opt.push_with_opt(false, 0x2000, 0x100, 0x6000, 0x100, true));
+        assert!(opt.push_with_opt(true, 0x3000, 0x100, 0x7000, 0x100, true));
+    }
 
     /// Whether `barrier` is the global UAV barrier (`pResource` null).
     fn is_global(barrier: &D3D12_RESOURCE_BARRIER) -> bool {
@@ -5436,6 +5951,104 @@ mod uav_barrier_tests {
         let no_scratch = build_barriers(&[], None, false);
         assert_eq!(no_scratch.len(), 1);
         assert!(is_global(&no_scratch[0]));
+        // With `build_barriers_with_scratch`, unresolved title scratch stays global,
+        // and empty known resources also fall back to global.
+        let unresolved = build_barriers_with_scratch(&[], None, &[], true);
+        assert_eq!(unresolved.len(), 1);
+        assert!(is_global(&unresolved[0]));
+        let resolved_empty = build_barriers_with_scratch(&[], None, &[], false);
+        assert_eq!(resolved_empty.len(), 1);
+        assert!(is_global(&resolved_empty[0]));
+    }
+
+    #[test]
+    fn rtas_opt_v2_env_parsing_and_default_off() {
+        if std::env::var_os("VODKA_RTAS_OPT_V2").is_none() {
+            assert!(!rtas_opt_v2_on());
+        }
+        assert!(!parse_rtas_opt_v2(None));
+        assert!(!parse_rtas_opt_v2(Some(OsStr::new(""))));
+        assert!(!parse_rtas_opt_v2(Some(OsStr::new("0"))));
+        assert!(!parse_rtas_opt_v2(Some(OsStr::new("true"))));
+        assert!(parse_rtas_opt_v2(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn rtas_scoped_barriers_env_parsing_and_default_off() {
+        if std::env::var_os("VODKA_RTAS_SCOPED_BARRIERS").is_none() {
+            assert!(!rtas_scoped_barriers_on());
+        }
+        assert!(!parse_rtas_scoped_barriers(None));
+        assert!(!parse_rtas_scoped_barriers(Some(OsStr::new(""))));
+        assert!(!parse_rtas_scoped_barriers(Some(OsStr::new("0"))));
+        assert!(!parse_rtas_scoped_barriers(Some(OsStr::new("true"))));
+        assert!(parse_rtas_scoped_barriers(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn unchanged_blas_skip_is_strictly_conservative() {
+        let existing = ExistingBlasState {
+            top: false,
+            gpu: 0x1000_0000,
+            resource_raw: 0x1234,
+            build_flags: 0x5,
+            geom_sig: 0xdead_beef,
+            cpu_blas_key: Some(0xfeed_face),
+        };
+        let matching = BlasSkipCandidate {
+            top: false,
+            rehydrate: false,
+            has_post_asks: false,
+            gpu: 0x1000_0000,
+            resource_raw: 0x1234,
+            build_flags: 0x5,
+            geom_sig: 0xdead_beef,
+            cpu_blas_key: Some(0xfeed_face),
+        };
+
+        // Disabled by default (VODKA_RTAS_OPT_V2=0).
+        assert!(!can_skip_unchanged_blas(false, Some(existing), matching));
+        // Enabled + exact match -> eligible to skip.
+        assert!(can_skip_unchanged_blas(true, Some(existing), matching));
+
+        // Missing existing structure -> must build.
+        assert!(!can_skip_unchanged_blas(true, None, matching));
+        // TLAS -> never skip.
+        assert!(!can_skip_unchanged_blas(true, Some(existing), BlasSkipCandidate { top: true, ..matching }));
+        // Rehydrate -> never skip.
+        assert!(!can_skip_unchanged_blas(true, Some(existing), BlasSkipCandidate { rehydrate: true, ..matching }));
+        // Post-build compacted size requested -> never skip.
+        assert!(!can_skip_unchanged_blas(true, Some(existing), BlasSkipCandidate { has_post_asks: true, ..matching }));
+        // Unverified / GPU-written / unwatched input (`cpu_blas_key: None`) -> never skip.
+        assert!(!can_skip_unchanged_blas(true, Some(existing), BlasSkipCandidate { cpu_blas_key: None, ..matching }));
+        // Different epoch / transform / input key -> must build.
+        assert!(!can_skip_unchanged_blas(
+            true,
+            Some(existing),
+            BlasSkipCandidate { cpu_blas_key: Some(0x1111_2222), ..matching }
+        ));
+        // Different dest GPU VA or resource -> must build.
+        assert!(!can_skip_unchanged_blas(
+            true,
+            Some(existing),
+            BlasSkipCandidate { gpu: 0x2000_0000, ..matching }
+        ));
+        assert!(!can_skip_unchanged_blas(
+            true,
+            Some(existing),
+            BlasSkipCandidate { resource_raw: 0x5678, ..matching }
+        ));
+        // Different build flags or geometry signature -> must build.
+        assert!(!can_skip_unchanged_blas(
+            true,
+            Some(existing),
+            BlasSkipCandidate { build_flags: 0x1, ..matching }
+        ));
+        assert!(!can_skip_unchanged_blas(
+            true,
+            Some(existing),
+            BlasSkipCandidate { geom_sig: 0xcafe_babe, ..matching }
+        ));
     }
 }
 
@@ -5551,9 +6164,206 @@ mod build_batch_tests {
     }
 }
 
-/// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
-const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+#[cfg(test)]
+mod tlas_refit_tests {
+    use std::ffi::OsStr;
+
+    use super::{
+        ALLOW_COMPACTION, ALLOW_UPDATE, DEFAULT_TLAS_REFIT_INTERVAL, ExistingTlasState, FastTraceMode, PERFORM_UPDATE,
+        TlasRefitCandidate, can_refit_tlas, effective_tlas_flags, fast_trace_flags_with, geom_signature,
+        parse_tlas_refit, parse_tlas_refit_interval, tlas_prebuild_scratch, tlas_refit_interval, tlas_refit_on,
+    };
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+    };
+
+    #[test]
+    fn tlas_refit_env_parsing_and_defaults() {
+        assert!(!tlas_refit_on());
+        assert_eq!(tlas_refit_interval(), DEFAULT_TLAS_REFIT_INTERVAL);
+
+        assert!(!parse_tlas_refit(None));
+        assert!(!parse_tlas_refit(Some(OsStr::new(""))));
+        assert!(!parse_tlas_refit(Some(OsStr::new("0"))));
+        assert!(!parse_tlas_refit(Some(OsStr::new("true"))));
+        assert!(parse_tlas_refit(Some(OsStr::new("1"))));
+
+        assert_eq!(parse_tlas_refit_interval(None), 8);
+        assert_eq!(parse_tlas_refit_interval(Some(OsStr::new(""))), 8);
+        assert_eq!(parse_tlas_refit_interval(Some(OsStr::new("0"))), 8);
+        assert_eq!(parse_tlas_refit_interval(Some(OsStr::new("abc"))), 8);
+        assert_eq!(parse_tlas_refit_interval(Some(OsStr::new("1"))), 1);
+        assert_eq!(parse_tlas_refit_interval(Some(OsStr::new("16"))), 16);
+        assert_eq!(parse_tlas_refit_interval(Some(OsStr::new(" 4 "))), 4);
+    }
+
+    #[test]
+    fn tlas_refit_flags_and_scratch_compose_with_rtas_opt() {
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+
+        // Off: flags unchanged for both TLAS and BLAS.
+        assert_eq!(effective_tlas_flags(true, fast_build, false), fast_build);
+        assert_eq!(effective_tlas_flags(false, fast_build, false), fast_build);
+
+        // On: adds ALLOW_UPDATE only for TLAS, leaves BLAS untouched.
+        let tlas_flags = effective_tlas_flags(true, fast_build, true);
+        assert_eq!(tlas_flags, fast_build | ALLOW_UPDATE);
+        assert_eq!(effective_tlas_flags(false, fast_build, true), fast_build);
+
+        // Composes cleanly with VODKA_RTAS_OPT=0 (promotes TLAS to FAST_TRACE) and =1 (keeps FAST_BUILD).
+        assert_eq!(fast_trace_flags_with(true, tlas_flags, FastTraceMode::Default, false), fast_trace | ALLOW_UPDATE);
+        assert_eq!(fast_trace_flags_with(true, tlas_flags, FastTraceMode::Default, true), fast_build | ALLOW_UPDATE);
+
+        // Scratch sizing ensures enough bytes for both build and update when TLAS refit is on.
+        assert_eq!(tlas_prebuild_scratch(true, 4096, 1024, 2048, true), 2048);
+        assert_eq!(tlas_prebuild_scratch(true, 4096, 4096, 2048, true), 4096);
+        assert_eq!(tlas_prebuild_scratch(true, 4096, 1024, 2048, false), 1024);
+        assert_eq!(tlas_prebuild_scratch(false, 4096, 1024, 2048, true), 1024);
+        assert_eq!(tlas_prebuild_scratch(true, 4096, 0, 0, true), 256);
+    }
+
+    #[test]
+    fn tlas_refit_eligibility_is_strictly_conservative() {
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let base_flags = fast_build | ALLOW_UPDATE;
+        let count = 512;
+        let sig = geom_signature(true, count, &[]);
+
+        let existing = ExistingTlasState {
+            top: true,
+            updatable: true,
+            gpu: 0x2000_0000,
+            resource_raw: 0xabcd,
+            build_flags: base_flags,
+            geom_sig: sig,
+            instance_count: count,
+            refit_streak: 0,
+        };
+        let matching = TlasRefitCandidate {
+            top: true,
+            rehydrate: false,
+            requested_flags: base_flags,
+            gpu: 0x2000_0000,
+            resource_raw: 0xabcd,
+            geom_sig: sig,
+            instance_count: count,
+            scratch_available: Some(4096),
+            update_scratch_needed: 2048,
+        };
+
+        // Disabled -> never refit.
+        assert!(!can_refit_tlas(false, 8, Some(existing), matching));
+        // Enabled + exact match -> eligible.
+        assert!(can_refit_tlas(true, 8, Some(existing), matching));
+
+        // First build (no existing structure) -> full rebuild.
+        assert!(!can_refit_tlas(true, 8, None, matching));
+        // BLAS -> never refit via TLAS path.
+        assert!(!can_refit_tlas(true, 8, Some(existing), TlasRefitCandidate { top: false, ..matching }));
+        // Rehydrate -> full rebuild.
+        assert!(!can_refit_tlas(true, 8, Some(existing), TlasRefitCandidate { rehydrate: true, ..matching }));
+        // Empty TLAS -> full rebuild.
+        assert!(!can_refit_tlas(true, 8, Some(existing), TlasRefitCandidate { instance_count: 0, ..matching }));
+        // Instance count change -> full rebuild.
+        assert!(!can_refit_tlas(
+            true,
+            8,
+            Some(existing),
+            TlasRefitCandidate {
+                instance_count: count + 1,
+                geom_sig: geom_signature(true, count + 1, &[]),
+                ..matching
+            }
+        ));
+        // Dest buffer GPU VA or resource change -> full rebuild.
+        assert!(!can_refit_tlas(true, 8, Some(existing), TlasRefitCandidate { gpu: 0x3000_0000, ..matching }));
+        assert!(!can_refit_tlas(true, 8, Some(existing), TlasRefitCandidate { resource_raw: 0xef01, ..matching }));
+        // Base build flags change -> full rebuild.
+        assert!(!can_refit_tlas(
+            true,
+            8,
+            Some(existing),
+            TlasRefitCandidate { requested_flags: ALLOW_UPDATE, ..matching }
+        ));
+        // Previous build lacked ALLOW_UPDATE -> full rebuild.
+        assert!(!can_refit_tlas(true, 8, Some(ExistingTlasState { updatable: false, ..existing }), matching));
+        // Already requesting PERFORM_UPDATE or ALLOW_COMPACTION -> not promoted here.
+        assert!(!can_refit_tlas(
+            true,
+            8,
+            Some(existing),
+            TlasRefitCandidate { requested_flags: base_flags | PERFORM_UPDATE, ..matching }
+        ));
+        assert!(!can_refit_tlas(
+            true,
+            8,
+            Some(existing),
+            TlasRefitCandidate { requested_flags: base_flags | ALLOW_COMPACTION, ..matching }
+        ));
+        // Insufficient title scratch -> full rebuild.
+        assert!(!can_refit_tlas(
+            true,
+            8,
+            Some(existing),
+            TlasRefitCandidate { scratch_available: Some(1024), update_scratch_needed: 2048, ..matching }
+        ));
+    }
+
+    #[test]
+    fn tlas_refit_periodic_full_rebuild_interval() {
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let base_flags = fast_build | ALLOW_UPDATE;
+        let count = 256;
+        let sig = geom_signature(true, count, &[]);
+
+        let mut existing = ExistingTlasState {
+            top: true,
+            updatable: true,
+            gpu: 0x2000_0000,
+            resource_raw: 0xabcd,
+            build_flags: base_flags,
+            geom_sig: sig,
+            instance_count: count,
+            refit_streak: 0,
+        };
+        let candidate = TlasRefitCandidate {
+            top: true,
+            rehydrate: false,
+            requested_flags: base_flags,
+            gpu: 0x2000_0000,
+            resource_raw: 0xabcd,
+            geom_sig: sig,
+            instance_count: count,
+            scratch_available: None,
+            update_scratch_needed: 1024,
+        };
+
+        // Interval 1: always full rebuild (0 refits).
+        assert!(!can_refit_tlas(true, 1, Some(existing), candidate));
+
+        // Default interval 8: frames 1..=7 refit (7 consecutive refits), frame 8 does full rebuild.
+        let mut refits = Vec::new();
+        for _frame in 1..=16 {
+            let did_refit = can_refit_tlas(true, 8, Some(existing), candidate);
+            refits.push(did_refit);
+            existing.refit_streak = if did_refit { existing.refit_streak + 1 } else { 0 };
+        }
+        assert_eq!(
+            refits,
+            vec![
+                true, true, true, true, true, true, true, false,
+                true, true, true, true, true, true, true, false,
+            ]
+        );
+    }
+}
+
+/// D3D12's (and the title's build descriptions') `ALLOW_UPDATE`, `ALLOW_COMPACTION`,
+/// and `PERFORM_UPDATE` build flags.
 const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
 const PERFORM_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
@@ -5600,6 +6410,8 @@ fn give_sizes(
             continue;
         };
         for &dest in &job.posts {
+            // At a direct-alloc ReBAR piece's address: its mapping, the card's memory.
+            let dest = crate::pieces::rebar::system_of(dest).unwrap_or(dest);
             // At a piece's address (`crate::pieces`): not memory; refused.
             if crate::pieces::holds(dest, 8) {
                 crate::pieces::refused(crate::pieces::Refused::PostBuild, dest, 8);
@@ -5905,18 +6717,28 @@ fn uav_barriers_or_global<'a>(resources: impl IntoIterator<Item = &'a ID3D12Reso
 }
 
 /// The UAV barriers that must precede a build whose batch cannot overlap
-/// the builds before it: scoped to every build destination (and the
-/// layer's scratch) when those resources are all known; global when a
-/// build uses the title's scratch, whose resource is not known here.
+/// the builds before it: scoped to every build destination, the layer's
+/// scratch, and any resolved title scratch resources when all are known;
+/// global when a build uses an unresolved title scratch or no resource is known.
+fn build_barriers_with_scratch(
+    resources: &[ID3D12Resource],
+    scratch: Option<&ID3D12Resource>,
+    title_scratch_resources: &[ID3D12Resource],
+    unresolved_title_scratch: bool,
+) -> Vec<D3D12_RESOURCE_BARRIER> {
+    if unresolved_title_scratch {
+        return vec![uav_barrier()];
+    }
+    uav_barriers_or_global(resources.iter().chain(scratch).chain(title_scratch_resources.iter()))
+}
+
+#[cfg(test)]
 fn build_barriers(
     resources: &[ID3D12Resource],
     scratch: Option<&ID3D12Resource>,
     title_scratch: bool,
 ) -> Vec<D3D12_RESOURCE_BARRIER> {
-    if title_scratch {
-        return vec![uav_barrier()];
-    }
-    uav_barriers_or_global(resources.iter().chain(scratch))
+    build_barriers_with_scratch(resources, scratch, &[], title_scratch)
 }
 
 /// Adds `resource` to the distinct build destinations `resources`.
@@ -7997,6 +8819,9 @@ mod cpu_overhaul_tests {
             compacted: None,
             refitted: false,
             updated: None,
+            cpu_blas_key: None,
+            instance_count: 0,
+            tlas_refit_streak: 0,
         }
     }
 
@@ -8223,6 +9048,39 @@ mod cpu_overhaul_tests {
         assert!(many.buffers.spilled(), "more than the inline eight");
         assert_eq!(many.buffers.len(), buffers.len());
         assert_scoped(&many.barriers(), &buffers.iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn build_barriers_with_scratch_scopes_or_falls_back_to_global() {
+        let Some(device) = warp_device() else {
+            eprintln!("no WARP device: scoped RTAS scratch barrier check skipped");
+            return;
+        };
+        let dest_a = warp_buffer(&device).expect("dest A");
+        let dest_b = warp_buffer(&device).expect("dest B");
+        let layer_scratch = warp_buffer(&device).expect("layer scratch");
+        let title_scratch = warp_buffer(&device).expect("title scratch");
+
+        // Resolved dest + layer scratch + title scratch (with duplicate) -> deduplicated scoped barriers.
+        let scoped = super::build_barriers_with_scratch(
+            &[dest_a.clone(), dest_b.clone()],
+            Some(&layer_scratch),
+            &[title_scratch.clone(), dest_a.clone()],
+            false,
+        );
+        assert_scoped(&scoped, &[&dest_a, &dest_b, &layer_scratch, &title_scratch]);
+
+        // Unresolved title scratch -> single global NULL UAV barrier even when other resources are known.
+        let global = super::build_barriers_with_scratch(
+            &[dest_a, dest_b],
+            Some(&layer_scratch),
+            &[title_scratch],
+            true,
+        );
+        assert_eq!(global.len(), 1);
+        assert_eq!(global[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+        // SAFETY: UAV barrier just built.
+        assert!(unsafe { global[0].Anonymous.UAV.pResource.is_none() });
     }
 
     /// A standalone WARP device (none: no WARP here).

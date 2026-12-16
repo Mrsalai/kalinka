@@ -2694,12 +2694,18 @@ impl Shadow {
         // maps, written in place at first use and closes ([`objdirect`]); else, or where it
         // cannot be made, as before.
         let direct = if crate::bufobj::direct_wanted() {
-            host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null())
+            crate::ownedslab::rebar_shadow_buffer(size)
+                .map(|(buffer, map, placed)| (buffer, map, Some(placed)))
+                .or_else(|| {
+                    host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+                        .filter(|(_, map)| !map.is_null())
+                        .map(|(buffer, map)| (buffer, map, None))
+                })
         } else {
             None
         };
         let (buffer, object_direct, slab) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
+            Some((buffer, map, placed)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), placed),
             None => match crate::ownedslab::shadow_buffer(size, false) {
                 Some((buffer, placed)) => (buffer, None, Some(placed)),
                 None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
@@ -2737,6 +2743,7 @@ impl Shadow {
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        list.invalidate_readable();
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
         self.place.wrote();
         // The fed heap: what shaders write stays in its card buffer, and
@@ -4839,6 +4846,38 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .take(64)
         .find(|(_, e)| e.end > address)
         .map(|(k, e)| (k.0, e.end - k.0))
+}
+
+/// Non-allocating lookup of an already-materialized host buffer uniquely
+/// covering title range `[address, address + len)`. Returns `None` if no
+/// host copy exists yet or if another registered buffer aliases inside the
+/// range (callers such as scoped buffer barriers fall back to a global barrier).
+pub(crate) fn existing_buffer(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if len == 0 {
+        return None;
+    }
+    let end = address.checked_add(len)?;
+    if crate::pieces::holds(address, len) {
+        let shadow = crate::pieces::answer(address)?;
+        let (start, span_len) = shadow.span();
+        if address >= start && end <= start.saturating_add(span_len) {
+            return Some(shadow);
+        }
+        return None;
+    }
+    if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
+        return Some(Arc::clone(fed));
+    }
+    let map = buffers();
+    let (_, entry, _) = holding_entry(&map, address, end)?;
+    if next_start_above(&map, address) < end {
+        return None;
+    }
+    let shadow = entry.shadow.as_ref()?;
+    if entry.object.is_none() || entry.object.as_ref().is_some_and(|o| o.in_class()) {
+        return Some(shadow.clone());
+    }
+    None
 }
 
 /// The copy of the innermost title buffer holding `[address, address +

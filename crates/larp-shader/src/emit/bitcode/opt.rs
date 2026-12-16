@@ -66,6 +66,123 @@ mod amd_branches;
 mod guarded;
 use amd_branches::AmdBranches;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_VGPR_LICM_CAP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_LOAD_DISTANCE: std::cell::Cell<Option<Option<usize>>> = const { std::cell::Cell::new(None) };
+    static TEST_HANDLE_DISTANCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_RAW_CONTAINMENT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_BLACKWELL_OCCUPANCY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+const DEFAULT_LOAD_DISTANCE_MAX: usize = 32;
+const HANDLE_DISTANCE_MAX_INSTS: usize = 32;
+const RAW_CONTAINMENT_MAX_DIST: usize = 64;
+const BLACKWELL_OCC_MAX_DIST: usize = 32;
+const BLACKWELL_OCC_LICM_MAX_HOIST: usize = 16;
+
+fn parse_env_bool(val: &str) -> bool {
+    matches!(val.trim(), "1" | "true" | "TRUE" | "on" | "ON")
+}
+
+fn parse_load_distance_max(val: Option<&str>) -> usize {
+    val.and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_LOAD_DISTANCE_MAX)
+}
+
+/// `VODKA_VGPR_LICM_CAP=1`: avoids hoisting cheap single-cycle integer ALU / casts out of
+/// large (>100-inst) loops in `hoist_loop_invariant` to reduce live-range VGPR pressure on
+/// high-VGPR shaders. Default off; included in `crate::SWITCHES`.
+pub(crate) fn vgpr_licm_cap() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_VGPR_LICM_CAP.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VODKA_VGPR_LICM_CAP")
+            .ok()
+            .is_some_and(|v| parse_env_bool(&v))
+    })
+}
+
+/// `VODKA_L_LOAD_DISTANCE=1`: refuses merging a raw load component in
+/// `coalesce_raw_loads` when doing so pulls it across more than
+/// `VODKA_L_LOAD_DISTANCE_MAX` (default 32) intervening instructions or across
+/// an intervening texture/sample operation. Default off; included in
+/// `crate::SWITCHES`.
+pub(crate) fn load_distance_limit() -> Option<usize> {
+    #[cfg(test)]
+    if let Some(v) = TEST_LOAD_DISTANCE.get() {
+        return v;
+    }
+    static LIMIT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let on = std::env::var("VODKA_L_LOAD_DISTANCE")
+            .ok()
+            .is_some_and(|v| parse_env_bool(&v));
+        if !on {
+            return None;
+        }
+        let max_dist = parse_load_distance_max(std::env::var("VODKA_L_LOAD_DISTANCE_MAX").ok().as_deref());
+        Some(max_dist)
+    })
+}
+
+/// `VODKA_L_HANDLE_DISTANCE=1`: in `hoist_heap_handles`, vetoes sibling
+/// hoisting of `createHandleFromHeap` / `annotateHandle` chains when the
+/// common dominator is outside a loop containing only one consumer, or when
+/// hoisting stretches a handle's live range across a long branch/block or
+/// unrelated texture/sample ops. Default off; included in `crate::SWITCHES`.
+pub(crate) fn handle_distance_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_HANDLE_DISTANCE.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VODKA_L_HANDLE_DISTANCE")
+            .ok()
+            .is_some_and(|v| parse_env_bool(&v))
+    })
+}
+
+/// `VODKA_L_RAW_CONTAINMENT=1`: in the same basic block, reuses `extractvalue`
+/// lanes from an earlier wider raw SRV vector load when a later nearby scalar
+/// or pair raw SRV load is wholly covered by it. Default off; included in
+/// `crate::SWITCHES`.
+pub(crate) fn raw_containment_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_RAW_CONTAINMENT.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VODKA_L_RAW_CONTAINMENT")
+            .ok()
+            .is_some_and(|v| parse_env_bool(&v))
+    })
+}
+
+/// `VODKA_BLACKWELL_OCCUPANCY=1`: caps VGPR live-range bloat on high-pressure
+/// shaders by making `place_descriptors` phase-local (refusing to hoist across
+/// >32 insts or intervening texture/sample ops), bounding `DOM_LOADS` reuse so
+/// dominating loads are not kept live across loop boundaries or >32 insts, and
+/// budgeting `hoist_loop_invariant` on large loops. Default off; included in
+/// `crate::SWITCHES`.
+pub(crate) fn blackwell_occupancy_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_BLACKWELL_OCCUPANCY.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VODKA_BLACKWELL_OCCUPANCY")
+            .ok()
+            .is_some_and(|v| parse_env_bool(&v))
+    })
+}
+
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
 /// Constants folded, identities removed.
@@ -633,6 +750,37 @@ impl Tree {
             .map(|h| h.map(|h| self.idom[h]))
             .collect()
     }
+
+    /// For each block, the header of the innermost natural loop containing it.
+    fn innermost_loop_headers(&self) -> Vec<Option<usize>> {
+        let mut headers = vec![None::<usize>; self.preds.len()];
+        let mut seen = vec![usize::MAX; self.preds.len()];
+        for &header in &self.order[1..] {
+            let mut stack = Vec::new();
+            for &tail in &self.preds[header] {
+                if self.common(header, tail) == header {
+                    stack.push(tail);
+                }
+            }
+            if stack.is_empty() {
+                continue;
+            }
+            stack.push(header);
+            while let Some(b) = stack.pop() {
+                if seen[b] == header {
+                    continue;
+                }
+                seen[b] = header;
+                if headers[b].is_none_or(|old| self.depth[header] > self.depth[old]) {
+                    headers[b] = Some(header);
+                }
+                if b != header {
+                    stack.extend(&self.preds[b]);
+                }
+            }
+        }
+        headers
+    }
 }
 
 struct RawRead {
@@ -651,6 +799,8 @@ struct DescriptorValue {
     common: usize,
     move_to: Option<usize>,
     across_blocks: bool,
+    forced_by_user: bool,
+    occs: Vec<(usize, u32)>,
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -2278,6 +2428,9 @@ impl Module {
             self.merge(passes & (REUSE | FIXED), cfg);
         }
         if passes & (LOADS | DEAD) == (LOADS | DEAD) {
+            if raw_containment_enabled() {
+                self.reuse_contained_raw_loads();
+            }
             static FORWARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if self.abi_wide()
                 && *FORWARD.get_or_init(|| crate::emit::lower::env_switch_on("LARP_FORWARD_RAW_LANES"))
@@ -2286,6 +2439,9 @@ impl Module {
                 self.drop_dead();
             }
             self.narrow_raw_loads();
+        }
+        if super::super::aligned_raw_loads() {
+            self.upgrade_raw_buffer_alignment();
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -2405,14 +2561,20 @@ impl Module {
                         last = Some((pos, mode));
                     }
                 } else {
+                    let tgsm_only_prev = super::super::wave64_fast_forms()
+                        && last.is_some_and(|(_, prev_mode)| (prev_mode & (2 | 4)) == 0);
                     let sync_break = match &self.insts[inst_idx as usize].op {
                         Op::Load(..) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
                         Op::Call(f, _) => {
-                            self.funcs[*f as usize].name == "dx.op.barrier"
-                                || matches!(
-                                    self.class(&effects, inst_idx),
-                                    Effect::Reads | Effect::Writes
-                                )
+                            if self.funcs[*f as usize].name == "dx.op.barrier" {
+                                true
+                            } else {
+                                match self.class(&effects, inst_idx) {
+                                    Effect::Writes => true,
+                                    Effect::Reads => !tgsm_only_prev,
+                                    _ => false,
+                                }
+                            }
                         }
                         _ => false,
                     };
@@ -2430,6 +2592,67 @@ impl Module {
                 });
             }
             self.blocks[b].body = body;
+        }
+    }
+
+    /// `VODKA_ALIGNED_RAW_LOADS=1`: conservatively upgrade `rawBufferLoad` /
+    /// `rawBufferStore` alignment from `4` to `16` (4-dword access with provably
+    /// 16-byte aligned byte offset) or `8` (2/3/4-dword access with provably
+    /// 8-byte aligned byte offset). Falls back to existing alignment whenever
+    /// alignment cannot be proven for every lane.
+    fn upgrade_raw_buffer_alignment(&mut self) {
+        let mut updates: Vec<(u32, usize, u32)> = Vec::new();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                let Op::Call(f, ref args) = self.insts[id as usize].op else {
+                    continue;
+                };
+                let (align_idx, mask_v, index_v, elem_off) =
+                    match self.funcs[f as usize].name.as_str() {
+                        "dx.op.rawBufferLoad.i32" | "dx.op.rawBufferLoad.f32"
+                            if args.len() == 6 =>
+                        {
+                            (5usize, args[4], args[2], args[3])
+                        }
+                        "dx.op.rawBufferStore.i32" | "dx.op.rawBufferStore.f32"
+                            if args.len() == 10 =>
+                        {
+                            (9usize, args[8], args[2], args[3])
+                        }
+                        _ => continue,
+                    };
+                if !self.undef_value(elem_off) || self.undef_value(index_v) {
+                    continue;
+                }
+                let width = match self.int_k(mask_v) {
+                    Some((8, 3)) => 2u32,
+                    Some((8, 7)) => 3u32,
+                    Some((8, 15)) => 4u32,
+                    _ => continue,
+                };
+                let Some((32, cur_align)) = self.int_k(args[align_idx]) else {
+                    continue;
+                };
+                if cur_align < 4 {
+                    continue;
+                }
+                let target_align = if width == 4 && self.low_bits_zero(index_v, 4, 8) {
+                    16u32
+                } else if width >= 2 && self.low_bits_zero(index_v, 3, 8) {
+                    8u32
+                } else {
+                    4u32
+                };
+                if u64::from(target_align) > cur_align {
+                    updates.push((id, align_idx, target_align));
+                }
+            }
+        }
+        for (id, align_idx, target_align) in updates {
+            let align_v = self.i32(target_align);
+            if let Op::Call(_, ref mut args) = self.insts[id as usize].op {
+                args[align_idx] = align_v;
+            }
         }
     }
 
@@ -4570,6 +4793,13 @@ impl Module {
             Some(&Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b))
             | Some(&Op::Select(_, a, b)) => aligned(a) && aligned(b),
             Some(&Op::Bin(Bin::And, a, b)) => aligned(a) || aligned(b),
+            Some(Op::Call(f, args))
+                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3
+                    && matches!(self.int_k(args[0]), Some((32, 38 | 40))) =>
+            {
+                aligned(args[1]) && aligned(args[2])
+            }
             Some(Op::Phi(incoming)) if !incoming.is_empty() => {
                 incoming.iter().all(|&(inc, _)| {
                     if inc == v {
@@ -6597,6 +6827,7 @@ impl Module {
         }
         let loop_only = mode != DescMode::Full;
         let high_pressure = mode == DescMode::CappedLoop4_2;
+        let blackwell_occ = blackwell_occupancy_enabled();
         let tree = self.dominator_tree();
         let preheader = tree.loop_preheaders();
         let outside_loops = |mut b: usize| {
@@ -6637,12 +6868,15 @@ impl Module {
                         common: b,
                         move_to: None,
                         across_blocks: false,
+                        forced_by_user: false,
+                        occs: Vec::new(),
                     });
                     in_loop_uses.push(0);
                     n
                 });
                 numbers[i as usize] = Some(n);
                 let value = &mut values[n];
+                value.occs.push((b, i));
                 value.across_blocks |= b != value.common;
                 value.common = tree.common(b, value.common);
                 if preheader[b].is_some() {
@@ -6703,19 +6937,69 @@ impl Module {
 
         // Visit users before their operands. Each operand must dominate
         // both its original occurrences and the new place of its user.
+        let num_blocks = self.blocks.len();
         for n in (0..values.len()).rev() {
-            let value = &values[n];
-            if value.move_to.is_none() {
+            if values[n].move_to.is_none() {
                 continue;
             }
-            let i = value.inst;
-            let at = outside_loops(value.common);
+            let at = outside_loops(values[n].common);
+            if blackwell_occ && !values[n].forced_by_user {
+                // Phase-local descriptor placement: refuse to hoist descriptor
+                // creation across >BLACKWELL_OCC_MAX_DIST instructions or
+                // intervening texture/sample ops when it would extend live ranges.
+                let stretches_too_far = values[n].occs.iter().any(|&(occ_b, occ_id)| {
+                    let mut spanned_insts = 0usize;
+                    let mut spanned_tex_ops = 0usize;
+                    for &inst_id in &self.blocks[occ_b].body {
+                        if inst_id == occ_id {
+                            break;
+                        }
+                        spanned_insts += 1;
+                        if self.is_texture_or_sample_op(inst_id) {
+                            spanned_tex_ops += 1;
+                        }
+                    }
+                    if occ_b != at {
+                        let mut cur = tree.idom[occ_b];
+                        while cur != at && cur < num_blocks {
+                            for &inst_id in &self.blocks[cur].body {
+                                spanned_insts += 1;
+                                if self.is_texture_or_sample_op(inst_id) {
+                                    spanned_tex_ops += 1;
+                                }
+                            }
+                            let next = tree.idom[cur];
+                            if next == cur {
+                                break;
+                            }
+                            cur = next;
+                        }
+                        // `place_descriptors` prepends to `prefix[at]`, so `at`'s
+                        // own body is also spanned when moving from a descendant.
+                        if cur == at {
+                            for &inst_id in &self.blocks[at].body {
+                                spanned_insts += 1;
+                                if self.is_texture_or_sample_op(inst_id) {
+                                    spanned_tex_ops += 1;
+                                }
+                            }
+                        }
+                    }
+                    spanned_tex_ops > 0 || spanned_insts > BLACKWELL_OCC_MAX_DIST
+                });
+                if stretches_too_far {
+                    values[n].move_to = None;
+                    continue;
+                }
+            }
+            let i = values[n].inst;
             values[n].move_to = Some(at);
             for_each_operand(&self.insts[i as usize].op, |v| {
                 if let V::Inst(i) = v {
                     let operand = &mut values[numbers[i as usize].expect("invariant operand")];
                     operand.common = tree.common(operand.common, at);
                     operand.move_to = Some(operand.common);
+                    operand.forced_by_user = true;
                 }
             });
         }
@@ -7003,6 +7287,9 @@ impl Module {
         let fixed = (passes & FIXED != 0).then_some(immutable_reads);
         let regions = (passes & DOM_LOADS != 0 && cfg.dom_loads)
             .then(|| self.memory_regions(&tree, &effects));
+        let blackwell_occ = blackwell_occupancy_enabled();
+        let dom_loop_headers =
+            (blackwell_occ && regions.is_some()).then(|| tree.innermost_loop_headers());
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut uniform = (passes & IDIOMS != 0).then(|| vec![false; self.insts.len()]);
         let mut changed = false;
@@ -7047,8 +7334,9 @@ impl Module {
         let mut known = InstSet::default();
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
         let mut local_known = InstSet::default();
-        let mut known_dom_loads: FxHashMap<Key, V> = FxHashMap::default();
-        let mut dom_loads_undo: Vec<Key> = Vec::new();
+        let mut known_dom_loads: FxHashMap<Key, (V, usize, usize)> = FxHashMap::default();
+        let mut dom_loads_undo: Vec<(Key, Option<(V, usize, usize)>)> = Vec::new();
+        let mut dom_inst_depth: usize = 0;
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
         let mut facts = Facts::new(self.insts.len());
@@ -7056,18 +7344,29 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(usize, usize, usize, usize, usize),
+            Leave(usize, usize, usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(known_mark, dom_mark, bits_mark, cmp_mark, or_mark) => {
+                Step::Leave(
+                    known_mark,
+                    dom_mark,
+                    bits_mark,
+                    cmp_mark,
+                    or_mark,
+                    depth_mark,
+                ) => {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
                     }
-                    for k in dom_loads_undo.drain(dom_mark..) {
-                        known_dom_loads.remove(&k);
+                    for (k, prev) in dom_loads_undo.drain(dom_mark..).rev() {
+                        if let Some(v) = prev {
+                            known_dom_loads.insert(k, v);
+                        } else {
+                            known_dom_loads.remove(&k);
+                        }
                     }
                     for idx in facts.bits_undo.drain(bits_mark..) {
                         facts.bits[idx as usize] = 0;
@@ -7078,6 +7377,7 @@ impl Module {
                     for pair in facts.or_pairs_undo.drain(or_mark..) {
                         facts.or_pairs.remove(&pair);
                     }
+                    dom_inst_depth = depth_mark;
                     continue;
                 }
             };
@@ -7086,6 +7386,7 @@ impl Module {
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
             let or_mark = facts.or_pairs_undo.len();
+            let depth_mark = dom_inst_depth;
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             if passes & FACTS != 0
@@ -7250,13 +7551,24 @@ impl Module {
                     && class == Effect::Reads
                     && let Some(key) = self.raw_srv_key(i, region)
                 {
-                    if let Some(&first) = known_dom_loads.get(&key) {
+                    let can_reuse = known_dom_loads.get(&key).copied().filter(|&(_, def_b, def_depth)| {
+                        if !blackwell_occ {
+                            return true;
+                        }
+                        let same_loop = dom_loop_headers
+                            .as_ref()
+                            .is_none_or(|lh| lh[def_b] == lh[b]);
+                        let within_dist =
+                            dom_inst_depth.saturating_sub(def_depth) <= BLACKWELL_OCC_MAX_DIST;
+                        same_loop && within_dist
+                    });
+                    if let Some((first, _, _)) = can_reuse {
                         repl[i as usize] = Some(first);
                         changed = true;
                         continue;
                     }
-                    known_dom_loads.insert(key.clone(), V::Inst(i));
-                    dom_loads_undo.push(key);
+                    let prev = known_dom_loads.insert(key.clone(), (V::Inst(i), b, dom_inst_depth));
+                    dom_loads_undo.push((key, prev));
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
@@ -7283,6 +7595,7 @@ impl Module {
                     region = self.blocks.len() + i as usize;
                     read.clear();
                 }
+                dom_inst_depth += 1;
                 kept.push(i);
             }
             self.blocks[b].body = kept;
@@ -7291,7 +7604,14 @@ impl Module {
                 let c = if has_bits { known_bit(&facts.bits, c) } else { c };
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(known_mark, dom_mark, bits_mark, cmp_mark, or_mark));
+            steps.push(Step::Leave(
+                known_mark,
+                dom_mark,
+                bits_mark,
+                cmp_mark,
+                or_mark,
+                depth_mark,
+            ));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -8530,6 +8850,17 @@ impl Module {
         reached
     }
 
+    fn is_texture_or_sample_op(&self, inst_id: u32) -> bool {
+        let Op::Call(f, _) = &self.insts[inst_id as usize].op else {
+            return false;
+        };
+        let name = self.funcs[*f as usize].name.as_str();
+        name.starts_with("dx.op.sample")
+            || name.starts_with("dx.op.textureLoad")
+            || name.starts_with("dx.op.textureGather")
+            || name.starts_with("dx.op.calculateLOD")
+    }
+
     /// Reassociates `add(other, or/add(base, k))` into `or(add(other, base), k)`
     /// when both `other` and `base` have all low bits covering `k` provably zero.
     fn reassociate_aligned_add_or(&mut self) -> bool {
@@ -9343,6 +9674,7 @@ impl Module {
             off: u32,
             width: u32,
             addr: V,
+            align: u32,
         }
 
         let mut any_changed = false;
@@ -9377,7 +9709,15 @@ impl Module {
                 ) {
                     continue;
                 }
-                if self.int_k(*align_v) != Some((32, 4)) {
+                let Some((32, align_k)) = self.int_k(*align_v) else {
+                    continue;
+                };
+                let align_ok = if super::super::aligned_raw_loads() {
+                    matches!(align_k, 4 | 8 | 16)
+                } else {
+                    align_k == 4
+                };
+                if !align_ok {
                     continue;
                 }
                 let Some((8, mask_bits)) = self.int_k(*mask_v) else {
@@ -9428,6 +9768,7 @@ impl Module {
                         off,
                         width,
                         addr: *index,
+                        align: align_k as u32,
                     });
             }
             if by_key.is_empty() {
@@ -9592,9 +9933,18 @@ impl Module {
                         continue;
                     };
 
+                    let merged_align = if super::super::aligned_raw_loads() {
+                        let min_align = run.iter().map(|c| c.align).min().unwrap_or(4);
+                        Some(self.i32(min_align))
+                    } else {
+                        None
+                    };
                     if let Op::Call(_, ref mut args) = self.insts[min_cand.inst as usize].op {
                         args[2] = wide_addr;
                         args[4] = wide_mask;
+                        if let Some(a) = merged_align {
+                            args[5] = a;
+                        }
                     }
                     if min_cand.pos != first_pos {
                         removed[min_cand.pos] = true;
@@ -9652,6 +10002,183 @@ impl Module {
             }
         }
         any_changed
+    }
+
+    /// `VODKA_L_RAW_CONTAINMENT=1`: in the same basic block, when a later
+    /// scalar or pair raw SRV load is wholly covered by an earlier wider raw
+    /// SRV vector load (identical handle, element type, proven non-wrapping
+    /// byte interval, valid in-bounds, unchanged memory epoch without
+    /// intervening writes/barriers, non-UAV/non-volatile/non-status, nearby
+    /// within distance cap), reuses the corresponding `extractvalue` lanes
+    /// instead of issuing a redundant load.
+    fn reuse_contained_raw_loads(&mut self) -> bool {
+        let max_dist = load_distance_limit().unwrap_or(RAW_CONTAINMENT_MAX_DIST);
+        let mut repl_extract: FxHashMap<(u32, u32), (V, u32)> = FxHashMap::default();
+        let mut only_extract_uses = vec![true; self.insts.len()];
+        for blk in &self.blocks {
+            for &p in &blk.phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    if let V::Inst(id) = v {
+                        only_extract_uses[id as usize] = false;
+                    }
+                });
+            }
+            for &id in &blk.body {
+                if matches!(self.insts[id as usize].op, Op::Extract(V::Inst(_), 0..=3)) {
+                    continue;
+                }
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        only_extract_uses[src as usize] = false;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(id), _, _)) = blk.term {
+                only_extract_uses[id as usize] = false;
+            }
+        }
+        let effects = self.effects();
+
+        #[derive(Clone, Copy)]
+        struct EarlierLoad {
+            pos: usize,
+            inst: u32,
+            off: u32,
+            width: u32,
+        }
+
+        let mut any_changed = false;
+        let num_blocks = self.blocks.len();
+        for b in 0..num_blocks {
+            let body_len = self.blocks[b].body.len();
+            let mut active: BTreeMap<(V, Vec<V>, bool, u32), Vec<EarlierLoad>> = BTreeMap::new();
+            let mut removed = vec![false; body_len];
+            for pos in 0..body_len {
+                let id = self.blocks[b].body[pos];
+                if self.class(&effects, id) == Effect::Writes || self.barrier_mode(id).is_some() {
+                    active.clear();
+                    continue;
+                }
+                let Some((f, args, _)) = self.raw_srv_load(id) else {
+                    continue;
+                };
+                if !only_extract_uses[id as usize] {
+                    continue;
+                }
+                let [_, handle, index, elem_off, mask_v, align_v] = args else {
+                    continue;
+                };
+                if !matches!(
+                    elem_off,
+                    V::Const(c) if matches!(self.consts[*c as usize].1, Const::Undef)
+                ) {
+                    continue;
+                }
+                let Some((32, align_k)) = self.int_k(*align_v) else {
+                    continue;
+                };
+                let align_ok = if super::super::aligned_raw_loads() {
+                    matches!(align_k, 4 | 8 | 16)
+                } else {
+                    align_k == 4
+                };
+                if !align_ok {
+                    continue;
+                }
+                let Some((8, mask_bits)) = self.int_k(*mask_v) else {
+                    continue;
+                };
+                let width = match mask_bits {
+                    1 => 1,
+                    3 => 2,
+                    7 => 3,
+                    15 => 4,
+                    _ => continue,
+                };
+                let Some((terms, off, clamped_2gb)) = self.raw_load_terms_offset_simple(*index) else {
+                    continue;
+                };
+                if !terms.is_empty() && off >= 0x1000_0000 {
+                    continue;
+                }
+                let Some(_) = off.checked_add(4 * width) else {
+                    continue;
+                };
+                let key = (*handle, terms, clamped_2gb, f);
+                if width <= 2
+                    && let Some(prev_list) = active.get(&key)
+                {
+                    let found = prev_list.iter().rev().find_map(|prev| {
+                        if prev.width <= width {
+                            return None;
+                        }
+                        let intervening = pos.saturating_sub(prev.pos + 1);
+                        if intervening > max_dist {
+                            return None;
+                        }
+                        if off < prev.off || (off - prev.off) % 4 != 0 {
+                            return None;
+                        }
+                        let lane_base = (off - prev.off) / 4;
+                        if lane_base.checked_add(width).is_some_and(|end| end <= prev.width) {
+                            Some((prev.inst, lane_base))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((prev_inst, lane_base)) = found {
+                        for k in 0..width {
+                            repl_extract.insert((id, k), (V::Inst(prev_inst), lane_base + k));
+                        }
+                        removed[pos] = true;
+                        any_changed = true;
+                        continue;
+                    }
+                }
+                if width >= 2 {
+                    active.entry(key).or_default().push(EarlierLoad {
+                        pos,
+                        inst: id,
+                        off,
+                        width,
+                    });
+                }
+            }
+            if removed.iter().any(|&r| r) {
+                let old_body = std::mem::take(&mut self.blocks[b].body);
+                self.blocks[b].body = old_body
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(pos, id)| (!removed[pos]).then_some(id))
+                    .collect();
+            }
+        }
+        if !repl_extract.is_empty() {
+            for inst in &mut self.insts {
+                if let Op::Extract(V::Inst(src), k) = inst.op
+                    && let Some(&(new_v, new_k)) = repl_extract.get(&(src, k))
+                {
+                    inst.op = Op::Extract(new_v, new_k);
+                }
+            }
+        }
+        any_changed
+    }
+
+    fn raw_load_terms_offset_simple(&self, v: V) -> Option<(Vec<V>, u32, bool)> {
+        // Peel the top-level 2 GiB Blackwell raw-buffer OOB clamp (`0x7fff_ffc0`,
+        // 64 KiB past `CONSTANTS_REACH = 0x7fff_0000`) when the inner address is
+        // split solely via provably non-wrapping additions/ORs.
+        if let Some(op) = self.op_of(v)
+            && let Some((inner, 0x7fff_ffc0)) = self.umin_limit(op)
+        {
+            let mut terms = Vec::new();
+            let mut offset = 0u32;
+            self.split_byte_address(inner, 6, &mut terms, &mut offset);
+            terms.sort_unstable();
+            return Some((terms, offset, true));
+        }
+        None
     }
 
     fn split_wrapping_sum(&self, at: V, depth: u32, terms: &mut Vec<V>, offset: &mut u32) {
@@ -10928,6 +11455,8 @@ impl Module {
     /// cbuffer/immutable-table loads, invariant address arithmetic) out of
     /// natural loops into their single unconditional preheader.
     fn hoist_loop_invariant(&mut self, mode: LicmMode) -> bool {
+        let licm_cap = vgpr_licm_cap();
+        let blackwell_occ = blackwell_occupancy_enabled();
         let n = self.blocks.len();
         if mode == LicmMode::None || n == 0 {
             return false;
@@ -10956,6 +11485,7 @@ impl Module {
             }
         }
         let mut any_changed = false;
+        let mut total_hoisted_per_header: FxHashMap<usize, usize> = FxHashMap::default();
         // Innermost headers appear latest in reverse postorder; outer loops may
         // still inherit newly hoisted instructions, so iterate while progress holds.
         loop {
@@ -10997,6 +11527,14 @@ impl Module {
                     .copied()
                     .filter(|&b| in_loop[b])
                     .collect();
+                let loop_insts: usize = loop_blocks
+                    .iter()
+                    .map(|&b| self.blocks[b].body.len())
+                    .sum();
+                let large_loop = licm_cap && loop_insts > 100;
+                let occ_large_loop =
+                    blackwell_occ && (loop_insts > 80 || self.insts.len() > 800);
+                let mut hoisted_count = *total_hoisted_per_header.get(&h).unwrap_or(&0);
                 let mut hoisted = Vec::new();
                 const MAX_HIGH_PRESSURE_HOIST: usize = 12;
                 for &b in &loop_blocks {
@@ -11004,7 +11542,31 @@ impl Module {
                     let body = std::mem::take(&mut self.blocks[b].body);
                     let mut keep = Vec::with_capacity(body.len());
                     for id in body {
-                        let allow = if high_pressure {
+                        let skip_cheap_alu = (large_loop || occ_large_loop)
+                            && matches!(
+                                &self.insts[id as usize].op,
+                                Op::Bin(
+                                    Bin::Add
+                                        | Bin::Sub
+                                        | Bin::Shl
+                                        | Bin::LShr
+                                        | Bin::AShr
+                                        | Bin::And
+                                        | Bin::Or
+                                        | Bin::Xor,
+                                    ..
+                                ) | Op::Cast(..)
+                            )
+                            || (occ_large_loop
+                                && matches!(
+                                    &self.insts[id as usize].op,
+                                    Op::Cmp(..) | Op::Select(..) | Op::Extract(..)
+                                ));
+                        let over_budget =
+                            occ_large_loop && hoisted_count >= BLACKWELL_OCC_LICM_MAX_HOIST;
+                        let allow = if skip_cheap_alu || over_budget {
+                            false
+                        } else if high_pressure {
                             if !in_header || hoisted.len() >= MAX_HIGH_PRESSURE_HOIST {
                                 false
                             } else if self.class(&effects, id) != Effect::Pure {
@@ -11033,6 +11595,7 @@ impl Module {
                         {
                             def_block[id as usize] = preheader;
                             hoisted.push(id);
+                            hoisted_count += 1;
                             round_changed = true;
                             any_changed = true;
                         } else {
@@ -11042,6 +11605,7 @@ impl Module {
                     self.blocks[b].body = keep;
                 }
                 if !hoisted.is_empty() {
+                    total_hoisted_per_header.insert(h, hoisted_count);
                     self.blocks[preheader].body.extend(hoisted);
                 }
             }
@@ -12874,6 +13438,8 @@ impl Module {
             }
         }
 
+        let handle_distance = handle_distance_enabled();
+
         let mut any_changed = false;
         for _ in 0..8 {
             let tree = self.dominator_tree();
@@ -12897,6 +13463,41 @@ impl Module {
                     b = tree.idom[b];
                 }
                 a
+            };
+
+            let natural_loops: Vec<Vec<bool>> = if handle_distance {
+                let mut headers: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+                for &h in &tree.order {
+                    for &p in &tree.preds[h] {
+                        if Self::dominates(&tree.idom, h, p) {
+                            headers.entry(h).or_default().push(p);
+                        }
+                    }
+                }
+                let mut loops = Vec::with_capacity(headers.len());
+                for (h, tails) in headers {
+                    let mut in_loop = vec![false; n];
+                    in_loop[h] = true;
+                    let mut work = Vec::new();
+                    for t in tails {
+                        if !in_loop[t] {
+                            in_loop[t] = true;
+                            work.push(t);
+                        }
+                    }
+                    while let Some(b) = work.pop() {
+                        for &p in &tree.preds[b] {
+                            if p < n && !in_loop[p] {
+                                in_loop[p] = true;
+                                work.push(p);
+                            }
+                        }
+                    }
+                    loops.push(in_loop);
+                }
+                loops
+            } else {
+                Vec::new()
             };
 
             let mut def_block = vec![usize::MAX; self.insts.len()];
@@ -12957,6 +13558,56 @@ impl Module {
                 });
                 if !ready {
                     continue;
+                }
+                let rep_is_handle = matches!(
+                    &self.insts[rep as usize].op,
+                    Op::Call(f, _)
+                        if matches!(
+                            self.funcs[*f as usize].name.as_str(),
+                            "dx.op.createHandleFromHeap" | "dx.op.annotateHandle"
+                        )
+                );
+                if handle_distance && rep_is_handle {
+                    // Veto if LCA is outside a loop that contains only one consumer.
+                    let crosses_single_consumer_loop = natural_loops.iter().any(|in_loop| {
+                        !in_loop[lca] && occs.iter().filter(|&&(b, _)| in_loop[b]).count() == 1
+                    });
+                    if crosses_single_consumer_loop {
+                        continue;
+                    }
+                    // Veto if hoisting stretches the handle across unrelated
+                    // texture/sample ops or a long branch/block.
+                    let stretches_too_far = occs.iter().any(|&(occ_b, occ_id)| {
+                        let mut spanned_insts = 0usize;
+                        let mut spanned_tex_ops = 0usize;
+                        for &inst_id in &self.blocks[occ_b].body {
+                            if inst_id == occ_id {
+                                break;
+                            }
+                            spanned_insts += 1;
+                            if self.is_texture_or_sample_op(inst_id) {
+                                spanned_tex_ops += 1;
+                            }
+                        }
+                        let mut cur = tree.idom[occ_b];
+                        while cur != lca && cur < n {
+                            for &inst_id in &self.blocks[cur].body {
+                                spanned_insts += 1;
+                                if self.is_texture_or_sample_op(inst_id) {
+                                    spanned_tex_ops += 1;
+                                }
+                            }
+                            let next = tree.idom[cur];
+                            if next == cur {
+                                break;
+                            }
+                            cur = next;
+                        }
+                        spanned_tex_ops > 0 || spanned_insts > HANDLE_DISTANCE_MAX_INSTS
+                    });
+                    if stretches_too_far {
+                        continue;
+                    }
                 }
                 move_out[rep as usize] = true;
                 hoist_to[lca].push(rep);
@@ -19145,6 +19796,938 @@ mod pr3145_tests {
             .any(|&id| matches!(&s.m.insts[id as usize].op, Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.unary.f32" && s.m.int_value(args[0]) == Some(7)));
         assert!(!has_binary_f32, "med3(x, 0.0, 1.0) should collapse all FMin/FMax calls");
         assert!(has_sat, "med3(x, 0.0, 1.0) should fold to Saturate(x)");
+    }
+
+    #[test]
+    fn wave_l1_env_parsing_and_cache_key_switches() {
+        assert!(parse_env_bool("1"));
+        assert!(parse_env_bool("true"));
+        assert!(parse_env_bool("TRUE"));
+        assert!(parse_env_bool("on"));
+        assert!(parse_env_bool(" ON "));
+        assert!(!parse_env_bool("0"));
+        assert!(!parse_env_bool("false"));
+        assert!(!parse_env_bool(""));
+
+        assert_eq!(parse_load_distance_max(None), 32);
+        assert_eq!(parse_load_distance_max(Some("48")), 48);
+        assert_eq!(parse_load_distance_max(Some(" 24 ")), 24);
+        assert_eq!(parse_load_distance_max(Some("not-a-number")), 32);
+
+        assert!(crate::SWITCHES.contains(&"VODKA_L_LOAD_DISTANCE"));
+        assert!(crate::SWITCHES.contains(&"VODKA_L_LOAD_DISTANCE_MAX"));
+        assert!(crate::SWITCHES.contains(&"VODKA_L_RAW_CONTAINMENT"));
+    }
+
+    #[test]
+    fn load_distance_refuses_distant_or_texture_separated_coalesce() {
+        let build_distant = || {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(3);
+            let undef = s.m.undef(s.t.i32);
+            let k4 = s.m.i32(4);
+            let k32 = s.m.i32(32);
+            let k36 = s.m.i32(36);
+            let m1 = s.m.i8(1);
+            let ptr = s.m.global("out", s.t.f32, 3);
+            let k1 = s.m.f32(1.0f32.to_bits());
+
+            let l0 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k32, undef, m1, k4]);
+            let mut acc = s.m.extract(b, l0, 0);
+            for _ in 0..8 {
+                acc = s.m.bin(b, Bin::Add, acc, k1);
+            }
+            let l1 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k36, undef, m1, k4]);
+            let e1 = s.m.extract(b, l1, 0);
+            let sum = s.m.bin(b, Bin::Add, acc, e1);
+            s.m.store(b, ptr, sum);
+            s.m.terminate(b, Term::Ret);
+            s
+        };
+
+        let count_raw_loads = |m: &Module| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|blk| blk.body.iter())
+                .filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32"))
+                .count()
+        };
+
+        // Default off: coalesces distant loads into 1 wide load.
+        TEST_LOAD_DISTANCE.set(Some(None));
+        let mut s_off = build_distant();
+        s_off.m.coalesce_raw_loads(false);
+        assert_eq!(count_raw_loads(&s_off.m), 1);
+
+        // Enabled with max_dist=4: refuses merging across 9 intervening insts.
+        TEST_LOAD_DISTANCE.set(Some(Some(4)));
+        let mut s_on = build_distant();
+        s_on.m.coalesce_raw_loads(false);
+        assert_eq!(count_raw_loads(&s_on.m), 2);
+
+        // Enabled with max_dist=32: allows merging across 9 intervening ALU insts.
+        TEST_LOAD_DISTANCE.set(Some(Some(32)));
+        let mut s_near = build_distant();
+        s_near.m.coalesce_raw_loads(false);
+        assert_eq!(count_raw_loads(&s_near.m), 1);
+
+        // Intervening texture sample op: refused even when distance is tiny.
+        let mut s_tex = crate::emit::shader::Shader::new(false);
+        let b = s_tex.entry;
+        let h = s_tex.root_srv_handle(3);
+        let undef = s_tex.m.undef(s_tex.t.i32);
+        let k4 = s_tex.m.i32(4);
+        let k32 = s_tex.m.i32(32);
+        let k36 = s_tex.m.i32(36);
+        let m1 = s_tex.m.i8(1);
+        let ptr = s_tex.m.global("out", s_tex.t.f32, 3);
+        let l0 = s_tex.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s_tex.t.res_ret, 139, &[h, k32, undef, m1, k4]);
+        let e0 = s_tex.m.extract(b, l0, 0);
+        let _sample = s_tex.op(b, "sample.f32", Attr::ReadOnly, s_tex.t.res_ret, 60, &[h]);
+        let l1 = s_tex.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s_tex.t.res_ret, 139, &[h, k36, undef, m1, k4]);
+        let e1 = s_tex.m.extract(b, l1, 0);
+        let sum = s_tex.m.bin(b, Bin::Add, e0, e1);
+        s_tex.m.store(b, ptr, sum);
+        s_tex.m.terminate(b, Term::Ret);
+        TEST_LOAD_DISTANCE.set(Some(Some(32)));
+        s_tex.m.coalesce_raw_loads(false);
+        assert_eq!(count_raw_loads(&s_tex.m), 2, "must refuse coalesce across intervening texture sample");
+
+        TEST_LOAD_DISTANCE.set(None);
+    }
+
+    #[test]
+    fn raw_containment_reuses_extract_from_wider_srv_load() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let h = s.root_srv_handle(3);
+        let undef = s.m.undef(s.t.i32);
+        let k4 = s.m.i32(4);
+        let k32 = s.m.i32(32);
+        let k36 = s.m.i32(36);
+        let k40 = s.m.i32(40);
+        let m1 = s.m.i8(1);
+        let m3 = s.m.i8(3);
+        let m15 = s.m.i8(15);
+        let ptr = s.m.global("out", s.t.f32, 3);
+
+        // Earlier 4-dword wide load at [32, 48).
+        let wide = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k32, undef, m15, k4]);
+        let w0 = s.m.extract(b, wide, 0);
+        // Later scalar load at 40 (lane 2 of wide) and pair load at [36, 44) (lanes 1..2 of wide).
+        let scalar = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k40, undef, m1, k4]);
+        let es = s.m.extract(b, scalar, 0);
+        let pair = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k36, undef, m3, k4]);
+        let ep0 = s.m.extract(b, pair, 0);
+        let ep1 = s.m.extract(b, pair, 1);
+
+        let s0 = s.m.bin(b, Bin::Add, w0, es);
+        let s1 = s.m.bin(b, Bin::Add, ep0, ep1);
+        let sum = s.m.bin(b, Bin::Add, s0, s1);
+        s.m.store(b, ptr, sum);
+        s.m.terminate(b, Term::Ret);
+
+        TEST_RAW_CONTAINMENT.set(Some(true));
+        let changed = s.m.reuse_contained_raw_loads();
+        TEST_RAW_CONTAINMENT.set(None);
+
+        assert!(changed);
+        let raw_loads: usize = s.m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(&s.m.insts[id as usize].op, Op::Call(f, _) if s.m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32"))
+            .count();
+        assert_eq!(raw_loads, 1, "contained scalar and pair loads should be eliminated");
+        assert!(matches!(s.m.op_of(es), Some(Op::Extract(src, 2)) if *src == wide));
+        assert!(matches!(s.m.op_of(ep0), Some(Op::Extract(src, 1)) if *src == wide));
+        assert!(matches!(s.m.op_of(ep1), Some(Op::Extract(src, 2)) if *src == wide));
+    }
+
+    #[test]
+    fn raw_containment_rejects_uav_barrier_and_oob() {
+        // 1. Intervening barrier rejects containment.
+        {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(3);
+            let undef = s.m.undef(s.t.i32);
+            let k4 = s.m.i32(4);
+            let k32 = s.m.i32(32);
+            let k36 = s.m.i32(36);
+            let m1 = s.m.i8(1);
+            let m15 = s.m.i8(15);
+            let k1 = s.m.i32(1);
+            let ptr = s.m.global("out", s.t.f32, 3);
+
+            let wide = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k32, undef, m15, k4]);
+            let w0 = s.m.extract(b, wide, 0);
+            let _bar = s.op(b, "barrier", Attr::NoDuplicate, s.t.void, 80, &[k1]);
+            let scalar = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k36, undef, m1, k4]);
+            let es = s.m.extract(b, scalar, 0);
+            let sum = s.m.bin(b, Bin::Add, w0, es);
+            s.m.store(b, ptr, sum);
+            s.m.terminate(b, Term::Ret);
+
+            assert!(!s.m.reuse_contained_raw_loads(), "barrier must prevent containment");
+        }
+
+        // 2. Out-of-bounds tail (pair [36, 44) not wholly within pair [32, 40)) rejects containment.
+        {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(3);
+            let undef = s.m.undef(s.t.i32);
+            let k4 = s.m.i32(4);
+            let k32 = s.m.i32(32);
+            let k36 = s.m.i32(36);
+            let m3 = s.m.i8(3);
+            let ptr = s.m.global("out", s.t.f32, 3);
+
+            let wide = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k32, undef, m3, k4]);
+            let w0 = s.m.extract(b, wide, 0);
+            let oob_pair = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h, k36, undef, m3, k4]);
+            let ep1 = s.m.extract(b, oob_pair, 1);
+            let sum = s.m.bin(b, Bin::Add, w0, ep1);
+            s.m.store(b, ptr, sum);
+            s.m.terminate(b, Term::Ret);
+
+            assert!(!s.m.reuse_contained_raw_loads(), "OOB tail must prevent containment");
+        }
+
+        // 3. UAV handle (ResourceProperties kind != 11) rejects containment.
+        {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let p0 = s.m.i32((1 << 12) | 11);
+            let p1 = s.m.i32(0);
+            let props_ty = s.m.named_struct("dx.types.ResourceProperties", vec![s.t.i32, s.t.i32]);
+            let uav_props = s.m.aggregate(props_ty, &[p0, p1]);
+            let raw_h = s.root_srv_handle(3);
+            let uav_h = s.op(b, "annotateHandle", Attr::ReadNone, s.t.handle, 216, &[raw_h, uav_props]);
+            let undef = s.m.undef(s.t.i32);
+            let k4 = s.m.i32(4);
+            let k32 = s.m.i32(32);
+            let k36 = s.m.i32(36);
+            let m1 = s.m.i8(1);
+            let m15 = s.m.i8(15);
+            let ptr = s.m.global("out", s.t.f32, 3);
+
+            let wide = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[uav_h, k32, undef, m15, k4]);
+            let w0 = s.m.extract(b, wide, 0);
+            let scalar = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[uav_h, k36, undef, m1, k4]);
+            let es = s.m.extract(b, scalar, 0);
+            let sum = s.m.bin(b, Bin::Add, w0, es);
+            s.m.store(b, ptr, sum);
+            s.m.terminate(b, Term::Ret);
+
+            assert!(!s.m.reuse_contained_raw_loads(), "UAV handle must prevent containment");
+        }
+    }
+
+    #[test]
+    fn wave_l2_handle_distance_env_and_cache_key_switch() {
+        assert!(parse_env_bool("1"));
+        assert!(parse_env_bool("true"));
+        assert!(!parse_env_bool("0"));
+        assert!(!parse_env_bool(""));
+        assert!(crate::SWITCHES.contains(&"VODKA_L_HANDLE_DISTANCE"));
+    }
+
+    #[test]
+    fn handle_distance_vetoes_loop_outside_and_long_tex_branch_sibling_hoist() {
+        let count_heap_handles_in_block = |m: &Module, b: usize| -> usize {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    matches!(
+                        &m.insts[id as usize].op,
+                        Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                    )
+                })
+                .count()
+        };
+
+        // Case 1: Diamond branch where one sibling has an unrelated texture sample before
+        // createHandleFromHeap. Cheap index arithmetic (add) should still hoist, while
+        // createHandleFromHeap is vetoed under VODKA_L_HANDLE_DISTANCE=1.
+        let build_tex_diamond = || {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let entry = s.entry;
+            let b_then = s.m.new_block();
+            let b_else = s.m.new_block();
+            let b_join = s.m.new_block();
+
+            let cond_ptr = s.m.global("cond", s.t.i32, 3);
+            let base_ptr = s.m.global("base", s.t.i32, 3);
+            let out_ptr = s.m.global("out", s.t.f32, 3);
+            let cond_i = s.m.load(entry, cond_ptr);
+            let base = s.m.load(entry, base_ptr);
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k4 = s.m.i32(4);
+            let k0_i1 = s.m.k(s.t.i1, 1, 0);
+            let undef = s.m.undef(s.t.i32);
+            let m1 = s.m.i8(1);
+            let root_h = s.root_srv_handle(3);
+            let cond = s.m.cmp(entry, pred::NE, cond_i, k0);
+            s.m.terminate(entry, Term::CondBr(cond, b_then, b_else));
+
+            // Then branch: unrelated sample before handle creation.
+            let _sample = s.op(b_then, "sample.f32", Attr::ReadOnly, s.t.res_ret, 60, &[root_h]);
+            let idx_t = s.m.bin(b_then, Bin::Add, base, k1);
+            let h_t = s.op(
+                b_then,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                s.t.handle,
+                218,
+                &[idx_t, k0_i1, k0_i1],
+            );
+            let l_t = s.op(
+                b_then,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h_t, k0, undef, m1, k4],
+            );
+            let v_t = s.m.extract(b_then, l_t, 0);
+            s.m.terminate(b_then, Term::Br(b_join));
+
+            // Else branch: short, no sample.
+            let idx_e = s.m.bin(b_else, Bin::Add, base, k1);
+            let h_e = s.op(
+                b_else,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                s.t.handle,
+                218,
+                &[idx_e, k0_i1, k0_i1],
+            );
+            let l_e = s.op(
+                b_else,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h_e, k0, undef, m1, k4],
+            );
+            let v_e = s.m.extract(b_else, l_e, 0);
+            s.m.terminate(b_else, Term::Br(b_join));
+
+            let phi = s.m.phi(b_join, s.t.f32);
+            s.m.set_phi(phi, vec![(v_t, b_then), (v_e, b_else)]);
+            s.m.store(b_join, out_ptr, phi);
+            s.m.terminate(b_join, Term::Ret);
+            (s, entry, b_then, b_else)
+        };
+
+        // Default off: hoists createHandleFromHeap to entry.
+        TEST_HANDLE_DISTANCE.set(Some(false));
+        let (mut s_off, entry, b_then, b_else) = build_tex_diamond();
+        assert!(s_off.m.hoist_heap_handles());
+        assert_eq!(count_heap_handles_in_block(&s_off.m, entry), 1);
+        assert_eq!(count_heap_handles_in_block(&s_off.m, b_then), 0);
+        assert_eq!(count_heap_handles_in_block(&s_off.m, b_else), 0);
+
+        // Enabled: vetoes createHandleFromHeap hoist across unrelated sample,
+        // while still hoisting the cheap index add to entry.
+        TEST_HANDLE_DISTANCE.set(Some(true));
+        let (mut s_on, entry, b_then, b_else) = build_tex_diamond();
+        assert!(s_on.m.hoist_heap_handles());
+        assert_eq!(
+            count_heap_handles_in_block(&s_on.m, entry),
+            0,
+            "handle must not hoist across unrelated texture sample"
+        );
+        assert_eq!(count_heap_handles_in_block(&s_on.m, b_then), 1);
+        assert_eq!(count_heap_handles_in_block(&s_on.m, b_else), 1);
+
+        // Case 2: LCA is outside a loop containing only one consumer (other sibling is outside).
+        let build_loop_sibling = || {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let entry = s.entry;
+            let loop_hdr = s.m.new_block();
+            let b_else = s.m.new_block();
+            let b_join = s.m.new_block();
+
+            let cond_ptr = s.m.global("cond", s.t.i32, 3);
+            let base_ptr = s.m.global("base", s.t.i32, 3);
+            let out_ptr = s.m.global("out", s.t.f32, 3);
+            let cond_i = s.m.load(entry, cond_ptr);
+            let base = s.m.load(entry, base_ptr);
+            let k0 = s.m.i32(0);
+            let k4 = s.m.i32(4);
+            let k0_i1 = s.m.k(s.t.i1, 1, 0);
+            let undef = s.m.undef(s.t.i32);
+            let m1 = s.m.i8(1);
+            let cond = s.m.cmp(entry, pred::NE, cond_i, k0);
+            s.m.terminate(entry, Term::CondBr(cond, loop_hdr, b_else));
+
+            // Single-block loop with one handle consumer.
+            let h_loop = s.op(
+                loop_hdr,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                s.t.handle,
+                218,
+                &[base, k0_i1, k0_i1],
+            );
+            let l_loop = s.op(
+                loop_hdr,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h_loop, k0, undef, m1, k4],
+            );
+            let v_loop = s.m.extract(loop_hdr, l_loop, 0);
+            s.m.terminate(loop_hdr, Term::CondBr(cond, loop_hdr, b_join));
+
+            // Sibling outside the loop.
+            let h_else = s.op(
+                b_else,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                s.t.handle,
+                218,
+                &[base, k0_i1, k0_i1],
+            );
+            let l_else = s.op(
+                b_else,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h_else, k0, undef, m1, k4],
+            );
+            let v_else = s.m.extract(b_else, l_else, 0);
+            s.m.terminate(b_else, Term::Br(b_join));
+
+            let phi = s.m.phi(b_join, s.t.f32);
+            s.m.set_phi(phi, vec![(v_loop, loop_hdr), (v_else, b_else)]);
+            s.m.store(b_join, out_ptr, phi);
+            s.m.terminate(b_join, Term::Ret);
+            (s, entry, loop_hdr, b_else)
+        };
+
+        TEST_HANDLE_DISTANCE.set(Some(true));
+        let (mut s_loop, entry, loop_hdr, b_else) = build_loop_sibling();
+        assert!(
+            !s_loop.m.hoist_heap_handles(),
+            "handle must not hoist when LCA is outside a loop with only one consumer"
+        );
+        assert_eq!(count_heap_handles_in_block(&s_loop.m, entry), 0);
+        assert_eq!(count_heap_handles_in_block(&s_loop.m, loop_hdr), 1);
+        assert_eq!(count_heap_handles_in_block(&s_loop.m, b_else), 1);
+
+        TEST_HANDLE_DISTANCE.set(None);
+    }
+
+    #[test]
+    fn wave_l5_switches_default_off_and_in_cache_key() {
+        assert!(crate::SWITCHES.contains(&"VODKA_ALIGNED_RAW_LOADS"));
+        assert!(crate::SWITCHES.contains(&"VODKA_WAVE64_FAST_FORMS"));
+        assert!(
+            !crate::emit::aligned_raw_loads(),
+            "VODKA_ALIGNED_RAW_LOADS must default off"
+        );
+        assert!(
+            !crate::emit::wave64_fast_forms(),
+            "VODKA_WAVE64_FAST_FORMS must default off"
+        );
+    }
+
+    #[test]
+    fn aligned_raw_loads_upgrades_provable_16_and_8_and_falls_back_to_4() {
+        use crate::emit::shader::Shader;
+
+        let build = || {
+            let mut s = Shader::new(false);
+            let e = s.entry;
+            let i32t = s.t.i32;
+            let tid = s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            let k0_i1 = s.m.bool(false);
+            let k0 = s.m.i32(0);
+            let k2 = s.m.i32(2);
+            let k3 = s.m.i32(3);
+            let k4 = s.m.i32(4);
+            let k8 = s.m.i32(8);
+            let k32 = s.m.i32(32);
+            let undef = s.m.undef(i32t);
+            let m2 = s.m.i8(3);
+            let m4 = s.m.i8(15);
+            let h = s.op(
+                e,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                s.t.handle,
+                218,
+                &[k0, k0_i1, k0_i1],
+            );
+
+            // 1. 4-dword load with (tid << 4) + 32 -> provably 16-byte aligned (even through 2GB umin clamp)
+            let sh4 = s.m.bin(e, Bin::Shl, tid, k4);
+            let addr16 = s.m.bin(e, Bin::Add, sh4, k32);
+            let l16 = s.op(
+                e,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, addr16, undef, m4, k4],
+            );
+
+            // 2. 2-dword load with (tid << 3) + 8 -> provably 8-byte aligned
+            let sh3 = s.m.bin(e, Bin::Shl, tid, k3);
+            let addr8 = s.m.bin(e, Bin::Add, sh3, k8);
+            let l8_w2 = s.op(
+                e,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, addr8, undef, m2, k4],
+            );
+
+            // 3. 4-dword load with (tid << 3) + 8 -> only 8-byte aligned (must upgrade to 8, NOT 16)
+            let l8_w4 = s.op(
+                e,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, addr8, undef, m4, k4],
+            );
+
+            // 4. 4-dword load with (tid << 2) + 4 -> only 4-byte aligned (must stay 4)
+            let sh2 = s.m.bin(e, Bin::Shl, tid, k2);
+            let addr4 = s.m.bin(e, Bin::Add, sh2, k4);
+            let l4_w4 = s.op(
+                e,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, addr4, undef, m4, k4],
+            );
+
+            // 5. 4-dword store with (tid << 4) -> provably 16-byte aligned
+            let f0 = s.m.extract(e, l16, 0);
+            let f1 = s.m.extract(e, l8_w2, 0);
+            let f2 = s.m.extract(e, l8_w4, 0);
+            let f3 = s.m.extract(e, l4_w4, 0);
+            let st16 = s.op(
+                e,
+                "rawBufferStore.f32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[h, sh4, undef, f0, f1, f2, f3, m4, k4],
+            );
+
+            s.m.terminate(e, Term::Ret);
+            (s, l16, l8_w2, l8_w4, l4_w4, st16)
+        };
+
+        let get_align = |m: &Module, v: V, idx: usize| -> u64 {
+            let V::Inst(id) = v else { panic!("expected inst") };
+            let Op::Call(_, ref args) = m.insts[id as usize].op else {
+                panic!("expected call");
+            };
+            m.int_k(args[idx]).expect("const align").1
+        };
+
+        // Default OFF: no upgrade
+        let (mut s_off, l16, l8_w2, l8_w4, l4_w4, st16) = build();
+        crate::emit::with_aligned_raw_loads(false, || {
+            s_off.m.optimise(0);
+        });
+        assert_eq!(get_align(&s_off.m, l16, 5), 4);
+        assert_eq!(get_align(&s_off.m, l8_w2, 5), 4);
+        assert_eq!(get_align(&s_off.m, l8_w4, 5), 4);
+        assert_eq!(get_align(&s_off.m, l4_w4, 5), 4);
+        assert_eq!(get_align(&s_off.m, st16, 9), 4);
+
+        // VODKA_ALIGNED_RAW_LOADS=1: provable 16 / 8 upgrade, unprovable stays 4
+        let (mut s_on, l16, l8_w2, l8_w4, l4_w4, st16) = build();
+        crate::emit::with_aligned_raw_loads(true, || {
+            s_on.m.optimise(0);
+        });
+        assert_eq!(get_align(&s_on.m, l16, 5), 16);
+        assert_eq!(get_align(&s_on.m, l8_w2, 5), 8);
+        assert_eq!(get_align(&s_on.m, l8_w4, 5), 8);
+        assert_eq!(get_align(&s_on.m, l4_w4, 5), 4);
+        assert_eq!(get_align(&s_on.m, st16, 9), 16);
+    }
+
+    #[test]
+    fn wave64_fast_forms_tgsm_dedup_barriers_across_srv_reads() {
+        use crate::emit::shader::Shader;
+
+        let count_barriers = |m: &Module| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|b| b.body.iter())
+                .filter(|&&id| m.barrier_mode(id).is_some())
+                .count()
+        };
+
+        let build = |mode: u32, with_lds_store: bool| {
+            let mut s = Shader::new(false);
+            s.lds_dwords = 4;
+            let e = s.entry;
+            let i32t = s.t.i32;
+            let k0 = s.m.i32(0);
+            let k0_i1 = s.m.bool(false);
+            let k4 = s.m.i32(4);
+            let undef = s.m.undef(i32t);
+            let m1 = s.m.i8(1);
+            let mode_v = s.m.i32(mode);
+            let h = s.op(
+                e,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                s.t.handle,
+                218,
+                &[k0, k0_i1, k0_i1],
+            );
+
+            s.op(e, "barrier", Attr::NoDuplicate, s.t.void, 80, &[mode_v]);
+            // Global SRV read between two barriers
+            let ld = s.op(
+                e,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, k0, undef, m1, k4],
+            );
+            let val_f = s.m.extract(e, ld, 0);
+            let val = s.m.cast(e, Cast::Bitcast, val_f, i32t);
+            if with_lds_store {
+                let lds = s.lds();
+                let ptr = s.m.element(e, lds, k0);
+                s.m.store(e, ptr, val);
+            }
+            s.op(e, "barrier", Attr::NoDuplicate, s.t.void, 80, &[mode_v]);
+            // Keep `val` live
+            let lds = s.lds();
+            let ptr = s.m.element(e, lds, k0);
+            s.m.store(e, ptr, val);
+            s.m.terminate(e, Term::Ret);
+            s
+        };
+
+        // TGSM-only barrier (mode = 9 = 1 | 8) with only SRV read between them:
+        // OFF -> keeps 2 barriers; ON -> deduplicates to 1 barrier.
+        let mut s_off = build(9, false);
+        crate::emit::with_wave64_fast_forms(false, || s_off.m.dedup_barriers());
+        assert_eq!(count_barriers(&s_off.m), 2);
+
+        let mut s_on = build(9, false);
+        crate::emit::with_wave64_fast_forms(true, || s_on.m.dedup_barriers());
+        assert_eq!(count_barriers(&s_on.m), 1);
+
+        // TGSM-only barrier with an LDS store between them: MUST keep 2 barriers even when ON.
+        let mut s_lds = build(9, true);
+        crate::emit::with_wave64_fast_forms(true, || s_lds.m.dedup_barriers());
+        assert_eq!(count_barriers(&s_lds.m), 2);
+
+        // Device/UAV barrier (mode = 11 = 1 | 2 | 8) with SRV read between them: MUST keep 2 barriers.
+        let mut s_uav = build(11, false);
+        crate::emit::with_wave64_fast_forms(true, || s_uav.m.dedup_barriers());
+        assert_eq!(count_barriers(&s_uav.m), 2);
+    }
+
+    fn with_blackwell_occupancy<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        let prev = TEST_BLACKWELL_OCCUPANCY.replace(Some(on));
+        let out = f();
+        TEST_BLACKWELL_OCCUPANCY.set(prev);
+        out
+    }
+
+    #[test]
+    fn blackwell_occupancy_env_parsing_and_cache_key() {
+        assert!(parse_env_bool("1"));
+        assert!(parse_env_bool("true"));
+        assert!(parse_env_bool("TRUE"));
+        assert!(parse_env_bool("on"));
+        assert!(parse_env_bool("ON"));
+        assert!(!parse_env_bool("0"));
+        assert!(!parse_env_bool("false"));
+        assert!(!parse_env_bool(""));
+        assert!(
+            crate::SWITCHES.contains(&"VODKA_BLACKWELL_OCCUPANCY"),
+            "VODKA_BLACKWELL_OCCUPANCY must be in SWITCHES for shader cache isolation"
+        );
+        assert!(!with_blackwell_occupancy(false, blackwell_occupancy_enabled));
+        assert!(with_blackwell_occupancy(true, blackwell_occupancy_enabled));
+    }
+
+    #[test]
+    fn blackwell_occupancy_place_descriptors_phase_local() {
+        use crate::emit::shader::Shader;
+        let count_heap_handles = |m: &Module| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|b| b.body.iter())
+                .filter(|&&id| {
+                    matches!(
+                        &m.insts[id as usize].op,
+                        Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                    )
+                })
+                .count()
+        };
+
+        let build = |filler_insts: usize, with_tex_op: bool| {
+            let mut s = Shader::new(false);
+            let e = s.entry;
+            let b1 = s.m.new_block();
+            let b2 = s.m.new_block();
+            let i32t = s.t.i32;
+            let f32t = s.t.f32;
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k0_i1 = s.m.bool(false);
+            let f0 = s.m.f32(0);
+            let undef_i = s.m.undef(i32t);
+            let undef_f = s.m.undef(f32t);
+            let m1 = s.m.i8(1);
+            let k4 = s.m.i32(4);
+            let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+            let cond = s.m.cmp(e, pred::EQ, tid, k0);
+            let tex_h = if with_tex_op {
+                Some(s.op(
+                    e,
+                    "createHandleFromHeap",
+                    Attr::ReadNone,
+                    s.t.handle,
+                    218,
+                    &[k1, k0_i1, k0_i1],
+                ))
+            } else {
+                None
+            };
+            s.m.terminate(e, Term::CondBr(cond, b1, b2));
+
+            for &blk in &[b1, b2] {
+                let mut acc = tid;
+                for _ in 0..filler_insts {
+                    acc = s.m.bin(blk, Bin::Add, acc, k1);
+                }
+                if let Some(th) = tex_h {
+                    let _ = s.op(
+                        blk,
+                        "sample.f32",
+                        Attr::ReadOnly,
+                        s.t.res_ret,
+                        60,
+                        &[th, th, f0, f0, undef_f, undef_f, undef_i, undef_i, undef_i, undef_f],
+                    );
+                }
+                let h = s.op(
+                    blk,
+                    "createHandleFromHeap",
+                    Attr::ReadNone,
+                    s.t.handle,
+                    218,
+                    &[k0, k0_i1, k0_i1],
+                );
+                let _ = s.op(
+                    blk,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    s.t.res_ret,
+                    139,
+                    &[h, acc, undef_i, m1, k4],
+                );
+                s.m.terminate(blk, Term::Ret);
+            }
+            s
+        };
+
+        // Long distance (>32 insts): OFF hoists to entry (1 handle); ON stays phase-local (2 handles).
+        let mut s_off = build(35, false);
+        with_blackwell_occupancy(false, || s_off.m.place_descriptors(super::DescMode::Full));
+        assert_eq!(count_heap_handles(&s_off.m), 1);
+
+        let mut s_on = build(35, false);
+        with_blackwell_occupancy(true, || s_on.m.place_descriptors(super::DescMode::Full));
+        assert_eq!(count_heap_handles(&s_on.m), 2);
+
+        // Intervening texture/sample op: OFF hoists (1 + 1 tex handle = 2); ON refuses (2 + 1 tex handle = 3).
+        let mut s_tex_off = build(2, true);
+        with_blackwell_occupancy(false, || s_tex_off.m.place_descriptors(super::DescMode::Full));
+        assert_eq!(count_heap_handles(&s_tex_off.m), 2);
+
+        let mut s_tex_on = build(2, true);
+        with_blackwell_occupancy(true, || s_tex_on.m.place_descriptors(super::DescMode::Full));
+        assert_eq!(count_heap_handles(&s_tex_on.m), 3);
+
+        // Short distance (<=32 insts, no texture op): ON still hoists (1 handle).
+        let mut s_short_on = build(4, false);
+        with_blackwell_occupancy(true, || s_short_on.m.place_descriptors(super::DescMode::Full));
+        assert_eq!(count_heap_handles(&s_short_on.m), 1);
+    }
+
+    #[test]
+    fn blackwell_occupancy_dom_loads_loop_and_distance_bounded() {
+        use crate::emit::shader::Shader;
+        let count_raw_loads = |m: &Module| -> usize {
+            m.blocks
+                .iter()
+                .flat_map(|b| b.body.iter())
+                .filter(|&&id| {
+                    matches!(
+                        &m.insts[id as usize].op,
+                        Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32"
+                    )
+                })
+                .count()
+        };
+
+        // Case 1: Dominating raw SRV load inside a loop header, identical load
+        // in the loop exit block (same memory region, but crosses loop boundary).
+        let build_loop = || {
+            let mut s = Shader::new(false);
+            s.lds_dwords = 4;
+            let e = s.entry;
+            let header = s.m.new_block();
+            let exit = s.m.new_block();
+            let i32t = s.t.i32;
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k4 = s.m.i32(4);
+            let k0_i1 = s.m.bool(false);
+            let undef = s.m.undef(i32t);
+            let m1 = s.m.i8(1);
+            let raw_h = s.op(
+                e,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                s.t.handle,
+                218,
+                &[k0, k0_i1, k0_i1],
+            );
+            let h = s.annotate(e, raw_h, 11, 0);
+            s.m.terminate(e, Term::Br(header));
+
+            let iv = s.m.phi(header, i32t);
+            let ld1 = s.op(
+                header,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, k0, undef, m1, k4],
+            );
+            let v1 = s.m.extract(header, ld1, 0);
+            let next_iv = s.m.bin(header, Bin::Add, iv, k1);
+            let cond = s.m.cmp(header, pred::IULT, next_iv, k4);
+            s.m.terminate(header, Term::CondBr(cond, header, exit));
+            if let V::Inst(phi_id) = iv {
+                s.m.insts[phi_id as usize].op = Op::Phi(vec![(k0, e), (next_iv, header)]);
+            }
+
+            let ld2 = s.op(
+                exit,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, k0, undef, m1, k4],
+            );
+            let v2 = s.m.extract(exit, ld2, 0);
+            let sum = s.m.bin(exit, Bin::Add, v1, v2);
+            let sum_i = s.m.cast(exit, Cast::Bitcast, sum, i32t);
+            let lds = s.lds();
+            let ptr = s.m.element(exit, lds, k0);
+            s.m.store(exit, ptr, sum_i);
+            s.m.terminate(exit, Term::Ret);
+            s
+        };
+
+        let mut s_loop_off = build_loop();
+        with_blackwell_occupancy(false, || s_loop_off.m.optimise(FOLD | DOM_LOADS));
+        assert_eq!(count_raw_loads(&s_loop_off.m), 1);
+
+        let mut s_loop_on = build_loop();
+        with_blackwell_occupancy(true, || s_loop_on.m.optimise(FOLD | DOM_LOADS));
+        assert_eq!(count_raw_loads(&s_loop_on.m), 2);
+
+        // Case 2: Dominating raw SRV load in entry, followed by `filler_insts`, then dominated block.
+        let build_dist = |filler_insts: usize| {
+            let mut s = Shader::new(false);
+            s.lds_dwords = 4;
+            let e = s.entry;
+            let b1 = s.m.new_block();
+            let i32t = s.t.i32;
+            let k0 = s.m.i32(0);
+            let k1 = s.m.i32(1);
+            let k4 = s.m.i32(4);
+            let k0_i1 = s.m.bool(false);
+            let undef = s.m.undef(i32t);
+            let m1 = s.m.i8(1);
+            let raw_h = s.op(
+                e,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                s.t.handle,
+                218,
+                &[k0, k0_i1, k0_i1],
+            );
+            let h = s.annotate(e, raw_h, 11, 0);
+            let ld1 = s.op(
+                e,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, k0, undef, m1, k4],
+            );
+            let v1 = s.m.extract(e, ld1, 0);
+            let mut acc = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+            for _ in 0..filler_insts {
+                acc = s.m.bin(e, Bin::Add, acc, k1);
+            }
+            s.m.terminate(e, Term::Br(b1));
+
+            let ld2 = s.op(
+                b1,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, k0, undef, m1, k4],
+            );
+            let v2 = s.m.extract(b1, ld2, 0);
+            let sum = s.m.bin(b1, Bin::Add, v1, v2);
+            let sum_i = s.m.cast(b1, Cast::Bitcast, sum, i32t);
+            let out = s.m.bin(b1, Bin::Add, sum_i, acc);
+            let lds = s.lds();
+            let ptr = s.m.element(b1, lds, k0);
+            s.m.store(b1, ptr, out);
+            s.m.terminate(b1, Term::Ret);
+            s
+        };
+
+        // >32 intervening insts: OFF reuses (1 load); ON does not reuse (2 loads).
+        let mut s_far_off = build_dist(35);
+        with_blackwell_occupancy(false, || s_far_off.m.optimise(FOLD | DOM_LOADS));
+        assert_eq!(count_raw_loads(&s_far_off.m), 1);
+
+        let mut s_far_on = build_dist(35);
+        with_blackwell_occupancy(true, || s_far_on.m.optimise(FOLD | DOM_LOADS));
+        assert_eq!(count_raw_loads(&s_far_on.m), 2);
+
+        // Nearby (<=32 insts, same loop): ON still reuses (1 load).
+        let mut s_near_on = build_dist(4);
+        with_blackwell_occupancy(true, || s_near_on.m.optimise(FOLD | DOM_LOADS));
+        assert_eq!(count_raw_loads(&s_near_on.m), 1);
     }
 
     #[test]
