@@ -212,15 +212,21 @@ fn replacement_inputs() {
                 fs::read_to_string(path).unwrap(),
             ]
         });
+    // Source changes and compiler changes are reviewed independently.
+    pin(
+        "replacement sources",
+        sources,
+        "d5f67fcb3d109cf71b73be0cf5d18db873ebfe064b0cf3f338c8584662b04628",
+    );
     let build = include_str!("../../../apps/larp/build.rs");
     pin(
-        "replacement sources and compiler options",
-        sources.chain([
-            section(build, "const STAGES:", "fn modified(").to_owned(),
-            section(build, "fn compile(", "fn stage_replacements(").to_owned(),
-            section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
-        ]),
-        "fc90ced893183207b50714edbf6514918cc0e2d2a83509dedcdf6e35e43ed4c2",
+        "replacement compiler settings and build logic",
+        [
+            section(build, "const STAGES:", "fn modified("),
+            section(build, "fn compile(", "fn stage_replacements("),
+            section(build, "fn replacements()", "compile_pending(jobs,"),
+        ],
+        "5c17a95863adf11c389215bb47415e7b491f364fa99f64797fbd2ed19d180a6c",
     );
 }
 
