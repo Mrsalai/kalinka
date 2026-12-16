@@ -270,6 +270,7 @@ struct Stats {
     pipelines: usize,
     failed_pipelines: usize,
     unsupported_mesh: usize,
+    quad_variants: usize,
     shader_time: Duration,
     pipeline_time: Duration,
     total: Option<usize>,
@@ -473,11 +474,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     #[cfg(feature = "diagnostics")]
     let rejection_samples = std::sync::atomic::AtomicUsize::new(0);
     let start = Instant::now();
-    let drawn = if mode == PrepareMode::Balanced {
-        larp_gpu::pipeline::drawn_shaders_to_prepare()
-    } else {
-        HashSet::new()
-    };
+    let (drawn, quad_shaders) = larp_gpu::pipeline::prepare_history(mode == PrepareMode::Balanced);
     let history = start.elapsed();
     let mut blocked = Duration::ZERO;
     let ((total, hashing), discovery) = std::thread::scope(|scope| -> Result<_> {
@@ -490,15 +487,23 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
             let mut stubs = VertexStubs::default();
             while let Some((bytes, hash)) = queue.take(&slots) {
                 let size = bytes.capacity();
+                let hex = hash.to_hex();
+                let name = &hex[..16];
                 let before = Instant::now();
                 let mut shader = d3d12x::warm_container(&bytes);
+                let mut quad_warmed = false;
+                if shader.as_ref().is_ok_and(|s| s.stage == HwStage::Ps)
+                    && !quad_shaders.is_empty()
+                    && quad_shaders.contains(name)
+                    && matches!(d3d12x::warm_quad_container(&bytes), Ok(true))
+                {
+                    quad_warmed = true;
+                }
                 let shader_time = before.elapsed();
                 let mut pipeline_time = Duration::ZERO;
                 let mut check = PipelineCheck::NotRequested;
                 if let Some(device) = &device {
                     let before = Instant::now();
-                    let hex = hash.to_hex();
-                    let name = &hex[..16];
                     let used = !drawn.is_empty() && drawn.contains(name);
                     // An untranslated program can still have a replacement with
                     // its own interface. Only then do we learn its stage here.
@@ -525,6 +530,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                 queue.finish(size);
                 let mut s = lock(&stats);
                 s.record(shader.as_ref().err().map(|why| (why.as_str(), hash)), check);
+                s.quad_variants += usize::from(quad_warmed);
                 s.shader_time += shader_time;
                 s.pipeline_time += pipeline_time;
                 s.report_completion(print_status);
@@ -566,7 +572,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     }
     let (hits, misses) = d3d12x::shader_cache_stats();
     println!(
-        "timing       wall_ms={} scan_ms={} dedup_ms={} enqueue_ms={} shader_worker_ms={} pipeline_worker_ms={} workers={threads} mode={mode:?} history_ms={}",
+        "timing       wall_ms={} scan_ms={} dedup_ms={} enqueue_ms={} shader_worker_ms={} pipeline_worker_ms={} workers={threads} mode={mode:?} history_ms={} quad_variants={}",
         start.elapsed().as_millis(),
         discovery.as_millis(),
         hashing.as_millis(),
@@ -574,6 +580,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         s.shader_time.as_millis(),
         s.pipeline_time.as_millis(),
         history.as_millis(),
+        s.quad_variants,
     );
     println!(
         "prepared     {}/{total} shaders ({hits} cached, {misses} newly translated, {} pipelines, {} skipped)",

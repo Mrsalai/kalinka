@@ -60,9 +60,11 @@ const RECORD: usize = 32;
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
-    // Profile storage is independent of pipeline descriptions. The actual
-    // post-processing settings are hashed separately in identity_now.
+    // Profile, game and cache folders do not change pipeline descriptions
+    // (`Parts::dir` already hashes the canonical blobs folder).
     "LARP_DATA_DIR",
+    "LARP_GAME_DIR",
+    "LARP_CACHE_DIR",
     "LARP_UPLOAD_ARENA_SHARED",
     "LARP_UPLOAD_ARENA_AHEAD",
     "LARP_HEAP_GROW_ONE",
@@ -159,12 +161,29 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RAIN_FIX",
     "LARP_VSYNC",
     "LARP_NO_TEARING",
+    "LARP_DISPLAY_MODE",
+    "LARP_RESOLUTION",
+    "LARP_ULTRAWIDE",
     "LARP_PERF_OVERLAY",
     "LARP_PANEL_SCALE",
+    "LARP_HDR",
     "LARP_HDR_PAPER_WHITE",
     "LARP_HDR_MAX_NITS",
     "LARP_HDR_REFRESH",
     "LARP_OVERLAY_THEME",
+    "LARP_UPSCALER",
+    "LARP_UPSCALER_SCALE",
+    "LARP_SHARPENER",
+    "LARP_SHARPENING",
+    "LARP_RR",
+    "LARP_REFLEX",
+    "LARP_FRAME_GENERATION",
+    "LARP_FRAME_GENERATOR",
+    "LARP_TEXTURE_DETAIL",
+    "LARP_FIRST_PERSON",
+    "LARP_DRAW_SCALE",
+    "LARP_CROWD_DENSITY",
+    "LARP_TRAFFIC_DENSITY",
     "LARP_DLSS_PRESET",
     "LARP_XESS_FG",
     // Frame pacing and memory reporting do not change pipeline descriptions.
@@ -177,6 +196,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_CONTROLS",
     "LARP_PROMPTS",
     "LARP_MNK_BINDINGS",
+    "LARP_DUALSENSE",
     "LARP_DS_TRIGGERS",
     "LARP_DS_TRIGGER_STRENGTH",
     "LARP_DS_TRIGGER_RUMBLE",
@@ -217,6 +237,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
     "LARP_XESS_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_DLSS_INT8_DIR",
     "LARP_LATEWARP_PATH",
     // CPU scheduling, audio, streaming and promoted-stage cache knobs.
     "LARP_DISABLE_ECOQOS",
@@ -964,9 +986,14 @@ mod tests {
             decode(&bytes, &changed.identity())
         };
         for key in [
-            "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS", "LARP_HDR_REFRESH",
+            "LARP_HDR", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS", "LARP_HDR_REFRESH",
+            "LARP_DISPLAY_MODE", "LARP_RESOLUTION", "LARP_ULTRAWIDE",
+            "LARP_UPSCALER", "LARP_UPSCALER_SCALE", "LARP_SHARPENER", "LARP_SHARPENING",
+            "LARP_RR", "LARP_REFLEX", "LARP_FRAME_GENERATION", "LARP_FRAME_GENERATOR",
+            "LARP_TEXTURE_DETAIL", "LARP_FIRST_PERSON", "LARP_DRAW_SCALE",
+            "LARP_CROWD_DENSITY", "LARP_TRAFFIC_DENSITY",
             "LARP_NO_TEARING", "LARP_PERF_OVERLAY", "LARP_PANEL_SCALE", "LARP_OVERLAY_THEME", "LARP_DLSS_PRESET",
-            "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
+            "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DUALSENSE", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_DSTORAGE_PRIORITY",
             "LARP_SUBRENDER_WORKERS", "LARP_ADAPTIVE_MIP_LIMITS",
@@ -977,7 +1004,7 @@ mod tests {
             "LARP_PIPELINE_WORKERS", "LARP_IN_WORLD_PIPELINE_WORKERS", "LARP_PRELOAD_THREADS", "LARP_PRELOAD_CPU",
             "LARP_CONTROLS", "LARP_NV_COMPILER_PRIO", "LARP_LAZY_PIPELINES", "LARP_LAZY_DRAWN_REPLAY",
             "LARP_CUT_PSO_PRELOAD", "LARP_WARM_SIBLINGS",
-            "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD", "LARP_AMD_FAST_FP",
+            "LARP_DATA_DIR", "LARP_GAME_DIR", "LARP_CACHE_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD", "LARP_AMD_FAST_FP",
             "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
             "LARP_DLSS_BIAS_MASK", "LARP_ALIAS_SHARE", "LARP_ALIAS_OWN", "LARP_ALIAS_WHOLE", "LARP_ALIAS_SHARE_MIN",
             "LARP_THIN_STREAM_YIELD", "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
@@ -989,7 +1016,7 @@ mod tests {
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
             "LARP_FRAME_RATE", "LARP_MEM_LOG", "LARP_LOG_FILE",
             "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
-            "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH",
+            "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH", "LARP_STREAMLINE_DIR", "LARP_DLSS_INT8_DIR", "LARP_LATEWARP_PATH",
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
             "LARP_DISABLE_ECOQOS", "LARP_PROMOTED_STAGE_CACHE",
             "LARP_TEXEVENT_THREADS", "LARP_XMA_SIMD",
