@@ -17,7 +17,7 @@ export function renderCrashCard(crash: Crash): string {
   const site = crash.faultingModule && offset != null && Number.isSafeInteger(offset) && offset >= 0
     ? crash.faultingModule + '+0x' + offset.toString(16)
     : crash.faultingModule
-  const details = [codes, site].filter(Boolean).join(' · ')
+  const details = [codes, site, crash.deviceRemovalReason].filter(Boolean).join(' · ')
   const title = crash.confidence === 'unknown'
     ? tx('Possible cause · {0}', t(crash.likelyCause))
     : tx(crash.likelyCause)

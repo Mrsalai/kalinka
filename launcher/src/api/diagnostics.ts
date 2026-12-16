@@ -8,6 +8,7 @@ export interface Crash {
   exceptionCode: number | null
   faultingModule: string | null
   faultingOffset: number | null
+  deviceRemovalReason?: string | null
   likelyCause: string
   nextSteps: string[]
   confidence: 'likely' | 'unknown'

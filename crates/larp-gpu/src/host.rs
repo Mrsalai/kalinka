@@ -269,6 +269,8 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// The selected adapter's PCI IDs. No driver query after device loss.
+    adapter_ids: (u32, u32),
     /// Use the unoptimized tiled-shadow shader on affected Blackwell drivers.
     shadow_od: bool,
 }
@@ -1966,6 +1968,30 @@ pub(crate) fn frame_thread() {
     }
 }
 
+// Localized DXGI descriptions can contain line breaks before the HRESULT.
+// The launcher parses only the failure header, never arbitrary later output.
+fn append_removal_reason(text: &mut String, code: u32, ids: (u32, u32), reason: &str) {
+    // Preserve the actual query result even if the DRED list exceeds
+    // the launcher's line limit (#2070).
+    let (vendor, device) = ids;
+    text.insert_str(0, &format!("removed_hr=0x{code:08X}; adapter={vendor:04X}:{device:04X}; "));
+    text.push_str("; device removed: ");
+    text.push_str(&reason.replace(['\r', '\n'], " "));
+}
+
+#[test]
+fn the_removal_hresult_stays_on_the_failure_header() {
+    for newline in ["\r", "\n", "\r\n"] {
+        let mut text = String::from("host GPU device removed");
+        let reason = format!("Problema interno{newline}del driver (0x887A0020)");
+        append_removal_reason(&mut text, 0x887a0020, (0x10de, 0xabc), &reason);
+        assert!(!text.contains(['\r', '\n']));
+        assert!(text.starts_with("removed_hr=0x887A0020; adapter=10DE:0ABC; host GPU device removed; "));
+        assert!(text.contains("; device removed: Problema interno"));
+        assert!(text.ends_with("del driver (0x887A0020)"));
+    }
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
@@ -1976,7 +2002,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
-            text.push_str(&format!("; device removed: {e}"));
+            append_removal_reason(&mut text, e.code().0 as u32, host.adapter_ids, &e.to_string());
             log_removal_context();
         }
         match host.log_messages() {
@@ -2617,6 +2643,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             messages,
             presenter: Mutex::new(None),
             adapter,
+            adapter_ids: (desc.VendorId, desc.DeviceId),
             shadow_od,
         })
     }
