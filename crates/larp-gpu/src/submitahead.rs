@@ -233,11 +233,23 @@ fn worker() {
     WORKER.set(true);
     crate::host::frame_thread();
     // Match the title's submit thread priority so queued submissions are not delayed behind bulk workers.
+    // `LARP_SUBMIT_AHEAD_PRIORITY=above|normal` lowers it: the audio workers (`larp-apu-*`,
+    // `larp-dsp-*`) run at HIGHEST too, and this worker can then delay their jobs.
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+        THREAD_PRIORITY_NORMAL,
+    };
+    let asked = std::env::var("LARP_SUBMIT_AHEAD_PRIORITY").unwrap_or_default().trim().to_ascii_lowercase();
+    let (priority, name) = match asked.as_str() {
+        "above" => (THREAD_PRIORITY_ABOVE_NORMAL, "above normal"),
+        "normal" => (THREAD_PRIORITY_NORMAL, "normal"),
+        _ => (THREAD_PRIORITY_HIGHEST, "highest"),
+    };
     // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
     unsafe {
-        use windows::Win32::System::Threading::*;
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let _ = SetThreadPriority(GetCurrentThread(), priority);
     }
+    tracing::info!("submit ahead: worker priority {name} (LARP_SUBMIT_AHEAD_PRIORITY)");
     loop {
         let (work, at) = {
             let mut line = lock();

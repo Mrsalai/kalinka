@@ -2968,6 +2968,11 @@ const GPU_TWIN_SYNCED: u8 = 3;
 const MOST_PENDING_CLOSES: usize = 64;
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Deferred closes finished since the last frame report: how many, and their
+/// microseconds. With deferral on, they run on the submitting thread.
+static DEFERRED_CLOSE_N: AtomicU64 = AtomicU64::new(0);
+static DEFERRED_CLOSE_US: AtomicU64 = AtomicU64::new(0);
+
 fn defer_close() -> bool {
     static DEFER: OnceLock<bool> = OnceLock::new();
     *DEFER.get_or_init(|| {
@@ -12740,9 +12745,12 @@ impl HostList {
 
     fn finish_pending_close(&self) {
         if self.pending_close() {
+            let began = std::time::Instant::now();
             self.close_native();
             self.pending_close.store(false, Ordering::Relaxed);
             PENDING_CLOSES.fetch_sub(1, Ordering::Relaxed);
+            DEFERRED_CLOSE_N.fetch_add(1, Ordering::Relaxed);
+            DEFERRED_CLOSE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
 
@@ -16216,6 +16224,16 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            let closes = DEFERRED_CLOSE_N.swap(0, Ordering::Relaxed);
+            let close_us = DEFERRED_CLOSE_US.swap(0, Ordering::Relaxed);
+            if closes > 0 {
+                tracing::info!(
+                    "deferred list closes: {:.1} per frame, {:.2} ms per frame, finished on the submitting thread \
+                     (LARP_DEFER_CLOSE=0 closes on the recording threads instead)",
+                    closes as f64 / frames,
+                    close_us as f64 / 1e3 / frames,
+                );
+            }
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
