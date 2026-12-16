@@ -683,12 +683,13 @@ pub(crate) fn after_present() {
     let Some(api) = api() else { return };
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
-    unsafe {
+    let result = unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status);
-    }
+        (api.last_status)(r.fg, &mut status)
+    };
+    let shown = if result >= 0 { status.frames_presented } else { 1 };
     r.id = r.id.wrapping_add(1);
-    r.meter.presented(status.frames_presented);
+    r.meter.presented(shown);
     // The next frame starts here on the presenting thread: XeLL's wait for it.
     sleep(api, r);
     if r.enabled && status.frame_gen_result < 0 {
@@ -701,11 +702,14 @@ pub(crate) fn after_present() {
         set_enabled(api, r, false);
         return;
     }
-    if r.enabled && status.frames_presented > 1 {
-        if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
-            tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
+    if r.enabled && shown > 1 {
+        // Host counts the base Present. Add only the SDK-reported extras.
+        let extra = u64::from(shown - 1);
+        crate::overlay::perf::presented_more(extra);
+        if GENERATED.fetch_add(extra, Relaxed) == 0 {
+            tracing::info!(shown, "XeSS frame generation: generating");
         }
-        SHOWN_EACH.store(status.frames_presented, Relaxed);
+        SHOWN_EACH.store(shown, Relaxed);
     }
 }
 #[cfg(test)]
