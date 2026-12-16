@@ -457,13 +457,7 @@ impl Layout {
                 depth: if three_d { dim(d.depth, i, 1) } else { 1 },
                 pitch,
                 rows: h,
-                // Per-slice byte span: walk's linear path spaces depth
-                // slices this far apart, not by slice count.
-                depth_pitch: if three_d {
-                    (u64::from(pitch) * u64::from(h) * bpe) as u32
-                } else {
-                    1
-                },
+                depth_pitch: if three_d { d.depth } else { 1 },
                 offset,
                 tail: None,
             });
@@ -2077,10 +2071,10 @@ mod tests {
         .unwrap();
         let m = &layout.mips[0];
         let row_pitch = m.width as usize * 4;
-        // The layout's own depth pitch is the per-slice byte span: aligned
-        // pitch * rows * element_bytes.
+        // walk spaces depth slices by the caller's depth_pitch; Mip.depth_pitch
+        // stays the padded slice count that xg.rs reports as padded depth.
         let depth_pitch = m.pitch as usize * m.rows as usize * 4;
-        assert_eq!(m.depth_pitch as usize, depth_pitch);
+        assert_eq!(m.depth_pitch, m.depth);
 
         let mut tiled = vec![0u8; layout.size as usize];
         let mut linear = vec![0u8; depth_pitch * m.depth as usize];
