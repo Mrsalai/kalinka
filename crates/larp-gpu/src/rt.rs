@@ -203,7 +203,13 @@ static READY: OnceLock<Option<Ready>> = OnceLock::new();
 fn off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| {
-        let value = std::env::var("LARP_RT").unwrap_or_default();
+        // LARP_RT_FORCE wins over LARP_RT (the launcher always sets LARP_RT=hardware).
+        // Only this TLAS choice reads it, no shader: so it is runtime-only.
+        let value = std::env::var("LARP_RT_FORCE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("LARP_RT").ok())
+            .unwrap_or_default();
         match value.trim().to_ascii_lowercase().as_str() {
             "off" => {
                 tracing::info!("host ray tracing: LARP_RT=off, rays trace against an empty TLAS");
