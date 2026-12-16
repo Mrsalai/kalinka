@@ -755,7 +755,11 @@ void comp_main()
                                     float2 _801 = _736.CommittedTriangleBarycentrics();
                                     float2 _803 = _736.CommittedTriangleBarycentrics();
                                     uint _805 = _736.CommittedInstanceContributionToHitGroupIndex();
-                                    uint _806 = _736.CommittedInstanceIndex();
+                                    uint _806 = 0u;
+                                    if (_796 == 1u)
+                                    {
+                                        _806 = _736.CommittedInstanceIndex();
+                                    }
                                     uint _807 = _736.CommittedGeometryIndex();
                                     uint _809 = _736.CommittedPrimitiveIndex();
                                     _810 = _796 == 1u;

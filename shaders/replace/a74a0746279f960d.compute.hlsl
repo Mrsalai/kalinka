@@ -921,7 +921,11 @@ void comp_main()
                             float2 _1075 = _1010.CommittedTriangleBarycentrics();
                             float2 _1077 = _1010.CommittedTriangleBarycentrics();
                             uint _1079 = _1010.CommittedInstanceContributionToHitGroupIndex();
-                            uint _1080 = _1010.CommittedInstanceIndex();
+                            uint _1080 = 0u;
+                            if (_1071 == 1u)
+                            {
+                                _1080 = _1010.CommittedInstanceIndex();
+                            }
                             uint _1081 = _1010.CommittedGeometryIndex();
                             uint _1083 = _1010.CommittedPrimitiveIndex();
                             _1084 = _1071 == 1u;
@@ -1842,7 +1846,11 @@ void comp_main()
                                     float2 _1674 = _1611.CommittedTriangleBarycentrics();
                                     float2 _1676 = _1611.CommittedTriangleBarycentrics();
                                     uint _1678 = _1611.CommittedInstanceContributionToHitGroupIndex();
-                                    uint _1679 = _1611.CommittedInstanceIndex();
+                                    uint _1679 = 0u;
+                                    if (_1670 == 1u)
+                                    {
+                                        _1679 = _1611.CommittedInstanceIndex();
+                                    }
                                     uint _1680 = _1611.CommittedGeometryIndex();
                                     uint _1682 = _1611.CommittedPrimitiveIndex();
                                     _1683 = _1670 == 1u;

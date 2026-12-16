@@ -169,6 +169,8 @@ struct Ready {
     /// and its cached GPU virtual address.
     empty: ID3D12Resource,
     empty_gpu: u64,
+    /// On a Radeon, what a top level holds where it would hold nothing.
+    stand_in: Option<StandIn>,
     /// The sites' counters (`larp_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
@@ -176,6 +178,24 @@ struct Ready {
     #[cfg(feature = "diagnostics")]
     counts_data: usize,
     copies: Copies,
+}
+
+/// A bottom level of one triangle a tenth of a millimetre wide, and one instance of it far
+/// below the world.
+///
+/// AMD's driver gives a top level without an active instance the address 0 (GPURT's
+/// `PostHwBvhBuild`: "Overwrite the GPU VA to 0 to properly designate the TLAS as empty").
+/// Its ray query ends at once there, but what a program reads of the hit afterwards is loaded
+/// through that address, also where nothing was hit, and the device is removed. The programs
+/// do read it (3592426e3e9142d8, Primary_GatherVBuffer_WithFar, its committed instance index),
+/// so on a Radeon no top level of ours is built without an active instance: one of no
+/// instances gets this one ([`host_inputs`]), and a first instance that would not be active
+/// names this bottom level ([`INSTANCES`]).
+struct StandIn {
+    _level: ID3D12Resource,
+    level: u64,
+    _instance: ID3D12Resource,
+    instance: u64,
 }
 
 /// The positions' pool and passes.
@@ -286,7 +306,8 @@ fn make_ready() -> Option<Ready> {
     crate::host::name(&counts, || "host ray tracing counts".into());
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
-    let empty = make_empty(host, &device)?;
+    let stand_in = if larp_shader::emit::host_is_amd() { make_stand_in(host, &device) } else { None };
+    let empty = make_empty(host, &device, stand_in.as_ref())?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
@@ -297,6 +318,7 @@ fn make_ready() -> Option<Ready> {
         positions,
         empty,
         empty_gpu,
+        stand_in,
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
@@ -559,16 +581,86 @@ const X_WITHOUT: usize = 8;
 const X_ARRAYS_MOVED: usize = 9;
 static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
-/// The empty top level, built on a list of ours and run now.
-fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
+/// The empty top level, built on a list of ours and run now; with `stand_in`, of that alone.
+fn make_empty(
+    host: &'static crate::host::Host,
+    device: &ID3D12Device5,
+    stand_in: Option<&StandIn>,
+) -> Option<ID3D12Resource> {
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        NumDescs: u32::from(stand_in.is_some()),
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+            InstanceDescs: stand_in.map_or(0, |s| s.instance),
+        },
         ..Default::default()
     };
+    let structure = build_ours(host, device, &inputs)?;
+    crate::host::name(&structure, || "host ray tracing: the empty top level".into());
+    Some(structure)
+}
+
+/// [`StandIn`], built on a list of ours and run now.
+fn make_stand_in(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<StandIn> {
+    let filled = |bytes: &[u8]| -> Option<(ID3D12Resource, u64)> {
+        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::RayTracing, 256)?;
+        // SAFETY: a mapped buffer of 256 bytes, of which `bytes` takes at most 64; a live buffer.
+        let gpu = unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+            buffer.GetGPUVirtualAddress()
+        };
+        Some((buffer, gpu))
+    };
+    const WIDE: f32 = 1.0e-4;
+    let corners = [0.0, 0.0, 0.0, WIDE, 0.0, 0.0, 0.0, WIDE, 0.0f32];
+    let (_corners, corners_gpu) = filled(&corners.map(f32::to_le_bytes).concat())?;
+    let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                VertexCount: 3,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: corners_gpu, StrideInBytes: 12 },
+                ..Default::default()
+            },
+        },
+    };
+    let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        NumDescs: 1,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &raw const geometry },
+        ..Default::default()
+    };
+    let structure = build_ours(host, device, &inputs)?;
+    crate::host::name(&structure, || "host ray tracing: the stand-in bottom level".into());
+    // SAFETY: a live buffer.
+    let level = unsafe { structure.GetGPUVirtualAddress() };
+    // A thousand times as wide, so that its box has an extent that far from the origin.
+    const SCALE: f32 = 1000.0;
+    const BELOW: f32 = -100_000.0;
+    let rows = [SCALE, 0.0, 0.0, 0.0, 0.0, SCALE, 0.0, 0.0, 0.0, 0.0, SCALE, BELOW];
+    let mut described = rows.map(f32::to_le_bytes).concat();
+    // The instance ID 0 under the mask 0xFF; no hit group offset and no flags; the bottom level.
+    described.extend([0xFF00_0000u32, 0].map(u32::to_le_bytes).concat());
+    described.extend(level.to_le_bytes());
+    let (instances, instance) = filled(&described)?;
+    Some(StandIn { _level: structure, level, _instance: instances, instance })
+}
+
+/// A structure of our own of `inputs`, built on a list of ours and run now. What the inputs
+/// name is held by the caller until then: [`Host::execute`](crate::host::Host::execute) keeps
+/// only what the list does.
+fn build_ours(
+    host: &'static crate::host::Host,
+    device: &ID3D12Device5,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+) -> Option<ID3D12Resource> {
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-    // SAFETY: plain inputs, no descriptions.
-    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    // SAFETY: inputs whose descriptions live through the call.
+    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
     let structure = buffer(
         info.ResultDataMaxSizeInBytes,
         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
@@ -576,14 +668,13 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     )?;
     let scratch =
         buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
-    crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
     // SAFETY: an open list of ours and live buffers.
     unsafe {
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
-            Inputs: inputs,
+            Inputs: *inputs,
             SourceAccelerationStructureData: 0,
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
@@ -1210,6 +1301,18 @@ impl<T> Versions<T> {
         self.pending.iter().rev().find(|g| g.list == list).or(self.submitted.as_ref())
     }
 
+    /// What a top level recorded on `list` names at this address: [`Versions::for_list`], else
+    /// the newest build of another list that is not submitted yet, with true beside it.
+    ///
+    /// The title records the lists of a frame at the same time and names a bottom level as soon
+    /// as its build is recorded. With those left out, the second top levels of the world had
+    /// 0 of 1,221 instances, the bottom levels of all of them being on lists the first frame had
+    /// not submitted yet. Such a list can still be reset, so it is asked for again when the top
+    /// level itself is submitted ([`Live::settle`]).
+    fn for_instances(&self, list: u64) -> Option<(&Arc<Generation<T>>, bool)> {
+        self.for_list(list).map(|g| (g, false)).or_else(|| self.pending.last().map(|g| (g, true)))
+    }
+
     fn readers(&self) -> impl Iterator<Item = &Arc<Generation<T>>> {
         self.pending.iter().chain(self.submitted.iter())
     }
@@ -1343,6 +1446,23 @@ mod generation_tests {
         v.submit(&other, false).unwrap();
         assert!(Arc::ptr_eq(v.for_list(4).unwrap(), &other));
         assert_eq!(foreign.data, 0x1000);
+    }
+
+    #[test]
+    fn foreign_tlas_names_a_first_build_before_it_is_submitted() {
+        let mut v = Versions::<u64>::new();
+        assert!(v.for_instances(2).is_none());
+        let first = v.record_on(0x1000, false, 1);
+        let again = v.record_on(0x2000, false, 3);
+        // The newest of the other lists, to be asked for again; a list's own is certain.
+        let (g, unsubmitted) = v.for_instances(2).unwrap();
+        assert!(Arc::ptr_eq(g, &again) && unsubmitted);
+        let (g, unsubmitted) = v.for_instances(1).unwrap();
+        assert!(Arc::ptr_eq(g, &first) && !unsubmitted);
+        // With a submitted build the answer is for_list's: a replacement can be cancelled.
+        v.submit(&first, false).unwrap();
+        let (g, unsubmitted) = v.for_instances(2).unwrap();
+        assert!(Arc::ptr_eq(g, &first) && !unsubmitted);
     }
 
     #[test]
@@ -1842,6 +1962,16 @@ struct LiveGpu {
     offsets_gpu: u64,
 }
 
+impl LiveGpu {
+    /// Makes the card address of the table's entry `i` 0: no structure.
+    fn forget(&self, i: usize) {
+        let at = (self.table_gpu - self.slab.gpu) as usize + 16 * i + 8;
+        // SAFETY: an entry of this snapshot's own slice of the slab's mapping, on 8 bytes. The
+        // card does not read it yet ([`Live::settle`]).
+        unsafe { self.slab.data.add(at).cast::<u64>().write(0) };
+    }
+}
+
 fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
     let (offsets_at, total) = live_table_layout(table.len(), offsets.len());
     let existing = {
@@ -1910,11 +2040,45 @@ struct Live {
     gpu: Option<LiveGpu>,
     holds: Arc<Holds>,
     ranges: Arc<Vec<Arc<Range>>>,
+    /// The entries whose build was not submitted when they were named, and whether they have
+    /// been asked for again ([`Live::settle`]).
+    awaited: Vec<Awaited>,
+    settled: std::sync::atomic::AtomicBool,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Live {}
 // SAFETY: as above.
 unsafe impl Sync for Live {}
+
+/// An entry of a [`Live`]'s table that names a build of a list not submitted yet
+/// ([`Versions::for_instances`]).
+struct Awaited {
+    entry: usize,
+    title: u64,
+    build: Arc<Generation>,
+}
+
+impl Live {
+    /// Run as the list this table belongs to is submitted, behind the steps of the lists before
+    /// it: an awaited entry whose build is still not submitted names bytes that are no structure
+    /// when the card gets here (its list was reset, or comes later), and is made one without a
+    /// card address, which the instance pass takes for a bottom level it does not find. Once: the
+    /// card may read the table from here on, also while the list is submitted again.
+    fn settle(&self) {
+        if self.awaited.is_empty() || self.settled.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        // (without a table of its own on the card: [`upload_instance_table`])
+        let Some(gpu) = &self.gpu else { return };
+        let m = map_read();
+        for a in &self.awaited {
+            let submitted = m.as_ref().and_then(|m| m.get(&a.title)).and_then(|v| v.submitted.as_ref());
+            if submitted.and_then(|g| bottom(g)) != bottom(&a.build) {
+                gpu.forget(a.entry);
+            }
+        }
+    }
+}
 
 /// [`Live`]s made, for the report.
 static TABLES: AtomicU64 = AtomicU64::new(0);
@@ -1992,7 +2156,7 @@ fn live(list: u64) -> Arc<Live> {
         return live;
     }
     let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
-    let (at, scoped, table, offsets, buffers, ranges, leases, spans) = {
+    let (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some(live) = kept.get(at, list) {
@@ -2009,6 +2173,7 @@ fn live(list: u64) -> Arc<Live> {
         // part of the levels: grown as found, not sized for every entry.
         let mut leases: Vec<Arc<Lease>> = Vec::new();
         let mut spans: Vec<Arc<Span>> = Vec::new();
+        let mut awaited: Vec<Awaited> = Vec::new();
         if let Some(m) = m.as_ref() {
             // Single pass directly into output vectors, deduplicating slab
             // ID3D12Resources by raw COM pointer BEFORE cloning (avoids thousands
@@ -2018,7 +2183,13 @@ fn live(list: u64) -> Arc<Live> {
                     let submitted = versions.submitted.as_ref().and_then(|g| bottom(g));
                     scoped = versions.pending.iter().any(|g| bottom(g) != submitted);
                 }
-                let Some(s) = versions.for_list(list).filter(|g| !g.top) else { continue };
+                let Some((s, unsubmitted)) = versions.for_instances(list).filter(|(g, _)| !g.top) else { continue };
+                if unsubmitted {
+                    // (a pending build that differs from what is submitted: the table is
+                    // this list's alone already)
+                    debug_assert!(scoped);
+                    awaited.push(Awaited { entry: offsets.len(), title: a, build: s.clone() });
+                }
                 table.push(a);
                 table.push(s.gpu);
                 offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
@@ -2036,7 +2207,7 @@ fn live(list: u64) -> Arc<Live> {
                 }
             }
         }
-        (at, scoped, table, offsets, buffers, ranges, leases, spans)
+        (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited)
     };
     let entries = (table.len() / 2) as u32;
     let gpu = upload_live_tables(&table, &offsets);
@@ -2050,6 +2221,8 @@ fn live(list: u64) -> Arc<Live> {
         gpu,
         ranges: Arc::new(ranges),
         holds: Arc::new(Holds { buffers, leases, spans }),
+        awaited,
+        settled: std::sync::atomic::AtomicBool::new(false),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
     let old = kept.put(at, live.list, live.clone());
@@ -2092,6 +2265,10 @@ fn upload_instance_table(list: &HostList, live: &Live) -> Option<[u64; 2]> {
     unsafe {
         std::ptr::copy_nonoverlapping(live.table.as_ptr(), data.cast(), live.table.len());
         std::ptr::copy_nonoverlapping(live.offsets.as_ptr(), data.add(offsets_at).cast(), live.offsets.len());
+        // This copy is not looked at again: what is not submitted yet is left out of it.
+        for a in &live.awaited {
+            data.cast::<u64>().add(2 * a.entry + 1).write(0);
+        }
     }
     Some([gpu, gpu + offsets_at as u64])
 }
@@ -4265,6 +4442,11 @@ fn host_inputs(
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     instances: u64,
 ) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    // On a Radeon a top level of no instances is made of one that nothing hits ([`StandIn`]).
+    let (count, instances) = match made().and_then(|r| r.stand_in.as_ref()) {
+        Some(s) if top && count == 0 => (1, s.instance),
+        _ => (count, instances),
+    };
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: if top {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -5222,8 +5404,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let out_gpu = table.gpu;
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, table.live.entries, bias, 0];
-            l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            let stand_in = ready.stand_in.as_ref().map_or(0, |s| s.level);
+            let constants = [job.count, table.live.entries, bias, 0, stand_in as u32, (stand_in >> 32) as u32];
+            l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             if bound_table != Some(addresses) {
                 l.list.SetComputeRootShaderResourceView(2, addresses[0]);
@@ -5331,6 +5514,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         l4.ResourceBarrier(&after);
     }
     recording.attach(l);
+    // The builds the tables named before they were submitted (one table for the whole batch, as
+    // a rule) are asked for again when this list is.
+    let mut asked: Option<&Arc<Live>> = None;
+    for (_, t) in &tables {
+        if !t.live.awaited.is_empty() && !asked.is_some_and(|a| Arc::ptr_eq(a, &t.live)) {
+            let live = t.live.clone();
+            l.defer_host(move || live.settle());
+            asked = Some(&t.live);
+        }
+    }
     give_sizes(l, post.as_ref(), &jobs, &descs);
     if let Some(scratch) = &scratch {
         l.keep(scratch);
@@ -6012,7 +6205,7 @@ struct RootShape {
 const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
 const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
-const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
+const INSTANCES_ROOT: RootShape = RootShape { constants: 6, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
@@ -6186,13 +6379,18 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// that address replaced by its host structure's, found in the table of (title, host) pairs
 /// sorted by title address, and with the flags byte (+55) cut to the four D3D12 instance flags
 /// (the title's `rt_instance_flags_to_d3d12` can set 0xC0 there, which is no D3D12 flag). An instance whose structure is not there gets mask 0 and no
-/// structure (it stays in its place, so instance indices do not move), and is counted.
+/// structure (it stays in its place, so instance indices do not move), and is counted. So does
+/// one whose entry has no card address ([`Live::settle`]).
+///
+/// With a stand-in (its card address in the last two constants, on a Radeon: [`StandIn`]) the
+/// first instance is never left inactive: without a bottom level, with mask 0 or with a
+/// transform of zeros it names the stand-in, where it is.
 ///
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
 const INSTANCES: &str = r"
-cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
+cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; uint2 stand_in; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
@@ -6224,7 +6422,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         uint2 found_gpu = uint2(0u, 0u);
         if (lo < entries) {
             uint4 entry = table.Load4(16u * lo);
-            found = entry.x == blas.x && entry.y == blas.y;
+            found = entry.x == blas.x && entry.y == blas.y && (entry.z != 0u || entry.w != 0u);
             found_gpu = entry.zw;
         }
         if (found) {
@@ -6235,6 +6433,20 @@ void main(uint3 id : SV_DispatchThreadID) {
             d3.zw = uint2(0u, 0u);
             uint was;
             misses.InterlockedAdd(0, 1u, was);
+        }
+    }
+    if (i == 0u && (stand_in.x != 0u || stand_in.y != 0u)) {
+        uint3 turned = (d0.xyz | d1.xyz | d2.xyz) & 0x7F800000u;
+        bool flat = (turned.x | turned.y | turned.z) == 0u;
+        if (flat || d3.x < 0x01000000u || (d3.z == 0u && d3.w == 0u)) {
+            if (flat) {
+                d0.xyz = uint3(0x3F800000u, 0u, 0u);
+                d1.xyz = uint3(0u, 0x3F800000u, 0u);
+                d2.xyz = uint3(0u, 0u, 0x3F800000u);
+            }
+            d3.x |= 0xFF000000u;
+            d3.zw = stand_in;
+            copy = 4294967295u;
         }
     }
     outb.Store4(64u * i, d0);
@@ -7887,9 +8099,10 @@ mod triangles_shader_tests {
 #[cfg(test)]
 mod cpu_overhaul_tests {
     use super::{
-        AcceptedBuild, COPY_ACCESS, DestBatch, HEAP_SLOTS, ListAccess, LiveCache, PostCopyBarriers, PublishedInto,
-        Recordings, SLOTS_EPOCH, Shown, SlotNow, Structure, Titles, Versions, heap_slots_mut, map, map_read,
-        publish_builds, readers_into, slot_owners, slots_snapshot, still_previous,
+        AcceptedBuild, Awaited, COPY_ACCESS, DestBatch, HEAP_SLOTS, ListAccess, Live, LiveCache, LiveGpu, LiveSlab,
+        PostCopyBarriers, PublishedInto, Recordings, SLOTS_EPOCH, Shown, SlotNow, Structure, Titles, Versions,
+        heap_slots_mut, live, map, map_read, publish_builds, readers_into, slot_owners, slots_snapshot,
+        still_previous,
     };
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -8223,6 +8436,227 @@ mod cpu_overhaul_tests {
         assert!(many.buffers.spilled(), "more than the inline eight");
         assert_eq!(many.buffers.len(), buffers.len());
         assert_scoped(&many.barriers(), &buffers.iter().collect::<Vec<_>>());
+    }
+
+    /// A bottom level recorded on a list that is not submitted yet is named by another list's
+    /// top levels, and no longer once that list is submitted without it.
+    #[test]
+    fn unsubmitted_builds_are_named_and_asked_for_again() {
+        let Some(device) = warp_device() else {
+            eprintln!("no WARP device: awaited builds check skipped");
+            return;
+        };
+        let resource = warp_buffer(&device).expect("a WARP buffer");
+        // Unique addresses and lists: MAP is process-wide.
+        let [runs, reset, late] = [0x7A5E_0010_1000u64, 0x7A5E_0010_2000, 0x7A5E_0010_3000];
+        let ours = 0x7A5E_0010u64;
+        let record = |at: u64, list: u64| {
+            let mut recording = Recordings::default();
+            let mut m = map();
+            recording.put(m.get_or_insert_with(BTreeMap::new), at, list, structure(&resource, at, false));
+            recording
+        };
+        let of_runs = record(runs, ours + 1);
+        let of_reset = record(reset, ours + 2);
+        let of_late = record(late, ours + 3);
+
+        let named = live(ours);
+        assert_eq!(named.list, Some(ours), "a table with awaited entries is one list's");
+        let awaited = |title: u64| named.awaited.iter().find(|a| a.title == title).expect("named");
+        // A copy of the table's awaited entries in a slab of ours, as the card would read them.
+        let titles = [runs, reset, late];
+        let mut memory: Vec<u64> = titles.iter().flat_map(|&t| [t, t]).collect();
+        let slab = Arc::new(LiveSlab {
+            resource: None,
+            data: memory.as_mut_ptr().cast(),
+            gpu: 0x1_0000,
+            cap: memory.len() as u64 * 8,
+        });
+        let table = Live {
+            list: Some(ours),
+            table: Vec::new(),
+            offsets: Vec::new(),
+            entries: titles.len() as u32,
+            gpu: Some(LiveGpu { slab, table_gpu: 0x1_0000, offsets_gpu: 0x1_0000 }),
+            holds: named.holds.clone(),
+            ranges: named.ranges.clone(),
+            awaited: titles
+                .iter()
+                .enumerate()
+                .map(|(entry, &title)| Awaited { entry, title, build: awaited(title).build.clone() })
+                .collect(),
+            settled: Default::default(),
+        };
+
+        of_runs.submit();
+        drop(of_reset);
+        table.settle();
+        // What comes later changes nothing: the card may be reading the table.
+        of_late.submit();
+        table.settle();
+        drop(table);
+        assert_eq!(memory, [runs, runs, reset, 0, late, 0]);
+    }
+
+    /// [`INSTANCES`], run: an instance whose bottom level has no entry, or one without a card
+    /// address, gets none; with a stand-in the first instance is active whatever it was.
+    #[test]
+    fn instances_without_a_bottom_level_and_the_stand_in() {
+        let Some(device) = warp_device() else {
+            eprintln!("no WARP device: instance pass check skipped");
+            return;
+        };
+        let pass = super::pass(&device, "test instances", super::INSTANCES, &super::INSTANCES_ROOT).expect("the pass");
+        const NONE: u32 = u32::MAX;
+        const ONE: u32 = 0x3F80_0000;
+        // Named by the table: 0x1_0000_1000 (at 0x9_0000_0100, its copy at 64) and
+        // 0x1_0000_2000, whose build was not submitted.
+        let (known, card) = ([0x1000u32, 1], [0x100u32, 9]);
+        let table = [known, card, [0x2000, 1], [0, 0]].concat();
+        let copies = [64u32, 128];
+        let stand_in = [0x500u32, 7];
+        let instance = |mask: u32, turned: bool, level: [u32; 2]| -> Vec<u32> {
+            let t = if turned { ONE } else { 0 };
+            let flags = 0xC000_0000; // (no D3D12 flag: cut)
+            [vec![t, 0, 0, 11, 0, t, 0, 12, 0, 0, t, 13, 5 | mask << 24, 3 | flags], level.to_vec()].concat()
+        };
+        let made = |mask: u32, level: [u32; 2]| -> Vec<u32> {
+            [vec![ONE, 0, 0, 11, 0, ONE, 0, 12, 0, 0, ONE, 13, 5 | mask << 24, 3], level.to_vec()].concat()
+        };
+        let run = |first: Vec<u32>, stand_in: [u32; 2]| {
+            let all = [first, instance(1, true, known), instance(1, true, [0x2000, 1]), instance(1, true, [0x3000, 1])].concat();
+            run_instances(&device, &pass, &all, &table, &copies, stand_in)
+        };
+        // The three behind the first are the same with a stand-in and without.
+        let rest = [made(1, card), made(0, [0, 0]), made(0, [0, 0])].concat();
+        let missing = instance(2, true, [0x3000, 1]);
+        for (first, with, without, copy, misses) in [
+            (instance(2, true, known), made(2, card), made(2, card), 64, 2),
+            (missing.clone(), made(0xFF, stand_in), made(0, [0, 0]), NONE, 3),
+            (instance(2, true, [0x2000, 1]), made(0xFF, stand_in), made(0, [0, 0]), NONE, 3),
+            (instance(2, true, [0, 0]), made(0xFF, stand_in), made(2, [0, 0]), NONE, 2),
+        ] {
+            for (used, expected) in [(stand_in, &with), ([0, 0], &without)] {
+                let (out, array, missed) = run(first.clone(), used);
+                assert_eq!(out[..16], expected[..], "the first instance, stand-in {used:x?}");
+                assert_eq!(out[16..], rest[..], "the instances behind it");
+                assert_eq!(array, [copy, 64, NONE, NONE]);
+                assert_eq!(missed, misses);
+            }
+        }
+        // Known, but nothing a ray meets: mask 0, or a transform of zeros.
+        for first in [instance(0, true, known), instance(2, false, known)] {
+            let (out, array, _) = run(first.clone(), stand_in);
+            assert_eq!(out[..16], made(0xFF, stand_in)[..]);
+            assert_eq!(array[0], NONE);
+            let (out, array, _) = run(first.clone(), [0, 0]);
+            let mut kept = first;
+            kept[13] = 3;
+            kept[14..].copy_from_slice(&card);
+            assert_eq!(out[..16], kept[..], "without a stand-in it is left as it is");
+            assert_eq!(array[0], 64);
+        }
+    }
+
+    /// Runs the instance pass over `instances` (16 dwords each): what it writes, the instance
+    /// array, and the misses counted.
+    fn run_instances(
+        device: &ID3D12Device,
+        pass: &super::Pass,
+        instances: &[u32],
+        table: &[u32],
+        copies: &[u32],
+        stand_in: [u32; 2],
+    ) -> (Vec<u32>, Vec<u32>, u32) {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        const SIZE: u64 = 65536;
+        let buffer = |heap: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+            let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: a committed buffer on a live device.
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: SIZE,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut r,
+                    )
+                    .unwrap();
+            }
+            r.unwrap()
+        };
+        let upload = |dwords: &[u32]| {
+            let b = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut p = std::ptr::null_mut();
+            // SAFETY: a mapped buffer of SIZE bytes, more than any input here.
+            unsafe {
+                b.Map(0, None, Some(&mut p)).unwrap();
+                std::ptr::copy_nonoverlapping(dwords.as_ptr(), p.cast(), dwords.len());
+                b.Unmap(0, None);
+            }
+            b
+        };
+        let inputs = [upload(instances), upload(table), upload(copies)];
+        let out = || {
+            buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)
+        };
+        let outs = [out(), out(), out()];
+        let read = || buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let reads = [read(), read(), read()];
+        let count = instances.len() as u32 / 16;
+        // SAFETY: live objects of one device, waited for before they are read or dropped.
+        unsafe {
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &pass.pso).unwrap();
+            list.SetComputeRootSignature(&pass.root);
+            let constants = [count, table.len() as u32 / 4, 0, 0, stand_in[0], stand_in[1]];
+            list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            for (k, b) in inputs.iter().enumerate() {
+                list.SetComputeRootShaderResourceView(1 + k as u32, b.GetGPUVirtualAddress());
+            }
+            for (k, b) in outs.iter().enumerate() {
+                list.SetComputeRootUnorderedAccessView(4 + k as u32, b.GetGPUVirtualAddress());
+            }
+            list.Dispatch(count.div_ceil(64), 1, 1);
+            for (from, to) in outs.iter().zip(&reads) {
+                list.ResourceBarrier(&[crate::host::transition(
+                    from,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyBufferRegion(to, 0, from, 0, SIZE);
+            }
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            // (no event: the call returns when the value is reached)
+            fence.SetEventOnCompletion(1, Default::default()).unwrap();
+            let dwords = |b: &ID3D12Resource, n: usize| {
+                let mut p = std::ptr::null_mut();
+                b.Map(0, None, Some(&mut p)).unwrap();
+                let v = std::slice::from_raw_parts(p.cast::<u32>(), n).to_vec();
+                b.Unmap(0, None);
+                v
+            };
+            (dwords(&reads[0], instances.len()), dwords(&reads[2], count as usize), dwords(&reads[1], 1)[0])
+        }
     }
 
     /// A standalone WARP device (none: no WARP here).
