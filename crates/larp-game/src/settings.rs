@@ -166,7 +166,7 @@ impl Target {
                 TriggerOption::Bursts => "normal",
                 TriggerOption::Aim => "adaptive",
                 TriggerOption::Brake => "medium",
-                TriggerOption::Throttle => "light at the end",
+                TriggerOption::Throttle => "light",
                 TriggerOption::BrakeBuzz | TriggerOption::ThrowClick | TriggerOption::WheelFree => "on",
                 TriggerOption::Reverse => "like the throttle",
             }),
