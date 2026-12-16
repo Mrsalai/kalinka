@@ -16379,6 +16379,12 @@ impl Batch {
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if self.refreshes.len() >= WIDE_FROM {
+            // LPT order: dispatch the largest dirty spans first so one big
+            // buffer never lands at the tail of the parallel batch.
+            self.refreshes.sort_unstable_by(|a, b| {
+                b.to.saturating_sub(b.from)
+                    .cmp(&a.to.saturating_sub(a.from))
+            });
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // Publish time and bytes together at the join. A present during

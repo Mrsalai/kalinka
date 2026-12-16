@@ -1636,14 +1636,19 @@ impl Recording {
                 let slot = &WORKER_SLOTS[s];
                 let required = self.required.load(Acquire);
                 let waiting = self.waiters.load(Acquire) != 0;
+                let backlog = READY.try_lock().is_ok_and(|r| r.queue.len() >= 4);
                 if slot.is_boosted() {
-                    if demand_prio && should_demote(required, waiting) {
+                    if demand_prio && should_demote(required, waiting) && !backlog {
                         slot.ensure_normal();
                     } else {
                         let limit = boost_limit(stream_pressure(), waiting);
                         slot.demote_excess(&BOOSTED_WORKERS, limit, set_thread_priority_os);
                     }
-                } else if mode == PriorityMode::AboveNormal || waiting || required && SUBMITTING.load(Acquire) != 0 {
+                } else if mode == PriorityMode::AboveNormal
+                    || waiting
+                    || (required && SUBMITTING.load(Acquire) != 0)
+                    || backlog
+                {
                     slot.boost_if_epoch(ep, true, waiting);
                 }
             }
