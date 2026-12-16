@@ -1496,6 +1496,26 @@ mod tests {
             std::fs::remove_file(path)?;
             assert!(!valid_payload(name));
         }
+        // Exercise the old 32-file workload separately. The shutdown
+        // deadline above stays strict; this checks eventual persistence on
+        // slow filesystems without treating their throughput as a failure.
+        let batch: Vec<_> = (1024..1056).map(|i| format!("{i:032x}")).collect();
+        for name in &batch {
+            queue(name, Arc::from(name.as_bytes()), false);
+        }
+        let (lock, done) = &FLUSH;
+        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        drop(
+            done.wait_timeout_while(held, Duration::from_secs(30), |_| COUNTS.queue.load(Acquire) > 0)
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        assert_eq!(COUNTS.queue.load(Acquire), 0);
+        for name in &batch {
+            let path = path_of(dir, name);
+            assert_eq!(validated_payload(&std::fs::read(&path)?), Some(name.as_bytes()));
+            assert!(on_disk(name));
+            std::fs::remove_file(path)?;
+        }
         std::fs::remove_dir(dir.join("00"))?;
         std::fs::remove_dir(dir)?;
         std::fs::remove_dir(root)
