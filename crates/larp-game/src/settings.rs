@@ -117,7 +117,9 @@ impl Target {
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),
             Target::FrameGeneration => Some("off"),
-            Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FrameGenerator => {
+                Some("DLSS where the card has it, else XeSS where its files are there, else FSR")
+            }
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),

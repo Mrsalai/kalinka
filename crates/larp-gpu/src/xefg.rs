@@ -210,6 +210,14 @@ fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
     Err("LARP_XESS_PATH unset (and libxess_fg.dll/libxell.dll not found beside exe or in xess\\)".to_owned())
 }
 
+/// Intel's frame generation and latency libraries are found
+/// (`LARP_XESS_PATH`, or `xess\` or beside the program); checked without
+/// loading them. `LARP_XESS_PATH` alone is not enough: the launcher sets it
+/// whether or not the files are there.
+pub(crate) fn files_present() -> bool {
+    resolve_xess_dir().is_ok_and(|dir| dir.join("libxess_fg.dll").is_file() && dir.join("libxell.dll").is_file())
+}
+
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     let dir = resolve_xess_dir()?;

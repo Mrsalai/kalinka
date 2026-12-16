@@ -531,6 +531,12 @@ fn folder() -> Option<std::path::PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join("streamline"))
 }
 
+/// Streamline's interposer is in its folder (DLSS frame generation can be
+/// set up); checked without loading it.
+pub(crate) fn files_present() -> bool {
+    folder().is_some_and(|dir| dir.join("sl.interposer.dll").is_file())
+}
+
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     s.encode_wide().chain(Some(0)).collect()

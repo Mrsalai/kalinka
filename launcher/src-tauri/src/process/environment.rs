@@ -309,8 +309,15 @@ pub(super) fn build(
     } else {
         Values::new()
     };
-    let xess_fg_mult = if saved_settings.get("frame_generator").map(String::as_str) == Some("xess")
-    {
+    let xess_fg_dir = ctx
+        .inherited("LARP_XESS_PATH")
+        .map(Path::new)
+        .unwrap_or(&xess_dir);
+    let xess_fg_mult = if xess_generates(
+        saved_settings.get("frame_generator").map(String::as_str),
+        streamline_dir.is_some(),
+        xess_fg_dir,
+    ) {
         match ctx
             .inherited("LARP_FRAME_GENERATION")
             .and_then(|s| s.to_str())

@@ -258,17 +258,36 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS; `None`: the default, DLSS
-/// where it can generate, else FSR), from any thread at any time; taken at the
-/// title's next present (XeSS is picked up at startup by [`crate::xefg`]).
+/// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS; `None`: the default, see
+/// [`auto_generator`]), from any thread at any time; taken at the title's
+/// next present (XeSS is picked up at startup by [`crate::xefg`]).
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
             Some(n @ (1..=3)) => n,
-            _ => 0,
+            _ => auto_generator(),
         },
         Relaxed,
     );
+}
+
+/// The default generator: XeSS (3) where Streamline's files are not there
+/// (no DLSS frame generation) and Intel's are, since FSR's draws out the
+/// shadow and lower edge of a vehicle the camera follows where XeSS's does
+/// not; else 0, DLSS where it can generate, else FSR.
+fn auto_generator() -> u32 {
+    static PICKED: OnceLock<u32> = OnceLock::new();
+    *PICKED.get_or_init(|| {
+        let picked =
+            if !crate::streamline::files_present() && crate::xefg::files_present() { 3 } else { 0 };
+        if picked == 3 {
+            tracing::info!(
+                "frame generation: the default generator is Intel XeSS (its files are there, \
+                 Streamline's are not)"
+            );
+        }
+        picked
+    })
 }
 
 /// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`

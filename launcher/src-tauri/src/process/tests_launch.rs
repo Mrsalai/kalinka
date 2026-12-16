@@ -749,3 +749,18 @@ fn powershell_quoting_doubles_every_quote_powershell_reads_as_one() {
         "'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'"
     );
 }
+
+#[test]
+fn auto_generator_is_xess_where_its_files_are_and_streamline_is_not() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    assert!(xess_generates(Some("xess"), true, dir));
+    assert!(!xess_generates(None, false, dir), "no XeSS files");
+    fs::write(dir.join("libxess_fg.dll"), b"").unwrap();
+    fs::write(dir.join("libxell.dll"), b"").unwrap();
+    assert!(xess_generates(None, false, dir));
+    assert!(xess_generates(Some("default"), false, dir));
+    assert!(!xess_generates(None, true, dir), "Streamline there: DLSS");
+    assert!(!xess_generates(Some("fsr"), false, dir));
+    assert!(!xess_generates(Some("dlss"), false, dir));
+}

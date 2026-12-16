@@ -19,6 +19,22 @@ pub(super) fn resolve_runtime_dir(
         .find(|dir| dir.join(marker).is_file())
 }
 
+/// Whether Intel's XeSS frame generation is the generator for this launch:
+/// asked for by name, or the generator left on Auto where there is no DLSS
+/// frame generation (no Streamline) and Intel's frame generation and latency
+/// libraries are in `xess_dir`. The runtime makes the same choice on Auto.
+pub(super) fn xess_generates(generator: Option<&str>, streamline: bool, xess_dir: &Path) -> bool {
+    match generator {
+        Some("xess") => true,
+        None | Some("default") | Some("") => {
+            !streamline
+                && xess_dir.join("libxess_fg.dll").is_file()
+                && xess_dir.join("libxell.dll").is_file()
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn resolve_mfg_unlocker(
     root: &Path,
     game_dir: &Path,
