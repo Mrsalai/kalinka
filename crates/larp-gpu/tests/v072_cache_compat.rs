@@ -95,11 +95,30 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn translation_inputs() {
-    // build() hashes both the translator and shader_cache.rs itself.
+    // Keep every input and its position covered. Separate the writer from
+    // IR construction so unrelated edits do not replace a single snapshot.
+    let sources = larp_shader::sources();
+    let code = sources[5];
+    let (ir, writer) = code.split_at(code.find("struct Writer {").unwrap());
     pin(
-        "translator",
-        larp_shader::sources().iter().copied().chain([SHADER]),
-        "aba1603635fa847a1d9eab5da26648e0e869f393133aea6599a73d11b53b8bba",
+        "bitcode writer",
+        [writer],
+        "9923ebee0e924b2b5e142cd2300c56413a0a8c30b5b159924eee7b4e4e0be19f",
+    );
+    pin(
+        "IR construction and lowering",
+        [ir, sources[19]],
+        "24cf4ad44de67e7c9c6d5372150a0c209bd627b9a02b2461533621328920e4fa",
+    );
+    pin(
+        "classifier and shader cache",
+        [sources[11], SHADER],
+        "c9361c229f20eb0fc91a89196509680fa77d763de54aa4d8164a01201adc41ee",
+    );
+    pin(
+        "remaining translator sources",
+        sources.iter().enumerate().filter_map(|(i, s)| (!matches!(i, 5 | 19 | 11)).then_some(*s)),
+        "8dfce31bc816355207eeb88829fd53c5df76df7c922ccb57abfb25580490ea4a",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
