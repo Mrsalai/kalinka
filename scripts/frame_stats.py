@@ -159,6 +159,36 @@ def summary(samples):
     }
 
 
+def compare(baseline, candidate):
+    """Report observed differences only. Inputs can have unequal durations."""
+    threshold = baseline["threshold_us"]
+    if threshold is None or candidate["threshold_us"] is None:
+        reason = "unknown threshold"
+    elif threshold == 0 or candidate["threshold_us"] == 0:
+        reason = "hitch logging disabled"
+    elif threshold != candidate["threshold_us"]:
+        reason = "different hitch thresholds"
+    else:
+        reason = None
+    return {
+        "baseline": baseline,
+        "candidate": candidate,
+        "candidate_minus_baseline": {
+            "present_fps": candidate["present_fps"] - baseline["present_fps"],
+            "mean_interval_ms": candidate["mean_interval_ms"] - baseline["mean_interval_ms"],
+            "hitches_per_minute": None if reason else (
+                candidate["hitches_per_minute"] - baseline["hitches_per_minute"]
+            ),
+        },
+        "hitch_comparison_skipped": reason,
+    }
+
+
+def read_log(path, **options):
+    with path.open(encoding="utf-8-sig", errors="replace") as stream:
+        return select(stream, **options)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
@@ -167,10 +197,20 @@ def main(argv=None):
     selection.add_argument("--run", type=int, help="select one run, numbered from 1")
     parser.add_argument("--start-window", type=int, default=1, help="first complete window to include, from 1")
     parser.add_argument("--windows", type=int, help="require exactly this many complete windows")
+    parser.add_argument("--compare", type=Path, help="candidate log, optionally the same file")
+    parser.add_argument("--compare-run", type=int, help="run number in the candidate log")
+    parser.add_argument("--compare-start-window", type=int, help="candidate start, defaults to --start-window")
     args = parser.parse_args(argv)
+    if args.list and args.compare:
+        parser.error("--list cannot be combined with --compare")
+    if not args.compare and (args.compare_run is not None or args.compare_start_window is not None):
+        parser.error("candidate options require --compare")
     try:
-        with args.log.open(encoding="utf-8-sig", errors="replace") as stream:
-            report = select(stream, args.run, args.list, start=args.start_window, count=args.windows)
+        report = read_log(args.log, run=args.run, list_runs=args.list, start=args.start_window, count=args.windows)
+        if args.compare:
+            start = args.start_window if args.compare_start_window is None else args.compare_start_window
+            candidate = read_log(args.compare, run=args.compare_run, start=start, count=args.windows)
+            report = compare(report, candidate)
         print(json.dumps(report, indent=2, allow_nan=False))
     except (OSError, ValueError) as error:
         parser.error(str(error))

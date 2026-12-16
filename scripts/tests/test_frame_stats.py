@@ -139,3 +139,30 @@ class FrameStats(unittest.TestCase):
                 stats.select(lines, start=start, count=count)
         with self.assertRaises(ValueError):
             stats.select(lines, list_runs=True, count=1)
+
+    def test_compare_rates_rather_than_raw_counts(self):
+        a = stats.select([report() + "; hitches 3 at threshold 65000 us"])
+        b = stats.select([report(300, 10_000_000) + "; hitches 4 at threshold 65000 us"])
+        result = stats.compare(a, b)
+        self.assertIsNone(result["hitch_comparison_skipped"])
+        delta = result["candidate_minus_baseline"]
+        self.assertEqual(delta["present_fps"], 10)
+        self.assertEqual(delta["hitches_per_minute"], -12)
+        self.assertAlmostEqual(delta["mean_interval_ms"], 1000 / 30 - 50)
+
+    def test_compare_withholds_rates_for_incompatible_thresholds(self):
+        a = stats.select([report() + "; hitches 3 at threshold 65000 us"])
+        for suffix in ("", "; hitches 0 at threshold 0 us", "; hitches 3 at threshold 40000 us"):
+            result = stats.compare(a, stats.select([report() + suffix]))
+            self.assertTrue(result["hitch_comparison_skipped"])
+            self.assertIsNone(result["candidate_minus_baseline"]["hitches_per_minute"])
+
+    def test_compare_two_clips_from_one_launcher_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            path.write_text("\n".join([report(10), report(), 'vodka build version="2"', report(80)]))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                stats.main([str(path), "--run", "1", "--start-window", "2", "--windows", "1",
+                            "--compare", str(path), "--compare-run", "2", "--compare-start-window", "1"])
+            self.assertEqual(json.loads(out.getvalue())["candidate_minus_baseline"]["present_fps"], -4)
