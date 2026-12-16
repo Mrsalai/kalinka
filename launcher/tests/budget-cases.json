@@ -96,6 +96,14 @@
     "flagged": [], "trim": []
   },
   {
+    "name": "SM86 6x extends the frame generation estimate",
+    "gpu": "NVIDIA GeForce RTX 3090", "arch": "ampere", "gb": 24,
+    "launch": {},
+    "settings": {"upscaler_mode": "native", "frame_generation": "6x"},
+    "estimate": 6.9, "budget": 21.12, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
     "name": "Estimate equal to budget is over",
     "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 7.5,
     "launch": {},

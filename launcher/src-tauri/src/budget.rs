@@ -98,6 +98,8 @@ fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
         "2x" => 45,
         "3x" => 60,
         "4x" => 75,
+        "5x" => 90,
+        "6x" => 105,
         _ => 0,
     };
     let mut segments = Vec::new();
