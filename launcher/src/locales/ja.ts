@@ -1,8 +1,6 @@
 // Full Japanese (ja) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
-  "Uses the upscaling ratio in place of the saved launcher value. Adds to the game’s mip bias and may increase shimmer.": "ランチャーに保存した値の代わりにアップスケーリング比率を使用します。ゲームのミップバイアスに加算されるため、ちらつきが増えることがあります。",
-  "Automatic mip bias (auto-soft)": "自動ミップバイアス (auto-soft)",
   "Approx. VRAM fit": "VRAM 使用量の目安",
   "{0} / {1} GB usable": "{0} / {1} GB（使用可能）",
   "Heavy VRAM": "VRAM 負荷大",
@@ -190,6 +188,8 @@ export default {
   "Before restore": "復元前",
   "Before import": "インポート前",
   "Before import from {0}": "{0} からのインポート前",
+  "Uses the upscaling ratio in place of the saved launcher value. Adds to the game’s mip bias and may increase shimmer.": "ランチャーに保存した値の代わりにアップスケーリング比率を使用します。ゲームのミップバイアスに加算されるため、ちらつきが増えることがあります。",
+  "Automatic mip bias (auto-soft)": "自動ミップバイアス (auto-soft)",
   "Before update to {0}": "{0} への更新前",
   "Newest save {0}": "最新のセーブ {0}",
   "Older than your current saves": "現在のセーブデータより古い",
