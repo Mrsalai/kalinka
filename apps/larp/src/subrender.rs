@@ -265,6 +265,28 @@ mod tests {
         }
     }
 
+    /// Startup order of the Run path: `recording_threads` installs the
+    /// scheduler (reading the split switches) before
+    /// `require_gameplay_device` selects the adapter and calls
+    /// `set_host_nvidia`. The unset default must still resolve to off
+    /// once the adapter is known to be NVIDIA.
+    #[test]
+    fn nvidia_default_survives_startup_order() {
+        assert!(std::env::var_os("LARP_LIGHTING_SPLIT").is_none());
+        assert!(std::env::var_os("LARP_P11_SPLIT").is_none());
+        larp_shader::emit::set_host_nvidia(false);
+        let at_install = (lighting_split_enabled(), p11_split_enabled());
+        larp_shader::emit::set_host_nvidia(true);
+        let at_first_frame = (lighting_split_enabled(), p11_split_enabled());
+        larp_shader::emit::set_host_nvidia(false);
+        assert_eq!(at_install, (true, true));
+        assert_eq!(
+            at_first_frame,
+            (false, false),
+            "unset switches must resolve to off once the adapter is NVIDIA"
+        );
+    }
+
     #[test]
     fn clearing_reused_record_preserves_cached_cells() {
         let entry = 0x1234_5680;
@@ -2445,35 +2467,35 @@ fn split_default(value: Option<&str>, nvidia: bool) -> bool {
 }
 
 fn lighting_split_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        split_default(
-            std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref(),
-            larp_shader::emit::host_nvidia(),
-        )
-    })
+    // Only the env value is cached: the vendor is not known when
+    // recording_threads reads this at install, before the device is
+    // selected and set_host_nvidia runs (run.rs startup order). The
+    // unset default therefore resolves per call - provisionally on at
+    // install (hooks go in unless explicitly off), and correctly off
+    // from the first frame on NVIDIA.
+    static VALUE: OnceLock<Option<String>> = OnceLock::new();
+    split_default(
+        VALUE.get_or_init(|| std::env::var("LARP_LIGHTING_SPLIT").ok()).as_deref(),
+        larp_shader::emit::host_nvidia(),
+    )
 }
 
 fn lighting_split_3way_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        lighting_split_enabled()
-            && !matches!(
-                std::env::var("LARP_LIGHTING_SPLIT_3WAY").ok().as_deref().map(str::trim),
-                Some("0" | "false" | "off" | "no")
-            )
-    })
+    static VALUE: OnceLock<Option<String>> = OnceLock::new();
+    lighting_split_enabled()
+        && !matches!(
+            VALUE.get_or_init(|| std::env::var("LARP_LIGHTING_SPLIT_3WAY").ok()).as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
 }
 
 fn lighting_split_4way_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        lighting_split_3way_enabled()
-            && !matches!(
-                std::env::var("LARP_LIGHTING_SPLIT_4WAY").ok().as_deref().map(str::trim),
-                Some("0" | "false" | "off" | "no")
-            )
-    })
+    static VALUE: OnceLock<Option<String>> = OnceLock::new();
+    lighting_split_3way_enabled()
+        && !matches!(
+            VALUE.get_or_init(|| std::env::var("LARP_LIGHTING_SPLIT_4WAY").ok()).as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
 }
 
 fn rt_phase_boost_enabled() -> bool {
@@ -2489,13 +2511,11 @@ fn rt_phase_boost_enabled() -> bool {
 }
 
 fn p11_split_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        split_default(
-            std::env::var("LARP_P11_SPLIT").ok().as_deref(),
-            larp_shader::emit::host_nvidia(),
-        )
-    })
+    static VALUE: OnceLock<Option<String>> = OnceLock::new();
+    split_default(
+        VALUE.get_or_init(|| std::env::var("LARP_P11_SPLIT").ok()).as_deref(),
+        larp_shader::emit::host_nvidia(),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
