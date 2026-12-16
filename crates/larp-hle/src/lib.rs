@@ -119,3 +119,19 @@ impl ImportResolver for HleResolver {
         }
     }
 }
+
+/// Disables the IME for this process, whose threads also run the title's
+/// window: a Chinese input method takes Shift for its Chinese/English switch
+/// and opens its composition window over the game, which has no text input of
+/// its own. `ImmDisableIME` covers IMM32 input methods; `ImmDisableTextFrameService`
+/// with thread 0 disables TSF-based input methods (Microsoft Pinyin, Sogou) for
+/// every thread of the process, without touching the user's keyboard layouts.
+/// Call before the process creates any IME window.
+#[cfg(windows)]
+pub fn disable_ime() {
+    // SAFETY: Imm32 calls made before any IME window of this process.
+    unsafe {
+        let _ = windows_sys::Win32::UI::Input::Ime::ImmDisableIME(0);
+        let _ = windows_sys::Win32::UI::Input::Ime::ImmDisableTextFrameService(0);
+    }
+}

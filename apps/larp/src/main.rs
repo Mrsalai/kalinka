@@ -250,6 +250,9 @@ enum Console {
 fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
+    // Before the title's window exists: a Chinese IME would take Shift.
+    #[cfg(windows)]
+    larp_hle::disable_ime();
     larp_core::logging::init();
     struct LogFlushGuard;
     impl Drop for LogFlushGuard {
