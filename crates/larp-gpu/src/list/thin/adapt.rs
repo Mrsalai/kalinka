@@ -115,6 +115,13 @@ pub(super) struct Verdict {
     pub(super) ratio: f64,
 }
 
+impl Verdict {
+    /// How long this decision lasts before the next trial.
+    pub(super) fn next_trial_in(&self) -> Duration {
+        if self.pairs * 2 < PAIRS { RETRY } else { HOLD }
+    }
+}
+
 /// Decides from pairs of (deferring, not) windows.
 pub(super) fn verdict(pairs: &[(Window, Window)]) -> Verdict {
     let mut ratios: Vec<f64> = pairs
@@ -222,7 +229,7 @@ impl Adapt {
                 }
                 let v = verdict(pairs);
                 self.defer = v.defer;
-                let next = if v.pairs * 2 < PAIRS { RETRY } else { HOLD };
+                let next = v.next_trial_in();
                 self.phase = Phase::Keeping { until: now + next };
                 Some(v)
             }
@@ -302,6 +309,14 @@ mod tests {
         let mut a = Adapt::new(at);
         let v = run(&mut a, &mut at, &mut drawn, 14.0, |_, _| (16.7, 7000));
         assert!(!v[0].defer, "{v:?}");
+    }
+
+    #[test]
+    fn reported_interval_switches_at_half_the_required_pairs() {
+        let mut v = Verdict { defer: false, pairs: PAIRS / 2 - 1, wins: 0, ratio: 1.0 };
+        assert_eq!(v.next_trial_in(), RETRY);
+        v.pairs += 1;
+        assert_eq!(v.next_trial_in(), HOLD);
     }
 
     #[test]
