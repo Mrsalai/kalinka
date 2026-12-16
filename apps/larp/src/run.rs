@@ -21,6 +21,12 @@ pub fn run(
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // Reject unsupported storage before loading the title or touching its cache.
+    #[cfg(windows)]
+    if execute {
+        crate::storage_check::require_nvme(exe)?;
+    }
+
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;

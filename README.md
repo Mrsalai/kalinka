@@ -14,6 +14,7 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
 
 ## Requirements
 
+- The game executable must be on a volume backed entirely by NVMe SSDs. VODKA checks the resolved game path at launch and refuses to run if the backing disks cannot be verified.
 - **NVIDIA GeForce RTX** is the tested Windows configuration. **AMD Radeon RDNA 2 and newer** support is experimental. Start with FSR and leave NVIDIA features off. GPUs without mesh shaders may show missing objects. Intel graphics remain unverified.
 - Selected Radeon RX 7000 cards enable the car glass shader by default. RX 6000, RX 9000 and unrecognized Radeon devices skip it because some drivers hang or crash during compilation. Car windows may appear dark or flicker when it is skipped. Set `LARP_AMD_GLASS_PREPASS=0` before starting the launcher to disable the shader on other Radeon cards.
 - Windows 10 or 11 x64 and an x86-64-v3 CPU with AVX2. For experimental Linux support, see the [Linux guide](linux/README.md).

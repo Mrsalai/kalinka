@@ -16,6 +16,8 @@ mod pieces;
 mod rain;
 mod run;
 mod shader;
+#[cfg(windows)]
+mod storage_check;
 mod subrender;
 mod translate;
 mod weather;
