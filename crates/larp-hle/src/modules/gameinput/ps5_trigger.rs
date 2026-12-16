@@ -301,7 +301,7 @@ impl Default for Options {
             bursts: 2,
             aim: 2,
             brake: 2,
-            throttle: 1,
+            throttle: 2,
             brake_buzz: true,
             throw_click: true,
             wheel_free: true,
@@ -713,10 +713,10 @@ mod tests {
         assert!(is_vehicle_brake(Trigger::MultiFeedback([0, 0, 0, 0, 0, 2, 3, 3, 2, 2])));
         assert!(!is_vehicle_brake(aim) && !is_vehicle_brake(Trigger::Off));
         assert!(is_throttle_notch(notch) && !is_throttle_notch(aim));
-        // The throttle: free, with a gentle stop at its very end; or free.
-        assert_eq!(enhance_on(notch, false, 0, o), THROTTLE);
+        // The throttle: light all the way; or free; or with a gentle stop at its very end.
+        assert_eq!(enhance_on(notch, false, 0, o), THROTTLE_LIGHT);
         assert_eq!(enhance_on(notch, false, 0, Options { throttle: 0, ..o }), Trigger::Off);
-        assert_eq!(enhance_on(notch, false, 0, Options { throttle: 2, ..o }), THROTTLE_LIGHT);
+        assert_eq!(enhance_on(notch, false, 0, Options { throttle: 1, ..o }), THROTTLE);
         assert_eq!(Style::parse(Some("off")), Style::Off);
         let pedal = encode(THROTTLE);
         assert_eq!(pedal[0], 0x21);
