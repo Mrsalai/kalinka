@@ -73,7 +73,16 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    // Choose the monitor on the window's own thread, before any swap chain exists.
+    // Never move child, message-only or tool windows.
+    let placement = if parent.is_null() && style & wm::WS_CHILD == 0
+        && ex_style & wm::WS_EX_TOOLWINDOW == 0
+    {
+        larp_gpu::startup_window_rect(width, height)
+    } else {
+        None
+    };
+    let (x, y, width, height) = placement.unwrap_or_else(|| fit(parent, x, y, width, height));
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -99,7 +108,16 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    // Choose the monitor on the window's own thread, before any swap chain exists.
+    // Never move child, message-only or tool windows.
+    let placement = if parent.is_null() && style & wm::WS_CHILD == 0
+        && ex_style & wm::WS_EX_TOOLWINDOW == 0
+    {
+        larp_gpu::startup_window_rect(width, height)
+    } else {
+        None
+    };
+    let (x, y, width, height) = placement.unwrap_or_else(|| fit(parent, x, y, width, height));
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(

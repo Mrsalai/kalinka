@@ -1,4 +1,8 @@
 export default {
+  "Internal display": "Dahili ekran",
+  "Target display": "Hedef ekran",
+  "Choose where the game opens on the next launch.": "Oyunun bir sonraki başlatmada açılacağı ekranı seçin.",
+  "Disconnected · using default": "Bağlantı kesildi · varsayılan kullanılacak",
   "Approx. VRAM fit": "Tahmini VRAM kullanımı",
   "{0} / {1} GB usable": "{0} / {1} GB kullanılabilir",
   "Heavy VRAM": "Yüksek VRAM kullanımı",

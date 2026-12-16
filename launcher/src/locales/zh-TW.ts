@@ -1,6 +1,10 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Internal display": "內建顯示器",
+  "Target display": "目標顯示器",
+  "Choose where the game opens on the next launch.": "選擇下次啟動遊戲時使用的顯示器。",
+  "Disconnected · using default": "已中斷連線 · 使用預設顯示器",
   "Approx. VRAM fit": "預估顯示記憶體用量",
   "{0} / {1} GB usable": "{0} / {1} GB 可用",
   "Heavy VRAM": "顯示記憶體用量高",

@@ -16642,7 +16642,10 @@ impl Host {
                     let m = monitor.rcMonitor;
                     let mw = u32::try_from(m.right - m.left).unwrap_or(0);
                     let mh = u32::try_from(m.bottom - m.top).unwrap_or(0);
-                    mw > 0 && mh > 0 && (width > mw || height > mh)
+                    let oversized = mw > 0 && mh > 0 && (width > mw || height > mh);
+                    tracing::info!(swap_width = width, swap_height = height, monitor_width = mw,
+                        monitor_height = mh, oversized, "presentation: initial monitor dimensions");
+                    oversized
                 } else {
                     false
                 }
@@ -18377,6 +18380,131 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
     }
 }
 
+/// Resolve the launcher's physical desktop rectangle once, before title startup.
+/// Wine can assign different device names than the native Linux launcher.
+struct StartupOutput {
+    name: String,
+    size: (u32, u32),
+}
+
+fn startup_output() -> Option<&'static StartupOutput> {
+    static OUTPUT: OnceLock<Option<StartupOutput>> = OnceLock::new();
+    OUTPUT.get_or_init(|| {
+        let value = std::env::var("LARP_STARTUP_MONITOR").ok()?;
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        let _dpi = PerMonitorDpiAwareness::enter();
+        let mut outputs: Vec<StartupOutput> = Vec::new();
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+        };
+        struct Query<'a> {
+            key: &'a str,
+            matches: &'a mut Vec<StartupOutput>,
+        }
+        unsafe extern "system" fn visit(
+            monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM,
+        ) -> windows::core::BOOL {
+            // SAFETY: the synchronous enumeration owns the live Query.
+            let q = unsafe { &mut *(data.0 as *mut Query<'_>) };
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            // SAFETY: monitor came from this enumeration and info is writable.
+            if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+                let r = info.monitorInfo.rcMonitor;
+                let w = r.right - r.left;
+                let h = r.bottom - r.top;
+                let end = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+                let name = String::from_utf16_lossy(&info.szDevice[..end]);
+                let key = format!("rect:{},{},{w},{h}", r.left, r.top);
+                if w > 0 && h > 0 && (q.key == key || name.eq_ignore_ascii_case(q.key)) {
+                    q.matches.push(StartupOutput { name, size: (w as u32, h as u32) });
+                }
+            }
+            true.into()
+        }
+        let mut query = Query { key: value, matches: &mut outputs };
+        // SAFETY: EnumDisplayMonitors does not retain the callback context.
+        let ok = unsafe {
+            EnumDisplayMonitors(None, None, Some(visit), LPARAM(&raw mut query as isize))
+        };
+        if !ok.as_bool() || outputs.len() != 1 {
+            tracing::warn!(value, "startup monitor unavailable or ambiguous; using defaults");
+            return None;
+        }
+        let output = outputs.pop()?;
+        tracing::info!(value, device = %output.name, size = ?output.size, "startup display resolved");
+        Some(output)
+    }).as_ref()
+}
+
+pub(crate) fn startup_display_name() -> Option<&'static str> {
+    startup_output().map(|output| output.name.as_str())
+}
+
+/// Physical size for ultrawide auto_res. Explicit resolution settings retain precedence.
+pub fn startup_display_size() -> Option<(u32, u32)> {
+    startup_output().map(|output| output.size)
+}
+
+/// Optional startup placement, in the creating thread's coordinate space.
+/// Use the GDI name (e.g. \\.\DISPLAY2), not the Windows desktop ordinal.
+/// Query and create the HWND in the same DPI context.
+pub fn startup_window_rect(width: i32, height: i32) -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    };
+    let requested = startup_display_name()?;
+    struct Search<'a> {
+        requested: &'a str,
+        work: Option<RECT>,
+    }
+    unsafe extern "system" fn visit(
+        monitor: HMONITOR, _dc: HDC, _rect: *mut RECT, data: LPARAM,
+    ) -> windows::core::BOOL {
+        // SAFETY: EnumDisplayMonitors is synchronous; the context is live.
+        let search = unsafe { &mut *(data.0 as *mut Search<'_>) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+            let end = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+            let name = String::from_utf16_lossy(&info.szDevice[..end]);
+            if name.eq_ignore_ascii_case(search.requested) {
+                search.work = Some(info.monitorInfo.rcWork);
+                return false.into();
+            }
+        }
+        true.into()
+    }
+    let mut search = Search { requested, work: None };
+    // SAFETY: callback only accesses this live stack context.
+    let _ = unsafe {
+        EnumDisplayMonitors(None, None, Some(visit), LPARAM(&raw mut search as isize))
+    };
+    let Some(area) = search.work else {
+        tracing::warn!(requested, "startup monitor not found; using default placement");
+        return None;
+    };
+    let aw = area.right - area.left;
+    let ah = area.bottom - area.top;
+    if aw <= 0 || ah <= 0 {
+        tracing::warn!(requested, "startup monitor has invalid work area; using default placement");
+        return None;
+    }
+    // Resolve CW_USEDEFAULT to a reasonable window before choosing its monitor.
+    let w = if width > 0 { width } else { aw * 3 / 4 };
+    let h = if height > 0 { height } else { ah * 3 / 4 };
+    let scale = 1.0_f64.min(f64::from(aw) / f64::from(w)).min(f64::from(ah) / f64::from(h));
+    let w = ((f64::from(w) * scale) as i32).max(1);
+    let h = ((f64::from(h) * scale) as i32).max(1);
+    let x = area.left + (aw - w) / 2;
+    let y = area.top + (ah - h) / 2;
+    tracing::info!(requested, x, y, width = w, height = h, "startup monitor: initial window placement");
+    Some((x, y, w, h))
+}
+
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = w!("larp");
     // SAFETY: registers our class once and creates a window of it.
@@ -18398,15 +18526,18 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let (x, y, w, h) = startup_window_rect(w, h)
+            .unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT, w, h));
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("larp"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
+            x,
+            y,
+            w,
+            h,
             None,
             None,
             Some(instance.into()),

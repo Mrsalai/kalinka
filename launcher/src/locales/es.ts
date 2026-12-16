@@ -1,4 +1,8 @@
 export default {
+  "Internal display": "Pantalla interna",
+  "Target display": "Pantalla de destino",
+  "Choose where the game opens on the next launch.": "Elige en qué pantalla se abrirá el juego la próxima vez.",
+  "Disconnected · using default": "Desconectada · se usará la predeterminada",
   "Approx. VRAM fit": "Uso estimado de VRAM",
   "{0} / {1} GB usable": "{0} / {1} GB utilizables",
   "Heavy VRAM": "Alto uso de VRAM",

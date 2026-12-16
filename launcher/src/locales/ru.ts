@@ -1,5 +1,9 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Internal display": "Встроенный дисплей",
+  "Target display": "Целевой дисплей",
+  "Choose where the game opens on the next launch.": "Выберите экран для следующего запуска игры.",
+  "Disconnected · using default": "Отключён · используется экран по умолчанию",
   "Approx. VRAM fit": "Оценка расхода видеопамяти",
   "{0} / {1} GB usable": "{0} / {1} ГБ доступно",
   "Heavy VRAM": "Высокий расход видеопамяти",

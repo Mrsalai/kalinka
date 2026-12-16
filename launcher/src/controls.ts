@@ -160,6 +160,13 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'targetDisplay',
+    label: 'Target display',
+    description: 'Choose where the game opens on the next launch.',
+    control: 'select',
+    choices: [['', 'Default']],
+  },
+  {
     key: 'ultrawide',
     label: 'Ultrawide',
     description: '',
@@ -469,6 +476,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
 /** Display settings, including the in-game overlay. */
 export const graphicsTabFields: string[] = [
   'console',
+  'targetDisplay',
   'display_mode',
   'hdr',
   'hdr_peak_brightness',

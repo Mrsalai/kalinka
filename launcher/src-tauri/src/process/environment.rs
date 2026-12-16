@@ -85,6 +85,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_PERF_OVERLAY",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
+    "LARP_STARTUP_MONITOR",
     "LARP_ULTRAWIDE",
     "LARP_MODS_DIR",
     "LARP_NO_TEARING",
@@ -199,6 +200,14 @@ pub(super) fn build(
     };
     child.env("LARP_SHADER_REPLACE", dir);
     let launch = &config.launch;
+    if kind == Kind::Play {
+        let display = launch.target_display.trim();
+        if !display.is_empty() && display.len() <= 96 && !display.contains(char::is_control) {
+            child.env("LARP_STARTUP_MONITOR", display);
+        } else {
+            child.env_remove("LARP_STARTUP_MONITOR");
+        }
+    }
     if kind == Kind::Shaders {
         // Match the screen effects selected during play without requiring a writable profile.
         if paths.data_dir.is_absolute() {

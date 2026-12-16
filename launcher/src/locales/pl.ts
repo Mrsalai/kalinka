@@ -1,4 +1,8 @@
 export default {
+  "Internal display": "Ekran wbudowany",
+  "Target display": "Ekran docelowy",
+  "Choose where the game opens on the next launch.": "Wybierz ekran, na którym gra otworzy się przy następnym uruchomieniu.",
+  "Disconnected · using default": "Odłączony · użyto domyślnego",
   "Approx. VRAM fit": "Szacowane użycie VRAM",
   "{0} / {1} GB usable": "{0} / {1} GB do dyspozycji",
   "Heavy VRAM": "Duże użycie VRAM",

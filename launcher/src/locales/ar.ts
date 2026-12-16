@@ -1,4 +1,8 @@
 export default {
+  "Internal display": "الشاشة الداخلية",
+  "Target display": "شاشة العرض المستهدفة",
+  "Choose where the game opens on the next launch.": "اختر الشاشة التي ستفتح عليها اللعبة عند التشغيل التالي.",
+  "Disconnected · using default": "غير متصلة · سيُستخدم الإعداد الافتراضي",
   "Approx. VRAM fit": "تقدير استهلاك ذاكرة الفيديو",
   "{0} / {1} GB usable": "{0} / {1} غيغابايت متاحة",
   "Heavy VRAM": "استهلاك مرتفع لذاكرة الفيديو",

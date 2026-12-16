@@ -180,7 +180,7 @@ fn number(text: &str, key: &str, lo: f64, hi: f64) -> Option<f64> {
     }
 }
 
-pub fn options() -> Options {
+pub fn options(screen: Option<(u32, u32)>) -> Options {
     let path = dll_dir().join(INI_NAME);
     let mut text = std::fs::read_to_string(&path).ok();
     if let Some(migrated) = text.as_deref().and_then(migrate_disable_fsr) {
@@ -200,7 +200,9 @@ pub fn options() -> Options {
     }
     let mut o = parse(&text.unwrap_or_default());
     if o.res.is_none() && o.auto_res {
-        o.res = screen_size();
+        o.res = screen.or_else(screen_size).filter(|(w, h)| {
+            (640..=7680).contains(w) && (360..=4320).contains(h)
+        });
         match o.res {
             Some((w, h)) => eprintln!("uw: auto_res: using the monitor's {w}x{h}"),
             None => eprintln!("uw: auto_res: monitor size unknown or out of range; resolution left alone"),
