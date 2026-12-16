@@ -3131,9 +3131,15 @@ mod scheduler_tests {
 
     #[test]
     fn frame_pool_sizing_honours_physical_cores_and_overrides() {
-        for (logical, physical, expected) in [(6, 6, 2), (8, 4, 2), (8, 8, 3), (10, 5, 5),
-            (12, 6, 6), (16, 8, 6), (24, 12, 6)]
-        {
+        for (logical, physical, expected) in [
+            (6, 6, 2),
+            (8, 4, 2),
+            (8, 8, 3),
+            (10, 5, 5),
+            (12, 6, 6),
+            (16, 8, 6),
+            (24, 12, 6),
+        ] {
             assert_eq!(threads_for(logical, physical, None), expected);
             assert_eq!(threads_for(logical, physical, Some(7)), 7);
         }
