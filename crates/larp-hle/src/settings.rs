@@ -1894,27 +1894,6 @@ mod tests {
     }
 
     #[test]
-    fn summary_line_lists_ignored_out_of_range_values() {
-        let path = Path::new("settings.ini");
-        let file = file::File::parse(
-            "[picture]\nupscaler_sharpening = 0.35\nframe_rate = 60\nmirror_quality = ultra_bad\nmirror_quality = medium\n",
-        );
-        let opts = options(path, &file);
-        let line = summary_line(path, &file, &opts);
-        let (_, ignored_part) = line.split_once("; ignored: ").unwrap();
-        assert_eq!(ignored_part, "upscaler_sharpening=0.35");
-        // A long rejected value is cut, on a character boundary.
-        let long = format!("C:\\Users\\someone\\{}", "é".repeat(60));
-        let file = file::File::parse(&format!("[picture]\nmirror_quality = {long}\n"));
-        let opts = options(path, &file);
-        let line = summary_line(path, &file, &opts);
-        let (_, ignored_part) = line.split_once("; ignored: ").unwrap();
-        let shown: String = long.chars().take(IGNORED_SHOWN).collect();
-        assert_eq!(ignored_part, format!("mirror_quality={shown}…"));
-        assert_eq!(ignored_value("medium-ish"), "medium-ish");
-    }
-
-    #[test]
     fn first_person_fov_has_a_native_default_and_whole_degree_choices() {
         let def = SETTINGS.iter().find(|s| s.key == "first_person_fov").unwrap();
         assert_eq!(def.target, Target::FirstPersonFov);
@@ -2147,5 +2126,26 @@ mod tests {
         }
         assert_eq!(parse(def, "0.75").unwrap(), Some(1), "a number names its choice too");
         assert_eq!(parse(def, "0.25"), Some(Some(3)));
+    }
+
+    #[test]
+    fn summary_line_lists_ignored_out_of_range_values() {
+        let path = Path::new("settings.ini");
+        let file = file::File::parse(
+            "[picture]\nupscaler_sharpening = 0.35\nframe_rate = 60\nmirror_quality = ultra_bad\nmirror_quality = medium\n",
+        );
+        let opts = options(path, &file);
+        let line = summary_line(path, &file, &opts);
+        let (_, ignored_part) = line.split_once("; ignored: ").unwrap();
+        assert_eq!(ignored_part, "upscaler_sharpening=0.35");
+        // A long rejected value is cut, on a character boundary.
+        let long = format!("C:\\Users\\someone\\{}", "é".repeat(60));
+        let file = file::File::parse(&format!("[picture]\nmirror_quality = {long}\n"));
+        let opts = options(path, &file);
+        let line = summary_line(path, &file, &opts);
+        let (_, ignored_part) = line.split_once("; ignored: ").unwrap();
+        let shown: String = long.chars().take(IGNORED_SHOWN).collect();
+        assert_eq!(ignored_part, format!("mirror_quality={shown}…"));
+        assert_eq!(ignored_value("medium-ish"), "medium-ish");
     }
 }
