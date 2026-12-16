@@ -337,7 +337,7 @@ pub(crate) fn warm_at_startup() {
     );
 }
 
-fn run(schedule: Schedule, mut adaptive: bool) {
+fn idle_priority() {
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE,
     };
@@ -347,6 +347,59 @@ fn run(schedule: Schedule, mut adaptive: bool) {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
     }
+}
+
+fn preparation_enabled(value: Option<&str>, nvidia: bool, wine: bool, warp: bool) -> bool {
+    !warp && Schedule::parse(value).is_some_and(|s| s.adaptive(nvidia, wine))
+}
+
+/// Offline preparation has no frame maintenance or gameplay pipeline pool.
+/// On a RAM-limited queue, let one idle worker trim only NVIDIA DXCache
+/// mappings. Do not start the gameplay schedule or wake it for offline PSOs.
+pub fn preparation_ram_pressure(limited_slots: usize) {
+    static BUSY_OR_DONE: AtomicBool = AtomicBool::new(false);
+    if !preparation_enabled(
+        std::env::var("LARP_DRIVER_CACHE_TRIM").ok().as_deref(),
+        larp_shader::emit::host_nvidia(),
+        crate::host::on_wine(),
+        crate::shader_cache::offline_warp(),
+    ) || BUSY_OR_DONE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let start = std::thread::Builder::new().name("larp-prepare-dxcache".into()).spawn(move || {
+        idle_priority();
+        let began = Instant::now();
+        let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+        let views = find();
+        // The listener's sample may be stale by the time an idle thread
+        // runs. A later pressure notification can try again if we did no work.
+        // Only proceed if RAM still prevents admission of the next slot.
+        if views.is_empty()
+            || crate::pipeline::compile_budget(limited_slots.saturating_add(1)).1
+                != Some(crate::pipeline::MemoryLimit::Ram)
+        {
+            BUSY_OR_DONE.store(false, Ordering::Relaxed);
+            return;
+        }
+        done.retain(|view| views.contains(view));
+        let fresh: Vec<_> = views.iter().filter(|v| !done.contains(v)).collect();
+        let skipped = trim_views(&mut done, &fresh, false, take_out);
+        if done.is_empty() {
+            BUSY_OR_DONE.store(false, Ordering::Relaxed);
+        }
+        tracing::info!(
+            views = views.len(), skipped, elapsed_ms = began.elapsed().as_millis(),
+            "driver shader cache: checked offline mappings under RAM pressure"
+        );
+    });
+    if let Err(error) = start {
+        BUSY_OR_DONE.store(false, Ordering::Relaxed);
+        tracing::warn!(%error, "could not start the offline driver cache check");
+    }
+}
+
+fn run(schedule: Schedule, mut adaptive: bool) {
+    idle_priority();
     let trim = schedule != Schedule::Report;
     let every = schedule.interval();
     let trial = adaptive && schedule == Schedule::Pressure;
@@ -853,6 +906,19 @@ mod tests {
         timer.completed(next);
         assert_eq!(timer.delay(next, false), None);
         assert_eq!(timer.delay(next + Duration::from_secs(600), true), Some(BurstTimer::DEBOUNCE));
+    }
+
+    #[test]
+    fn offline_pressure_check_only_uses_native_nvidia_automatic_modes() {
+        for value in [None, Some("1"), Some("pressure")] {
+            assert!(preparation_enabled(value, true, false, false));
+            assert!(!preparation_enabled(value, false, false, false));
+            assert!(!preparation_enabled(value, true, true, false));
+            assert!(!preparation_enabled(value, true, false, true));
+        }
+        for value in ["report", "0", "off", "8", "invalid"] {
+            assert!(!preparation_enabled(Some(value), true, false, false));
+        }
     }
 
     #[test]
