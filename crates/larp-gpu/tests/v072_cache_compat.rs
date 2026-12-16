@@ -96,10 +96,13 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn translation_inputs() {
     // build() hashes both the translator and shader_cache.rs itself.
+    // Moved on purpose since v0.7.2, so cached translations are made again once:
+    // LARP_PINGPONG_EXCHANGE is off by default (#2789), and promoted constant
+    // buffers are read at rows NVIDIA's driver cannot know (#2396).
     pin(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]),
-        "aba1603635fa847a1d9eab5da26648e0e869f393133aea6599a73d11b53b8bba",
+        "3b9ccb80e803096a5b374dce143f7c351bfd8a64dc87b9bccffc15bfd361d7f9",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
