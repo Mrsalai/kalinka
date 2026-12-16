@@ -71,7 +71,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "VODKA_TLAS_FAST_TRACE",
     "VODKA_HEAP_NOT_ZEROED",
     "VODKA_SMT_TOPOLOGY",
-    "VODKA_ANISO_CAP",
     "VODKA_ASYNC_8W",
     "VODKA_BARRIER_COALESCE_V2",
     "VODKA_BULK_COPY_KB",
@@ -905,7 +904,10 @@ fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
 /// Whether the variable `key` may change what a pipeline is described as.
 fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
-    (key.starts_with("LARP_") || key.starts_with("VKD3D_") || larp_shader::SWITCHES.contains(&key.as_str()))
+    (key.starts_with("LARP_")
+        || key.starts_with("VKD3D_")
+        || key == "VODKA_ANISO_CAP"
+        || larp_shader::SWITCHES.contains(&key.as_str()))
         // translation_settings_for already hashes the selected pass mask.
         // For example, RX 9070 auto and an explicit "on" emit the same DXIL.
         && key != "LARP_AMD_FAST_FP"
@@ -1132,10 +1134,12 @@ mod tests {
 
     #[test]
     fn batch_one_switches_are_runtime_only() {
-        for key in ["VODKA_TLAS_FAST_TRACE", "VODKA_HEAP_NOT_ZEROED", "VODKA_SMT_TOPOLOGY", "VODKA_ANISO_CAP"] {
+        for key in ["VODKA_TLAS_FAST_TRACE", "VODKA_HEAP_NOT_ZEROED", "VODKA_SMT_TOPOLOGY"] {
             assert!(RUNTIME_ONLY.contains(&key));
             assert!(!affects_blobs(OsStr::new(key)));
         }
+        assert!(!RUNTIME_ONLY.contains(&"VODKA_ANISO_CAP"));
+        assert!(affects_blobs(OsStr::new("VODKA_ANISO_CAP")));
     }
 
     #[test]

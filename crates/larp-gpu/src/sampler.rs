@@ -113,7 +113,11 @@ mod tests {
 }
 
 fn parse_cap(value: Option<&str>) -> Option<u32> {
-    Some(value?.trim().parse::<i64>().ok()?.clamp(1, 16) as u32)
+    let n = value?.trim().parse::<i64>().ok()?;
+    if n <= 0 {
+        return None;
+    }
+    Some(n.clamp(1, 16) as u32)
 }
 
 fn apply_cap(filter: u32, requested: u32, cap: Option<u32>) -> u32 {
@@ -134,7 +138,8 @@ pub(crate) fn capped(filter: u32, requested: u32) -> u32 {
 fn anisotropy_cap_excludes_comparison() {
     assert_eq!(parse_cap(None), None);
     assert_eq!(parse_cap(Some("bad")), None);
-    assert_eq!(parse_cap(Some("0")), Some(1));
+    assert_eq!(parse_cap(Some("0")), None);
+    assert_eq!(parse_cap(Some("-1")), None);
     assert_eq!(parse_cap(Some("99")), Some(16));
     let cap = parse_cap(Some(" 4 "));
     assert_eq!(apply_cap(0x55, 16, None), 16);
