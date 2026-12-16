@@ -95,13 +95,13 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn translation_inputs() {
-    // Pin the actual length-framed BLAKE3 stream from v0.7.3 before
-    // appending host settings. The old raw-text digest also changed on
-    // comment edits even when the runtime key stayed identical.
+    // #1246 adds new lowering code to the translator. This deliberately
+    // invalidates pre-change translations on all adapters. Pin the actual
+    // runtime prefix after the #2294 and #2296 compatibility transforms.
     assert_eq!(
         larp_gpu::shader_cache::source_prefix().finalize().to_hex().as_str(),
-        "3ae5f2567d1d343cc4541f15d5c0f620314187267085ece4a2317fc83fd5dbdf",
-        "translator inputs changed since v0.7.3",
+        "0f701e28878719d280325586cc5d5595861f73d74e6c90a33056f678e1c66a16",
+        "translator inputs changed since the #1246 lowering update",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
