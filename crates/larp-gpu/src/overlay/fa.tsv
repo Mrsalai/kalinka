@@ -18,10 +18,13 @@ AimSensitivity	حساسیت هدف‌گیری
 Aircraft Yaw Left (X)	گردش هواپیما به چپ (X)
 Aircraft Yaw Right (B)	گردش هواپیما به راست (B)
 alias pool, shared	مخزن اشتراکی alias
+Adapt on-foot keys to the controller layout. Turn off to send the buttons you mapped.	کلیدهای حرکت پیاده را با چیدمان دسته هماهنگ می‌کند. برای استفاده از کلیدهای تعیین‌شدهٔ خودتان، این گزینه را خاموش کنید.
 Applies immediately and saves to bindings.ini. Hotkeys: F5 on-foot, F6 cursor, F8 auto-center, [/] sens.	فوری اعمال و در bindings.ini ذخیره می‌شود. میانبرها: F5 کنترل پیاده، F6 نشانگر، F8 دوربین خودرو و [ / ] حساسیت.
 Asynchronous compute	محاسبات ناهمگام
 auto	خودکار
 auto (1.5s)	خودکار (۱٫۵ ثانیه)
+AutoPadLayout	چیدمان خودکار دسته
+Automatic controller layout	چیدمان خودکار دسته
 Auto-Sprint (Optional)	دویدن خودکار (اختیاری)
 Back / Brake (LS Down)	عقب / ترمز (LS پایین)
 balanced	متعادل
@@ -70,6 +73,7 @@ Desired frame rate	نرخ فریم دلخواه
 Detail bias of vehicles.	مقدار جابه‌جایی سطح جزئیات خودروها.
 diagnostics	عیب‌یابی
 Display refreshes a frame; it sets the frame rate only while the frame-rate cap is 0.	تعداد نوسازی نمایشگر در هر فریم. وقتی سقف نرخ فریم صفر باشد، نرخ فریم را تعیین می‌کند.
+Display, performance, upscaling, and world density.	نمایش، عملکرد، ارتقای وضوح و تراکم محیط بازی.
 Distance scale of grass detail.	مقیاس فاصله‌ای که در آن جزئیات چمن دیده می‌شوند.
 Distance scale of object detail.	مقیاس فاصله‌ای که در آن جزئیات اشیا دیده می‌شوند.
 dlss	DLSS
@@ -114,6 +118,8 @@ Grass detail distance	فاصلهٔ جزئیات چمن
 Grass shadows	سایه‌های چمن
 Hair memory budget	سهم حافظهٔ مو
 Hair simulation quality	کیفیت شبیه‌سازی مو
+HDR & FX	HDR و جلوه‌ها
+HDR, camera, screen effects, and overlay options.	HDR، دوربین، جلوه‌های تصویر و گزینه‌های رابط درون بازی.
 HDR10 output (BT.2020 PQ). Requires Windows HDR turned on for your display; falls back cleanly to SDR otherwise.	خروجی HDR10 با BT.2020 PQ. به فعال بودن HDR نمایشگر در ویندوز نیاز دارد. در غیر این صورت از SDR استفاده می‌شود.
 heaps' free space	فضای آزاد هیپ‌ها
 Heat haze	موج گرما
@@ -157,6 +163,7 @@ linear HDR	HDR خطی
 listening	در انتظار کلید
 Live Mouse & Keyboard (set in-game Controls preset to Classic).	تنظیم زندهٔ ماوس و صفحه‌کلید (طرح کنترل بازی: Classic).
 Local shadow quality	کیفیت سایه‌های محلی
+Limiter:	محدودکننده:
 Long shadows	سایه‌های بلند
 Long shadows.	رسم سایه‌های بلند.
 longest	طولانی‌ترین فریم
@@ -195,6 +202,7 @@ none of DLSS, FSR and XeSS is there, or no hook of the title's frame reset	DLSS�
 not in effect: the title's band choice is not the layer's on this build	اعمال نشده است. در این نسخه بازی سطح بافت را مستقل انتخاب می‌کند.
 not readied	آماده نشده است
 Not there: {0}.	در دسترس نیست: {0}.
+Not there: {0}. {1}: {2}.	در دسترس نیست: {0}. {1}: {2}.
 now	همین الان
 now, resets	فوری، با بازنشانی
 now: borderless fullscreen	اکنون: تمام‌صفحهٔ بدون حاشیه
@@ -301,6 +309,7 @@ Screen-space samples	نمونه‌های فضای صفحه
 Scroll wheel cycles weapons on foot and items inside Weapon Wheel (Map zoom and Menus unaffected).	چرخ ماوس سلاح و اقلام چرخ سلاح را عوض می‌کند. بزرگ‌نمایی نقشه و منوها تغییر نمی‌کنند.
 See-through shadow quality	کیفیت سایهٔ سطوح شفاف
 Sensitivity	حساسیت استیک
+Series S native mode unavailable. Using Quality.	وضوح اصلی Series S در دسترس نیست. حالت کیفیت فعال شد.
 Settings	تنظیمات
 Shadows of particles.	رسم سایه برای ذرات.
 shared	اشتراکی
@@ -499,3 +508,16 @@ Game Default (TAAU) uses the game's upscaler. At 1920x1080 it renders at 1280x72
 Native uses DLAA with DLSS. Series S supports up to 2560x1440 (experimental). At 1920x1080, Quality renders at 1280x720.	حالت Native از DLAA با DLSS استفاده می‌کند. Series S تا وضوح 2560x1440 را به‌صورت آزمایشی پشتیبانی می‌کند. در وضوح 1920x1080، حالت Quality با وضوح 1280x720 رندر می‌کند.
 Reflex 2 Frame Warp (Experimental)	Reflex 2 Frame Warp (آزمایشی)
 Experimental NVIDIA Reflex 2 Frame Warp (requires nvngx_latewarp.dll in dlss/ or streamline/). Warps each HUDless 3D frame to your latest camera aim right before display while keeping the HUD unwarped. Best in 1st-person at high FPS without Frame Gen. Off by default.	قابلیت آزمایشی NVIDIA Reflex 2 Frame Warp به nvngx_latewarp.dll در پوشهٔ dlss/ یا streamline/ نیاز دارد. هر فریم سه‌بعدی را درست پیش از نمایش با آخرین جهت دوربین تطبیق می‌دهد و رابط بازی را تغییر نمی‌دهد. برای نمای اول‌شخص با نرخ فریم بالا و بدون تولید فریم مناسب‌تر است. به‌طور پیش‌فرض خاموش است.
+Always	همیشه
+Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none.	حالت خودکار وقتی کمبود VRAM، حافظه یا کامپایل شیدر نرخ فریم را پایین بیاورد هشدار می‌دهد (F11 پنهانش می‌کند). حالت «همیشه» عامل محدودکننده را بالای صفحه نشان می‌دهد. حالت «خاموش» چیزی نشان نمی‌دهد.
+Brightest highlights in HDR, in nits. Set it to your display's peak brightness. The game's default is 1000.	بیشینهٔ روشنایی نقاط درخشان HDR، بر حسب نیت. آن را مطابق بیشینهٔ روشنایی نمایشگر تنظیم کنید. پیش‌فرض بازی ۱۰۰۰ است.
+Brightness of the HUD, the game's menus and the F9 and F10 overlays in HDR, in nits. The default is 150.	روشنایی رابط، منوهای بازی و پنل‌های F9 و F10 در HDR، بر حسب نیت. پیش‌فرض ۱۵۰ است.
+Degrees Frame Warp may turn a frame (less in 3rd person, vehicles, low FPS). Above 1.9 leaves NGX's cleanest kernel: more edge smear.	حد چرخش هر فریم در Frame Warp، بر حسب درجه. در نمای سوم‌شخص، وسایل نقلیه و نرخ فریم پایین، چرخش کمتر است. بالاتر از 1.9° ممکن است لبه‌های تصویر بیشتر کشیده شوند.
+Frame Warp reach	دامنهٔ Frame Warp
+HDR black level	سطح سیاهی HDR
+HDR brightness	روشنایی HDR
+HDR HUD brightness	روشنایی رابط در HDR
+HDR peak brightness	بیشینهٔ روشنایی HDR
+How dark the shadows get in HDR. Lower gives deeper blacks. The game's default is 50.	تیرگی سایه‌ها در HDR. مقدار کمتر، سیاهی عمیق‌تری می‌دهد. پیش‌فرض بازی ۵۰ است.
+Overall brightness of the picture in HDR. Highlights stay under the peak brightness. The game's default is 50.	روشنایی کلی تصویر در HDR. بخش‌های درخشان از بیشینهٔ روشنایی فراتر نمی‌روند. پیش‌فرض بازی ۵۰ است.
+Perf Alerts	هشدارهای عملکرد

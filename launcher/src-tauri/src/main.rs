@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bindings;
+mod budget;
 mod config;
 mod cpu;
 mod diagnostics;
@@ -665,6 +666,11 @@ fn main() {
     if platform::lease::monitor_requested() {
         platform::lease::monitor().expect("Monitoring the runner lease");
         return;
+    }
+    #[cfg(all(target_os = "linux", not(test)))]
+    if let Err(error) = platform::check_desktop() {
+        eprintln!("{error}");
+        std::process::exit(1);
     }
     // Keep the release identity in stripped ELF binaries under linker GC.
     #[cfg(target_os = "linux")]
