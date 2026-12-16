@@ -120,6 +120,8 @@ const _: () = {
 };
 
 struct Api {
+    destroy: unsafe extern "C" fn(Handle) -> i32,
+    xell_destroy: unsafe extern "C" fn(Handle) -> i32,
     create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
     set_logging: unsafe extern "C" fn(Handle, u32, LogFn, *mut c_void) -> i32,
     set_latency: unsafe extern "C" fn(Handle, Handle) -> i32,
@@ -153,6 +155,7 @@ fn resolve_request(
     read_env: impl FnOnce() -> Option<String>,
     menu: impl FnOnce() -> u32,
 ) -> u32 {
+    let current = menu();
     let fixed = env.get_or_init(|| {
         let value = read_env()?;
         let value = value.trim();
@@ -160,15 +163,43 @@ fn resolve_request(
             return None;
         }
         let multiplier = value.trim_end_matches(['x', 'X']).parse().unwrap_or(0);
-        Some(if (2..=4).contains(&multiplier) { multiplier } else { 0 })
+        // The launcher mirrors settings.ini into LARP_XESS_FG at Play.
+        // Only a distinct override should pin the value after menu edits.
+        if !(2..=4).contains(&multiplier) {
+            return Some(0);
+        }
+        (multiplier != current).then_some(multiplier)
     });
-    fixed.unwrap_or_else(menu)
+    fixed.unwrap_or(current)
 }
 
-/// Swap chain ownership stays fixed even when the menu pauses interpolation.
+/// Other subsystems must use the current owner until the presenter switches.
 pub(crate) fn on() -> bool {
-    static STARTUP: OnceLock<bool> = OnceLock::new();
-    *STARTUP.get_or_init(|| asked() > 0)
+    presents()
+}
+
+pub(crate) fn available() -> bool {
+    api().is_some()
+}
+
+/// Called after the presenter's last COM reference has been released.
+pub(crate) fn shutdown() -> bool {
+    let mut running = held();
+    let Some(r) = running.as_ref() else { return true };
+    let Some(api) = api() else { return false };
+    // SAFETY: the presentation queue has drained. The FG context borrows XeLL.
+    let result = unsafe { (api.destroy)(r.fg) };
+    if result < 0 {
+        tracing::error!(result, "XeSS frame generation: could not release the swap chain");
+        return false;
+    }
+    // SAFETY: no FG context uses this XeLL context any more.
+    unsafe { (api.xell_destroy)(r.xell) };
+    *running = None;
+    PRESENTS.store(false, Release);
+    SHOWN_EACH.store(0, Relaxed);
+    GENERATED.store(0, Relaxed);
+    true
 }
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
@@ -248,6 +279,8 @@ fn load() -> Result<Api, String> {
         let _ = VERSION.set(format!("{}.{}.{}", v.major, v.minor, v.patch));
     }
     Ok(Api {
+        destroy: f!(fg, c"xefgSwapChainDestroy"),
+        xell_destroy: f!(xell, c"xellDestroyContext"),
         create: f!(fg, c"xefgSwapChainD3D12CreateContext"),
         set_logging: f!(fg, c"xefgSwapChainSetLoggingCallback"),
         set_latency: f!(fg, c"xefgSwapChainSetLatencyReduction"),
@@ -391,9 +424,6 @@ pub(crate) fn swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
-    if !on() {
-        return None;
-    }
     let api = api()?;
     let mut xell = null_mut();
     // SAFETY: the host device and room for the handle.
@@ -408,9 +438,18 @@ pub(crate) fn swap_chain(
     let mut fg = null_mut();
     // SAFETY: as above.
     if unsafe { (api.create)(device.as_raw(), &mut fg) } != SUCCESS || fg.is_null() {
+        // SAFETY: XeLL was created above and has no owner yet.
+        unsafe { (api.xell_destroy)(xell) };
         tracing::warn!("XeSS frame generation: not supported on this device; presenting without it");
         return None;
     }
+    let release = || {
+        // SAFETY: initialization failed before ownership passed to RUNNING.
+        unsafe {
+            (api.destroy)(fg);
+            (api.xell_destroy)(xell);
+        }
+    };
     let flags = INIT_INVERTED_DEPTH;
     let params = InitParams {
         application_swap_chain: null_mut(),
@@ -436,6 +475,7 @@ pub(crate) fn swap_chain(
         if code == SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) } else { code }
     };
     if code != SUCCESS || chain.is_null() {
+        release();
         tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
         return None;
     }
@@ -445,9 +485,12 @@ pub(crate) fn swap_chain(
     let max_interpolated = props.max_supported_interpolations.max(1);
     MAX_MULTIPLIER.store(max_interpolated.saturating_add(1), Relaxed);
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
-    let swap_chain: IDXGISwapChain3 = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast() {
+    let proxy = unsafe { IDXGISwapChain4::from_raw(chain) };
+    let swap_chain: IDXGISwapChain3 = match proxy.cast() {
         Ok(sc) => sc,
         Err(e) => {
+            drop(proxy);
+            release();
             tracing::warn!(error = %e, "XeSS frame generation: swap chain did not cast to IDXGISwapChain3; presenting without it");
             return None;
         }
@@ -674,6 +717,14 @@ mod tests {
         let env = OnceLock::new();
         for value in [2, 0, 2, 3, 4, 0] {
             assert_eq!(resolve_request(&env, || None, || value), value);
+        }
+    }
+
+    #[test]
+    fn launcher_mirror_does_not_pin_the_startup_multiplier() {
+        let env = OnceLock::new();
+        for value in [2, 0, 2, 3, 0] {
+            assert_eq!(resolve_request(&env, || Some("2".into()), || value), value);
         }
     }
 

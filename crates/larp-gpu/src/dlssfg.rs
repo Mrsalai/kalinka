@@ -260,7 +260,7 @@ pub fn ask(count: u32) -> u32 {
 
 /// Asks for a generator (1 DLSS, 2 FSR, 3 XeSS; `None`: the default, DLSS
 /// where it can generate, else FSR), from any thread at any time; taken at the
-/// title's next present (XeSS is picked up at startup by [`crate::xefg`]).
+/// title's next present, including changes to XeSS swap-chain ownership.
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
@@ -297,7 +297,11 @@ pub fn status() -> String {
     if crate::xefg::presents() {
         if crate::xefg::asked() == 0 {
             if asked() > 0 && ASKED_GENERATOR.load(Relaxed) != 3 {
-                return "Restart the game to switch from XeSS to another frame generator.".to_owned();
+                return if wants_other_chain() {
+                    "Switching frame generators.".to_owned()
+                } else {
+                    "Selected generator unavailable. Restart with it selected.".to_owned()
+                };
             }
             return "XeSS frame generation off.".to_owned();
         }
@@ -317,7 +321,7 @@ pub fn status() -> String {
         return String::new();
     }
     if ASKED_GENERATOR.load(Relaxed) == 3 {
-        return "XeSS frame generation is unavailable. Enable it at startup with libxess_fg.dll and libxell.dll installed.".to_owned();
+        return "Waiting for XeSS. If unavailable, check libxess_fg.dll and libxell.dll and retry.".to_owned();
     }
     let (generator, most) = match offered() {
         Ok(found) => found,
@@ -360,7 +364,7 @@ fn asked() -> u32 {
 
 /// The generator asked for, and the count asked for within what it offers.
 /// For XeSS, 0 (FSR's, which turns the layer's generation off): that is
-/// Intel's swap chain (`crate::xefg`), taken at startup, and the layer's
+/// Intel's swap chain (`crate::xefg`), and the layer's
 /// own generators never stand in for it.
 fn wanted() -> (Generator, u32) {
     if ASKED_GENERATOR.load(Relaxed) == 3 {
@@ -2385,6 +2389,29 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+}
+
+/// The pacer and Streamline side each retain a reference to the window's chain.
+pub(crate) fn release_swap_chain() -> bool {
+    before_resize();
+    if SL_EACH.load(Relaxed) != 0 {
+        streamline_off();
+    }
+    for owner in [&SL_SIDE, &PRESENTING] {
+        let mut side = held(owner);
+        drop_finished(&mut side);
+        if side.is_some() {
+            return false;
+        }
+    }
+    GENERATED_EACH.store(0, Relaxed);
+    RUNNING.store(0, Relaxed);
+    forget_inputs();
+    true
+}
+
+pub(crate) fn wants_other_chain() -> bool {
+    asked() > 0 && ASKED_GENERATOR.load(Relaxed) != 3 && wanted().1 > 0
 }
 
 /// The thread that shows the pictures that wait, each at its time.
