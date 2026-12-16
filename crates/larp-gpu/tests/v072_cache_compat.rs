@@ -144,7 +144,7 @@ fn pipeline_keys() {
                 "fn folder()",
             ),
         ],
-        "094189f202fbbfdb46989bfc2d258dd5c6ed4f1ef308f6432bfe4c5120dbb3f1",
+        "d37b0091f08df96997f10c59793d9cfbecaf512eb857ff638a53b43e9077458a",
     );
     pin(
         "pipeline keys",
@@ -180,6 +180,7 @@ fn pipeline_keys() {
         [section(SAMPLERS, "type Words =", "\n#[cfg(test)]")],
         "f99588b336a0e6b8f8b66db2048ef456994e962af844fb600fd60c07dd059fa1",
     );
+    // Includes the opt-in driver-specific directory and the original shared default.
     // Identical keys still miss if the host bucket or payload format moves.
     pin(
         "pipeline blob directory and payload",
@@ -191,7 +192,7 @@ fn pipeline_keys() {
             ),
             section(BLOBS, "const TAG:", "fn hex_pair("),
         ],
-        "5fd62137430a8b0d9804e5d61106493350da9db0e39b9e329d18a59fd6d8c074",
+        "0fd8c46968cd240fb4e1b29953d69121e09b5caea5d5d80151b730a7cb6250c8",
     );
 }
 
