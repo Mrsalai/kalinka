@@ -457,7 +457,13 @@ impl Layout {
                 depth: if three_d { dim(d.depth, i, 1) } else { 1 },
                 pitch,
                 rows: h,
-                depth_pitch: if three_d { d.depth } else { 1 },
+                // Per-slice byte span: walk's linear path spaces depth
+                // slices this far apart, not by slice count.
+                depth_pitch: if three_d {
+                    (u64::from(pitch) * u64::from(h) * bpe) as u32
+                } else {
+                    1
+                },
                 offset,
                 tail: None,
             });
@@ -2056,6 +2062,56 @@ mod tests {
         let d = desc(Dimension::Tex3d, [61, 53, 31], 6, 16, 4, Swizzle::SW_64KB_S);
         let layout = Layout::new(&d).unwrap();
         assert_eq!(layout.offset(0, 15, 13, 30).unwrap(), 0x3fee0);
+    }
+
+    #[test]
+    fn linear_3d_depth_slices_do_not_overlap() {
+        let layout = Layout::new(&desc(
+            Dimension::Tex3d,
+            [4, 3, 4],
+            1,
+            4,
+            1,
+            Swizzle::LINEAR,
+        ))
+        .unwrap();
+        let m = &layout.mips[0];
+        let row_pitch = m.width as usize * 4;
+        // The layout's own depth pitch is the per-slice byte span: aligned
+        // pitch * rows * element_bytes.
+        let depth_pitch = m.pitch as usize * m.rows as usize * 4;
+        assert_eq!(m.depth_pitch as usize, depth_pitch);
+
+        let mut tiled = vec![0u8; layout.size as usize];
+        let mut linear = vec![0u8; depth_pitch * m.depth as usize];
+        for z in 0..m.depth {
+            for y in 0..m.height {
+                for x in 0..m.width {
+                    let lin = z as usize * depth_pitch + y as usize * row_pitch + x as usize * 4;
+                    linear[lin..lin + 4].copy_from_slice(&[z as u8, y as u8, x as u8, 0xff]);
+                }
+            }
+        }
+        layout
+            .tile(&mut tiled, 0, 0, &linear, row_pitch, depth_pitch)
+            .unwrap();
+        // Slice z starts at z * (pitch * rows * element_bytes) in the linear
+        // buffer, never overlapping the previous slice.
+        layout
+            .detile(&tiled, 0, 0, &mut linear, row_pitch, depth_pitch)
+            .unwrap();
+        for z in 0..m.depth {
+            for y in 0..m.height {
+                for x in 0..m.width {
+                    let lin = z as usize * depth_pitch + y as usize * row_pitch + x as usize * 4;
+                    assert_eq!(
+                        &linear[lin..lin + 4],
+                        &[z as u8, y as u8, x as u8, 0xff],
+                        "slice {z} row {y} col {x}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
