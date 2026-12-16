@@ -128,7 +128,7 @@ pub(crate) fn frame(now: std::time::Instant) {
             score_ours_over_titles = format_args!("{:.3}", v.ratio),
             "deferred lists (auto): {} translate for the next {} s",
             if v.defer { "threads of ours" } else { "the title's threads" },
-            adapt::HOLD.as_secs(),
+            v.pause().as_secs(),
         );
     }
 }
