@@ -35,6 +35,13 @@ fn fits_split((width, height): Extent) -> bool {
     tiles(width, height).saturating_mul(4) <= u64::from(crate::indirect::SPLIT) * u64::from(crate::indirect::PART)
 }
 
+// A water grid too large for the split pass's six parts is executed as
+// the title made it: the clamp shader would drop every group past part
+// six. A grid that fits keeps the split pass, as on main.
+pub(super) fn exempt_from_split(r: &FullRecord) -> bool {
+    !(r.needs_split && r.fits_split)
+}
+
 // Settings and internal resolution can change during play. Report each
 // observed layout once, with a hard limit for dynamic resolution. Repeated
 // dispatches read only the initialised entries, even on recording workers.
@@ -219,6 +226,24 @@ mod tests {
         }
         // A grid that fits keeps the parts path.
         assert!(needs_split((3840, 2160)) && fits_split((3840, 2160)));
+    }
+
+    #[test]
+    fn only_grids_that_fit_the_split_pass_keep_the_parts_path() {
+        let record = |needs_split, fits_split| FullRecord {
+            address: 0,
+            needs_split,
+            fits_split,
+        };
+        // The filter in draw.rs exempts a grid only when it needs the
+        // split pass but does not fit it.
+        assert!(exempt_from_split(&record(true, false)));
+        // A grid that fits keeps the split pass, as on main (!needs_split
+        // was false for it there too).
+        assert!(!exempt_from_split(&record(true, true)));
+        // A small grid never needed the split pass and stays as made.
+        assert!(exempt_from_split(&record(false, true)));
+        assert!(exempt_from_split(&record(false, false)));
     }
 
     #[test]
