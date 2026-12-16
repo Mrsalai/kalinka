@@ -2506,9 +2506,17 @@ extern "system" fn graphics_constants(this: This, slot: u32, count: u32, values:
 /// (`crate::tablefill::noted`, taken now: it is this thread's).
 fn bind_table(this: This, compute: bool, slot: u32, handle: u64) {
     let noted = crate::tablefill::noted(handle);
+    let (layout, slots) = noted.unwrap_or((0, 0));
     front(this).put(
         TABLE,
-        &[u64::from(compute) | u64::from(noted.is_some()) << 1 | u64::from(slot) << 32, handle, noted.unwrap_or(0)],
+        &[
+            u64::from(compute)
+                | u64::from(noted.is_some()) << 1
+                | u64::from(slots) << 2
+                | u64::from(slot) << 32,
+            handle,
+            layout,
+        ],
     );
 }
 extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
@@ -2720,9 +2728,16 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             }
             TABLE => {
                 let _zone = larp_tracy::zone_fine!("list: table");
-                let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
+                let (compute, noted, slots, slot) = (
+                    w[0] & 1 != 0,
+                    w[0] & 2 != 0,
+                    ((w[0] >> 2) & 0xFFFF) as u16,
+                    (w[0] >> 32) as u32,
+                );
                 let (handle, layout) = (w[1], noted.then_some(w[2]));
-                super::with_back_state(back_mut(), |_, s| s.set_table_noted(compute, slot, handle, layout));
+                super::with_back_state(back_mut(), |_, s| {
+                    s.set_table_noted_sized(compute, slot, handle, layout, slots)
+                });
             }
             ROOT_VIEW => {
                 let _zone = larp_tracy::zone_fine!("list: root view");

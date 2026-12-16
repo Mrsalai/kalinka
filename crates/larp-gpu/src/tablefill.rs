@@ -59,9 +59,9 @@ pub(crate) const CLASS_SHIFT: u32 = 16;
 pub(crate) const INDEX: u32 = 0xFFFF;
 
 thread_local! {
-    /// The thread's last fill no bind has taken: the table's address and
-    /// its layout (0: none).
-    static NOTE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// The thread's last fill no bind has taken: the table's address,
+    /// its layout (0: none), and its slot count from `layout + 8`.
+    static NOTE: Cell<(u64, u64, u16)> = const { Cell::new((0, 0, 0)) };
 }
 
 /// The title has filled the table at `table` (its CPU address, which is the
@@ -78,9 +78,12 @@ thread_local! {
 /// and the first said.
 pub fn filled(table: u64, layout: u64) {
     add(N::Fills, 1);
+    let mut slots = 0u16;
     if layout != 0 {
         // SAFETY: the layout the title's fill has just read, title data.
         let [a, b] = unsafe { [((layout + 10) as *const u8).read(), ((layout + 12) as *const u8).read()] };
+        // SAFETY: as above, its slot count at +8 (also read by `entries`).
+        slots = unsafe { ((layout + 8) as *const u16).read_unaligned() };
         if a | b != 0 {
             add(N::OddLayouts, 1);
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -93,17 +96,18 @@ pub fn filled(table: u64, layout: u64) {
             });
         }
     }
-    NOTE.set((table, layout));
+    NOTE.set((table, layout, slots));
 }
 
-/// The layout of the calling thread's last fill, if it filled the table at
-/// `table`, which the thread binds now: the note is taken. A table with a
-/// note is a table just filled, whatever was bound at its address before.
-pub(crate) fn noted(table: u64) -> Option<u64> {
-    let (at, layout) = NOTE.get();
+/// The layout and slot count of the calling thread's last fill, if it filled
+/// the table at `table`, which the thread binds now: the note is taken. A
+/// table with a note is a table just filled, whatever was bound at its
+/// address before.
+pub(crate) fn noted(table: u64) -> Option<(u64, u16)> {
+    let (at, layout, slots) = NOTE.get();
     (at == table && layout != 0).then(|| {
-        NOTE.set((0, 0));
-        layout
+        NOTE.set((0, 0, 0));
+        (layout, slots)
     })
 }
 
@@ -265,6 +269,12 @@ mod layout_tests {
         layout[13] = 2;
         assert_eq!(decode(&layout, &mut decoded), Some(4));
         assert_eq!(decoded, [uav | 3]);
+
+        let layout_addr = layout.as_ptr() as u64;
+        filled(0x2000, layout_addr);
+        assert_eq!(noted(0x3000), None);
+        assert_eq!(noted(0x2000), Some((layout_addr, 4)));
+        assert_eq!(noted(0x2000), None);
     }
 }
 

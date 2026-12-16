@@ -1418,6 +1418,8 @@ const PROMOTED_STAGE_SETS: usize = 64;
 const PROMOTED_STAGE_WAYS: usize = 2;
 const PROMOTED_STAGE_MAX_TABLES: usize = 4;
 const PROMOTED_STAGE_MAX_ARGS: usize = 24;
+const PROMOTED_TRANSIENT_SPANS: usize = 16;
+const CONSOLE_DESCRIPTOR_BYTES: u64 = 32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PromotedStageEpoch {
@@ -1438,7 +1440,8 @@ struct PromotedTableSnapshot {
     persistent: bool,
     persistent_idx: u32,
     table_addr: u64,
-    /// Persistent tables have individual write epochs. Transient fills advance the cache generation.
+    /// Persistent tables have individual write epochs. Transient tables store
+    /// their filled slot count (0 when unknown) for overlap-aware invalidation.
     version: u64,
 }
 
@@ -1458,10 +1461,12 @@ impl Default for PromotedStageArg {
 #[derive(Clone, Default)]
 struct PromotedStageEntry {
     generation: u32,
+    transient_generation: u32,
     promoted_srv_shifts: u32,
     stage_ptr: usize,
     pso_raw: usize,
     compute: bool,
+    has_transient: bool,
     table_count: u8,
     srv_table_len: u8,
     total_len: u8,
@@ -1470,6 +1475,12 @@ struct PromotedStageEntry {
 }
 
 impl PromotedStageEntry {
+    #[inline]
+    fn is_live(&self, generation: u32, transient_generation: u32) -> bool {
+        self.generation == generation
+            && (!self.has_transient || self.transient_generation == transient_generation)
+    }
+
     #[inline]
     fn matches_tables(&self, roots: &[Root], table_slots: &[SlotTable]) -> bool {
         for snap in &self.tables[..usize::from(self.table_count)] {
@@ -1488,6 +1499,13 @@ impl PromotedStageEntry {
 struct PromotedStageCache {
     epoch: PromotedStageEpoch,
     generation: u32,
+    transient_generation: u32,
+    /// Disjoint byte intervals `[start, end)` covering every transient table
+    /// referenced by a live cached entry in the current `transient_generation`.
+    transient_spans: [(u64, u64); PROMOTED_TRANSIENT_SPANS],
+    transient_span_count: u8,
+    /// Set when any live cached transient entry has an unknown slot count (`0`).
+    transient_has_unknown: bool,
     sets: Option<Box<[PromotedStageSet]>>,
 }
 
@@ -1520,7 +1538,7 @@ fn snapshot_table_slot(roots: &[Root], table_slots: &[SlotTable], slot: u8) -> O
             persistent: false,
             persistent_idx: 0,
             table_addr,
-            version: 0,
+            version: u64::from(st.transient_slots),
         }),
         Described::Persistent(i) => Some(PromotedTableSnapshot {
             slot,
@@ -1587,6 +1605,16 @@ fn persistent_tables_unchanged(tables: &[PromotedTableSnapshot]) -> bool {
         .all(|snap| !snap.persistent || crate::tablefill::writes(snap.persistent_idx) == snap.version)
 }
 
+#[inline]
+fn transient_span(handle: u64, slots: u16) -> Option<(u64, u64)> {
+    if slots == 0 {
+        return None;
+    }
+    let bytes = u64::from(slots) * CONSOLE_DESCRIPTOR_BYTES;
+    let end = handle.checked_add(bytes)?;
+    Some((handle, end))
+}
+
 impl PromotedStageCache {
     /// Resolving even one earlier stage (or this stage's standing tables)
     /// can replace a staged view. Sample immediately before lookup.
@@ -1603,16 +1631,22 @@ impl PromotedStageCache {
             self.epoch = epoch;
             self.bump_generation();
         }
+        if self.transient_generation == 0 {
+            self.transient_generation = 1;
+        }
     }
 
     #[inline]
     fn invalidate(&mut self) {
         self.epoch = PromotedStageEpoch::default();
         self.bump_generation();
+        self.bump_transient_generation();
     }
 
     #[inline]
     fn bump_generation(&mut self) {
+        self.transient_span_count = 0;
+        self.transient_has_unknown = false;
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             self.generation = 1;
@@ -1624,6 +1658,71 @@ impl PromotedStageCache {
                 }
             }
         }
+    }
+
+    #[inline]
+    fn bump_transient_generation(&mut self) {
+        self.transient_span_count = 0;
+        self.transient_has_unknown = false;
+        self.transient_generation = self.transient_generation.wrapping_add(1);
+        if self.transient_generation == 0 {
+            self.transient_generation = 1;
+            if let Some(sets) = self.sets.as_mut() {
+                for set in sets.iter_mut() {
+                    for way in &mut set.ways {
+                        if way.has_transient {
+                            way.transient_generation = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Invalidates cached transient-table entries only if `[handle, handle + 32 * slots)`
+    /// could overwrite a transient table referenced by a live cached entry.
+    /// Persistent-only entries are unaffected by transient fills.
+    #[inline]
+    fn note_transient_fill(&mut self, handle: u64, slots: u16) {
+        if self.transient_span_count == 0 && !self.transient_has_unknown {
+            return;
+        }
+        if self.transient_has_unknown {
+            self.bump_transient_generation();
+            return;
+        }
+        let Some((fill_start, fill_end)) = transient_span(handle, slots) else {
+            self.bump_transient_generation();
+            return;
+        };
+        for &(start, end) in &self.transient_spans[..usize::from(self.transient_span_count)] {
+            if fill_start < end && start < fill_end {
+                self.bump_transient_generation();
+                return;
+            }
+        }
+    }
+
+    fn record_transient_span(&mut self, mut start: u64, mut end: u64) -> bool {
+        let mut count = usize::from(self.transient_span_count);
+        let mut i = 0;
+        while i < count {
+            let (s, e) = self.transient_spans[i];
+            if start <= e && s <= end {
+                start = start.min(s);
+                end = end.max(e);
+                count -= 1;
+                self.transient_spans[i] = self.transient_spans[count];
+            } else {
+                i += 1;
+            }
+        }
+        if count >= PROMOTED_TRANSIENT_SPANS {
+            return false;
+        }
+        self.transient_spans[count] = (start, end);
+        self.transient_span_count = (count + 1) as u8;
+        true
     }
 
     #[inline]
@@ -1639,8 +1738,9 @@ impl PromotedStageCache {
         let set_idx = promoted_stage_set(stage_ptr);
         let set = &mut sets[set_idx];
         let generation = self.generation;
+        let transient_generation = self.transient_generation;
         for (way_idx, entry) in set.ways.iter().enumerate() {
-            if entry.generation == generation
+            if entry.is_live(generation, transient_generation)
                 && entry.stage_ptr == stage_ptr
                 && entry.pso_raw == pso_raw
                 && entry.compute == compute
@@ -1680,13 +1780,45 @@ impl PromotedStageCache {
             return false;
         }
         self.sync_epoch(pending.epoch);
+        let has_transient = tables.iter().any(|snap| !snap.persistent);
+        if has_transient {
+            let mut fits = true;
+            for snap in tables {
+                if !snap.persistent {
+                    let slots = u16::try_from(snap.version).unwrap_or(0);
+                    if let Some((start, end)) = transient_span(snap.table_addr, slots) {
+                        if !self.record_transient_span(start, end) {
+                            fits = false;
+                            break;
+                        }
+                    } else {
+                        self.transient_has_unknown = true;
+                    }
+                }
+            }
+            if !fits {
+                self.bump_transient_generation();
+                for snap in tables {
+                    if !snap.persistent {
+                        let slots = u16::try_from(snap.version).unwrap_or(0);
+                        if let Some((start, end)) = transient_span(snap.table_addr, slots) {
+                            let ok = self.record_transient_span(start, end);
+                            debug_assert!(ok);
+                        } else {
+                            self.transient_has_unknown = true;
+                        }
+                    }
+                }
+            }
+        }
         let sets = self.sets.get_or_insert_with(|| {
             vec![PromotedStageSet::default(); PROMOTED_STAGE_SETS].into_boxed_slice()
         });
         let set = &mut sets[promoted_stage_set(stage_ptr)];
         let generation = self.generation;
+        let transient_generation = self.transient_generation;
         let matching = set.ways.iter().position(|entry| {
-            entry.generation == generation
+            entry.is_live(generation, transient_generation)
                 && entry.stage_ptr == stage_ptr
                 && entry.pso_raw == pso_raw
                 && entry.compute == compute
@@ -1694,10 +1826,12 @@ impl PromotedStageCache {
                 && entry.tables[..tables.len()] == *tables
         });
         let way_idx = matching
-            .or_else(|| set.ways.iter().position(|entry| entry.generation != generation))
+            .or_else(|| set.ways.iter().position(|entry| !entry.is_live(generation, transient_generation)))
             .unwrap_or_else(|| usize::from(set.mru ^ 1));
         let dst = &mut set.ways[way_idx];
         dst.generation = generation;
+        dst.transient_generation = if has_transient { transient_generation } else { 0 };
+        dst.has_transient = has_transient;
         dst.promoted_srv_shifts = promoted_srv_shifts;
         dst.stage_ptr = stage_ptr;
         dst.pso_raw = pso_raw;
@@ -2343,6 +2477,7 @@ impl Reads<'_> {
 struct SlotTable {
     table: u64,
     described: Described,
+    transient_slots: u16,
     used: bool,
     built: Box<Built>,
 }
@@ -4714,32 +4849,50 @@ impl State {
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
-        self.set_table_noted(compute, slot, handle, crate::tablefill::noted(handle));
+        let (layout, slots) = match crate::tablefill::noted(handle) {
+            Some((layout, slots)) => (Some(layout), slots),
+            None => (None, 0),
+        };
+        self.set_table_noted_sized(compute, slot, handle, layout, slots);
     }
 
     /// [`Self::set_table`] with the fill noted taken already
     /// (`crate::tablefill::noted`, on the thread that filled it: a list
     /// written down is translated on another, `crate::list::thin`).
     pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
-        let slots = &mut self.table_slots[usize::from(compute)];
+        self.set_table_noted_sized(compute, slot, handle, noted, 0);
+    }
+
+    /// [`Self::set_table_noted`] with the transient fill's slot count (`0` when unknown).
+    pub(crate) fn set_table_noted_sized(
+        &mut self,
+        compute: bool,
+        slot: u32,
+        handle: u64,
+        noted: Option<u64>,
+        slots: u16,
+    ) {
+        let slots_vec = &mut self.table_slots[usize::from(compute)];
         let s = slot as usize;
-        if slots.len() <= s {
-            slots.resize_with(s + 1, SlotTable::default);
+        if slots_vec.len() <= s {
+            slots_vec.resize_with(s + 1, SlotTable::default);
         }
-        let at = &mut slots[s];
+        let at = &mut slots_vec[s];
         at.used = true;
         if let Some(layout) = noted {
             // Preserve an existing standing/prior transient list across
             // redundant set_table calls without an intervening draw or after
             // an intervening persistent/unfilled bind at the same root slot.
             at.built.prior |= at.built.made;
-            // A ring refill can overwrite a table still bound through any
-            // other slot, including the other graphics/compute root set.
-            self.promoted_stage_cache.bump_generation();
-            (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
+            // Only invalidate cached transient entries if this fill can overlap
+            // a transient table they depend on; persistent-only entries stay valid.
+            self.promoted_stage_cache.note_transient_fill(handle, slots);
+            (at.table, at.described, at.transient_slots, at.built.made) =
+                (handle, Described::Transient(layout), slots, false);
         } else if at.table != handle || at.described == Described::None {
             at.built.prior |= at.built.made;
-            (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
+            (at.table, at.described, at.transient_slots, at.built.made) =
+                (handle, crate::tablefill::unfilled(handle), 0, false);
         }
         set(self.roots(compute), slot, Root::Table(handle));
     }
@@ -14426,5 +14579,91 @@ mod promoted_stage_cache_tests {
             .promoted_stage_cache
             .lookup(0x5000, 0x9000, false, &state.graphics, &state.table_slots[0])
             .is_none());
+    }
+
+    #[test]
+    fn promoted_stage_cache_survives_disjoint_transient_fills_and_preserves_persistent() {
+        let mut state = State::default();
+        let epoch = make_epoch();
+        state.promoted_stage_cache.sync_epoch(epoch);
+
+        // Slot 0: persistent global table (e.g., vertex shader globals).
+        state.table_slots[0].resize_with(4, SlotTable::default);
+        state.table_slots[0][0].table = 0x1000;
+        state.table_slots[0][0].described = Described::Persistent(0);
+        set(&mut state.graphics, 0, Root::Table(0x1000));
+
+        // Slot 1: transient table at [0x2000, 0x2200) (16 slots * 32 bytes).
+        state.set_table_noted_sized(false, 1, 0x2000, Some(0xAA), 16);
+
+        insert_entry(&mut state, 0x5000, 0x9000, false, 0, 0, 0xA000, 0xA100);
+        insert_entry(&mut state, 0x6000, 0x9000, false, 1, 0, 0xB000, 0xB100);
+        assert!(state
+            .promoted_stage_cache
+            .lookup(0x5000, 0x9000, false, &state.graphics, &state.table_slots[0])
+            .is_some());
+        assert!(state
+            .promoted_stage_cache
+            .lookup(0x6000, 0x9000, false, &state.graphics, &state.table_slots[0])
+            .is_some());
+
+        // Disjoint monotonic fill in slot 2 at [0x2200, 0x2400): neither persistent
+        // slot 0 nor disjoint transient slot 1 may be invalidated.
+        state.set_table_noted_sized(false, 2, 0x2200, Some(0xBB), 16);
+        assert!(state
+            .promoted_stage_cache
+            .lookup(0x5000, 0x9000, false, &state.graphics, &state.table_slots[0])
+            .is_some());
+        assert!(state
+            .promoted_stage_cache
+            .lookup(0x6000, 0x9000, false, &state.graphics, &state.table_slots[0])
+            .is_some());
+
+        // Partial byte overlap via another slot (ring wrap / alias at [0x21e0, 0x2220))
+        // MUST invalidate transient slot 1, while persistent-only slot 0 STILL hits.
+        state.set_table_noted_sized(true, 3, 0x21e0, Some(0xCC), 2);
+        assert!(state
+            .promoted_stage_cache
+            .lookup(0x6000, 0x9000, false, &state.graphics, &state.table_slots[0])
+            .is_none());
+        assert!(state
+            .promoted_stage_cache
+            .lookup(0x5000, 0x9000, false, &state.graphics, &state.table_slots[0])
+            .is_some());
+
+        // Unknown-size fill (slots == 0) conservatively invalidates transient entries
+        // while still keeping persistent-only entries valid.
+        state.set_table_noted_sized(false, 1, 0x2400, Some(0xDD), 8);
+        insert_entry(&mut state, 0x6000, 0x9000, false, 1, 0, 0xC000, 0xC100);
+        assert!(state
+            .promoted_stage_cache
+            .lookup(0x6000, 0x9000, false, &state.graphics, &state.table_slots[0])
+            .is_some());
+        state.set_table_noted(false, 2, 0x8000, Some(0xEE));
+        assert!(state
+            .promoted_stage_cache
+            .lookup(0x6000, 0x9000, false, &state.graphics, &state.table_slots[0])
+            .is_none());
+        assert!(state
+            .promoted_stage_cache
+            .lookup(0x5000, 0x9000, false, &state.graphics, &state.table_slots[0])
+            .is_some());
+
+        // `transient_generation` u32::MAX wraparound clears stale transient ways
+        // without disturbing persistent-only entries.
+        state.set_table_noted_sized(false, 1, 0x3000, Some(0xFF), 8);
+        state.promoted_stage_cache.transient_generation = 1;
+        insert_entry(&mut state, 0x6000, 0x9000, false, 1, 0, 0xD000, 0xD100);
+        state.promoted_stage_cache.transient_generation = u32::MAX;
+        state.promoted_stage_cache.bump_transient_generation();
+        assert_eq!(state.promoted_stage_cache.transient_generation, 1);
+        assert!(state
+            .promoted_stage_cache
+            .lookup(0x6000, 0x9000, false, &state.graphics, &state.table_slots[0])
+            .is_none());
+        assert!(state
+            .promoted_stage_cache
+            .lookup(0x5000, 0x9000, false, &state.graphics, &state.table_slots[0])
+            .is_some());
     }
 }
