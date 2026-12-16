@@ -39,7 +39,7 @@ fn reflection_rules_match_only_the_stored_code_and_key_their_lds() {
     }
     for (fnv, count, allocation) in [
         (OPAQUE, 10, Some(4608)),
-        (ALPHA, 18, Some(4608)),
+        (ALPHA, 24, Some(4608)),
         (STD, 10, None),
         (FULL, 10, None),
         (WATER, if super::water_taps_enabled() { 7 } else { 5 }, None),
@@ -116,8 +116,9 @@ fn the_cache_has_sixteen_entries_a_column() {
         (
             ALPHA,
             &[
-                0x180, 0x2d0, 0x39c, 0x470, 0x8c8, 0x904, 0x928, 0xa48, 0xab0, 0xb6c, 0xbd0,
-                0xc98, 0xd00, 0xdd8, 0x1008, 0x1020, 0x12b8, 0x12d0,
+                0x180, 0x2d0, 0x39c, 0x470, 0x8c8, 0x904, 0x928, 0xa48, 0xab0, 0xadc, 0xb6c,
+                0xbd0, 0xbfc, 0xc98, 0xd00, 0xd2c, 0xdd8, 0x1008, 0x1020, 0x104c, 0x12b8, 0x12d0,
+                0x12fc, 0x2288,
             ][..],
         ),
     ] {
@@ -149,7 +150,7 @@ fn the_cache_has_sixteen_entries_a_column() {
     );
     // 34992f2b65a789a5: the same, with its nine `<< 3` of an x.
     assert_eq!(
-        text(&resolve_words(ALPHA)),
+        text(&alpha_words(|at| !SPREAD.contains(&at) && at != KEPT_SHARE)),
         [
             "v_cmp_gt_u32 s[52:53], 1, v13",
             "v_and_b32 v14, 15, v6",
@@ -174,6 +175,36 @@ fn the_cache_has_sixteen_entries_a_column() {
             "ds_read_b32 v27, v27 offset:3332",
         ]
     );
+}
+
+/// The falloffs of TemporalResolve1_Alpha: dense tiles, then sparse ones.
+const SPREAD: [usize; 5] = [0xadc, 0xbfc, 0xd2c, 0x104c, 0x12fc];
+/// The literal of its share of the frames before.
+const KEPT_SHARE: usize = 0x2288;
+
+fn alpha_words(keep: impl Fn(usize) -> bool) -> Vec<u32> {
+    code_rules_for(length(ALPHA), ALPHA)
+        .filter(|r| keep(r.from))
+        .flat_map(|r| r.words.iter().copied())
+        .collect()
+}
+
+#[test]
+fn sparse_glass_blends_its_rays() {
+    for at in SPREAD {
+        // 1 / (2 pi) is the inline constant 248 (0x3118 as a half).
+        let (v, k) = if at < 0x1000 { ("v30", "0.5") } else { ("v27", "0.15915494") };
+        let words = alpha_words(|from| from == at);
+        assert_eq!(words.len(), 4, "{at:#x}: in place of the literal's three and the reciprocal");
+        let got = text(&words);
+        assert!(got[0].starts_with(&format!("v_fma_f16 {v}, {v}, {k}")), "{at:#x}: {got:?}");
+        assert_eq!(got[1..], [format!("v_rcp_f16 {v}, {v}"), format!("v_mul_f16 {v}, {v}, {v}")]);
+    }
+    // Two rays four pixels apart: at the first the second keeps under a tenth of its weight, and
+    // half way between them both weigh the same, over a third, so a block's edge is no step.
+    let weight = |d2: f32| (1.0 + std::f32::consts::FRAC_1_PI / 2.0 * d2).powi(-2);
+    assert!(weight(16.0) < 0.1 && weight(4.0) > 0.33);
+    assert_eq!(alpha_words(|from| from == KEPT_SHARE), [0.99f32.to_bits()]);
 }
 
 #[test]
