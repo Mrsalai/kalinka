@@ -38,9 +38,15 @@ function Invoke-Check([string]$Program, [string[]]$Arguments) {
 
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 $cargo = (Get-Command cargo -CommandType Application | Select-Object -First 1).Source
+$previousDxc = $env:DXC
 Push-Location -LiteralPath $repo
 try {
     if ($Scope -ne 'Launcher') {
+        # The hosted image's newest SDK can change the bytecode without
+        # changing shader sources. Keep local builds and explicit DXC intact.
+        if ($env:GITHUB_ACTIONS -eq 'true' -and -not $env:DXC) {
+            $env:DXC = & (Join-Path $PSScriptRoot 'ci-dxc.ps1')
+        }
         # Share the host shader build across the CLI and libraries. Include
         # the shader cache key and CLI output integration tests in this run.
         $runtime = @(
@@ -108,6 +114,7 @@ try {
         Invoke-Check $cargo @('test', '--locked')
     }
 } finally {
+    $env:DXC = $previousDxc
     Pop-Location
 }
 Write-Host "$Scope checks passed."
