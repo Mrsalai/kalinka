@@ -114,6 +114,8 @@ FSR is also available for both upscaler and frame generator (`frame_generator = 
 
 The launcher's **PC Setup** page checks the usual causes of crashes and low frame rates: pagefile, NVIDIA shader cache profile, which GPU runs `vodka.exe` on PCs with two GPUs, hardware-accelerated GPU scheduling, driver version, game files, controller remappers, overlays, RAM and disk space, plus settings for your card's VRAM. **Apply all recommended** fixes them in one go (pagefile and GPU scheduling ask for administrator approval and a restart). Coming from LarpCity? The same page finds your LarpCity saves and imports them, backing up VODKA's own saves first.
 
+The disk line also shows how much space the D3D12 and NVIDIA driver shader caches (`%LOCALAPPDATA%\D3DSCache` and `%LOCALAPPDATA%\NVIDIA\DXCache`) take once they reach 1 GB. Windows and the driver manage them, so they stay on the system drive even when VODKA's cache folder is on another drive.
+
 ### Mods
 
 Open **Mods** in the launcher and select **Open folder**. Copy trusted `.dll` or `.asi` files directly into the `mods` folder beside `vodka.exe`. Return to the launcher to refresh the list. Mods can access your files and run code on your PC.
