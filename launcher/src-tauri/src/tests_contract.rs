@@ -23,6 +23,19 @@ pub(crate) fn start_fixture<T>(mut start: impl FnMut() -> std::io::Result<T>) ->
     }
 }
 
+// A temporary launcher base alone does not isolate Linux legacy import discovery.
+pub(crate) fn without_legacy_config(check: impl FnOnce()) {
+    #[cfg(target_os = "linux")]
+    isolated(
+        |child, root| {
+            child.env("HOME", root).env("XDG_CONFIG_HOME", root.join(".config"));
+        },
+        |_| check(),
+    );
+    #[cfg(not(target_os = "linux"))]
+    check();
+}
+
 // Config discovery reads current_exe, cwd and environment. Run just this test
 // beside fixture files so parallel tests never see a modified environment.
 pub(crate) fn isolated(setup: impl FnOnce(&mut Command, &Path), check: impl FnOnce(&Path)) {

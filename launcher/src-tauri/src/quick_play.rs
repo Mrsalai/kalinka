@@ -347,31 +347,33 @@ mod tests {
 
     #[test]
     fn bootstrap_delivers_structured_recovery_once_without_a_config_notice() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = Launcher::new(dir.path().to_owned());
-        for detail in [
-            json!("enhancedBarriers"),
-            json!({"d3d12": 2289696772u32}),
-            Value::Null,
-        ] {
-            let mut failure = preflight_error("startup failed".into());
-            failure["startupError"] = detail;
-            let mut session = state.session.lock().unwrap();
-            session.phase = Phase::Hidden;
-            assert_eq!(session.observe(failure.clone()), Action::Open);
-            drop(session);
-            let first = crate::load_bootstrap(&state).unwrap();
-            assert_eq!(first.notice, None);
-            assert_eq!(
-                serde_json::to_value(first).unwrap()["startupStatus"],
-                failure
-            );
-            assert!(
-                crate::load_bootstrap(&state)
-                    .unwrap()
-                    .startup_status
-                    .is_none()
-            );
-        }
+        crate::tests_contract::without_legacy_config(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let state = Launcher::new(dir.path().to_owned());
+            for detail in [
+                json!("enhancedBarriers"),
+                json!({"d3d12": 2289696772u32}),
+                Value::Null,
+            ] {
+                let mut failure = preflight_error("startup failed".into());
+                failure["startupError"] = detail;
+                let mut session = state.session.lock().unwrap();
+                session.phase = Phase::Hidden;
+                assert_eq!(session.observe(failure.clone()), Action::Open);
+                drop(session);
+                let first = crate::load_bootstrap(&state).unwrap();
+                assert_eq!(first.notice, None);
+                assert_eq!(
+                    serde_json::to_value(first).unwrap()["startupStatus"],
+                    failure
+                );
+                assert!(
+                    crate::load_bootstrap(&state)
+                        .unwrap()
+                        .startup_status
+                        .is_none()
+                );
+            }
+        });
     }
 }
