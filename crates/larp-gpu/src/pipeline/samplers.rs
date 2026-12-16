@@ -160,11 +160,21 @@ fn places_in(
     made: &mut Vec<Words>,
     samplers: &[StaticSampler],
     run: impl Fn() -> u128,
+    unlisted: impl FnMut(&Words),
+) -> Vec<u8> {
+    places_in_with_cap(made, samplers, crate::sampler::configured_cap(), run, unlisted)
+}
+
+fn places_in_with_cap(
+    made: &mut Vec<Words>,
+    samplers: &[StaticSampler],
+    cap: Option<u32>,
+    run: impl Fn() -> u128,
     mut unlisted: impl FnMut(&Words),
 ) -> Vec<u8> {
     let mut places = Vec::with_capacity(samplers.len());
     for s in samplers {
-        let w = words(s);
+        let w = words_with_cap(s, cap);
         let place = made.iter().position(|m| *m == w).unwrap_or_else(|| {
             tracing::warn!(sampler = ?w, "static samplers: one not in the list, its pipelines are compiled at every start");
             unlisted(&w);
@@ -206,7 +216,7 @@ fn nvidia(device: &ID3D12Device) -> bool {
     }
 }
 
-fn words(s: &StaticSampler) -> Words {
+fn words_with_cap(s: &StaticSampler, cap: Option<u32>) -> Words {
     let [u, v, w] = s.address;
     [
         s.filter,
@@ -214,7 +224,7 @@ fn words(s: &StaticSampler) -> Words {
         v,
         w,
         s.mip_lod_bias.to_bits(),
-        crate::sampler::capped(s.filter, s.max_anisotropy),
+        crate::sampler::apply_cap(s.filter, s.max_anisotropy, cap),
         s.comparison,
         s.border,
         s.min_lod.to_bits(),
@@ -294,16 +304,16 @@ mod tests {
         let mut made = TITLE.to_vec();
 
         for (i, w) in TITLE.iter().enumerate() {
-            let now = places_in(&mut made, &[sampler(w)], run, |_| made_now.set(made_now.get() + 1));
+            let now = places_in_with_cap(&mut made, &[sampler(w)], None, run, |_| made_now.set(made_now.get() + 1));
             assert_eq!(now, tag(&[i as u32]));
         }
-        let two = places_in(&mut made, &[sampler(&TITLE[3]), sampler(&TITLE[5])], run, |_| unreachable!());
+        let two = places_in_with_cap(&mut made, &[sampler(&TITLE[3]), sampler(&TITLE[5])], None, run, |_| unreachable!());
         assert_eq!(two, tag(&[3, 5]));
         assert_eq!((runs.get(), made_now.get(), made.len()), (0, 0, TITLE.len()));
 
         let mut other = TITLE[0];
         other[4] = 0.25f32.to_bits();
-        let first = places_in(&mut made, &[sampler(&TITLE[2]), sampler(&other)], run, |w| {
+        let first = places_in_with_cap(&mut made, &[sampler(&TITLE[2]), sampler(&other)], None, run, |w| {
             assert_eq!(*w, other);
             made_now.set(made_now.get() + 1);
         });
@@ -311,7 +321,40 @@ mod tests {
         own.extend(run_id.to_le_bytes());
         assert_eq!(first, own);
         assert_eq!((runs.get(), made_now.get(), made.len(), made[TITLE.len()]), (1, 1, TITLE.len() + 1, other));
-        assert!(places_in(&mut made, &[], run, |_| unreachable!()).is_empty());
+        assert!(places_in_with_cap(&mut made, &[], None, run, |_| unreachable!()).is_empty());
         assert_eq!(named(&[]), super::super::blobs::name("compute", root, &[b"code"], ""));
+    }
+
+    #[test]
+    fn places_lookup_with_aniso_cap_preserves_title_indices() {
+        use std::cell::Cell;
+        let tag = |places: &[u32]| {
+            let mut bytes = b"sampler places".to_vec();
+            bytes.extend(GENERATION.to_le_bytes());
+            places.iter().for_each(|p| bytes.extend(p.to_le_bytes()));
+            bytes
+        };
+        let run_id = 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00u128;
+        let runs = Cell::new(0);
+        let run = || {
+            runs.set(runs.get() + 1);
+            run_id
+        };
+        let mut made = TITLE.to_vec();
+
+        // With cap=4, entry 17 (aniso 8) maps to entry 16 (aniso 4) and entry 19 stays at 19.
+        assert_eq!(places_in_with_cap(&mut made, &[sampler(&TITLE[16])], Some(4), run, |_| unreachable!()), tag(&[16]));
+        assert_eq!(places_in_with_cap(&mut made, &[sampler(&TITLE[17])], Some(4), run, |_| unreachable!()), tag(&[16]));
+        assert_eq!(places_in_with_cap(&mut made, &[sampler(&TITLE[19])], Some(4), run, |_| unreachable!()), tag(&[19]));
+        assert_eq!((runs.get(), made.len()), (0, TITLE.len()));
+
+        // With cap=2, entry 17 (aniso 8 -> 2, not in TITLE) appends after TITLE as run-own,
+        // while entry 19 still maps to 19.
+        let capped2 = places_in_with_cap(&mut made, &[sampler(&TITLE[17])], Some(2), run, |_| {});
+        let mut expected = tag(&[TITLE.len() as u32]);
+        expected.extend(run_id.to_le_bytes());
+        assert_eq!(capped2, expected);
+        assert_eq!(places_in_with_cap(&mut made, &[sampler(&TITLE[19])], Some(2), run, |_| unreachable!()), tag(&[19]));
+        assert_eq!((runs.get(), made.len()), (1, TITLE.len() + 1));
     }
 }

@@ -120,7 +120,7 @@ fn parse_cap(value: Option<&str>) -> Option<u32> {
     Some(n.clamp(1, 16) as u32)
 }
 
-fn apply_cap(filter: u32, requested: u32, cap: Option<u32>) -> u32 {
+pub(crate) fn apply_cap(filter: u32, requested: u32, cap: Option<u32>) -> u32 {
     // D3D12 filter bit 6 selects anisotropy, reduction mode 1 is comparison.
     if filter & 0x40 != 0 && (filter >> 7) & 3 != 1 {
         requested.min(cap.unwrap_or(requested))
@@ -129,9 +129,13 @@ fn apply_cap(filter: u32, requested: u32, cap: Option<u32>) -> u32 {
     }
 }
 
-pub(crate) fn capped(filter: u32, requested: u32) -> u32 {
+pub(crate) fn configured_cap() -> Option<u32> {
     static CAP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    apply_cap(filter, requested, *CAP.get_or_init(|| parse_cap(std::env::var("VODKA_ANISO_CAP").ok().as_deref())))
+    *CAP.get_or_init(|| parse_cap(std::env::var("VODKA_ANISO_CAP").ok().as_deref()))
+}
+
+pub(crate) fn capped(filter: u32, requested: u32) -> u32 {
+    apply_cap(filter, requested, configured_cap())
 }
 
 #[test]

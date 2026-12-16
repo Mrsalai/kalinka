@@ -96,7 +96,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "VODKA_L_TWIN_RANGES",
     "VODKA_MERGE_SUBMIT_CHUNKS",
     "VODKA_MERGE_SUBMIT_LISTS",
-    "VODKA_MESH_REPLACE_OPT",
     "VODKA_NARROW_COPY_BARRIERS",
     "VODKA_PRUNE_CROSS_QUEUE_WAITS",
     "VODKA_PRUNE_TEX_CROSS_QUEUE",
@@ -907,6 +906,7 @@ fn affects_blobs(key: &OsStr) -> bool {
     (key.starts_with("LARP_")
         || key.starts_with("VKD3D_")
         || key == "VODKA_ANISO_CAP"
+        || key == "VODKA_MESH_REPLACE_OPT"
         || larp_shader::SWITCHES.contains(&key.as_str()))
         // translation_settings_for already hashes the selected pass mask.
         // For example, RX 9070 auto and an explicit "on" emit the same DXIL.
