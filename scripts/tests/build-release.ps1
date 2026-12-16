@@ -166,6 +166,10 @@ try {
             -not $archive.GetEntry($profile.start.program[0]) -or
             $profile.inputs[0].check.file -ne 'game_scarlett_master.exe' -or
             ($profile.start.args -join '|') -ne 'run|{input:game}/game_scarlett_master.exe|--execute' -or
+            $profile.settings[0].id -ne 'console' -or $profile.settings[0].in -ne 'args' -or
+            $profile.settings[0].choices.Count -ne 2 -or
+            ($profile.settings[0].choices[0].args -join '|') -ne '--console|series-s' -or
+            ($profile.settings[0].choices[1].args -join '|') -ne '--console|series-x' -or
             $profile.start.env.LARP_GAME_DIR -ne '{input:game}' -or
             $profile.start.env.LARP_SHADER_REPLACE -ne '{install}/shader-replace' -or
             $profile.start.env.LARP_DATA_DIR -ne '{data}' -or
