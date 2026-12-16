@@ -1935,7 +1935,6 @@ pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
 static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
-static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
 pub(crate) fn note_hitch_us(slot: usize, us: u64) {
@@ -15768,6 +15767,33 @@ fn hitch_copy_samples_straddle_the_second_counter_reset() {
     assert_eq!(copies.sample([5, 6]), [5, 6]);
 }
 
+// The threshold is fixed for the process. With hitch tracing disabled no
+// writer records times, so skip the swaps and the draw counter shard scan.
+fn take_hitch_counters(
+    threshold_us: u64,
+    counters: &[AtomicU64; 10],
+    previous_draws: &mut u64,
+    drawn: impl FnOnce() -> u64,
+) -> ([u64; 10], u64) {
+    if threshold_us == 0 {
+        return ([0; 10], 0);
+    }
+    let times = counters.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let now = drawn();
+    let before = std::mem::replace(previous_draws, now);
+    (times, now.saturating_sub(before))
+}
+
+#[test]
+fn hitch_counters_skip_disabled_sampling_and_drain_once_per_present() {
+    let counters = [const { AtomicU64::new(7) }; 10];
+    let mut previous = 20;
+    assert_eq!(take_hitch_counters(0, &counters, &mut previous, || unreachable!()), ([0; 10], 0));
+    assert_eq!(take_hitch_counters(65_000, &counters, &mut previous, || 23), ([7; 10], 3));
+    assert_eq!(take_hitch_counters(65_000, &counters, &mut previous, || 25), ([0; 10], 2));
+    assert_eq!(take_hitch_counters(65_000, &counters, &mut previous, || 1), ([0; 10], 0));
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -15782,6 +15808,7 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    hitch_drawn: u64,
     prep_copies: HitchCopies,
     back_copies: HitchCopies,
     /// The caption the window had, once read.
@@ -15801,6 +15828,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            hitch_drawn: 0,
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
             caption: None,
@@ -15846,12 +15874,10 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
-        let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        let thresh = hitch_threshold_us();
+        let (h_us, frame_draws) = take_hitch_counters(thresh, &HITCH_US, &mut self.hitch_drawn, crate::draw::drawn);
         #[cfg(feature = "diagnostics")]
         let fence_waits = crate::fence::waits::drain();
-        let drawn_now = crate::draw::drawn();
-        let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
-        let thresh = hitch_threshold_us();
         let [copies, back] = if thresh != 0 {
             [
                 self.prep_copies.sample(PREPARING.each_ref().map(|v| v.load(Ordering::Relaxed))),
