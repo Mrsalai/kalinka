@@ -694,9 +694,9 @@ fn lowering_of(h: u64) -> Lowering {
         chosen_samplers: CHOSEN_SAMPLERS.contains(&h),
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
+        rounded_points: rounded_points_for(h, super::host_nvidia),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
-        rounded_points: rounded_points_for(h, super::host_nvidia),
         uint_buffer: classifier_flags(h, classifier_uint()),
     }
 }
@@ -967,6 +967,17 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
+fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
+    let mut any = feed_replacements(f, code_rules_for(len, fnv));
+    // [`LDS_BYTES`], by the same code
+    if let Some(bytes) = lds_rule(len, fnv) {
+        f.u64(10);
+        f.u32(bytes);
+        any = true;
+    }
+    any
+}
+
 // Query the host flag only for a shader eligible for this rule.
 fn rounded_points_for(h: u64, nvidia: impl FnOnce() -> bool) -> bool {
     ROUNDED_POINT_SAMPLES.contains(&h) && nvidia()
@@ -1003,17 +1014,6 @@ fn feed_lowering(f: &mut Feed, l: Lowering) {
     if rounded_points {
         f.u64(12);
     }
-}
-
-fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
-    let mut any = feed_replacements(f, code_rules_for(len, fnv));
-    // [`LDS_BYTES`], by the same code
-    if let Some(bytes) = lds_rule(len, fnv) {
-        f.u64(10);
-        f.u32(bytes);
-        any = true;
-    }
-    any
 }
 
 fn feed_replacements(f: &mut Feed, rules: impl Iterator<Item = &'static Code>) -> bool {
