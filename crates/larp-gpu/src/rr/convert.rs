@@ -136,7 +136,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
     float3 specular = specular_in[id.xy].rgb;
-    if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
+    if (!any(normal_texel) && !any(albedo) && !any(specular)) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
@@ -155,7 +155,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
 #if SPECULAR == 2
     float3 x2 = specular * specular;
-    specular = x2 * (2.0 - x2);
+    specular = x2 * (2.0 - specular);
 #endif
     float n_dot_v = nov;
     if (camera != 0) {
