@@ -1773,18 +1773,19 @@ mod tests {
 
         let mut s = open_menu();
         s.path = std::env::temp_dir().join(format!("larp-nr-menu-{}.ini", std::process::id()));
-        let launcher = "[picture]\nneural_rendering = off\nneural_rendering_scale = 75%\nneural_rendering_style = standard\nneural_rendering_strength = 60%\nneural_rendering_detail = 50%\nneural_rendering_preset = B\n; keep\n";
+        let launcher = "[picture]\nneural_rendering = off\nneural_rendering_scale = 75%\nneural_rendering_passes = 2x\nneural_rendering_style = standard\nneural_rendering_strength = 60%\nneural_rendering_detail = 50%\nneural_rendering_preset = B\n; keep\n";
         std::fs::write(&s.path, launcher).unwrap();
         s.file = file::File::parse(launcher);
         s.opts = options(&s.path, &s.file);
         let find = |target| s.opts.iter().position(|o| o.def.target == target).unwrap();
         let on = find(Target::NeuralRendering);
         let scale = find(Target::NeuralRenderingScale);
+        let passes = find(Target::NeuralRenderingPasses);
         let style = find(Target::NeuralRenderingStyle);
         let strength = find(Target::NeuralRenderingStrength);
         let detail = find(Target::NeuralRenderingDetail);
         let preset = find(Target::NeuralRenderingPreset);
-        for index in [on, scale, style, strength, detail, preset] {
+        for index in [on, scale, passes, style, strength, detail, preset] {
             let opt = &s.opts[index];
             assert!(on_page(&s, PICTURE_PAGE).contains(&index));
             assert!(wrap(opt.def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
@@ -1794,18 +1795,21 @@ mod tests {
         }
         assert!(!nr::asked());
         assert_eq!(nr::scale(), 0.75);
+        assert_eq!(nr::passes(), 2);
         assert_eq!(nr::style(), nr::STYLE_STANDARD);
         assert_eq!(nr::strength(), 0.6);
         assert_eq!(nr::detail(), 0.5);
         assert_eq!(nr::preset(), nr::PRESET_B);
         change(&mut s, on, Some(1));
         change(&mut s, scale, Some(2));
+        change(&mut s, passes, Some(2));
         change(&mut s, style, Some(2));
         change(&mut s, strength, Some(3));
         change(&mut s, detail, Some(3));
         change(&mut s, preset, Some(1));
         assert!(nr::asked());
         assert_eq!(nr::scale(), 0.5);
+        assert_eq!(nr::passes(), 3);
         assert_eq!(nr::style(), nr::STYLE_CINEMATIC);
         assert_eq!(nr::strength(), 0.4);
         assert_eq!(nr::detail(), 0.25);
@@ -1816,15 +1820,17 @@ mod tests {
         let reread = options(&s.path, &file::File::parse(&saved));
         assert_eq!(reread[on].written(), Some(1.0));
         assert_eq!(reread[scale].written(), Some(0.5));
+        assert_eq!(reread[passes].written(), Some(3.0));
         assert_eq!(reread[style].written(), Some(2.0));
         assert_eq!(reread[strength].written(), Some(0.4));
         assert_eq!(reread[detail].written(), Some(0.25));
         assert_eq!(reread[preset].written(), Some(1.0));
-        for index in [on, scale, style, strength, detail, preset] {
+        for index in [on, scale, passes, style, strength, detail, preset] {
             change(&mut s, index, None);
         }
         assert!(!nr::asked());
         assert_eq!(nr::scale(), 1.0);
+        assert_eq!(nr::passes(), 1);
         assert_eq!(nr::style(), nr::STYLE_NATURAL);
         assert_eq!(nr::strength(), 1.0);
         assert_eq!(nr::detail(), 1.0);

@@ -515,6 +515,7 @@ export const upscalingTabFields: string[] = [
   'ray_reconstruction',
   'neural_rendering',
   'neural_rendering_scale',
+  'neural_rendering_passes',
   'neural_rendering_style',
   'neural_rendering_strength',
   'neural_rendering_detail',
@@ -572,6 +573,7 @@ export const friendlyDescriptions: Record<string, string> = {
   ray_reconstruction: 'Uses DLSS to reduce noise in reflections and lighting.',
   neural_rendering: 'Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.',
   neural_rendering_scale: 'At 25%, the model processes fewer pixels, but lighting and fine detail may look softer. Display resolution stays the same.',
+  neural_rendering_passes: 'Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM.',
   neural_rendering_style: 'Natural preserves original exposure and colours. Standard and Cinematic add stronger contrast.',
   neural_rendering_strength: 'Blends the neural result with the original picture in linear light.',
   neural_rendering_detail: 'Controls fine surface micro-contrast without lowering resolution.',
@@ -655,6 +657,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '75%', label: '75%' },
     { value: '50%', label: '50%' },
     { value: '25%', label: '25%' },
+  ],
+  neural_rendering_passes: [
+    { value: 'default', label: '1×', matches: ['default', '1x'] },
+    { value: '2x', label: '2×' },
+    { value: '3x', label: '3×' },
   ],
   neural_rendering_style: [
     { value: 'default', label: 'Natural', matches: ['default', 'natural'] },

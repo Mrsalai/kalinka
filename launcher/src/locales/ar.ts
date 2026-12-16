@@ -839,6 +839,8 @@ export default {
   "Native mods": "تعديلات DLL وASI",
   "Neural Rendering (DLSS 5)": "العرض العصبي (DLSS 5)",
   "Neural Rendering resolution": "دقة العرض العصبي",
+  "Neural Rendering passes": "تمريرات التصيير العصبي",
+  "Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM.": "يكدّس عدة تمريرات DLSS 5 لكل إطار. يعمّق 2× و3× المظهر لكنه يستهلك وقتًا أكبر من GPU وذاكرة VRAM.",
   "Neural Rendering style": "نمط العرض العصبي",
   "Neural Rendering strength": "قوة العرض العصبي",
   "Neural Rendering detail": "تفاصيل العرض العصبي",

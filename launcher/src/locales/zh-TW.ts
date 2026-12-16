@@ -934,6 +934,8 @@ export default {
   "Native mods": "原生模組",
   "Neural Rendering (DLSS 5)": "神經渲染（DLSS 5）",
   "Neural Rendering resolution": "神經渲染解析度",
+  "Neural Rendering passes": "神經渲染通道數",
+  "Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM.": "每幀疊加多次 DLSS 5 通道。2× 與 3× 會加深視覺效果，但會消耗更多 GPU 時間與顯示記憶體。",
   "Neural Rendering style": "神經渲染風格",
   "Neural Rendering strength": "神經渲染強度",
   "Neural Rendering detail": "神經渲染細節",

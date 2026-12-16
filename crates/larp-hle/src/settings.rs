@@ -295,6 +295,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::FirstPersonFov
         | Target::NeuralRendering
         | Target::NeuralRenderingScale
+        | Target::NeuralRenderingPasses
         | Target::NeuralRenderingStyle
         | Target::NeuralRenderingStrength
         | Target::NeuralRenderingDetail
@@ -345,6 +346,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
+        Target::NeuralRenderingPasses => larp_gpu::dlss::nr::ask_passes(value.map(|v| v as u32)),
         Target::NeuralRenderingStyle => larp_gpu::dlss::nr::ask_style(value.map(|v| v as u32)),
         Target::NeuralRenderingStrength => larp_gpu::dlss::nr::ask_strength(value),
         Target::NeuralRenderingDetail => larp_gpu::dlss::nr::ask_detail(value),
@@ -407,6 +409,7 @@ fn ours_status(def: &Setting) -> String {
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::NeuralRendering
         | Target::NeuralRenderingScale
+        | Target::NeuralRenderingPasses
         | Target::NeuralRenderingStyle
         | Target::NeuralRenderingStrength
         | Target::NeuralRenderingDetail
@@ -827,6 +830,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NeuralRenderingPasses
             | Target::NeuralRenderingStyle
             | Target::NeuralRenderingStrength
             | Target::NeuralRenderingDetail
@@ -875,6 +879,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NeuralRenderingPasses
             | Target::NeuralRenderingStyle
             | Target::NeuralRenderingStrength
             | Target::NeuralRenderingDetail

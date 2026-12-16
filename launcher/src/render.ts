@@ -43,6 +43,7 @@ const TITLE_CASE: Values = {
   performance: 'Performance',
   'ultra quality': 'Ultra Quality',
   'ultra performance': 'Ultra Performance',
+  '1x': '1×',
   '2x': '2×',
   '3x': '3×',
   '4x': '4×',
@@ -250,6 +251,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   }
   const isNrChild = [
     'neural_rendering_scale',
+    'neural_rendering_passes',
     'neural_rendering_style',
     'neural_rendering_strength',
     'neural_rendering_detail',

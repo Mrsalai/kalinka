@@ -855,6 +855,8 @@ export default {
   "Native action": "Native Aktion",
   "Neural Rendering (DLSS 5)": "Neural Rendering (DLSS 5)",
   "Neural Rendering resolution": "Neural-Rendering-Auflösung",
+  "Neural Rendering passes": "Neural-Rendering-Durchgänge",
+  "Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM.": "Stapelt mehrere DLSS-5-Durchgänge pro Bild. 2× und 3× verstärken den Effekt, erhöhen aber GPU-Zeit und VRAM-Bedarf.",
   "Neural Rendering style": "Neural-Rendering-Stil",
   "Neural Rendering strength": "Neural-Rendering-Stärke",
   "Neural Rendering detail": "Neural-Rendering-Detail",
