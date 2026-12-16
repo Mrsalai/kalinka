@@ -120,3 +120,22 @@ class FrameStats(unittest.TestCase):
         self.assertEqual(r[0]["logged_warnings"], 1)
         self.assertEqual(r[0]["warning_timings"], {})
         self.assertEqual(r[1]["logged_warnings"], 0)
+
+    def test_select_whole_windows_with_their_own_warnings_and_absolute_peak_position(self):
+        warn = "hitch: frame interval exceeded threshold dt_ms="
+        lines = [warn + "800", report(10), warn + "99", report(),
+                 report().replace("longest 56.3", "longest 150.7"), report(10)]
+        r = stats.select(lines, start=2, count=2)
+        self.assertEqual((r["first_window"], r["last_window"], r["frames"]), (2, 3, 200))
+        self.assertEqual(r["longest_interval_ms"], 150.7)
+        self.assertEqual(r["longest_interval_window"], 3)
+        self.assertEqual(r["warning_timings"]["dt_ms"]["max"], 99)
+
+    def test_missing_peak_or_short_segment_is_not_silently_extrapolated(self):
+        lines = [report(), report().replace("longest 56.3", "truncated")]
+        self.assertIsNone(stats.select(lines)["longest_interval_ms"])
+        for start, count in [(0, 1), (1, 0), (3, None), (2, 2)]:
+            with self.assertRaises(ValueError):
+                stats.select(lines, start=start, count=count)
+        with self.assertRaises(ValueError):
+            stats.select(lines, list_runs=True, count=1)

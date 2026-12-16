@@ -18,6 +18,7 @@ REPORT = re.compile(
 )
 
 
+LONGEST = re.compile(r"\blongest ([0-9]{1,12}(?:\.[0-9]+)?);")
 HITCH = "hitch: frame interval exceeded threshold"
 TIMING = re.compile(
     r"\b((?:dt|present|dlssfg|prep|pre_prep|gpu_wait|thin_wait|reflex|frame_wait|heapfeed|pso_wait|"
@@ -33,6 +34,7 @@ class Window:
     warnings: list[dict[str, float]]
     hitches: int | None
     threshold_us: int | None
+    longest_ms: float | None
 
 
 def windows(lines):
@@ -55,7 +57,8 @@ def windows(lines):
                 hitches, threshold = map(int, total.groups())
                 if hitches > frames or threshold >= 2**64 or (hitches and not threshold):
                     raise ValueError("invalid hitch totals")
-            yield Window(frames, us, warnings, hitches, threshold)
+            peak = LONGEST.search(match[0])
+            yield Window(frames, us, warnings, hitches, threshold, float(peak[1]) if peak else None)
             warnings = []
     # Warnings after the final complete interval have no matching duration.
 
@@ -102,12 +105,32 @@ def runs(lines):
                 yield build, samples
 
 
-def select(lines, run=None, list_runs=False):
+def segment(samples, start, count):
+    if start < 1 or start > len(samples):
+        raise ValueError(f"start window must be between 1 and {len(samples)}")
+    if count is not None and (count < 1 or start - 1 + count > len(samples)):
+        raise ValueError("requested window count exceeds the run or is not positive")
+    end = len(samples) if count is None else start - 1 + count
+    selected = samples[start - 1:end]
+    measured = [(i, w.longest_ms) for i, w in enumerate(selected, start) if w.longest_ms is not None]
+    peak = max(measured, key=lambda p: p[1]) if len(measured) == len(selected) else None
+    return {
+        "first_window": start,
+        "last_window": end,
+        "longest_interval_ms": peak[1] if peak else None,
+        "longest_interval_window": peak[0] if peak else None,
+        **summary(selected),
+    }
+
+
+def select(lines, run=None, list_runs=False, *, start=1, count=None):
     found = list(runs(lines))
     if not found:
         raise ValueError("no complete present windows with interval totals")
     if list_runs:
-        return [{"run": i, "build": build, **summary(samples)}
+        if start != 1 or count is not None:
+            raise ValueError("select one run before choosing windows")
+        return [{"run": i, "build": build, **segment(samples, 1, None)}
                 for i, (build, samples) in enumerate(found, 1)]
     if run is None:
         if len(found) > 1:
@@ -116,7 +139,7 @@ def select(lines, run=None, list_runs=False):
     if not 1 <= run <= len(found):
         raise ValueError(f"run must be between 1 and {len(found)}")
     build, samples = found[run - 1]
-    return {"run": run, "build": build, **summary(samples)}
+    return {"run": run, "build": build, **segment(samples, start, count)}
 
 
 def summary(samples):
@@ -142,10 +165,12 @@ def main(argv=None):
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--list", action="store_true", help="list runs with complete windows")
     selection.add_argument("--run", type=int, help="select one run, numbered from 1")
+    parser.add_argument("--start-window", type=int, default=1, help="first complete window to include, from 1")
+    parser.add_argument("--windows", type=int, help="require exactly this many complete windows")
     args = parser.parse_args(argv)
     try:
         with args.log.open(encoding="utf-8-sig", errors="replace") as stream:
-            report = select(stream, args.run, args.list)
+            report = select(stream, args.run, args.list, start=args.start_window, count=args.windows)
         print(json.dumps(report, indent=2, allow_nan=False))
     except (OSError, ValueError) as error:
         parser.error(str(error))
