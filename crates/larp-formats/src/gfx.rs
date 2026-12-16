@@ -443,7 +443,12 @@ impl<'a> Movie<'a> {
             let count = match tag.code {
                 SYMBOL_CLASS | EXPORT_ASSETS => 0,
                 // Both begin with a NUL-terminated URL, then the count.
-                IMPORT_ASSETS | IMPORT_ASSETS_2 => body.iter().position(|&byte| byte == 0)? + 1,
+                // ImportAssets2 has two reserved bytes between the URL and
+                // the count (SWF spec, ImportAssets2 tag).
+                IMPORT_ASSETS | IMPORT_ASSETS_2 => {
+                    let start = body.iter().position(|&byte| byte == 0)? + 1;
+                    start + if tag.code == IMPORT_ASSETS_2 { 2 } else { 0 }
+                }
                 code if DEFINES_CHARACTER.contains(&code) => {
                     highest = highest.max(u16_at(body, 0)?);
                     continue;
@@ -1226,7 +1231,7 @@ mod tests {
         for (code, prefix) in [
             (EXPORT_ASSETS, &b""[..]),
             (IMPORT_ASSETS, &b"icons.gfx\0"[..]),
-            (IMPORT_ASSETS_2, &b"icons.gfx\0"[..]),
+            (IMPORT_ASSETS_2, &b"icons.gfx\0\x01\x00"[..]),
         ] {
             let table = [prefix, b"\x02\x00\x04\x00first\0\x07\x00second\0"].concat();
             let bytes = movie(&[
@@ -1249,9 +1254,12 @@ mod tests {
     }
 
     #[test]
-    fn an_import_assets_2_count_is_read_after_the_url_not_two_bytes_on() {
-        // URL, then the count, then one entry: the count is at byte 10.
+    fn an_import_assets_2_count_is_read_after_the_url_and_two_reserved_bytes() {
+        // URL, two reserved bytes, then the count, then one entry: the count
+        // is at byte 12. The reserved bytes are 1 and 0, so reading the count
+        // from them would misparse the table.
         let mut table = b"icons.gfx\0".to_vec();
+        table.extend([1, 0]);
         table.extend([1, 0, 7, 0]);
         table.extend(b"second\0");
         let bytes = movie(&[
@@ -1280,7 +1288,7 @@ mod tests {
             tag(37, &[4]),
             tag(IMPORT_ASSETS, b"missing terminator"),
             tag(IMPORT_ASSETS_2, b"file\0\x01"),
-            tag(IMPORT_ASSETS_2, b"file\0\x01\x00\x04\x00cut"),
+            tag(IMPORT_ASSETS_2, b"file\0\x01\x00\x01\x00\x04\x00cut"),
             tag(EXPORT_ASSETS, b"\x01\x00\x04"),
         ] {
             let bytes = movie(&[broken, tag(END, &[])]);
