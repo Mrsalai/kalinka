@@ -90,19 +90,19 @@ fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Resul
         files.sort();
         let host = files
             .iter()
-            .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen.contains(&n)))
+            .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str())))
             .cloned();
         let mut waiting: Vec<PathBuf> = Vec::new();
         let mut host_loaded = false;
         for path in files {
             let Some(name) = lower(&path) else { continue };
-            if !seen.insert(name) {
-                continue;
-            }
-            if host.is_some() && has_ext(&path, "asi") {
-                waiting.push(path);
-            } else if host.as_ref() == Some(&path) {
+            if host.as_ref() == Some(&path) {
+                seen.insert(name);
                 host_loaded = load_one(path, &mut event);
+            } else if !seen.insert(name) {
+                continue;
+            } else if has_ext(&path, "asi") {
+                waiting.push(path);
             } else {
                 load_one(path, &mut event);
             }
@@ -280,6 +280,36 @@ mod tests {
         assert_eq!(
             events,
             vec![ModEvent::Failed("m/ViceHook.dll".into(), 126), ModEvent::Loaded("m/x.asi".into())]
+        );
+    }
+
+    #[test]
+    fn failed_host_does_not_stop_a_later_folder_from_trying_its_own() {
+        let events = run(
+            vec![vec!["a/x.asi", "a/ViceHook.dll"], vec!["b/y.asi", "b/ViceHook.dll"]],
+            &["a/ViceHook.dll"],
+        );
+        assert_eq!(
+            events,
+            vec![
+                ModEvent::Failed("a/ViceHook.dll".into(), 126),
+                ModEvent::Loaded("a/x.asi".into()),
+                ModEvent::Loaded("b/ViceHook.dll".into()),
+                ModEvent::LeftToHost { asi: "b/y.asi".into(), host: "b/ViceHook.dll".into() },
+            ]
+        );
+        let events = run(
+            vec![vec!["a/x.asi", "a/ViceHook.dll"], vec!["b/y.asi", "b/ViceHook.dll"]],
+            &["ViceHook.dll"],
+        );
+        assert_eq!(
+            events,
+            vec![
+                ModEvent::Failed("a/ViceHook.dll".into(), 126),
+                ModEvent::Loaded("a/x.asi".into()),
+                ModEvent::Failed("b/ViceHook.dll".into(), 126),
+                ModEvent::Loaded("b/y.asi".into()),
+            ]
         );
     }
 }
