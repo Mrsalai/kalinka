@@ -40,15 +40,21 @@ pub unsafe fn selecting(mode: *mut u32) {
     let now = unsafe { mode.read_unaligned() };
     if on() {
         if now != FIRST_PERSON {
-            if !HELD.swap(true, Ordering::Relaxed) {
+            let entering = !HELD.swap(true, Ordering::Relaxed);
+            if entering {
                 SAVED.store(now, Ordering::Relaxed);
             }
             // SAFETY: as above.
             unsafe { mode.write_unaligned(FIRST_PERSON) };
+            if entering {
+                tracing::info!(from = now, to = FIRST_PERSON, "camera: entered first person");
+            }
         }
     } else if HELD.swap(false, Ordering::Relaxed) {
+        let saved = SAVED.load(Ordering::Relaxed);
         // SAFETY: as above.
-        unsafe { mode.write_unaligned(SAVED.load(Ordering::Relaxed)) };
+        unsafe { mode.write_unaligned(saved) };
+        tracing::info!(from = now, to = saved, "camera: released first person");
     }
 }
 
