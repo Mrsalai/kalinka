@@ -479,12 +479,19 @@ fn save_choice(
     def: &Setting,
     value: &str,
 ) -> std::io::Result<()> {
+    save_choices(path, file, &[(def, value)])
+}
+
+/// The same for choices that belong together, in one write.
+fn save_choices(path: &Path, file: &mut file::File, choices: &[(&Setting, &str)]) -> std::io::Result<()> {
     let previous = read_settings(path)?;
     let mut pending = match &previous {
         Some(text) => file::File::parse(text),
         None => file::File::parse(&file.text()),
     };
-    pending.set(def.key, value, def.page);
+    for (def, value) in choices {
+        pending.set(def.key, value, def.page);
+    }
     save(path, previous.as_deref(), &pending.text())?;
     *file = pending;
     Ok(())
@@ -604,7 +611,52 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     for o in &mut opts {
         o.running = o.wanted;
     }
+    settle_latency(&mut opts);
     opts
+}
+
+/// The option that cannot be on together with `target`: Reflex and
+/// Anti-Lag 2 both hold the title's tick.
+fn latency_rival(target: Target) -> Option<Target> {
+    match target {
+        Target::Reflex => Some(Target::AntiLag),
+        Target::AntiLag => Some(Target::Reflex),
+        _ => None,
+    }
+}
+
+/// Whether `value` has Reflex or Anti-Lag 2 on (`None`: the default, on for
+/// Reflex and off for Anti-Lag 2).
+fn latency_on(target: Target, value: Option<f64>) -> bool {
+    value.map_or(target == Target::Reflex, |v| v != 0.0)
+}
+
+/// The choice `off` of `def`.
+fn off(def: &Setting) -> Pick {
+    def.choices.iter().position(|c| c.value == 0.0)
+}
+
+/// With both Reflex and Anti-Lag 2 asked for, one is off in this run. It is
+/// Reflex, which is on by default where Anti-Lag 2 was chosen, unless only
+/// Reflex is fixed by the environment. The file stays as it is.
+fn settle_latency(opts: &mut [Opt]) {
+    let at = |target| opts.iter().position(|o| o.def.target == target);
+    let (Some(reflex), Some(anti_lag)) = (at(Target::Reflex), at(Target::AntiLag)) else { return };
+    if ![reflex, anti_lag].iter().all(|&i| latency_on(opts[i].def.target, opts[i].written())) {
+        return;
+    }
+    let (kept, lost) = if opts[reflex].env.is_some() && opts[anti_lag].env.is_none() {
+        (reflex, anti_lag)
+    } else {
+        (anti_lag, reflex)
+    };
+    tracing::info!("settings: {} is on, so {} is off in this run", opts[kept].def.key, opts[lost].def.key);
+    let o = &mut opts[lost];
+    o.wanted = off(o.def);
+    o.running = o.wanted;
+    if let Some(env) = &mut o.env {
+        *env = ("off".to_owned(), 0.0);
+    }
 }
 
 fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
