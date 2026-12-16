@@ -429,7 +429,12 @@ fn chosen() -> Placement {
         );
         return selected;
     };
-    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
+    // Prefer dedicated E-cores when present; on dual-CCD X3D (asymmetric L3
+    // where `better != fast`), fall back to the non-V-Cache CCD so background
+    // DirectStorage decompression and pipeline compiles do not thrash 3D V-Cache.
+    let bg_mask = spare_cores(allowed as u64, fast);
+    let bg_mask = if bg_mask != 0 { bg_mask } else { spare_cores(allowed as u64, better) };
+    BACKGROUND_MASK.store(bg_mask, Relaxed);
     larp_gpu::list::set_stream_topology(physical, background_ecores_count());
     tracing::info!(
         bound = listed(wanted as u64),

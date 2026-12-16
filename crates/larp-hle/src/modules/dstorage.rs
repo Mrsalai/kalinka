@@ -659,12 +659,17 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
 // On smaller CPUs a burst of ordinary reads can occupy every logical
 // processor alongside title recording and list translation. Leave dedicated E-core
 // placement and explicit worker overrides alone. Two workers on a 6C/12T
-// host kept the camera transition smooth even on the initial cache miss.
+// host kept the camera transition smooth even on the initial cache miss; on
+// 8C/16T non-hybrid hosts (e.g. single-CCD X3D with 32+ GiB RAM), capping
+// primaries to 4 (+2 below-normal burst) prevents 12-16 normal-priority
+// decompression threads from thrashing L3 and competing with subrender/thin.
 fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
     if ecores >= 4 {
         base.min(ecores)
     } else if parallelism <= 12 {
         base.min(2)
+    } else if parallelism <= 16 {
+        base.min(4)
     } else {
         base
     }
@@ -2174,7 +2179,8 @@ mod queue_tests {
         assert_eq!(streaming_workers(1, 1, 0), 1);
         assert_eq!(streaming_workers(2, 2, 0), 2);
         assert_eq!(streaming_workers(12, 12, 6), 6);
-        assert_eq!(streaming_workers(12, 16, 0), 12);
+        assert_eq!(streaming_workers(12, 16, 0), 4);
+        assert_eq!(streaming_workers(12, 24, 0), 12);
         assert_eq!(dstorage_workers_for(Some(15), 16), 4);
         assert_eq!(dstorage_workers_for(Some(16), 16), 4);
         assert_eq!(dstorage_workers_for(Some(17), 16), 6);
@@ -2201,10 +2207,10 @@ mod queue_tests {
             (primary, burst_workers_for(base, primary, ecores))
         };
         assert_eq!(pool(32, 12, 0), (2, 2));
-        assert_eq!(pool(32, 13, 0), (12, 0));
-        assert_eq!(pool(32, 15, 0), (12, 0));
-        assert_eq!(pool(32, 16, 0), (12, 0));
-        assert_eq!(pool(64, 16, 0), (16, 0));
+        assert_eq!(pool(32, 13, 0), (4, 2));
+        assert_eq!(pool(32, 15, 0), (4, 2));
+        assert_eq!(pool(32, 16, 0), (4, 2));
+        assert_eq!(pool(64, 16, 0), (4, 2));
         assert_eq!(pool(16, 16, 0), (4, 0));
         assert_eq!(pool(32, 16, 6), (6, 0));
         assert_eq!(pool(32, 17, 0), (12, 0));
