@@ -33,12 +33,27 @@ impl Feedback {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn motors(self, low: u16, high: u16) -> Motors {
+        self.motors_with_triggers(low, high, 0, 0)
+    }
+
+    pub(super) fn motors_with_triggers(
+        self,
+        low: u16,
+        high: u16,
+        left_trigger: u16,
+        right_trigger: u16,
+    ) -> Motors {
         if !self.enabled() {
             return Motors::default();
         }
         // Even generation leaves bit 32 available as a pending flag.
-        Motors((u64::from(self.0 | 1) << 32) | (u64::from(low) << 16) | u64::from(high))
+        let generation = u64::from(self.0 | 1) << 32;
+        Motors {
+            main: generation | (u64::from(low) << 16) | u64::from(high),
+            triggers: generation | (u64::from(left_trigger) << 16) | u64::from(right_trigger),
+        }
     }
 }
 
@@ -64,25 +79,40 @@ pub(crate) fn set_feedback_strength(strength: u32) {
 /// Latest motor request. Zero is an empty mailbox, distinct from an
 /// explicit stop. A stale request resolves to a stop at the output device.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct Motors(pub(super) u64);
+pub(super) struct Motors {
+    pub(super) main: u64,
+    pub(super) triggers: u64,
+}
 
 impl Motors {
     pub(super) fn speeds(self) -> (u16, u16) {
         self.at(Feedback::current())
     }
 
-    fn at(self, now: Feedback) -> (u16, u16) {
-        if now.enabled() && (self.0 >> 32) as u32 == (now.0 | 1) {
-            ((self.0 >> 16) as u16, self.0 as u16)
+    pub(super) fn trigger_speeds(self) -> (u16, u16) {
+        self.triggers_at(Feedback::current())
+    }
+
+    fn decode(packed: u64, now: Feedback) -> (u16, u16) {
+        if now.enabled() && (packed >> 32) as u32 == (now.0 | 1) {
+            ((packed >> 16) as u16, packed as u16)
         } else {
             (0, 0)
         }
     }
 
+    fn at(self, now: Feedback) -> (u16, u16) {
+        Self::decode(self.main, now)
+    }
+
+    fn triggers_at(self, now: Feedback) -> (u16, u16) {
+        Self::decode(self.triggers, now)
+    }
+
     pub(super) fn needs_send(self, previous: &mut Feedback, now: Feedback) -> bool {
         let changed = *previous != now;
         *previous = now;
-        changed || self.0 != 0
+        changed || self.main != 0 || self.triggers != 0
     }
 }
 
@@ -129,5 +159,17 @@ mod tests {
         let resumed = muted.with_strength(10);
         assert!(empty.needs_send(&mut seen, resumed));
         assert!(resumed.motors(0, 0).needs_send(&mut seen, resumed));
+    }
+
+    #[test]
+    fn trigger_motor_speeds_preserve_levels_and_mute_cleanly() {
+        let initial = Feedback::default();
+        let request = initial.motors_with_triggers(0x1111, 0x2222, 0x3333, 0x4444);
+        assert_eq!(request.at(initial), (0x1111, 0x2222));
+        assert_eq!(request.triggers_at(initial), (0x3333, 0x4444));
+        let muted = initial.with_strength(0);
+        let resumed = muted.with_strength(5);
+        assert_eq!(request.triggers_at(muted), (0, 0));
+        assert_eq!(request.triggers_at(resumed), (0, 0));
     }
 }

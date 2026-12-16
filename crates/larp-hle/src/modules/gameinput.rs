@@ -315,9 +315,15 @@ trait Source: Send {
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// What sets a pad's motor speeds on the host (slot; low frequency,
-    /// left; high frequency, right). Apart from the source: the host's call
-    /// can block, and must not hold up the readings.
+    /// left; high frequency, right; plus impulse triggers when supported).
+    /// Apart from the source: the host's call can block, and must not hold up
+    /// the readings.
     fn rumbler(&self) -> Rumbler;
+    /// Whether this host backend can drive impulse trigger motors (SDL3's
+    /// `SDL_RumbleGamepadTriggers`).
+    fn supports_trigger_rumble(&self) -> bool {
+        false
+    }
 }
 
 type Rumbler = Box<dyn FnMut(usize, Motors) + Send>;
@@ -1570,7 +1576,7 @@ fn kind(index: usize) -> u32 {
 }
 
 impl Device {
-    fn new(index: usize) -> Device {
+    fn new(index: usize, host_triggers: bool) -> Device {
         let mut id = [0; 32];
         id[..4].copy_from_slice(b"larp");
         id[31] = index as u8 + 1;
@@ -1580,10 +1586,10 @@ impl Device {
             root_id: id,
             supported_input: kind(index),
             // Low and high frequency, plus the trigger motors when the
-            // DualSense hooks are on (their levels drive the trigger rumble
-            // fallback; larpcity/larp#1525).
+            // DualSense hooks are on or the host backend supports impulse
+            // trigger rumble (SDL3).
             rumble_motors: if index == PAD {
-                if playstation::hooks_enabled() { 0xF } else { 0x3 }
+                if playstation::hooks_enabled() || host_triggers { 0xF } else { 0x3 }
             } else {
                 0
             },
@@ -1721,8 +1727,9 @@ pub struct Hub {
     /// Sets motor speeds on the host; taken by the rumble thread alone.
     rumbler: Mutex<Rumbler>,
     motor_targets: Mutex<Vec<MotorTarget>>,
-    /// Newest pending motor request, packed by [`Feedback::motors`].
+    /// Newest pending motor request, packed by [`Feedback::motors_with_triggers`].
     rumble: AtomicU64,
+    rumble_triggers: AtomicU64,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -1747,15 +1754,17 @@ fn now() -> u64 {
 
 impl Hub {
     fn new(source: Box<dyn Source>) -> &'static Hub {
+        let host_triggers = source.supports_trigger_rumble();
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
                 hub: std::ptr::null(),
             },
-            devices: std::array::from_fn(Device::new),
+            devices: std::array::from_fn(|index| Device::new(index, host_triggers)),
             rumbler: Mutex::new(source.rumbler()),
             motor_targets: Mutex::new(Vec::new()),
             rumble: AtomicU64::new(0),
+            rumble_triggers: AtomicU64::new(0),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 slots: Default::default(),
@@ -1806,7 +1815,9 @@ impl Hub {
 
     /// Route the newest motor levels to the active input source.
     fn rumble(&self, last: &mut Feedback, previous: &mut Vec<MotorTarget>) {
-        let wanted = Motors(self.rumble.swap(0, Ordering::Relaxed));
+        let main = self.rumble.swap(0, Ordering::Acquire);
+        let triggers = self.rumble_triggers.swap(0, Ordering::Relaxed);
+        let wanted = Motors { main, triggers };
         let send = wanted.needs_send(last, Feedback::current());
         // Snapshot changes only. Never hold up a poll on slow host I/O.
         let changed = {
@@ -2505,9 +2516,10 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped. XInput has none; SDL drives them
-// (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
-// The title sends trigger levels in slot 0x50.
+// Drives both main motors and impulse trigger motors (via SDL3's
+// `SDL_RumbleGamepadTriggers` on supported pads, and PlayStation adaptive
+// trigger fallback when enabled). XInput has no trigger motors and ignores
+// the trigger speeds.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -2533,8 +2545,17 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // this from its input update; the host's call can block, and under the
     // source's lock it held up the readings as well.
     let asked = Instant::now();
-    let wanted = feedback.motors(speed(low), speed(high));
-    device.hub().rumble.store(wanted.0, Ordering::Relaxed);
+    let wanted = feedback.motors_with_triggers(
+        speed(low),
+        speed(high),
+        speed(left_trigger),
+        speed(right_trigger),
+    );
+    device
+        .hub()
+        .rumble_triggers
+        .store(wanted.triggers, Ordering::Relaxed);
+    device.hub().rumble.store(wanted.main, Ordering::Release);
     stats::rumble(asked.elapsed());
 }
 
