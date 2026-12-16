@@ -1,4 +1,7 @@
 use super::*;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_2,
+};
 
 #[test]
 fn windows_check_ids_and_fix_metadata() {
@@ -11,12 +14,14 @@ fn windows_check_ids_and_fix_metadata() {
         vendor: 0x10de,
         gpu: "NVIDIA".into(),
         vram_gb: 6.0,
+        dx12_feature_level: Some(D3D_FEATURE_LEVEL_12_1),
         nvidia_driver: Some((572, 15)),
         ram_gb: 8.0,
         ..Default::default()
     };
     let checks = [
         check_gpu(&facts),
+        check_dx12_feature_level(&facts).unwrap(),
         check_driver(&facts).unwrap(),
         check_preset(&facts, "series-x", "default").unwrap(),
         pagefile_check(&facts, Some(String::new())),
@@ -36,6 +41,7 @@ fn windows_check_ids_and_fix_metadata() {
         actual,
         [
             ("gpu", Ok, None, false, false),
+            ("dx12-feature-level", Warn, None, false, false),
             ("driver", Warn, Some("Get the latest driver"), false, false),
             ("preset", Warn, Some("Apply recommended"), false, false),
             ("pagefile", Bad, Some("Set to System Managed"), true, true),
@@ -56,6 +62,21 @@ fn windows_check_ids_and_fix_metadata() {
             ("memory", Warn, None, false, false),
         ]
     );
+}
+
+#[test]
+fn dx12_warning_requires_feature_level_12_1() {
+    for level in [
+        None,
+        Some(D3D_FEATURE_LEVEL_12_0),
+        Some(D3D_FEATURE_LEVEL_12_2),
+    ] {
+        let facts = Facts {
+            dx12_feature_level: level,
+            ..Default::default()
+        };
+        assert!(check_dx12_feature_level(&facts).is_none());
+    }
 }
 
 #[test]

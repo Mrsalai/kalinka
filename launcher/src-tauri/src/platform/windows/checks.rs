@@ -9,6 +9,10 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use std::path::Path;
+use windows::Win32::Graphics::{
+    Direct3D::{D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_12_1},
+    Dxgi::IDXGIAdapter1,
+};
 // ---------------------------------------------------------------------------
 // Small Windows readers, through the tools every Windows has (reg, tasklist).
 // ---------------------------------------------------------------------------
@@ -86,7 +90,7 @@ pub(crate) fn facts() -> Facts {
     use windows::Win32::{
         Graphics::Dxgi::{
             CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-            IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6,
+            IDXGIDevice, IDXGIFactory1, IDXGIFactory6,
         },
         System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
     };
@@ -129,6 +133,7 @@ pub(crate) fn facts() -> Facts {
                     .to_owned();
                 facts.vendor = desc.VendorId;
                 facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
+                facts.dx12_feature_level = dx12_feature_level(adapter);
                 if desc.VendorId == 0x10de
                     && let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID)
                 {
@@ -145,6 +150,40 @@ pub(crate) fn facts() -> Facts {
         }
     }
     facts
+}
+
+fn dx12_feature_level(adapter: &IDXGIAdapter1) -> Option<D3D_FEATURE_LEVEL> {
+    use windows::Win32::Graphics::{
+        Direct3D::{D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_2},
+        Direct3D12::{
+            D3D12_FEATURE_DATA_FEATURE_LEVELS, D3D12_FEATURE_FEATURE_LEVELS, D3D12CreateDevice,
+            ID3D12Device,
+        },
+    };
+
+    let levels = [
+        D3D_FEATURE_LEVEL_12_2,
+        D3D_FEATURE_LEVEL_12_1,
+        D3D_FEATURE_LEVEL_12_0,
+    ];
+    let mut support = D3D12_FEATURE_DATA_FEATURE_LEVELS {
+        NumFeatureLevels: levels.len() as u32,
+        pFeatureLevelsRequested: levels.as_ptr(),
+        ..Default::default()
+    };
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: the adapter and query buffers are valid for both calls.
+    unsafe {
+        D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+        device?
+            .CheckFeatureSupport(
+                D3D12_FEATURE_FEATURE_LEVELS,
+                (&raw mut support).cast(),
+                size_of_val(&support) as u32,
+            )
+            .ok()?;
+    }
+    Some(support.MaxSupportedFeatureLevel)
 }
 
 /// NVIDIA's version from the user-mode driver version `a.b.c.d` (e.g.
@@ -182,6 +221,17 @@ pub(crate) fn check_gpu(facts: &Facts) -> Check {
         ),
         _ => Check::new("gpu", title, Status::Warn, vram),
     }
+}
+
+pub(crate) fn check_dx12_feature_level(facts: &Facts) -> Option<Check> {
+    (facts.dx12_feature_level == Some(D3D_FEATURE_LEVEL_12_1)).then(|| {
+        Check::new(
+            "dx12-feature-level",
+            "DirectX 12 feature level",
+            Status::Warn,
+            "Your GPU reports feature level 12_1. Update Windows and your graphics driver, or use a GPU that supports the recommended feature level 12_2.",
+        )
+    })
 }
 
 pub(crate) fn check_driver(facts: &Facts) -> Option<Check> {
@@ -502,6 +552,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     let facts = facts();
     let procs = processes();
     let mut checks = vec![check_gpu(&facts)];
+    checks.extend(check_dx12_feature_level(&facts));
     checks.extend(check_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));

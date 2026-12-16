@@ -711,6 +711,8 @@ export default {
   "Graphics": "그래픽",
   "Graphics and performance": "그래픽 및 성능",
   "Graphics card": "그래픽 카드",
+  "DirectX 12 feature level": "DirectX 12 기능 수준",
+  "Your GPU reports feature level 12_1. Update Windows and your graphics driver, or use a GPU that supports the recommended feature level 12_2.": "GPU가 기능 수준 12_1을 보고합니다. Windows와 그래픽 드라이버를 업데이트하거나 권장 기능 수준 12_2를 지원하는 GPU를 사용하세요.",
   "Graphics quality preset": "그래픽 품질 프리셋",
   "Graphics settings": "그래픽 설정",
   "Grass detail distance": "잔디 세부 묘사 거리",

@@ -607,6 +607,8 @@ export default {
   "Global illumination quality": "グローバルイルミネーションの品質",
   "Graphics": "グラフィックス",
   "Graphics card": "グラフィックスカード",
+  "DirectX 12 feature level": "DirectX 12 機能レベル",
+  "Your GPU reports feature level 12_1. Update Windows and your graphics driver, or use a GPU that supports the recommended feature level 12_2.": "GPU が機能レベル 12_1 を報告しています。Windows とグラフィックスドライバーを更新するか、推奨の機能レベル 12_2 に対応する GPU を使用してください。",
   "Graphics quality preset": "グラフィックス品質のプリセット",
   "Grass detail distance": "草の詳細を表示する距離",
   "Grass shadows": "草の影",

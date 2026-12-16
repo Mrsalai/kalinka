@@ -684,6 +684,8 @@ export default {
   "Graphics": "Gráficos",
   "Graphics and performance": "Gráficos e desempenho",
   "Graphics card": "Placa de vídeo",
+  "DirectX 12 feature level": "Nível de recursos do DirectX 12",
+  "Your GPU reports feature level 12_1. Update Windows and your graphics driver, or use a GPU that supports the recommended feature level 12_2.": "Sua GPU informa o nível de recursos 12_1. Atualize o Windows e o driver de vídeo ou use uma GPU compatível com o nível recomendado 12_2.",
   "Graphics quality preset": "Predefinição de qualidade gráfica",
   "Graphics settings": "Configurações gráficas",
   "Grass detail distance": "Distância de detalhe da grama",

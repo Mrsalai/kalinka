@@ -661,6 +661,8 @@ export default {
   "Graphics": "الرسومات",
   "Graphics and performance": "الرسومات والأداء",
   "Graphics card": "بطاقة الرسومات",
+  "DirectX 12 feature level": "مستوى ميزات DirectX 12",
+  "Your GPU reports feature level 12_1. Update Windows and your graphics driver, or use a GPU that supports the recommended feature level 12_2.": "تُبلِغ وحدة معالجة الرسومات عن مستوى الميزات \u206612_1\u2069. حدّث Windows وبرنامج تشغيل الرسومات، أو استخدم وحدة معالجة رسومات تدعم مستوى الميزات الموصى به \u206612_2\u2069.",
   "Graphics quality preset": "إعداد جودة الرسومات المسبق",
   "Graphics settings": "إعدادات الرسومات",
   "Grass detail distance": "مدى عرض تفاصيل العشب",

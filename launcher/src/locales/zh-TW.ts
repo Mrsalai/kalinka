@@ -719,6 +719,8 @@ export default {
   "Graphics": "畫面",
   "Graphics and performance": "圖形與效能",
   "Graphics card": "顯示卡",
+  "DirectX 12 feature level": "DirectX 12 功能層級",
+  "Your GPU reports feature level 12_1. Update Windows and your graphics driver, or use a GPU that supports the recommended feature level 12_2.": "你的 GPU 回報的功能層級為 12_1。請更新 Windows 和顯示卡驅動程式，或改用支援建議功能層級 12_2 的 GPU。",
   "Graphics quality preset": "畫質預設",
   "Graphics settings": "圖形設定",
   "Grass detail distance": "草地細節顯示距離",

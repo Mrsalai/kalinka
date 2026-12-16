@@ -661,6 +661,8 @@ export default {
   "Graphics": "Grafikler",
   "Graphics and performance": "Grafik ve performans",
   "Graphics card": "Ekran kartı",
+  "DirectX 12 feature level": "DirectX 12 özellik düzeyi",
+  "Your GPU reports feature level 12_1. Update Windows and your graphics driver, or use a GPU that supports the recommended feature level 12_2.": "Grafik işlemciniz 12_1 özellik düzeyini bildiriyor. Windows’u ve grafik sürücünüzü güncelleyin veya önerilen 12_2 özellik düzeyini destekleyen bir grafik işlemci kullanın.",
   "Graphics quality preset": "Grafik kalitesi ön ayarı",
   "Graphics settings": "Grafik ayarları",
   "Grass detail distance": "Çim detay mesafesi",

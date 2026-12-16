@@ -726,6 +726,8 @@ export default {
   "Graphics": "Графика",
   "Graphics and performance": "Графика и производительность",
   "Graphics card": "Видеокарта",
+  "DirectX 12 feature level": "Уровень возможностей DirectX 12",
+  "Your GPU reports feature level 12_1. Update Windows and your graphics driver, or use a GPU that supports the recommended feature level 12_2.": "Ваша видеокарта сообщает об уровне возможностей 12_1. Обновите Windows и драйвер видеокарты или используйте видеокарту с поддержкой рекомендуемого уровня 12_2.",
   "Graphics quality preset": "Профиль качества графики",
   "Graphics settings": "Настройки графики",
   "Grass detail distance": "Дальность детализации травы",

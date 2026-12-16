@@ -403,6 +403,8 @@ pub(crate) struct Facts {
     #[cfg(windows)]
     pub(crate) vendor: u32,
     pub(crate) vram_gb: f64,
+    #[cfg(windows)]
+    pub(crate) dx12_feature_level: Option<windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL>,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
     #[cfg(windows)]
     pub(crate) nvidia_driver: Option<(u32, u32)>,
