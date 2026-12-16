@@ -674,6 +674,17 @@ fn choose_budgeted_passes(
     }
 }
 
+/// Incremental VRAM check when retrying only the missing `ping` surface
+/// (`proxy`, `model`, and `resolved` are already allocated and reflected in
+/// `used`).
+fn fits_ping_budget(memory: Option<[u64; 4]>, work: [u32; 2]) -> bool {
+    let Some([budget, used, ..]) = memory else {
+        return false;
+    };
+    let pixels = u64::from(work[0]) * u64::from(work[1]);
+    budget.saturating_sub(used) >= pixels.saturating_mul(4)
+}
+
 fn fits_budget(memory: Option<[u64; 4]>, size: [u32; 2], work: [u32; 2], passes: u32) -> bool {
     // Lower bound for the proxy + model textures (plus one ping-pong texture
     // when stacking > 1 pass) and full-size resolve. NGX can still refuse
@@ -1597,11 +1608,12 @@ fn evaluate(
             return;
         }
         // If a previous pass-creation fallback released `ping`, retry
-        // allocating it on a feature rebuild (e.g. switching to lighter
-        // Preset B) when VRAM budget now permits.
+        // allocating only the missing `ping` texture on a feature rebuild
+        // (e.g. switching to lighter Preset B) when incremental VRAM headroom
+        // permits; proxy, model, and resolved are already allocated.
         if applied_passes > 1
             && s.textures.as_ref().is_some_and(|t| t.ping.is_none())
-            && fits_budget(host.video_memory(), size, work, applied_passes)
+            && fits_ping_budget(host.video_memory(), work)
         {
             let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             if let Ok(tex) = texture(host, work, PROXY_FORMAT, uav, OUTPUT_REST)
@@ -2402,6 +2414,26 @@ mod tests {
             choose_budgeted_passes(Some([multi_pass_bytes, 0, 0, 0]), size, size, 99),
             Some(3)
         );
+    }
+
+    #[test]
+    fn ping_retry_budget_checks_only_incremental_surface() {
+        let size = [1920, 1080];
+        let work = [1440, 810];
+        let existing_bytes =
+            u64::from(size[0]) * u64::from(size[1]) * 4 + u64::from(work[0]) * u64::from(work[1]) * 8;
+        let ping_bytes = u64::from(work[0]) * u64::from(work[1]) * 4;
+
+        assert!(!fits_ping_budget(None, work));
+        // With proxy + model + resolved already counted in `used`, exactly
+        // `ping_bytes` of remaining headroom must allow retrying `ping` even
+        // though the full initial allocation budget would reject it.
+        let exact_incremental = Some([existing_bytes + ping_bytes, existing_bytes, 0, 0]);
+        assert!(fits_ping_budget(exact_incremental, work));
+        assert!(!fits_budget(exact_incremental, size, work, 2));
+
+        let one_byte_short = Some([existing_bytes + ping_bytes - 1, existing_bytes, 0, 0]);
+        assert!(!fits_ping_budget(one_byte_short, work));
     }
 
     #[test]
