@@ -513,7 +513,11 @@ impl Pending {
         }
         let host = || match &self.base {
             _ if self.shaders.iter().any(|shader| left_out_on_amd(&shader.hash)) => {
-                tracing::info!(pipeline = %self.key, "skipping AMD glass prepass (LARP_AMD_GLASS_PREPASS=1 forces compilation)");
+                tracing::info!(
+                    pipeline = %self.key,
+                    shaders = ?self.shaders.iter().map(|shader| shader.hash.as_str()).collect::<Vec<_>>(),
+                    "pipeline left out on this AMD card (LARP_AMD_GLASS_PREPASS, LARP_AMD_LEAVE_OUT)"
+                );
                 None
             }
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
@@ -3122,7 +3126,9 @@ impl GlassPolicy {
 }
 
 pub(crate) fn left_out_on_amd(hash: &str) -> bool {
-    GLASS.skip(hash, larp_shader::emit::host_is_amd(), || std::env::var("LARP_AMD_GLASS_PREPASS"))
+    let amd = larp_shader::emit::host_is_amd();
+    GLASS.skip(hash, amd, || std::env::var("LARP_AMD_GLASS_PREPASS"))
+        || amd && crate::radeon::left_out(hash, GLASS.device.load(Ordering::Relaxed))
 }
 
 /// The most pipeline workers a PC's physical memory lets compile concurrently

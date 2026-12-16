@@ -286,6 +286,11 @@ fn main() -> Result<()> {
         larp_core::logging::flush();
         error.exit()
     });
+    // Before mods, hooks, the host device and any cache key read a switch, and
+    // the same for preparation and play so both use one shader cache.
+    if matches!(cli.command, Command::Run { .. } | Command::PrepareShaders { .. } | Command::Translate { .. }) {
+        larp_gpu::radeon::apply_defaults();
+    }
     match cli.command {
         #[cfg(feature = "replay")]
         Command::ReplayTables { capture, out, iterations, workers } => {

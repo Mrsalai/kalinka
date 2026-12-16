@@ -74,6 +74,12 @@ The preview shows the translated path. Check the runtime log for the actual upsc
 
 The graphics driver must expose Shader Model 6.6 and enhanced barriers through vkd3d-proton. Steam Deck and other integrated GPUs are unverified. For a game on removable storage, use its full path under `/run/media/` and confirm the drive is mounted before launching.
 
+### Radeon RX 9000
+
+On an RX 9000 card under Wine or Proton, VODKA starts with cautious defaults. It skips two mesh shaders linked to GPU device loss and lets discarded pixels exit early in five shaders linked to driver hangs. It also turns off fast lighting math, promoted bindings, async compute, deferred command lists, prepared submissions and the render-phase scheduler changes. These features were measured on NVIDIA under Windows.
+
+The startup log lists the switches after `Radeon: cautious defaults on`. A switch you set yourself is kept, so you can try one feature at a time, for example `LARP_ASYNC_COMPUTE=1`. Set `LARP_RADEON_SAFE=0` to turn the profile off or `LARP_RADEON_SAFE=1` to use it on any Radeon card. The launcher's async compute toggle only turns the feature off, so use the variable to turn it on here. Changing the shader switches translates shaders again, so prepare shaders with the same settings you play with.
+
 ## Paths, options and troubleshooting
 
 - If the window does not open, run `./vodka-launcher` from a terminal in your graphical session. The system loader reports missing libraries before the launcher can show a dialog. For a trusted release, `ldd ./vodka-launcher | grep 'not found'` lists missing dependencies. Check GTK 3, WebKitGTK 4.1 and your display session. For problems opening folders, check `/usr/bin/xdg-open`.

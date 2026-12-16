@@ -1455,8 +1455,8 @@ pub fn drawn_shaders_to_prepare() -> std::collections::HashSet<String> {
 
 pub(crate) use make::set_glass_safe_device;
 
-/// Whether to omit the glass prepass for this program hash (16 hex digits)
-/// under the same AMD driver policy used during live pipeline creation.
+/// Whether to omit this program (16 hex digits: the glass prepass, or one of
+/// `LARP_AMD_LEAVE_OUT`) under the same AMD policy as live pipeline creation.
 pub fn left_out_on_amd(hash: &str) -> bool {
     make::left_out_on_amd(hash)
 }

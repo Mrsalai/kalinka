@@ -2200,7 +2200,7 @@ type SelectedDevice = (ID3D12Device, IDXGIAdapter1, DXGI_ADAPTER_DESC1);
 /// Use the launcher's high-performance ordering. Older DXGI and some
 /// Wine versions only provide EnumAdapters1, in display order. Prefer
 /// dedicated memory there, and keep a usable UMA device as a fallback.
-fn select_device(usage: HostUse) -> Result<SelectedDevice, DeviceFailure> {
+fn hardware_adapters() -> windows::core::Result<Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>> {
     // SAFETY: each interface and descriptor is returned by this factory.
     let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))? };
     let preferred = factory.cast::<IDXGIFactory6>().ok();
@@ -2225,7 +2225,18 @@ fn select_device(usage: HostUse) -> Result<SelectedDevice, DeviceFailure> {
         adapters = enumerate(false);
         adapters.sort_by_key(|(_, desc)| std::cmp::Reverse(desc.DedicatedVideoMemory));
     }
+    Ok(adapters)
+}
 
+/// The vendor and device ids of the adapter [`select_device`] tries first,
+/// without making a device (`crate::radeon` asks before the title's hooks).
+pub(crate) fn preferred_adapter() -> Option<(u32, u32)> {
+    let adapters = hardware_adapters().ok()?;
+    adapters.first().map(|(_, desc)| (desc.VendorId, desc.DeviceId))
+}
+
+fn select_device(usage: HostUse) -> Result<SelectedDevice, DeviceFailure> {
+    let adapters = hardware_adapters()?;
     let mut last_error = None;
     let usable = adapters.into_iter().filter_map(|(adapter, desc)| {
         match checked_device(&adapter, desc.VendorId, usage) {
