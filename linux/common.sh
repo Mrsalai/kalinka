@@ -14,8 +14,9 @@ linux_path() {
     printf '%s\n' "$path"
 }
 
+# Assign to a fixed variable name in the caller without forking a subshell.
 wine_path() {
-    printf 'Z:%s\n' "${1//\//\\}"
+    printf -v "$1" 'Z:%s' "${2//\//\\}"
 }
 
 state_path() {

@@ -57,13 +57,13 @@ else
     game=$(linux_path "$game")
     game_dir=$(dirname -- "$game")
     export LARP_GAME_DIR
-    LARP_GAME_DIR=$(wine_path "$game_dir")
+    wine_path LARP_GAME_DIR "$game_dir"
     if [[ $mode == prepare-shaders || $mode == translate ]]; then
         args=("$mode" "$LARP_GAME_DIR" "$@")
     elif [[ $mode == prepare ]]; then
         # Scan the same directory the Windows launcher uses, including archives
         # alongside the executable, even when passed a parent or the file itself.
-        args=(prepare-shaders "$(wine_path "$game_dir")" --prepare-mode "$prepare_mode")
+        args=(prepare-shaders "$LARP_GAME_DIR" --prepare-mode "$prepare_mode")
     else
         # Only the wrapper controls execution. The second separator belongs to
         # clap and everything beyond it is a literal argument for the title.
@@ -71,7 +71,8 @@ else
             [[ $arg != -- ]] || break
             [[ $arg != --execute && $arg != --execute=* ]] || die 'Do not forward --execute. Omit --dry-run to play.'
         done
-        args=(run "$(wine_path "$game")")
+        wine_path game_exe "$game"
+        args=(run "$game_exe")
         if [[ $mode == play ]]; then args+=(--execute); fi
         args+=("$@")
     fi
@@ -79,9 +80,9 @@ fi
 
 preflight
 export LARP_DATA_DIR LARP_CACHE_DIR LARP_SHADER_REPLACE
-LARP_DATA_DIR=$(wine_path "$data")
-LARP_CACHE_DIR=$(wine_path "$cache")
-LARP_SHADER_REPLACE=$(wine_path "$shaders")
+wine_path LARP_DATA_DIR "$data"
+wine_path LARP_CACHE_DIR "$cache"
+wine_path LARP_SHADER_REPLACE "$shaders"
 # Some Proton builds lose the Windows process's stderr. An explicitly
 # empty override disables the extra log, including under Proton.
 if [[ $runner == proton ]]; then
@@ -124,7 +125,7 @@ for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_DLSS_INT8_DIR LARP_STREAMLINE_DIR L
     else
         extra_paths+=("$path")
     fi
-    mapped=$(wine_path "$path")
+    wine_path mapped "$path"
     export "$key=$mapped"
 done
 export VKD3D_CONFIG=${VKD3D_CONFIG-pipeline_library_app_cache}
@@ -138,7 +139,8 @@ fi
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}d3dcompiler_47=n"
 # Pass a Windows path to avoid GE-Proton routing the CLI via a GUI shim
 # which loses stdout and the process exit status.
-cmd=("$command_path" "$(wine_path "$bin/vodka.exe")" "${args[@]}")
+wine_path core_exe "$bin/vodka.exe"
+cmd=("$command_path" "$core_exe" "${args[@]}")
 if ((print_env)); then
     printf 'Runner=%s\nWINEPREFIX=%s\nLARP_DATA_DIR=%s\nLARP_CACHE_DIR=%s\nLARP_SHADER_REPLACE=%s\n' \
         "$runner" "$WINEPREFIX" "$LARP_DATA_DIR" "$LARP_CACHE_DIR" "$LARP_SHADER_REPLACE"
