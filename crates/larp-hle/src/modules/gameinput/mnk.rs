@@ -2059,7 +2059,7 @@ struct MenuBindings {
 impl MenuBindings {
     fn loadout_active(&self, in_world: bool, radial_wheel: bool, wheel_held: bool, context: StickContext) -> bool {
         let configured = self.select != 0 || self.heal != 0 || self.adrenaline != 0 || self.back != 0;
-        configured && context != StickContext::Radio && (radial_wheel || (in_world && wheel_held))
+        configured && wheel_held && context != StickContext::Radio && (in_world || radial_wheel)
     }
 
     fn replaced_loadout_buttons(&self) -> u32 {
@@ -2328,14 +2328,7 @@ fn eval_pad(
 
     // A direct binding on the auto-sprint key would fill every gap between
     // taps (#874). Keep independent A keys, including the other modifier side.
-    let select = b.menu_bindings.select;
-    let shared_confirm = select != 0 && b.buttons.contains(&(select, A)) && b.buttons.contains(&(select, X));
     let button_held = |vk, bit| {
-        // The title handles some dialogue and item prompts as on-foot input.
-        // Preserve the normal pad bindings there and only filter known menus.
-        if !in_world && shared_confirm && vk == select && bit == X {
-            return false;
-        }
         if bit == A && gameplay_controls.sprint_tap_release {
             return key_sides(vk).into_iter().any(|side| {
                 held(side) && !b.sprint.iter().any(|&key| key_sides(key).contains(&side))
@@ -2611,8 +2604,8 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let actual_seat = if in_world { crate::vehicle::seat() } else { Seat::None };
     let context = crate::native_actions::right_stick_context(|| actual_seat);
     let wheel_key_down = b.buttons.iter().any(|&(vk, bit)| bit == LEFT_SHOULDER && held(vk));
-    // The keyboard can reach the game before the HUD has reported the wheel
-    // visible. Keep the chord active across that transition.
+    // The HUD can appear after the chord starts and linger after release.
+    // Only the held keyboard wheel button enables the wheel shortcuts.
     let menu_bindings = &b.menu_bindings;
     let loadout = menu_bindings.loadout_active(in_world, radial_wheel, wheel_key_down, context);
     let aiming = b.axes[0].iter().copied().any(&held);
@@ -4376,9 +4369,10 @@ mod tests {
         assert_eq!(caps.foot_label(7), Some(5)); // Show R (B's key) for Zombix.
         assert_eq!(caps.foot_label(5), Some(10)); // Show Ctrl (LS's key) for Back.
         let mut menu_input = MenuInput::default();
-        let mut sample = |pressed: &[u8], loadout, radial, ui| {
+        let mut sample = |pressed: &[u8], radial, ui, context| {
             let keys: Vec<_> = pressed.iter().copied().map(ks).collect();
             let held = |vk| key_held(&keys, vk);
+            let loadout = b.menu_bindings.loadout_active(ui == UiMode::None, radial, held(9), context);
             let menu_buttons = menu_input.sample(&b.menu_bindings, loadout, ui != UiMode::None, held);
             let menu_replaced_buttons = if loadout { b.menu_bindings.replaced_loadout_buttons() } else { 0 };
             let gameplay_held = |vk| {
@@ -4391,18 +4385,20 @@ mod tests {
         };
         // Scripted prompts like fridge interactions also read this on-foot path.
         for (key, button) in [(0x20, A | X), (0xa0, A), (b'R', B), (0xa2, LEFT_STICK)] {
-            assert_eq!(sample(&[key], false, false, UiMode::None), button);
+            assert_eq!(sample(&[key], false, UiMode::None, StickContext::Idle), button);
         }
         for (key, button) in [(0x20, A), (b'R', X), (b'F', Y), (0xa2, B)] {
-            assert_eq!(sample(&[9, key], true, true, UiMode::None), LEFT_SHOULDER | button);
+            assert_eq!(sample(&[9, key], true, UiMode::None, StickContext::Idle), LEFT_SHOULDER | button);
             if key != b'F' {
-                assert_eq!(sample(&[key], false, false, UiMode::None), 0);
+                assert_eq!(sample(&[key], true, UiMode::None, StickContext::Idle), 0);
             }
-            assert_eq!(sample(&[], false, false, UiMode::None), 0);
+            assert_eq!(sample(&[], true, UiMode::None, StickContext::Idle), 0);
         }
-        assert_eq!(sample(b"R", false, true, UiMode::None), B); // Radio wheel.
-        assert_eq!(sample(&[0x20], false, false, UiMode::Menu), A);
-        assert_eq!(sample(&[0xa2], false, false, UiMode::Map), B);
+        // A lingering HUD never captures a new reload/melee key press.
+        assert_eq!(sample(b"R", true, UiMode::None, StickContext::Idle), B);
+        assert_eq!(sample(&[9, b'R'], true, UiMode::None, StickContext::Radio), LEFT_SHOULDER | B);
+        assert_eq!(sample(&[0x20], false, UiMode::Menu, StickContext::Idle), A | X);
+        assert_eq!(sample(&[0xa2], false, UiMode::Map, StickContext::Idle), B);
     }
 
     #[test]
@@ -4453,6 +4449,7 @@ mod tests {
         assert!(bindings.loadout_active(true, false, true, StickContext::Idle));
         assert!(bindings.loadout_active(false, true, true, StickContext::Idle));
         assert!(!bindings.loadout_active(false, false, true, StickContext::Idle));
+        assert!(!bindings.loadout_active(true, true, false, StickContext::Idle));
         assert!(!bindings.loadout_active(true, true, true, StickContext::Radio));
         assert_eq!(bindings.replaced_loadout_buttons(), X | Y);
         let mut menu = MenuInput::default();
