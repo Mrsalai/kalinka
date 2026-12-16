@@ -1579,6 +1579,7 @@ export default {
   "{0} GB RAM: 16 GB or more is needed; keep the pagefile System Managed and close other apps.": "ОЗУ: {0} ГБ. Требуется не менее 16 ГБ. Доверьте размер файла подкачки Windows и закройте другие приложения.",
   "{0} GB free on the shader cache drive.": "Свободно на диске с кэшем шейдеров: {0} ГБ.",
   "Driver shader caches outside VODKA's cache folder: {0} GB on the system drive (D3DSCache, NVIDIA DXCache).": "Кэши шейдеров драйвера вне папки кэша VODKA: {0} ГБ на системном диске (D3DSCache, NVIDIA DXCache).",
+  "Drive {0}: has {1} GB free; you can pick a folder there as the Shader Cache Directory.": "На диске {0}: свободно {1} ГБ; можно выбрать там папку как Папка кэша шейдеров.",
   "{0} GiB": "{0} ГиБ",
   "{0} KiB": "{0} КиБ",
   "{0} MiB": "{0} МиБ",

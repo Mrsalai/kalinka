@@ -1566,6 +1566,7 @@ export default {
   "{0} GB RAM: 16 GB or more is needed; keep the pagefile System Managed and close other apps.": "{0} Go de RAM : 16 Go ou plus sont nécessaires ; laissez le fichier de pagination géré par le système et fermez les autres applications.",
   "{0} GB free on the shader cache drive.": "{0} Go libres sur le lecteur du cache de shaders.",
   "Driver shader caches outside VODKA's cache folder: {0} GB on the system drive (D3DSCache, NVIDIA DXCache).": "Caches de shaders du pilote hors du dossier de cache de VODKA : {0} Go sur le disque système (D3DSCache, NVIDIA DXCache).",
+  "Drive {0}: has {1} GB free; you can pick a folder there as the Shader Cache Directory.": "Le lecteur {0}: a {1} Go libres ; vous pouvez y choisir un dossier comme Dossier du cache de shaders.",
   "{0} GiB": "{0} Gio",
   "{0} KiB": "{0} Kio",
   "{0} MiB": "{0} Mio",

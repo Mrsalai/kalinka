@@ -1540,6 +1540,7 @@ export default {
   "{0} GB RAM: 16 GB or more is needed; keep the pagefile System Managed and close other apps.": "RAM {0} GB: 16 GB 이상이 필요합니다. 페이징 파일을 시스템 관리로 유지하고 다른 앱을 종료하세요.",
   "{0} GB free on the shader cache drive.": "셰이더 캐시 드라이브 여유 공간 {0} GB.",
   "Driver shader caches outside VODKA's cache folder: {0} GB on the system drive (D3DSCache, NVIDIA DXCache).": "VODKA 캐시 폴더 밖의 드라이버 셰이더 캐시: 시스템 드라이브에 {0}GB (D3DSCache, NVIDIA DXCache).",
+  "Drive {0}: has {1} GB free; you can pick a folder there as the Shader Cache Directory.": "{0}: 드라이브에 {1}GB의 여유 공간이 있습니다. 그곳의 폴더를 셰이더 캐시 폴더로 선택할 수 있습니다.",
   "{0} GiB": "{0} GiB",
   "{0} KiB": "{0} KiB",
   "{0} MiB": "{0} MiB",

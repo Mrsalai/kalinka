@@ -1524,6 +1524,7 @@ export default {
   "{0} GB RAM: 16 GB or more is needed; keep the pagefile System Managed and close other apps.": "内存 {0} GB：需要至少 16 GB。请让系统管理页面文件，并关闭其他应用。",
   "{0} GB free on the shader cache drive.": "着色器缓存所在的磁盘剩余 {0} GB。",
   "Driver shader caches outside VODKA's cache folder: {0} GB on the system drive (D3DSCache, NVIDIA DXCache).": "VODKA 缓存文件夹之外的驱动着色器缓存：系统盘上 {0} GB（D3DSCache、NVIDIA DXCache）。",
+  "Drive {0}: has {1} GB free; you can pick a folder there as the Shader Cache Directory.": "驱动器 {0}: 有 {1} GB 可用空间；可以在其中选择一个文件夹作为着色器缓存目录。",
   "{0} GiB": "{0} GiB",
   "{0} KiB": "{0} KiB",
   "{0} MiB": "{0} MiB",

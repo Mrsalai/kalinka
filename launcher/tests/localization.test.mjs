@@ -1030,6 +1030,9 @@ test('System: the Memory and disk note translates every sentence, driver shader 
       const text = backendText(note)
       assert.ok(!text.includes('Driver shader caches') && !text.includes('free on the shader cache drive'), `${code}: ${text}`)
       assert.ok(text.includes('17') && text.includes('120') && text.includes('32'), `${code}: ${text}`)
+      const short = backendText("Driver shader caches outside VODKA's cache folder: 17 GB on the system drive (D3DSCache, NVIDIA DXCache). Only 6 GB free on the shader cache drive: keep at least 20 GB free. Drive E: has 300 GB free; you can pick a folder there as the Shader Cache Directory.")
+      assert.ok(!/free on the shader cache drive|Shader Cache Directory\.|you can pick/.test(short), `${code}: ${short}`)
+      assert.ok(short.includes('E') && short.includes('300') && short.includes('6'), `${code}: ${short}`)
     }
   } finally {
     await setLanguage('en', null)
