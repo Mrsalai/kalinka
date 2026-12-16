@@ -60,6 +60,7 @@ use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+mod compact;
 /// `LARP_HEAP_DIRECT`: write announcements in place on supported hosts.
 mod direct;
 
@@ -402,6 +403,10 @@ trait SmallEntry: Copy {
     fn at(&self) -> u64;
     fn len(&self) -> u32;
     fn order_key(&self) -> u64;
+
+    fn sort_by_address(writes: &mut [Self]) {
+        writes.sort_unstable_by_key(|w| (w.at(), w.order_key()));
+    }
 }
 
 /// A snapshotted small fed-heap write buffered in `Feed::scratch`.
@@ -442,6 +447,10 @@ struct ShardedSmallWrite {
 }
 
 impl SmallEntry for ShardedSmallWrite {
+    fn sort_by_address(writes: &mut [Self]) {
+        compact::sort(writes);
+    }
+
     #[inline]
     fn at(&self) -> u64 {
         self.at
@@ -498,7 +507,7 @@ fn coalesce_spans_into<W: SmallEntry>(
     if writes.is_empty() {
         return;
     }
-    writes.sort_unstable_by_key(|w| (w.at(), w.order_key()));
+    W::sort_by_address(writes);
     let mut bridged_gap_total: u64 = 0;
     let large_gap_budget = (max_total_gap * 3) / 4;
     for (idx, &w) in writes.iter().enumerate() {
@@ -1428,7 +1437,7 @@ fn partition_overlapping_small_writes(
         std::mem::swap(writes, overlap_out);
         return;
     }
-    writes.sort_unstable_by_key(|w| (w.at, w.seq));
+    ShardedSmallWrite::sort_by_address(writes);
     spans.sort_unstable_by_key(|s| s.0);
     let mut queued = spans.iter().peekable();
     let mut covered_to = 0;
