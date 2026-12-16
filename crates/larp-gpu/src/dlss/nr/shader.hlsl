@@ -172,7 +172,10 @@ void resolve_pass(uint2 tid) {
             result *= most / now;
         }
     }
-    result = lerp(before, result, saturate(g_mix));
+    float mix_k = saturate(g_mix);
+    if (mix_k < 1.0) {
+        result = lerp(before, result, mix_k);
+    }
     // Colour outside BT.709, which the proxy cannot hold, is kept as it was.
     result += min(original, 0.0);
     g_dst[tid] = float4(encode(finite_or_zero(result)), source.a);
