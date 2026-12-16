@@ -74,7 +74,7 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
 /// that cannot be read, whatever part of them `read` wrote before it failed,
 /// are not used: the furthest placement is then the format's furthest.
 fn packed_len_read(d0: u32, d1: u32, read: impl FnOnce(&mut [u8]) -> bool) -> u64 {
-    let len = (u64::from(d0 & 0x1FFFF) * 16) as usize;
+    let len = record_bytes(d0);
     with_records_scratch(len, |records| {
         let read = len != 0 && read(records);
         packed_indices_len(d0, d1, if read { records } else { &[] })
@@ -131,23 +131,61 @@ fn read_records_with(
     in_place(src, dst.as_mut_ptr(), dst.len()) || kernel(src, dst)
 }
 
+fn record_bytes(header: u32) -> usize {
+    (header & 0x1FFFF) as usize * 16
+}
+
+/// Index of the first vertex in a 16-byte packed block record.
+fn block_base(record: &[u8]) -> u32 {
+    let x = u32::from_le_bytes(record[..4].try_into().unwrap());
+    let y = u32::from_le_bytes(record[4..8].try_into().unwrap());
+    ((x << 2) & 0x1_0000) | (y & 0xFFFF)
+}
+
 /// [`packed_indices`]'s arithmetic, for header dwords `d0`, `d1` and the
 /// block records read (none: there are none or they could not be read,
 /// and the furthest placement is the format's furthest).
 fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
-    let blocks = u64::from(d0 & 0x1FFFF);
-    let triangles = 12 + 16 * blocks;
-    let indices = triangles + 4 * u64::from(d1);
-    let mut furthest = 0u64;
-    for r in records.chunks_exact(16) {
-        let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
-        let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-        furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
+    let indices = 12 + record_bytes(d0) as u64 + 4 * u64::from(d1);
+    let furthest = records.chunks_exact(16).map(block_base).max().unwrap_or(0x1FFFF);
+    indices + 2 * u64::from(furthest) + 256 + 4
+}
+
+/// The size estimate allows all 128 corners in the last block. For a shorter
+/// upload, verify the actual references once before trusting it for refits.
+pub(crate) fn packed_piece_fits(system: usize, len: usize) -> bool {
+    if len < 12 {
+        return false;
     }
-    if records.is_empty() {
-        furthest = 0x1FFFF;
+    let Some([head, words]) = read::<[u32; 2]>(system as u64) else { return false };
+    let records = record_bytes(head);
+    let first = 12 + records;
+    let bytes = 4 * words as usize;
+    let Some(stream) = len.checked_sub(first + bytes) else { return false };
+    if records == 0 || words == 0 {
+        return false;
     }
-    indices + 2 * furthest + 256 + 4
+    // A triangle addresses 11 bits of block records. Use the remaining
+    // scratch for batches of triangle words, regardless of the upload size.
+    let records = records.min(16 * (1 << 11));
+    let batch = bytes.min(RECORDS_SCRATCH_KEEP - records);
+    with_records_scratch(records + batch, |data| {
+        let (records, triangles) = data.split_at_mut(records);
+        if !read_records((system + 12) as *const u8, records) {
+            return false;
+        }
+        let blocks = records.as_chunks::<16>().0;
+        let fits = |word: &[u8; 4]| {
+            let t = u32::from_le_bytes(*word);
+            let Some(block) = blocks.get((t >> 21) as usize) else { return false };
+            let corner = (t & 127).max((t >> 7) & 127).max((t >> 14) & 127);
+            stream / 2 > (block_base(block) + corner) as usize
+        };
+        (0..bytes).step_by(batch).all(|offset| {
+            let chunk = &mut triangles[..batch.min(bytes - offset)];
+            read_records((system + first + offset) as *const u8, chunk) && chunk.as_chunks::<4>().0.iter().all(fits)
+        })
+    })
 }
 
 /// The address a view of a ray-tracing structure names, for a shader that takes it as
@@ -424,6 +462,36 @@ mod tests {
         r[0..4].copy_from_slice(&x.to_le_bytes());
         r[4..8].copy_from_slice(&y.to_le_bytes());
         r
+    }
+
+    #[test]
+    fn packed_refit_requires_every_referenced_index_in_the_upload() {
+        let mut data = [0u8; 52]; // One block, two triangles, eight indices.
+        data[0] = 1;
+        data[4] = 2;
+        data[12..28].copy_from_slice(&record(0, 2));
+        let fits = |data: &[u8]| super::packed_piece_fits(data.as_ptr() as usize, data.len());
+        for shift in [0, 7, 14] {
+            data[32..36].copy_from_slice(&(5u32 << shift).to_le_bytes());
+            assert!(fits(&data));
+            assert!((0..52).all(|n| !fits(&data[..n])));
+        }
+        data[32..36].copy_from_slice(&(1u32 << 21).to_le_bytes());
+        assert!(!fits(&data)); // Missing block.
+    }
+
+    #[test]
+    fn packed_refit_checks_large_buffers_through_the_last_triangle() {
+        let words = RECORDS_SCRATCH_KEEP / 4 + 1;
+        let end = 12 + 2 * 16 + 4 * words;
+        let mut data = vec![0u8; end + 2 * (65536 + 128)];
+        data[0] = 2;
+        data[4..8].copy_from_slice(&(words as u32).to_le_bytes());
+        data[28..44].copy_from_slice(&record(1 << 14, 0));
+        data[end - 4..end].copy_from_slice(&((1u32 << 21) | 127).to_le_bytes());
+        let addr = data.as_ptr() as usize;
+        assert!(super::packed_piece_fits(addr, data.len()));
+        assert!(!super::packed_piece_fits(addr, data.len() - 1));
     }
 
     /// Within the old 4096-record window the length is what it was.

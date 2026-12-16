@@ -20,8 +20,8 @@
 //!   host structure's (a pass of ours; an instance naming no host structure gets mask 0 and no
 //!   structure, and is counted). An update needs the structure it updates; without one it is
 //!   a full build, counted. Most builds use the title's scratch ([`title_scratch`]).
-//!   NVIDIA under Wine rebuilds indexed bottom levels with the layer's scratch
-//!   ([`RtHost::mesh_request`]);
+//!   NVIDIA under Wine reserves full build space and layer scratch for indexed updates
+//!   ([`RtHost::indexed_update`]);
 //! - **rehydrate**: a full build from the call's geometry descriptions (the build does not
 //!   read the dehydrated bytes; diagnostics builds count their leaves' opaque bits), with
 //!   scratch of the layer's own (the title gives a rehydrate none);
@@ -881,6 +881,8 @@ struct Structure {
     /// Stable signature of the geometry/instance layout used when this structure was built,
     /// checked before permitting an in-place `PERFORM_UPDATE` (larp #5464).
     geom_sig: u64,
+    /// Only verified index inputs can be refit on NVIDIA under Wine. Copies have no history.
+    indices: Option<Vec<IndexSource>>,
     /// A top level: the bottom levels alive when it was built (what its instances may name).
     holds: Option<Arc<Holds>>,
     /// A bottom level's copy of its positions, a top level's instance
@@ -1052,30 +1054,19 @@ impl RtHost {
         self.wine && self.nvidia && updatable
     }
 
-    /// Decide before placement so both the result and scratch use full build sizes.
-    /// A matching layout cannot prove that GPU-produced indices stayed the same
-    /// (VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03768). The title may
-    /// have reserved only update scratch, so use the layer's scratch for a rebuild.
-    fn mesh_request(
-        self,
-        top: bool,
-        flags: u32,
-        geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
-    ) -> (u32, bool) {
-        let rebuild = self.wine
-            && self.nvidia
-            && !top
-            && flags & PERFORM_UPDATE != 0
+    fn track_indices(self, flags: u32) -> bool {
+        self.wine && self.nvidia && flags & ALLOW_UPDATE != 0
+    }
+
+    /// Reserve full build space and layer scratch until recording can prove
+    /// that all indices match (VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03768).
+    fn indexed_update(self, top: bool, flags: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> bool {
+        self.wine && self.nvidia && !top && flags & PERFORM_UPDATE != 0
             && geometries.iter().any(|g| {
                 g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES
                     // SAFETY: the geometry type selects the triangle variant.
                     && unsafe { g.Anonymous.Triangles.IndexFormat != DXGI_FORMAT_UNKNOWN }
-            });
-        if rebuild {
-            (flags & !PERFORM_UPDATE, true)
-        } else {
-            (flags, false)
-        }
+            })
     }
 
     fn order_position_copies(self, copied: bool) -> bool {
@@ -1235,6 +1226,12 @@ impl<T> Versions<T> {
     /// A foreign recording can be cancelled even after we upload the table.
     fn for_list(&self, list: u64) -> Option<&Arc<Generation<T>>> {
         self.pending.iter().rev().find(|g| g.list == list).or(self.submitted.as_ref())
+    }
+
+    /// A foreign pending writer can be cancelled or submitted out of order.
+    fn ordered_for_refit(&self, list: u64) -> bool {
+        self.pending.iter().all(|g| g.list == list)
+            && self.for_list(list).map(|g| g.build) == self.latest().map(|g| g.build)
     }
 
     fn readers(&self) -> impl Iterator<Item = &Arc<Generation<T>>> {
@@ -3259,12 +3256,28 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     crate::host::read_into(at as *const u8, bytes).then_some(v)
 }
 
+/// Geometry counts and formats are already checked by geom_signature.
+/// Packed indices also depend on the decoder's byte limit and winding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IndexSource {
+    address: u64,
+    generation: u64,
+    packed: Option<(u32, bool)>,
+}
+
+fn same_indices(previous: Option<&[IndexSource]>, current: &[IndexSource]) -> bool {
+    !current.is_empty() && previous == Some(current)
+}
+
 /// One structure of a call, as the host builds it.
 struct Job {
     dest: u64,
     top: bool,
     flags: u32,
     count: u32,
+    /// One source per indexed section, absent if any is untracked.
+    indices: Option<Vec<IndexSource>>,
+    indexed_update: bool,
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap, ib bytes).
@@ -3291,7 +3304,7 @@ struct Job {
     /// retain the exact range checked by [`placed`] until recording.
     placement: Placement,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
-    /// ([`title_scratch`]). Rehydrations and promoted indexed updates use `None`
+    /// ([`title_scratch`]). Rehydrations and guarded indexed updates use `None`
     /// to allocate disjoint ranges of the layer's scratch for this list.
     scratch: Option<(u64, u64)>,
     /// Where the title asks for the structure's compacted size (its post-build
@@ -3312,7 +3325,7 @@ struct Job {
 /// Each structure is built at its destination, in the block of the title's structure memory
 /// it lies in, when its host size fits the range the title gave it ([`placed`], decided here,
 /// where no lock of the layer is held: the arena's entries take a lock of the title's), with
-/// title scratch ([`title_scratch`]) or layer scratch ([`RtHost::mesh_request`]).
+/// title scratch ([`title_scratch`]) or layer scratch ([`RtHost::indexed_update`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let count = u64::from(count.min(4096));
     if off() {
@@ -3332,11 +3345,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8) {
+        if let Some(mut job) = job(dest, d + 8, ready.rt_host) {
             job.posts = posts;
-            let (flags, private_scratch) =
-                ready.rt_host.mesh_request(job.top, job.flags, &job.geometries);
-            job.flags = flags;
+            job.indexed_update = ready.rt_host.indexed_update(job.top, job.flags, &job.geometries);
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
@@ -3346,7 +3357,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // In particular a Radeon compaction-flag mismatch promotes the
             // refit to a full build. Place an oversized BLAS in a slab now,
             // while it is safe to consult the title's allocation table.
-            let standing = if job.flags & PERFORM_UPDATE != 0 {
+            let standing = if !job.indexed_update && job.flags & PERFORM_UPDATE != 0 {
                 let m = map_read();
                 m.as_ref().and_then(|m| m.get(&dest)).and_then(|s| {
                     let flags = resolved_build_flags(job.flags, Some(s.update_source()), job.top, job.geom_sig, amd);
@@ -3361,7 +3372,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let scratch_need = job.scratch_size(standing.is_some());
-            if !private_scratch {
+            if !job.indexed_update {
                 let Some(scratch) = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need) else {
                     continue;
                 };
@@ -3376,6 +3387,16 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 }
 
 impl Job {
+    fn can_refit(&self, source: &Structure) -> bool {
+        let in_place = match self.placement {
+            Placement::Block { .. } => source.gpu == self.dest,
+            Placement::Slab => source.lease.is_some(),
+        };
+        let Some(indices) = self.indices.as_deref() else { return false };
+        in_place && same_indices(source.indices.as_deref(), indices)
+            && crate::pieces::indices_current(indices.iter().map(|i| (i.address, i.generation)))
+    }
+
     fn scratch_size(&self, updating: bool) -> u64 {
         if updating { self.info.UpdateScratchDataSizeInBytes } else { self.info.ScratchDataSizeInBytes }
     }
@@ -3535,7 +3556,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
-        if let Some(mut job) = job(dest, d + 8) {
+        if let Some(mut job) = job(dest, d + 8, ready.rt_host) {
             job.flags &= !PERFORM_UPDATE;
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
@@ -3695,6 +3716,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 updatable,
                 build_flags,
                 geom_sig,
+                indices: None,
                 holds,
                 range: range.clone(),
                 ranges: from.ranges.clone(),
@@ -3783,7 +3805,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
 
 /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
 /// structure at `dest`; `None` (the structure loses any host structure it had) when refused.
-fn job(dest: u64, inputs: u64) -> Option<Job> {
+fn job(dest: u64, inputs: u64, host: RtHost) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
         discard(dest);
@@ -3799,6 +3821,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         flags,
         count,
         geometries: Vec::new(),
+        indices: None,
+        indexed_update: false,
         decodes: Vec::new(),
         positions: Vec::new(),
         transforms: Vec::new(),
@@ -3843,9 +3867,11 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         COPIES.with(|c| c.borrow_mut().push((copy, at, len)));
         return Some(job);
     }
+    job.indices = host.track_indices(flags)
+        .then(|| Vec::with_capacity(count.min(MOST_GEOMETRIES) as usize));
     let mut copies = Vec::new();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        match geometry(at + i * 56, &mut copies) {
+        match geometry(at + i * 56, &mut copies, &mut job.indices) {
             Ok((g, decode, positions, transform, seen)) => {
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
@@ -4392,6 +4418,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
 fn geometry(
     g: u64,
     copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
+    sources: &mut Option<Vec<IndexSource>>,
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
@@ -4453,15 +4480,16 @@ fn geometry(
     } else {
         0
     };
-    let (index_gpu, decode) = match index_format {
-        0 => (0, None),
+    let (index_gpu, decode, index_bytes) = match index_format {
+        0 => (0, None, 0),
         57 | 42 => {
             let size = if index_format == 57 { 2 } else { 4 };
-            let gpu = copy_of(ib, u64::from(indices) * size)?;
+            let len = u64::from(indices) * size;
+            let gpu = copy_of(ib, len)?;
             if gpu % size != 0 {
                 return Err(Refusal::Alignment);
             }
-            (gpu, None)
+            (gpu, None, len)
         }
         // 53 ([`describe`] takes no other)
         _ => {
@@ -4478,9 +4506,17 @@ fn geometry(
                 return Err(Refusal::Alignment);
             }
             // (the decoded buffer's address is set when it is made)
-            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap, ib_bytes)))
+            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap, ib_bytes)), len)
         }
     };
+    // geom_signature already checks which sections have indices.
+    if index_format != 0 && let Some(list) = sources {
+        let packed = decode.map(|(_, _, swap, bytes)| (bytes, swap));
+        match crate::pieces::index_generation(ib, index_bytes, packed.is_some()) {
+            Some(generation) => list.push(IndexSource { address: ib, generation, packed }),
+            None => *sources = None,
+        }
+    }
     // SAFETY: triangle descriptions (`describe` makes only those).
     unsafe {
         let t = &mut desc.Anonymous.Triangles;
@@ -4969,7 +5005,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // around the builds (several builds may share one block resource).
     let mut build_resources: Vec<ID3D12Resource> = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
-    // offset in it, for a rehydrate or an indexed rebuild).
+    // offset in it, for a rehydrate or a guarded indexed update).
     let mut build_memory = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
@@ -4990,12 +5026,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let mut accepted: Vec<AcceptedBuild<'_>> = Vec::with_capacity(jobs.len());
         let mut dests = DestBatch::default();
         // Every job's standing generation, under one MAP read lock.
-        let snapshot: Vec<Option<Arc<Generation>>> = {
+        let list = l.id();
+        let prior = |map: &Option<Structures>, job: &Job| {
+            let versions = map.as_ref().and_then(|m| m.get(&job.dest));
+            let ordered = job.indexed_update && versions.is_some_and(|v| v.ordered_for_refit(list));
+            (versions.and_then(|v| v.latest().cloned()), ordered)
+        };
+        let snapshot: Vec<_> = {
             let guard = map_read();
-            jobs.iter().map(|j| guard.as_ref().and_then(|m| m.get(&j.dest)).and_then(|v| v.latest().cloned())).collect()
+            jobs.iter().map(|j| prior(&guard, j)).collect()
         };
         let mut published_into = PublishedInto {
-            list: l.id(),
+            list,
             writes: &mut writes,
             scratch_len: &mut scratch_len,
             build_memory: &mut build_memory,
@@ -5011,15 +5053,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // Re-resolve after placement. Do not hold the map across host calls.
             // A destination already in this batch is read again once the
             // builds before it are published.
-            let previous = if dests.repeat(job.dest) {
+            let (previous, ordered) = if dests.repeat(job.dest) {
                 publish_builds(&mut accepted, &mut published_into, &mut access);
-                current(job.dest)
+                prior(&map_read(), job)
             } else {
                 snapshot[k].clone()
             };
             let (source, was_compactable, old_lease) = previous.as_ref()
                 .map_or((None, false, None), |s| (Some(s.update_source()), s.compactable, s.lease.clone()));
             let geom_sig = job.geom_sig;
+            if job.indexed_update && !(ordered && previous.as_ref().is_some_and(|s| job.can_refit(s))) {
+                job.flags &= !PERFORM_UPDATE;
+            }
             let flags = resolved_build_flags(job.flags, source, job.top, geom_sig, amd);
             let updating = flags & PERFORM_UPDATE != 0;
             if job.flags & PERFORM_UPDATE != 0 && !updating {
@@ -5154,6 +5199,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     updatable,
                     build_flags: flags & !PERFORM_UPDATE,
                     geom_sig,
+                    indices: job.indices.take(),
                     holds,
                     range,
                     ranges,
@@ -5225,7 +5271,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if descs.is_empty() {
         return finish_preparation();
     }
-    // Layer scratch for rehydration and promoted indexed updates.
+    // Layer scratch for rehydration and guarded indexed updates.
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
     let scratch = if scratch_len == 0 {
         None
@@ -5489,38 +5535,66 @@ mod indexed_update_tests {
     }
 
     #[test]
-    fn indexed_update_rebuilds_before_placement_and_uses_private_scratch() {
+    fn only_indexed_blas_updates_on_nvidia_wine_need_private_scratch() {
         let host = RtHost { wine: true, nvidia: true };
-        let build = ALLOW_UPDATE | ALLOW_COMPACTION;
-        let request = build | PERFORM_UPDATE;
-        // The layout can stay the same even when the GPU produces different indices.
-        let meshes = [section(2, 4, DXGI_FORMAT_R16_UINT), section(3, 5, DXGI_FORMAT_R16_UINT)];
-        let (flags, private) = host.mesh_request(false, request, &meshes);
-        assert_eq!(flags, build);
-        assert!(private);
-        let sig = geom_signature(false, 2, &meshes);
-        let source = Some((false, true, build, sig));
-        assert_eq!(resolved_build_flags(flags, source, false, sig, false), build);
-        assert_eq!(build_write_size(flags, 4096, Some(2048), 2048), None);
-        assert_eq!(build_write_size(flags, 4096, Some(2048), 4096), Some(4096));
-        let mixed = [section(1, 3, DXGI_FORMAT_UNKNOWN), section(1, 3, DXGI_FORMAT_R32_UINT)];
-        assert_eq!(host.mesh_request(false, request, &mixed), (build, true));
+        let request = ALLOW_UPDATE | PERFORM_UPDATE;
+        let plain = section(1, 3, DXGI_FORMAT_UNKNOWN);
+        let indexed = [section(2, 4, DXGI_FORMAT_R16_UINT)];
+        let mixed = [plain, section(1, 3, DXGI_FORMAT_R32_UINT)];
+        assert!(host.track_indices(ALLOW_UPDATE));
+        assert!(!host.track_indices(0));
+        assert!(host.indexed_update(false, request, &indexed));
+        assert!(host.indexed_update(false, request, &mixed));
+        assert!(!host.indexed_update(false, request, &[plain]));
+        assert!(!host.indexed_update(true, request, &[]));
+        assert!(!host.indexed_update(false, ALLOW_UPDATE, &indexed));
+        for (wine, nvidia) in [(true, false), (false, true), (false, false)] {
+            let other = RtHost { wine, nvidia };
+            assert!(!other.track_indices(request));
+            assert!(!other.indexed_update(false, request, &indexed));
+        }
     }
 
     #[test]
-    fn other_builds_and_hosts_keep_their_flags_and_title_scratch() {
-        let host = RtHost { wine: true, nvidia: true };
-        let request = ALLOW_UPDATE | PERFORM_UPDATE;
-        let indexed = [section(1, 3, DXGI_FORMAT_R16_UINT)];
-        let plain = [section(1, 3, DXGI_FORMAT_UNKNOWN)];
-        assert_eq!(host.mesh_request(false, request, &plain), (request, false));
-        assert_eq!(host.mesh_request(false, request, &[]), (request, false));
-        assert_eq!(host.mesh_request(true, request, &[]), (request, false));
-        assert_eq!(host.mesh_request(false, ALLOW_UPDATE, &indexed), (ALLOW_UPDATE, false));
-        for (wine, nvidia) in [(true, false), (false, true), (false, false)] {
-            let other = RtHost { wine, nvidia };
-            assert_eq!(other.mesh_request(false, request, &indexed), (request, false));
+    fn index_tracking_preserves_prior_sources_across_plain_sections() {
+        let a = IndexSource { address: 256, generation: 1, packed: None };
+        let mut sources = Some(vec![a]);
+        let mut desc = [0u32; 14];
+        desc[5] = DXGI_FORMAT_R32G32B32_FLOAT.0 as u32;
+        assert!(geometry(desc.as_ptr() as u64, &mut Vec::new(), &mut sources).is_ok());
+        assert!(same_indices(sources.as_deref(), &[a]));
+    }
+
+    #[test]
+    fn index_refit_requires_the_same_upload_and_decoder_for_every_section() {
+        let a = IndexSource { address: 256, generation: 1, packed: Some((48, false)) };
+        let b = IndexSource { address: 512, ..a };
+        let old = [a, b];
+        assert!(same_indices(Some(&old), &old));
+        assert!(!same_indices(None, &old));
+        assert!(!same_indices(Some(&[]), &[]));
+        for changed in [
+            a,
+            IndexSource { generation: 2, ..b },
+            IndexSource { packed: Some((48, true)), ..b },
+            IndexSource { packed: Some((50, false)), ..b },
+            IndexSource { packed: None, ..b },
+        ] {
+            assert!(!same_indices(Some(&old), &[a, changed]));
         }
+    }
+
+    #[test]
+    fn index_refit_cannot_depend_on_a_foreign_pending_writer() {
+        let mut v = Versions::<u32>::new();
+        let a = v.record_on(1, false, 5);
+        assert!(v.ordered_for_refit(5));
+        assert!(!v.ordered_for_refit(6));
+        let b = v.record_on(2, false, 6);
+        v.submit(&b, false).unwrap();
+        assert!(!v.ordered_for_refit(7));
+        v.take_pending(&a);
+        assert!(v.ordered_for_refit(7));
     }
 }
 
@@ -8075,6 +8149,7 @@ mod cpu_overhaul_tests {
             updatable: false,
             build_flags: 0,
             geom_sig: 0,
+            indices: None,
             holds: None,
             range: None,
             ranges: None,
