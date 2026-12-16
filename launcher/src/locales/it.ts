@@ -1,4 +1,6 @@
 export default {
+  "Full requests reflections at the internal render resolution on Medium or High GI. This can increase GPU time and memory use. Auto follows the game.": "Con illuminazione globale media o alta, «Completo» richiede riflessi alla risoluzione di rendering interna. Può aumentare il tempo di elaborazione della GPU e il consumo di memoria video. «Auto» segue le impostazioni del gioco.",
+  "Reflection resolution (experimental)": "Risoluzione dei riflessi (sperimentale)",
   "Approx. VRAM fit": "Uso stimato della VRAM",
   "{0} / {1} GB usable": "{0} / {1} GB utilizzabili",
   "Heavy VRAM": "Uso elevato di VRAM",

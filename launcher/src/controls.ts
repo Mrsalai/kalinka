@@ -506,7 +506,7 @@ export const postfxFields: string[] = [
 ]
 
 /** World detail & population: lower to cut CPU load in the city (applied live). */
-export const worldFields: string[] = ['texture_detail', 'draw_scale', 'crowd_density', 'traffic_density']
+export const worldFields: string[] = ['reflection_resolution', 'texture_detail', 'draw_scale', 'crowd_density', 'traffic_density']
 
 /** Dedicated Upscaling & Frame Gen tab fields. */
 export const upscalingTabFields: string[] = [
@@ -575,6 +575,7 @@ export const friendlyDescriptions: Record<string, string> = {
   reflex: 'Reduces the delay between input and what you see.',
   frame_warp: 'Experimental. Adjusts the camera just before display without moving the HUD. Requires an NVIDIA RTX GPU, nvngx_latewarp.dll (install via Get Runtimes under System) and an active upscaler. Works without Frame Generation or with DLSS Frame Generation. FSR and XeSS Frame Generation are unsupported. Off by default.',
   frame_warp_reach: 'Limits how far Frame Warp can rotate each frame. The default of 1.9° matches the NGX single-pass gather kernel. Higher values may cause artifacts at the edges of the screen.',
+  reflection_resolution: 'Full requests reflections at the internal render resolution on Medium or High GI. This can increase GPU time and memory use. Auto follows the game.',
   texture_detail: 'Lower this if you run out of video memory.',
   motion_blur: '',
   depth_of_field: 'Blurs objects outside the focus area.',
@@ -669,6 +670,10 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'off', label: 'Off' },
     { value: 'on', label: 'On' },
     { value: 'boost', label: 'Boost' },
+  ],
+  reflection_resolution: [
+    { value: 'default', label: 'Auto', matches: ['default', 'auto'] },
+    { value: 'full', label: 'Full' },
   ],
   texture_detail: [
     { value: 'default', label: 'Full', matches: ['default', 'full'] },

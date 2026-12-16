@@ -1,5 +1,7 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Full requests reflections at the internal render resolution on Medium or High GI. This can increase GPU time and memory use. Auto follows the game.": "При среднем или высоком качестве глобального освещения режим «Полная» запрашивает отражения во внутреннем разрешении рендеринга. Это может увеличить время работы GPU и расход видеопамяти. «Авто» использует настройки игры.",
+  "Reflection resolution (experimental)": "Разрешение отражений (экспериментально)",
   "Approx. VRAM fit": "Оценка расхода видеопамяти",
   "{0} / {1} GB usable": "{0} / {1} ГБ доступно",
   "Heavy VRAM": "Высокий расход видеопамяти",

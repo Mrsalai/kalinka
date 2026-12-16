@@ -1,6 +1,8 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Full requests reflections at the internal render resolution on Medium or High GI. This can increase GPU time and memory use. Auto follows the game.": "전역 조명이 ‘중간’ 또는 ‘높음’일 때 ‘최고’는 내부 렌더링 해상도로 반사를 요청합니다. GPU 처리 시간과 그래픽 메모리 사용량이 늘어날 수 있습니다. ‘자동’은 게임 설정을 따릅니다.",
+  "Reflection resolution (experimental)": "반사 해상도 (실험적)",
   "Approx. VRAM fit": "예상 VRAM 사용량",
   "{0} / {1} GB usable": "{0} / {1} GB 사용 가능",
   "Heavy VRAM": "VRAM 사용량 높음",

@@ -1,5 +1,7 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Full requests reflections at the internal render resolution on Medium or High GI. This can increase GPU time and memory use. Auto follows the game.": "全局光照为中或高时，“完整”会请求以内部渲染分辨率绘制反射。这可能会增加 GPU 耗时和显存占用。“自动”遵循游戏设置。",
+  "Reflection resolution (experimental)": "反射分辨率（实验性）",
   "Approx. VRAM fit": "显存占用估算",
   "{0} / {1} GB usable": "{0} / {1} GB 可用",
   "Heavy VRAM": "显存占用高",

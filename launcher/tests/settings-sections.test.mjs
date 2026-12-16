@@ -5,7 +5,7 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
-import { launchFields, pathFields, percentageKeys, percentageSlider } from '../src/controls.ts'
+import { launchFields, pathFields, percentageKeys, percentageSlider, segmentedTitleControls } from '../src/controls.ts'
 import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
 import {
   actionContexts, bindingChanged, bindingConflicts, bindingDefaults, defaultKeys, resetBinding,
@@ -49,6 +49,16 @@ test('each editable launcher, title, path and binding setting has exactly one se
     ...regular.filter(m => m[3] === 'Start').map(m => m[1]),
     ...raw.filter(m => m[2] === 'Start').map(m => m[1]), 'prompts',
   ].sort())
+})
+
+test('Full reflections require a restart and share one Auto choice with the default', () => {
+  const key = 'reflection_resolution'
+  assert.ok(settingsSections(definitions).find(s => s.id === 'quality').keys.includes(key))
+  assert.ok(startOnly.has(key))
+  const [auto, full] = segmentedTitleControls[key]
+  assert.equal(auto.value, 'default')
+  assert.deepEqual(auto.matches, ['default', 'auto'])
+  assert.equal(full.value, 'full')
 })
 
 test('Game pairs the experimental rain toggle with its live F10 override', () => {

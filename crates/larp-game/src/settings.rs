@@ -63,6 +63,8 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// Optional full-size reflection grid on Medium and High GI.
+    ReflectionResolution,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
@@ -126,7 +128,7 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
-            Target::PerfAlerts => Some("auto"),
+            Target::PerfAlerts | Target::ReflectionResolution => Some("auto"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
         }
     }
@@ -149,6 +151,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::ReflectionResolution
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -308,10 +311,10 @@ pub struct Setting {
 }
 
 impl Setting {
-    /// The launcher calls the profile-dependent upscaler default Auto.
+    /// The launcher calls the upscaler and reflection grid defaults Auto.
     pub fn is_default_value(&self, value: &str) -> bool {
         value.eq_ignore_ascii_case("default")
-            || (self.target == Target::UpscalerScale && value.eq_ignore_ascii_case("auto"))
+            || (matches!(self.target, Target::UpscalerScale | Target::ReflectionResolution) && value.eq_ignore_ascii_case("auto"))
     }
 
     /// Omitted from F10 and its generated settings.ini template. The launcher can opt in.
@@ -687,6 +690,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("1.0", 1.0), c("1.5", 1.5), c("1.9", 1.9), c("2.5", 2.5), c("3.0", 3.0), c("4.0", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_WARP_MAX_DEG"),
+    },
+    Setting {
+        key: "reflection_resolution",
+        page: Page::Picture,
+        label: "Reflection resolution (experimental)",
+        about: "Full uses the render resolution for reflections on Medium and High GI. Costs more GPU time and memory. Auto follows the game.",
+        target: Target::ReflectionResolution,
+        choices: &[c("full", 1.0)],
+        when: When::Start("reflection targets are sized when the renderer starts"),
+        env: None,
     },
     Setting {
         key: "texture_detail",

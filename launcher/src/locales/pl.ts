@@ -1,4 +1,6 @@
 export default {
+  "Full requests reflections at the internal render resolution on Medium or High GI. This can increase GPU time and memory use. Auto follows the game.": "Przy średniej lub wysokiej jakości oświetlenia globalnego opcja „Pełna” ustawia odbicia w wewnętrznej rozdzielczości renderowania. Może to wydłużyć czas pracy GPU i zwiększyć zużycie pamięci graficznej. „Auto” stosuje ustawienia gry.",
+  "Reflection resolution (experimental)": "Rozdzielczość odbić (eksperymentalna)",
   "Approx. VRAM fit": "Szacowane użycie VRAM",
   "{0} / {1} GB usable": "{0} / {1} GB do dyspozycji",
   "Heavy VRAM": "Duże użycie VRAM",

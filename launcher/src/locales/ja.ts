@@ -1,6 +1,8 @@
 // Full Japanese (ja) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Full requests reflections at the internal render resolution on Medium or High GI. This can increase GPU time and memory use. Auto follows the game.": "グローバルイルミネーションが「中」または「高」の場合、「完全」は内部描画解像度での反射を要求します。GPU の処理時間やメモリ使用量が増えることがあります。「自動」はゲームの設定に従います。",
+  "Reflection resolution (experimental)": "反射の解像度（試験的）",
   "Approx. VRAM fit": "VRAM 使用量の目安",
   "{0} / {1} GB usable": "{0} / {1} GB（使用可能）",
   "Heavy VRAM": "VRAM 負荷大",

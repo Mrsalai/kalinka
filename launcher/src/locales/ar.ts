@@ -1,4 +1,6 @@
 export default {
+  "Full requests reflections at the internal render resolution on Medium or High GI. This can increase GPU time and memory use. Auto follows the game.": "عند ضبط الإضاءة الشاملة على «متوسط» أو «مرتفع»، يطلب «كامل» انعكاسات بدقة التصيير الداخلية. قد يزداد وقت المعالجة واستهلاك ذاكرة الرسوميات. يتبع «تلقائي» إعدادات اللعبة.",
+  "Reflection resolution (experimental)": "دقة الانعكاسات (تجريبي)",
   "Approx. VRAM fit": "تقدير استهلاك ذاكرة الفيديو",
   "{0} / {1} GB usable": "{0} / {1} غيغابايت متاحة",
   "Heavy VRAM": "استهلاك مرتفع لذاكرة الفيديو",

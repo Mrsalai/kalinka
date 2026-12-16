@@ -1,4 +1,6 @@
 export default {
+  "Full requests reflections at the internal render resolution on Medium or High GI. This can increase GPU time and memory use. Auto follows the game.": "Genel aydınlatma orta veya yüksek olduğunda Tam, yansımalar için dahili işleme çözünürlüğünü kullanır. GPU işlem süresi ve ekran kartı belleği kullanımı artabilir. Otomatik, oyun ayarlarını izler.",
+  "Reflection resolution (experimental)": "Yansıma çözünürlüğü (deneysel)",
   "Approx. VRAM fit": "Tahmini VRAM kullanımı",
   "{0} / {1} GB usable": "{0} / {1} GB kullanılabilir",
   "Heavy VRAM": "Yüksek VRAM kullanımı",

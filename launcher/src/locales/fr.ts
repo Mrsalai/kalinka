@@ -1,6 +1,8 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Full requests reflections at the internal render resolution on Medium or High GI. This can increase GPU time and memory use. Auto follows the game.": "Avec un éclairage global moyen ou élevé, « Complet » demande des reflets à la résolution de rendu interne. Le temps de calcul du GPU et la mémoire vidéo utilisée peuvent augmenter. « Automatique » suit les réglages du jeu.",
+  "Reflection resolution (experimental)": "Résolution des reflets (expérimental)",
   "Approx. VRAM fit": "Utilisation estimée de la VRAM",
   "{0} / {1} GB usable": "{0} / {1} Go utilisables",
   "Heavy VRAM": "VRAM élevée",
