@@ -18,6 +18,30 @@ pub(super) fn progress(text: &str) -> Option<(u64, u64)> {
     None
 }
 
+// A worker can finish out of order. This checkpoint is a count, never
+// the identity of a shader. Only use the failed child's own stderr.
+pub(super) fn preparation_checkpoint(
+    exit: Option<i32>,
+    done: Option<u64>,
+    total: Option<u64>,
+    fault: &[String],
+) -> Option<String> {
+    let (exit, done, total) = (exit? as u32, done?, total?);
+    if exit == 0 || total == 0 || done > total {
+        return None;
+    }
+    let lower = fault.join("\n").to_ascii_lowercase();
+    let (code, site) = primary_exception(exit, &lower).unwrap_or((exit, fault_site(&lower, exit)));
+    let mut line = format!("Shader preparation stopped: last progress {done}/{total}, exit 0x{exit:08X}");
+    if code != exit {
+        line.push_str(&format!(", exception 0x{code:08X}"));
+    }
+    if let Some((module, offset)) = site {
+        line.push_str(&format!(", at {module}+0x{offset:x}"));
+    }
+    Some(line)
+}
+
 // prepare-shaders can return success without doing useful work. PROGRESS
 // includes skips, and Fast and policy exclusions can legitimately make no
 // pipelines. Correlate the final stdout report with explicit stderr diagnostics
