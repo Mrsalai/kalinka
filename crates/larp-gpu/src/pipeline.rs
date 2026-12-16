@@ -481,7 +481,7 @@ impl Shader {
         let slot: &'static OnceLock<Option<Translated>> = {
             let mut map = UNPROMOTED.lock().unwrap_or_else(|e| e.into_inner());
             let key = (self.hash.clone(), self.stage, quad);
-            *map.entry(key).or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
+            map.entry(key).or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
         };
         if let Some(t) = slot.get() {
             return t.as_ref();
@@ -703,8 +703,13 @@ fn replace(
     host: &mut larp_shader::emit::HostShader,
     without: bool,
 ) -> Result<bool, String> {
+    // Most shaders have no replacement. Avoid re-parsing their container
+    // for effect exclusions when there is no alternate code to select.
+    if !without && !crate::shader_replace::has(hash, stage) {
+        return Ok(false);
+    }
     let stripped = !without && crate::shader_cache::postfx_strips(container).any();
-    if stripped && crate::shader_replace::has(hash, stage) {
+    if stripped {
         tracing::info!(
             stage,
             hash,
@@ -755,7 +760,7 @@ pub fn shader_for_preparation(
 /// Same as [`shader_for_preparation`], also returning whether a replacement
 /// supplied the final code (so offline hardware compute compilation can reuse
 /// the translation directly without double-reading the shader cache).
-pub fn shader_for_preparation_checked(
+fn shader_for_preparation_checked(
     container: &[u8],
     hash: &str,
     translated: Result<larp_shader::emit::HostShader, String>,
@@ -1291,7 +1296,7 @@ pub(crate) extern "system" fn create_stream(
         }
         at += size;
     }
-    hand_out(shaders, Some(Arc::new(graphics)), record, iid, out)
+    hand_out(shaders, Some(graphics.into()), record, iid, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -1527,92 +1532,89 @@ pub fn start_driver_cache_trim() {
     crate::drivercache::start();
 }
 
-/// Precompiles a real compute pipeline using the exact gameplay root signature,
-/// primed static samplers, and `blobs/` cache format. Returns:
-/// - `None` if skipped by policy (console ray-tracing structure builder or AMD exclusion)
-/// - `Some(true)` if its blob was already on disk or newly compiled and queued for writing
-/// - `Some(false)` if the driver refused pipeline creation.
+/// Hardware preparation uses the same replacement, native resources, root
+/// signature, guarded driver calls and fallback paths as a gameplay dispatch.
+/// A checked PSO can still fail to persist. Check the writer at the end.
 pub fn prepare_hardware_compute_pipeline(
-    container: &[u8],
+    container: Vec<u8>,
     hash: &str,
-    host: larp_shader::emit::HostShader,
-    replaced: bool,
-) -> Option<bool> {
-    if left_out_on_amd(hash) {
-        return None;
+    translated: Result<larp_shader::emit::HostShader, String>,
+) -> Result<Option<bool>, String> {
+    use larp_shader::{Container, FourCC, HwStage};
+    let (host, replaced) = shader_for_preparation_checked(&container, hash, translated)?;
+    // An interface-only replacement may have resolved a non-compute stage.
+    if host.stage != HwStage::Cs || left_out_on_amd(hash) {
+        return Ok(None);
     }
-    use larp_shader::{Container, FourCC};
-    let programs = Container::parse(container)
+    let programs = Container::parse(&container)
         .ok()
         .and_then(|c| larp_shader::native_programs(c.part(FourCC::DXIL)?.data).ok())
         .unwrap_or_default();
-    if programs.iter().any(larp_shader::spill::is_spilled) {
-        return None;
+    let spilled = programs.iter().any(larp_shader::spill::is_spilled);
+    if spilled {
+        return Ok(None);
     }
-    let mut translated_val = native_half(host, programs);
-    translated_val.replaced = replaced;
-    translated_val.store_dxil();
-    let translated = OnceLock::new();
-    let _ = translated.set(Some(translated_val));
-    let builder_spilled = OnceLock::new();
-    let _ = builder_spilled.set(false);
+    let mut t = native_half(host, programs);
+    t.replaced = replaced;
+    t.store_dxil();
     let shader = Arc::new(Shader {
         stage: "compute",
         hash: hash.to_owned(),
-        cull: false,
-        container: container.to_vec(),
-        builder_spilled,
+        cull: crate::cullfirst::on() && crate::cullfirst::of_container("compute", &container),
+        container,
+        builder_spilled: OnceLock::from(spilled),
         compile_started: Default::default(),
-        translated,
+        translated: OnceLock::from(Some(t)),
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
     });
+    if skipped_shader(std::slice::from_ref(&shader)).is_some() {
+        return Ok(None);
+    }
     blobs::waits_for_room();
-    let (made, passed) = blobs::prepare_blob_only(|| host::HostPipeline::new(&[shader], None, false));
-    let ok = made.is_some() || passed;
-    drop(made);
-    Some(ok)
+    // Always validate the payload and try the cached PSO on the live device.
+    // The normal path rebuilds and atomically replaces only the failed entry.
+    Ok(Some(host::HostPipeline::new(&[shader], None, false).is_some()))
 }
 
-/// Pre-translates pixel shaders referenced by exact `quad-pipelines.txt`
-/// history into the shader cache so `Play` avoids live quad-mask translation misses.
+fn recorded_pixels(
+    list: Vec<created::Listed>,
+    drawn: &std::collections::HashSet<String>,
+    quads: &std::collections::HashSet<String>,
+) -> std::collections::HashSet<String> {
+    list.into_iter()
+        .filter(|item| item.shaders.iter().any(|(stage, _)| *stage == "pixel"))
+        .filter(|item| make::drawn_history(&item.key(), drawn, quads).1)
+        .flat_map(|item| item.shaders)
+        .filter_map(|(stage, hash)| (stage == "pixel").then_some(hash))
+        .collect()
+}
+
+/// Translate only recorded mask variants, never speculative target sets.
+/// Use Play's pixel selection so an accepted replacement has no mask variant,
+/// while a stripped or refused replacement can still use the translation.
 pub fn warm_recorded_quad_shaders(threads: usize) -> usize {
+    if !make::prewarm_quads() {
+        return 0;
+    }
     let quads = created::quads();
-    if quads.is_empty() {
+    let drawn = created::drawn();
+    if quads.is_empty() && drawn.is_empty() {
         return 0;
     }
-    let mut pixel_hashes = std::collections::HashSet::new();
-    for item in created::list() {
-        if quads.contains(&item.key()) {
-            for (stage, hash) in item.shaders {
-                if stage == "pixel" {
-                    pixel_hashes.insert(hash);
-                }
-            }
-        }
-    }
-    if pixel_hashes.is_empty() {
-        return 0;
-    }
-    let wanted: std::collections::HashSet<&str> =
-        pixel_hashes.iter().map(String::as_str).collect();
-    let containers: Vec<Vec<u8>> = created::selected_containers(&wanted)
+    let pixels = recorded_pixels(created::list(), &drawn, &quads);
+    let wanted = pixels.iter().map(String::as_str).collect();
+    let shaders: Vec<_> = created::selected_containers(&wanted)
         .into_values()
-        .map(|stored| match stored {
-            created::StoredShader::Bytes(_, bytes) => bytes,
-            created::StoredShader::Shared(shader) => shader.container.clone(),
-        })
+        .map(|mut stored| stored.resolve("pixel"))
         .collect();
-    if containers.is_empty() {
-        return 0;
-    }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let warmed = std::sync::atomic::AtomicUsize::new(0);
-    let workers = threads.clamp(1, containers.len());
+    let workers = compile_budget(threads.min(shaders.len())).0;
     std::thread::scope(|scope| {
         let run = || {
-            while let Some(bytes) = containers.get(next.fetch_add(1, Ordering::Relaxed)) {
-                if crate::shader_cache::host_shader_quad_masked(bytes).is_ok() {
+            while let Some(shader) = shaders.get(next.fetch_add(1, Ordering::Relaxed)) {
+                if shader.quad_translated().is_some() {
                     warmed.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -1622,12 +1624,14 @@ pub fn warm_recorded_quad_shaders(threads: usize) -> usize {
         }
         run();
     });
-    warmed.into_inner()
+    let count = warmed.into_inner();
+    tracing::info!(requested = pixels.len(), stored = shaders.len(), warmed = count, "recorded quad pixel shaders");
+    count
 }
 
-/// Waits up to 30 s for all queued offline pipeline blobs to finish writing to disk.
-pub fn flush_pipeline_cache() {
-    blobs::flush_all();
+/// Wait for offline writes. Return the number of cache publication failures.
+pub fn flush_pipeline_cache() -> u64 {
+    blobs::flush_all()
 }
 
 /// At the end of a run: the pipelines' blobs still queued are written

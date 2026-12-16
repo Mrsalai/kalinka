@@ -924,7 +924,7 @@ fn worker_threads(
             let n = (logical * 3 / 4).clamp(2, 24);
             if amd { n.min(8) } else { n }
         },
-        |j| j.clamp(1, 24),
+        |j| j.clamp(1, if amd { 8 } else { 24 }),
     );
     slots(wanted).clamp(1, wanted)
 }
@@ -1185,11 +1185,11 @@ mod tests {
         assert_eq!(worker_threads(Some(3), 32, true, false, |n| n), 3);
         assert_eq!(worker_threads(Some(0), 32, true, false, |_| 0), 1);
         assert_eq!(worker_threads(None, 1, false, false, |n| n), 1);
-        // On an AMD card, 8 at most unless --jobs asks, as a run's workers.
+        // AMD compiler safety applies to explicit job counts too.
         assert_eq!(worker_threads(None, 16, true, true, |n| n), 8);
         assert_eq!(worker_threads(None, 32, true, true, |n| n), 8);
         assert_eq!(worker_threads(None, 8, true, true, |n| n), 6);
-        assert_eq!(worker_threads(Some(12), 32, true, true, |n| n), 12);
+        assert_eq!(worker_threads(Some(12), 32, true, true, |n| n), 8);
         assert_eq!(worker_threads(None, 32, false, true, |n| n), 32);
     }
 }

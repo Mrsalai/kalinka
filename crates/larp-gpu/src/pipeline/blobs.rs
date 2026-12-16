@@ -419,7 +419,7 @@ impl DiskIndex {
         };
         std::thread::scope(|scope| {
             for _ in 1..buckets.len().min(8) {
-                let _ = std::thread::Builder::new().spawn_scoped(scope, &scan_buckets);
+                let _ = std::thread::Builder::new().spawn_scoped(scope, scan_buckets);
             }
             scan_buckets();
         });
@@ -464,9 +464,6 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
-    /// Offline hardware preparation populates blobs only (including compute),
-    /// passing over entries already on disk without altering live Play semantics.
-    static OFFLINE_BLOB_ONLY: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
     /// The last graphics or mesh pipeline name for the warm manifest
     /// on this thread ([`take_last_name`]).
     static LAST_NAME: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -496,41 +493,15 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     (made, passed)
 }
 
-/// Offline hardware preparation helper: passes over any pipeline (including
-/// compute) whose blob is already queued or on disk, without touching the
-/// live `WARMING` / warm-manifest path.
-pub(super) fn prepare_blob_only<T>(make: impl FnOnce() -> T) -> (T, bool) {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            OFFLINE_BLOB_ONLY.set((false, false));
-        }
-    }
-    OFFLINE_BLOB_ONLY.set((true, false));
-    let _reset = Reset;
-    let made = make();
-    let (_, passed) = OFFLINE_BLOB_ONLY.replace((false, false));
-    (made, passed)
-}
-
-/// Whether [`pipeline`] passed over the creation it was last asked for on
-/// this thread ([`unless_on_disk`] or [`prepare_blob_only`]): not a failure,
-/// and not to be tried another way.
+/// Whether a graphics pipeline was skipped for blob-only warming.
 pub(crate) fn passed_over() -> bool {
-    WARMING.get().1 || OFFLINE_BLOB_ONLY.get().1
+    WARMING.get().1
 }
 
-/// Record the name once for the manifest and check the cache when warming.
-/// A compute pipeline always needs its host object during Play and never uses
-/// the manifest; offline preparation may skip it when its blob is already on disk.
+/// Compute always goes through the driver, including offline preparation.
+/// Mixed driver generations can coexist, so one good blob cannot vouch for
+/// another. The manifest only covers unrequested graphics and mesh PSOs.
 fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
-    if OFFLINE_BLOB_ONLY.get().0 {
-        if on_disk(name) {
-            OFFLINE_BLOB_ONLY.set((true, true));
-            return true;
-        }
-        return false;
-    }
     if kind == "compute" {
         return false;
     }
@@ -571,11 +542,9 @@ fn read(name: &str) -> Found {
         return Found::Blob(blob.clone());
     }
     let Some(dir) = entries() else { return Found::Absent };
-    if let Some(key) = parse_hex(name)
-        && !disk_index(dir).contains(&key)
-    {
-        return Found::Absent;
-    }
+    // The index is only a snapshot for speculative warming. Do not turn
+    // a negative lookup into a cache miss here. Another process may have
+    // published the file, or a previous read may have invalidated the key.
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
     let bytes = std::fs::read(path_of(dir, name));
@@ -841,9 +810,13 @@ pub(super) fn pipeline(
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
     // SAFETY: a live pipeline; the blob is copied out before it is let go.
     let blob = unsafe { pso.GetCachedBlob() }.map(|blob| {
-        // SAFETY: the blob's own bytes, alive until it is released.
-        let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
-        Arc::<[u8]>::from(bytes)
+        // SAFETY: a live ID3DBlob. An empty blob need not have a data pointer.
+        let (ptr, len) = unsafe { (blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+        if len == 0 || ptr.is_null() {
+            return Arc::default();
+        }
+        // SAFETY: nonempty storage owned by the blob, copied before its release.
+        Arc::<[u8]>::from(unsafe { std::slice::from_raw_parts(ptr, len) })
     });
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
@@ -1063,6 +1036,7 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     });
     drop(queued);
     if !sent {
+        COUNTS.write_failed.fetch_add(1, Relaxed);
         forget(name, &blob);
     }
 }
@@ -1306,10 +1280,15 @@ pub(crate) fn end() {
     end_with(Duration::from_secs(2));
 }
 
-/// At the end of offline shader preparation: waits up to 30 s so every
-/// compiled blob finishes flushing to disk before the process exits.
-pub(crate) fn flush_all() {
+/// Preparation runs in its own process. Report missing publications as
+/// cache failures even when the driver produced a usable in-memory PSO.
+pub(crate) fn flush_all() -> u64 {
     end_with(Duration::from_secs(30));
+    report_cache_reuse("preparation");
+    COUNTS.queue.load(Acquire)
+        + COUNTS.no_room.load(Relaxed)
+        + COUNTS.blob_failed.load(Relaxed)
+        + COUNTS.write_failed.load(Relaxed)
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the
@@ -1443,16 +1422,11 @@ mod tests {
     }
 
     #[test]
-    fn offline_blob_only_does_not_alter_live_manifest_or_passed_over_state() {
+    fn even_while_warming_compute_requires_driver_validation() {
         let _ = take_last_name();
-        let ((), passed) = prepare_blob_only(|| {
-            // An unindexed name is not skipped and leaves LAST_NAME untouched.
-            assert!(!pass_over_if_on_disk("compute", "ffffffffffffffffffffffffffffffff"));
-            assert!(!passed_over());
-        });
-        assert!(!passed);
+        let (skipped, passed) = unless_on_disk(true, || pass_over_if_on_disk("compute", "name"));
+        assert!(!skipped && !passed && !passed_over());
         assert!(take_last_name().is_none());
-        assert!(!passed_over());
     }
 
     #[test]
@@ -1504,14 +1478,30 @@ mod tests {
         let dir = entries().expect("pipeline cache has an entries directory");
         assert!(dir.starts_with(&root));
 
+        // A missing directory at the first scan must not hide later
+        // external writes or prevent damaged files being detected.
+        let index = disk_index(dir);
+        let external = "00000000000000000000000000000abc";
+        assert!(!index.contains(&parse_hex(external).unwrap()));
+        let path = path_of(dir, external);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let mut data = header(b"later").to_vec();
+        data.extend_from_slice(b"later");
+        std::fs::write(&path, &data)?;
+        assert!(matches!(read(external), Found::Blob(blob) if &*blob == b"later"));
+        data[HEADER] ^= 1;
+        std::fs::write(&path, &data)?;
+        assert!(matches!(read(external), Found::Damaged));
+        std::fs::remove_file(path)?;
+        assert!(matches!(read(external), Found::Absent));
+
         let keys: Vec<_> = (0..32).map(|i| format!("{i:032x}")).collect();
         for name in &keys {
             queue(name, Arc::from(name.as_bytes()), false);
         }
         let last = &keys[0];
         queue(last, Arc::from(b"replacement".as_slice()), true);
-        end();
-
+        assert_eq!(flush_all(), 0);
         assert_eq!(COUNTS.queue.load(Acquire), 0);
         for name in &keys {
             let path = path_of(dir, name);
@@ -1524,6 +1514,9 @@ mod tests {
             assert_eq!(validated_payload(&bytes), Some(expected));
             assert!(on_disk(name));
             assert!(valid_payload(name));
+            let (skip, passed) = unless_on_disk(true, || pass_over_if_on_disk("compute", name));
+            assert!(!skip && !passed);
+            assert!(matches!(read(name), Found::Blob(blob) if &*blob == expected));
             if name == last {
                 // A stale index entry or a file with the right length is not enough.
                 let mut damaged = bytes;
@@ -1535,6 +1528,13 @@ mod tests {
             assert!(!valid_payload(name));
         }
         std::fs::remove_dir(dir.join("00"))?;
+        // A successful compile cannot hide a failed asynchronous publication.
+        let blocked = dir.join("ff");
+        std::fs::write(&blocked, b"not a directory")?;
+        queue("ff000000000000000000000000000000", Arc::from(b"blob".as_slice()), false);
+        assert_eq!(flush_all(), 1);
+        assert_eq!(COUNTS.queue.load(Acquire), 0);
+        std::fs::remove_file(blocked)?;
         std::fs::remove_dir(dir)?;
         std::fs::remove_dir(root)
     }

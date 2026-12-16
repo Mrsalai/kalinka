@@ -397,16 +397,24 @@ unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
+// An indirect mesh dispatch in the opening waterfront scene repeatedly
+// missed its first use, even with warm blobs. Keep only that exact state,
+// not every material of the mesh. Normal retention floors still apply.
+const OPENING_MESH: &str = "a19098f975384df4f5fcc600e5578f91";
+
+fn priority_graphics(key: &str, shaders: &[Arc<Shader>]) -> bool {
+    key == OPENING_MESH || shaders.iter().any(|s| {
+        s.cull || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+    })
+}
+
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
         let is_compute = matches!(shaders.as_slice(), [only] if only.stage == "compute");
         let tier = if is_compute {
             TIER_NONE
-        } else if shaders
-            .iter()
-            .any(|s| s.cull || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
-        {
+        } else if priority_graphics(&key, &shaders) {
             TIER_DRAWN
         } else if graphics
             .as_deref()
@@ -758,11 +766,11 @@ impl Pending {
             .or_else(|| self.base.as_deref().and_then(|b| b.graphics.as_deref()))
     }
 
-    /// Whether this pipeline is a non-lasting depth-tested world geometry,
-    /// depth-only/shadow, or quad-mask geometry pipeline that can compile
-    /// asynchronously without stalling the frame.
+    /// Depth-tested color geometry (including quad variants). Depth-only
+    /// shadows, culls and one-shot bakes must never use the async path.
     fn is_async_geometry(&self) -> bool {
         !self.lasting()
+            && !self.culls()
             && self
                 .graphics_state()
                 .is_some_and(GraphicsState::is_depth_tested_geometry)
@@ -1013,16 +1021,22 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 
 fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
     if p.culls() {
-        wait_for(p, frame);
+        wait_for(p, frame, false);
     } else if p.slow.load(Ordering::Relaxed) {
         wait(p, frame);
     } else if waits_for_all() {
-        // Non-lasting quad mask variants seamlessly fall back to their base
-        // pipeline (`draw::State::quad_pipeline`) while workers finish building
-        // them (#1640), eliminating multi-second title-thread stalls.
-        let skip_quad = p.base.is_some() && !p.lasting() && !quad_variant_waits();
-        if !skip_quad && (!p.is_async_geometry() || wait_all_graphics()) {
-            wait_for(p, frame);
+        // A warm blob is not a resident PSO. Without draw history there
+        // can be hundreds of simultaneous first-use misses. The same is
+        // true for drawn preloads released under pressure. Only take the
+        // extended wait on builds with a working watchdog heartbeat.
+        let selective = if p.base.is_some() {
+            quad_prewarm_mode() == QuadPrewarm::Exact
+        } else {
+            startup_warm_mode() == StartupWarm::Smart
+        };
+        let protect = protected_first_use(lazy_pipelines(), prior_draws().is_empty(), p.preload_tier(), selective);
+        if wait_for_graphics(p, protect, wait_all_graphics(), quad_variant_waits()) {
+            wait_for(p, frame, protect);
         }
     } else {
         wait(p, frame);
@@ -1030,6 +1044,22 @@ fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
             wait_lasting(p, frame);
         }
     }
+}
+
+// Opting into less speculative work must not turn the first draw of a
+// deferred base or mask into a missing object or an unmasked fade.
+fn protected_first_use(lazy: bool, empty_history: bool, tier: u8, selective: bool) -> bool {
+    !lazy && (empty_history || tier == TIER_DRAWN || selective)
+}
+
+fn wait_for_graphics(p: &Pending, protect: bool, wait_all: bool, wait_quads: bool) -> bool {
+    if protect || p.lasting() {
+        return true;
+    }
+    if p.base.is_some() && !wait_quads {
+        return false;
+    }
+    wait_all || !p.is_async_geometry()
 }
 
 /// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world
@@ -1148,7 +1178,7 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// here, the title's next need is a compiler of its own beside the
 /// workers. (The budgeted waits leave compute to the workers: a compile
 /// can take many seconds, and those waits can end.)
-fn wait_for(p: &Arc<Pending>, frame: u64) {
+fn wait_for(p: &Arc<Pending>, frame: u64, protect: bool) {
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -1177,7 +1207,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else if p.made.get().is_none() {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        wait_for_worker(p, frame, started, worker_wait_limit(p, startup));
+        wait_for_worker(p, frame, started, worker_wait_limit(p, startup, protect));
     }
     let waited = started.elapsed();
     crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, waited.as_micros() as u64);
@@ -1247,12 +1277,14 @@ fn warning_due(elapsed: Duration, next: &mut Duration) -> bool {
     true
 }
 
-fn worker_wait_limit(p: &Pending, startup: bool) -> Option<Duration> {
+fn worker_wait_limit(p: &Pending, startup: bool, protect: bool) -> Option<Duration> {
     // Missing a cull leaves indirect draws reading another frame's counts.
     if startup || p.culls() {
         return None;
     }
-    Some(Duration::from_secs(if p.lasting() { 10 } else { 4 }))
+    // A cold first use can cross the normal four-second limit while the
+    // driver maps more cache. Give it the same bounded grace as a bake.
+    Some(Duration::from_secs(if protect || p.lasting() { 10 } else { 4 }))
 }
 
 fn wait_for_worker(p: &Pending, frame: u64, started: Instant, limit: Option<Duration>) {
@@ -1793,11 +1825,8 @@ fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &A
     }
 }
 
-/// `LARP_QUAD_PREWARM`: controls how startup replays quad-mask pipeline variants.
-/// Default (`Exact`) warms only pipelines recorded in `quad-pipelines.txt` or
-/// `drawn-pipelines.txt` (~500 variants instead of ~13,700 speculative target-set
-/// permutations). Uncached non-lasting quad variants already fall back to their
-/// base PSO without stalling while compiling asynchronously (`skip_quad`).
+/// Missing quad variants can change fade coverage while the base PSO is
+/// used. Keep target-set warming by default and make narrower replay opt-in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QuadPrewarm {
     Exact,
@@ -1807,11 +1836,11 @@ enum QuadPrewarm {
 
 fn parse_quad_prewarm(val: Option<&str>) -> QuadPrewarm {
     let Some(raw) = val else {
-        return QuadPrewarm::Exact;
+        return QuadPrewarm::TargetSets;
     };
     let s = raw.trim().to_ascii_lowercase();
     if s.is_empty() {
-        return QuadPrewarm::Exact;
+        return QuadPrewarm::TargetSets;
     }
     match s.as_str() {
         "exact" | "history" | "recorded" => QuadPrewarm::Exact,
@@ -1822,9 +1851,9 @@ fn parse_quad_prewarm(val: Option<&str>) -> QuadPrewarm {
         _ => {
             tracing::warn!(
                 value = raw,
-                "LARP_QUAD_PREWARM: unrecognized value (expected exact, all, or off); using exact"
+                "LARP_QUAD_PREWARM: unrecognized value (expected exact, all, or off); using all"
             );
-            QuadPrewarm::Exact
+            QuadPrewarm::TargetSets
         }
     }
 }
@@ -1839,53 +1868,42 @@ fn quad_prewarm_mode() -> QuadPrewarm {
     })
 }
 
-/// `LARP_STARTUP_WARM`: controls whether unseen depth-tested world geometry
-/// (`TIER_NONE`, already async on first draw and immediately released after
-/// blob warming) blocks startup compilation. Default (`Smart`) compiles all
-/// compute, drawn/bake/cull, shadow, lighting/post-FX/UI, predicted, and exact
-/// quad pipelines upfront while deferring never-drawn `TIER_NONE` geometry to
-/// async first-draw compilation. `All` (or `LARP_WAIT_PIPELINES=1` /
-/// `LARP_KEEP_GRAPHICS_PIPELINES`) warms every recorded permutation upfront.
+pub(super) fn prewarm_quads() -> bool {
+    quad_prewarm_mode() != QuadPrewarm::Off
+}
+
+impl QuadPrewarm {
+    fn wants(self, exact: bool, related_targets: bool) -> bool {
+        self != Self::Off && (exact || (self == Self::TargetSets && related_targets))
+    }
+}
+
+/// Even asynchronous world geometry can be absent on its first draws.
+/// Keep full startup coverage unless the user opts into selective replay
+/// with draw history and without synchronous waits or extra retention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartupWarm {
     Smart,
     All,
 }
 
-fn parse_startup_warm(val: Option<&str>, wait_all: bool, keep_extra: bool) -> StartupWarm {
-    let default = if wait_all || keep_extra {
-        StartupWarm::All
-    } else {
-        StartupWarm::Smart
-    };
-    let Some(raw) = val else {
-        return default;
-    };
-    let s = raw.trim().to_ascii_lowercase();
-    if s.is_empty() {
-        return default;
+fn parse_startup_warm(val: Option<&str>, has_history: bool, require_all: bool) -> StartupWarm {
+    if !has_history || require_all {
+        return StartupWarm::All;
     }
-    match s.as_str() {
+    match val.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
         "smart" | "critical" | "fast" => StartupWarm::Smart,
-        "all" | "full" | "everything" | "legacy" => StartupWarm::All,
-        _ => {
-            tracing::warn!(
-                value = raw,
-                "LARP_STARTUP_WARM: unrecognized value (expected smart or all); using default"
-            );
-            default
-        }
+        _ => StartupWarm::All,
     }
 }
 
 fn startup_warm_mode() -> StartupWarm {
     static MODE: OnceLock<StartupWarm> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let env = std::env::var("LARP_STARTUP_WARM").ok();
         let mode = parse_startup_warm(
-            env.as_deref(),
-            wait_all_graphics(),
-            extra_retention_mode() != Retention::Default,
+            std::env::var("LARP_STARTUP_WARM").ok().as_deref(),
+            !prior_draws().is_empty(),
+            wait_all_graphics() || extra_retention_mode() != Retention::Default,
         );
         tracing::info!(?mode, "pipelines: startup warming mode");
         mode
@@ -1896,20 +1914,21 @@ fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
     !lazy || compute || matches!(tier, TIER_DRAWN | TIER_PREDICTED)
 }
 
-fn warm_on_startup(
-    lazy: bool,
-    warm: StartupWarm,
-    compute: bool,
-    tier: u8,
-    exact_quad: bool,
-) -> bool {
+fn warm_on_startup(lazy: bool, warm: StartupWarm, p: &Pending) -> bool {
     if lazy {
-        return preload_on_creation(true, compute, tier);
+        return preload_on_creation(true, p.computes(), p.preload_tier());
     }
-    match warm {
-        StartupWarm::All => true,
-        StartupWarm::Smart => compute || tier != TIER_NONE || exact_quad,
+    warm == StartupWarm::All || p.preload_tier() != TIER_NONE || !p.is_async_geometry()
+}
+
+/// A live creation may precede the list reader or be the only source of
+/// a missing container. Both paths must apply history before queueing.
+fn queue_variant(p: &Arc<Pending>, exact: bool) {
+    let q = shared(Pending::quad_of(p));
+    if exact {
+        q.mark_preload_drawn();
     }
+    queue(&q);
 }
 
 /// Compute dispatches are synchronous. Deferring them to their first
@@ -1936,20 +1955,21 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    let warm = startup_warm_mode();
-    let exact_quad = !p.computes() && prior_quads().contains(p.key());
-    if !p.computes() && prior_draws().contains(p.key()) {
+    let (drawn, exact) = if p.computes() {
+        (false, false)
+    } else {
+        drawn_history(p.key(), prior_draws(), prior_quads())
+    };
+    if drawn {
         p.mark_preload_drawn();
     } else if plan.cuts {
         mark_prediction(&p, lazy, true, false, &CUTS);
     }
-    if warm_on_startup(lazy, warm, p.computes(), p.preload_tier(), exact_quad) {
+    if warm_on_startup(lazy, startup_warm_mode(), &p) {
         queue(&p);
     }
-    if lazy && exact_quad {
-        let q = shared(Pending::quad_of(&p));
-        q.mark_preload_drawn();
-        queue(&q);
+    if quad_prewarm_mode().wants(exact, false) {
+        queue_variant(&p, exact);
     }
     p
 }
@@ -1968,8 +1988,8 @@ fn listed_quad_key<'a>(recorded: &[(&str, String)], p: &'a Pending) -> Cow<'a, s
 
 /// A quad draw also uses the base pipeline. Older histories may contain
 /// just the base in quad-pipelines.txt or just the variant's drawn key.
-fn drawn_history(key: &str, drawn: &HashSet<String>, quads: &HashSet<String>) -> (bool, bool) {
-    let variant = quads.contains(key) || drawn.contains(&quad_key(key));
+pub(super) fn drawn_history(key: &str, drawn: &HashSet<String>, quads: &HashSet<String>) -> (bool, bool) {
+    let variant = quads.contains(key) || (!drawn.is_empty() && drawn.contains(&quad_key(key)));
     (variant || drawn.contains(key), variant)
 }
 
@@ -2060,12 +2080,13 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
         };
         let warm = startup_warm_mode();
         let quad_mode = quad_prewarm_mode();
-        let use_target_sets = !lazy && quad_mode == QuadPrewarm::TargetSets && !with_variant.is_empty();
+        let use_target_sets = !lazy && quad_mode == QuadPrewarm::TargetSets
+            && (!with_variant.is_empty() || !drawn_keys.is_empty());
         let selected = list.len();
         let stored_shaders = containers.len();
         let mut target_sets = HashSet::new();
         let [mut queued, mut variants, mut without_shader, mut drawn_marked] = [0u64; 4];
-        let deferred_geometry = std::cell::Cell::new(0u64);
+        let mut deferred_geometry = 0u64;
         let mut related_preloads = 0;
         let resolved = list.into_iter().filter_map(|listed| {
             let shaders: Option<Vec<Arc<Shader>>> = listed
@@ -2076,7 +2097,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             let Some(shaders) = shaders else {
                 // Even an unavailable shader can identify targets for other records.
                 if use_target_sets
-                    && with_variant.contains(&listed.key())
+                    && drawn_history(&listed.key(), drawn_keys, with_variant).1
                     && let Some(g) = listed.graphics()
                 {
                     target_sets.insert(g.target_set());
@@ -2086,39 +2107,25 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             };
             let p = Pending::new(shaders, listed.graphics());
             let quad_base = listed_quad_key(&listed.shaders, &p);
-            if lazy && quad_base.as_ref() != p.key() {
-                // A shared container resolved with a different stage.
-                // Let live creation supply this record instead.
+            let (drawn, exact) = if p.computes() {
+                (false, false)
+            } else {
+                drawn_history(&quad_base, drawn_keys, with_variant)
+            };
+            if use_target_sets && exact && let Some(g) = &p.graphics {
+                target_sets.insert(g.target_set());
+            }
+            if quad_base.as_ref() != p.key() {
+                // A shared container resolved with a different stage. Never
+                // transfer the record's history to a different pipeline.
                 without_shader += 1;
                 return None;
             }
-            let exact_variant = drawn_history(quad_base.as_ref(), drawn_keys, with_variant).1;
-            if use_target_sets
-                && let Some(g) = &p.graphics
-                && with_variant.contains(quad_base.as_ref())
-            {
-                target_sets.insert(g.target_set());
-            }
-            if !use_target_sets && !lazy && warm == StartupWarm::Smart {
-                let will_draw = drawn_keys.contains(p.key());
-                let is_sibling = predict && siblings.contains(p.key());
-                let is_cut = predict && plan.cuts && cut_limit(
-                    p.shaders.iter().map(|s| (s.stage, s.hash.as_str())),
-                    || p.graphics.as_ref().is_none_or(|g| g.targets.NumRenderTargets == 0),
-                ) > 0;
-                if !will_draw
-                    && !is_sibling
-                    && !is_cut
-                    && !warm_on_startup(false, warm, p.computes(), p.preload_tier(), exact_variant)
-                {
-                    deferred_geometry.set(deferred_geometry.get() + 1);
-                    return None;
-                }
-            }
-            Some((shared(p), exact_variant))
+            Some((p, drawn, exact))
         });
-        let mut enqueue = |p: Arc<Pending>, variant: bool, exact_variant: bool| {
-            if (lazy && variant) || drawn_keys.contains(p.key()) {
+        let mut enqueue = |p: Arc<Pending>, drawn: bool, exact: bool, related: bool| {
+            let variant = quad_mode.wants(exact, related);
+            if drawn {
                 p.mark_preload_drawn();
                 drawn_marked += 1;
             } else if predict {
@@ -2128,41 +2135,40 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
                     related_preloads += 1;
                 }
             }
-            if !warm_on_startup(lazy, warm, p.computes(), p.preload_tier(), exact_variant) {
-                deferred_geometry.set(deferred_geometry.get() + 1);
-                return;
+            if warm_on_startup(lazy, warm, &p) {
+                queue(&p);
+                queued += 1;
+            } else {
+                deferred_geometry += 1;
             }
-            queue(&p);
-            queued += 1;
+            // Explicit target-set warming is independent of smart base
+            // selection. Only exact history makes a variant a drawn preload.
             if variant {
-                let q = shared(Pending::quad_of(&p));
-                if lazy || drawn_keys.contains(q.key()) {
-                    q.mark_preload_drawn();
-                    drawn_marked += 1;
-                }
-                queue(&q);
+                queue_variant(&p, exact);
+                drawn_marked += u64::from(exact);
                 variants += 1;
             }
         };
-        if lazy {
-            for (p, variant) in resolved {
-                enqueue(p, variant, variant);
-            }
-        } else if !use_target_sets {
-            let queue_exact = quad_mode == QuadPrewarm::Exact;
-            for (p, exact_variant) in resolved {
-                enqueue(p, queue_exact && exact_variant, exact_variant);
+        if use_target_sets {
+            // A late record can select an earlier pipeline. Keep only the
+            // shared handles here, not a second copy of every Pending.
+            let pending: Vec<_> = resolved.map(|(p, drawn, exact)| (shared(p), drawn, exact)).collect();
+            for (p, drawn, exact) in pending {
+                let related = p.graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+                enqueue(p, drawn, exact, related);
             }
         } else {
-            // A late record can select an earlier pipeline. Consume the list
-            // into shared handles, releasing its shader names as we go, then
-            // queue bases and variants in the original order.
-            let pending: Vec<_> = resolved.collect();
-            for (p, exact_variant) in pending {
-                let variant = !target_sets.is_empty()
-                    && p.graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
-                enqueue(p, variant, exact_variant);
+            let mut omitted = 0;
+            for (p, drawn, exact) in resolved {
+                // Exact mask history always implies a drawn base. Predictions
+                // still have to be admitted against their shared budget.
+                if !drawn && !predict && !warm_on_startup(lazy, warm, &p) {
+                    omitted += 1;
+                    continue;
+                }
+                enqueue(shared(p), drawn, exact, false);
             }
+            deferred_geometry += omitted;
         }
         tracing::info!(
             listed = count,
@@ -2173,7 +2179,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             selected,
             stored_shaders,
             queued,
-            deferred_geometry = deferred_geometry.get(),
+            deferred_geometry,
             quad_mask_variants = variants,
             drawn_preloads = drawn_marked,
             their_target_sets = target_sets.len(),
@@ -2541,7 +2547,7 @@ fn progress_panel(made: u64, of: u64, pressure: Option<Pressure>) -> crate::over
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;
     let count = format!("{made} / {of}");
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
+    let filled = (made * u64::from(u16::MAX)).checked_div(of).map_or(u16::MAX, |n| n as u16);
     let mut panel = Panel {
         columns: COLUMNS,
         rows: vec![
@@ -3274,10 +3280,8 @@ pub(crate) fn left_out_on_amd(hash: &str) -> bool {
     GLASS.skip(hash, larp_shader::emit::host_is_amd(), || std::env::var("LARP_AMD_GLASS_PREPASS"))
 }
 
-/// The most pipeline workers a PC's physical memory lets compile concurrently.
-/// 16 GiB stays capped at 4 to prevent pagefile thrashing (#239); 32 GiB allows
-/// up to 14 during startup bursts (peak measured RSS ~1.7-2.6 GiB across 14
-/// workers, guarded by `PHYS_PER_WORKER` and `BulkLimit` at <2 GiB / <1 GiB).
+/// Installed RAM ceiling for a startup burst. Keep the lower steady-state
+/// caps while gameplay and streaming are competing for the same memory.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
@@ -3291,7 +3295,13 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 
 /// Steady worker count: three quarters of logical processors, capped by RAM.
 fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    (logical * 3 / 4).clamp(2, 24).min(memory_cap(ram_gib)).max(2)
+    let cap = match ram_gib {
+        Some(17..=24) => 6,
+        Some(25..=32) => 8,
+        Some(33..=64) => 16,
+        _ => memory_cap(ram_gib),
+    };
+    (logical * 3 / 4).clamp(2, 24).min(cap)
 }
 
 /// Startup menu-hold burst worker count: leaves 2 threads of headroom on 8+
@@ -3304,33 +3314,34 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 }
 
 // AMD's driver compiler can crash with more than eight jobs in flight
-// (larp #208). Keep explicit overrides and the lower memory caps.
+// (larp #208). Apply the ceiling to explicit requests as well.
 fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, amd: bool) -> (usize, usize) {
-    if let Some(n) = asked {
-        return (n, n);
-    }
     let cap = if amd { 8 } else { usize::MAX };
+    if let Some(n) = asked {
+        return (n.min(cap), n.min(cap));
+    }
     (default_workers_for(logical, ram_gib).min(cap), hold_workers_for(logical, ram_gib).min(cap))
 }
 
 /// Hardware concurrency ceiling for offline `prepare-shaders` pipeline builds:
 /// matches startup burst limits (`hold_workers_for`, capped at 8 on AMD).
 pub(super) fn hardware_prepare_workers(logical: usize, amd: bool) -> usize {
-    worker_limits(logical, total_ram_gib(), None, amd).1
+    let limits = worker_limits(logical, total_ram_gib(), None, amd);
+    let headroom = avail_memory_headroom().map(|(commit, ram)| commit.min(ram));
+    fit_to_free_ram(limits, headroom).1
 }
 
-/// Free physical RAM each pipeline worker is sized for at the start
-/// ([`fit_to_free_ram`]): 1 GiB per worker leaves >5x headroom over measured
-/// driver compile RSS while `BulkLimit` still throttles below 2 GiB / 1 GiB.
+/// Initial headroom per worker. BulkLimit also clamps new starts under
+/// 2 GiB or 1 GiB of either physical RAM or Windows commit headroom.
 const PHYS_PER_WORKER: u64 = 1 << 30;
 
-/// `(steady, while_held)` worker counts fitted to `avail_phys` bytes of free
-/// physical RAM at the start: one per [`PHYS_PER_WORKER`] at most, never
+/// Steady and burst worker counts fitted to the smaller of free RAM
+/// and commit headroom at the start: one per [`PHYS_PER_WORKER`] at most, never
 /// under [`THROTTLED_WORKERS`] (nor over the counts given); as given when
 /// it is not known.
-fn fit_to_free_ram(counts: (usize, usize), avail_phys: Option<u64>) -> (usize, usize) {
+fn fit_to_free_ram(counts: (usize, usize), headroom: Option<u64>) -> (usize, usize) {
     let (steady, while_held) = counts;
-    let Some(avail) = avail_phys else {
+    let Some(avail) = headroom else {
         return counts;
     };
     let cap = usize::try_from(avail / PHYS_PER_WORKER).unwrap_or(usize::MAX).max(THROTTLED_WORKERS);
@@ -3349,12 +3360,12 @@ fn worker_plan(
     ram_gib: Option<u64>,
     asked: Option<usize>,
     amd: bool,
-    avail_phys: Option<u64>,
+    headroom: Option<u64>,
     in_world: Option<usize>,
     recover: bool,
 ) -> WorkerPlan {
     let limits = worker_limits(logical, ram_gib, asked, amd);
-    let (steady, initial) = if asked.is_some() { limits } else { fit_to_free_ram(limits, avail_phys) };
+    let (steady, initial) = if asked.is_some() { limits } else { fit_to_free_ram(limits, headroom) };
     WorkerPlan {
         // Never let reserve threads raise the retirement threshold.
         steady: in_world.map_or(steady, |n| n.clamp(1, initial.max(1))),
@@ -3386,16 +3397,18 @@ fn worker_count() -> WorkerPlan {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let avail_phys = memory_status().map(|m| m.ull_avail_phys);
+    let available = avail_memory_headroom();
+    let headroom = available.map(|(commit, ram)| commit.min(ram));
     let in_world = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
         .ok().and_then(|n| n.trim().parse::<usize>().ok());
     let recover = startup_active()
         && parse_pipeline_recovery(std::env::var("LARP_PIPELINE_RECOVERY").ok().as_deref())
         && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
-    let plan = worker_plan(logical, ram_gib, asked, larp_shader::emit::host_is_amd(), avail_phys, in_world, recover);
+    let plan = worker_plan(logical, ram_gib, asked, larp_shader::emit::host_is_amd(), headroom, in_world, recover);
     tracing::info!(
         workers = plan.steady, while_held = plan.initial, logical,
-        ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
+        ram_gib = ?ram_gib, avail_phys_mb = ?available.map(|(_, ram)| ram >> 20),
+        avail_commit_mb = ?available.map(|(commit, _)| commit >> 20),
         "host pipeline workers: started"
     );
     plan
@@ -3879,7 +3892,7 @@ mod tests {
     #[test]
     fn world_wait_is_bounded_and_marks_slow() {
         let p = Arc::new(Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None));
-        assert_eq!(worker_wait_limit(&p, false), Some(Duration::from_secs(4)));
+        assert_eq!(worker_wait_limit(&p, false, false), Some(Duration::from_secs(4)));
         let bound = Duration::from_millis(50);
         let started = Instant::now();
         wait_for_worker(&p, 42, started, Some(bound));
@@ -3894,7 +3907,7 @@ mod tests {
         assert!(p.made.get().is_none());
 
         let compute = Pending::new(vec![test_shader("compute", "0123456789abcdef")], None);
-        assert_eq!(worker_wait_limit(&compute, false), Some(Duration::from_secs(10)));
+        assert_eq!(worker_wait_limit(&compute, false, false), Some(Duration::from_secs(10)));
         wait_for_worker(&compute, 44, Instant::now(), Some(Duration::ZERO));
         assert!(compute.slow.load(Ordering::Relaxed));
     }
@@ -3905,7 +3918,7 @@ mod tests {
             let mut shader = test_shader(stage, "0123456789abcdef");
             Arc::get_mut(&mut shader).unwrap().cull = true;
             let p = Pending::new(vec![shader], None);
-            assert_eq!(worker_wait_limit(&p, false), None);
+            assert_eq!(worker_wait_limit(&p, false, false), None);
         }
     }
 
@@ -3914,7 +3927,7 @@ mod tests {
         let p = Pending::new(Vec::new(), None);
         let phases = PhasePreloads::default();
         phases.during(|| {
-            let limit = worker_wait_limit(&p, phases.enabled(false));
+            let limit = worker_wait_limit(&p, phases.enabled(false), false);
             assert_eq!(limit, None);
             // The waiter must stay until publication, even after a spurious wake.
             std::thread::scope(|scope| {
@@ -3997,11 +4010,11 @@ mod tests {
     }
 
     #[test]
-    fn amd_pipeline_exceptions_are_narrow_and_overridable() {
+    fn amd_compiler_ceiling_also_applies_to_overrides() {
         assert_eq!(worker_limits(32, Some(128), None, true), (8, 8));
         assert_eq!(worker_limits(32, Some(128), None, false), (24, 24));
         assert_eq!(worker_limits(32, Some(16), None, true), (4, 4));
-        assert_eq!(worker_limits(32, Some(128), Some(12), true), (12, 12));
+        assert_eq!(worker_limits(32, Some(128), Some(12), true), (8, 8));
     }
 
     #[test]
@@ -4436,7 +4449,7 @@ mod tests {
         let mut list = records();
         select_lazy(&mut list, None, &empty, true);
         assert_eq!(list.len(), 1);
-        let live = Pending::new(vec![mesh.clone()], Some(Arc::new(GraphicsState::default())));
+        let live = Pending::new(vec![mesh.clone()], Some(Arc::<GraphicsState>::default()));
         assert_eq!(list[0].key(), live.key());
         let mut list = records();
         let drawn = HashSet::from([list[0].key()]);
@@ -4465,7 +4478,7 @@ mod tests {
     fn lazy_transition_uses_one_base_slot_and_preserves_draw_history() {
         let mesh = || Arc::new(Pending::new(
             vec![test_shader("mesh", "308fb94acd6bff45")],
-            Some(Arc::new(GraphicsState::default())),
+            Some(Arc::<GraphicsState>::default()),
         ));
         let count = AtomicUsize::new(CUT_LIMIT - 1);
         let p = mesh();
@@ -4535,7 +4548,7 @@ mod tests {
     fn listed_quad_key_reuses_only_the_exact_recorded_names() {
         let vertex = "0123456789abcdef";
         let pixel = "fedcba9876543210";
-        let graphics = Arc::new(GraphicsState::default());
+        let graphics = Arc::<GraphicsState>::default();
         let p = Pending::new(
             vec![test_shader("vertex", vertex), test_shader("pixel", pixel)],
             Some(graphics.clone()),
@@ -4582,7 +4595,7 @@ mod tests {
     fn independently_reconstructed_graphics_share_base_and_quad() {
         let build = || shared(Pending::new(
             vec![test_shader("vertex", "39091efc022798de")],
-            Some(Arc::new(GraphicsState::default())),
+            Some(Arc::<GraphicsState>::default()),
         ));
         let prior = build();
         prior.mark_preload_drawn();
@@ -4604,10 +4617,33 @@ mod tests {
     }
 
     #[test]
+    fn recorded_pixels_union_both_histories_and_deduplicate_shared_programs() {
+        use super::super::created::{Record, replay_record};
+        let record = |vertex: &str, pixel: Option<&str>| {
+            let mut item = Record::new(true);
+            item.shader(&test_shader("vertex", vertex));
+            if let Some(hash) = pixel {
+                item.shader(&test_shader("pixel", hash));
+            }
+            replay_record(&item)
+        };
+        let a = "abcd000000000001";
+        let b = "abcd000000000002";
+        let c = "abcd000000000003";
+        let list = vec![
+            record(a, Some(a)), record(b, Some(a)), record(c, Some(b)),
+            record(c, Some(c)), record(c, None),
+        ];
+        let drawn = HashSet::from([quad_key(&list[2].key()), list[3].key()]);
+        let quads = HashSet::from([list[0].key(), list[1].key(), list[4].key()]);
+        assert_eq!(super::super::recorded_pixels(list, &drawn, &quads), HashSet::from([a.into(), b.into()]));
+    }
+
+    #[test]
     fn listed_quad_key_follows_graphics_state_changes() {
         let recorded = [("vertex", "0123456789abcdef".to_owned())];
         let shaders = vec![test_shader("vertex", &recorded[0].1)];
-        let mut state = Arc::new(GraphicsState::default());
+        let mut state = Arc::<GraphicsState>::default();
         let original = Pending::new(shaders.clone(), Some(state.clone()));
         let before = listed_quad_key(&recorded, &original).into_owned();
         drop(original);
@@ -4890,17 +4926,18 @@ mod tests {
         // 16 GB PCs stay capped at 4 workers even on high-core CPUs (#239).
         assert_eq!(default_workers_for(16, Some(15)), 4);
         assert_eq!(hold_workers_for(16, Some(15)), 4);
-        // 32 GB, 12-thread PC: 9 steady, 10 hold (leaving 2 threads of headroom).
-        assert_eq!(default_workers_for(12, Some(31)), 9);
+        // 24 GB keeps its steady pool and can burst to eight.
+        assert_eq!(worker_limits(24, Some(24), None, false), (6, 8));
+        // 32 GB retains eight workers and leaves CPU headroom in a burst.
+        assert_eq!(default_workers_for(12, Some(31)), 8);
         assert_eq!(hold_workers_for(12, Some(31)), 10);
-        // 32 GB, 16-thread PC: 12 steady, 14 hold (empirically optimal on 8C/16T).
-        assert_eq!(default_workers_for(16, Some(31)), 12);
+        assert_eq!(default_workers_for(16, Some(31)), 8);
         assert_eq!(hold_workers_for(16, Some(31)), 14);
         // 64 GB, 16-thread PC: 12 steady, 14 hold (leaving 2 threads of headroom).
         assert_eq!(default_workers_for(16, Some(63)), 12);
         assert_eq!(hold_workers_for(16, Some(63)), 14);
-        // 64 GB, 24-thread PC: 18 steady, 20 hold (RAM-capped at 20).
-        assert_eq!(default_workers_for(24, Some(63)), 18);
+        // 64 GB, 24-thread PC: 16 steady, 20 hold (RAM-capped at 20).
+        assert_eq!(default_workers_for(24, Some(63)), 16);
         assert_eq!(hold_workers_for(24, Some(63)), 20);
         // 128 GB, 32-thread PC: 24 steady and 24 hold.
         assert_eq!(default_workers_for(32, Some(127)), 24);
@@ -4912,37 +4949,119 @@ mod tests {
     }
 
     #[test]
-    fn quad_prewarm_and_startup_warm_policies_default_fast_and_honor_overrides() {
-        assert_eq!(parse_quad_prewarm(None), QuadPrewarm::Exact);
-        assert_eq!(parse_quad_prewarm(Some("")), QuadPrewarm::Exact);
+    fn mask_history_is_independent_of_speculation_and_base_selection() {
+        for raw in [None, Some(""), Some("all"), Some("target-sets"), Some("invalid")] {
+            assert_eq!(parse_quad_prewarm(raw), QuadPrewarm::TargetSets);
+        }
         assert_eq!(parse_quad_prewarm(Some("exact")), QuadPrewarm::Exact);
-        assert_eq!(parse_quad_prewarm(Some("all")), QuadPrewarm::TargetSets);
-        assert_eq!(parse_quad_prewarm(Some("target-sets")), QuadPrewarm::TargetSets);
         assert_eq!(parse_quad_prewarm(Some("off")), QuadPrewarm::Off);
         assert_eq!(parse_quad_prewarm(Some("0")), QuadPrewarm::Off);
-        assert_eq!(parse_quad_prewarm(Some("invalid")), QuadPrewarm::Exact);
+        for exact in [false, true] {
+            for related in [false, true] {
+                assert!(!QuadPrewarm::Off.wants(exact, related));
+                assert_eq!(QuadPrewarm::Exact.wants(exact, related), exact);
+                assert_eq!(QuadPrewarm::TargetSets.wants(exact, related), exact || related);
+            }
+        }
+    }
 
-        assert_eq!(parse_startup_warm(None, false, false), StartupWarm::Smart);
-        assert_eq!(parse_startup_warm(None, true, false), StartupWarm::All);
-        assert_eq!(parse_startup_warm(None, false, true), StartupWarm::All);
-        assert_eq!(parse_startup_warm(Some("all"), false, false), StartupWarm::All);
-        assert_eq!(parse_startup_warm(Some("smart"), true, true), StartupWarm::Smart);
+    #[test]
+    fn smart_requires_history_and_never_overrides_waits_or_retention() {
+        for mode in [None, Some(""), Some("all"), Some("invalid")] {
+            assert_eq!(parse_startup_warm(mode, true, false), StartupWarm::All);
+        }
+        assert_eq!(parse_startup_warm(Some("smart"), false, false), StartupWarm::All);
+        assert_eq!(parse_startup_warm(Some("smart"), true, true), StartupWarm::All);
+        assert_eq!(parse_startup_warm(Some("smart"), true, false), StartupWarm::Smart);
+    }
 
-        // Smart startup warms compute, drawn, shadows, lighting/UI/post-FX,
-        // predicted, and exact quad pipelines, deferring only unseen TIER_NONE.
-        assert!(warm_on_startup(false, StartupWarm::Smart, true, TIER_NONE, false));
-        assert!(warm_on_startup(false, StartupWarm::Smart, false, TIER_DRAWN, false));
-        assert!(warm_on_startup(false, StartupWarm::Smart, false, TIER_NO_DEPTH_SHADOW, false));
-        assert!(warm_on_startup(false, StartupWarm::Smart, false, TIER_NO_DEPTH_OTHER, false));
-        assert!(warm_on_startup(false, StartupWarm::Smart, false, TIER_PREDICTED, false));
-        assert!(warm_on_startup(false, StartupWarm::Smart, false, TIER_NONE, true));
-        assert!(!warm_on_startup(false, StartupWarm::Smart, false, TIER_NONE, false));
-        // All mode warms every non-lazy pipeline, including unseen TIER_NONE.
-        assert!(warm_on_startup(false, StartupWarm::All, false, TIER_NONE, false));
-        // Lazy mode retains its existing selective rules regardless of StartupWarm.
-        assert!(!warm_on_startup(true, StartupWarm::All, false, TIER_NO_DEPTH_SHADOW, false));
-        assert!(warm_on_startup(true, StartupWarm::Smart, false, TIER_DRAWN, false));
+    #[test]
+    fn opening_mesh_retains_only_its_exact_state() {
+        let mesh = [test_shader("mesh", "unrelated")];
+        assert!(priority_graphics(OPENING_MESH, &mesh));
+        assert!(!priority_graphics("a19098f975384df4f5fcc600e5578f90", &mesh));
+    }
 
+    #[test]
+    fn first_launch_and_nonresident_drawn_history_wait_but_lazy_streams() {
+        for tier in [TIER_NONE, TIER_PREDICTED, TIER_NO_DEPTH_OTHER, TIER_DRAWN] {
+            assert!(protected_first_use(false, true, tier, false));
+            assert_eq!(protected_first_use(false, false, tier, false), tier == TIER_DRAWN);
+            for empty in [false, true] {
+                assert!(protected_first_use(false, empty, tier, true));
+                assert!(!protected_first_use(true, empty, tier, false));
+                assert!(!protected_first_use(true, empty, tier, true));
+            }
+        }
+    }
+
+    #[test]
+    fn first_use_waits_for_released_geometry_and_its_fade() {
+        let mut state = GraphicsState::default();
+        state.targets.NumRenderTargets = 1;
+        let depth = [16u32, 40];
+        // SAFETY: complete depth format subobject.
+        assert!(unsafe { state.read(16, depth.as_ptr().cast()) });
+        let base = Arc::new(Pending::new(vec![test_shader("mesh", "scene")], Some(state.into())));
+        base.warmed.store(true, Ordering::Relaxed);
+        let quad = Pending::quad_of(&base);
+        for p in [&*base, &quad] {
+            assert!(p.is_async_geometry());
+            assert!(wait_for_graphics(p, true, false, false));
+            assert_eq!(worker_wait_limit(p, false, true), Some(Duration::from_secs(10)));
+            assert_eq!(worker_wait_limit(p, false, false), Some(Duration::from_secs(4)));
+            assert!(!wait_for_graphics(p, false, false, false));
+        }
+        assert!(wait_for_graphics(&base, false, true, false));
+        assert!(!wait_for_graphics(&quad, false, true, false));
+        assert!(wait_for_graphics(&quad, false, true, true));
+        let bake = Arc::new(Pending::new(
+            vec![test_shader("pixel", crate::draw::BAKE_PIXEL_SHADERS[0])], None,
+        ));
+        assert!(wait_for_graphics(&Pending::quad_of(&bake), false, false, false));
+    }
+
+    #[test]
+    fn smart_defers_only_unseen_async_color_geometry() {
+        let state = |targets| {
+            let mut g = GraphicsState::default();
+            g.targets.NumRenderTargets = targets;
+            let depth = [16u32, 40]; // D32_FLOAT
+            // SAFETY: complete depth format subobject, kind and u32 value.
+            assert!(unsafe { g.read(16, depth.as_ptr().cast()) });
+            Some(Arc::<GraphicsState>::from(g))
+        };
+        let warm = |p: &Pending| warm_on_startup(false, StartupWarm::Smart, p);
+        let color = || Pending::new(vec![test_shader("pixel", "normal")], state(1));
+        let p = color();
+        assert!(p.is_async_geometry() && !warm(&p));
+        assert!(warm_on_startup(false, StartupWarm::All, &p));
+        p.mark_preload_drawn();
+        assert!(warm(&p) && warm_on_startup(true, StartupWarm::Smart, &p));
+        let predicted = color();
+        mark_prediction(&predicted, false, false, true, &AtomicUsize::new(0));
+        assert!(warm(&predicted));
+        let shadow = Pending::new(vec![test_shader("vertex", "shadow")], state(0));
+        assert!(!shadow.is_async_geometry() && warm(&shadow));
+        assert!(!warm_on_startup(true, StartupWarm::All, &shadow));
+        let mut fullscreen = GraphicsState::default();
+        fullscreen.targets.NumRenderTargets = 1;
+        assert!(warm(&Pending::new(vec![test_shader("pixel", "ui")], Some(fullscreen.into()))));
+        let compute = Pending::new(vec![test_shader("compute", "lighting")], None);
+        assert!(compute.lasting() && warm(&compute));
+        for hash in crate::draw::BAKE_PIXEL_SHADERS {
+            let bake = Arc::new(Pending::new(vec![test_shader("pixel", hash)], state(1)));
+            let quad = Pending::quad_of(&bake);
+            assert!(bake.lasting() && quad.lasting() && warm(&bake) && warm(&quad));
+        }
+        let mut cull = test_shader("pixel", "cull");
+        Arc::get_mut(&mut cull).unwrap().cull = true;
+        let cull = Arc::new(Pending::new(vec![cull], state(1)));
+        assert!(!cull.is_async_geometry() && warm(&cull) && warm(&Pending::quad_of(&cull)));
+    }
+
+    #[test]
+    fn startup_recovery_can_be_disabled() {
         // Startup worker recovery is on by default and opt-outable.
         assert!(parse_pipeline_recovery(None));
         assert!(parse_pipeline_recovery(Some("1")));

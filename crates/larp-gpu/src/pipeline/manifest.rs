@@ -941,7 +941,7 @@ mod tests {
     }
 
     #[test]
-    fn view_stripes_only_changes_runtime_locking() {
+    fn view_locking_and_warm_selection_do_not_change_pipeline_identity() {
         let base = parts();
         let with = |key: &str, value: &str| {
             let mut changed = base.clone();
@@ -949,6 +949,15 @@ mod tests {
             changed.identity()
         };
         let absent = base.identity();
+        for (knob, choices) in [
+            ("LARP_STARTUP_WARM", ["smart", "all", "full"]),
+            ("LARP_QUAD_PREWARM", ["exact", "all", "off"]),
+        ] {
+            for value in choices {
+                assert_eq!(with(knob, value), absent);
+            }
+            assert_ne!(with(&format!("{knob}_EXTRA"), "1"), absent);
+        }
         assert_eq!(with("LARP_VIEW_STRIPES", "0"), absent);
         assert_eq!(with("LARP_VIEW_STRIPES", "1"), absent);
         assert_eq!(with("Larp_View_Stripes", "1"), absent);
