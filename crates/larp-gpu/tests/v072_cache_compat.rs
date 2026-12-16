@@ -95,13 +95,13 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn translation_inputs() {
-    // #1246 adds new lowering code to the translator. This deliberately
-    // invalidates pre-change translations on all adapters. Pin the actual
+    // The encoder, zero folding, classifier and #1246 changes together
+    // invalidate pre-change translations on all adapters. Pin the actual
     // runtime prefix after the #2294 and #2296 compatibility transforms.
     assert_eq!(
         larp_gpu::shader_cache::source_prefix().finalize().to_hex().as_str(),
-        "0f701e28878719d280325586cc5d5595861f73d74e6c90a33056f678e1c66a16",
-        "translator inputs changed since the #1246 lowering update",
+        "79dbc095e7c4c3e2cd2ae67a466c9434207e3cc43e72f60b33b9a188a4f69c49",
+        "translator inputs changed since the combined shader changes",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
