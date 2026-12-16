@@ -206,10 +206,26 @@ fn pick(index: usize) -> Pick {
 
 /// Hide Native when the active profile, output or backend cannot use it.
 /// Recheck on confirmation too, in case the backend changed while editing.
+/// HUD placement offers no "default" entry: its default is one of its
+/// choices (Dyn FPS 1 Down/FPS 2 Right), listed by name.
 fn hidden(def: &larp_game::settings::Setting, index: usize) -> bool {
+    if def.target == Target::HudPlacement {
+        return index == 0;
+    }
     matches!(def.target, Target::UpscalerScale)
         && pick(index).is_some_and(|i| def.choices[i].value == 1.0)
         && !larp_gpu::dlss::native_available()
+}
+
+/// Where the menu opens an option whose current value it does not list: the
+/// HUD placement's default choice, or Quality for an unusable Native.
+fn shown_instead(def: &larp_game::settings::Setting) -> usize {
+    let at = if def.target == Target::HudPlacement {
+        def.choices.iter().position(|c| c.value == larp_game::settings::PLACEMENT_DEFAULT)
+    } else {
+        def.choices.iter().position(|c| c.text == "quality")
+    };
+    index(at)
 }
 
 /// The next choice from `from` by `step` (1 or `n - 1`) of `n`, past those
@@ -681,7 +697,7 @@ fn act_on(s: &mut State, act: u32) {
                 // A saved Native may have come from a different profile.
                 // Open on the effective choice without overwriting the file.
                 s.menu.edit = Some(if hidden(opt.def, current) {
-                    index(opt.def.choices.iter().position(|c| c.text == "quality"))
+                    shown_instead(opt.def)
                 } else {
                     current
                 });

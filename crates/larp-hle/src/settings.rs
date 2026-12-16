@@ -96,6 +96,9 @@ impl Opt {
                 "Game Default (TAAU)".to_owned()
             }
             Some(i) => self.def.choices[i].text.to_owned(),
+            // HUD placement has no "default" of its own: nothing chosen yet
+            // is its first-run choice, shown by that choice's name.
+            None if self.def.target == Target::HudPlacement => larp_game::settings::PLACEMENT_DEFAULT_TEXT.to_owned(),
             None if self.def.target == Target::UpscalerScale => {
                 let scale = larp_gpu::dlss::default_scale(crate::console::current());
                 format!("default ({})", self.number(f64::from(scale)))
@@ -296,7 +299,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::NeuralRendering
         | Target::NeuralRenderingScale
         | Target::RainFix
-        | Target::PerfAlerts => None,
+        | Target::PerfAlerts | Target::HudPlacement => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
@@ -369,6 +372,9 @@ fn ours(target: Target, value: Option<f64>) {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
         }
+        Target::HudPlacement => {
+            larp_gpu::hud_layout::ask_placement(value.unwrap_or(larp_game::settings::PLACEMENT_DEFAULT))
+        }
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -410,6 +416,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
+        | Target::HudPlacement
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -828,7 +835,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::RainFix
-            | Target::PerfAlerts => None,
+            | Target::PerfAlerts
+            | Target::HudPlacement => None,
         }
     }
 }
@@ -872,7 +880,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::RainFix
-            | Target::PerfAlerts => {}
+            | Target::PerfAlerts
+            | Target::HudPlacement => {}
         }
     }
 }

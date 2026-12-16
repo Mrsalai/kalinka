@@ -64,6 +64,11 @@ pub(super) fn panel_open() -> bool {
     Size::of(toggles()) != Size::Off
 }
 
+/// The panel's size now (for the HUD placement that depends on it).
+pub(crate) fn size() -> Size {
+    Size::of(toggles())
+}
+
 /// Cycles the performance overlay: Off -> Simple -> Full -> Off.
 pub fn toggle() {
     toggles();

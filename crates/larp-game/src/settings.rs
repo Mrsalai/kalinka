@@ -97,6 +97,13 @@ pub enum Target {
     /// (`larp_gpu::overlay::advisor::Mode`): 0 off, 1 auto (problems only,
     /// default), 2 always.
     PerfAlerts,
+    /// HUD placement (`larp_gpu::hud_layout::ask_placement`): 2 dynamic
+    /// screen edges down, 3 dynamic screen edges right, 4 down with the
+    /// simple F9 panel (FPS 1) and right with the full one (FPS 2; the
+    /// default, `PLACEMENT_DEFAULT`), 5 the other way round. The dynamic ones
+    /// move the top-left stats clear of the F9 panel while it shows. The menu
+    /// offers no separate "default" entry.
+    HudPlacement,
 }
 
 impl Target {
@@ -127,6 +134,7 @@ impl Target {
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
             Target::PerfAlerts => Some("auto"),
+            Target::HudPlacement => Some(PLACEMENT_DEFAULT_TEXT),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
         }
     }
@@ -159,7 +167,8 @@ impl Target {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::RainFix
-            | Target::PerfAlerts => false,
+            | Target::PerfAlerts
+            | Target::HudPlacement => false,
         }
     }
 }
@@ -350,6 +359,11 @@ macro_rules! numbers {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+
+/// HUD placement with nothing chosen yet (first run): Dyn FPS 1 Down/FPS 2
+/// Right. Its value and text, as in the option's choices.
+pub const PLACEMENT_DEFAULT: f64 = 4.0;
+pub const PLACEMENT_DEFAULT_TEXT: &str = "Dyn FPS 1 Down/FPS 2 Right";
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -931,6 +945,21 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: None,
     },
+    Setting {
+        key: "hud_placement",
+        page: Page::Picture,
+        label: "HUD placement",
+        about: "Moves the top-left stats below or beside the F9 panel while it shows (FPS 1: its small size, FPS 2: its full one).",
+        target: Target::HudPlacement,
+        choices: &[
+            c("dynamic screen edges down", 2.0),
+            c("dynamic screen edges right", 3.0),
+            c("Dyn FPS 1 Down/FPS 2 Right", 4.0),
+            c("Dyn FPS 1 Right/FPS 2 Down", 5.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
@@ -1114,6 +1143,32 @@ mod tests {
         assert_eq!(def.target.layer_default(), Some("launcher"));
         assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
         assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
+    }
+
+    #[test]
+    fn hud_placement_is_a_live_picture_setting() {
+        let def = SETTINGS.iter().find(|s| s.key == "hud_placement").unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::HudPlacement);
+        assert_eq!(def.when, When::Now);
+        assert!(!def.ini_only() && !def.at_launch());
+        let texts: Vec<_> = def.choices.iter().map(|c| c.text).collect();
+        assert_eq!(
+            texts,
+            [
+                "dynamic screen edges down",
+                "dynamic screen edges right",
+                "Dyn FPS 1 Down/FPS 2 Right",
+                "Dyn FPS 1 Right/FPS 2 Down",
+            ]
+        );
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{}", def.about);
+        // F10's value column (34 to 60) holds each.
+        assert!(texts.iter().all(|t| t.chars().count() <= 26), "{texts:?}");
+        // The default is one of the choices, by value and by text.
+        let default = def.choices.iter().find(|c| c.value == PLACEMENT_DEFAULT).unwrap();
+        assert_eq!(default.text, PLACEMENT_DEFAULT_TEXT);
+        assert_eq!(def.target.layer_default(), Some(PLACEMENT_DEFAULT_TEXT));
     }
 
     #[test]

@@ -592,6 +592,22 @@ pub(crate) struct State {
     depth_view: Option<crate::descriptor::RtvRecord>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
+    /// The dynamic HUD placements (`hud_layout`): the render target of the
+    /// HUD widget group begun by the last stencil quad, while that group is
+    /// one of the top-left stats' rows; 0 otherwise. The draws of that
+    /// group on that target are drawn clear of the F9 panel.
+    hud_stats_target: usize,
+    /// Since the last stencil quad: its target and place (`hud_layout::
+    /// quad_key`), the draws into that target after it, whether the last of
+    /// them was a plain icon draw, and whether the quad was a stats row's.
+    /// A stats row's icon is the plain icon draw just before its quad; the
+    /// first row's falls in the widget before (the radar's), so its place
+    /// there is learned and moved from the next frame on.
+    hud_quad_target: usize,
+    hud_quad_key: u32,
+    hud_since_quad: u32,
+    hud_prev_icon: bool,
+    hud_prev_quad_stats: bool,
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
@@ -4263,6 +4279,12 @@ impl State {
             depth_view,
             viewports,
             scissors,
+            hud_stats_target,
+            hud_quad_target,
+            hud_quad_key,
+            hud_since_quad,
+            hud_prev_icon,
+            hud_prev_quad_stats,
             blend,
             stencil,
             depth_bounds,
@@ -4357,6 +4379,12 @@ impl State {
         *depth_view = None;
         viewports.reuse();
         scissors.reuse();
+        *hud_stats_target = 0;
+        *hud_quad_target = 0;
+        *hud_quad_key = 0;
+        *hud_since_quad = 0;
+        *hud_prev_icon = false;
+        *hud_prev_quad_stats = false;
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
@@ -7660,6 +7688,174 @@ impl State {
         }
     }
 
+    /// The dynamic HUD placements (`hud_layout`): while the F9 panel shows
+    /// in the top-left corner, how far (in the target's pixels) this draw is
+    /// moved, if it belongs to one of the top-left stats' rows. Each HUD
+    /// widget's draws begin with a stencil quad (shader `2372f66e8b65736f`)
+    /// whose UI transform says where the widget is; the draws after it, up
+    /// to the next quad, are that widget's. Nothing is looked at otherwise.
+    fn hud_shift(&mut self) -> Option<(f32, f32)> {
+        let (fx, fy) = crate::hud_layout::stats_shift()?;
+        let &[target] = self.targets.as_slice() else { return None };
+        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        let stencil = pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f");
+        let blit = pipeline.stages.iter().any(|s| s.shader.hash == "67e814f3c3be6dac")
+            && pipeline.stages.iter().any(|s| s.shader.hash == "46447d58f4954cd1");
+        let place = if stencil {
+            HudPlace { translation: self.hud_translation(), ..HudPlace::default() }
+        } else {
+            self.hud_place()
+        };
+        // A stats row's icon: a texture draw whose texture sits in a table
+        // (the radar map and other textured draws have theirs as a view).
+        let plain_icon = blit && place.source.is_none();
+        // The circle behind a stats icon, drawn just before the icon.
+        let circle = pipeline.stages.iter().any(|s| s.shader.hash == "d166c341988178de");
+        let mut learned_icon = false;
+        if stencil {
+            let stats = match place.translation {
+                Some(translation) => crate::hud_layout::note_stencil(translation),
+                None => {
+                    crate::hud_layout::note_stencil_unread();
+                    false
+                }
+            };
+            // The first stats quad after another widget's: the plain icon
+            // draw just before it is the first row's icon (the heart, or the
+            // lightning alone). Its place in that widget is learned.
+            if stats
+                && !self.hud_prev_quad_stats
+                && self.hud_prev_icon
+                && self.hud_quad_target == target
+                && self.hud_since_quad > 0
+            {
+                crate::hud_layout::learn_icon_place(self.hud_quad_key, self.hud_since_quad - 1);
+            }
+            self.hud_stats_target = if stats { target } else { 0 };
+            self.hud_prev_quad_stats = stats;
+            self.hud_quad_target = target;
+            self.hud_quad_key = place.translation.map_or(0, crate::hud_layout::quad_key);
+            self.hud_since_quad = 0;
+            self.hud_prev_icon = false;
+        } else {
+            // Before any quad of this list, its start counts as one (key 0):
+            // at the squat rack the stamina row begins a new list, its circle
+            // and icon the list's first draws.
+            if self.hud_quad_target == 0 {
+                self.hud_quad_target = target;
+                self.hud_quad_key = 0;
+                self.hud_since_quad = 0;
+            }
+        }
+        if !stencil && target == self.hud_quad_target {
+            let index = self.hud_since_quad;
+            self.hud_since_quad = index.saturating_add(1);
+            self.hud_prev_icon = plain_icon;
+            learned_icon = (plain_icon && crate::hud_layout::is_icon_place(self.hud_quad_key, index))
+                || (circle && crate::hud_layout::is_icon_circle_place(self.hud_quad_key, index));
+        }
+        let in_group = self.hud_stats_target != 0 && self.hud_stats_target == target;
+        let own = !stencil && !in_group && place.translation.is_some_and(crate::hud_layout::is_stats_draw);
+        let icon = !stencil && !in_group && !own && learned_icon;
+        if crate::hud_layout::tracing() {
+            let key = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect::<Vec<_>>().join("+");
+            crate::hud_layout::trace_draw(&key, &place.layout, place.translation, place.source, stencil, in_group, own || icon);
+            if target == self.hud_quad_target {
+                crate::hud_layout::record_draw(
+                    self as *const Self as usize,
+                    target,
+                    &key,
+                    &place.layout,
+                    place.translation,
+                    place.source,
+                    in_group || own || icon,
+                );
+            }
+        }
+        if !in_group && !own && !icon {
+            return None;
+        }
+        let resource = crate::resource::host_copy_made(target as This)?;
+        // SAFETY: the shared host copy remains live for this query.
+        let desc = unsafe { resource.texture.GetDesc() };
+        let shift = (fx * desc.Width as f32, fy * desc.Height as f32);
+        crate::hud_layout::trace_shift((desc.Width as u32, desc.Height), shift);
+        Some(shift)
+    }
+
+    /// Where a HUD draw is and what it samples, from all of its graphics
+    /// root parameters: the first 768-byte constant buffer (a UI transform:
+    /// in a table, or a root view of that size or of an unknown size) and
+    /// the first texture in a table. `layout` lists the parameters, for the
+    /// trace.
+    fn hud_place(&self) -> HudPlace {
+        let mut place = HudPlace::default();
+        let tracing = crate::hud_layout::tracing();
+        for (i, root) in self.roots_ref(false).iter().enumerate() {
+            let (kind, constant) = match root {
+                Root::Table(table) => match crate::descriptor::view(*table) {
+                    Some(View::Constant(address, size)) => (format!("{i}:C{size}"), (size == 768).then_some(address)),
+                    Some(View::Shader(source, _)) => {
+                        if place.source.is_none() && source != 0 {
+                            place.source = Some(source);
+                        }
+                        (format!("{i}:S"), None)
+                    }
+                    Some(_) => (format!("{i}:T"), None),
+                    None => (format!("{i}:-"), None),
+                },
+                Root::View(address, size) => (format!("{i}:V{size}"), (*size == 768 || *size == 0).then_some(*address)),
+                Root::Constants(c) => (format!("{i}:K{}", c.len()), None),
+                Root::None => (format!("{i}:_"), None),
+            };
+            if tracing {
+                if !place.layout.is_empty() {
+                    place.layout.push(' ');
+                }
+                place.layout.push_str(&kind);
+            }
+            if place.translation.is_none()
+                && let Some(address) = constant
+            {
+                place.translation = read_translation(address);
+            }
+        }
+        place
+    }
+
+    /// Sets this draw's viewports and scissors `shift` pixels further right
+    /// and down ([`State::hud_shift`]); [`State::unshift_hud`] puts the
+    /// title's back.
+    fn shift_hud(&self, list: &HostList, (dx, dy): (f32, f32)) {
+        let moved: Vec<D3D12_VIEWPORT> = self
+            .viewports
+            .iter()
+            .map(|v| D3D12_VIEWPORT { TopLeftX: v.TopLeftX + dx, TopLeftY: v.TopLeftY + dy, ..*v })
+            .collect();
+        let (ix, iy) = (dx.round() as i32, dy.round() as i32);
+        let rects: Vec<RECT> = self
+            .scissors
+            .iter()
+            .map(|r| RECT { left: r.left + ix, top: r.top + iy, right: r.right + ix, bottom: r.bottom + iy })
+            .collect();
+        viewports(list, &moved);
+        scissors(list, &rects);
+    }
+
+    fn unshift_hud(&self, list: &HostList) {
+        viewports(list, &self.viewports);
+        scissors(list, &self.scissors);
+    }
+
+    /// The x and y translation of the bound UI transform: the fourth and
+    /// eighth floats (rows 0 and 1) of the 768-byte constant buffer in the
+    /// first root table (as in Larp 1.3.1 v12).
+    fn hud_translation(&self) -> Option<(f32, f32)> {
+        let Root::Table(table) = self.roots_ref(false).first()? else { return None };
+        let View::Constant(address, 768) = crate::descriptor::view(*table)? else { return None };
+        read_translation(address)
+    }
+
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
         if compute {
             &self.compute
@@ -10560,12 +10756,19 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
+            let hud = self.hud_shift();
+            if let Some(shift) = hud {
+                self.shift_hud(list, shift);
+            }
             list.note_gpu_work();
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if hud.is_some() {
+                self.unshift_hud(list);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -10742,6 +10945,10 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
+            let hud = self.hud_shift();
+            if let Some(shift) = hud {
+                self.shift_hud(list, shift);
+            }
             list.note_gpu_work();
             // SAFETY: an open list with everything set.
             unsafe {
@@ -10757,6 +10964,9 @@ impl State {
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 }
             };
+            if hud.is_some() {
+                self.unshift_hud(list);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -11990,6 +12200,26 @@ fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
 
 fn f32_array_eq<const N: usize>(a: &[f32; N], b: &[f32; N]) -> bool {
     a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+/// What [`State::hud_place`] found of a HUD draw.
+#[derive(Default)]
+struct HudPlace {
+    translation: Option<(f32, f32)>,
+    source: Option<usize>,
+    layout: String,
+}
+
+/// The x and y translation of a UI transform at `address`: its fourth and
+/// eighth floats (rows 0 and 1).
+fn read_translation(address: u64) -> Option<(f32, f32)> {
+    let mut bytes = [0u8; 32];
+    if !crate::host::read_into(address as *const u8, &mut bytes) {
+        return None;
+    }
+    let x = f32::from_le_bytes(bytes[12..16].try_into().ok()?);
+    let y = f32::from_le_bytes(bytes[28..32].try_into().ok()?);
+    (x.is_finite() && y.is_finite()).then_some((x, y))
 }
 
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {

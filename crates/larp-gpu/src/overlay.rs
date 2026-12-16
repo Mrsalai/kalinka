@@ -165,6 +165,7 @@ pub(crate) fn show_in_corner(panel: Panel) {
 /// Shows no panel in the corner from the next present on.
 pub(crate) fn hide_corner() {
     take_away(Place::Corner);
+    crate::hud_layout::clear_fps_panel();
 }
 
 /// F9 size relative to the monitor's text scale. At 96 DPI, 50% of the
@@ -1209,6 +1210,10 @@ mod copy {
             Place::Top => ((width - f.Width) / 2, inset),
             Place::Alert => alert_at(width, height, room, f.Width, f.Height, inset).map(|(_, x, y)| (x, y))?,
         };
+        if matches!(place, Place::Corner) {
+            // Where the F9 panel is, for the dynamic HUD placements.
+            crate::hud_layout::note_fps_panel((x, y, f.Width, f.Height), (width, height));
+        }
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
