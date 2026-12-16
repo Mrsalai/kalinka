@@ -104,15 +104,15 @@ For Series S DLAA, select an output resolution up to 2560×1440, then choose DLS
 
 With DLSS, FSR or XeSS, Auto selects Quality on Series S and Performance on Series X. Scaled render sizes round to whole 16-pixel tiles to keep reflection buffers aligned: at 1920×1080, Quality renders at 1280×720 and Performance renders at 960×544 on either profile (1920×1088 for Series X Performance at 3840×2160). DLAA uses the exact output resolution. The launcher shows the expected input size beside each mode. Press F9 to see the game’s actual render and output sizes. The separate DLSS model preset changes how DLSS processes the image.
 
-In F10, **Picture → Frame-rate cap** (`frame_rate`) limits rendered frames before frame generation. F9 shows the rendered rate first and the estimated output rate in parentheses when frame generation is active. At 2×, 30 rendered FPS gives about 60 output FPS and 60 gives about 120. For an unexpected reading, include the F9 figures and, for DLSS, the `presented_each` value from the `DLSS frame generation: running` line in `launcher.log`.
-
-**Untested → Desired frame rate** (`desired_fps`) is a separate game setting.
-
 Choose **Performance overlay size** in **Graphics** or **F10 → HDR & FX** to resize the F9 panel from 75% to 200%. The panel shrinks to fit smaller windows. The default is 100%. An explicit `LARP_PANEL_SCALE` value such as `125%` overrides the saved size.
 
 **XeSS frame generation** — Install **Intel XeSS** under **Runtimes**, set **Frame generation** to **2x**, then select **XeSS** as the **Frame generator** on NVIDIA or AMD. Restart the game. You can keep DLSS as your upscaler. This selects Intel’s swap chain and skips MFG Unlocker. It does not load a separate XeSS engine from an external SM86 pack.
 
 FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.
+
+In F10, **Picture → Frame-rate cap** (`frame_rate`) limits rendered frames before frame generation. F9 shows the rendered rate first and the estimated output rate in parentheses when frame generation is active. At 2×, 30 rendered FPS gives about 60 output FPS and 60 gives about 120. For an unexpected reading, include the F9 figures and, for DLSS, the `presented_each` value from the `DLSS frame generation: running` line in `launcher.log`.
+
+**Untested → Desired frame rate** (`desired_fps`) is a separate game setting.
 
 ### PC Setup
 
