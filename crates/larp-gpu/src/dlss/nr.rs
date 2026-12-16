@@ -384,8 +384,8 @@ fn required_vram(size: [u32; 2], work: [u32; 2]) -> u64 {
     pixels(size).saturating_mul(4).saturating_add(pixels(work).saturating_mul(8))
 }
 
-fn fits_budget(memory: Option<[u64; 4]>, required: u64) -> bool {
-    memory.is_some_and(|[budget, used, ..]| budget.saturating_sub(used) >= required)
+fn fits_budget(memory: Option<crate::cardmem::Figures>, required: u64) -> bool {
+    memory.is_some_and(|f| f.budget != 0 && f.budget.saturating_sub(f.used) >= required)
 }
 
 fn fresh_dispatch(serial: u64, last: u64) -> bool {
@@ -1214,7 +1214,7 @@ fn evaluate(
         // are made again.
         s.retire_made();
         s.reap();
-        if !fits_budget(host.video_memory(), required) {
+        if !fits_budget(crate::cardmem::fresh_figures(), required) {
             if s.budget_retry.is_none() {
                 tracing::info!("DLSS neural rendering: waiting for local GPU memory; presenting without enhancement");
             }
@@ -1550,8 +1550,22 @@ mod tests {
         assert!(!valid_surface(&desc, size, PROXY_FORMAT, kind));
         let required = required_vram(size, size);
         assert!(!fits_budget(None, required));
-        assert!(!fits_budget(Some([4, 8, 0, 0]), required));
-        assert!(fits_budget(Some([1 << 30, 0, 0, 0]), required));
+        assert!(!fits_budget(Some(memory(4, 4, 8)), required));
+        assert!(fits_budget(Some(memory(1 << 30, 1 << 30, 0)), required));
+    }
+
+    fn memory(budget: u64, system: u64, used: u64) -> crate::cardmem::Figures {
+        crate::cardmem::Figures { budget, system, used }
+    }
+
+    #[test]
+    fn neural_rendering_admission_uses_the_effective_card_limit() {
+        let gib = 1 << 30;
+        let required = 128 << 20;
+        assert!(fits_budget(Some(memory(8 * gib, 8 * gib, 6 * gib)), required));
+        assert!(!fits_budget(Some(memory(6 * gib, 8 * gib, 6 * gib)), required));
+        assert!(fits_budget(Some(memory(6 * gib, 8 * gib, 6 * gib - required)), required));
+        assert!(!fits_budget(Some(memory(0, 0, 0)), required));
     }
 
     #[test]
@@ -1563,8 +1577,8 @@ mod tests {
         assert!(retry.blocks(large, now));
         assert!(!retry.blocks(small, now));
         assert!(!retry.blocks(large, retry.after));
-        assert!(!fits_budget(Some([small - 1, 0, 0, 0]), small));
-        assert!(fits_budget(Some([small, 0, 0, 0]), small));
+        assert!(!fits_budget(Some(memory(small - 1, small - 1, 0)), small));
+        assert!(fits_budget(Some(memory(small, small, 0)), small));
     }
 
     #[test]
