@@ -955,16 +955,20 @@ pub(crate) fn report() {
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+    // A single missing timestamp rounds to 0.0 per frame in a typical
+    // report. Keep the raw count from the same sample for attribution.
+    let missed = FULL.swap(0, Ordering::Relaxed);
     tracing::info!(
         "the card's time by what ran (LARP_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
-         queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
+         queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); {missed} missing marks total in this report; \
+         the heaviest as ms a frame (stretches a \
          frame, the longest stretch in ms): {}; the draws of all pipelines by their last stage's program (the pixel \
          program where there is one), the heaviest thirty of {} as ms a frame: {}",
         queues[0].0,
         queues[0].1,
         queues[1].0,
         queues[1].1,
-        FULL.swap(0, Ordering::Relaxed) as f64 / frames,
+        missed as f64 / frames,
         heaviest.join("; "),
         last_stage.len(),
         draws.join("; ")
