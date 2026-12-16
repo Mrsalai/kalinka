@@ -433,7 +433,10 @@ fn drain(
                         let _ = file.flush();
                     }
                     let _ = stderr.write_all(&buf);
-                    break;
+                    // Keep draining: a Flush queued behind this error must
+                    // still get its ack in this pass, and the dropped-count
+                    // notice below must not run mid-batch.
+                    continue;
                 }
                 LogMsg::Flush(done) => {
                     ack = Some(done);
@@ -647,6 +650,53 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn flush_behind_an_urgent_error_in_the_same_batch_is_acked() {
+        let dir = Scratch::new("log-flush-after-error");
+        let path = dir.0.join("log");
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let file = Some(Arc::new(open_log(&path).unwrap()));
+        let queue = Queue::start(BlockOnce(Some(gate.clone())), file).unwrap();
+        // The worker blocks writing this line. While it is stuck, queue 60
+        // lines, an error, one tail line and a flush (exactly one batch),
+        // then close the channel so these are the last messages the worker
+        // sees. The drop counter is non-zero before the error, so the
+        // mid-batch notice of the old break lands before the tail line; the
+        // fix keeps the batch going, so the notice comes after it.
+        for i in 0..60 {
+            queue.enqueue_line(format!("line {i}\n").into_bytes());
+        }
+        queue.dropped.fetch_add(1, Ordering::Relaxed);
+        let pending = Arc::new(Mutex::new(Some(b"urgent error\n".to_vec())));
+        assert!(queue.reserve());
+        assert!(queue.tx.try_send(LogMsg::Error(pending.clone())).is_ok());
+        queue.enqueue_line(b"tail\n".to_vec());
+        let (ack, done) = mpsc::sync_channel(1);
+        assert!(queue.tx.try_send(LogMsg::Flush(ack)).is_ok());
+        let Queue { tx, .. } = queue;
+        drop(tx);
+        let (ready, result) = mpsc::channel();
+        let producer = thread::spawn(move || {
+            let acked = done
+                .recv_timeout(FLUSH_TIMEOUT + Duration::from_millis(100))
+                .is_ok();
+            let _ = ready.send(acked);
+        });
+        gate.wait();
+        gate.wait();
+        let acked = result.recv_timeout(Duration::from_secs(2)).unwrap();
+        producer.join().unwrap();
+        assert!(acked);
+        let log = fs::read_to_string(path).unwrap();
+        assert!(log.contains("line 59\n"));
+        assert!(log.contains("urgent error\n"));
+        let tail = log.find("tail\n").expect("tail line written");
+        let notice = log
+            .find("[logging: dropped 1 events while output was slow]\n")
+            .expect("dropped notice written");
+        assert!(tail < notice, "notice must not precede queued lines");
     }
 
     #[test]
