@@ -301,6 +301,8 @@ export default {
   "Network request failed.": "Ağ isteği başarısız oldu.",
   "GPU crash details": "GPU çökme ayrıntıları",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "GPU çökerse launcher.log dosyasına ek bilgi kaydeder. Performansı düşürebilir.",
+  "Diagnostic Mode": "Tanılama modu",
+  "Write detailed logs, GPU crash details and a crash dump next to crashes.log, to report a problem. May reduce performance.": "Bir sorunu bildirmek için ayrıntılı günlükleri, GPU çökme ayrıntılarını ve bir çökme döküm dosyasını crashes.log dosyasının yanına yazar. Performansı düşürebilir.",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "Bu sürüm için x86-64-v3 işlemci gerekir. Kullanılamayan özellikler: {0}.",
   "The cache folder does not exist yet. Prepare shaders first.": "Önbellek klasörü henüz yok. Önce gölgelendiricileri hazırlayın.",
   "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).": "Sürücü, vodka.exe için shader belleğini artırdı. Böylece 0x887A0005 hatası nedeniyle aygıtın sıfırlanma sıklığı azalır.",

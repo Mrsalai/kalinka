@@ -65,7 +65,8 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
     const reason = kind === 'play'
       ? /^GPU failure \(0x887A0005\)\. (DXGI_ERROR_DEVICE_HUNG \(0x887A0006\)|DXGI_ERROR_DEVICE_RESET \(0x887A0007\))\.$/.exec(raw)?.[1]
       : undefined
-    const details = kind === 'play' && !state.config.launch.gpuCrashDiagnostics
+    const { gpuCrashDiagnostics, diagnosticMode } = state.config.launch
+    const details = kind === 'play' && !gpuCrashDiagnostics && !diagnosticMode
       ? launchFields.find(field => field.key === 'gpuCrashDiagnostics') : undefined
     let text = t('GPU failure (0x{0})', gpuCode.toUpperCase())
     if (reason) text += ' · ' + reason

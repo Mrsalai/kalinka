@@ -301,6 +301,8 @@ export default {
   "Network request failed.": "Błąd żądania sieciowego.",
   "GPU crash details": "Szczegóły awarii GPU",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "Zapisuje dodatkowe informacje w launcher.log po awarii GPU. Może obniżyć wydajność.",
+  "Diagnostic Mode": "Tryb diagnostyczny",
+  "Write detailed logs, GPU crash details and a crash dump next to crashes.log, to report a problem. May reduce performance.": "Zapisuje szczegółowe logi, szczegóły awarii GPU i plik zrzutu awarii obok crashes.log, aby zgłosić problem. Może obniżyć wydajność.",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "Ta wersja wymaga procesora x86-64-v3. Niedostępne funkcje: {0}.",
   "The cache folder does not exist yet. Prepare shaders first.": "Folder pamięci podręcznej jeszcze nie istnieje. Najpierw przygotuj shadery.",
   "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).": "Sterownik przydziela więcej pamięci na shadery dla vodka.exe. Dzięki temu rzadziej dochodzi do resetów GPU z błędem 0x887A0005.",

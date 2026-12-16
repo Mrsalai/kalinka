@@ -301,6 +301,8 @@ export default {
   "Network request failed.": "فشل طلب الشبكة.",
   "GPU crash details": "تفاصيل تعطل بطاقة الرسومات",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "يحفظ تفاصيل إضافية في launcher.log عند تعطل بطاقة الرسومات. قد يقلل الأداء.",
+  "Diagnostic Mode": "وضع التشخيص",
+  "Write detailed logs, GPU crash details and a crash dump next to crashes.log, to report a problem. May reduce performance.": "يكتب سجلات مفصلة وتفاصيل أعطال بطاقة الرسومات وملف تفريغ للعطل بجانب crashes.log، للإبلاغ عن مشكلة. قد يقلل الأداء.",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "يتطلب هذا الإصدار معالجًا يدعم x86-64-v3. الميزات غير المتاحة: {0}.",
   "The cache folder does not exist yet. Prepare shaders first.": "مجلد ذاكرة التخزين المؤقت غير موجود بعد. حضّر المظللات أولًا.",
   "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).": "زاد برنامج التشغيل الذاكرة المخصصة للمظللات في vodka.exe للحد من عمليات إعادة ضبط الجهاز بسبب الخطأ 0x887A0005.",

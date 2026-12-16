@@ -299,6 +299,8 @@ export default {
   "Network request failed.": "Ошибка сетевого запроса.",
   "GPU crash details": "Подробности сбоев видеокарты",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "Сохраняет сведения о сбое видеокарты в launcher.log. Может снизить производительность.",
+  "Diagnostic Mode": "Режим диагностики",
+  "Write detailed logs, GPU crash details and a crash dump next to crashes.log, to report a problem. May reduce performance.": "Записывает подробные журналы, сведения о сбоях видеокарты и дамп сбоя рядом с crashes.log, чтобы сообщить о проблеме. Может снизить производительность.",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "Для этой версии нужен процессор x86-64-v3. Недоступные функции: {0}.",
   "Another launcher operation is in progress": "В лаунчере уже выполняется другая операция",
   "Stop the current operation before importing saves.": "Перед импортом сохранений остановите текущую операцию.",

@@ -467,7 +467,12 @@ fn mfg_unlocker_auto_resolves_and_requires_streamline() {
 }
 
 /// These overrides pass through unless the user explicitly selects a mode.
-const OPTIONAL_OVERRIDES: &[&str] = &["LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP_DS_SDL"];
+const OPTIONAL_OVERRIDES: &[&str] = &[
+    "LARP_D3D12_DRED",
+    "LARP_DIAGNOSTIC",
+    "LARP_DUALSENSE",
+    "LARP_DS_SDL",
+];
 
 /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
 /// without adding it to [`MANAGED_LARP_ENV_KEYS`] fails this test.
@@ -568,6 +573,7 @@ fn every_key_prepare_command_sets_is_managed() {
     launch.kept_mips_mb = Some(1024);
     launch.dstorage_cache_gb = Some(4);
     launch.gpu_crash_diagnostics = true;
+    launch.diagnostic_mode = true;
     let child = prepare_command(&config, &root, Kind::Play).unwrap();
     let set: Vec<String> = child
         .get_envs()
@@ -582,6 +588,7 @@ fn every_key_prepare_command_sets_is_managed() {
         "LARP_KEPT_MIPS_MB",
         "LARP_DSTORAGE_CACHE_GB",
         "LARP_D3D12_DRED",
+        "LARP_DIAGNOSTIC",
         "LARP_DUALSENSE",
         "LARP_DS_SDL",
     ] {
@@ -670,6 +677,7 @@ fn unmanaged_larp_overrides_pass_through() {
         "LARP_NO_MODS",
         "LARP_WARP",
         "LARP_D3D12_DRED",
+        "LARP_DIAGNOSTIC",
     ] {
         assert!(
             !is_managed_larp_env(key),
@@ -679,6 +687,44 @@ fn unmanaged_larp_overrides_pass_through() {
     // (a managed key matches whatever case the variable was set in)
     assert!(is_managed_larp_env("LARP_RESOLUTION"));
     assert!(is_managed_larp_env("LARP_CACHE_DIR"));
+}
+
+#[test]
+fn diagnostic_mode_sets_verbose_logs_and_crash_details_only_when_on() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("launcher");
+    let game = temp.path().join("game");
+    fs::create_dir_all(&game).unwrap();
+    fs::write(game.join(GAME_EXE), b"exe").unwrap();
+    let mut config = Config {
+        paths: config::Paths {
+            game_dir: game,
+            larp_exe: root.join("vodka.exe"),
+            data_dir: temp.path().join("data"),
+            cache_dir: temp.path().join("cache"),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let launch_env = |child: &Command, name: &str| {
+        child
+            .get_envs()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+    };
+    assert!(!config.launch.diagnostic_mode, "off by default");
+    let child = prepare_command(&config, &root, Kind::Play).unwrap();
+    assert_eq!(launch_env(&child, "LARP_DIAGNOSTIC"), None);
+    assert_eq!(launch_env(&child, "LARP_D3D12_DRED"), None);
+    assert_eq!(launch_env(&child, "LARP_LOG").as_deref(), Some("info"));
+    config.launch.diagnostic_mode = true;
+    let child = prepare_command(&config, &root, Kind::Play).unwrap();
+    assert_eq!(launch_env(&child, "LARP_DIAGNOSTIC").as_deref(), Some("1"));
+    assert_eq!(launch_env(&child, "LARP_D3D12_DRED").as_deref(), Some("1"));
+    assert_eq!(
+        launch_env(&child, "LARP_LOG").as_deref(),
+        Some("info,larp=debug")
+    );
 }
 
 #[test]

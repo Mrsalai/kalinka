@@ -300,6 +300,8 @@ export default {
   "Network request failed.": "ネットワーク要求に失敗しました。",
   "GPU crash details": "GPU クラッシュの詳細",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "GPU のクラッシュ後に、詳しい情報を launcher.log に保存します。パフォーマンスが低下する場合があります。",
+  "Diagnostic Mode": "診断モード",
+  "Write detailed logs, GPU crash details and a crash dump next to crashes.log, to report a problem. May reduce performance.": "問題を報告するために、詳細なログ、GPU クラッシュの詳細、クラッシュダンプを crashes.log と同じ場所に書き出します。パフォーマンスが低下する場合があります。",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "このビルドには x86-64-v3 対応の CPU が必要です。利用できない機能: {0}。",
   "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.": "vodka.exe と同じ場所に shader-replace フォルダーがありません。vodka-win64.zip の内容全体 (shader-replace を含む) を 1 つのフォルダーに展開してください。",
   "Another launcher operation is in progress": "ランチャーで別の操作を実行中です",
