@@ -1979,6 +1979,23 @@ fn append_removal_reason(text: &mut String, code: u32, ids: (u32, u32), reason: 
     text.push_str(&reason.replace(['\r', '\n'], " "));
 }
 
+fn failure_header(what: std::fmt::Arguments, removal: Option<((u32, u32), windows::core::Error)>) -> String {
+    let mut text = what.to_string();
+    if let Some((ids, error)) = removal {
+        append_removal_reason(&mut text, error.code().0 as u32, ids, &error.to_string());
+    }
+    text
+}
+
+#[test]
+fn failure_header_uses_the_queried_code_only_for_device_loss() {
+    let message = "submission failed";
+    assert_eq!(failure_header(format_args!("{message}"), None), message);
+    let error = windows::core::Error::from_hresult(windows::core::HRESULT(0x887a0007u32 as i32));
+    let header = failure_header(format_args!("{message}"), Some(((0x1002, 0x1234), error)));
+    assert!(header.starts_with("removed_hr=0x887A0007; adapter=1002:1234; submission failed; "));
+}
+
 #[test]
 fn the_removal_hresult_stays_on_the_failure_header() {
     for newline in ["\r", "\n", "\r\n"] {
@@ -1996,13 +2013,15 @@ fn the_removal_hresult_stays_on_the_failure_header() {
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
-    let mut text = what.to_string();
-    let mut removed = false;
-    if let Some(host) = host() {
+    let host = host();
+    let removal = host.as_ref().and_then(|host| {
         // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            removed = true;
-            append_removal_reason(&mut text, e.code().0 as u32, host.adapter_ids, &e.to_string());
+        unsafe { host.device.GetDeviceRemovedReason() }.err().map(|error| (host.adapter_ids, error))
+    });
+    let removed = removal.is_some();
+    let mut text = failure_header(what, removal);
+    if let Some(host) = host {
+        if removed {
             log_removal_context();
         }
         match host.log_messages() {
