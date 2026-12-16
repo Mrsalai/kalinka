@@ -1605,7 +1605,6 @@ export default {
   "Normal": "Обычный",
   "Strong": "Сильный",
   "Firm": "Жёсткий",
-  "Light at the end": "Лёгкий в конце",
   "Like the throttle": "Как газ",
   "Triggers: style": "Курки: стиль",
   "Triggers: weapon pull": "Курки: сопротивление оружия",

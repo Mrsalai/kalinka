@@ -1352,7 +1352,6 @@ export default {
   "Normal": "Normal",
   "Strong": "Forte",
   "Firm": "Firme",
-  "Light at the end": "Leve no final",
   "Like the throttle": "Como o acelerador",
   "Triggers: style": "Gatilhos: estilo",
   "Triggers: weapon pull": "Gatilhos: resistência da arma",

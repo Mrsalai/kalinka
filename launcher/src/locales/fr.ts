@@ -1592,7 +1592,6 @@ export default {
   "Normal": "Normal",
   "Strong": "Fort",
   "Firm": "Ferme",
-  "Light at the end": "Léger en fin de course",
   "Like the throttle": "Comme l'accélérateur",
   "Triggers: style": "Gâchettes : style",
   "Triggers: weapon pull": "Gâchettes : résistance de l'arme",

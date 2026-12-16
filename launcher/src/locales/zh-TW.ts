@@ -1589,7 +1589,6 @@ export default {
   "Normal": "正常",
   "Strong": "強",
   "Firm": "硬",
-  "Light at the end": "末端輕阻",
   "Like the throttle": "同油門",
   "Triggers: style": "扳機：樣式",
   "Triggers: weapon pull": "扳機：武器阻力",

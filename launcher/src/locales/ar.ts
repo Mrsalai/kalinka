@@ -1352,7 +1352,6 @@ export default {
   "Normal": "عادي",
   "Strong": "قوي",
   "Firm": "صلب",
-  "Light at the end": "خفيف في النهاية",
   "Like the throttle": "مثل دواسة الوقود",
   "Triggers: style": "الزنادان: النمط",
   "Triggers: weapon pull": "الزنادان: مقاومة السلاح",

@@ -1565,7 +1565,6 @@ export default {
   "Normal": "보통",
   "Strong": "강함",
   "Firm": "단단함",
-  "Light at the end": "끝에서 가볍게",
   "Like the throttle": "가속 페달처럼",
   "Triggers: style": "트리거: 스타일",
   "Triggers: weapon pull": "트리거: 무기 저항",

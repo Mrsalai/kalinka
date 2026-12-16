@@ -1352,7 +1352,6 @@ export default {
   "Normal": "Normal",
   "Strong": "Güçlü",
   "Firm": "Sert",
-  "Light at the end": "Sonunda hafif",
   "Like the throttle": "Gaz gibi",
   "Triggers: style": "Tetikler: stil",
   "Triggers: weapon pull": "Tetikler: silah direnci",

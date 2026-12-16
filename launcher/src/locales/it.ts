@@ -1352,7 +1352,6 @@ export default {
   "Normal": "Normale",
   "Strong": "Forte",
   "Firm": "Rigido",
-  "Light at the end": "Leggero a fine corsa",
   "Like the throttle": "Come l'acceleratore",
   "Triggers: style": "Grilletti: stile",
   "Triggers: weapon pull": "Grilletti: resistenza arma",
