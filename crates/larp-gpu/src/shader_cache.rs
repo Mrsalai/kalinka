@@ -1762,7 +1762,8 @@ mod tests {
         });
         assert_eq!(fixture.load(|| panic!("expected a hit")).unwrap(), shader());
         let shard = fixture.path.parent().unwrap();
-        assert_eq!(std::fs::read_dir(shard).unwrap().count(), 1);
+        // One entry plus the digest sidecar `Cache::store` publishes with it.
+        assert_eq!(std::fs::read_dir(shard).unwrap().count(), 2);
     }
 
     #[test]
