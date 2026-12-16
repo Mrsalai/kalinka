@@ -15799,10 +15799,20 @@ struct PresentIntervals {
     times: Vec<u32>,
     steps: Vec<u32>,
     previous: Option<u32>,
+    hitches: usize,
 }
 
 impl PresentIntervals {
-    fn report(&mut self, emit: impl FnOnce(&[u32], &[u32])) {
+    // Only count the hitches that qualify for a warning. A rounded duration
+    // in the log cannot recover the threshold or the startup exclusion.
+    fn record(&mut self, us: u32, threshold: u64, startup: impl FnOnce() -> bool) -> bool {
+        self.times.push(us);
+        let hitch = threshold != 0 && u64::from(us) >= threshold && !startup();
+        self.hitches += usize::from(hitch);
+        hitch
+    }
+
+    fn report(&mut self, emit: impl FnOnce(&[u32], &[u32], usize)) {
         // Count each transition in the window containing its second frame.
         // Save the chronological tail before sorting the samples in place.
         let times = &mut self.times;
@@ -15817,7 +15827,7 @@ impl PresentIntervals {
         self.steps.extend(times.windows(2).map(|w| w[0].abs_diff(w[1])));
         times.sort_unstable();
         self.steps.sort_unstable();
-        emit(times, &self.steps);
+        emit(times, &self.steps, std::mem::take(&mut self.hitches));
         times.clear();
         self.steps.clear();
     }
@@ -15827,12 +15837,12 @@ impl PresentIntervals {
 fn present_steps_include_the_boundary_without_counting_a_frame_twice() {
     let mut window = PresentIntervals::default();
     window.times.extend([40_000, 10_000]);
-    window.report(|times, steps| {
+    window.report(|times, steps, _| {
         assert_eq!(times, [10_000, 40_000]);
         assert_eq!(steps, [30_000]);
     });
     window.times.extend([90_000, 85_000]);
-    window.report(|times, steps| {
+    window.report(|times, steps, _| {
         assert_eq!(times, [85_000, 90_000]);
         assert_eq!(steps, [5_000, 80_000]);
     });
@@ -15842,21 +15852,34 @@ fn present_steps_include_the_boundary_without_counting_a_frame_twice() {
 #[test]
 fn present_steps_keep_a_lone_initial_stall_and_handle_one_frame_windows() {
     let mut window = PresentIntervals::default();
-    window.report(|_, _| unreachable!());
+    window.report(|_, _, _| unreachable!());
     window.times.push(6_000_000);
-    window.report(|_, _| unreachable!());
+    window.report(|_, _, _| unreachable!());
     assert_eq!(window.times, [6_000_000]);
     window.times.push(20_000);
-    window.report(|times, steps| {
+    window.report(|times, steps, _| {
         assert_eq!(times, [20_000, 6_000_000]);
         assert_eq!(steps, [5_980_000]);
     });
     window.times.push(50_000);
-    window.report(|times, steps| {
+    window.report(|times, steps, _| {
         assert_eq!(times, [50_000]);
         assert_eq!(steps, [30_000]);
     });
     assert!(window.times.is_empty());
+}
+
+#[test]
+fn present_hitches_share_the_warning_threshold_and_reporting_window() {
+    let mut window = PresentIntervals::default();
+    assert!(window.record(65_000, 65_000, || false));
+    window.report(|_, _, _| unreachable!());
+    assert!(!window.record(64_999, 65_000, || unreachable!()));
+    assert!(!window.record(150_000, 65_000, || true));
+    window.report(|times, _, hitches| assert_eq!((times.len(), hitches), (3, 1)));
+    assert_eq!(window.hitches, 0);
+    assert!(!window.record(200_000, 0, || unreachable!()));
+    window.report(|_, _, hitches| assert_eq!(hitches, 0));
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -15907,15 +15930,15 @@ impl Meter {
     /// not say. The title moves its world by the time its frame before took,
     /// so what shows as uneven motion is the change from
     /// one time to the next.
-    fn intervals_line(&mut self) {
-        self.intervals.report(|times, steps| {
+    fn intervals_line(&mut self, threshold_us: u64) {
+        self.intervals.report(|times, steps, hitches| {
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
                  {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; \
-                 total interval {} us",
+                 total interval {} us; hitches {hitches} at threshold {threshold_us} us",
                 times.len(),
                 at(times, 0.0),
                 at(times, 0.5),
@@ -15947,8 +15970,7 @@ impl Meter {
         };
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
-            self.intervals.times.push(dt_us);
-            if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
+            if self.intervals.record(dt_us, thresh, crate::pipeline::startup_active) {
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
                 tracing::warn!(
@@ -16193,7 +16215,7 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
-            self.intervals_line();
+            self.intervals_line(thresh);
             crate::submitahead::line(frames);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
