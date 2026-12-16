@@ -775,6 +775,19 @@ fn set_worker_priority(priority: i32, burst: bool) -> bool {
     }
 }
 
+// Keep the first successful reader available even in a one-worker run.
+fn can_yield_read(burst: bool, reader: usize, waiters: usize) -> bool {
+    !burst && reader != 0 && waiters == 0
+}
+
+#[test]
+fn victory_preserves_progress_for_readers_and_waiters() {
+    assert!(!can_yield_read(false, 0, 0));
+    assert!(!can_yield_read(false, 1, 1));
+    assert!(!can_yield_read(true, 2, 0));
+    assert!(can_yield_read(false, 1, 0));
+}
+
 /// Run the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
     crate::modules::placement::bind_background_ecores(true);
@@ -865,7 +878,10 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
             scheduler.finished.notify_all();
         }
         // Adapted from VIctory Bogdy v2.4.0, d38b4ba. Never sleep with the scheduler locked.
-        if !burst && larp_gpu::list::victory_yield_requested() {
+        if can_yield_read(burst, reader, lanes.finished_waiters)
+            && larp_gpu::list::victory_yield_requested()
+            && !lanes.lanes.values().any(|lane| lane.class >= 2 && !lane.reads.is_empty())
+        {
             drop(lanes);
             let stop = std::time::Instant::now() + std::time::Duration::from_millis(4);
             while larp_gpu::list::victory_yield_requested() && std::time::Instant::now() < stop {

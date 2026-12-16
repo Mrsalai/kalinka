@@ -12,7 +12,7 @@ Open Settings → Advanced → VIctory performance (experimental), then start Pl
 
 - All GPUs use VODKA's existing selective startup path while the profile is on. The engine can preload pipelines from prior draw history when available and permitted by the preload policy. An explicit `LARP_LAZY_DRAWN_REPLAY=0` still opts out of this replay. A first visit to a scene can stall while a new pipeline is compiled. Prepare Shaders is unchanged.
 - Radeon uses a higher temporary priority for the thread rewriting shared tables. The writer releases its locks before restoring the previous priority. Translator priority continues to follow the runtime settings.
-- After publishing a read, a primary storage worker can pause while list submission is pending. It checks every 250 microseconds against a 4 ms deadline without holding the scheduler lock. Windows scheduling may delay wakeup. This can trade streaming throughput for shorter frame stalls.
+- After publishing a read, a secondary reader in the primary pool can pause while list submission is pending. The first reader and burst workers stay available. Pending completion waiters or queued high-priority reads prevent a new pause. It checks every 250 microseconds against a 4 ms deadline without holding the scheduler lock. Windows scheduling may delay wakeup. This can trade streaming throughput for shorter frame stalls.
 - No changes to shader code, quality switches, graphics drivers, OS settings or save format. VODKA retains its automatic RAM and worker caps. This profile does not import VIctory shader packs, caches, launch scripts or binaries.
 
 ## Compare

@@ -493,7 +493,6 @@ pub(super) fn submitting() -> bool {
     SUBMITTING.load(Acquire) != 0
 }
 
-
 fn default_on_flag(asked: Option<&str>) -> bool {
     !asked.map(str::trim).is_some_and(|v| {
         v == "0"
