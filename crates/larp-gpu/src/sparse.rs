@@ -200,6 +200,22 @@ impl Idle {
     }
 }
 
+fn still_idle(mapped: bool, users: u32, idle_at: Option<u64>, queued_at: u64) -> bool {
+    mapped && users == 0 && idle_at == Some(queued_at)
+}
+
+#[test]
+fn an_expired_geometry_deadline_cannot_reclaim_a_reused_chunk() {
+    let mut idle = Idle::new();
+    idle.push((10, 4, 7), true, 4);
+    let (at, _, _) = idle.pop_due(10 + HOT_GEOMETRY_US).unwrap();
+    assert!(still_idle(true, 0, Some(10), at));
+    assert!(!still_idle(true, 1, Some(10), at));
+    assert!(!still_idle(true, 0, Some(11), at));
+    assert!(!still_idle(true, 0, None, at));
+    assert!(!still_idle(false, 0, Some(10), at));
+}
+
 #[test]
 fn pressured_geometry_can_pass_older_idle_rt_chunks() {
     let mut idle = Idle::new();
@@ -552,7 +568,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         while let Some((at, id, c)) = idle.pop_due(now) {
             let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
+            if !e.chunks.get(&c).is_some_and(|k| still_idle(k.mapped, k.users, k.idle_at, at)) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
