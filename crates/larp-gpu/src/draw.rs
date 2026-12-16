@@ -3989,13 +3989,39 @@ impl Had {
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
+    /// `(list_id, indirect_epoch, texture_writes)` when the cached root
+    /// arguments at each bind point were recorded. When any component changes
+    /// on the same root signature (a barrier, copy, clear, foreign pass,
+    /// texture write transition, or RTAS build/copy), cached `Arg::Table`,
+    /// `Arg::Srv`, and `Arg::Cbv` entries are cleared so D3D12 receives fresh
+    /// `Set*Root*` calls as required by `DATA_STATIC_WHILE_SET_AT_EXECUTE`.
+    epoch: [(u64, u64, u64); 2],
 }
 
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
-    fn begin(&mut self, compute: bool) {
-        self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
+    fn begin(&mut self, compute: bool, epoch: (u64, u64, u64)) {
+        let slot = usize::from(compute);
+        self.had[slot].iter_mut().for_each(|h| h.kind = 0);
+        self.epoch[slot] = epoch;
+    }
+
+    /// Invalidates cached descriptor tables and static-while-set root views
+    /// (`Arg::Table`, `Arg::Srv`, `Arg::Cbv`) at `compute` when the host
+    /// list's write/barrier epoch changed since the last bind. Root constants
+    /// and root UAVs (`DATA_VOLATILE`) remain valid across barriers.
+    #[inline]
+    fn sync_epoch(&mut self, compute: bool, epoch: (u64, u64, u64)) {
+        let slot = usize::from(compute);
+        if self.epoch[slot] != epoch {
+            self.epoch[slot] = epoch;
+            for h in &mut self.had[slot] {
+                if h.kind == Arg::Table as u8 || h.kind == Arg::Srv as u8 || h.kind == Arg::Cbv as u8 {
+                    h.kind = 0;
+                }
+            }
+        }
     }
 
     fn forget(&mut self, compute: bool, param: u32) {
@@ -5488,6 +5514,7 @@ impl State {
             self.host_roots = [0; 2];
         }
         let root = p.root.as_raw() as usize;
+        let sent_epoch = (list.id(), list.indirect_epoch(), list.texture_writes());
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
@@ -5498,7 +5525,7 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
-            self.sent.begin(compute);
+            self.sent.begin(compute, sent_epoch);
             let list_id = list.id();
             if self.kept_list != list_id {
                 self.kept_list = list_id;
@@ -5508,6 +5535,8 @@ impl State {
             }
             // Root signatures shared by consecutive PSOs are already held.
             self.keep_unk(list, root, p.root_unk.as_ref());
+        } else {
+            self.sent.sync_epoch(compute, sent_epoch);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -14065,6 +14094,59 @@ mod promoted_stage_cache_tests {
         assert_eq!(state.table_srv_slot_cache[&HELD_KEY].slot, 11);
         assert_eq!(holds, [9, 10, 11]);
         assert_eq!(state.singles.remaining, 12..15);
+    }
+
+    #[test]
+    fn sent_invalidates_static_root_bindings_on_epoch_or_texture_write_change() {
+        let mut sent = Sent::default();
+        let e0 = (10, 3, 7);
+        sent.begin(false, e0);
+        sent.begin(true, e0);
+
+        // Seed graphics and compute bind points with every Arg kind.
+        for compute in [false, true] {
+            for (param, kind, val) in [
+                (0u32, Arg::Table, 0x1000u64),
+                (1, Arg::Srv, 0x2000),
+                (2, Arg::Cbv, 0x3000),
+                (3, Arg::Uav, 0x4000),
+            ] {
+                let h = sent.at(compute, param);
+                h.kind = kind as u8;
+                h.value = val;
+            }
+            let hc = sent.at(compute, 4);
+            hc.kind = Arg::Constants as u8;
+            hc.set_words(&[1, 2, 3, 4]);
+        }
+
+        // Same epoch preserves every cached binding on both bind points.
+        sent.sync_epoch(false, e0);
+        assert_eq!(sent.at(false, 0).kind, Arg::Table as u8);
+        assert_eq!(sent.at(false, 1).kind, Arg::Srv as u8);
+        assert_eq!(sent.at(false, 2).kind, Arg::Cbv as u8);
+        assert_eq!(sent.at(false, 3).kind, Arg::Uav as u8);
+        assert_eq!(sent.at(false, 4).kind, Arg::Constants as u8);
+
+        // Bumping indirect_epoch invalidates Table/Srv/Cbv on graphics only,
+        // keeping Uav, Constants, and compute untouched.
+        let e1 = (10, 4, 7);
+        sent.sync_epoch(false, e1);
+        assert_eq!(sent.at(false, 0).kind, 0);
+        assert_eq!(sent.at(false, 1).kind, 0);
+        assert_eq!(sent.at(false, 2).kind, 0);
+        assert_eq!(sent.at(false, 3).kind, Arg::Uav as u8);
+        assert_eq!(sent.at(false, 4).kind, Arg::Constants as u8);
+        assert_eq!(sent.at(true, 0).kind, Arg::Table as u8);
+
+        // Bumping texture_writes invalidates Table/Srv/Cbv on compute too.
+        let e2 = (10, 4, 8);
+        sent.sync_epoch(true, e2);
+        assert_eq!(sent.at(true, 0).kind, 0);
+        assert_eq!(sent.at(true, 1).kind, 0);
+        assert_eq!(sent.at(true, 2).kind, 0);
+        assert_eq!(sent.at(true, 3).kind, Arg::Uav as u8);
+        assert_eq!(sent.at(true, 4).kind, Arg::Constants as u8);
     }
 
     #[test]

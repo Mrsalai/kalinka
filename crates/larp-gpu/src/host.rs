@@ -13168,10 +13168,18 @@ impl HostList {
         self.rt_read.store(true, Ordering::Relaxed);
     }
 
+    #[inline(always)]
+    fn mark_rt_write(rt_write: &std::sync::atomic::AtomicBool, indirect_epoch: &std::sync::atomic::AtomicU64) {
+        rt_write.store(true, Ordering::Relaxed);
+        indirect_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Notes that this list recorded a ray-tracing structure/positions write so
-    /// cross-queue submissions carrying RT reads or writes are ordered against it.
+    /// cross-queue submissions carrying RT reads or writes are ordered against it,
+    /// and advances the invalidation epoch so subsequent draws/dispatches on the
+    /// same list re-emit static-while-set root bindings (e.g. RTAS SRVs).
     pub(crate) fn note_rt_write(&self) {
-        self.rt_write.store(true, Ordering::Relaxed);
+        Self::mark_rt_write(&self.rt_write, &self.indirect_epoch);
     }
 
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:
@@ -19272,6 +19280,17 @@ mod lazy_touch_and_submit_tests {
                 assert_eq!(dirty.swap(0, Ordering::Relaxed), DIRTY_SCRATCH | a | b);
             }
         }
+    }
+
+    #[test]
+    fn note_rt_write_advances_indirect_epoch() {
+        let rt_write = std::sync::atomic::AtomicBool::new(false);
+        let epoch = std::sync::atomic::AtomicU64::new(5);
+        HostList::mark_rt_write(&rt_write, &epoch);
+        assert!(rt_write.load(Ordering::Relaxed));
+        assert_eq!(epoch.load(Ordering::Relaxed), 6);
+        HostList::mark_rt_write(&rt_write, &epoch);
+        assert_eq!(epoch.load(Ordering::Relaxed), 7);
     }
 
     #[test]
