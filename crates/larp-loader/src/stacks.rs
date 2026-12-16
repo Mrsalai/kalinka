@@ -72,7 +72,7 @@ pub fn dump_stacks() {
     };
     if snapshot == INVALID_HANDLE_VALUE {
         let error = std::io::Error::last_os_error();
-        let _ = writeln!(std::io::stderr(), "larp: stack snapshot failed: {error}");
+        let _ = snapshot_failure(&mut std::io::stderr(), error);
         return;
     }
     let mut ids = Vec::new();
@@ -80,22 +80,26 @@ pub fn dump_stacks() {
     let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
     entry.dwSize = size_of::<THREADENTRY32>() as u32;
     // SAFETY: `snapshot` is open; `entry` is sized.
-    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    let mut more = unsafe {
+        windows_sys::Win32::Foundation::SetLastError(0);
+        Thread32First(snapshot, &mut entry)
+    } != 0;
     while more {
         if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
             ids.push(entry.th32ThreadID);
         }
         // SAFETY: as above.
-        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+        more = unsafe {
+            windows_sys::Win32::Foundation::SetLastError(0);
+            Thread32Next(snapshot, &mut entry)
+        } != 0;
     }
     // Thread32Next normally ends with ERROR_NO_MORE_FILES. Save the
     // status before closing the snapshot can change last-error.
     let error = std::io::Error::last_os_error();
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
-    if error.raw_os_error() != Some(windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES as i32) {
-        let _ = writeln!(std::io::stderr(), "larp: incomplete stack enumeration: {error}");
-    }
+    let _ = enumeration_status(&mut std::io::stderr(), error);
     let mut stderr = std::io::stderr();
     let _ = writeln!(stderr, "larp: stacks of {} threads", ids.len());
     let mut counts = StackCounts::default();
@@ -127,6 +131,35 @@ pub fn dump_stacks() {
         unsafe { CloseHandle(thread) };
     }
     let _ = counts.finish(&mut stderr);
+}
+
+fn snapshot_failure(out: &mut impl Write, error: std::io::Error) -> std::io::Result<()> {
+    writeln!(out, "larp: stack snapshot failed: {error}")
+}
+
+fn enumeration_status(out: &mut impl Write, error: std::io::Error) -> std::io::Result<()> {
+    // A compatibility layer might leave the cleared last-error untouched.
+    // Do not turn that into an assertion that enumeration failed.
+    match error.raw_os_error() {
+        Some(0) => Ok(()),
+        Some(code) if code == windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES as i32 => Ok(()),
+        _ => writeln!(out, "larp: stack enumeration returned: {error}"),
+    }
+}
+
+#[test]
+fn stack_walk_reports_only_explicit_enumeration_errors() {
+    use std::io::Error;
+    let mut log = Vec::new();
+    for code in [0, windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES as i32] {
+        enumeration_status(&mut log, Error::from_raw_os_error(code)).unwrap();
+    }
+    assert!(log.is_empty());
+    enumeration_status(&mut log, Error::from_raw_os_error(5)).unwrap();
+    assert!(log.starts_with(b"larp: stack enumeration returned: "));
+    log.clear();
+    snapshot_failure(&mut log, Error::from_raw_os_error(5)).unwrap();
+    assert!(log.starts_with(b"larp: stack snapshot failed: "));
 }
 
 // A header announces the attempt. Only the footer confirms the walk returned.
