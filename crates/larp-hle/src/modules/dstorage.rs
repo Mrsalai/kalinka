@@ -1251,7 +1251,7 @@ impl Request {
     /// Our file object for a file-backed request (`None` for memory sources,
     /// unsupported options that never dereference `source`, or null; larp #5461).
     fn file_source(&self) -> Option<*mut Instance<File>> {
-        (self.options & !(ZLIB | BCPACK) == 0 && self.options & MEMORY_SOURCE == 0 && !self.source.is_null())
+        (self.options & !(ZLIB | BCPACK) == 0 && !self.source.is_null())
             .then(|| self.source.cast_mut().cast())
     }
 }
