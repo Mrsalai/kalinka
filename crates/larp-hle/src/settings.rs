@@ -339,7 +339,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
-        Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
+        Target::NeuralRendering => {
+            larp_gpu::dlss::nr::ask_backend(value == Some(2.0));
+            larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0))
+        }
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
@@ -2078,6 +2081,8 @@ mod tests {
         assert_eq!(parse(def, "default"), Some(None));
         assert_eq!(parse(def, "off"), Some(Some(0)));
         assert_eq!(parse(def, "on"), Some(Some(1)));
+        assert_eq!(parse(def, "amd"), Some(Some(2)));
+        assert_eq!(def.choices[2].value, 2.0, "the AMD backend's value");
         assert_eq!(parse(def, "unknown"), None);
     }
 
