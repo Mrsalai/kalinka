@@ -168,14 +168,14 @@ extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut S
         Ok(id) => ScreenshotResult::sdr(&id).map_or(E_FAIL, |value| put(result, value)),
         Err(e) => {
             static FIRST: std::sync::Once = std::sync::Once::new();
-            FIRST.call_once(|| tracing::warn!(error = %e, "screenshot: PNG not saved, check the data directory and try again in photo mode (said once)"));
+            FIRST.call_once(|| tracing::warn!(error = %e, "screenshot: PNG not saved, check the Pictures folder and try again in photo mode (said once)"));
             E_FAIL
         }
     }
 }
 
 fn save_screenshot() -> Result<String, Box<dyn std::error::Error>> {
-    let folder = larp_core::config::Config::load()?.data_subdir("screenshots")?;
+    let folder = super::photo_folder::photo_folder()?;
     let (id, png) = larp_gpu::capture::photo::capture_png()?;
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -190,7 +190,7 @@ fn save_screenshot() -> Result<String, Box<dyn std::error::Error>> {
         let _ = std::fs::remove_file(&path);
         return Err(error.into());
     }
-    tracing::info!(%local_id, "screenshot: saved PNG in the data directory's screenshots folder");
+    tracing::info!(path = %path.display(), "screenshot: saved PNG");
     Ok(local_id)
 }
 
