@@ -5481,6 +5481,10 @@ impl State {
         if !compute {
             self.flush_replay(list);
         }
+        // Flush any coalesced title barriers BEFORE binding root descriptors
+        // and descriptor tables so `DATA_STATIC_WHILE_SET_AT_EXECUTE` windows
+        // begin strictly after the barrier on the host command list.
+        list.flush_pending_barriers();
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
