@@ -588,15 +588,18 @@ mod tests {
         let path = dir.0.join("log");
         let (writer, gate) = stalled(&path);
         let queue = writer.queue.clone().unwrap();
+        // The worker is already parked by stalled(). Fill the queue before
+        // locking stderr or starting the watchdog. Formatting 1024 tracing
+        // events under the lock can itself stall a busy test runner.
+        for _ in 0..QUEUE_CAP {
+            writer.make_writer().write_all(b"queued\n").unwrap();
+        }
         let sub = with_writer(EnvFilter::new("info"), writer);
         let (done, ready) = mpsc::channel();
         // A fallback that takes the real stderr lock cannot signal completion.
         let stderr = io::stderr().lock();
         let producer = thread::spawn(move || {
             tracing::subscriber::with_default(sub, || {
-                for _ in 0..QUEUE_CAP {
-                    tracing::info!("queued");
-                }
                 let start = Instant::now();
                 for _ in 0..4 {
                     tracing::error!("urgent failure");
