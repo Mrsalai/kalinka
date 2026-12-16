@@ -225,6 +225,7 @@ dependencies = [
  "blake3",
  "clap",
  "larp-core",
+ "larp-formats",
  "larp-game",
  "larp-gpu",
  "larp-hle",
@@ -260,6 +261,7 @@ dependencies = [
 name = "larp-formats"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "fast-bcpack",
 ]
 
