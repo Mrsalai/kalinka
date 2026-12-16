@@ -15794,6 +15794,71 @@ fn hitch_counters_skip_disabled_sampling_and_drain_once_per_present() {
     assert_eq!(take_hitch_counters(65_000, &counters, &mut previous, || 1), ([0; 10], 0));
 }
 
+#[derive(Default)]
+struct PresentIntervals {
+    times: Vec<u32>,
+    steps: Vec<u32>,
+    previous: Option<u32>,
+}
+
+impl PresentIntervals {
+    fn report(&mut self, emit: impl FnOnce(&[u32], &[u32])) {
+        // Count each transition in the window containing its second frame.
+        // Save the chronological tail before sorting the samples in place.
+        let times = &mut self.times;
+        let Some(&first) = times.first() else { return };
+        if let Some(previous) = self.previous {
+            self.steps.push(previous.abs_diff(first));
+        } else if times.len() == 1 {
+            // Keep a lone first interval until we have a pair to compare.
+            return;
+        }
+        self.previous = times.last().copied();
+        self.steps.extend(times.windows(2).map(|w| w[0].abs_diff(w[1])));
+        times.sort_unstable();
+        self.steps.sort_unstable();
+        emit(times, &self.steps);
+        times.clear();
+        self.steps.clear();
+    }
+}
+
+#[test]
+fn present_steps_include_the_boundary_without_counting_a_frame_twice() {
+    let mut window = PresentIntervals::default();
+    window.times.extend([40_000, 10_000]);
+    window.report(|times, steps| {
+        assert_eq!(times, [10_000, 40_000]);
+        assert_eq!(steps, [30_000]);
+    });
+    window.times.extend([90_000, 85_000]);
+    window.report(|times, steps| {
+        assert_eq!(times, [85_000, 90_000]);
+        assert_eq!(steps, [5_000, 80_000]);
+    });
+    assert!(window.times.is_empty() && window.steps.is_empty());
+}
+
+#[test]
+fn present_steps_keep_a_lone_initial_stall_and_handle_one_frame_windows() {
+    let mut window = PresentIntervals::default();
+    window.report(|_, _| unreachable!());
+    window.times.push(6_000_000);
+    window.report(|_, _| unreachable!());
+    assert_eq!(window.times, [6_000_000]);
+    window.times.push(20_000);
+    window.report(|times, steps| {
+        assert_eq!(times, [20_000, 6_000_000]);
+        assert_eq!(steps, [5_980_000]);
+    });
+    window.times.push(50_000);
+    window.report(|times, steps| {
+        assert_eq!(times, [50_000]);
+        assert_eq!(steps, [30_000]);
+    });
+    assert!(window.times.is_empty());
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -15807,7 +15872,7 @@ struct Meter {
     /// presents since the last logged line, in microseconds
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
-    intervals: Vec<u32>,
+    intervals: PresentIntervals,
     hitch_drawn: u64,
     prep_copies: HitchCopies,
     back_copies: HitchCopies,
@@ -15827,7 +15892,7 @@ impl Meter {
             drawn: crate::draw::drawn(),
             logged: now,
             presented: None,
-            intervals: Vec::new(),
+            intervals: PresentIntervals::default(),
             hitch_drawn: 0,
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
@@ -15843,11 +15908,7 @@ impl Meter {
     /// so what shows as uneven motion is the change from
     /// one time to the next.
     fn intervals_line(&mut self) {
-        let mut times = std::mem::take(&mut self.intervals);
-        if times.len() >= 2 {
-            let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
-            times.sort_unstable();
-            steps.sort_unstable();
+        self.intervals.report(|times, steps| {
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
@@ -15856,19 +15917,17 @@ impl Meter {
                  {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; \
                  total interval {} us",
                 times.len(),
-                at(&times, 0.0),
-                at(&times, 0.5),
-                at(&times, 0.95),
-                at(&times, 0.99),
-                at(&times, 1.0),
-                at(&steps, 0.5),
-                at(&steps, 0.95),
-                at(&steps, 1.0),
+                at(times, 0.0),
+                at(times, 0.5),
+                at(times, 0.95),
+                at(times, 0.99),
+                at(times, 1.0),
+                at(steps, 0.5),
+                at(steps, 0.95),
+                at(steps, 1.0),
                 times.iter().map(|&us| u64::from(us)).sum::<u64>(),
             );
-        }
-        times.clear();
-        self.intervals = times;
+        });
     }
 
     /// Counts a presented frame.
@@ -15888,7 +15947,7 @@ impl Meter {
         };
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
-            self.intervals.push(dt_us);
+            self.intervals.times.push(dt_us);
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
