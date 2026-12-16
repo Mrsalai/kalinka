@@ -212,15 +212,21 @@ fn replacement_inputs() {
                 fs::read_to_string(path).unwrap(),
             ]
         });
+    // Source changes and compiler changes are reviewed independently.
+    pin(
+        "replacement sources",
+        sources,
+        "58ecdef4c056987374a82507391ec31108994b0fc3a985054c2c2421603e12cd",
+    );
     let build = include_str!("../../../apps/larp/build.rs");
     pin(
-        "replacement sources and compiler options including Full tile reduction and atlas broadcasts",
-        sources.chain([
-            section(build, "const STAGES:", "fn modified(").to_owned(),
-            section(build, "fn compile(", "fn stage_replacements(").to_owned(),
-            section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
-        ]),
-        "de1ed286d085f02992a2f37b5b621bece5bb234eb3b5a1faab2d39b7f06137dd",
+        "replacement compiler settings and build logic",
+        [
+            section(build, "const STAGES:", "fn modified("),
+            section(build, "fn compile(", "fn stage_replacements("),
+            section(build, "fn replacements()", "compile_pending(jobs,"),
+        ],
+        "5c17a95863adf11c389215bb47415e7b491f364fa99f64797fbd2ed19d180a6c",
     );
 }
 
