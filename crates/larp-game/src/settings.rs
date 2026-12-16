@@ -106,8 +106,7 @@ pub enum TriggerOption {
     Aim,
     /// A vehicle's brake (L2): 0 off, 1 light, 2 medium, 3 firm.
     Brake,
-    /// A vehicle's throttle (R2): 0 off, 1 a gentle stop at its end, 2 the
-    /// lightest resistance all the way.
+    /// A vehicle's throttle (R2): 0 off, 1 the lightest resistance all the way.
     Throttle,
     /// A vehicle's brake buzzes at its end: 0 off, 1 on.
     BrakeBuzz,
@@ -916,9 +915,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "trigger_throttle",
         page: Page::Triggers,
         label: "Triggers: car throttle (R2)",
-        about: "Enhanced: R2 in a vehicle. Off: no resistance. Light at the end: a gentle stop at the end. Light: all the way.",
+        about: "Enhanced: R2 in a vehicle: off (free), or a light resistance all the way.",
         target: Target::Trigger(TriggerOption::Throttle),
-        choices: &[c("off", 0.0), c("light at the end", 1.0), c("light", 2.0)],
+        choices: &[c("off", 0.0), c("light", 1.0)],
         when: When::Now,
         env: None,
     },
