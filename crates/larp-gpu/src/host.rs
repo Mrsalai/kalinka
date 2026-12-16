@@ -16597,12 +16597,19 @@ impl Host {
         height: u32,
         format: DXGI_FORMAT,
     ) -> windows::core::Result<Presenter> {
-        // Only the presenter knows which title HWND will receive frames.
-        // A window we create ourselves is placed directly in make_window.
-        let (hwnd, destination) = match title_window() {
-            Some(hwnd) => (hwnd, startup_destination(hwnd)),
-            None => (window(width, height)?, None),
+        let hwnd = match title_window() {
+            Some(hwnd) => hwnd,
+            None => window(width, height)?,
         };
+        let early = EARLY_TITLE_WINDOW.load(Ordering::Acquire);
+        if early != 0 && early != WINDOW_CREATING {
+            if early == hwnd.0 as usize {
+                tracing::info!(hwnd = ?hwnd.0, "startup display: presenter matches title window");
+            } else {
+                tracing::warn!(early, presenter = ?hwnd.0,
+                    "startup display: first title window is not the presentation window");
+            }
+        }
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -16642,12 +16649,8 @@ impl Host {
                     .as_bool()
                 {
                     let m = monitor.rcMonitor;
-                    // The title window moves on its owner thread after chain creation.
-                    // Decide tearing eligibility against the destination in physical pixels.
-                    let (mw, mh) = destination.unwrap_or_else(|| (
-                        u32::try_from(m.right - m.left).unwrap_or(0),
-                        u32::try_from(m.bottom - m.top).unwrap_or(0),
-                    ));
+                    let mw = u32::try_from(m.right - m.left).unwrap_or(0);
+                    let mh = u32::try_from(m.bottom - m.top).unwrap_or(0);
                     let oversized = mw > 0 && mh > 0 && (width > mw || height > mh);
                     tracing::info!(swap_width = width, swap_height = height, monitor_width = mw,
                         monitor_height = mh, oversized, "presentation: initial monitor dimensions");
@@ -16712,13 +16715,6 @@ impl Host {
                 Ordering::Release,
             );
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            // Queue placement before borderless on the same thread. A synchronous
-            // move here could deadlock with the title while the presenter is locked.
-            if destination.is_some()
-                && let Err(error) = PostMessageW(Some(hwnd), WM_APP_BORDERLESS, WPARAM(PLACE_STARTUP), LPARAM(0))
-            {
-                tracing::warn!(%error, "could not queue startup display placement");
-            }
             // Apply startup window mode asynchronously via PostMessageW to the
             // window thread so we never deadlock the Win32 message loop from
             // the render thread. Defaults to borderless fullscreen unless
@@ -17879,13 +17875,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     if shown != 0 && hwnd as usize == shown && matches!(message, WM_ACTIVATE | WM_SIZE) {
         CHECK_FULLSCREEN.store(true, Ordering::Relaxed);
     }
-    if message == WM_APP_BORDERLESS && is_presenter_window(hwnd as usize, shown) {
-        if wparam == PLACE_STARTUP {
-            if startup_output().is_some() {
-                place_title_window(HWND(hwnd));
-            }
-            return true;
-        }
+    if message == WM_APP_BORDERLESS && hwnd as usize == shown {
         if wparam == REFIT {
             refit_borderless(HWND(hwnd));
             return true;
@@ -18043,7 +18033,6 @@ static BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// `WM_APP_BORDERLESS` parameter: fit an already borderless window again
 /// ([`refit_borderless`]).
 const REFIT: usize = 3;
-const PLACE_STARTUP: usize = 4;
 
 /// Fits `(sw, sh)` inside `(mw, mh)` preserving aspect ratio; returns `(ox, oy, w, h)`.
 /// Bars of at most 1% of the monitor's side are not kept: stretching that
@@ -18469,44 +18458,78 @@ pub fn startup_display_size() -> Option<(u32, u32)> {
     startup_output().map(|output| output.size)
 }
 
-fn is_presenter_window(hwnd: usize, shown: usize) -> bool {
-    shown != 0 && hwnd == shown
+// A title can create auxiliary windows as well as its game window. Reserve
+// placement once across both CreateWindowEx hooks, including reentrant calls.
+// A failed creation releases the reservation. The renderer still chooses its
+// window in title_window(), as it did before adding monitor selection.
+static EARLY_TITLE_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const WINDOW_CREATING: usize = usize::MAX;
+
+/// A creation-time reservation for the first eligible title window.
+pub struct StartupWindowPlacement<'a> {
+    slot: &'a std::sync::atomic::AtomicUsize,
+    pub rect: (i32, i32, i32, i32),
+    committed: bool,
 }
 
-fn startup_destination(hwnd: HWND) -> Option<(u32, u32)> {
-    let size = startup_display_size()?;
-    // SAFETY: query only the window selected by the presenter.
-    let (root, ex_style) = unsafe {
-        (GetAncestor(hwnd, GA_ROOTOWNER), GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32)
-    };
-    startup_target(hwnd.0 as usize, root.0 as usize, ex_style).then_some(size)
-}
-
-fn startup_target(hwnd: usize, root_owner: usize, ex_style: u32) -> bool {
-    hwnd != 0 && hwnd == root_owner && ex_style & WS_EX_TOOLWINDOW.0 == 0
-}
-
-/// Called on the presentation window's thread before processing the initial mode.
-fn place_title_window(hwnd: HWND) {
-    let _dpi = PerMonitorDpiAwareness::enter();
-    let mut rect = RECT::default();
-    // SAFETY: the message handler verified the presentation HWND and rect is writable.
-    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
-        return;
-    }
-    let Some((x, y, w, h)) = startup_window_rect(rect.right - rect.left, rect.bottom - rect.top) else {
-        return;
-    };
-    // SAFETY: move only our presentation window, preserving activation and Z order.
-    let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
-    if let Err(error) = unsafe { SetWindowPos(hwnd, None, x, y, w, h, flags) } {
-        tracing::warn!(%error, "could not place title window on startup display");
+impl StartupWindowPlacement<'_> {
+    /// Keep the reservation only after Win32 created a window.
+    pub fn finish(mut self, hwnd: *mut std::ffi::c_void) {
+        if !hwnd.is_null() {
+            self.slot.store(hwnd as usize, Ordering::Release);
+            self.committed = true;
+            tracing::info!(?hwnd, "startup display: title window created");
+        }
     }
 }
 
-/// Optional startup placement, in the calling thread's coordinate space.
+impl Drop for StartupWindowPlacement<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.slot.store(0, Ordering::Release);
+        }
+    }
+}
+
+fn reserve_title_placement(
+    slot: &std::sync::atomic::AtomicUsize,
+    eligible: bool,
+    rect: impl FnOnce() -> Option<(i32, i32, i32, i32)>,
+) -> Option<StartupWindowPlacement<'_>> {
+    if !eligible || slot.load(Ordering::Acquire) != 0 {
+        return None;
+    }
+    let rect = rect()?;
+    slot.compare_exchange(0, WINDOW_CREATING, Ordering::AcqRel, Ordering::Acquire).ok()?;
+    Some(StartupWindowPlacement { slot, rect, committed: false })
+}
+
+/// Only root, unowned, activatable title windows can reserve startup placement.
+/// At CreateWindowEx the final presentation HWND is not yet known.
+pub fn claim_startup_window(
+    parent: *mut std::ffi::c_void, style: u32, ex_style: u32, width: i32, height: i32,
+) -> Option<StartupWindowPlacement<'static>> {
+    reserve_title_placement(
+        &EARLY_TITLE_WINDOW,
+        eligible_startup_window(parent as usize, style, ex_style)
+            && SHOWN_IN.load(Ordering::Acquire) == 0,
+        || {
+            let rect = startup_window_rect(width, height)?;
+            // A visible title window can already exist through another path.
+            // Do not redirect a later window in that case.
+            title_window().is_none().then_some(rect)
+        },
+    )
+}
+
+fn eligible_startup_window(parent: usize, style: u32, ex_style: u32) -> bool {
+    parent == 0 && style & WS_CHILD.0 == 0
+        && ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 == 0
+}
+
+/// Optional startup placement, in the creating thread's coordinate space.
 /// Use the GDI name (e.g. \\.\DISPLAY2), not the Windows desktop ordinal.
-/// Query and place the HWND in the same DPI context.
+/// Query and create the HWND in the same DPI context.
 fn startup_window_rect(width: i32, height: i32) -> Option<(i32, i32, i32, i32)> {
     use windows::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
@@ -19701,21 +19724,36 @@ mod borderless_tests {
     };
 
     #[test]
-    fn startup_message_only_reaches_the_presenter() {
-        use super::is_presenter_window;
-        assert!(!is_presenter_window(0, 0));
-        assert!(!is_presenter_window(10, 0));
-        assert!(!is_presenter_window(11, 10));
-        assert!(is_presenter_window(10, 10));
+    fn startup_placement_is_reserved_once_and_failed_creation_can_retry() {
+        use super::{reserve_title_placement, WINDOW_CREATING};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let slot = AtomicUsize::new(0);
+        let rect = || Some((-3840, 0, 1920, 1080));
+        assert!(reserve_title_placement(&slot, false, rect).is_none());
+        assert!(reserve_title_placement(&slot, true, || None).is_none());
+        assert_eq!(slot.load(Ordering::Acquire), 0);
+
+        let first = reserve_title_placement(&slot, true, rect).unwrap();
+        assert_eq!(first.rect, rect().unwrap());
+        assert_eq!(slot.load(Ordering::Acquire), WINDOW_CREATING);
+        assert!(reserve_title_placement(&slot, true, rect).is_none());
+        first.finish(std::ptr::null_mut());
+        assert_eq!(slot.load(Ordering::Acquire), 0);
+
+        let second = reserve_title_placement(&slot, true, rect).unwrap();
+        second.finish(2usize as *mut std::ffi::c_void);
+        assert_eq!(slot.load(Ordering::Acquire), 2);
+        assert!(reserve_title_placement(&slot, true, rect).is_none());
     }
 
     #[test]
-    fn startup_placement_excludes_owned_and_tool_windows() {
-        use super::{WS_EX_TOOLWINDOW, startup_target};
-        assert!(startup_target(10, 10, 0));
-        assert!(!startup_target(0, 0, 0));
-        assert!(!startup_target(10, 11, 0));
-        assert!(!startup_target(10, 10, WS_EX_TOOLWINDOW.0));
+    fn startup_placement_excludes_child_owned_tool_and_noactivate_windows() {
+        use super::{eligible_startup_window, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE};
+        assert!(eligible_startup_window(0, 0, 0));
+        assert!(!eligible_startup_window(1, 0, 0));
+        assert!(!eligible_startup_window(0, WS_CHILD.0, 0));
+        assert!(!eligible_startup_window(0, 0, WS_EX_TOOLWINDOW.0));
+        assert!(!eligible_startup_window(0, 0, WS_EX_NOACTIVATE.0));
     }
 
     #[cfg(windows)]

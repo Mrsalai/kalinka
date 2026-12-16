@@ -73,13 +73,20 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    // Reserve initial placement before the swap chain exists. Subsequent
+    // windows retain the title's requested coordinates and the usual fit.
+    let placement = larp_gpu::claim_startup_window(parent, style, ex_style, width, height);
+    let (x, y, width, height) = placement.as_ref().map(|p| p.rect)
+        .unwrap_or_else(|| fit(parent, x, y, width, height));
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
+    if let Some(placement) = placement {
+        placement.finish(hwnd);
+    }
     hook(hwnd);
     hwnd
 }
@@ -99,13 +106,20 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    // Reserve initial placement before the swap chain exists. Subsequent
+    // windows retain the title's requested coordinates and the usual fit.
+    let placement = larp_gpu::claim_startup_window(parent, style, ex_style, width, height);
+    let (x, y, width, height) = placement.as_ref().map(|p| p.rect)
+        .unwrap_or_else(|| fit(parent, x, y, width, height));
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
+    if let Some(placement) = placement {
+        placement.finish(hwnd);
+    }
     hook(hwnd);
     hwnd
 }
