@@ -7,7 +7,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use larp_gpu::pipeline::MemoryLimit;
+use larp_gpu::pipeline::{CacheFlushFailures, MemoryLimit};
 use larp_hle::modules::d3d12x;
 use larp_shader::HwStage;
 use larp_shader::emit::{self, host};
@@ -631,7 +631,11 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     } else {
         0
     };
-    let blob_errors = if hardware_real { larp_gpu::pipeline::flush_pipeline_cache() } else { 0 };
+    let blob_errors = if hardware_real {
+        larp_gpu::pipeline::flush_pipeline_cache()
+    } else {
+        CacheFlushFailures::default()
+    };
     let s = stats.into_inner().unwrap();
     if s.unsupported_mesh != 0 {
         eprintln!(
@@ -667,15 +671,32 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     // A usable shader in this process is not a warm entry for the next
     // launch. Finish all work and preserve the summary before failing.
     let failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
-    check_cache_writes(failures + blob_errors)
+    check_cache_publication(failures, blob_errors, |message| eprintln!("{message}"))
 }
 
-fn check_cache_writes(failures: u64) -> Result<()> {
-    if failures != 0 {
-        eprintln!("Shader preparation: {failures} shader cache errors.");
-        anyhow::bail!(
-            "Shader preparation incomplete. Check free space and write access in the cache folder, then retry."
-        );
+fn check_cache_publication(
+    shader_errors: u64,
+    pipeline: CacheFlushFailures,
+    mut emit: impl FnMut(String),
+) -> Result<()> {
+    let failed_writes = shader_errors.saturating_add(pipeline.write_failed);
+    if failed_writes > 0 {
+        emit(format!("Shader preparation: {failed_writes} shader cache errors."));
+    }
+    if pipeline.no_blob_from_host > 0 {
+        emit(format!(
+            "Shader preparation: {} pipeline blobs unavailable from the driver.",
+            pipeline.no_blob_from_host
+        ));
+    }
+    if pipeline.not_flushed > 0 {
+        emit(format!("Shader preparation: {} pipeline cache flush failures.", pipeline.not_flushed));
+    }
+    if failed_writes > 0 {
+        anyhow::bail!("Shader preparation incomplete. Check free space and write access in the cache folder, then retry.");
+    }
+    if pipeline.no_blob_from_host > 0 || pipeline.not_flushed > 0 {
+        anyhow::bail!("Shader preparation incomplete. See the pipeline cache details above.");
     }
     Ok(())
 }
@@ -701,10 +722,19 @@ mod tests {
 
     #[test]
     fn usable_translations_do_not_hide_cache_write_failures() {
-        check_cache_writes(0).unwrap();
+        check_cache_publication(0, CacheFlushFailures::default(), |_| unreachable!()).unwrap();
         for failures in [1, 12, u64::MAX] {
-            assert!(check_cache_writes(failures).unwrap_err().to_string().contains("write access"));
+            let error = check_cache_publication(failures, CacheFlushFailures::default(), |_| {}).unwrap_err();
+            assert!(error.to_string().contains("write access"));
         }
+        let mut lines = Vec::new();
+        let pipeline = CacheFlushFailures { write_failed: 0, no_blob_from_host: 2, not_flushed: 1 };
+        let error = check_cache_publication(0, pipeline, |line| lines.push(line)).unwrap_err();
+        assert!(!error.to_string().contains("write access"));
+        assert_eq!(lines, [
+            "Shader preparation: 2 pipeline blobs unavailable from the driver.",
+            "Shader preparation: 1 pipeline cache flush failures.",
+        ]);
     }
     use larp_shader::Container;
 

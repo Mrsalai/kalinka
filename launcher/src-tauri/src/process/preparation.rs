@@ -27,6 +27,8 @@ pub(super) struct Preparation {
     report: Option<(u64, u64, u64)>,
     malformed: bool,
     cache_errors: u64,
+    driver_blobs_unavailable: u64,
+    pipeline_entries_not_flushed: u64,
     mesh: u64,
     failures: u64,
     pub(super) no_shaders: Option<u64>,
@@ -85,11 +87,16 @@ impl Preparation {
             {
                 match message {
                     "shader cache errors." => self.cache_errors = n,
+                    "pipeline blobs unavailable from the driver." => self.driver_blobs_unavailable = n,
+                    "pipeline cache flush failures." => self.pipeline_entries_not_flushed = n,
                     "mesh pipeline checks unsupported on this device." => self.mesh = n,
                     s if s.starts_with("pipeline checks failed.") => self.failures = n,
                     _ => {}
                 }
-                self.cache_error |= message == "shader cache errors.";
+                self.cache_error |= matches!(
+                    message,
+                    "shader cache errors." | "pipeline blobs unavailable from the driver." | "pipeline cache flush failures."
+                );
                 self.rejected_pipeline |= message.starts_with("pipeline checks failed.");
                 self.unsupported_mesh |=
                     message == "mesh pipeline checks unsupported on this device.";
@@ -124,14 +131,24 @@ impl Preparation {
     }
 
     pub(super) fn outcome(&self, mode: &str) -> (bool, String) {
-        if self.cache_errors > 0 {
-            return (
-                true,
-                format!(
+        if self.cache_error {
+            let mut messages = Vec::new();
+            if self.cache_errors > 0 {
+                messages.push(format!(
                     "{} shader cache errors. Check free space and write access.",
                     self.cache_errors
-                ),
-            );
+                ));
+            }
+            if self.driver_blobs_unavailable > 0 {
+                messages.push(format!(
+                    "Pipeline blobs unavailable from driver: {}. See log.",
+                    self.driver_blobs_unavailable
+                ));
+            }
+            if self.pipeline_entries_not_flushed > 0 {
+                messages.push(format!("Pipeline cache flush failures: {}. See log.", self.pipeline_entries_not_flushed));
+            }
+            return (true, messages.join(" "));
         }
         if self.failures > 0 {
             return (

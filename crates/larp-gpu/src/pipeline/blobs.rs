@@ -1280,15 +1280,16 @@ pub(crate) fn end() {
     end_with(Duration::from_secs(2));
 }
 
-/// Preparation runs in its own process. Report missing publications as
-/// cache failures even when the driver produced a usable in-memory PSO.
-pub(crate) fn flush_all() -> u64 {
+/// Preparation runs in its own process. A usable in-memory PSO can still
+/// be missing from the cache; preserve the reason for the caller.
+pub(crate) fn flush_all() -> super::CacheFlushFailures {
     end_with(Duration::from_secs(30));
     report_cache_reuse("preparation");
-    COUNTS.queue.load(Acquire)
-        + COUNTS.no_room.load(Relaxed)
-        + COUNTS.blob_failed.load(Relaxed)
-        + COUNTS.write_failed.load(Relaxed)
+    super::CacheFlushFailures {
+        write_failed: COUNTS.write_failed.load(Relaxed),
+        no_blob_from_host: COUNTS.blob_failed.load(Relaxed),
+        not_flushed: COUNTS.queue.load(Acquire) + COUNTS.no_room.load(Relaxed),
+    }
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the
@@ -1501,7 +1502,7 @@ mod tests {
         }
         let last = &keys[0];
         queue(last, Arc::from(b"replacement".as_slice()), true);
-        assert_eq!(flush_all(), 0);
+        assert_eq!(flush_all(), Default::default());
         assert_eq!(COUNTS.queue.load(Acquire), 0);
         for name in &keys {
             let path = path_of(dir, name);
@@ -1532,7 +1533,7 @@ mod tests {
         let blocked = dir.join("ff");
         std::fs::write(&blocked, b"not a directory")?;
         queue("ff000000000000000000000000000000", Arc::from(b"blob".as_slice()), false);
-        assert_eq!(flush_all(), 1);
+        assert_eq!(flush_all(), super::super::CacheFlushFailures { write_failed: 1, ..Default::default() });
         assert_eq!(COUNTS.queue.load(Acquire), 0);
         std::fs::remove_file(blocked)?;
         std::fs::remove_dir(dir)?;

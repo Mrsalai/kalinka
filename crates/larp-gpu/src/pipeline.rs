@@ -1629,8 +1629,17 @@ pub fn warm_recorded_quad_shaders(threads: usize) -> usize {
     count
 }
 
-/// Wait for offline writes. Return the number of cache publication failures.
-pub fn flush_pipeline_cache() -> u64 {
+/// Reasons offline preparation could not save pipeline cache entries.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CacheFlushFailures {
+    pub write_failed: u64,
+    pub no_blob_from_host: u64,
+    /// Entries still pending or refused by the writer queue.
+    pub not_flushed: u64,
+}
+
+/// Wait for offline writes and report any cache publication failures.
+pub fn flush_pipeline_cache() -> CacheFlushFailures {
     blobs::flush_all()
 }
 

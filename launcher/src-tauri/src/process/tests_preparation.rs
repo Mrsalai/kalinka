@@ -206,8 +206,18 @@ fn merged_preparation_stream_preserves_counts_and_warning_priority() {
     assert!(p.outcome("full").1.contains("2 skipped"));
     read(&mut p, "Shader preparation: 7 pipeline checks failed.");
     assert!(p.outcome("full").1.contains("7 pipeline"));
+    read(&mut p, "Shader preparation: 2 pipeline blobs unavailable from the driver.");
+    read(&mut p, "Shader preparation: 1 pipeline cache flush failures.");
+    assert!(p.incomplete());
+    let (failed, message) = p.outcome("full");
+    assert!(failed);
+    assert!(message.contains("Pipeline blobs unavailable from driver: 2"));
+    assert!(message.contains("Pipeline cache flush failures: 1"));
+    assert!(!message.contains("write access"));
     read(&mut p, "Shader preparation: 3 shader cache errors.");
-    assert!(p.outcome("full").1.contains("3 shader cache"));
+    let message = p.outcome("full").1;
+    assert!(message.contains("3 shader cache"));
+    assert!(message.contains("Pipeline blobs unavailable from driver: 2"));
     for invalid in [
         "prepared 2/1 shaders",
         "prepared 0/0 shaders (no shader containers found)",
