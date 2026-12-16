@@ -131,6 +131,19 @@ impl Figures {
         self.budget != 0 && self.used > self.budget
     }
 
+    /// The budget before the NVML ceiling: the system's, or the launch's where
+    /// lower. The heap block size is chosen by it, once, whatever the ceiling is then.
+    pub(crate) fn launch_budget(&self) -> u64 {
+        effective_budget(self.system, ASKED.load(Relaxed), 0)
+    }
+
+    /// Use at the device's own line (NVML's `ceiling` less the reserve): the card is really
+    /// full. A launch cap or the system budget alone never counts, or a cap under the use
+    /// would hold every band coarsest and cycle thin/regrow.
+    fn card_full(&self, ceiling: u64) -> bool {
+        ceiling > DEVICE_RESERVE && self.used >= ceiling - DEVICE_RESERVE
+    }
+
     // vkd3d-proton (Linux) never reports use above the DXGI budget, so `used > budget` never fires there.
     pub(crate) fn near_budget(&self) -> bool {
         self.budget != 0 && self.used > self.target() + (self.budget - self.target()) / 2
@@ -140,7 +153,13 @@ impl Figures {
     /// whole within the margin. Past the budget, allow both near-band
     /// drops as in VGLALALA's vodka-rdna 9cd83d07, even without refusals.
     fn pressure_floor(&self) -> u32 {
-        if self.near_budget() {
+        self.pressure_floor_at(crate::nvml::ceiling())
+    }
+
+    fn pressure_floor_at(&self, ceiling: u64) -> u32 {
+        if self.card_full(ceiling) {
+            CARD_FULL_PRESSURE
+        } else if self.near_budget() {
             MOST_PRESSURE
         } else if self.budget != 0 && self.used > self.target() {
             CARD_OVER_MOST
@@ -215,11 +234,25 @@ fn pressure_figures(card: Option<Figures>) -> Option<Figures> {
 /// Sample after a large allocation without resetting this frame's placement accounting.
 pub(crate) fn fresh_figures() -> Option<Figures> {
     let asked = ASKED.load(Relaxed);
-    crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    let host = crate::host::host()?;
+    if !crate::nvml::started() {
+        crate::nvml::start(host.adapter_memory());
+    }
+    host.video_memory().map(|[system, used, ..]| {
+        crate::nvml::note_used(used);
+        Figures { budget: effective_budget(system, asked, crate::nvml::ceiling()), system, used }
     })
+}
+
+/// What the device keeps for the display, other processes and the driver, under
+/// the NVML ceiling ([`effective_budget`]).
+const DEVICE_RESERVE: u64 = 800 << 20;
+
+/// The least of the nonzero of the system's budget, the launch's and the
+/// device's ceiling less [`DEVICE_RESERVE`]; 0 for none.
+fn effective_budget(system: u64, asked: u64, ceiling: u64) -> u64 {
+    let device = if ceiling > DEVICE_RESERVE { ceiling - DEVICE_RESERVE } else { 0 };
+    [system, asked, device].into_iter().filter(|&b| b != 0).min().unwrap_or(0)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -284,6 +317,7 @@ static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
 /// | 2     | 1               | 1      | 0             |
 /// | 3     | 2               | 1      | 1             |
 /// | 4     | 2               | 2      | 2             |
+/// | 5     | the band's own: every band at 0 |
 /// (LarpCity PR #5691.)
 pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
     let far = band <= 1;
@@ -292,7 +326,9 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
         1 => u32::from(far),
         2 => u32::from(band <= 2),
         3 => 1 + u32::from(far),
-        _ => MOST_TEXTURE_DROP,
+        4 => MOST_TEXTURE_DROP,
+        // The band's own count: every band lands on 0.
+        _ => band,
     }
 }
 
@@ -342,6 +378,9 @@ pub(crate) struct Sample {
 }
 
 pub(crate) const MOST_PRESSURE: u32 = 4;
+/// The card full ([`Figures::card_full`]): every band to the coarsest, which
+/// only the card asks for (refusals stop at [`MOST_PRESSURE`]).
+const CARD_FULL_PRESSURE: u32 = 5;
 /// The most the card past its target but within budget asks for (far and middle
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
@@ -516,8 +555,8 @@ pub(crate) fn pressure_tick(frame: u64) {
             refused,
             shortage,
             card_over = card_floor != 0,
-            card_over_budget = card_floor == MOST_PRESSURE,
-            "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
+            card_over_budget = card_floor >= MOST_PRESSURE,
+            "streaming pressure: far streamed textures thinned to level {level} of {CARD_FULL_PRESSURE} (0: as the title \
              chooses); the nearest keep their detail longest"
         );
     }
@@ -599,6 +638,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         free_in_layer_heaps_mb = free,
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
+        ceiling_mb = mb(crate::nvml::ceiling()),
         target_mb = mb(f.target()),
         budget_samples = interval.samples,
         over_target_samples = interval.over_target,
@@ -961,6 +1001,54 @@ mod tests {
     }
 
     #[test]
+    fn a_device_ceiling_caps_the_budget_and_zero_leaves_it() {
+        let (system, asked) = (13055 << 20, 12000 << 20);
+        assert_eq!(effective_budget(system, asked, 0), asked);
+        assert_eq!(effective_budget(system, 0, 0), system);
+        assert_eq!(effective_budget(system, asked, 12500 << 20), (12500 << 20) - DEVICE_RESERVE);
+        assert_eq!(effective_budget(system, asked, 14000 << 20), asked);
+        assert_eq!(effective_budget(system, 0, DEVICE_RESERVE), system);
+    }
+
+    #[test]
+    fn allocations_do_not_move_the_ceiling() {
+        let (used, free, x) = (11000u64 << 20, 1500u64 << 20, 300u64 << 20);
+        let at = |used, free| effective_budget(13055 << 20, 0, crate::nvml::ceiling_of(used, free));
+        assert_eq!(at(used, free), at(used + x, free - x));
+    }
+
+    #[test]
+    fn a_full_card_raises_pressure_to_five_with_every_band_coarsest() {
+        for band in 0..=3 {
+            assert_eq!(adaptive_drop(CARD_FULL_PRESSURE, band), band);
+            assert_eq!(band.saturating_sub(adaptive_drop(CARD_FULL_PRESSURE, band)), 0);
+        }
+        let f = |mb: u64| Figures { budget: 13055 << 20, system: 13055 << 20, used: mb << 20 };
+        let device_full = (13055 << 20) + DEVICE_RESERVE;
+        assert_eq!(f(13055).pressure_floor_at(device_full), CARD_FULL_PRESSURE);
+        assert_eq!(f(13055).pressure_floor(), MOST_PRESSURE);
+        assert_eq!(f(13007).pressure_floor_at(device_full), MOST_PRESSURE);
+        let mut p = Pressure::default();
+        let full = Sample { card_floor: f(13055).pressure_floor_at(device_full), ..CALM };
+        assert_eq!(run(&mut p, full, RAISE_FRAMES * 5), [1, 2, 3, 4, 5]);
+        // Refusals alone stop at 4.
+        let mut q = Pressure::default();
+        assert_eq!(run(&mut q, PRESSED, RAISE_FRAMES * 6), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn only_the_device_line_not_a_launch_cap_raises_to_five() {
+        let f = |used: u64| Figures { budget: 12000 << 20, system: 13000 << 20, used: used << 20 };
+        let ceiling = (12800 << 20) + DEVICE_RESERVE;
+        assert!(!f(12799).card_full(ceiling));
+        assert!(f(12800).card_full(ceiling));
+        assert!(!f(12900).card_full(0));
+        assert!(!f(5).card_full(DEVICE_RESERVE));
+        assert_eq!(f(12500).pressure_floor_at(0), MOST_PRESSURE);
+        assert_eq!(f(12800).pressure_floor_at(ceiling), CARD_FULL_PRESSURE);
+    }
+
+    #[test]
     fn the_target_is_unchanged_by_the_upscaler_room() {
         // (LarpCity PR #5691: the margin is a thirty-second now.)
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
@@ -1134,7 +1222,7 @@ mod tests {
             let f = Figures { budget: budget << 20, system: 6629 << 20, used: used << 20 };
             let over = Sample { card_floor: f.pressure_floor(), ..CALM };
             let mut p = Pressure::default();
-            for level in 1..=4 {
+            for level in 1..=MOST_PRESSURE {
                 assert!(run(&mut p, over, RAISE_FRAMES - 1).is_empty());
                 assert_eq!(p.step(over), Some(level));
             }

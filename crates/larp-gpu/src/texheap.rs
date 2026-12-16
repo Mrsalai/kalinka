@@ -109,6 +109,8 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
     {
         return mb << 20;
     }
+    // Not the budget as the NVML ceiling moves it: the size lasts for the run.
+    let figures = figures.map(|f| crate::cardmem::Figures { budget: f.launch_budget(), ..f });
     match figures {
         Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
             BLOCK_COMPACT
@@ -511,6 +513,9 @@ mod tests {
         assert_eq!(select_block_size(None, card(10 * GIB, 0)), BLOCK);
         assert_eq!(select_block_size(None, card(12 * GIB, 0)), BLOCK);
         assert_eq!(select_block_size(None, card(12 * GIB + 1, 0)), BLOCK_STREAMING);
+        // The NVML ceiling lowers `budget` alone: the block size ignores it.
+        let ceilinged = crate::cardmem::Figures { budget: 9 * GIB, system: 16 * GIB, used: 0 };
+        assert_eq!(select_block_size(None, Some(ceilinged)), BLOCK_STREAMING);
         // A launch cap under the device's budget does not shrink the blocks.
         let capped = crate::cardmem::Figures { budget: 12000 << 20, system: 16 * GIB, used: 0 };
         assert_eq!(select_block_size(None, Some(capped)), BLOCK_STREAMING);
@@ -539,7 +544,7 @@ mod tests {
 
     #[test]
     fn explicit_block_size_takes_precedence_over_budget() {
-        let small = Some(crate::cardmem::Figures { budget: 5 << 30, used: 0, system: 16 << 30 });
+        let small = Some(crate::cardmem::Figures { budget: 5 << 30, used: 0, system: 5 << 30 });
         let roomy = Some(crate::cardmem::Figures { budget: 16 << 30, used: 0, system: 16 << 30 });
         assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);
         assert_eq!(select_block_size(Some("256"), small), 256 << 20);
