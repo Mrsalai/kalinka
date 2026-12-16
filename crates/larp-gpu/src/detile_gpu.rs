@@ -130,15 +130,24 @@ fn output_buffer_in<T: Clone>(
     let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
     // 1. Pack into an already-active arena from the same frame so same-frame
     //    mips share one retire hold and minimize state transitions.
+    // Pick the fullest fit among at most four arenas. This preserves a
+    // larger contiguous tail for the next mip without moving live data.
+    let mut best = None;
     for arena in &pool.arenas {
         if Arc::strong_count(arena) > 1 && arena.frame.load(Ordering::Relaxed) == frame {
             let at = arena.used.load(Ordering::Relaxed);
-            if at + len <= SCRATCH_BYTES {
-                arena.used.store(at + len, Ordering::Relaxed);
-                arena.idle_since.store(0, Ordering::Relaxed);
-                return Some((arena.buffer.clone(), at, arena.clone()));
+            if at + len <= SCRATCH_BYTES && best.is_none_or(|(_, used)| at > used) {
+                best = Some((arena, at));
+                if at + len == SCRATCH_BYTES {
+                    break;
+                }
             }
         }
+    }
+    if let Some((arena, at)) = best {
+        arena.used.store(at + len, Ordering::Relaxed);
+        arena.idle_since.store(0, Ordering::Relaxed);
+        return Some((arena.buffer.clone(), at, arena.clone()));
     }
     // 2. Prefer a retired idle arena over re-pinning an older in-flight arena.
     //    The pool is the only owner once all submitted work has retired; only
@@ -694,6 +703,24 @@ mod tests {
             [Event::Copy(Upload), Event::Copy(CardCopy)]
         );
         assert!(trace(&[], true).is_empty());
+    }
+
+    #[test]
+    fn scratch_pool_keeps_a_large_tail_for_the_next_mip() {
+        for limit in [2, 3] {
+            let pool = Mutex::new(ScratchPool::new());
+            let reserve = |mib: u64| output_buffer_in(&pool, mib << 20, 1, limit, Some).unwrap();
+            let a = reserve(9);
+            let b = reserve(12);
+            // First fit leaves 3 and 4 MiB free, forcing growth or CPU fallback.
+            let small = reserve(4);
+            let large = reserve(7);
+            assert!(Arc::ptr_eq(&small.2, &b.2));
+            assert_eq!(small.1, 12 << 20);
+            assert!(Arc::ptr_eq(&large.2, &a.2));
+            assert_eq!(large.1, 9 << 20);
+            assert_eq!(pool.lock().unwrap().arenas.len(), 2);
+        }
     }
 
     #[test]
