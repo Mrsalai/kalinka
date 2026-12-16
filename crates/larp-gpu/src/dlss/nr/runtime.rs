@@ -800,6 +800,9 @@ mod tests {
             "RTX PRO 60000 Blackwell",
             "RTX PRO 7000 Blackwell",
             "RTX 5000 Blackwell",
+            "RTX PRO 5000 72 GB Blackwell",
+            "RTX PRO 5000 96GB Blackwell",
+            "RTX PRO 4000 72GB Blackwell",
             "",
         ] {
             assert_eq!(card(0x10de, false, name), None, "{name}");
