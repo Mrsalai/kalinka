@@ -1,8 +1,8 @@
 //! Sharpening of the upscaled picture, one strength for whichever upscaler
 //! answers the title's (the layer's settings, [`ask`]): FSR sharpens with
 //! its own RCAS, given the strength in its dispatch (`crate::fsr`); DLSS
-//! has no sharpening of its own, so a compute pass of ours runs directly on
-//! DLSS's output using either **AMD FidelityFX RCAS** (default, with
+//! and XeSS have no sharpening of their own, so a compute pass of ours runs
+//! directly on their output (`crate::xess` as DLSS) using either **AMD FidelityFX RCAS** (default, with
 //! anti-ringing + denoise) or **AMD FidelityFX CAS** (contrast-adaptive
 //! micro-contrast), selectable live via [`ask_mode`]. With the title's own
 //! upscaler nothing is sharpened.
@@ -136,7 +136,7 @@ const FIRST: [u32; 6] = [0; 6];
 
 /// Why the pass was given up for the run.
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
-/// The frame of the last DLSS evaluation ([`prepare_dlss_target`]; 0: none yet)
+/// The frame of the last DLSS or XeSS evaluation ([`prepare_dlss_target`]; 0: none yet)
 /// and whether it was linear HDR.
 static LAST_DLSS: AtomicU64 = AtomicU64::new(0);
 static HDR: AtomicBool = AtomicBool::new(false);
@@ -781,6 +781,11 @@ pub fn status() -> String {
             format!("{} on DLSS's picture ({space}).", mode().label())
         }
         crate::dlss::DLSS => format!("{} on DLSS's picture.", mode().label()),
+        crate::dlss::XESS if LAST_DLSS.load(Relaxed) != 0 => {
+            let space = if HDR.load(Relaxed) { "linear HDR" } else { "SDR" };
+            format!("{} on XeSS's picture ({space}).", mode().label())
+        }
+        crate::dlss::XESS => format!("{} on XeSS's picture.", mode().label()),
         crate::dlss::FSR => "FSR's own sharpening (RCAS).".to_owned(),
         _ => "The title's own upscaler is not sharpened.".to_owned(),
     }
