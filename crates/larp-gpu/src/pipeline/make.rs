@@ -1718,7 +1718,10 @@ fn cut_limit<'a>(
 ) -> usize {
     match (stages.next(), stages.next(), stages.next()) {
         (Some(("mesh", "308fb94acd6bff45")), None, None) if zero_targets() => CUT_LIMIT,
-        (Some(("mesh", "87558b78c7580ac2")), None, None) if zero_targets() => CUT_LIMIT - 8,
+        // Mesh-only draws observed during street traversal and vehicle entry.
+        // Share the material budget so the primary transition retains its slots.
+        (Some(("mesh", "87558b78c7580ac2" | "882382f3a14c64b0" | "492f1b2f4b5795c4" | "1daf842cfe3ef918")), None, None)
+            if zero_targets() => CUT_LIMIT - 8,
         (Some(a), Some(b), None) if cut_pair(a, b) => CUT_LIMIT - 8,
         _ => 0,
     }
@@ -3126,7 +3129,7 @@ pub(crate) fn left_out_on_amd(hash: &str) -> bool {
 }
 
 /// The most pipeline workers a PC's physical memory lets compile concurrently
-/// (~400–600 MB driver working set each; 32 GiB capped at 8 so PCs with
+/// (~400â€“600 MB driver working set each; 32 GiB capped at 8 so PCs with
 /// background apps open do not exhaust physical RAM and thrash the pagefile, #239).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
@@ -3846,7 +3849,7 @@ mod tests {
         for id in [0x744C, 0x747E, 0x73F0, 0x7480, 0x7483, 0x7499, 0x749F] {
             assert!(glass_safe_device(id), "{id:#06x}");
         }
-        // Navi 21–24 were previously enabled. The compiler can hang during preparation.
+        // Navi 21â€“24 were previously enabled. The compiler can hang during preparation.
         for id in [0x73A5, 0x73AF, 0x73BF, 0x73DF, 0x73EF, 0x73FF, 0x7424, 0x743F] {
             let policy = GlassPolicy::default();
             policy.device.store(id, Ordering::Relaxed);
@@ -4296,6 +4299,25 @@ mod tests {
         assert!(!matches(&[("mesh", vertex.1), pixel]));
         assert!(!matches(&[vertex, ("pixel", "84115dd138edbac6")]));
         assert!(!matches(&[vertex, pixel, mesh]));
+    }
+
+    #[test]
+    fn street_mesh_predictions_require_one_zero_target_mesh_and_respect_reserved_slots() {
+        for hash in ["882382f3a14c64b0", "492f1b2f4b5795c4", "1daf842cfe3ef918"] {
+            let mesh = ("mesh", hash);
+            assert_eq!(cut_limit([mesh].into_iter(), || true), CUT_LIMIT - 8);
+            assert_eq!(cut_limit([mesh].into_iter(), || false), 0);
+            assert_eq!(cut_limit([("vertex", hash)].into_iter(), || true), 0);
+            assert_eq!(cut_limit([mesh, ("pixel", hash)].into_iter(), || true), 0);
+            let p = Pending::new(
+                vec![test_shader("mesh", hash)],
+                Some(Arc::new(GraphicsState::default())),
+            );
+            let count = AtomicUsize::new(CUT_LIMIT - 8);
+            mark_prediction(&p, true, true, false, &count);
+            assert_eq!(p.preload_tier(), TIER_NO_DEPTH_SHADOW);
+            assert_eq!(count.load(Ordering::Relaxed), CUT_LIMIT - 8);
+        }
     }
 
     #[test]
