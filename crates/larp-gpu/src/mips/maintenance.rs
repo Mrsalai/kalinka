@@ -146,6 +146,10 @@ fn prepare(caller: Caller) {
     let Ok(mut history) = HISTORY.get_or_init(Default::default).try_lock() else { return };
     let limits = Limits::for_pass(caller, sparse.pressure);
     let placed = history.place_limited(order, &sparse, crate::frame::current(), limits, |source| {
+        // A texture an override painted stays where it is (`crate::texture_override`).
+        if super::painted(source) {
+            return Ok(Attempt::Skip);
+        }
         let Some(old) = source.made() else {
             return Ok(Attempt::Skip);
         };
@@ -568,7 +572,7 @@ fn publish(
     let g = &p.source;
     let new = &p.destination;
     let mut ops = vec![Op::Copy {
-        from: g.hosted.clone(),
+        from: super::source_of(&g.hosted),
         into: new.clone(),
         subresources: (0..p.count).map(|i| (i, i)).collect(),
     }];

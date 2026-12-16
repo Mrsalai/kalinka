@@ -675,6 +675,13 @@ impl Hosted {
         Some(Self::described(desc, shape.desc, kind))
     }
 
+    /// A texture of the same description, not made yet: where a texture's
+    /// texels are kept before an override paints it
+    /// (`crate::mips::repaint_many`).
+    pub(crate) fn twin(&self) -> Arc<Hosted> {
+        Arc::new(Self::described(self.desc, self.title, self.kind))
+    }
+
     fn described(desc: D3D12_RESOURCE_DESC, title: [u32; 14], kind: usize) -> Hosted {
         Hosted {
             desc,

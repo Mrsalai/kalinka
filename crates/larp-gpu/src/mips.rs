@@ -1922,6 +1922,293 @@ fn relocated(
     r
 }
 
+/// Subresources of a texture of description `d`: a volume's depth is no
+/// array.
+fn subresources(d: &D3D12_RESOURCE_DESC) -> u32 {
+    let arrays = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(d.DepthOrArraySize.max(1))
+    };
+    u32::from(d.MipLevels.max(1)) * arrays
+}
+
+/// A texture the live paints may write and copy aside: one this encodes,
+/// a plain 2D texture (no samples, no planes beyond one).
+fn repaintable(d: &D3D12_RESOURCE_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.SampleDesc.Count <= 1
+        && crate::texture_override::paintable(d.Format)
+        && subresources(d) <= 64
+}
+
+/// Writes each paint over every texture on the card that a handle of its
+/// content shows (copied aside first), by an upload ahead of the next
+/// submission, the card looked through once. The number of textures queued.
+pub(crate) fn repaint_many(paints: &[(Content, crate::texture_override::Paint)]) -> usize {
+    repaint_where(paints, false)
+}
+
+/// [`repaint_many`] of only the textures not painted yet (none copied aside).
+pub(crate) fn repaint_new(paints: &[(Content, crate::texture_override::Paint)]) -> usize {
+    repaint_where(paints, true)
+}
+
+fn repaint_where(paints: &[(Content, crate::texture_override::Paint)], only_new: bool) -> usize {
+    let wanted: HashSet<Content> = paints.iter().map(|(c, _)| *c).collect();
+    let mut card = on_card(&wanted);
+    let mut ops = Vec::new();
+    let mut guard = BACKUPS.lock().unwrap_or_else(|e| e.into_inner());
+    let backups = guard.get_or_insert_with(Default::default);
+    for (content, paint) in paints {
+        let shown = card.remove(content).unwrap_or_default();
+        let backups = backups.entry((content.path, content.index)).or_default();
+        for hosted in shown {
+            if !repaintable(hosted.desc()) {
+                continue;
+            }
+            // The title's texels first, for a clear ([`restore_many`]).
+            if backups.iter().any(|(h, _)| Arc::ptr_eq(h, &hosted)) {
+                if only_new {
+                    continue;
+                }
+            } else {
+                let twin = hosted.twin();
+                let subs = subresources(hosted.desc());
+                ops.push(Op::Copy {
+                    from: hosted.clone(),
+                    into: twin.clone(),
+                    subresources: (0..subs).map(|s| (s, s)).collect(),
+                });
+                with_twins(|t| t.insert(Arc::as_ptr(&hosted) as usize, twin.clone()));
+                backups.push((hosted.clone(), twin));
+            }
+            let desc = *hosted.desc();
+            let subs = subresources(&desc);
+            let mut parts = Vec::new();
+            let mut total = 0u64;
+            for sub in 0..subs {
+                let Some((mut f, rows, row_bytes, n)) = footprint(&desc, sub) else {
+                    continue;
+                };
+                total = total.next_multiple_of(PLACEMENT);
+                f.Offset = total;
+                total += n;
+                parts.push((sub, f, rows, row_bytes));
+            }
+            if parts.is_empty() {
+                continue;
+            }
+            let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
+                continue;
+            };
+            let mut copies = Vec::new();
+            for (sub, mut f, rows, row_bytes) in parts {
+                // SAFETY: the upload memory holds `total` bytes, every footprint.
+                unsafe {
+                    crate::texture_override::fill(
+                        data,
+                        f.Offset,
+                        f.Footprint.RowPitch,
+                        f.Footprint.Width,
+                        f.Footprint.Height,
+                        rows,
+                        f.Footprint.Depth,
+                        row_bytes,
+                        desc.Format,
+                        paint,
+                    );
+                }
+                f.Offset += at;
+                copies.push((sub, f));
+            }
+            ops.push(Op::Upload {
+                into: hosted,
+                buffer,
+                copies,
+            });
+        }
+    }
+    let n = ops
+        .iter()
+        .filter(|o| matches!(o, Op::Upload { .. }))
+        .count();
+    // Queued under the lock: a restore taking these copies queues after.
+    queue(ops);
+    drop(guard);
+    n
+}
+
+/// Every complete texture of the contents `wanted` on the card: the ones
+/// handles show, and the kept ones (a level set shown before, which a handle
+/// going back to it shows again without an upload).
+fn on_card(wanted: &HashSet<Content>) -> HashMap<Content, Vec<Arc<Hosted>>> {
+    with_mips_read(|m| {
+        let mut out: HashMap<Content, Vec<Arc<Hosted>>> = HashMap::new();
+        let mut add = |c: Content, h: &Arc<Hosted>| {
+            let v = out.entry(c).or_default();
+            if h.ready() && !v.iter().any(|o| Arc::ptr_eq(o, h)) {
+                v.push(h.clone());
+            }
+        };
+        let Some(m) = m else { return HashMap::new() };
+        for slot in &m.slots {
+            let Some(r) = &slot.record else { continue };
+            if let Some(c) = r.range.content
+                && wanted.contains(&c)
+                && let Some((_, _, hosted)) = &r.shown
+            {
+                add(c, hosted);
+            }
+        }
+        for (name, stored) in &m.store.by_name {
+            let c = Content {
+                path: name.path,
+                index: name.index,
+            };
+            if wanted.contains(&c) {
+                add(c, &stored.hosted);
+            }
+        }
+        out
+    })
+}
+
+/// The streamed textures a handle shows now that an override can paint
+/// ([`crate::texture_override::texture_list`]), `min` to `max` texels on their longer
+/// side: content, width, height and DXGI format.
+pub(crate) fn listed(min: u32, max: u32) -> Vec<(Content, u32, u32, i32)> {
+    with_mips_read(|m| {
+        let Some(m) = m else { return Vec::new() };
+        let mut out: HashMap<Content, (u32, u32, i32)> = HashMap::new();
+        for slot in &m.slots {
+            let Some(r) = &slot.record else { continue };
+            if let Some(c) = r.range.content
+                && let Some((_, _, hosted)) = &r.shown
+                && hosted.ready()
+                && repaintable(hosted.desc())
+            {
+                let d = hosted.desc();
+                let (w, h) = (d.Width as u32, d.Height);
+                if (min..=max).contains(&w.max(h)) {
+                    out.insert(c, (w, h, d.Format.0));
+                }
+            }
+        }
+        out.into_iter().map(|(c, (w, h, f))| (c, w, h, f)).collect()
+    })
+}
+
+/// The title's texels of overridden textures, copied aside before the first
+/// paint: (the texture, its copy), by (path, index).
+type Backups = HashMap<(u32, u32), Vec<(Arc<Hosted>, Arc<Hosted>)>>;
+static BACKUPS: Mutex<Option<Backups>> = Mutex::new(None);
+/// The copy aside of each painted texture, by its address: a copy out of a
+/// painted texture into a new one (a level set changing, a move to another
+/// heap) reads the copy instead, so the paint never spreads to a texture
+/// with no copy aside.
+static TWINS: Mutex<Option<HashMap<usize, Arc<Hosted>>>> = Mutex::new(None);
+
+fn with_twins<R>(f: impl FnOnce(&mut HashMap<usize, Arc<Hosted>>) -> R) -> R {
+    f(TWINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new))
+}
+
+/// What a copy out of `hosted` into a new texture reads: the title's texels.
+pub(crate) fn source_of(hosted: &Arc<Hosted>) -> Arc<Hosted> {
+    with_twins(|t| t.get(&(Arc::as_ptr(hosted) as usize)).cloned())
+        .unwrap_or_else(|| hosted.clone())
+}
+
+/// `hosted` is painted now.
+pub(crate) fn painted(hosted: &Hosted) -> bool {
+    with_twins(|t| t.contains_key(&(std::ptr::from_ref(hosted) as usize)))
+}
+
+/// Copies given back, kept a while so that no texture goes while a copy may
+/// read it (frames end well inside it).
+static RETIRED: Mutex<Vec<(std::time::Instant, Arc<Hosted>)>> = Mutex::new(Vec::new());
+const RETIRE_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Copies aside of textures the title has let go of (held by nothing but
+/// [`BACKUPS`]) go too, so that a long session with overrides does not keep
+/// every texture it ever painted on the card; old copies given back go as
+/// well. The number of copies let go.
+pub(crate) fn prune_backups() -> usize {
+    let mut b = BACKUPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut gone = Vec::new();
+    if let Some(b) = b.as_mut() {
+        for list in b.values_mut() {
+            list.retain(|(hosted, twin)| {
+                // A queued copy or a handle holds another reference.
+                let held = Arc::strong_count(hosted) > 1;
+                if !held {
+                    gone.push((hosted.clone(), twin.clone()));
+                }
+                held
+            });
+        }
+        b.retain(|_, list| !list.is_empty());
+    }
+    let now = std::time::Instant::now();
+    let old: Vec<(std::time::Instant, Arc<Hosted>)>;
+    {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let cut = retired.partition_point(|(at, _)| now.duration_since(*at) >= RETIRE_FOR);
+        let keep = retired.split_off(cut);
+        old = std::mem::replace(&mut *retired, keep);
+        for (hosted, twin) in &gone {
+            with_twins(|t| t.remove(&(Arc::as_ptr(hosted) as usize)));
+            retired.push((now, twin.clone()));
+        }
+    }
+    drop(b);
+    let n = gone.len();
+    // Let go after the locks (COM releases can enter the driver).
+    drop(gone);
+    drop(old);
+    n
+}
+
+/// Overrides of `contents` are gone: the textures they painted on the card
+/// get the title's texels back from their copies aside. The number given back.
+pub(crate) fn restore_many(contents: &[Content]) -> usize {
+    // Held to the queueing: a repaint's copies aside are queued before.
+    let mut b = BACKUPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut taken = Vec::new();
+    if let Some(b) = b.as_mut() {
+        for c in contents {
+            taken.extend(b.remove(&(c.path, c.index)).unwrap_or_default());
+        }
+    }
+    let mut ops = Vec::new();
+    let now = std::time::Instant::now();
+    // Old copies go after the locks are let go (COM releases can enter the driver).
+    let old: Vec<(std::time::Instant, Arc<Hosted>)>;
+    {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let cut = retired.partition_point(|(at, _)| now.duration_since(*at) >= RETIRE_FOR);
+        let keep = retired.split_off(cut);
+        old = std::mem::replace(&mut *retired, keep);
+        for (hosted, twin) in taken {
+            with_twins(|t| t.remove(&(Arc::as_ptr(&hosted) as usize)));
+            let subs = subresources(hosted.desc());
+            ops.push(Op::Copy {
+                from: twin.clone(),
+                into: hosted,
+                subresources: (0..subs).map(|s| (s, s)).collect(),
+            });
+            retired.push((now, twin));
+        }
+    }
+    let n = ops.len();
+    queue(ops);
+    drop(b);
+    drop(old);
+    n
+}
 /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
 /// range's image from `offset` (`bytes`) into upload memory, as uploads into
 /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
@@ -2358,7 +2645,7 @@ fn complete(
     if let Some((old, subresources, bytes)) = copy {
         add(CARD_COPIES, subresources.len() as u64);
         add(CARD_BYTES, bytes);
-        ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
+        ops.push(Op::Copy { from: source_of(old), into: hosted.clone(), subresources });
     }
     show(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
