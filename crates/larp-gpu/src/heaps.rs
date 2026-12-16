@@ -759,6 +759,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fullest_fit_preserves_first_heap_and_first_run() {
+        // All pairs of six-unit heaps. Leave holes in the pool's slot numbers.
+        let maps: Vec<_> = (0u32..64)
+            .map(|mask| {
+                let mut free = BTreeMap::new();
+                let mut at = 0u64;
+                while at < 6 {
+                    let n = u64::from((mask >> at).trailing_ones());
+                    if n > 0 {
+                        free.insert(at, n);
+                    }
+                    at += n + 1;
+                }
+                (u64::from(mask.count_ones()), free)
+            })
+            .collect();
+        for (a, first) in &maps {
+            for (b, second) in &maps {
+                let heaps = [(2, *a, first), (5, *b, second)];
+                for len in 1..=7 {
+                    let expected = heaps
+                        .into_iter()
+                        .filter_map(|(i, free, runs)| {
+                            let (&at, &n) = runs.iter().find(|&(_, &n)| n >= len)?;
+                            Some((free, i, at, n))
+                        })
+                        .min_by_key(|&(free, ..)| free);
+                    assert_eq!(fullest_fit(heaps.into_iter(), len), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fullest_fit_skips_uncompetitive_runs_and_stops_at_a_contiguous_exact_fit() {
+        let heaps: [BTreeMap<u64, u64>; 7] = [
+            [(0, 1), (3, 1)].into(), // too small
+            [(2, 5)].into(),         // first fit
+            [(0, 5)].into(),         // tie
+            [(0, 6)].into(),         // more free space
+            [(2, 2), (5, 1)].into(), // exact total but split
+            [(3, 3)].into(),         // optimal
+            [(0, 3)].into(),
+        ];
+        let visits = std::cell::Cell::new(0);
+        let mut candidates = heaps.iter().enumerate().map(|(i, free)| {
+            let runs = free.iter().inspect(|_| visits.set(visits.get() + 1));
+            (i, free.values().sum(), runs)
+        });
+        assert_eq!(fullest_fit(candidates.by_ref(), 3), Some((3, 5, 3, 3)));
+        // A tie also skips the final heap's runs, so check the outer iterator too.
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(visits.get(), 4);
+    }
+
+    #[test]
     fn kinds_lock_independently_and_pieces_coalesce_on_return() {
         let kinds = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed];
         let mut guards = Vec::new();
@@ -980,62 +1036,6 @@ mod tests {
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 4 << 20), Kind::Card);
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 8 << 20), Kind::Card);
         assert_eq!(fixed_kind(Kind::Upload, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::Upload);
-    }
-
-    #[test]
-    fn fullest_fit_preserves_first_heap_and_first_run() {
-        // All pairs of six-unit heaps. Leave holes in the pool's slot numbers.
-        let maps: Vec<_> = (0u32..64)
-            .map(|mask| {
-                let mut free = BTreeMap::new();
-                let mut at = 0u64;
-                while at < 6 {
-                    let n = u64::from((mask >> at).trailing_ones());
-                    if n > 0 {
-                        free.insert(at, n);
-                    }
-                    at += n + 1;
-                }
-                (u64::from(mask.count_ones()), free)
-            })
-            .collect();
-        for (a, first) in &maps {
-            for (b, second) in &maps {
-                let heaps = [(2, *a, first), (5, *b, second)];
-                for len in 1..=7 {
-                    let expected = heaps
-                        .into_iter()
-                        .filter_map(|(i, free, runs)| {
-                            let (&at, &n) = runs.iter().find(|&(_, &n)| n >= len)?;
-                            Some((free, i, at, n))
-                        })
-                        .min_by_key(|&(free, ..)| free);
-                    assert_eq!(fullest_fit(heaps.into_iter(), len), expected);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn fullest_fit_skips_uncompetitive_runs_and_stops_at_a_contiguous_exact_fit() {
-        let heaps: [BTreeMap<u64, u64>; 7] = [
-            [(0, 1), (3, 1)].into(), // too small
-            [(2, 5)].into(),         // first fit
-            [(0, 5)].into(),         // tie
-            [(0, 6)].into(),         // more free space
-            [(2, 2), (5, 1)].into(), // exact total but split
-            [(3, 3)].into(),         // optimal
-            [(0, 3)].into(),
-        ];
-        let visits = std::cell::Cell::new(0);
-        let mut candidates = heaps.iter().enumerate().map(|(i, free)| {
-            let runs = free.iter().inspect(|_| visits.set(visits.get() + 1));
-            (i, free.values().sum(), runs)
-        });
-        assert_eq!(fullest_fit(candidates.by_ref(), 3), Some((3, 5, 3, 3)));
-        // A tie also skips the final heap's runs, so check the outer iterator too.
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(visits.get(), 4);
     }
 
     #[test]
