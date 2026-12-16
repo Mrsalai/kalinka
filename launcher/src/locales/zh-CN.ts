@@ -1130,6 +1130,8 @@ export default {
   "Render at a lower internal resolution and reconstruct cleanly with DLSS or FSR.": "以较低的内部分辨率渲染，再用 DLSS 或 FSR 重建画面。",
   "Render scale (title's)": "游戏渲染比例",
   "Rendering threads": "渲染线程数",
+  "Shader compile threads": "着色器编译线程数",
+  "Threads that compile shaders and pipelines. Auto matches your CPU and memory. Fewer can help if shader preparation runs out of memory or crashes.": "编译着色器和管线的线程数。“自动”会根据 CPU 和内存选择。如果准备着色器时内存不足或崩溃，减少线程数可能有帮助。",
   "Repair": "修复",
   "Repair required": "需要修复",
   "Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.": "用 NVIDIA DLSS 光线重建（预设 F）替代原有空间降噪。需要在运行库中安装 nvngx_dlssd.dll。",

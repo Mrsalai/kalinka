@@ -1142,6 +1142,8 @@ export default {
   "Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.": "내부 해상도를 낮춰 렌더링한 뒤 DLSS, FSR 또는 XeSS로 선명하게 재구성합니다.",
   "Render scale (title's)": "렌더 스케일 (게임 자체)",
   "Rendering threads": "렌더링 스레드",
+  "Shader compile threads": "셰이더 컴파일 스레드",
+  "Threads that compile shaders and pipelines. Auto matches your CPU and memory. Fewer can help if shader preparation runs out of memory or crashes.": "셰이더와 파이프라인을 컴파일하는 스레드입니다. 자동은 CPU와 메모리에 맞춥니다. 셰이더 준비 중 메모리가 부족하거나 충돌하면 줄이는 것이 도움이 될 수 있습니다.",
   "Repair": "복구",
   "Repair required": "복구 필요",
   "Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.": "내장 공간 RT 디노이저를 NVIDIA DLSS 레이 리컨스트럭션(프리셋 F)으로 대체합니다. 런타임에 nvngx_dlssd.dll이 필요합니다.",

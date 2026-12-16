@@ -1007,6 +1007,8 @@ export default {
   "Removed {0} foreign file(s) from shader-replace. Run Prepare Shaders once if needed.": "File esterni rimossi da shader-replace: {0}. Se necessario, esegui una volta Prepara shader.",
   "Render scale (title's)": "Scala di rendering del gioco",
   "Rendering threads": "Thread di rendering",
+  "Shader compile threads": "Thread di compilazione shader",
+  "Threads that compile shaders and pipelines. Auto matches your CPU and memory. Fewer can help if shader preparation runs out of memory or crashes.": "Thread che compilano shader e pipeline. Auto si adatta a CPU e memoria. Usarne meno può aiutare se la preparazione degli shader esaurisce la memoria o va in crash.",
   "Repair": "Ripara",
   "Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30/40.": "Per sbloccare la generazione di fotogrammi DLSS su RTX 20/30/40 servono i runtime NVIDIA Streamline e MFG-Unlocker.",
   "Reset": "Ripristina",

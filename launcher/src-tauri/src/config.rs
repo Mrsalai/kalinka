@@ -75,6 +75,9 @@ mod ds_input {
     }
 }
 
+/// The most shader compile threads `prepare-shaders --jobs` takes with pipelines.
+pub const MAX_PIPELINE_WORKERS: u8 = 24;
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LaunchOptions {
@@ -92,6 +95,10 @@ pub struct LaunchOptions {
     pub mip_bias: Option<f32>,
     /// Zero lets the runtime choose based on the available CPU threads.
     pub subrender_workers: u8,
+    /// Shader compile threads for preparation (`--jobs`) and play
+    /// (`LARP_PIPELINE_WORKERS`). Zero lets the runtime choose from the CPU
+    /// threads and free memory.
+    pub pipeline_workers: u8,
     pub lazy_pipelines: bool,
     pub prepare_mode: String,
     pub perf_overlay: bool,
@@ -134,7 +141,8 @@ impl Default for LaunchOptions {
             rt: "hardware".into(),
             mip_bias: None,
             subrender_workers: 0,
-            lazy_pipelines: false,
+            pipeline_workers: 0,
+            lazy_pipelines: true,
             prepare_mode: "full".into(),
             perf_overlay: false,
             hide_pipeline_banner: false,
@@ -254,6 +262,10 @@ impl Config {
                     config.launch.subrender_workers = workers.clamp(5, 8);
                     dirty = true;
                 }
+                if config.launch.pipeline_workers > MAX_PIPELINE_WORKERS {
+                    config.launch.pipeline_workers = MAX_PIPELINE_WORKERS;
+                    dirty = true;
+                }
                 if config.launch.rt != "hardware" {
                     config.launch.rt = "hardware".into();
                     dirty = true;
@@ -351,6 +363,10 @@ impl Config {
         ensure!(
             matches!(options.subrender_workers, 0 | 5..=8),
             "Choose Auto to match your CPU or select 5 to 8 rendering threads."
+        );
+        ensure!(
+            options.pipeline_workers <= MAX_PIPELINE_WORKERS,
+            "Choose Auto or 1 to 24 shader compile threads."
         );
         for (label, value) in [
             ("Stream budget", options.stream_budget),
@@ -593,6 +609,22 @@ mod tests {
         }
         config.launch.prepare_mode = "unsupported".into();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn pipeline_workers_default_to_auto_and_validate_their_range() {
+        let mut config = Config::default();
+        assert_eq!(config.launch.pipeline_workers, 0);
+        assert!(config.launch.lazy_pipelines);
+        for workers in [0, 1, 12, MAX_PIPELINE_WORKERS] {
+            config.launch.pipeline_workers = workers;
+            config.validate().unwrap();
+        }
+        config.launch.pipeline_workers = MAX_PIPELINE_WORKERS + 1;
+        assert!(config.validate().is_err());
+        // A saved config without the field keeps its own lazy choice and gets Auto.
+        let old: Config = serde_json::from_str(r#"{"launch": {"lazyPipelines": false}}"#).unwrap();
+        assert_eq!((old.launch.pipeline_workers, old.launch.lazy_pipelines), (0, false));
     }
 
     #[test]

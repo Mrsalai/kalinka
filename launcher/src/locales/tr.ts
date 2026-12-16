@@ -1002,6 +1002,8 @@ export default {
   "Removed {0} foreign file(s) from shader-replace. Run Prepare Shaders once if needed.": "shader-replace klasöründen diğer paketlere ait {0} dosya kaldırıldı. Gerekirse “Shader'ları hazırla” işlemini bir kez çalıştırın.",
   "Render scale (title's)": "Görüntü işleme ölçeği (oyun)",
   "Rendering threads": "Görüntü işleme için iş parçacığı sayısı",
+  "Shader compile threads": "Shader derleme iş parçacıkları",
+  "Threads that compile shaders and pipelines. Auto matches your CPU and memory. Fewer can help if shader preparation runs out of memory or crashes.": "Shader'ları ve pipeline'ları derleyen iş parçacıkları. Otomatik, işlemcinize ve belleğinize göre ayarlanır. Shader hazırlığında bellek yetmiyorsa veya çöküyorsa daha azı yardımcı olabilir.",
   "Repair": "Onar",
   "Repair required": "Onarım gerekli",
   "Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30/40.": "RTX 20/30/40 kartlarda DLSS Kare Oluşturma kilidini açmak için NVIDIA Streamline + MFG-Unlocker bileşenleri gerekir.",

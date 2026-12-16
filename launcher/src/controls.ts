@@ -256,6 +256,13 @@ export const launchFields: LaunchFieldMeta[] = [
     choices: [['0', 'Auto'], ...pairChoices('5', '6', '7', '8')],
   },
   {
+    key: 'pipelineWorkers',
+    label: 'Shader compile threads',
+    description: 'Threads that compile shaders and pipelines. Auto matches your CPU and memory. Fewer can help if shader preparation runs out of memory or crashes.',
+    control: 'select',
+    choices: [['0', 'Auto'], ...pairChoices('2', '4', '6', '8', '12', '16', '24')],
+  },
+  {
     key: 'dlssPreset',
     label: 'DLSS model preset',
     description: 'Changes how DLSS rebuilds the image. Leave on Auto if unsure.',
@@ -538,6 +545,7 @@ export const advancedEngineFields: string[] = [
   'lazyPipelines',
   'gpuCrashDiagnostics',
   'subrenderWorkers',
+  'pipelineWorkers',
   'mipBias',
   'streamBudget',
   'cardBudget',

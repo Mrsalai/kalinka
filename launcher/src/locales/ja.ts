@@ -942,6 +942,8 @@ export default {
   "Removed {0} foreign file(s) from shader-replace. Run Prepare Shaders once if needed.": "shader-replace から外部ファイルを {0} 個削除しました。必要に応じて「シェーダーを準備」を一度実行してください。",
   "Render scale (title's)": "描画スケール (タイトル側)",
   "Rendering threads": "描画スレッド",
+  "Shader compile threads": "シェーダーのコンパイル スレッド",
+  "Threads that compile shaders and pipelines. Auto matches your CPU and memory. Fewer can help if shader preparation runs out of memory or crashes.": "シェーダーとパイプラインをコンパイルするスレッドです。自動では CPU とメモリに合わせます。シェーダーの準備でメモリが不足したりクラッシュしたりする場合は、減らすと改善することがあります。",
   "Repair": "修復",
   "Reset": "リセット",
   "Reset Default": "デフォルトに戻す",

@@ -49,6 +49,7 @@ export interface LaunchOptions {
   rt: string
   mipBias: number | null
   subrenderWorkers: number
+  pipelineWorkers: number
   lazyPipelines: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
   perfOverlay: boolean

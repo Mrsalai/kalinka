@@ -1163,6 +1163,8 @@ export default {
   "Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.": "Рендерит в более низком внутреннем разрешении и восстанавливает изображение с помощью DLSS, FSR или XeSS.",
   "Render scale (title's)": "Масштаб рендеринга игры",
   "Rendering threads": "Потоки рендеринга",
+  "Shader compile threads": "Потоки компиляции шейдеров",
+  "Threads that compile shaders and pipelines. Auto matches your CPU and memory. Fewer can help if shader preparation runs out of memory or crashes.": "Потоки, компилирующие шейдеры и конвейеры. «Авто» подбирает число под процессор и память. Меньшее число может помочь, если при подготовке шейдеров не хватает памяти или она завершается сбоем.",
   "Repair": "Восстановить",
   "Repair required": "Требуется восстановление",
   "Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.": "Заменяет встроенное шумоподавление трассировки лучей на NVIDIA DLSS Ray Reconstruction (Preset F). Требуется nvngx_dlssd.dll в компонентах.",

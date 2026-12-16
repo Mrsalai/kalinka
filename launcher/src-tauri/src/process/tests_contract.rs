@@ -63,7 +63,7 @@ fn play() -> Env {
     let mut env = shared();
     env.extend([
         ("LARP_DS_TRIGGER_STRENGTH", "strong"),
-        ("LARP_LAZY_PIPELINES", "0"),
+        ("LARP_LAZY_PIPELINES", "1"),
         ("LARP_MNK_BINDINGS", "@/game $ 雪/bindings.ini"),
         ("LARP_OVERLAY_THEME", "ember"),
         ("LARP_PERF_OVERLAY", "0"),
@@ -144,6 +144,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         dlss_int8: "m-int8".into(),
         mip_bias: Some(-0.5),
         subrender_workers: 5,
+        pipeline_workers: 12,
         lazy_pipelines: true,
         prepare_mode: "balanced".into(),
         perf_overlay: true,
@@ -211,6 +212,8 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
             "@/game $ 雪",
             "--prepare-mode",
             "balanced",
+            "--jobs",
+            "12",
         ],
         expected.clone(),
     );
@@ -233,6 +236,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         ("LARP_OVERLAY_THEME", "ember;accent=#abcdef"),
         ("LARP_OWNED", "9PN4LLBR8RCH,9PLVSSH8849X"),
         ("LARP_PERF_OVERLAY", "1"),
+        ("LARP_PIPELINE_WORKERS", "12"),
         ("LARP_RAIN_FIX", "1"),
         ("LARP_SUBRENDER_WORKERS", "5"),
         ("LARP_VSYNC", "1"),
@@ -298,6 +302,17 @@ fn prepare_and_legacy_translate_argv_and_environment() {
             env,
         );
     }
+    config.launch.pipeline_workers = 8;
+    config.launch.prepare_mode = "full".into();
+    for (translate, verb) in [(false, "prepare-shaders"), (true, "translate")] {
+        assert_command(
+            &action(&config, root, Kind::Shaders, translate),
+            root,
+            &[verb, "@/game $ 雪", "--pipelines", "--jobs", "8"],
+            basic(),
+        );
+    }
+    config.launch.pipeline_workers = 0;
     config.launch.prepare_mode = "balanced".into();
     let mut warp =
         prepare_command_for_adapter(&config, root, Kind::Shaders, Some("1".as_ref())).unwrap();

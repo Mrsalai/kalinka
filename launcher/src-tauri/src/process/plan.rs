@@ -21,6 +21,9 @@ pub(super) fn append_action_args(
         Kind::Shaders => {
             crate::platform::prepare(child, config, translate);
             child.args(prepare_args(&config.launch.prepare_mode));
+            if config.launch.pipeline_workers != 0 {
+                child.args(["--jobs", &config.launch.pipeline_workers.to_string()]);
+            }
         }
         Kind::Profile => {
             child.arg("nvprofile");

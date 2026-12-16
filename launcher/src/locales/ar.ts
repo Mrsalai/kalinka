@@ -1002,6 +1002,8 @@ export default {
   "Removed {0} foreign file(s) from shader-replace. Run Prepare Shaders once if needed.": "عدد الملفات الخارجية التي أُزيلت من shader-replace: {0}. شغّل «تجهيز المظللات» مرة واحدة عند الحاجة.",
   "Render scale (title's)": "مقياس دقة الرسم في اللعبة",
   "Rendering threads": "خيوط معالجة الرسومات",
+  "Shader compile threads": "خيوط ترجمة المظللات",
+  "Threads that compile shaders and pipelines. Auto matches your CPU and memory. Fewer can help if shader preparation runs out of memory or crashes.": "الخيوط التي تترجم المظللات وخطوط المعالجة. يطابق الخيار تلقائي المعالج والذاكرة. قد يساعد عدد أقل إذا نفدت الذاكرة أثناء تجهيز المظللات أو تعطّل.",
   "Repair": "إصلاح",
   "Repair required": "يلزم الإصلاح",
   "Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30/40.": "لتفعيل توليد الإطارات بتقنية DLSS على بطاقات RTX 20/30/40، يلزم تثبيت مكونات تشغيل NVIDIA Streamline وMFG-Unlocker.",

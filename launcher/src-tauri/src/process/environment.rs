@@ -410,6 +410,10 @@ pub(super) fn build(
     } else {
         child.env("LARP_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
     }
+    // Auto keeps a LARP_PIPELINE_WORKERS the user set themselves.
+    if launch.pipeline_workers != 0 {
+        child.env("LARP_PIPELINE_WORKERS", launch.pipeline_workers.to_string());
+    }
     child
         .env(
             "LARP_LAZY_PIPELINES",

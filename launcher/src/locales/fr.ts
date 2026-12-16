@@ -1165,6 +1165,8 @@ export default {
   "Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.": "Effectue le rendu à une résolution interne inférieure, puis reconstruit l’image avec DLSS, FSR ou XeSS.",
   "Render scale (title's)": "Échelle de rendu (du jeu)",
   "Rendering threads": "Threads de rendu",
+  "Shader compile threads": "Threads de compilation des shaders",
+  "Threads that compile shaders and pipelines. Auto matches your CPU and memory. Fewer can help if shader preparation runs out of memory or crashes.": "Threads qui compilent les shaders et les pipelines. Auto s’adapte à votre processeur et à votre mémoire. En réduire le nombre peut aider si la préparation des shaders manque de mémoire ou plante.",
   "Repair": "Réparer",
   "Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.": "Remplace les débruiteurs RT spatiaux intégrés par NVIDIA DLSS Ray Reconstruction (préréglage F). Nécessite nvngx_dlssd.dll dans les composants.",
   "Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30/40.": "Nécessite les composants NVIDIA Streamline + MFG-Unlocker pour débloquer la génération d’images DLSS sur RTX 20/30/40.",
