@@ -61,6 +61,20 @@ export WINEPREFIX="$HOME/.local/share/vodka/wine"
 
 Then use the same setup and run commands above. The wrapper requests native D3D12 and DXGI for Wine and the native shader compiler for either runner. No prefix DLLs are overwritten by the wrapper.
 
+## Optional Gamescope fullscreen session
+
+Install Gamescope and make sure `gamescope` is on your PATH. From the package directory run
+
+```bash
+VODKA_GAMESCOPE=1 bash linux/run.sh "/path/to/game"
+```
+
+This wraps Play with `gamescope -f --` for either Proton or Wine. Add
+`--print-env` before the game path to preview the command. Preparation,
+configuration and dry runs still use the runner directly. Unset the variable
+or set it to `0` to disable wrapping. Remove any existing Gamescope wrapper
+around your runner first to avoid starting two compositors.
+
 ## Graphics and optional libraries
 
 Neither portable archive includes the optional GPU runtimes. Auto uses DLSS where available, then FSR, then the game's own upscaler. For FSR, use a trusted matching pair of Windows x64 files named `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_upscaler_dx12.dll`. Point to their folder before starting the wrapper.

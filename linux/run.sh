@@ -139,6 +139,18 @@ export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}d3dcompiler_47=n
 # Pass a Windows path to avoid GE-Proton routing the CLI via a GUI shim
 # which loses stdout and the process exit status.
 cmd=("$command_path" "$(wine_path "$bin/vodka.exe")" "${args[@]}")
+# Only wrap the game process. Setup, shader preparation and inspection
+# still need the runner's ordinary stdout and exit status.
+if [[ $mode == play ]]; then
+    case ${VODKA_GAMESCOPE:-0} in
+        0) ;;
+        1)
+            compositor=$(type -P gamescope) || die 'Install gamescope or unset VODKA_GAMESCOPE.'
+            compositor=$(realpath -s -- "$compositor")
+            cmd=("$compositor" -f -- "${cmd[@]}") ;;
+        *) die 'VODKA_GAMESCOPE must be 0 or 1.' ;;
+    esac
+fi
 if ((print_env)); then
     printf 'Runner=%s\nWINEPREFIX=%s\nLARP_DATA_DIR=%s\nLARP_CACHE_DIR=%s\nLARP_SHADER_REPLACE=%s\n' \
         "$runner" "$WINEPREFIX" "$LARP_DATA_DIR" "$LARP_CACHE_DIR" "$LARP_SHADER_REPLACE"
