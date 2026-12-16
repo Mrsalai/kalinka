@@ -196,6 +196,7 @@ struct Heap<H = ID3D12Heap> {
 }
 
 impl<H> Heap<H> {
+    #[cfg(test)]
     fn first_fit(&self, len: u64) -> Option<(u64, u64)> {
         if self.free_bytes < len {
             return None;
