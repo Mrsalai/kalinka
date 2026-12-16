@@ -1,4 +1,5 @@
 export default {
+  "In flight, {0} controls yaw. With default bindings, press Space for RB mission actions. F5 toggles keyboard driving.": "En vuelo, {0} controla la guiñada. Con las teclas predeterminadas, pulsa Espacio para las acciones de misión de RB. F5 activa o desactiva la conducción con teclado.",
   "Approx. VRAM fit": "Uso estimado de VRAM",
   "{0} / {1} GB usable": "{0} / {1} GB utilizables",
   "Heavy VRAM": "Alto uso de VRAM",

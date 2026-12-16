@@ -1,6 +1,7 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "In flight, {0} controls yaw. With default bindings, press Space for RB mission actions. F5 toggles keyboard driving.": "비행 중에는 {0} 키로 기수를 좌우로 돌립니다. 기본 설정에서 RB 임무 동작은 스페이스바를 누르세요. F5로 키보드 운전을 켜거나 끕니다.",
   "Approx. VRAM fit": "예상 VRAM 사용량",
   "{0} / {1} GB usable": "{0} / {1} GB 사용 가능",
   "Heavy VRAM": "VRAM 사용량 높음",

@@ -1,4 +1,4 @@
-import { bindingConflicts } from './settings/bindings'
+import { bindingConflicts, yawOverridesRb } from './settings/bindings'
 import { backendText } from '../backend-text'
 import {
   autoCenterOptions,
@@ -367,6 +367,7 @@ function renderKeybindsTab(): string {
                   <span class="kb-pad-tag">${tx(action.pad)}</span>
                 </div>
                 ${action.description ? `<p class="setting-desc">${tx(action.description)}</p>` : ''}
+                ${yawOverridesRb(b, action.key) ? `<p class="setting-desc kb-yaw-hint">${tx('In flight, {0} controls yaw. With default bindings, press Space for RB mission actions. F5 toggles keyboard driving.', formatKeyLabel(bound[0]))}</p>` : ''}
                 ${warnings}
               </div>
               <div class="setting-control-cell">

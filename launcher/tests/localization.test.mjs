@@ -12,7 +12,7 @@ import {
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
 import { PALETTE_PRESETS } from '../src/palette.ts'
-import { bindingConflicts } from '../src/pages/settings/bindings.ts'
+import { bindingConflicts, yawOverridesRb } from '../src/pages/settings/bindings.ts'
 import { ShaderStats } from '../src/shaderStats.ts'
 
 // Resolve the extensionless imports that Vite normally handles.
@@ -779,13 +779,39 @@ function keyboardFixture() {
     ts.isFunctionDeclaration(node) && ['renderBindingSwitch', 'renderKeybindsTab'].includes(node.name?.text))
   const state = {
     bindingsLoading: false, bindingsSource: undefined, bindingsState: { keys: {}, aimSensitivity: 0.0015, sensitivity: 0.135 },
-    bindingConflicts, autoPadLayoutControl, keybindGroups, boot: { singleKeyActions: [] }, capturingBind: null, lookKeysOpen: false,
+    bindingConflicts, yawOverridesRb, autoPadLayoutControl, keybindGroups, boot: { singleKeyActions: [] }, capturingBind: null, lookKeysOpen: false,
     promptStyleOptions, autoCenterOptions, sprintModeOptions, icons: {}, dualsenseFields: [], renderFieldByKey: () => '',
     t, tx: (...args) => esc(t(...args)), esc, renderSwitch, renderChoices,
   }
   runInNewContext(launcherScript(functions.map(node => node.getText()).join('\n')), state)
   return state
 }
+
+test('pilot yaw explains RB only while the keys overlap and driving is enabled', async () => {
+  const state = keyboardFixture()
+  state.formatKeyLabel = String
+  const b = state.bindingsState
+  Object.assign(b, { enabled: true, keyboardDriving: true, keys: { AircraftYawLeft: ['Q'], RB: ['Q', 'Mouse5'] } })
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    const hint = state.renderKeybindsTab().match(/kb-yaw-hint">([^<]+)/)?.[1]
+    assert.ok(hint?.includes('Q') && hint.includes('F5') && hint.includes('RB'), code)
+    if (code !== 'en') assert.ok(!hint.includes('In flight,'), code)
+  }
+  await setLanguage('en', null)
+  b.keys.RB = ['Mouse5', '0x51']
+  assert.match(state.renderKeybindsTab(), /Space for RB/)
+  b.keys.AircraftYawLeft = ['Z']
+  assert.doesNotMatch(state.renderKeybindsTab(), /kb-yaw-hint/)
+  b.keys.AircraftYawRight = ['Q']
+  assert.match(state.renderKeybindsTab(), /kb-yaw-hint/)
+  assert.equal(yawOverridesRb({ ...b, keys: { AircraftYawRight: ['Shift'], RB: ['LShift'] } }, 'AircraftYawRight'), false)
+  b.keyboardDriving = false
+  assert.doesNotMatch(state.renderKeybindsTab(), /kb-yaw-hint/)
+  b.keyboardDriving = true
+  b.enabled = false
+  assert.doesNotMatch(state.renderKeybindsTab(), /kb-yaw-hint/)
+})
 
 test('Map / View stays rebindable and explains the camera shortcuts in every language', async () => {
   const actions = keybindGroups.flatMap(group => group.actions)

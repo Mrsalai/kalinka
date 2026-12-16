@@ -1,5 +1,6 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "In flight, {0} controls yaw. With default bindings, press Space for RB mission actions. F5 toggles keyboard driving.": "飞行时，{0} 控制偏航。默认键位下，按空格键执行 RB 任务操作。按 F5 切换键盘驾驶。",
   "Approx. VRAM fit": "显存占用估算",
   "{0} / {1} GB usable": "{0} / {1} GB 可用",
   "Heavy VRAM": "显存占用高",

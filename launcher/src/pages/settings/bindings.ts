@@ -70,6 +70,20 @@ function codes(token: string): (number | string)[] {
   return [vk ?? token]
 }
 
+// Pilot yaw intentionally takes precedence over RB. Explain the fallback
+// without asking users to clear a valid on-foot binding.
+export function yawOverridesRb(b: Bindings, action: string): boolean {
+  if (!b.enabled || !b.keyboardDriving || (action !== 'AircraftYawLeft' && action !== 'AircraftYawRight')) return false
+  const yaw = b.keys[action]?.[0]
+  if (!yaw) return false
+  // The runtime compares virtual keys exactly, including modifier sides.
+  const physical = codes(yaw)
+  return (b.keys.RB ?? []).some(key => {
+    const rb = codes(key)
+    return rb.length === physical.length && rb.every((code, index) => code === physical[index])
+  })
+}
+
 export type BindingConflict = { index: number; others: string[] }
 
 export function bindingConflicts(keys: Bindings['keys'], single: string[]): Map<string, BindingConflict[]> {

@@ -1,4 +1,5 @@
 export default {
+  "In flight, {0} controls yaw. With default bindings, press Space for RB mission actions. F5 toggles keyboard driving.": "أثناء الطيران يتحكم {0} في الانعراج. مع تعيينات المفاتيح الافتراضية، اضغط على مفتاح المسافة لتنفيذ إجراءات المهمة المرتبطة بزر RB. يبدّل F5 وضع القيادة بلوحة المفاتيح.",
   "Approx. VRAM fit": "تقدير استهلاك ذاكرة الفيديو",
   "{0} / {1} GB usable": "{0} / {1} غيغابايت متاحة",
   "Heavy VRAM": "استهلاك مرتفع لذاكرة الفيديو",
