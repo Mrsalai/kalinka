@@ -134,6 +134,8 @@ struct Recorded {
     // Queue planning borrows hosts across calls, possibly while a different
     // queue detaches them. Keep those allocations alive until reset.
     borrowed: bool,
+    /// True right after `take_payload()` installs an already-cleared `spare_state()`.
+    fresh_state: bool,
     pins: Vec<Arc<HostLease>>,
 }
 
@@ -205,6 +207,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         }
         let mut list = locked_recording(this);
         if !waits_in(&list) {
+            list.fresh_state = false;
             list.state.tables_done();
         }
     }
@@ -758,6 +761,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 
 impl Recorded {
     fn take_payload(&mut self) -> (Vec<Vec<u8>>, crate::draw::State) {
+        self.fresh_state = true;
         (std::mem::take(&mut self.uploads), std::mem::replace(&mut self.state, spare_state()))
     }
 }
@@ -1009,7 +1013,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // Every submission of the list has run (submissions are waited for).
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
-    {
+    let fresh_state = {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { recording(this) };
@@ -1021,11 +1025,16 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.taken = false;
         list.worked = false;
         list.syncs = 0;
-    }
+        std::mem::take(&mut list.fresh_state)
+    };
     with_state(this, |host, state| {
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
-        state.reset(pipeline);
+        if fresh_state {
+            state.reset_clean(pipeline);
+        } else {
+            state.reset(pipeline);
+        }
     });
     S_OK
 }
