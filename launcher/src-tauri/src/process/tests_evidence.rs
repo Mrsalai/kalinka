@@ -864,7 +864,7 @@ fn shader_prepare_crashes_get_their_own_advice() {
 
 #[test]
 fn removal_code_precedes_a_truncated_dred_report() {
-    let line = "larp: host GPU failure: removed_hr=0x887A0006; breadcrumbs [truncated]";
+    let line = "larp: host GPU failure: removed_hr=0x887A0006; adapter=10DE:0ABC; breadcrumbs [truncated]";
     assert_eq!(removal_reason(line), Some("DXGI_ERROR_DEVICE_HUNG (0x887A0006)"));
     assert_eq!(removal_reason(&line.replace("0006;", "00060;")), None);
     assert_eq!(removal_reason(&line.replace("removed_hr", "debug layer: removed_hr")), None);
