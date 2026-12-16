@@ -14,6 +14,7 @@ struct DllStats {
     functions: BTreeSet<ImportSymbol>,
     hle: usize,
     host: usize,
+    title: usize,
     missing: usize,
     images: BTreeSet<PathBuf>,
 }
@@ -65,12 +66,7 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
                     }
                     // Count each dll!function once across all images.
                     if stats.functions.insert(e.symbol.clone()) {
-                        match class {
-                            Some(Provenance::Hle) => stats.hle += 1,
-                            Some(Provenance::Host) => stats.host += 1,
-                            Some(Provenance::Title) => unreachable!("census maps no title DLLs"),
-                            None => stats.missing += 1,
-                        }
+                        count(stats, class);
                     }
                 }
             }
@@ -82,25 +78,27 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
         println!("  skipped {}: {e}", p.display());
     }
     println!(
-        "\n{:<56} {:>6} {:>6} {:>6} {:>8} {:>7}",
-        "dll", "funcs", "hle", "host", "missing", "images"
+        "\n{:<56} {:>6} {:>6} {:>6} {:>6} {:>8} {:>7}",
+        "dll", "funcs", "hle", "host", "title", "missing", "images"
     );
-    let (mut f, mut h, mut o, mut m) = (0, 0, 0, 0);
+    let (mut f, mut h, mut o, mut t, mut m) = (0, 0, 0, 0, 0);
     for (dll, s) in &dlls {
         println!(
-            "{dll:<56} {:>6} {:>6} {:>6} {:>8} {:>7}",
+            "{dll:<56} {:>6} {:>6} {:>6} {:>6} {:>8} {:>7}",
             s.functions.len(),
             s.hle,
             s.host,
+            s.title,
             s.missing,
             s.images.len()
         );
         f += s.functions.len();
         h += s.hle;
         o += s.host;
+        t += s.title;
         m += s.missing;
     }
-    println!("{:<56} {f:>6} {h:>6} {o:>6} {m:>8}", "TOTAL");
+    println!("{:<56} {f:>6} {h:>6} {o:>6} {t:>6} {m:>8}", "TOTAL");
 
     if list_missing {
         let mut rows: Vec<_> = missing.into_iter().collect();
@@ -113,6 +111,17 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
     Ok(())
 }
 
+/// Counts one resolved import into its provenance bucket. Title DLLs are
+/// scanned like any other PE, so `Provenance::Title` is a real case.
+fn count(stats: &mut DllStats, class: Option<Provenance>) {
+    match class {
+        Some(Provenance::Hle) => stats.hle += 1,
+        Some(Provenance::Host) => stats.host += 1,
+        Some(Provenance::Title) => stats.title += 1,
+        None => stats.missing += 1,
+    }
+}
+
 /// Cheap pre-filter: an `MZ` header, regardless of extension (console
 /// packages do not always use .exe/.dll).
 fn looks_like_pe(path: &Path) -> bool {
@@ -121,4 +130,28 @@ fn looks_like_pe(path: &Path) -> bool {
         .and_then(|mut f| f.read_exact(&mut magic))
         .is_ok()
         && &magic == b"MZ"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_provenance_is_counted_not_panicked() {
+        let mut stats = DllStats::default();
+        count(&mut stats, Some(Provenance::Title));
+        assert_eq!(stats.title, 1);
+        assert_eq!(stats.hle, 0);
+        assert_eq!(stats.host, 0);
+        assert_eq!(stats.missing, 0);
+    }
+
+    #[test]
+    fn other_provenances_land_in_their_own_buckets() {
+        let mut stats = DllStats::default();
+        count(&mut stats, Some(Provenance::Hle));
+        count(&mut stats, Some(Provenance::Host));
+        count(&mut stats, None);
+        assert_eq!((stats.hle, stats.host, stats.title, stats.missing), (1, 1, 0, 1));
+    }
 }
