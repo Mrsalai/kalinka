@@ -27,6 +27,8 @@
 //! the menu (`larp_game::settings::Setting::at_launch`).
 
 mod file;
+#[cfg(test)]
+pub(crate) use menu::first_binding_row;
 mod menu;
 
 use std::path::{Path, PathBuf};

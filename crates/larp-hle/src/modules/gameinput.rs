@@ -482,7 +482,8 @@ fn alert_key_waits_for_the_settings_menu() {
     // the advisor's or the title's.
     assert_eq!(press(&[0x79]), Vec::<u8>::new());
     // Tab three times to Controls, then move to the first binding and press Enter.
-    for vk in [0x09; 3].into_iter().chain([0x28; 10]).chain([0x0d]) {
+    let down = std::iter::repeat_n(0x28, crate::settings::first_binding_row());
+    for vk in [0x09; 3].into_iter().chain(down).chain([0x0d]) {
         assert!(press(&[vk]).is_empty());
     }
     assert_eq!(press(&[ALERT_KEY]), Vec::<u8>::new());

@@ -90,6 +90,11 @@ enum ControlRow {
     ResetDefaults,
 }
 
+#[cfg(test)]
+pub(crate) fn first_binding_row() -> usize {
+    control_rows().iter().position(|row| matches!(row, ControlRow::Bind(0))).unwrap()
+}
+
 fn control_rows() -> Vec<ControlRow> {
     let mut rows = vec![
         ControlRow::AimSensitivity,
