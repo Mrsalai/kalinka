@@ -1725,6 +1725,32 @@ fn cut_limit<'a>(
     }
 }
 
+// A stage pair can describe many states. Give the first occurrence of
+// each measured stall a head start before the bounded list is filtered.
+// These keys affect ordering only. Normal validation and quotas still apply.
+const STREET_KEYS: [&str; 3] = [
+    "3d87cd48a815f4789d647754e874326b",
+    "df3964934dfb6ec93a972100db8cb1c1",
+    "10199eec0965590cb71d34fc058c4b13",
+];
+
+fn prioritize_street<T>(list: &mut [T], mut identify: impl FnMut(&T) -> Option<String>) {
+    let mut seen = [false; STREET_KEYS.len()];
+    let mut front = 0;
+    for i in 0..list.len() {
+        let Some(key) = identify(&list[i]) else { continue };
+        let Some(slot) = STREET_KEYS.iter().position(|k| *k == key) else { continue };
+        if !seen[slot] {
+            seen[slot] = true;
+            list[front..=i].rotate_right(1);
+            front += 1;
+            if front == STREET_KEYS.len() {
+                break;
+            }
+        }
+    }
+}
+
 fn street_pair(a: (&str, &str), b: (&str, &str)) -> bool {
     let (first, pixel) = match (a, b) {
         (stage, ("pixel", ps)) | (("pixel", ps), stage) => (stage, ps),
@@ -1875,6 +1901,12 @@ fn select_lazy(
     siblings: &HashSet<String>,
     predict_cuts: bool,
 ) {
+    if predict_cuts {
+        prioritize_street(list, |record| match record.shaders.as_slice() {
+            [(a, x), (b, y)] if street_pair((*a, x), (*b, y)) => Some(record.key()),
+            _ => None,
+        });
+    }
     let mut cuts = 0;
     list.retain(|record| {
         if record.shaders.is_empty() || matches!(record.shaders.as_slice(), [only] if only.0 == "compute") {
@@ -4294,6 +4326,16 @@ mod tests {
         let drawn = HashSet::from([list[0].key()]);
         select_lazy(&mut list, Some((&drawn, &empty)), &empty, true);
         assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn street_priority_is_stable_and_only_promotes_one_copy_per_key() {
+        let mut list = vec!["other"; CUT_LIMIT];
+        list.extend([STREET_KEYS[2], "middle", STREET_KEYS[2], STREET_KEYS[1], STREET_KEYS[0]]);
+        prioritize_street(&mut list, |s| Some(s.to_string()));
+        assert_eq!(&list[..3], &[STREET_KEYS[2], STREET_KEYS[1], STREET_KEYS[0]]);
+        assert!(list[3..3 + CUT_LIMIT].iter().all(|s| *s == "other"));
+        assert_eq!(&list[3 + CUT_LIMIT..], &["middle", STREET_KEYS[2]]);
     }
 
     #[test]
