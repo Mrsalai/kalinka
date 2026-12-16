@@ -103,6 +103,9 @@ const MAX_ORDER: usize = 20;
 // kept-page bitmap, so warm and buddy ownership never overlap.
 /// Maximum committed bytes retained in the per-order warm LIFO pool under healthy commit headroom.
 const WARM_CAP_NORMAL: u64 = 512 << 20;
+/// Compact warm pool cap on hosts with <= 16 GiB physical RAM (matches v0.7.3).
+const WARM_CAP_COMPACT: u64 = 64 << 20;
+const COMPACT_RAM_BYTES: u64 = 16 << 30;
 /// Reduced warm pool cap when system commit headroom drops below [`HEADROOM_LOW`].
 const WARM_CAP_LOW: u64 = 128 << 20;
 /// Warm pool cap when system commit headroom drops below [`HEADROOM_CRITICAL`].
@@ -135,12 +138,22 @@ fn warm_cap_for_headroom(headroom: Option<u64>) -> u64 {
     }
 }
 
+fn default_warm_cap(total_ram: Option<u64>) -> u64 {
+    match total_ram {
+        Some(ram) if ram <= COMPACT_RAM_BYTES => WARM_CAP_COMPACT,
+        _ => WARM_CAP_NORMAL,
+    }
+}
+
 fn configured_warm_cap() -> u64 {
     static LIMIT: OnceLock<u64> = OnceLock::new();
     *LIMIT.get_or_init(|| {
         std::env::var("LARP_ARENA_KEEP").ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(WARM_CAP_NORMAL, |mb| mb.saturating_mul(1 << 20))
+            .map_or_else(
+                || default_warm_cap(crate::host::total_physical_ram()),
+                |mb| mb.saturating_mul(1 << 20),
+            )
     })
 }
 
@@ -1308,9 +1321,7 @@ impl FreedSlots {
 /// title's pager lock (`larpcity/larp#3746`).
 struct FreeSignal<const N: usize> {
     generations: [AtomicU64; N],
-    #[cfg(test)]
     waiters: [AtomicUsize; N],
-    #[cfg(test)]
     wait: (Mutex<u64>, Condvar),
 }
 
@@ -1318,9 +1329,7 @@ impl<const N: usize> FreeSignal<N> {
     const fn new() -> Self {
         Self {
             generations: [const { AtomicU64::new(0) }; N],
-            #[cfg(test)]
             waiters: [const { AtomicUsize::new(0) }; N],
-            #[cfg(test)]
             wait: (Mutex::new(0), Condvar::new()),
         }
     }
@@ -1337,7 +1346,6 @@ impl<const N: usize> FreeSignal<N> {
         for g in &self.generations[..limit] {
             g.fetch_add(1, Ordering::SeqCst);
         }
-        #[cfg(test)]
         if self.waiters[..limit].iter().any(|w| w.load(Ordering::SeqCst) != 0) {
             let mut guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
             *guard = self.epoch(limit - 1);
@@ -1345,7 +1353,6 @@ impl<const N: usize> FreeSignal<N> {
         }
     }
 
-    #[cfg(test)]
     fn wait_timeout_with_hook(
         &self,
         idx: usize,
@@ -1414,7 +1421,6 @@ impl RefusalKind {
         }
     }
 
-    #[cfg(test)]
     fn wait_timeout_with_hook(self, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) {
         match self {
             Self::Budget => BUDGET_FREE.wait_timeout_with_hook(0, epoch, backoff, on_enter_wait),
@@ -1429,6 +1435,11 @@ impl RefusalKind {
 }
 
 const REFUSAL_SPIN_THRESHOLD: u32 = 16;
+/// After this many consecutive refusals at the same epoch, park briefly on
+/// `FreeSignal` (1 ms max, immediately woken by `free_map`) so a spinning
+/// streaming thread cannot starve `free_map` under sustained pressure.
+const REFUSAL_PARK_THRESHOLD: u32 = 64;
+const REFUSAL_PARK_BACKOFF: Duration = Duration::from_millis(1);
 
 fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
     if freed_budget {
@@ -1464,10 +1475,8 @@ fn reset_refusal_spin() {
     }
 }
 
-#[cfg(test)]
 struct WaiterGuard<'a>(&'a AtomicUsize);
 
-#[cfg(test)]
 impl<'a> WaiterGuard<'a> {
     fn enter(waiters: &'a AtomicUsize) -> Self {
         waiters.fetch_add(1, Ordering::SeqCst);
@@ -1475,7 +1484,6 @@ impl<'a> WaiterGuard<'a> {
     }
 }
 
-#[cfg(test)]
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
@@ -1483,23 +1491,29 @@ impl Drop for WaiterGuard<'_> {
 }
 
 /// Counts one refusal of `kind` against this thread's streak at `epoch`,
-/// true once the streak is past [`REFUSAL_SPIN_THRESHOLD`].
-fn note_refusal(kind: RefusalKind, epoch: u64) -> bool {
+/// returning the updated streak count.
+fn note_refusal_streak(kind: RefusalKind, epoch: u64) -> u32 {
     let idx = kind.spin_index();
-    let past_threshold = REFUSAL_SPIN.with(|cell| {
+    let streak = REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
         let spin = &mut spins[idx];
         if spin.streak == 0 || spin.epoch != epoch {
             spin.epoch = epoch;
             spin.streak = 1;
-            false
         } else {
             spin.streak = spin.streak.saturating_add(1);
-            spin.streak > REFUSAL_SPIN_THRESHOLD
         }
+        spin.streak
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    past_threshold
+    streak
+}
+
+/// Counts one refusal of `kind` against this thread's streak at `epoch`,
+/// true once the streak is past [`REFUSAL_SPIN_THRESHOLD`].
+#[cfg(test)]
+fn note_refusal(kind: RefusalKind, epoch: u64) -> bool {
+    note_refusal_streak(kind, epoch) > REFUSAL_SPIN_THRESHOLD
 }
 
 // Keep the timed-wait boundary available for the signal and wakeup tests.
@@ -1519,10 +1533,16 @@ fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
     backoff_refusal_with_hook(kind, backoff, || {});
 }
 
-/// RussianSanta12's larpcity/larp#6659: yield after a burst without
-/// parking the title thread for an entire timer tick. Both locks are gone.
+/// Yields on short refusal bursts without sleeping a timer tick
+/// (larpcity/larp#6659), then escalates to a brief wakeable condvar wait
+/// after [`REFUSAL_PARK_THRESHOLD`] consecutive refusals at the same epoch
+/// so spinning streaming threads cannot starve `free_map`. Both locks are gone.
 fn backoff_refusal(kind: RefusalKind) {
-    if note_refusal(kind, kind.epoch()) {
+    let epoch = kind.epoch();
+    let streak = note_refusal_streak(kind, epoch);
+    if streak > REFUSAL_PARK_THRESHOLD {
+        kind.wait_timeout_with_hook(epoch, REFUSAL_PARK_BACKOFF, || {});
+    } else if streak > REFUSAL_SPIN_THRESHOLD {
         std::thread::yield_now();
     }
 }
@@ -3399,5 +3419,36 @@ mod tests {
         assert_eq!(TEST_USED.load(Relaxed), 0);
         assert_all_waiters_zero();
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
+    }
+
+    #[test]
+    fn default_warm_cap_scales_down_to_64_mib_on_16_gib_hosts() {
+        assert_eq!(default_warm_cap(Some(8 << 30)), WARM_CAP_COMPACT);
+        assert_eq!(default_warm_cap(Some(16 << 30)), WARM_CAP_COMPACT);
+        assert_eq!(default_warm_cap(Some(17 << 30)), WARM_CAP_NORMAL);
+        assert_eq!(default_warm_cap(Some(32 << 30)), WARM_CAP_NORMAL);
+        assert_eq!(default_warm_cap(None), WARM_CAP_NORMAL);
+    }
+
+    #[test]
+    fn backoff_refusal_escalates_to_wakeable_wait_after_park_threshold() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset_refusal_spin();
+        let kind = RefusalKind::Budget;
+        let epoch = kind.epoch();
+        for expected in 1..=REFUSAL_PARK_THRESHOLD {
+            assert_eq!(note_refusal_streak(kind, epoch), expected);
+        }
+        // Next refusal crosses REFUSAL_PARK_THRESHOLD and resets when epoch advances.
+        assert_eq!(note_refusal_streak(kind, epoch), REFUSAL_PARK_THRESHOLD + 1);
+        assert_eq!(note_refusal_streak(kind, epoch.wrapping_add(1)), 1);
+
+        // Verify backoff_refusal() itself wakes cleanly when parked past threshold.
+        reset_refusal_spin();
+        for _ in 0..=REFUSAL_PARK_THRESHOLD {
+            backoff_refusal(kind);
+        }
+        assert_all_waiters_zero();
+        reset_refusal_spin();
     }
 }
