@@ -27,6 +27,7 @@
 //! of its presenting side.
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
@@ -45,6 +46,35 @@ const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
 const NO_SWAP_CHAIN: u32 = 1 << 3;
+
+/// `FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_RESET_INDICATORS` and
+/// `FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW`.
+const DEBUG_RESETS: u32 = 1 << 1;
+const DEBUG_VIEW: u32 = 1 << 2;
+
+/// The runtime's own debug drawing, asked for by `LARP_FSR_FG_DEBUG`: `1`
+/// (or `view`) the debug view in place of the generated picture (its
+/// inputs: the motion vectors, the optical flow, the disocclusion), `resets`
+/// the marks of a reset only. For finding whether the inputs are wrong where
+/// the generated frames are.
+fn debug_flags() -> u32 {
+    static FLAGS: OnceLock<u32> = OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        let asked = std::env::var("LARP_FSR_FG_DEBUG").unwrap_or_default().trim().to_ascii_lowercase();
+        let flags = match asked.as_str() {
+            "1" | "on" | "true" | "view" => DEBUG_VIEW | DEBUG_RESETS,
+            "resets" => DEBUG_RESETS,
+            _ => 0,
+        };
+        if flags != 0 {
+            tracing::info!(
+                flags = format_args!("{flags:#x}"),
+                "FSR frame generation: the runtime's debug drawing on (LARP_FSR_FG_DEBUG)"
+            );
+        }
+        flags
+    })
+}
 
 /// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
 /// (4.0.2).
@@ -388,7 +418,7 @@ impl Context {
             enabled: true,
             allow_async: false,
             hudless: Resource::NONE,
-            flags: NO_SWAP_CHAIN,
+            flags: NO_SWAP_CHAIN | debug_flags(),
             only_generated: false,
             rect,
             frame,
@@ -402,7 +432,7 @@ impl Context {
         let prepare = Prepare {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2),
             frame,
-            flags: NO_SWAP_CHAIN,
+            flags: NO_SWAP_CHAIN | debug_flags(),
             list: list.as_raw(),
             render: f.render,
             jitter: f.jitter,
