@@ -16,8 +16,6 @@ BUILD = re.compile(r"VODKA-BUILD-ID:([a-fA-F0-9]{7,40})(?=[;-])")
 REPORT = re.compile(
     r"\btimes between presents over ([0-9]{1,20}) frames:.*?\btotal interval ([0-9]{1,20}) us\b"
 )
-
-
 LONGEST = re.compile(r"\blongest ([0-9]{1,12}(?:\.[0-9]+)?);")
 HITCH = "hitch: frame interval exceeded threshold"
 TIMING = re.compile(
@@ -189,6 +187,42 @@ def read_log(path, **options):
         return select(stream, **options)
 
 
+def markdown(result):
+    """Render a compact issue table without copying log text or file paths."""
+    rows = [
+        "| Run | Build | Windows | Seconds | Present FPS | Mean ms | Threshold ms | Hitches/min | Logged warnings |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+
+    def add(r, label=""):
+        threshold = r["threshold_us"]
+        limit = "unknown" if threshold is None else ("off" if not threshold else f"{threshold / 1000:g}")
+        rate = r["hitches_per_minute"]
+        value = "n/a" if rate is None else f"{rate:.2f}"
+        rows.append(
+            f"| {label}{r['run']} | {r['build'] or 'unknown'} | {r['first_window']}-{r['last_window']} "
+            f"| {r['duration_us'] / 1e6:.2f} | {r['present_fps']:.2f} | {r['mean_interval_ms']:.2f} "
+            f"| {limit} | {value} | {r['logged_warnings']} |"
+        )
+
+    if isinstance(result, list):
+        for run in result:
+            add(run)
+    elif "baseline" in result:
+        add(result["baseline"], "A ")
+        add(result["candidate"], "B ")
+        delta = result["candidate_minus_baseline"]
+        rows.extend(["", f"B minus A gives {delta['present_fps']:+.2f} present FPS "
+                         f"and {delta['mean_interval_ms']:+.2f} ms per interval."])
+        if result["hitch_comparison_skipped"]:
+            rows.append(f"Hitch comparison skipped ({result['hitch_comparison_skipped']}).")
+        else:
+            rows.append(f"Hitch rate changed by {delta['hitches_per_minute']:+.2f} per minute.")
+    else:
+        add(result)
+    return "\n".join(rows)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
@@ -200,6 +234,7 @@ def main(argv=None):
     parser.add_argument("--compare", type=Path, help="candidate log, optionally the same file")
     parser.add_argument("--compare-run", type=int, help="run number in the candidate log")
     parser.add_argument("--compare-start-window", type=int, help="candidate start, defaults to --start-window")
+    parser.add_argument("--markdown", action="store_true", help="print a compact table for a bug report")
     args = parser.parse_args(argv)
     if args.list and args.compare:
         parser.error("--list cannot be combined with --compare")
@@ -211,7 +246,7 @@ def main(argv=None):
             start = args.start_window if args.compare_start_window is None else args.compare_start_window
             candidate = read_log(args.compare, run=args.compare_run, start=start, count=args.windows)
             report = compare(report, candidate)
-        print(json.dumps(report, indent=2, allow_nan=False))
+        print(markdown(report) if args.markdown else json.dumps(report, indent=2, allow_nan=False))
     except (OSError, ValueError) as error:
         parser.error(str(error))
 

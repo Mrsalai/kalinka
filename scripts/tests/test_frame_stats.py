@@ -166,3 +166,25 @@ class FrameStats(unittest.TestCase):
                 stats.main([str(path), "--run", "1", "--start-window", "2", "--windows", "1",
                             "--compare", str(path), "--compare-run", "2", "--compare-start-window", "1"])
             self.assertEqual(json.loads(out.getvalue())["candidate_minus_baseline"]["present_fps"], -4)
+
+    def test_issue_table_distinguishes_unavailable_and_zero_rates(self):
+        rows = [report(), 'vodka build version="local"', report() + "; hitches 0 at threshold 0 us",
+                'vodka build version="local"', report() + "; hitches 0 at threshold 65000 us"]
+        text = stats.markdown(stats.select(rows, list_runs=True))
+        self.assertIn("| unknown | n/a |", text)
+        self.assertIn("| off | n/a |", text)
+        self.assertIn("| 65 | 0.00 |", text)
+        a, b = stats.select(rows, run=1), stats.select(rows, run=3)
+        self.assertIn("unknown threshold", stats.markdown(stats.compare(a, b)))
+        self.assertIn("changed by +0.00", stats.markdown(stats.compare(b, b)))
+
+    def test_issue_table_excludes_log_paths_and_untrusted_build_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "personal.log"
+            path.write_text('vodka build version="dev" build="VODKA-BUILD-ID:private|name;"\n' + report())
+            out = io.StringIO()
+            with redirect_stdout(out):
+                stats.main([str(path), "--markdown"])
+            self.assertIn("| 1 | unknown | 1-1 | 5.00 | 20.00 |", out.getvalue())
+            self.assertNotIn("private", out.getvalue())
+            self.assertNotIn("personal", out.getvalue())

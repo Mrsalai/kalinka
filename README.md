@@ -164,6 +164,8 @@ All five shader/hook toggles default to **On** (leaving the title's look and ful
 
 ## Performance
 
+To compare runs from existing logs or share a table of frame times and hitches, see [Frame reports](docs/frame-stats.md).
+
 Measured on an **RTX 3070 8 GB** + **Ryzen 5 7600 (6C/12T)**, Xbox Series S preset, **1920×1080**, **DLSS Quality (Preset K)**, **Hardware Ray Tracing ON**, **Native / Frame Generation OFF**, 8 subrender workers, warm caches:
 
 ### VODKA v0.4.0 vs LarpCity `v1.2.6-rc.2` (Back-to-Back Warm Runs, `-NoCardTimes`)
