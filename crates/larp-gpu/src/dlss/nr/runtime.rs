@@ -77,7 +77,12 @@ fn workstation_card(model: &[&str]) -> Option<Card> {
             "500" | "1000" | "2000" | "3000" | "4000" | "4500" | "5000" | "6000",
             "BLACKWELL",
             tail @ ..,
-        ] if matches!(tail, [] | ["GENERATION"]) => Some(Card::Blackwell),
+        ]
+        | ["PRO", "5000", "48GB" | "72GB", "BLACKWELL", tail @ ..]
+            if matches!(tail, [] | ["GENERATION"]) =>
+        {
+            Some(Card::Blackwell)
+        }
         _ => None,
     }
 }
@@ -833,6 +838,8 @@ mod tests {
             "RTX PRO 4000 Blackwell SFF Edition",
             "RTX PRO 4500 Blackwell",
             " nvidia RTX pro  5000 Blackwell Generation Laptop GPU ",
+            "NVIDIA RTX PRO 5000 48GB Blackwell",
+            "NVIDIA RTX PRO 5000 72GB Blackwell",
             "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
             "RTX PRO 6000 Blackwell Max-Q Workstation Edition",
         ];
