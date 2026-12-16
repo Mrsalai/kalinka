@@ -192,17 +192,26 @@ pub(crate) fn capped() -> Option<(u32, u32)> {
 }
 
 fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
-    if let Ok(p) = std::env::var("LARP_XESS_PATH") {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            return Ok(std::path::PathBuf::from(trimmed));
-        }
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
+    let exe = std::env::current_exe().ok();
+    resolve_xess_dir_from(std::env::var("LARP_XESS_PATH").ok().as_deref(), exe.as_deref().and_then(std::path::Path::parent))
+}
+
+/// Both of Intel's libraries are in `dir`.
+fn has_xess_files(dir: &std::path::Path) -> bool {
+    dir.join("libxess_fg.dll").is_file() && dir.join("libxell.dll").is_file()
+}
+
+/// The XeSS folder: the one `env` (`LARP_XESS_PATH`) names, taken as given,
+/// else `xess\` or the program's own folder when the libraries are there.
+fn resolve_xess_dir_from(env: Option<&str>, exe_dir: Option<&std::path::Path>) -> Result<std::path::PathBuf, String> {
+    if let Some(trimmed) = env.map(str::trim)
+        && !trimmed.is_empty()
     {
+        return Ok(std::path::PathBuf::from(trimmed));
+    }
+    if let Some(parent) = exe_dir {
         for candidate in [parent.join("xess"), parent.to_path_buf()] {
-            if candidate.join("libxess_fg.dll").is_file() && candidate.join("libxell.dll").is_file() {
+            if has_xess_files(&candidate) {
                 return Ok(candidate);
             }
         }
@@ -215,7 +224,13 @@ fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
 /// loading them. `LARP_XESS_PATH` alone is not enough: the launcher sets it
 /// whether or not the files are there.
 pub(crate) fn files_present() -> bool {
-    resolve_xess_dir().is_ok_and(|dir| dir.join("libxess_fg.dll").is_file() && dir.join("libxell.dll").is_file())
+    let exe = std::env::current_exe().ok();
+    files_present_from(std::env::var("LARP_XESS_PATH").ok().as_deref(), exe.as_deref().and_then(std::path::Path::parent))
+}
+
+/// The folder resolves and both libraries are in it.
+fn files_present_from(env: Option<&str>, exe_dir: Option<&std::path::Path>) -> bool {
+    resolve_xess_dir_from(env, exe_dir).is_ok_and(|dir| has_xess_files(&dir))
 }
 
 fn load() -> Result<Api, String> {
@@ -651,5 +666,47 @@ pub(crate) fn after_present() {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
+    }
+}
+#[cfg(test)]
+mod files_present_tests {
+    use super::files_present_from;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-xefg-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    #[test]
+    fn set_path_without_files_is_not_present() {
+        let dir = scratch("empty");
+        assert!(!files_present_from(Some(dir.to_str().unwrap()), None));
+        // One of the two is still not enough.
+        std::fs::write(dir.join("libxess_fg.dll"), b"").unwrap();
+        assert!(!files_present_from(Some(dir.to_str().unwrap()), None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn both_files_are_present() {
+        let dir = scratch("both");
+        std::fs::write(dir.join("libxess_fg.dll"), b"").unwrap();
+        std::fs::write(dir.join("libxell.dll"), b"").unwrap();
+        assert!(files_present_from(Some(dir.to_str().unwrap()), None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_xess_folder_beside_program() {
+        let exe_dir = scratch("default");
+        assert!(!files_present_from(None, Some(&exe_dir)));
+        let xess = exe_dir.join("xess");
+        std::fs::create_dir_all(&xess).unwrap();
+        std::fs::write(xess.join("libxess_fg.dll"), b"").unwrap();
+        std::fs::write(xess.join("libxell.dll"), b"").unwrap();
+        assert!(files_present_from(None, Some(&exe_dir)));
+        let _ = std::fs::remove_dir_all(&exe_dir);
     }
 }
