@@ -41,14 +41,17 @@ fn waits_block_repeats_of_their_list_and_of_earlier_groups() {
     let wait = |reference| super::ValueWait { address: 0, comparison: EQUAL, reference, mask: None };
     let mut groups = vec![super::PartGroup::<u8>::default()];
     let gated = super::append_parts(&mut groups, [], (vec![wait(1)], 10));
+    assert_eq!(gated, None);
     assert!(!super::repeat_parts(&mut groups, gated.as_ref()));
     let plain = super::append_parts(&mut groups, [], (vec![], 11));
+    assert_eq!(plain, Some((1, 1..2)));
     assert!(super::repeat_parts(&mut groups, plain.as_ref()));
     let split = super::append_parts(
         &mut groups,
         [(vec![], 12), (vec![wait(2), wait(3)], 13), (vec![], 14)],
         (vec![wait(4)], 15),
     );
+    assert_eq!(split, None);
     assert!(!super::repeat_parts(&mut groups, split.as_ref()));
     assert!(!super::repeat_parts(&mut groups, plain.as_ref()));
     assert_eq!(groups.len(), 4);
