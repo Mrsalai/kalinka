@@ -702,7 +702,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "reflex",
         page: Page::Picture,
         label: "NVIDIA Reflex",
-        about: "Starts each game tick as late as the card can take it, for less input lag. Boost also holds the top clock. NVIDIA. Not with Anti-Lag 2.",
+        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.",
         target: Target::Reflex,
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,

@@ -611,7 +611,6 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     for o in &mut opts {
         o.running = o.wanted;
     }
-    settle_latency(&mut opts);
     opts
 }
 
@@ -636,14 +635,29 @@ fn off(def: &Setting) -> Pick {
     def.choices.iter().position(|c| c.value == 0.0)
 }
 
+/// Once the host's card is known, before the title runs: where Anti-Lag 2 can
+/// be, it and Reflex are not both on. Elsewhere it does nothing, and Reflex
+/// stays as it was asked for.
+pub fn card_known() {
+    if !larp_gpu::antilag::here() {
+        return;
+    }
+    if let Some(s) = state().as_mut()
+        && let Some(lost) = settle_latency(&mut s.opts)
+    {
+        ours(s.opts[lost].def.target, s.opts[lost].written());
+    }
+}
+
 /// With both Reflex and Anti-Lag 2 asked for, one is off in this run. It is
 /// Reflex, which is on by default where Anti-Lag 2 was chosen, unless only
-/// Reflex is fixed by the environment. The file stays as it is.
-fn settle_latency(opts: &mut [Opt]) {
+/// Reflex is fixed by the environment. The file stays as it is. Returns the
+/// one that is off now.
+fn settle_latency(opts: &mut [Opt]) -> Option<usize> {
     let at = |target| opts.iter().position(|o| o.def.target == target);
-    let (Some(reflex), Some(anti_lag)) = (at(Target::Reflex), at(Target::AntiLag)) else { return };
+    let (Some(reflex), Some(anti_lag)) = (at(Target::Reflex), at(Target::AntiLag)) else { return None };
     if ![reflex, anti_lag].iter().all(|&i| latency_on(opts[i].def.target, opts[i].written())) {
-        return;
+        return None;
     }
     let (kept, lost) = if opts[reflex].env.is_some() && opts[anti_lag].env.is_none() {
         (reflex, anti_lag)
@@ -657,6 +671,7 @@ fn settle_latency(opts: &mut [Opt]) {
     if let Some(env) = &mut o.env {
         *env = ("off".to_owned(), 0.0);
     }
+    Some(lost)
 }
 
 fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {

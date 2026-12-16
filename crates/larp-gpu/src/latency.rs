@@ -3,8 +3,9 @@
 //! the present of the title's own picture, not of one generated before it.
 //!
 //! The tick's time goes with its frame through the places
-//! [`crate::reflex`] numbers frames at, whatever the card. What comes after
-//! the present (the queue to the screen, the display) is not in it.
+//! [`crate::reflex`] numbers frames at, only where [`crate::antilag`] can be:
+//! no other card pays for it. What comes after the present (the queue to the
+//! screen, the display) is not in it.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -60,7 +61,10 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn way<T>(with: impl FnOnce(&mut Way) -> T) -> T {
+fn way<T: Default>(with: impl FnOnce(&mut Way) -> T) -> T {
+    if !crate::antilag::here() {
+        return T::default();
+    }
     with(held(&WAY).get_or_insert_default())
 }
 

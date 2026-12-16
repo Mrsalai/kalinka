@@ -249,7 +249,9 @@ pub fn status() -> String {
     "Given to the driver at the next game tick.".to_owned()
 }
 
-fn here() -> bool {
+/// Whether this card and system can have it at all (false until the host's
+/// device is made).
+pub fn here() -> bool {
     larp_shader::emit::host_is_amd() && !crate::host::on_wine()
 }
 
@@ -306,6 +308,9 @@ pub(crate) fn before_flip(interpolated: bool) {
 /// The title's update thread is about to run a game tick, which reads the
 /// input: the driver's wait, where it is on.
 pub(crate) fn tick_start() {
+    if !here() {
+        return;
+    }
     // Held by the one thread that ticks; never by one that presents.
     static ENABLED: Mutex<bool> = Mutex::new(false);
     let mut enabled = ENABLED.lock().unwrap_or_else(|e| e.into_inner());
@@ -316,7 +321,7 @@ pub(crate) fn tick_start() {
         crate::dlssfg::running() == Some(crate::dlssfg::Generator::Fsr) && crate::presentqueue::on(),
         REFUSED.load(Ordering::Acquire),
     ) || STUCK.load(Ordering::Acquire);
-    if (suspended && !*enabled) || !here() {
+    if suspended && !*enabled {
         return;
     }
     if API.get().is_none() {

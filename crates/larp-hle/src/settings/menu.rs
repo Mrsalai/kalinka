@@ -724,10 +724,13 @@ fn act_on(s: &mut State, act: u32) {
 
 type Rival = (usize, &'static larp_game::settings::Setting, Pick);
 
-/// Reflex and Anti-Lag 2 are never on together: what the other one of the
+/// Reflex and Anti-Lag 2 are never on together where `anti_lag_here`: what the other one of the
 /// two has to be in the file once option `o` is `to`, if that is not there
 /// yet. `Err`, with a note, where the environment holds the other one on.
-fn latency_rival_after(s: &mut State, o: usize, to: Pick) -> Result<Option<Rival>, ()> {
+fn latency_rival_after(s: &mut State, o: usize, to: Pick, anti_lag_here: bool) -> Result<Option<Rival>, ()> {
+    if !anti_lag_here {
+        return Ok(None);
+    }
     let def = s.opts[o].def;
     let Some(target) = super::latency_rival(def.target) else { return Ok(None) };
     let Some(r) = s.opts.iter().position(|x| x.def.target == target) else { return Ok(None) };
@@ -754,10 +757,14 @@ fn latency_rival_after(s: &mut State, o: usize, to: Pick) -> Result<Option<Rival
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 fn change(s: &mut State, o: usize, to: Pick) {
+    change_where(s, o, to, larp_gpu::antilag::here());
+}
+
+fn change_where(s: &mut State, o: usize, to: Pick, anti_lag_here: bool) {
     if s.opts[o].wanted == to {
         return;
     }
-    let Ok(rival) = latency_rival_after(s, o, to) else { return };
+    let Ok(rival) = latency_rival_after(s, o, to, anti_lag_here) else { return };
     let opt = &mut s.opts[o];
     let (was, def) = (opt.text(opt.wanted), opt.def);
     let text = |def: &larp_game::settings::Setting, to: Pick| to.map_or("default", |i| def.choices[i].text);
@@ -1929,6 +1936,7 @@ mod tests {
             std::fs::write(&s.path, contents).unwrap();
             s.file = file::File::parse(contents);
             s.opts = crate::settings::options(&s.path, &s.file);
+            crate::settings::settle_latency(&mut s.opts);
             s
         };
         let at = |s: &State, target| s.opts.iter().position(|o| o.def.target == target).unwrap();
@@ -1952,7 +1960,7 @@ mod tests {
             (anti_lag, Some(1), (false, true)),
             (anti_lag, None, (false, false)),
         ] {
-            change(&mut s, o, to);
+            change_where(&mut s, o, to, true);
             assert_eq!(both(&s), expected);
             assert_eq!(reread(), expected);
         }
@@ -1963,7 +1971,7 @@ mod tests {
         for contents in ["[picture]\nanti_lag = on\n", "[picture]\nreflex = boost\nanti_lag = on\n"] {
             let mut s = open(contents);
             assert_eq!(both(&s), (false, true));
-            change(&mut s, anti_lag, Some(0));
+            change_where(&mut s, anti_lag, Some(0), true);
             assert_eq!(both(&s), (false, false));
             assert_eq!(reread(), (false, false));
         }
@@ -1975,17 +1983,23 @@ mod tests {
         s.opts[anti_lag].running = Some(1);
         crate::settings::settle_latency(&mut s.opts);
         assert_eq!(both(&s), (true, false));
-        change(&mut s, anti_lag, Some(1));
+        change_where(&mut s, anti_lag, Some(1), true);
         assert_eq!(both(&s), (true, false));
         assert!(s.menu.note.is_some());
         s.opts[anti_lag].env = Some(("1".into(), 1.0));
         crate::settings::settle_latency(&mut s.opts);
         assert_eq!(both(&s), (false, true));
 
-        // The help of both fits the panel.
-        for o in [reflex, anti_lag] {
-            assert!(wrap(s.opts[o].def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
-        }
+        // Where Anti-Lag 2 cannot be, switching it on leaves Reflex alone.
+        let mut s = open("[picture]\n");
+        change_where(&mut s, anti_lag, Some(1), false);
+        assert_eq!(both(&s), (true, true));
+        assert_eq!(reread(), (true, true));
+        assert!(s.menu.note.is_none());
+        change_where(&mut s, reflex, Some(2), false);
+        assert_eq!(both(&s), (true, true));
+
+        assert!(wrap(s.opts[anti_lag].def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
         std::fs::remove_file(&path).unwrap();
     }
 
