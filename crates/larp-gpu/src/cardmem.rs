@@ -560,7 +560,17 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = host_memory_mb();
     #[cfg(not(windows))]
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = [None::<u64>; 4];
+    // What only grows, said with the rest so a long run's lines show a
+    // leak's size: the textures made for placed views, the idle host lists,
+    // the pooled allocators and the copies outside buffers.
+    let [placed_textures, placed_hosted, placed_bytes] = crate::resource::placed_census();
     tracing::info!(
+        placed_textures,
+        placed_hosted,
+        placed_hosted_mb = mb(placed_bytes),
+        idle_lists = crate::list::idle_lists(),
+        pooled_allocators = crate::allocators::pooled(),
+        loose_windows = crate::shadow::loose_windows(),
         pools = %pools,
         ram_mb,
         committed_mb,

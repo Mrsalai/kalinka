@@ -5829,6 +5829,14 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = RwLock::new(BTreeMap::new());
+
+/// How many copies of title memory outside buffers ([`LOOSE`]) are alive
+/// now, for the card memory summary in every build: a slot that shows one
+/// keeps it, so a long run's lines show whether they pile up.
+pub(crate) fn loose_windows() -> usize {
+    LOOSE.read().unwrap_or_else(|e| e.into_inner()).len()
+}
+
 // WINDOW is a grid size, not a maximum. Publication raises this high-water
 // mark under LOOSE.write before readers can observe the new window.
 static LONGEST_WINDOW: AtomicU64 = AtomicU64::new(WINDOW);
