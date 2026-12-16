@@ -515,9 +515,11 @@ fn raise_for_audio() {
 /// the audio crackles, and the usual cause is a stopped or broken Windows
 /// Multimedia Class Scheduler service.
 fn mmcss_failure_hint(mmcss: bool) -> Option<&'static str> {
-    (!mmcss).then_some(
-        "MMCSS registration failed; audio may crackle on CPU-bound systems.          Check the Windows Multimedia Class Scheduler service (Get-Service MMCSS) and repair it if stopped/broken.",
-    )
+    (!mmcss).then_some(concat!(
+        "MMCSS registration failed; audio may crackle on CPU-bound systems. ",
+        "Check the Windows Multimedia Class Scheduler service (Get-Service MMCSS) ",
+        "and repair it if stopped/broken.",
+    ))
 }
 
 type VoiceBuffers = (VecDeque<i16>, Vec<i16>, Vec<u8>);
