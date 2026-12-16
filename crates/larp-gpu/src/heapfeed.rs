@@ -3616,9 +3616,18 @@ fn take_queued_pieces<T>(
     }
 }
 
-/// Sends the queued heap bytes ahead of submission `number`. Staging cuts
-/// remain alive until that submission finishes on its own queue.
-pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
+fn small_scatter_candidate(writes: &[ShardedSmallWrite]) -> bool {
+    writes.len() >= 512 && writes.iter().all(|w| w.len != 0 && (w.at | u64::from(w.len)) & 3 == 0)
+}
+
+/// Sends the queued heap bytes ahead of submission `number`. The second
+/// slice, if present, is disjoint from the first and contains only sorted,
+/// nonoverlapping small-write spans. Staging cuts live through submission.
+pub(crate) fn send(
+    number: u64,
+    allow_small: bool,
+    send: impl FnOnce(&[CopyUp<&ID3D12Resource>], &[CopyUp<&ID3D12Resource>]),
+) {
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -3667,6 +3676,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         return;
     };
     let mut chunks = CHUNKS.take();
+    let mut small_start = None;
     if !sc.writes.is_empty() {
         let own_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
         if sc.cards_own_gen != own_gen {
@@ -3699,7 +3709,8 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             queued_spans,
         );
         clear_submit_batch(queued_spans);
-        if !writes.is_empty() {
+        let split = allow_small && small_scatter_candidate(writes);
+        if !split && !writes.is_empty() {
             // Merge `cards_own`, all large `queued` spans, and any `overlap_writes`
             // spans into non-bridgeable barriers so every clean small write gets
             // full `COALESCE_GAP` coalescing in one pass without ever crossing a
@@ -3762,6 +3773,15 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             }
             queued.sort_unstable_by_key(|q| q.seq);
         }
+        if split {
+            // Only the clean component commutes with the ordered prefix.
+            // Append after its final sort and never bridge a gap over it.
+            small_start = Some(queued.len());
+            flush_sharded_batch(
+                writes, scratch_pool, heap_start, cards_own_slice, 0, number,
+                &mut uploads, blocks, block_buf, &mut queued,
+            );
+        }
         clear_submit_batch(overlap_writes);
         clear_submit_batch(writes);
         for buf in scratch_pool.iter_mut() {
@@ -3789,6 +3809,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     if crate::cardzones::times() {
         lie(&queued, &chunks);
     }
+    let normal_count = small_start.unwrap_or(queued.len());
     const STACK_COPIES: usize = 128;
     if queued.len() <= STACK_COPIES {
         const { assert!(!std::mem::needs_drop::<CopyUp<&ID3D12Resource>>()); }
@@ -3808,7 +3829,8 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         let copies = unsafe {
             std::slice::from_raw_parts(stack.as_ptr().cast::<CopyUp<&ID3D12Resource>>(), queued.len())
         };
-        send(copies);
+        let (normal, small) = copies.split_at(normal_count);
+        send(normal, small);
     } else {
         let copies: Vec<_> = queued
             .iter()
@@ -3821,7 +3843,8 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 len: q.len,
             })
             .collect();
-        send(&copies);
+        let (normal, small) = copies.split_at(normal_count);
+        send(normal, small);
     }
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
@@ -3895,6 +3918,48 @@ mod coalesce_tests {
                 unsafe { byte.assume_init() }
             }).collect()
         }
+    }
+
+    #[test]
+    fn small_scatter_requires_enough_whole_dwords() {
+        let mut writes = vec![ShardedSmallWrite { at: 4, len: 8, ..Default::default() }; 512];
+        assert!(!small_scatter_candidate(&writes[..511]));
+        assert!(small_scatter_candidate(&writes));
+        writes[511].at = 6;
+        assert!(!small_scatter_candidate(&writes));
+        writes[511].at = 4;
+        writes[511].len = 6;
+        assert!(!small_scatter_candidate(&writes));
+        writes[511].len = 0;
+        assert!(!small_scatter_candidate(&writes));
+    }
+
+    #[test]
+    fn small_scatter_suffix_leaves_the_entire_conflict_chain_untouched() {
+        let write = |at, len, seq| ShardedSmallWrite { at, len, seq, ..Default::default() };
+        // [16,24) hits the queued copy [20,32), pulling in [12,20).
+        // The two clean writes touching this union must stay separate.
+        let mut writes = vec![write(32, 4, 5), write(16, 8, 4), write(4, 8, 2), write(12, 8, 1)];
+        writes.extend((0u64..510).map(|i| write(64 + i * 8, 4, i + 6)));
+        let (mut overlap, mut boundaries) = (Vec::new(), Vec::new());
+        partition_overlapping_small_writes(
+            [(20, 32, 3)].into_iter(), &mut writes, 4, 64 + 509 * 8 + 4,
+            &mut overlap, &mut boundaries, &mut Vec::new(),
+        );
+        assert_eq!(boundaries, [3]);
+        assert_eq!(overlap, [write(12, 8, 1), write(16, 8, 4)]);
+        assert!(small_scatter_candidate(&writes));
+        let heap = [0u8; 64 + 510 * 8];
+        let mut arena = TestArena::default();
+        let mut suffix = Vec::new();
+        flush_sharded_batch(
+            &mut writes, &[vec![0x5a; 8]], heap.as_ptr() as usize, &[], 0, 7,
+            &mut arena, &mut Vec::new(), &mut Vec::new(), &mut suffix,
+        );
+        assert_eq!(suffix.len(), 512);
+        assert_eq!((suffix[0].at, suffix[0].len, suffix[1].at), (4, 8, 32));
+        assert!(suffix.windows(2).all(|p| p[0].at + p[0].len <= p[1].at));
+        assert!(suffix.iter().all(|q| q.offset % 16 == 0 && (q.at + q.len <= 12 || q.at >= 32)));
     }
 
     #[test]
