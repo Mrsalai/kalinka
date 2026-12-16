@@ -7,8 +7,9 @@
 //! 47 ms a frame); on this one both steps are 24 ms. AMD's own frame
 //! generation swap chain shows its pictures the same way.
 //!
-//! `LARP_SHOW_QUEUE=0`: the swap chain is made on the title's graphics
-//! queue and the pictures are shown from there, as before. Not used with
+//! Used only when frame generation is asked for at startup (settings.ini);
+//! otherwise, or with `LARP_SHOW_QUEUE=0`, the swap chain is made on the
+//! title's graphics queue and the pictures are shown from there, as before. Not used with
 //! Streamline or with Intel's swap chain, which show the frames themselves.
 
 use std::sync::OnceLock;
@@ -46,6 +47,13 @@ pub(crate) fn for_swap_chain(device: &ID3D12Device) -> Option<&'static ID3D12Com
         tracing::info!("show queue: off, pictures are shown from the title's graphics queue (LARP_SHOW_QUEUE)");
         return None;
     }
+    // Only for the layer's own frame generation, asked for in settings.ini
+    // before the swap chain is made: without it the title's own presents
+    // gain nothing from a queue of their own, and stay as they were.
+    if crate::dlssfg::asked() == 0 {
+        tracing::info!("show queue: off, no frame generation asked for at startup");
+        return None;
+    }
     let made = QUEUE.get_or_init(|| {
         // SAFETY: plain object creation.
         let made = unsafe {
@@ -74,10 +82,14 @@ pub(crate) fn for_swap_chain(device: &ID3D12Device) -> Option<&'static ID3D12Com
     made.as_ref().map(|s| &s.queue)
 }
 
-/// Told once the swap chain is made on the queue of [`for_swap_chain`].
-pub(crate) fn taken() {
-    USED.store(true, Ordering::Release);
-    tracing::info!("show queue: the swap chain has a queue of its own (LARP_SHOW_QUEUE=0 turns this off)");
+/// Told each time a swap chain is made: `own` when on the queue of
+/// [`for_swap_chain`], else (the title's queue, or Intel's swap chain) the
+/// queue is no longer used.
+pub(crate) fn taken(own: bool) {
+    USED.store(own, Ordering::Release);
+    if own {
+        tracing::info!("show queue: the swap chain has a queue of its own (LARP_SHOW_QUEUE=0 turns this off)");
+    }
 }
 
 pub(crate) fn get() -> Option<&'static ShowQueue> {
@@ -87,9 +99,15 @@ pub(crate) fn get() -> Option<&'static ShowQueue> {
     QUEUE.get()?.as_ref()
 }
 
+/// A Signal or Wait between the queues failed: said once, not fatal. Such
+/// a call fails on a removed device, which the next Present reports and
+/// the host's device-removal handling takes from there.
 fn must(result: windows::core::Result<()>) {
     if let Err(e) = result {
-        crate::host::fail(format_args!("show queue: a queue could not be ordered behind the other ({e})"));
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(error = %e, "show queue: a queue could not be ordered behind the other (said once)");
+        }
     }
 }
 

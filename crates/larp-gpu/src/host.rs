@@ -16679,6 +16679,7 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
+            let mut own_queue = false;
             let swap_chain = if let Some(intel) =
                 crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
             {
@@ -16688,11 +16689,10 @@ impl Host {
                 let made = factory
                     .CreateSwapChainForHwnd(own.unwrap_or(&self.queues[crate::queues::GRAPHICS]), hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?;
-                if own.is_some() {
-                    crate::showqueue::taken();
-                }
+                own_queue = own.is_some();
                 made
             };
+            crate::showqueue::taken(own_queue);
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until

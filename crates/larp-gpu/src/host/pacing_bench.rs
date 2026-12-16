@@ -308,6 +308,8 @@ pub(crate) fn mark(list: &ID3D12GraphicsCommandList, kept: bool) {
 #[test]
 #[ignore = "needs a card and a screen"]
 fn the_layers_pictures_at_even_steps() {
+    // As settings.ini's frame_generation does before the swap chain is made.
+    crate::dlssfg::ask(1);
     let host = host().expect("a device");
     let device = &host.device;
     let game = &host.queues[crate::queues::GRAPHICS];
