@@ -1366,9 +1366,11 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
         let _ = (mm::take_drag(), mm::take_zoom_wheel(), mm::take_map_touch());
         return;
     }
-    // Opening: what is queued waits.
+    // Keep queued mouse events, but never replay a gesture made while
+    // the map was still opening.
     // SAFETY: a live camera.
     if unsafe { ((cam + 0x450) as *const u32).read_unaligned() } != 0 {
+        let _ = mm::take_map_touch();
         return;
     }
     let (touch_drag, touch_zoom) = mm::take_map_touch();

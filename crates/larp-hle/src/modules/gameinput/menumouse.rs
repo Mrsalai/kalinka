@@ -502,6 +502,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discarded_map_gestures_do_not_leak_into_the_next_frame() {
+        map_touch([0.25, 0.0], 120);
+        let _ = take_map_touch();
+        map_touch([0.0, 0.125], -120);
+        let (drag, zoom) = take_map_touch();
+        assert_eq!(drag.unwrap().dx_px, 0);
+        assert_eq!(zoom, -120);
+        assert!(take_map_touch().0.is_none());
+    }
+
+    #[test]
     fn map_touch_combines_reports_without_replaying_them() {
         let mut input = MapTouch::default();
         input.push([0.125, -0.25], 80);
