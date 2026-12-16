@@ -252,7 +252,12 @@ impl Ui {
     /// the change is never a click in it).
     fn sync(&mut self, mode: UiMode) {
         if self.mode != mode {
+            // The sub-notch wheel remainder is carried across the change: it is a
+            // fraction of one turn, not a held button, so a scroll split by a mode
+            // change still completes its notch instead of dropping the first one.
+            let rest = self.wheel_rest;
             *self = Ui { mode, ..Default::default() };
+            self.wheel_rest = rest;
             clear_map_inputs();
             if mode != UiMode::Map {
                 set_map_cursor_active(false);
@@ -266,6 +271,15 @@ fn client(hwnd: *mut std::ffi::c_void) -> Option<(i32, i32)> {
     // SAFETY: a plain query on a window of this process.
     (unsafe { wm::GetClientRect(hwnd, &mut rect) } != 0 && rect.right > 0 && rect.bottom > 0)
         .then_some((rect.right, rect.bottom))
+}
+
+/// Splits a wheel `delta` into notches of 120, keeping the sub-notch
+/// remainder in `rest` for the next turn.
+fn wheel_notches(rest: &mut i32, delta: i32) -> i32 {
+    *rest += delta;
+    let notches = *rest / 120;
+    *rest %= 120;
+    notches
 }
 
 fn norm_at(x: i32, y: i32, size: (i32, i32)) -> [f32; 2] {
@@ -387,9 +401,7 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
                 set_map_cursor_active(true);
                 ZOOM_WHEEL.fetch_add(delta, Ordering::Relaxed);
             } else {
-                ui.wheel_rest += delta;
-                let notches = ui.wheel_rest / 120;
-                ui.wheel_rest %= 120;
+                let notches = wheel_notches(&mut ui.wheel_rest, delta);
                 ui.wheel_steps = (ui.wheel_steps + notches).clamp(-16, 16);
             }
         }
@@ -503,6 +515,22 @@ mod tests {
         for other in [wm::WM_LBUTTONUP, wm::WM_RBUTTONUP, wm::WM_MBUTTONUP, wm::WM_XBUTTONUP, wm::WM_MOUSEMOVE] {
             assert!(!ignored_while_held(other));
         }
+    }
+
+    #[test]
+    fn a_scroll_split_by_a_change_to_the_map_keeps_its_partial_notch() {
+        let mut ui = Ui { mode: UiMode::Menu, ..Default::default() };
+        // A hi-res turn of 60 is below a notch: it waits in the remainder.
+        assert_eq!(wheel_notches(&mut ui.wheel_rest, 60), 0);
+        assert_eq!(ui.wheel_rest, 60);
+
+        // The round trip through the map keeps the remainder, so the scroll that
+        // was interrupted mid-notch still completes on its second half.
+        ui.sync(UiMode::Map);
+        ui.sync(UiMode::Menu);
+        assert_eq!(ui.wheel_rest, 60);
+        assert_eq!(wheel_notches(&mut ui.wheel_rest, 60), 1);
+        assert_eq!(ui.wheel_rest, 0);
     }
 
     #[test]
