@@ -72,3 +72,29 @@ class FrameStats(unittest.TestCase):
         runs = stats.select(lines, list_runs=True)
         self.assertEqual([r["frames"] for r in runs], [100, 90, 110])
         self.assertEqual([r["build"] for r in runs], ["ad61e45734ef", "ad61e45734ef", None])
+
+    def test_exact_hitch_rate_uses_only_complete_windows(self):
+        warning = "WARN hitch: frame interval exceeded threshold dt_ms=90.0"
+        lines = [report() + "; hitches 2 at threshold 65000 us", warning,
+                 report() + "; hitches 1 at threshold 65000 us", warning]
+        r = stats.select(lines)
+        self.assertEqual(r["logged_warnings"], 1)
+        self.assertEqual(r["hitches"], 3)
+        self.assertEqual(r["hitches_per_minute"], 18)
+
+    def test_disabled_missing_and_zero_are_distinct(self):
+        legacy = stats.select([report()])
+        disabled = stats.select([report() + "; hitches 0 at threshold 0 us"])
+        smooth = stats.select([report() + "; hitches 0 at threshold 65000 us"])
+        self.assertIsNone(legacy["threshold_us"])
+        self.assertIsNone(legacy["hitches_per_minute"])
+        self.assertEqual(disabled["threshold_us"], 0)
+        self.assertIsNone(disabled["hitches_per_minute"])
+        self.assertEqual(smooth["hitches_per_minute"], 0)
+
+    def test_refuse_impossible_or_mixed_thresholds(self):
+        for suffix in ("1 at threshold 0 us", "101 at threshold 1 us", "5 at thr"):
+            with self.assertRaises(ValueError):
+                stats.select([report() + "; hitches " + suffix])
+        with self.assertRaisesRegex(ValueError, "changed"):
+            stats.select([report() + f"; hitches 0 at threshold {n} us" for n in (1000, 2000)])

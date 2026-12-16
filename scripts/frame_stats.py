@@ -17,20 +17,59 @@ REPORT = re.compile(
 )
 
 
+HITCH = "hitch: frame interval exceeded threshold"
+TOTAL = re.compile(r"; hitches ([0-9]{1,20}) at threshold ([0-9]{1,20}) us\b")
+
+
 @dataclass
 class Window:
     frames: int
     us: int
+    warnings: int
+    hitches: int | None
+    threshold_us: int | None
 
 
 def windows(lines):
+    warnings = 0
     for line in lines:
+        if HITCH in line:
+            warnings += 1
+            continue
         match = REPORT.search(line)
         if match:
             frames, us = map(int, match.groups())
             if not (0 < frames < 2**64 and 0 < us < 2**64):
                 raise ValueError("invalid present totals")
-            yield Window(frames, us)
+            suffix = line[match.end():]
+            hitches = threshold = None
+            if suffix.startswith("; hitches"):
+                total = TOTAL.match(suffix)
+                if not total:
+                    raise ValueError("incomplete hitch totals")
+                hitches, threshold = map(int, total.groups())
+                if hitches > frames or threshold >= 2**64 or (hitches and not threshold):
+                    raise ValueError("invalid hitch totals")
+            yield Window(frames, us, warnings, hitches, threshold)
+            warnings = 0
+    # Warnings after the final complete interval have no matching duration.
+
+
+def hitch_summary(samples, us):
+    warnings = sum(w.warnings for w in samples)
+    thresholds = {w.threshold_us for w in samples}
+    if len(thresholds) != 1:
+        raise ValueError("hitch reporting changed within a run")
+    threshold = thresholds.pop()
+    # Legacy logs only contain individual warnings. Filtering can suppress
+    # these, so never interpret their absence as proof of a smooth run.
+    count = sum(w.hitches for w in samples) if threshold else None
+    return {
+        "threshold_us": threshold,
+        "hitches": count,
+        "hitches_per_minute": count * 60_000_000 / us if count is not None else None,
+        "logged_warnings": warnings,
+    }
 
 
 def runs(lines):
@@ -72,6 +111,7 @@ def summary(samples):
     # The adjacent FPS line is a shorter, overlapping sample. Derive both
     # averages from the same complete windows, weighted by their actual size.
     return {
+        **hitch_summary(samples, us),
         "windows": len(samples),
         "frames": frames,
         "duration_us": us,
