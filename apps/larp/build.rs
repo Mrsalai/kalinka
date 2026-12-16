@@ -29,6 +29,8 @@ use std::time::SystemTime;
 
 #[path = "build_support/shader_output.rs"]
 mod shader_output;
+#[path = "../../crates/larp-gpu/src/retired_shaders.rs"]
+mod retired_shaders;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -135,6 +137,9 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
     }
     let dir = bin.join("shader-replace");
     println!("cargo:rerun-if-changed={}", dir.display());
+    if dir.is_dir() && !dir.is_symlink() && dir.join(".vodka-build").is_dir() {
+        purge_retired(&dir);
+    }
     let stage = |dir: &Path, files: &[PathBuf]| {
         if !shader_output::stage(dir, files).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
             println!("cargo:warning=Leaving custom shader folder intact: {}", dir.display());
@@ -180,6 +185,18 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<Str
     failed.sort_unstable();
 }
 
+fn purge_retired(dir: &Path) {
+    const EXTENSIONS: [&str; 7] = ["dxil", "views", "interface", "cbvs", "srvs", "tsrvs", "tuavs"];
+    for stem in retired_shaders::RETIRED {
+        for extension in EXTENSIONS {
+            let path = dir.join(format!("{stem}.{extension}"));
+            if path.is_file() {
+                std::fs::remove_file(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            }
+        }
+    }
+}
+
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
     let shaders = repo.join("shaders");
@@ -194,6 +211,7 @@ fn replacements() {
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    purge_retired(&out);
     // Debug, release and cross-target builds share this output, even with
     // separate Cargo target directories. Serialize the freshness check and
     // publication so another build cannot rename the same DXC staging file.
@@ -213,6 +231,9 @@ fn replacements() {
             continue;
         };
         if !matches!(kind, "hlsl" | "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs") {
+            continue;
+        }
+        if retired_shaders::RETIRED.contains(&name) {
             continue;
         }
         let Some(profile) = profile(name) else {
