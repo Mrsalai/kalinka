@@ -1,6 +1,6 @@
 //! Panels of text the layer draws over the frame it presents: the settings
 //! menu (`larp_hle::settings`) in the middle, the performance panel
-//! ([`perf`]) in the top left corner, the pipelines' progress
+//! ([`perf`]) in the top starting corner, the pipelines' progress
 //! (`crate::pipeline`) in the middle of the top, and the performance
 //! advisor's alert or limiter bar ([`advisor`]) under it, each shown and
 //! hidden on its own.
@@ -18,10 +18,29 @@
 
 pub mod advisor;
 mod font;
+mod localization;
+mod persian;
 pub mod perf;
 
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+/// Whether the launcher selected Persian for the overlay. Standalone runs
+/// stay English unless the same environment variable is explicitly set.
+pub fn persian_enabled() -> bool {
+    static PERSIAN: OnceLock<bool> = OnceLock::new();
+    *PERSIAN.get_or_init(|| std::env::var("LARP_OVERLAY_LANG").is_ok_and(|v| v.split(['-', '_']).next().is_some_and(|lang| lang.eq_ignore_ascii_case("fa"))))
+}
+
+/// Localize a user-facing overlay string, leaving unknown strings intact.
+pub fn translate(text: &str) -> &str {
+    if persian_enabled() { localization::persian(text) } else { text }
+}
+
+/// Localize a message template and fill its numbered placeholders.
+pub fn message(source: &str, values: &[&dyn std::fmt::Display]) -> String {
+    localization::interpolate(translate(source), values)
+}
 
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +113,7 @@ pub struct Panel {
 }
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
-/// of the output (the menu's, [`show`]), its top left corner
+/// of the output (the menu's, [`show`]), its top starting corner
 /// ([`show_in_corner`]), the middle of its top ([`show_at_top`]) and,
 /// under that, the advisor's ([`show_alert`]): never over the F9 panel,
 /// made smaller to fit, and not drawn while the settings menu shows.
@@ -553,7 +572,8 @@ fn slider_column(panel: &Panel, (width, height): (u32, u32), [x, y]: [f32; 2], d
     for row in &panel.rows {
         let bottom = at + row_height(&row.band, &look);
         if matches!(row.band, Band::Slider { .. }) && (dragging || (at as f32..bottom as f32).contains(&y)) {
-            return Some((local(x, width, w) - look.margin as f32) / CELL_W as f32);
+            let column = (local(x, width, w) - look.margin as f32) / CELL_W as f32;
+            return Some(if persian_enabled() { panel.columns as f32 - column } else { column });
         }
         at = bottom;
     }
@@ -574,6 +594,7 @@ pub(crate) struct Picture {
 /// every pixel is covered wholly or not at all.
 fn raster(panel: &Panel, look: Look) -> Picture {
     let p = palette();
+    let rtl = persian_enabled();
     let (w, h) = size(panel, &look);
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
@@ -597,7 +618,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
     // glyphs' size (1, or 2 for a head row's first span), text, colour.
-    let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
+    let mut texts: Vec<(u32, u32, u32, u32, &str, [u8; 3])> = Vec::new();
     for row in &panel.rows {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
@@ -610,7 +631,11 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let left = px(look.margin / 2);
                 let right = width.saturating_sub(left);
                 fill(left, y0, right, y1, p.selected_band());
-                fill(left, y0, left + px(3).max(1), y1, p.accent);
+                if rtl {
+                    fill(right.saturating_sub(px(3).max(1)), y0, right, y1, p.accent);
+                } else {
+                    fill(left, y0, left + px(3).max(1), y1, p.accent);
+                }
             }
             Band::Rule => {
                 let line = px(y + rh / 2);
@@ -637,11 +662,15 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let (top, bottom) = (px(y + 1), px(y + 1 + u32::from(*thick)));
                 let bottom = bottom.max(top + 1);
                 fill(left, top, right, bottom, p.surface);
-                let along = |at: u64| left + (at * u64::from(right - left) / u64::from(u16::MAX)) as u32;
+                let along = |at: u64| {
+                    let delta = (at * u64::from(right - left) / u64::from(u16::MAX)) as u32;
+                    if rtl { right - delta } else { left + delta }
+                };
                 let mut at = 0u64;
                 for &(len, colour) in parts {
                     let next = (at + u64::from(len)).min(u64::from(u16::MAX));
-                    fill(along(at), top, along(next), bottom, colour);
+                    let (a, b) = (along(at), along(next));
+                    fill(a.min(b), top, a.max(b), bottom, colour);
                     at = next;
                 }
                 if let Some(mark) = mark {
@@ -655,11 +684,17 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         }
         if let Band::Slider { start, end, mark, .. } = row.band {
             let edge = |col| px(look.margin + u32::from(col) * CELL_W);
-            let (left, right) = (edge(start), edge(end));
+            let (left, right) = if rtl {
+                (edge(panel.columns.saturating_sub(end)), edge(panel.columns.saturating_sub(start)))
+            } else {
+                (edge(start), edge(end))
+            };
             let mid = y + rh / 2;
             fill(left, px(mid - 2), right, px(mid + 2), p.border_strong);
-            let x = left + (u64::from(right.saturating_sub(left)) * u64::from(mark) / u64::from(u16::MAX)) as u32;
-            fill(left, px(mid - 2), x, px(mid + 2), p.accent);
+            let offset = (u64::from(right.saturating_sub(left)) * u64::from(mark) / u64::from(u16::MAX)) as u32;
+            let x = if rtl { right - offset } else { left + offset };
+            if rtl { fill(x, px(mid - 2), right, px(mid + 2), p.accent); }
+            else { fill(left, px(mid - 2), x, px(mid + 2), p.accent); }
             fill(x.saturating_sub(px(3)), px(mid - 8), x + px(3), px(mid + 8), p.fg);
         }
         // Glyphs sit in the middle of their row. In a head row the first
@@ -673,7 +708,14 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 (true, _) => (1, first + 14),
                 (false, _) => (1, first),
             };
-            texts.push((u32::from(span.column), at, big, span.text.as_str(), tone(span.tone)));
+            let end = if rtl {
+                row.spans.iter().map(|s| u32::from(s.column))
+                    .filter(|&c| c > u32::from(span.column))
+                    .min().unwrap_or(u32::from(panel.columns)).min(u32::from(panel.columns))
+            } else {
+                u32::from(panel.columns)
+            };
+            texts.push((u32::from(span.column), end, at, big, span.text.as_str(), tone(span.tone)));
         }
         y += rh;
     }
@@ -681,7 +723,20 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let stripe = px(2).max(1);
         fill(one, one, width.saturating_sub(one), (one + stripe).min(height), p.accent);
     }
-    for (column, top, big, text, colour) in texts {
+    let mut shaped = if rtl {
+        // The extra pixels in each slot leave room for the font's descenders.
+        persian::TextMask::new(width, px(GLYPH_H * 2).max(1), px(GLYPH_H - 3).max(1))
+    } else {
+        None
+    };
+    for (column, end, top, big, text, colour) in texts {
+        if let Some(mask) = &mut shaped {
+            let columns = u32::from(panel.columns);
+            let left = px(look.margin + columns.saturating_sub(end) * CELL_W + 1);
+            let right = px(look.margin + columns.saturating_sub(column) * CELL_W);
+            mask.draw(&mut pixels, width, left, right, px(top), px(GLYPH_H * big), big == 2, text, colour);
+            continue;
+        }
         for (i, c) in text.chars().enumerate() {
             let column = column + i as u32 * big;
             if column + big > u32::from(panel.columns) {
@@ -858,12 +913,13 @@ mod copy {
 
     /// What the advisor's panel keeps clear of, in the output's pixels,
     /// from the panels recorded before it in the same present: the F9
-    /// panel's right and bottom edges, and the bottom of the top's panel
-    /// (0 for a panel not drawn).
+    /// panel's extent from the starting edge and its bottom edge, and the
+    /// bottom of the top's panel (0 for a panel not drawn).
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     struct Room {
         reserve_alert: bool,
-        corner_right: u32,
+        rtl: bool,
+        corner_end: u32,
         corner_bottom: u32,
         top_bottom: u32,
     }
@@ -967,7 +1023,7 @@ mod copy {
     /// Where the advisor's panel goes, in the order tried.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Spot {
-        /// In the middle under the top's panel, moved right of the F9 panel
+        /// In the middle under the top's panel, moved away from the F9 panel
         /// it would cover.
         Beside,
         /// Below the F9 panel.
@@ -1024,14 +1080,15 @@ mod copy {
         let right = width.checked_sub(pad)?;
         if room.corner_bottom > y {
             match spot {
-                Spot::Beside => left = room.corner_right + pad,
+                Spot::Beside => left = room.corner_end + pad,
                 Spot::Under => y = room.corner_bottom + pad / 2,
             }
         }
         if left + w > right || y + h + pad / 2 > height {
             return None;
         }
-        Some((((width - w) / 2).clamp(left, right - w), y))
+        let x = ((width - w) / 2).clamp(left, right - w);
+        Some((if room.rtl { width - x - w } else { x }, y))
     }
 
     /// The first of [`SPOTS`] where the advisor's panel fits, and its place.
@@ -1090,7 +1147,11 @@ mod copy {
         // The settings menu has the advisor's `Limiter:` row itself: no
         // alert or bar over the game while it shows.
         let menu = shown(Place::Middle);
-        let mut room = Room { reserve_alert: !menu && shown(Place::Alert), ..Room::default() };
+        let mut room = Room {
+            reserve_alert: !menu && shown(Place::Alert),
+            rtl: super::persian_enabled(),
+            ..Room::default()
+        };
         let mut buffers = Vec::new();
         // All visible panels share one snapshot, even during a live adjustment.
         let hdr_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
@@ -1109,7 +1170,10 @@ mod copy {
                 continue;
             };
             match place {
-                Place::Corner => (room.corner_right, room.corner_bottom) = (x + w, y + h),
+                Place::Corner => {
+                    room.corner_end = if room.rtl { width - x } else { x + w };
+                    room.corner_bottom = y + h;
+                }
                 Place::Top => room.top_bottom = y + h,
                 Place::Middle | Place::Alert => {}
             }
@@ -1156,7 +1220,7 @@ mod copy {
         room: Room,
         changed: impl FnOnce(u64) -> Option<(u64, Panel)>,
     ) -> Option<&mut Drawn> {
-        let room = if place == Place::Alert { room } else { Room::default() };
+        let room = if place == Place::Alert { room } else { Room { rtl: room.rtl, ..Room::default() } };
         let number = drawn.as_ref().map_or(0, |d| d.number);
         if let Some((number, source)) = changed(number) {
             // Even an unrenderable replacement invalidates the old upload.
@@ -1167,8 +1231,19 @@ mod copy {
         let d = drawn.as_mut()?;
         let look = match place {
             Place::Middle => {
-                let s = scale(&d.source, output.width, output.height);
-                (s > 0).then(|| Look::menu(s))
+                let Output { width, height, .. } = output;
+                let s = scale(&d.source, width, height);
+                if s > 0 {
+                    Some(Look::menu(s))
+                } else if room.rtl && width > 0 && height > 0 {
+                    // The translated help needs more rows, even at small outputs.
+                    let mut look = Look::menu(1);
+                    let (w, h) = size(&d.source, &look);
+                    look.scale = (width as f32 / w as f32).min(height as f32 / h as f32);
+                    Some(look)
+                } else {
+                    None
+                }
             }
             Place::Corner | Place::Top => corner_look(&d.source, output),
             Place::Alert => {
@@ -1205,7 +1280,10 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, corner_y(width, height, f.Width, f.Height, inset, room.reserve_alert)),
+            Place::Corner => (
+                if room.rtl { width - f.Width - inset } else { inset },
+                corner_y(width, height, f.Width, f.Height, inset, room.reserve_alert),
+            ),
             Place::Top => ((width - f.Width) / 2, inset),
             Place::Alert => alert_at(width, height, room, f.Width, f.Height, inset).map(|(_, x, y)| (x, y))?,
         };
@@ -1363,7 +1441,7 @@ mod copy {
                 let inset = look.px(CORNER_INSET);
                 let y = corner_y(width, height, look.px(w), look.px(h), inset, true);
                 let rect = [inset, y, look.px(w), look.px(h)];
-                (room.corner_right, room.corner_bottom) = (rect[0] + rect[2], rect[1] + rect[3]);
+                (room.corner_end, room.corner_bottom) = (rect[0] + rect[2], rect[1] + rect[3]);
                 rect
             });
             let top = top.map(|panel| {
@@ -1449,7 +1527,7 @@ mod copy {
                 assert_eq!(fit(1, tiny, Room::default()), None);
             }
             assert!(fit(1, normal, Room::default()).is_some());
-            let blocked = Room { corner_right: 1200, corner_bottom: 720, ..Room::default() };
+            let blocked = Room { corner_end: 1200, corner_bottom: 720, ..Room::default() };
             assert_eq!(fit(1, normal, blocked), None);
             assert!(fit(1, normal, Room::default()).is_some());
             assert!(fit(2, normal, Room::default()).is_some());
@@ -1457,9 +1535,18 @@ mod copy {
         }
 
         #[test]
+        fn the_advisor_moves_left_of_the_persian_f9_panel() {
+            let room = Room { rtl: true, corner_end: 490, corner_bottom: 400, ..Room::default() };
+            let (spot, x, y) = alert_at(1280, 720, room, 600, 60, 16).unwrap();
+            assert_eq!(spot, Spot::Beside);
+            assert_eq!(y, 16);
+            assert_eq!(x + 600 + 16, 1280 - room.corner_end);
+        }
+
+        #[test]
         fn the_advisor_panel_goes_under_f9_only_when_it_fits_nowhere_beside() {
             let alert = Panel { columns: 84, rows: vec![Row { band: Band::Plain, spans: Vec::new() }; 3] };
-            let room = Room { corner_right: 900, corner_bottom: 300, ..Room::default() };
+            let room = Room { corner_end: 900, corner_bottom: 300, ..Room::default() };
             let output = Output { width: 1280, height: 720, format: DXGI_FORMAT_R8G8B8A8_UNORM, panel_percent: None, pq_white: None };
             let look = fit_alert(&alert, output, room, 96, 720).unwrap();
             // Under F9 it keeps the top's own size.
