@@ -13034,15 +13034,41 @@ impl HostList {
         &self,
         copy: &crate::resource::HostTexture,
     ) -> Option<Vec<([u32; 6], u32)>> {
-        let in_list: Vec<([u32; 6], u32)> = {
-            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.has_dirty(DIRTY_ENTRIES) {
+            return None;
+        }
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        resolve_layouts_for_read_copy(
+            copy.shape(),
             entries
                 .iter()
                 .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
-                .map(|(_, sub, stated)| (*sub, *stated))
-                .collect()
-        };
-        resolve_layouts_for_read_copy(copy.shape(), &in_list)
+                .map(|(_, sub, stated)| (*sub, *stated)),
+        )
+    }
+
+    /// Host layout of subresource 0 of `copy` established by this command
+    /// list's own entries, without allocating or requiring other subresources
+    /// to have been transitioned in-list.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn layout_for_first_subresource(
+        &self,
+        copy: &crate::resource::HostTexture,
+    ) -> Option<u32> {
+        if !self.has_dirty(DIRTY_ENTRIES) {
+            return None;
+        }
+        let shape = copy.shape();
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut layout = None;
+        for (held, sub, stated) in entries.iter() {
+            if std::ptr::eq(std::sync::Arc::as_ptr(held), copy)
+                && crate::barriers::subresource_in_range(shape, *sub, 0)
+            {
+                layout = Some(*stated);
+            }
+        }
+        layout
     }
 
     /// Notes that this list recorded a ray-tracing traversal read so cross-queue
@@ -19811,19 +19837,18 @@ mod removal_report_tests {
 /// callers never emit an enhanced barrier with a guessed `LayoutBefore`.
 fn resolve_layouts_for_read_copy(
     shape: [u32; 3],
-    in_list: &[([u32; 6], u32)],
+    in_list: impl IntoIterator<Item = ([u32; 6], u32)>,
 ) -> Option<Vec<([u32; 6], u32)>> {
-    if in_list.is_empty() {
-        return None;
-    }
     let [mips, slices, planes] = shape;
     let total = mips.checked_mul(slices)?.checked_mul(planes)? as usize;
     if total == 0 {
         return None;
     }
+    let mut saw_any = false;
     let mut all: Option<u32> = None;
     let mut each: Vec<Option<u32>> = Vec::new();
-    for &(sub, layout) in in_list {
+    for (sub, layout) in in_list {
+        saw_any = true;
         if sub[1] == 0 && sub[0] == u32::MAX {
             all = Some(layout);
             each.clear();
@@ -19853,7 +19878,15 @@ fn resolve_layouts_for_read_copy(
             }
         }
     }
+    if !saw_any {
+        return None;
+    }
     if !each.is_empty() {
+        if let Some(first) = each[0]
+            && each.iter().all(|&l| l == Some(first))
+        {
+            return Some(vec![(crate::barriers::WHOLE, first)]);
+        }
         let resolved: Option<Vec<_>> = each
             .into_iter()
             .enumerate()
@@ -19875,17 +19908,17 @@ mod read_copy_layout_tests {
         const LAYOUT_GENERIC_READ: u32 = 1;
 
         // No in-list transition: layout at execution time is unknown -> None.
-        assert_eq!(resolve_layouts_for_read_copy([1, 1, 1], &[]), None);
+        assert_eq!(resolve_layouts_for_read_copy([1, 1, 1], []), None);
 
         // Partial subresource transition without prior WHOLE -> None.
         assert_eq!(
-            resolve_layouts_for_read_copy([2, 1, 1], &[([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE)]),
+            resolve_layouts_for_read_copy([2, 1, 1], [([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE)]),
             None,
         );
 
         // WHOLE transition establishes exact layout.
         assert_eq!(
-            resolve_layouts_for_read_copy([2, 1, 1], &[(WHOLE, LAYOUT_SHADER_RESOURCE)]),
+            resolve_layouts_for_read_copy([2, 1, 1], [(WHOLE, LAYOUT_SHADER_RESOURCE)]),
             Some(vec![(WHOLE, LAYOUT_SHADER_RESOURCE)]),
         );
 
@@ -19894,7 +19927,7 @@ mod read_copy_layout_tests {
         assert_eq!(
             resolve_layouts_for_read_copy(
                 [2, 2, 1],
-                &[(WHOLE, LAYOUT_SHADER_RESOURCE), (range, LAYOUT_GENERIC_READ)],
+                [(WHOLE, LAYOUT_SHADER_RESOURCE), (range, LAYOUT_GENERIC_READ)],
             ),
             Some(vec![
                 ([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
@@ -19904,11 +19937,11 @@ mod read_copy_layout_tests {
             ]),
         );
 
-        // Every subresource transitioned individually yields exact layouts.
+        // Every subresource transitioned individually to different layouts yields per-subresource entries.
         assert_eq!(
             resolve_layouts_for_read_copy(
                 [2, 1, 1],
-                &[
+                [
                     ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
                     ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
                 ],
@@ -19917,6 +19950,18 @@ mod read_copy_layout_tests {
                 ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
                 ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
             ]),
+        );
+
+        // Every subresource transitioned individually to the same layout collapses to WHOLE.
+        assert_eq!(
+            resolve_layouts_for_read_copy(
+                [2, 1, 1],
+                [
+                    ([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                    ([1, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
+                ],
+            ),
+            Some(vec![(WHOLE, LAYOUT_SHADER_RESOURCE)]),
         );
     }
 }
