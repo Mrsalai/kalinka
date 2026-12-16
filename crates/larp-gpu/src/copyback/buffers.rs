@@ -634,6 +634,30 @@ pub fn item_free(block: usize) -> bool {
     true
 }
 
+/// Computes adjusted `(row_pitch, slice_pitch)` for a title `LinearLayout`
+/// reading directly from a layer-owned `ItemBlock` whose D3D12 `RowPitch`
+/// exceeds the unpadded row width.
+pub fn linear_layout_pitches(
+    orig_pitch: u32,
+    orig_rows: u32,
+    block_pitch: u32,
+    block_rows: u32,
+) -> Option<(u32, u32)> {
+    if block_pitch > orig_pitch && block_rows == orig_rows && block_rows > 0 {
+        Some((block_pitch, block_pitch.checked_mul(block_rows)?))
+    } else {
+        None
+    }
+}
+
+/// Returns `(RowPitch, rows)` if `block` is a live layer-owned `ItemBlock`.
+pub fn item_pitch_and_rows(block: usize) -> Option<(u32, u32)> {
+    if block == 0 {
+        return None;
+    }
+    kept().items.get(&block).map(|b| (b.footprint.Footprint.RowPitch, b.rows))
+}
+
 // ----- The check (diagnostics) -----
 
 /// The title reads the buffer at `address` (a reader's pointer: a
@@ -796,5 +820,13 @@ mod tests {
         assert!(!copies_written(&[2, 3], &buffered, false));
         assert!(!copies_written(&[], &buffered, false));
         assert!(!copies_written(&[7], &HashMap::<usize, ()>::new(), false));
+    }
+
+    #[test]
+    fn linear_layout_pitches_adjusts_padded_item_blocks() {
+        assert_eq!(linear_layout_pitches(3456, 536, 3584, 536), Some((3584, 3584 * 536)));
+        assert_eq!(linear_layout_pitches(3840, 536, 3840, 536), None);
+        assert_eq!(linear_layout_pitches(3456, 536, 3584, 134), None);
+        assert_eq!(linear_layout_pitches(3456, 0, 3584, 0), None);
     }
 }
