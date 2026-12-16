@@ -304,7 +304,7 @@ $shaderOutput = Join-Path $repo 'target\shader-replace'
 $shaderReplaceRs = Get-Content -Raw -LiteralPath (Join-Path $repo 'crates\larp-gpu\src\retired_shaders.rs')
 # Fail closed if the Rust format changes, even if some entries still look valid.
 $retiredBlocks = [regex]::Matches(($shaderReplaceRs -replace '(?m)//.*$', ''),
-    '(?ms)^[ \t]*const RETIRED:\s*&\[&str\]\s*=\s*&\[(.*?)\];')
+    '(?ms)^[ \t]*(?:pub[ \t]+)?const[ \t]+RETIRED:\s*&\[&str\]\s*=\s*&\[(.*?)\];')
 if ($retiredBlocks.Count -ne 1) { throw 'Expected one RETIRED shader list in retired_shaders.rs.' }
 $retiredBlock = $retiredBlocks[0].Groups[1].Value.Trim() -replace ',$', ''
 $retiredShaders = foreach ($entry in $retiredBlock.Split(',')) {
