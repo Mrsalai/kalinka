@@ -160,7 +160,7 @@ In **Settings → Graphics → Post-Processing & Screen Effects** (also in `sett
 
 - **Motion Blur** (`motion_blur`) — camera and object motion blur.
 - **Depth of Field** (`depth_of_field` / `LARP_DEPTH_OF_FIELD=0`) — *experimental*; disables depth-of-field blur so everything stays in focus.
-- **Colour filter** (`color_filter` in `[picture]`) — reduces the yellow cast in the rendered picture. F10 and the launcher offer 0% (default, unchanged), 25%, 50%, 75% and 100% (strongest correction). `LARP_COLOR_FILTER=0..100` overrides the saved choice. Changes take effect live without rebuilding game shaders. This adjusts the scene, not the game's weather or grading settings. Separately drawn UI is unaffected; UI already in the scene is corrected with it.
+- **Colour filter** (`color_filter` in `[picture]`) — reduces the yellow cast in the rendered picture. **F10 → HDR & FX** and the launcher offer 0% (default, unchanged), 25%, 50%, 75% and 100% (strongest correction). `LARP_COLOR_FILTER=0..100` overrides the saved choice. Changes take effect live without rebuilding game shaders. This adjusts the scene, not the game's weather or grading settings. Separately drawn UI is unaffected; UI already in the scene is corrected with it.
 - **Vignette** (`vignette` / `LARP_VIGNETTE=0`) — *experimental*; disables final-pass corner darkening (re-translates only the ~13 composite shaders on next launch).
 - **Aim & Speed Vignette** (`aim_vignette` / `LARP_AIM_VIGNETTE=0`) — *experimental, build 1.0.2.1*; disables the extra dark vignette and exposure shift while aiming or driving fast.
 - **Dark Screen Edges** (`dark_edges` / `LARP_DARK_EDGES=0`) — *experimental, partial*; disables the dark top/bottom/side screen gradients in both the composite and local-exposure grid.
