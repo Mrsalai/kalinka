@@ -662,9 +662,6 @@ fn scheduler() -> Option<&'static Scheduler> {
             }
         };
         let mut slot = 0;
-        let capacity = larp_formats::runtime::service(workers + burst);
-        let workers = workers.min(capacity);
-        let burst = capacity - workers;
         let (started, burst_started) = spawn_workers(workers, burst, |i, helper| {
             let name = if helper { format!("dstorage burst {i}") } else { format!("dstorage {i}") };
             let reader = (slot, workers + burst);

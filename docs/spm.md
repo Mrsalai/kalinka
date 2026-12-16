@@ -29,11 +29,10 @@ The scheduler subtracts two from the available logical processor count and
 clamps the result to 1 through 8. This budget covers participating jobs.
 It does not set CPU affinity or cap the process thread count.
 
-- DirectStorage, pipeline compilation and thin command translation each reserve
-  up to a quarter of the budget rounded up when their pools start. Each service
-  keeps at least one worker for progress. These limits can reduce throughput
-  during streaming or compilation, including when a larger worker count was
-  requested. Reservations stay in place even while a pool is idle.
+- VODKA sizes the pipeline compilation, thin command translation and
+  DirectStorage pools independently of this budget. Each pool follows its
+  existing allocation policy and worker overrides. Optional helpers can
+  run alongside these pools, so total CPU use can exceed the helper budget.
 - GPU memory refresh helpers and texture detiling borrow available slots.
   Detiling keeps the existing size thresholds and disjoint output bands.
   A busy native backend falls back to the caller. GPU submission order is

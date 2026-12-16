@@ -1,4 +1,4 @@
-//! Shared admission for optional parallel batches and existing service pools.
+//! Shared admission for optional batches only. VODKA sizes its service pools independently.
 //! Never wait for capacity: the caller may itself be running a scheduled task.
 use std::sync::{
     LazyLock,
@@ -32,20 +32,6 @@ fn reserve(n: usize) -> Option<Lease> {
     BUSY.fetch_update(Ordering::Relaxed, Ordering::Relaxed, claim)
         .ok()
         .map(|_| Lease(n, true))
-}
-
-/// A service needs at least one thread for progress even on small hosts.
-/// Keep its reservation until exit, as long as the dedicated pool lives.
-pub fn service(requested: usize) -> usize {
-    if !enabled() {
-        return requested;
-    }
-    if requested == 0 {
-        return 0;
-    }
-    let slots = requested.min(LIMIT.div_ceil(4));
-    let count = std::mem::ManuallyDrop::new(acquire(slots)).count();
-    count.max(1)
 }
 
 pub(crate) fn acquire(max: usize) -> Lease {
