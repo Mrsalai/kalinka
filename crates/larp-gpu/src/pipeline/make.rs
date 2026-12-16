@@ -1613,6 +1613,8 @@ fn cut_limit<'a>(
             if key_matches("0ff34c464f85f7b0f03adf107ec6ea14") => CUT_LIMIT - CUT_RESERVED,
         (Some(("mesh", "2f1ee626aa9309a9")), Some(("pixel", "accdc6ffa5130fa5")), None)
             if key_matches("028ab13d1892c083495ceeac5aacdca6") => CUT_LIMIT - CUT_RESERVED,
+        (Some(("mesh", "4f1f30b048242939")), Some(("pixel", "171f155a693d41b6")), None)
+            if key_matches("f3be70d1de888a30b63cb76b88c0dd31") => CUT_LIMIT - CUT_RESERVED,
         (Some(a), Some(b), None) if cut_pair(a, b) => CUT_LIMIT - CUT_RESERVED,
         _ => 0,
     }
@@ -3959,6 +3961,11 @@ mod tests {
 
     #[test]
     fn first_use_predictions_require_exact_state() {
+        let traffic = [("mesh", "4f1f30b048242939"), ("pixel", "171f155a693d41b6")];
+        let traffic_key = |key: &str| key == "f3be70d1de888a30b63cb76b88c0dd31";
+        assert_eq!(cut_limit(traffic.into_iter(), || false, traffic_key), CUT_LIMIT - CUT_RESERVED);
+        assert_eq!(cut_limit(traffic.into_iter(), || false, |_| false), 0);
+        assert_eq!(cut_limit([traffic[0]].into_iter(), || false, traffic_key), 0);
         let third = [("mesh", "2f1ee626aa9309a9"), ("pixel", "accdc6ffa5130fa5")];
         let third_key = |key: &str| key == "028ab13d1892c083495ceeac5aacdca6";
         assert_eq!(cut_limit(third.into_iter(), || false, third_key), CUT_LIMIT - CUT_RESERVED);
