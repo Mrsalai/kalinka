@@ -456,6 +456,8 @@ const DEFAULT_LEAD_MS: u32 = 60;
 const MAX_LEAD_MS: u32 = 500;
 /// Minimum time between adaptive lead increases.
 const RAISE_COOLDOWN_MS: u64 = 1000;
+/// Drained-read score at which the adaptive lead grows.
+const DRAIN_SCORE_RAISE: u32 = 8;
 
 struct Tuning {
     priority: bool,
@@ -537,7 +539,8 @@ fn tuning() -> &'static Tuning {
                 },
             }
         };
-        let lead_set = std::env::var_os("LARP_AUDIO_BUFFER_MS").is_some();
+        let lead_set = std::env::var("LARP_AUDIO_BUFFER_MS")
+            .map_or(false, |value| lead_explicitly_set(Some(value.as_str())));
         let lead_ms = millis("LARP_AUDIO_BUFFER_MS", DEFAULT_LEAD_MS, MAX_LEAD_MS);
         let tuning = Tuning {
             priority: enabled("LARP_AUDIO_PRIORITY"),
@@ -1021,16 +1024,15 @@ impl Xma {
         // is too short for this host. Let refills count the score back
         // down, so one late decoder pass after a hitch does not raise the
         // lead on its own but a sustained underrun does.
-        if voice_known
-            && ring_drained(context, blocks, read)
-            && context.field(2, 31, 1) == 0
-        {
-            taken.drained_streak += 1;
-            if taken.drained_streak >= 8 && tuning().note_drained() {
-                taken.drained_streak = 0;
-            }
-        } else if blocks > 0 {
-            taken.drained_streak = taken.drained_streak.saturating_sub(1);
+        let counted = drained_counts(
+            voice_known,
+            context.field(2, 31, 1) != 0,
+            ring_drained(context, blocks, read),
+        );
+        taken.drained_streak =
+            next_drained_score(taken.drained_streak, counted, blocks > 0);
+        if counted && taken.drained_streak >= DRAIN_SCORE_RAISE && tuning().note_drained() {
+            taken.drained_streak = 0;
         }
         taken.blocks += blocks as usize;
         taken.takes += 1;
@@ -1170,6 +1172,32 @@ fn step_tuned(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Take
 /// Wraps the block index without overflowing on a large read count.
 fn advance_block(block: u32, count: u32, size: u32) -> u32 {
     (block + count % size) % size
+}
+
+/// Whether an explicitly configured look-ahead was requested. Mirrors the
+/// `millis` parsing below: unset, empty, `1` and `on` all mean the default,
+/// so they do not count as an explicit choice (and keep adaptation on).
+fn lead_explicitly_set(value: Option<&str>) -> bool {
+    matches!(value, Some(value) if !matches!(value.trim(), "" | "1" | "on"))
+}
+
+/// Whether a read counts toward the adaptive lead's drained score: the
+/// voice is known enabled, the ring was left empty with no refill, and the
+/// input is not invalid (an ended voice is not a lead problem).
+fn drained_counts(voice_known: bool, invalid: bool, drained: bool) -> bool {
+    voice_known && drained && !invalid
+}
+
+/// Next drained score: counted reads add one, healthy positive reads count
+/// it back down, zero-length reads leave it unchanged.
+fn next_drained_score(score: u32, counted: bool, positive: bool) -> u32 {
+    if counted {
+        score + 1
+    } else if positive {
+        score.saturating_sub(1)
+    } else {
+        score
+    }
 }
 
 /// Whether a positive read advance left the ring empty with no refill.
@@ -2044,6 +2072,32 @@ mod tests {
         assert_eq!(tuning.lead_ms(), 500);
         tuning.reset_lead();
         assert_eq!(tuning.lead_ms(), 60);
+    }
+
+    #[test]
+    fn explicit_lead_matches_millis_default_semantics() {
+        for unset_or_default in [None, Some(""), Some("1"), Some("on"), Some(" 1 ")] {
+            assert!(!lead_explicitly_set(unset_or_default), "{unset_or_default:?}");
+        }
+        for explicit in ["0", "off", "200", "500"] {
+            assert!(lead_explicitly_set(Some(explicit)), "{explicit}");
+        }
+    }
+
+    #[test]
+    fn drained_score_counts_only_known_valid_drains_and_decays() {
+        assert!(drained_counts(true, false, true));
+        assert!(!drained_counts(false, false, true));
+        assert!(!drained_counts(true, true, true));
+        assert!(!drained_counts(true, false, false));
+        let mut score = 0;
+        for _ in 0..DRAIN_SCORE_RAISE {
+            score = next_drained_score(score, true, true);
+        }
+        assert_eq!(score, DRAIN_SCORE_RAISE);
+        assert_eq!(next_drained_score(score, false, true), DRAIN_SCORE_RAISE - 1);
+        assert_eq!(next_drained_score(score, false, false), score);
+        assert_eq!(next_drained_score(0, false, true), 0);
     }
 
     #[test]
