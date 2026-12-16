@@ -1107,6 +1107,12 @@ mod shared_tests {
         header[..2].copy_from_slice(b"MZ");
         fs::write(exe, header).unwrap();
         assert_eq!(check_game_files(temp.path()).status, Status::Ok);
+        fs::remove_file(temp.path().join(GAME_FILES[0].0)).unwrap();
+        let missing = check_game_files(temp.path());
+        assert_eq!(missing.status, Status::Bad);
+        assert!(missing.detail.contains(GAME_FILES[0].1));
+        fs::write(temp.path().join(GAME_FILES[0].0), b"fixture").unwrap();
+
         for (relative, label) in GAME_FILES {
             let path = temp.path().join(relative);
             fs::write(&path, b"").unwrap();
@@ -1115,9 +1121,5 @@ mod shared_tests {
             assert!(empty.detail.contains(*label));
             fs::write(path, b"fixture").unwrap();
         }
-        fs::remove_file(temp.path().join(GAME_FILES[0].0)).unwrap();
-        let missing = check_game_files(temp.path());
-        assert_eq!(missing.status, Status::Bad);
-        assert!(missing.detail.contains(GAME_FILES[0].1));
     }
 }
