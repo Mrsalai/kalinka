@@ -255,6 +255,9 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     'neural_rendering_style',
     'neural_rendering_strength',
     'neural_rendering_detail',
+    'neural_rendering_local_tone',
+    'neural_rendering_skin_detail',
+    'neural_rendering_auto_mask',
     'neural_rendering_preset',
   ].includes(key)
   if (key === 'neural_rendering' || isNrChild) {

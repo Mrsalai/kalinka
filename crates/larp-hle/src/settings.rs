@@ -299,6 +299,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::NeuralRenderingStyle
         | Target::NeuralRenderingStrength
         | Target::NeuralRenderingDetail
+        | Target::NeuralRenderingLocalTone
+        | Target::NeuralRenderingSkinDetail
+        | Target::NeuralRenderingAutoMask
         | Target::NeuralRenderingPreset
         | Target::RainFix
         | Target::PerfAlerts => None,
@@ -350,6 +353,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NeuralRenderingStyle => larp_gpu::dlss::nr::ask_style(value.map(|v| v as u32)),
         Target::NeuralRenderingStrength => larp_gpu::dlss::nr::ask_strength(value),
         Target::NeuralRenderingDetail => larp_gpu::dlss::nr::ask_detail(value),
+        Target::NeuralRenderingLocalTone => larp_gpu::dlss::nr::ask_local_tone(value),
+        Target::NeuralRenderingSkinDetail => larp_gpu::dlss::nr::ask_skin_detail(value),
+        Target::NeuralRenderingAutoMask => {
+            larp_gpu::dlss::nr::ask_auto_mask(value.map(|v| v != 0.0))
+        }
         Target::NeuralRenderingPreset => larp_gpu::dlss::nr::ask_preset(value.map(|v| v as u32)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
@@ -413,6 +421,9 @@ fn ours_status(def: &Setting) -> String {
         | Target::NeuralRenderingStyle
         | Target::NeuralRenderingStrength
         | Target::NeuralRenderingDetail
+        | Target::NeuralRenderingLocalTone
+        | Target::NeuralRenderingSkinDetail
+        | Target::NeuralRenderingAutoMask
         | Target::NeuralRenderingPreset => larp_gpu::dlss::nr::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
@@ -834,6 +845,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NeuralRenderingStyle
             | Target::NeuralRenderingStrength
             | Target::NeuralRenderingDetail
+            | Target::NeuralRenderingLocalTone
+            | Target::NeuralRenderingSkinDetail
+            | Target::NeuralRenderingAutoMask
             | Target::NeuralRenderingPreset
             | Target::FrameGeneration
             | Target::FrameGenerator
@@ -883,6 +897,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NeuralRenderingStyle
             | Target::NeuralRenderingStrength
             | Target::NeuralRenderingDetail
+            | Target::NeuralRenderingLocalTone
+            | Target::NeuralRenderingSkinDetail
+            | Target::NeuralRenderingAutoMask
             | Target::NeuralRenderingPreset
             | Target::FrameGeneration
             | Target::FrameGenerator

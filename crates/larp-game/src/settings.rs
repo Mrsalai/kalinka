@@ -67,6 +67,15 @@ pub enum Target {
     /// DLSS 5 local structure / micro-contrast (`larp_gpu::dlss::nr::ask_detail`):
     /// 0.0 to 1.0.
     NeuralRenderingDetail,
+    /// DLSS 5 local tone strength (`larp_gpu::dlss::nr::ask_local_tone`):
+    /// 0.0 (default) to 1.0.
+    NeuralRenderingLocalTone,
+    /// DLSS 5 skin detail strength (`larp_gpu::dlss::nr::ask_skin_detail`):
+    /// -1.0 (auto) or 0.0 to 1.0.
+    NeuralRenderingSkinDetail,
+    /// DLSS 5 automatic character/foreground mask (`larp_gpu::dlss::nr::ask_auto_mask`):
+    /// 1 on (default), 0 off.
+    NeuralRenderingAutoMask,
     /// DLSS 5 model preset (`larp_gpu::dlss::nr::ask_preset`): 0 auto, 1 A, 2 B.
     NeuralRenderingPreset,
     /// The pictures frame generation makes to each of the title's frames
@@ -130,6 +139,9 @@ impl Target {
             Target::NeuralRenderingStyle => Some("natural"),
             Target::NeuralRenderingStrength => Some("100%"),
             Target::NeuralRenderingDetail => Some("100%"),
+            Target::NeuralRenderingLocalTone => Some("0%"),
+            Target::NeuralRenderingSkinDetail => Some("auto"),
+            Target::NeuralRenderingAutoMask => Some("on"),
             Target::NeuralRenderingPreset => Some("auto"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
@@ -169,6 +181,9 @@ impl Target {
             | Target::NeuralRenderingStyle
             | Target::NeuralRenderingStrength
             | Target::NeuralRenderingDetail
+            | Target::NeuralRenderingLocalTone
+            | Target::NeuralRenderingSkinDetail
+            | Target::NeuralRenderingAutoMask
             | Target::NeuralRenderingPreset
             | Target::FrameGeneration
             | Target::FrameGenerator
@@ -749,6 +764,36 @@ pub const SETTINGS: &[Setting] = &[
         about: "Fine surface detail and micro-contrast added by DLSS 5. Lower values reduce sharpening without lowering resolution.",
         target: Target::NeuralRenderingDetail,
         choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25), c("0%", 0.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_local_tone",
+        page: Page::Picture,
+        label: "Neural Rendering local tone",
+        about: "Local contrast and tone mapping strength applied by DLSS 5 (default 0%). Updates live without recreating the model.",
+        target: Target::NeuralRenderingLocalTone,
+        choices: &[c("0%", 0.0), c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_skin_detail",
+        page: Page::Picture,
+        label: "Neural Rendering skin detail",
+        about: "Detail strength on character skin: Auto follows the model default, or set 0% to 100% live without recreating the model.",
+        target: Target::NeuralRenderingSkinDetail,
+        choices: &[c("auto", -1.0), c("0%", 0.0), c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_auto_mask",
+        page: Page::Picture,
+        label: "Neural Rendering auto mask",
+        about: "Lets DLSS 5 automatically mask characters and foreground elements (default on). Updates live.",
+        target: Target::NeuralRenderingAutoMask,
+        choices: &[c("on", 1.0), c("off", 0.0)],
         when: When::Now,
         env: None,
     },

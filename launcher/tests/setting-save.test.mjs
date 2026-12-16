@@ -392,8 +392,20 @@ test('Neural Rendering live tuning controls expose passes, style, strength, deta
   assert.deepEqual(segmentedTitleControls.neural_rendering_style.map(o => o.value), ['default', 'standard', 'cinematic'])
   assert.deepEqual(segmentedTitleControls.neural_rendering_strength.map(o => o.value), ['default', '80%', '60%', '40%', '20%'])
   assert.deepEqual(segmentedTitleControls.neural_rendering_detail.map(o => o.value), ['default', '75%', '50%', '25%', '0%'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_local_tone.map(o => o.value), ['default', '25%', '50%', '75%', '100%'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_skin_detail.map(o => o.value), ['default', '0%', '25%', '50%', '75%', '100%'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_auto_mask.map(o => o.value), ['default', 'off'])
   assert.deepEqual(segmentedTitleControls.neural_rendering_preset.map(o => o.value), ['default', 'A', 'B'])
-  for (const child of ['neural_rendering_passes', 'neural_rendering_style', 'neural_rendering_strength', 'neural_rendering_detail', 'neural_rendering_preset']) {
+  for (const child of [
+    'neural_rendering_passes',
+    'neural_rendering_style',
+    'neural_rendering_strength',
+    'neural_rendering_detail',
+    'neural_rendering_local_tone',
+    'neural_rendering_skin_detail',
+    'neural_rendering_auto_mask',
+    'neural_rendering_preset',
+  ]) {
     assert.equal(dim(rtx, { upscaler: 'dlss' })(child), true, child)
     assert.equal(dim(rtx, { upscaler: 'dlss', neural_rendering: 'on' })(child), false, child)
     assert.equal(dim(rtx, { upscaler: 'off', neural_rendering: 'on' })(child), true, child)

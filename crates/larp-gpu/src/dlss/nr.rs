@@ -99,6 +99,9 @@ static ASKED_PASSES: AtomicU32 = AtomicU32::new(PASSES_MIN);
 static ASKED_STYLE: AtomicU32 = AtomicU32::new(STYLE_NATURAL);
 static ASKED_STRENGTH: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static ASKED_DETAIL: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static ASKED_LOCAL_TONE: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
+static ASKED_SKIN_DETAIL: AtomicU32 = AtomicU32::new((-1.0_f32).to_bits());
+static ASKED_AUTO_MASK: AtomicBool = AtomicBool::new(true);
 static ASKED_PRESET: AtomicU32 = AtomicU32::new(PRESET_AUTO);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static NEEDS_CLEANUP: AtomicBool = AtomicBool::new(false);
@@ -249,6 +252,49 @@ pub fn detail() -> f32 {
     f32::from_bits(ASKED_DETAIL.load(Relaxed))
 }
 
+/// `DLSSNR.LocalToneStrength`: local contrast and tone mapping strength
+/// (`0.0` default to `1.0`), applied live per frame without feature rebuild.
+pub const LOCAL_TONES: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+
+pub fn ask_local_tone(tone: Option<f64>) {
+    let bits = tone
+        .filter(|v| v.is_finite())
+        .map_or(0.0, |v| nearest_from(&LOCAL_TONES, v as f32))
+        .to_bits();
+    ASKED_LOCAL_TONE.store(bits, Relaxed);
+}
+
+pub fn local_tone() -> f32 {
+    f32::from_bits(ASKED_LOCAL_TONE.load(Relaxed))
+}
+
+/// `DLSSNR.SkinStructureStrength`: negative (`-1.0`, default) lets the model
+/// follow `LocalStructureStrength` automatically; `0.0` to `1.0` sets an
+/// explicit live per-frame override for character skin detail.
+pub const SKIN_DETAILS: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+
+pub fn ask_skin_detail(skin: Option<f64>) {
+    let value = match skin.filter(|v| v.is_finite()) {
+        Some(v) if v >= 0.0 => nearest_from(&SKIN_DETAILS, v as f32),
+        _ => -1.0,
+    };
+    ASKED_SKIN_DETAIL.store(value.to_bits(), Relaxed);
+}
+
+pub fn skin_detail() -> f32 {
+    f32::from_bits(ASKED_SKIN_DETAIL.load(Relaxed))
+}
+
+/// `DLSSNR.UseAutoMask`: automatic character/foreground masking (`true` by
+/// default), applied live per frame without feature rebuild.
+pub fn ask_auto_mask(on: Option<bool>) {
+    ASKED_AUTO_MASK.store(on.unwrap_or(true), Relaxed);
+}
+
+pub fn auto_mask() -> bool {
+    ASKED_AUTO_MASK.load(Relaxed)
+}
+
 /// `DLSSNR.Hint.Render.Preset`: 0 auto (runtime default), 1 A (main), 2 B (fast).
 pub const PRESET_AUTO: u32 = 0;
 pub const PRESET_A: u32 = 1;
@@ -336,9 +382,9 @@ impl Tuning {
             style: style(),
             intensity: 1.0,
             local_structure,
-            local_tone: 0.0,
-            skin_structure: -1.0,
-            auto_mask: true,
+            local_tone: local_tone(),
+            skin_structure: skin_detail(),
+            auto_mask: auto_mask(),
         }
     }
 
@@ -1037,6 +1083,10 @@ struct State {
     session: Option<Arc<runtime::Backend>>,
     /// One isolated NGX feature per stacked pass so each pass keeps clean temporal history.
     features: Vec<Feature>,
+    /// Target pass count for the active feature build (`None` until started;
+    /// lowered to `features.len()` if a stacked pass fails to create so we
+    /// never retry in a loop or overwrite `ASKED_PASSES`).
+    features_target: Option<u32>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn Any + Send>)>,
     /// The dispatch whose inputs were last evaluated with.
@@ -1085,6 +1135,7 @@ impl State {
             textures: None,
             session: None,
             features: Vec::new(),
+            features_target: None,
             retiring: Vec::new(),
             last_serial: 0,
             epoch: epoch(),
@@ -1138,6 +1189,7 @@ impl State {
             let old = std::mem::take(&mut self.features);
             self.retire(Box::new(old));
         }
+        self.features_target = None;
         self.feature_cfg_for = None;
         self.gap = true;
     }
@@ -1602,7 +1654,7 @@ fn evaluate(
             return;
         }
     }
-    if s.features.is_empty() {
+    if s.features_target.is_none() {
         if s.has_pending_retirements() {
             s.gap = true;
             return;
@@ -1627,86 +1679,104 @@ fn evaluate(
         } else {
             PASSES_MIN
         };
-        // Made on a list of its own: it is evaluated only once that list
-        // has run, so this frame is shown as it is.
+        s.features_target = Some(target_passes);
+        s.feature_cfg_for = Some(applied_cfg);
+    }
+    let target_passes = s.features_target.unwrap_or(PASSES_MIN);
+    if s.features.len() < target_passes as usize {
+        // Build at most one NGX feature per present frame and let the previous
+        // pass finish on the GPU first, avoiding multi-pass presenter stalls
+        // and keeping VRAM accounting accurate before allocating the next pass.
+        if let Some(last_made_at) = s.features.last().map(|f| f.made_at)
+            && last_made_at > s.reap()
+        {
+            s.gap = true;
+            return;
+        }
         if s.session.is_none() {
             match runtime::Backend::open(host) {
                 Ok(session) => s.session = Some(Arc::new(session)),
                 Err(why) => return give_up(why),
             }
         }
-        host.log_video_memory("right before the DLSS neural rendering feature is made");
-        let mut created = Vec::with_capacity(target_passes as usize);
-        for pass_index in 0..target_passes {
-            let mut inner = match runtime::Feature::prepare(s.session.as_ref().unwrap(), |map| {
-                configure_creation(map, work, &tuning)
-            }) {
-                Ok(feature) => feature,
-                Err(why) => {
-                    if created.is_empty() {
-                        return give_up(why.into());
-                    }
-                    tracing::warn!(
-                        pass = pass_index + 1,
-                        requested = applied_passes,
-                        active = created.len(),
-                        reason = why,
-                        "DLSS neural rendering: stacked pass could not be prepared; continuing with fewer passes"
-                    );
-                    break;
-                }
-            };
-            let mut result = 0;
-            let ran = s.run(host, |list| result = inner.create(list));
-            // (Dropped behind the list that may name it: the map and, if one
-            // was made, the feature.)
-            let feature = Feature {
-                inner: Arc::new(inner),
-                made_at: s.sent,
-                fresh: true,
-            };
-            if !ran || !succeeded(result) || !feature.inner.created() {
-                s.retire(Box::new(feature));
-                if created.is_empty() {
-                    return give_up(if result == runtime::OUT_OF_DATE {
-                        runtime::UPDATE.into()
-                    } else if ran {
-                        feature_creation_error(result)
-                    } else {
-                        "the list that makes the feature did not run".to_owned()
-                    });
+        if s.features.is_empty() {
+            host.log_video_memory("right before the DLSS neural rendering feature is made");
+        }
+        let pass_index = s.features.len() as u32;
+        let finalize_fallback = |s: &mut State| {
+            s.features_target = Some(s.features.len() as u32);
+            // Reclaim unused ping-pong texture immediately if stacking fell back to 1x.
+            if s.features.len() <= 1
+                && let Some(unused_ping) = s.textures.as_mut().and_then(|t| t.ping.take())
+            {
+                s.retire(Box::new(unused_ping));
+            }
+            s.gap = true;
+        };
+        let mut inner = match runtime::Feature::prepare(s.session.as_ref().unwrap(), |map| {
+            configure_creation(map, work, &tuning)
+        }) {
+            Ok(feature) => feature,
+            Err(why) => {
+                if s.features.is_empty() {
+                    return give_up(why.into());
                 }
                 tracing::warn!(
                     pass = pass_index + 1,
                     requested = applied_passes,
-                    active = created.len(),
-                    result = format_args!("{result:#x}"),
-                    "DLSS neural rendering: stacked pass creation failed; continuing with fewer passes"
+                    active = s.features.len(),
+                    reason = why,
+                    "DLSS neural rendering: stacked pass could not be prepared; continuing with fewer passes"
                 );
-                break;
+                finalize_fallback(s);
+                return;
             }
-            FEATURES.fetch_add(1, Relaxed);
-            created.push(feature);
+        };
+        let mut result = 0;
+        let ran = s.run(host, |list| result = inner.create(list));
+        // (Dropped behind the list that may name it: the map and, if one
+        // was made, the feature.)
+        let feature = Feature {
+            inner: Arc::new(inner),
+            made_at: s.sent,
+            fresh: true,
+        };
+        if !ran || !succeeded(result) || !feature.inner.created() {
+            s.retire(Box::new(feature));
+            if s.features.is_empty() {
+                return give_up(if result == runtime::OUT_OF_DATE {
+                    runtime::UPDATE.into()
+                } else if ran {
+                    feature_creation_error(result)
+                } else {
+                    "the list that makes the feature did not run".to_owned()
+                });
+            }
+            tracing::warn!(
+                pass = pass_index + 1,
+                requested = applied_passes,
+                active = s.features.len(),
+                result = format_args!("{result:#x}"),
+                "DLSS neural rendering: stacked pass creation failed; continuing with fewer passes"
+            );
+            finalize_fallback(s);
+            return;
         }
-        // Reclaim unused ping-pong texture immediately if stacking fell back to 1x.
-        if created.len() <= 1
-            && let Some(unused_ping) = s.textures.as_mut().and_then(|t| t.ping.take())
-        {
-            s.retire(Box::new(unused_ping));
+        FEATURES.fetch_add(1, Relaxed);
+        s.features.push(feature);
+        if s.features.len() == target_passes as usize {
+            host.log_video_memory("right after the DLSS neural rendering feature is made");
+            tracing::info!(
+                picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
+                model = format_args!("{}x{}", work[0], work[1]),
+                passes = s.features.len(),
+                requested_passes = applied_passes,
+                hdr10 = kind.hdr,
+                ?tuning,
+                "DLSS neural rendering: feature made (experimental; evaluated from the next frame with depth and motion \
+                 vectors on)"
+            );
         }
-        host.log_video_memory("right after the DLSS neural rendering feature is made");
-        tracing::info!(
-            picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
-            model = format_args!("{}x{}", work[0], work[1]),
-            passes = created.len(),
-            requested_passes = applied_passes,
-            hdr10 = kind.hdr,
-            ?tuning,
-            "DLSS neural rendering: feature made (experimental; evaluated from the next frame with depth and motion \
-             vectors on)"
-        );
-        s.features = created;
-        s.feature_cfg_for = Some(applied_cfg);
         s.gap = true;
         return;
     }
@@ -2234,6 +2304,35 @@ mod tests {
         assert_eq!(detail(), 0.0);
         ask_detail(None);
         assert_eq!(detail(), 1.0);
+        assert_eq!(local_tone(), 0.0);
+        ask_local_tone(Some(0.72));
+        assert_eq!(local_tone(), 0.75);
+        ask_local_tone(Some(1.5));
+        assert_eq!(local_tone(), 1.0);
+        ask_local_tone(Some(-0.5));
+        assert_eq!(local_tone(), 0.0);
+        ask_local_tone(Some(f64::NAN));
+        assert_eq!(local_tone(), 0.0);
+        ask_local_tone(None);
+        assert_eq!(local_tone(), 0.0);
+        assert_eq!(skin_detail(), -1.0);
+        ask_skin_detail(Some(0.48));
+        assert_eq!(skin_detail(), 0.5);
+        ask_skin_detail(Some(1.5));
+        assert_eq!(skin_detail(), 1.0);
+        ask_skin_detail(Some(0.0));
+        assert_eq!(skin_detail(), 0.0);
+        ask_skin_detail(Some(-0.2));
+        assert_eq!(skin_detail(), -1.0);
+        ask_skin_detail(Some(f64::NAN));
+        assert_eq!(skin_detail(), -1.0);
+        ask_skin_detail(None);
+        assert_eq!(skin_detail(), -1.0);
+        assert!(auto_mask());
+        ask_auto_mask(Some(false));
+        assert!(!auto_mask());
+        ask_auto_mask(None);
+        assert!(auto_mask());
         let t = Instant::now();
         let mut cfg = Debounced::new((PRESET_AUTO, 1.0_f32.to_bits()));
         let target = (PRESET_B, 0.5_f32.to_bits());
