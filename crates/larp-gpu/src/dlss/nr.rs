@@ -1666,11 +1666,25 @@ mod tests {
 
     #[test]
     fn disabled_by_default_and_reset_does_not_request_guides() {
+        let card16 = crate::cardmem::Figures {
+            budget: 16 << 30,
+            system: 16 << 30,
+            used: 0,
+        };
+        let base_cap = card16.budget / 10 * 8;
         assert!(!asked());
+        assert!(!reserve_active());
+        assert_eq!(crate::cardmem::compaction_threshold(card16), base_cap);
         assert_eq!(scale(), 1.0);
         assert_eq!(epoch(), 0);
         ask(Some(true));
         assert!(asked());
+        assert!(reserve_active());
+        assert_eq!(
+            crate::cardmem::compaction_threshold(card16),
+            base_cap - (768 << 20),
+            "active NR request must lower live cardmem compaction_threshold on 16 GiB budgets"
+        );
         assert_eq!(epoch(), 0, "no probe has passed");
         EPOCH.store(PENDING + 1, Relaxed);
         ACTIVE_SCALE.store(0.75_f32.to_bits(), Relaxed);
@@ -1680,6 +1694,8 @@ mod tests {
         assert_eq!(ACTIVE_SCALE.load(Relaxed), 0);
         ask(None);
         assert!(!asked());
+        assert!(!reserve_active());
+        assert_eq!(crate::cardmem::compaction_threshold(card16), base_cap);
         assert_eq!(epoch(), 0);
     }
 }

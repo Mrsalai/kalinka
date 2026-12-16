@@ -699,7 +699,8 @@ fn feature_reserve_bytes(rr: bool, nr: bool, fg_generated_each: u32, frame_warp:
 /// frame-generation features (including pre-first-present requests so world
 /// load does not fill VRAM before Streamline/NGX creates its features).
 fn active_feature_reserve() -> u64 {
-    let fg_each = crate::dlssfg::active_or_wanted_generated_each().max(u32::from(crate::xefg::on()));
+    let fg_each =
+        crate::dlssfg::active_or_wanted_generated_each().max(crate::xefg::asked_generated_each());
     feature_reserve_bytes(
         crate::rr::ready(),
         crate::dlss::nr::reserve_active(),
