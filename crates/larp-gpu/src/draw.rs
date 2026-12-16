@@ -4859,6 +4859,7 @@ impl State {
     /// [`Self::set_table`] with the fill noted taken already
     /// (`crate::tablefill::noted`, on the thread that filled it: a list
     /// written down is translated on another, `crate::list::thin`).
+    #[cfg(test)]
     pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
         self.set_table_noted_sized(compute, slot, handle, noted, 0);
     }
