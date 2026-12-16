@@ -41,6 +41,19 @@
 //!   all of the process's processors unless a bound thread created it. A host
 //!   whose cores are all alike to the process binds nothing.
 //! - `primary`: like `fast`, with one allowed hardware thread per selected core.
+//! - `split`: as `fast`, but the layer's list translators are bound apart
+//!   from the title's threads, to the host's cores of the same kind under
+//!   the other third-level caches ([`other_cache_mask`]), with or without
+//!   `LARP_THIN_CORES`. They work through the lists the title has written
+//!   down while it goes on, and the title waits for them only when it
+//!   submits, so there they take no processors from its threads. The
+//!   layer's other frame threads stay with the title's, as with `fast`;
+//!   among them the shadow refresh workers, whose caller works beside them
+//!   and waits for the last of its batch. A host with no such cache (one
+//!   third-level cache over the cores of the title's kind, or the title's
+//!   processors under all of them) is placed as with `fast`. A hybrid processor, performance and efficiency cores
+//!   under one third-level cache, is such a host; whether the translators
+//!   belong on its efficiency cores is open, and needs a measurement on one.
 //! - `title`: the process is not bound, and a mask of console processors is
 //!   translated: each console processor is one host core, taken in the
 //!   host's order, and the thread may run on every hardware thread of the
@@ -220,12 +233,26 @@ fn fastest_mask(cores: &[(u8, u64)]) -> Option<u64> {
     Some(cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1))
 }
 
+/// The processors of the fastest class under the third-level caches that
+/// none of `title`'s processors are under ([`largest_cache_mask`]'s): where
+/// [`Mode::Split`] binds the layer's list translators. 0 where the title's
+/// processors are under every such cache.
+fn other_cache_mask(caches: &[(u64, u64)], fast: u64, title: u64) -> u64 {
+    caches
+        .iter()
+        .map(|(_, mask)| *mask & fast)
+        .filter(|mask| *mask & title == 0)
+        .fold(0, |all, mask| all | mask)
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
 /// the fastest class, those under the largest third-level cache where cache
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches
-/// span multiple CCDs; otherwise all of that class. `None` where the host
-/// does not describe its cores or has several processor groups.
-fn better(cores: &[(u8, u64)]) -> Option<(u64, u64)> {
+/// span multiple CCDs; otherwise all of that class. Beside them, all of that
+/// class, and those of it under the other third-level caches
+/// ([`other_cache_mask`]). `None` where the host does not describe its cores
+/// or has several processor groups.
+fn better(cores: &[(u8, u64)]) -> Option<(u64, u64, u64)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
@@ -241,7 +268,7 @@ fn better(cores: &[(u8, u64)]) -> Option<(u64, u64)> {
     let under = largest_cache_mask(&caches, fast);
     let preferred = if under & fast != 0 { under & fast } else { fast };
     // A second equal-class cache domain is not an efficiency core.
-    Some((preferred, fast))
+    Some((preferred, fast, other_cache_mask(&caches, fast, preferred)))
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -249,6 +276,7 @@ fn better(cores: &[(u8, u64)]) -> Option<(u64, u64)> {
 enum Mode {
     Fast,
     Primary,
+    Split,
     Title,
     Free,
 }
@@ -259,11 +287,12 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| {
         let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
             Ok("primary") => Mode::Primary,
+            Ok("split") => Mode::Split,
             Ok("title") => Mode::Title,
             Ok("free") => Mode::Free,
             Ok("fast") | Err(_) => Mode::Fast,
             Ok(other) => {
-                tracing::warn!("thread placement: unknown LARP_CORES={other}, using fast (fast, primary, title or free)");
+                tracing::warn!("thread placement: unknown LARP_CORES={other}, using fast (fast, primary, split, title or free)");
                 Mode::Fast
             }
         };
@@ -274,13 +303,17 @@ fn mode() -> Mode {
     })
 }
 
-/// Reads the mode and, in fast or primary mode, which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
+/// Reads the mode and, in fast, primary or split mode, which processors
+/// threads are bound to, and has the layer's frame threads (and in split mode
+/// its list translators) bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
     if let Some(mask) = bound_to() {
         larp_gpu::set_frame_threads(mask.count_ones() as usize);
         larp_gpu::on_frame_thread(frame_thread);
+        if helpers_to().is_some() {
+            larp_gpu::on_helper_thread(helper_thread);
+        }
         if background_ecores_mask().is_some() {
             larp_gpu::on_background_thread(bind_background_ecores);
         }
@@ -365,6 +398,19 @@ fn bound_to() -> Option<usize> {
     placement().bound
 }
 
+/// The processors [`Mode::Split`] binds the layer's list translators to; 0
+/// where they are not bound apart ([`chosen`]).
+static HELPER_MASK: AtomicU64 = AtomicU64::new(0);
+
+/// The processors the layer's list translators are bound to in
+/// [`Mode::Split`] (the module's text), where the host has them; otherwise
+/// none, and the translators are placed as in [`Mode::Fast`].
+fn helpers_to() -> Option<usize> {
+    bound_to()?;
+    let helpers = HELPER_MASK.load(Relaxed);
+    (helpers != 0).then_some(helpers as usize)
+}
+
 pub(crate) fn physical_fast_cores() -> usize {
     physical_or_estimate(placement().physical, effective_frame_threads())
 }
@@ -389,7 +435,7 @@ fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mo
     });
     let restrict = |mask: u64| (mask != 0 && mask != allowed).then_some(mask as usize);
     let bound = match mode {
-        Mode::Fast => restrict(frame),
+        Mode::Fast | Mode::Split => restrict(frame),
         Mode::Primary => restrict(primary).or_else(|| restrict(frame)),
         Mode::Title | Mode::Free => None,
     };
@@ -412,7 +458,7 @@ fn chosen() -> Placement {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return Placement::default();
     }
-    let Some((better, fast)) = better(&cores) else {
+    let Some((better, fast, other)) = better(&cores) else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return Placement::default();
     };
@@ -431,6 +477,24 @@ fn chosen() -> Placement {
     };
     BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
     larp_gpu::list::set_stream_topology(physical, background_ecores_count());
+    if mode() == Mode::Split {
+        let helpers = other & allowed as u64 & !(wanted as u64);
+        if helpers != 0 {
+            HELPER_MASK.store(helpers, Relaxed);
+            tracing::info!(
+                title = listed(wanted as u64),
+                helpers = listed(helpers),
+                free = listed(allowed as u64),
+                background = ?background_ecores_mask().map(|m| listed(m as u64)),
+                "thread placement: selected title and helper processors (LARP_CORES=split)"
+            );
+            return selected;
+        }
+        tracing::info!(
+            "thread placement: LARP_CORES=split, but no other third-level cache is over cores of the title's kind; \
+             placed as with fast"
+        );
+    }
     tracing::info!(
         bound = listed(wanted as u64),
         free = listed(allowed as u64),
@@ -445,18 +509,25 @@ fn chosen() -> Placement {
 enum Side {
     Title,
     Layer,
+    /// A list translator bound apart from the title's threads ([`Mode::Split`]).
+    Helper,
 }
 
-/// Threads bound so far: the title's, the layer's frame threads; and binds
-/// the host refused.
-static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Threads bound so far: the title's, the layer's frame threads, its list
+/// translators apart from them; and binds the host refused.
+static BOUND_THREADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+/// Binds `thread` to [`bound_to`]'s processors, or a list translator to
+/// [`helpers_to`]'s, if any.
 fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
+    let mask = match side {
+        Side::Title | Side::Layer => bound_to(),
+        Side::Helper => helpers_to(),
+    };
+    let Some(mask) = mask else { return };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
-        if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+        if BOUND_THREADS[3].fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
                 error = %std::io::Error::last_os_error(),
                 "thread placement: the host refused to bind a thread; it runs on all of the process's processors"
@@ -688,11 +759,16 @@ fn frame_thread() {
     bind(current_thread(), Side::Layer);
 }
 
+/// Binds a list translator apart from the title's threads (`larp_gpu::on_helper_thread`).
+fn helper_thread() {
+    bind(current_thread(), Side::Helper);
+}
+
 /// The report's line, when threads were bound since the last one.
 #[cfg(feature = "diagnostics")]
 fn report() {
-    static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
-    let now: [u64; 3] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
+    static SAID: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+    let now: [u64; 4] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if *said == now {
         return;
@@ -700,10 +776,11 @@ fn report() {
     *said = now;
     tracing::debug!(
         "thread placement: bound to the better cores so far: {} title threads, {} of the layer's frame threads; \
-         {} binds refused",
+         apart from them: {} list translators; {} binds refused",
         now[0],
         now[1],
-        now[2]
+        now[2],
+        now[3]
     );
 }
 
@@ -747,7 +824,7 @@ pub extern "system" fn CreateThread(
     thread
 }
 
-/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
+/// A title image's mask for a thread: in [`Mode::Fast`] and [`Mode::Split`] not passed on (the
 /// module's text; the answer is the mask the thread is taken to have, the
 /// better cores); in the other modes the host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
@@ -1071,7 +1148,68 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{AudioCores, CONSOLE_PROCESSORS, Mode, fastest_mask, largest_cache_mask, select_cores};
+    use super::{AudioCores, CONSOLE_PROCESSORS, Mode, fastest_mask, largest_cache_mask, other_cache_mask, select_cores};
+
+    #[test]
+    fn split_puts_helpers_under_the_other_of_two_equal_l3_domains() {
+        // Two CCDs of eight cores: 0-7 and 8-15, their second hardware
+        // threads 16-23 and 24-31.
+        let first = 0x00ff_00ff;
+        let second = 0xff00_ff00;
+        let caches = [(32, second), (32, first)];
+        let title = largest_cache_mask(&caches, first | second);
+        assert_eq!(title, first);
+        assert_eq!(other_cache_mask(&caches, first | second, title), second);
+    }
+
+    #[test]
+    fn split_puts_helpers_under_every_other_l3_domain() {
+        let domains = [0x0000_00ff, 0x0000_ff00, 0x00ff_0000, 0xff00_0000];
+        let caches = domains.map(|mask| (32, mask | mask << 32));
+        let all = u64::MAX;
+        let title = largest_cache_mask(&caches, all);
+        assert_eq!(title, 0x0000_00ff_0000_00ff);
+        assert_eq!(other_cache_mask(&caches, all, title), all & !title);
+    }
+
+    #[test]
+    fn split_puts_helpers_under_the_smaller_of_unequal_l3_domains() {
+        let larger_cache = 0x00ff_00ff;
+        let smaller_cache = 0xff00_ff00;
+        let caches = [(32, smaller_cache), (96, larger_cache)];
+        let title = largest_cache_mask(&caches, larger_cache | smaller_cache);
+        assert_eq!(title, larger_cache);
+        assert_eq!(other_cache_mask(&caches, larger_cache | smaller_cache, title), smaller_cache);
+    }
+
+    #[test]
+    fn split_has_no_helpers_under_one_l3_domain() {
+        let all = 0xffff;
+        let title = largest_cache_mask(&[(32, all)], all);
+        assert_eq!(other_cache_mask(&[(32, all)], all, title), 0);
+    }
+
+    #[test]
+    fn split_has_no_helpers_where_the_title_keeps_the_union() {
+        // Two CCDs of six cores: each fewer processors than the console's.
+        let first = 0x0003_f03f;
+        let second = 0x00fc_0fc0;
+        let caches = [(32, first), (32, second)];
+        let title = largest_cache_mask(&caches, first | second);
+        assert_eq!(title, first | second);
+        assert_eq!(other_cache_mask(&caches, first | second, title), 0);
+    }
+
+    #[test]
+    fn split_has_no_helpers_on_a_hybrid_host_with_one_l3() {
+        // Eight performance cores with two hardware threads each (0-15),
+        // sixteen efficiency cores (16-31), one third-level cache over all.
+        let performance = 0xffff;
+        let caches = [(36, 0xffff_ffff)];
+        let title = largest_cache_mask(&caches, performance);
+        assert_eq!(title, performance);
+        assert_eq!(other_cache_mask(&caches, performance, title), 0);
+    }
 
     pub(crate) fn frame_counts(physical: usize, smt: bool, efficiency: usize) -> (usize, usize) {
         let width = if smt { 2 } else { 1 };

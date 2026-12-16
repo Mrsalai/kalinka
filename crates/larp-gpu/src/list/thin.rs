@@ -1667,13 +1667,16 @@ fn start() {
     let n = threads();
     let prio_mode = priority_mode();
     let fast_cores = fast_cores_enabled();
+    let apart = crate::host::helpers_apart();
     let by_size = largest_first();
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
             let slot = i.min(MOST_THREADS - 1);
             SHARD.set(slot);
-            if fast_cores {
+            if apart {
+                crate::host::helper_thread();
+            } else if fast_cores {
                 crate::host::frame_thread();
             }
             if prio_mode.disable_throttling() {
@@ -1740,7 +1743,7 @@ fn start() {
         largest_first = by_size,
         priority = prio_mode.label(),
         disable_throttling = prio_mode.disable_throttling(),
-        cores = if fast_cores { "fast" } else { "all" },
+        cores = if apart { "apart" } else if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
 }
