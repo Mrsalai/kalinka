@@ -409,11 +409,12 @@ struct BudgetWindow {
     over_target: u64,
     at_budget: u64,
     tightest: Option<Figures>,
+    tightest_pools: [u64; 2],
     refused: u64,
 }
 
 impl BudgetWindow {
-    const EMPTY: Self = Self { samples: 0, over_target: 0, at_budget: 0, tightest: None, refused: 0 };
+    const EMPTY: Self = Self { samples: 0, over_target: 0, at_budget: 0, tightest: None, tightest_pools: [0; 2], refused: 0 };
 
     fn room(f: Figures) -> i128 {
         i128::from(f.budget) - i128::from(f.used)
@@ -425,6 +426,16 @@ impl BudgetWindow {
     }
 
     fn observe(&mut self, frame: u64, card: Option<Figures>, refused: u64) -> Option<(Figures, Self)> {
+        self.observe_with_pools(frame, card, refused, crate::hostmem::alias_and_texture_bytes)
+    }
+
+    fn observe_with_pools(
+        &mut self,
+        frame: u64,
+        card: Option<Figures>,
+        refused: u64,
+        pools: impl FnOnce() -> [u64; 2],
+    ) -> Option<(Figures, Self)> {
         // Count all pool refusals, including ones the elastic budget can absorb.
         // Keep the interval if DXGI has no usable budget on the summary frame.
         self.refused = self.refused.saturating_add(refused);
@@ -436,6 +447,7 @@ impl BudgetWindow {
         // counters from the same observation, comparing before MiB rounding.
         if self.tightest.is_none_or(|old| Self::room(f) < Self::room(old)) {
             self.tightest = Some(f);
+            self.tightest_pools = pools();
         }
         frame.is_multiple_of(SUMMARY_FRAMES).then(|| (f, std::mem::replace(self, Self::EMPTY)))
     }
@@ -587,6 +599,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         tightest_card_mb = interval.tightest.map(|x| mb(x.used)),
         tightest_budget_mb = interval.tightest.map(|x| mb(x.budget)),
         tightest_dxgi_budget_mb = interval.tightest.map(|x| mb(x.system)),
+        tightest_alias_mb = mb(interval.tightest_pools[0]),
+        tightest_textures_mb = mb(interval.tightest_pools[1]),
         window_refused = interval.refused,
         heaps_mb = mb(heaps),
         taken_mb = mb(taken),
@@ -899,6 +913,22 @@ mod tests {
         assert_eq!(window, BudgetWindow::EMPTY);
         let (_, next) = window.observe(2 * SUMMARY_FRAMES, Some(f), 0).unwrap();
         assert_eq!((next.samples, next.min_headroom_mb(), next.refused), (1, Some(16), 0));
+    }
+
+    #[test]
+    fn memory_summary_pairs_pool_bytes_with_the_low_point_only() {
+        let mut window = BudgetWindow::EMPTY;
+        let f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 7 * GIB };
+        let hot = Figures { used: 9 * GIB, ..f };
+        let skip = || panic!("no pool query without a new low");
+        assert!(window.observe_with_pools(1, None, 0, skip).is_none());
+        assert!(window.observe_with_pools(2, Some(f), 0, || [1, 2]).is_none());
+        assert!(window.observe_with_pools(3, Some(hot), 0, || [3, 4]).is_none());
+        assert!(window.observe_with_pools(4, Some(hot), 0, skip).is_none());
+        let (_, report) = window.observe_with_pools(SUMMARY_FRAMES, Some(f), 0, skip).unwrap();
+        assert_eq!(report.tightest, Some(hot));
+        assert_eq!(report.tightest_pools, [3, 4]);
+        assert_eq!(window, BudgetWindow::EMPTY);
     }
 
     #[test]
