@@ -19129,6 +19129,17 @@ mod lazy_touch_and_submit_tests {
         prepare_copies(&[], false, &mut copies);
         assert!(copies.owner_storage.is_empty());
         assert_eq!(copies.owner_storage.capacity(), capacity);
+
+        // A late submission snapshots the line even without new lists.
+        // The previous submission's ranges must not survive that snapshot.
+        copies.written.push((17, 29));
+        copies.by_copy.push((3, 17, 29));
+        prepare_copies(&[], true, &mut copies);
+        assert!(copies.written.is_empty());
+        assert!(copies.by_copy.is_empty());
+        assert!(copies.owner_storage.is_empty());
+        assert_eq!(copies.owner_storage.capacity(), capacity);
+
         copies.owner_storage.reserve(KEEP_BYTES / std::mem::size_of::<usize>() + 1);
         prepare_copies(&[], false, &mut copies);
         assert_eq!(copies.owner_storage.capacity(), 0);
