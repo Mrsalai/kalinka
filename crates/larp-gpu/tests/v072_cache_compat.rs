@@ -95,14 +95,13 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn translation_inputs() {
-    // #1246 adds coordinate lowering and a host-specific rule bit to the
-    // translator. build() includes those sources globally, so even unchanged
-    // programs incur a one-time translation cache miss on this revision.
-    // The disk format and pipeline snapshots below remain at v0.7.2.
-    pin(
-        "translator",
-        larp_shader::sources().iter().copied().chain([SHADER]),
-        "57a5c7bf9d8ae4c7a16d74f5a711a821f6974622adb979d5e229bf06125b277b",
+    // Pin the actual length-framed BLAKE3 stream from v0.7.3 before
+    // appending host settings. The old raw-text digest also changed on
+    // comment edits even when the runtime key stayed identical.
+    assert_eq!(
+        larp_gpu::shader_cache::source_prefix().finalize().to_hex().as_str(),
+        "3ae5f2567d1d343cc4541f15d5c0f620314187267085ece4a2317fc83fd5dbdf",
+        "translator inputs changed since v0.7.3",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
