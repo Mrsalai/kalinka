@@ -17,6 +17,7 @@ import {
   refreshBindings,
 } from './pages/keybinds'
 import { appendLogs, refreshLogs, setAutoScroll, showProcessResult } from './pages/logs'
+import { refreshAchievements, updateAchievementsList } from './pages/achievements'
 import { changeMods, refreshMods, setMod } from './pages/mods'
 import {
   ingestLogMetrics,
@@ -260,6 +261,9 @@ function wireEvents(): void {
       const canvas = el('canvas')
       if (canvas) canvas.scrollTop = 0
       drawSettingsTabContent()
+    } else if (target.id === 'achievements-search') {
+      state.achievementsSearch = target.value
+      updateAchievementsList()
     } else if (target.dataset.slider) {
       const key = target.dataset.slider
       const idx = Number.parseInt(target.value, 10)
@@ -458,6 +462,7 @@ function handleProcessStatus(payload: DiagnosticStatus): void {
     if (!hasSummary) showProcessResult(state.process)
     if (state.process.kind === 'play') {
       if (state.tab === 'Saves') void refreshSaveSources()
+      void refreshAchievements()
       void refreshSettings()
       void refreshBindings()
     }
@@ -518,6 +523,7 @@ async function main(): Promise<void> {
   void refreshReady()
   void refreshSettings()
   void refreshBindings()
+  void refreshAchievements()
   if (state.config.paths.larpExe) {
     void refreshRuntimes(false)
   }

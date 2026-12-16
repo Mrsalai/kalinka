@@ -1279,6 +1279,8 @@ pub struct Hooks {
     /// The aim and speed vignette's two blocks (`apps/larp` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     pub population: Option<Population>,
+    /// Local achievement registration, persistence and XSAPI fulfillment (`apps/larp` `achievements.rs`).
+    pub achievements: Option<Achievements>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2174,6 +2176,53 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    achievements: Some(Achievements {
+        // Static 55-entry array of 40-byte `rlAchievementInfo` records.
+        table_rva: 0x713_4028,
+        table_count: 55,
+        // sub rsp, 28h; lea rcx, [rip+disp32] (byte_147134028).
+        init_table: Function {
+            rva: 0x596_0AC0,
+            entry: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x0D, 0x5D, 0x35, 0x7D, 0x01],
+            rip_relative: &[7],
+        },
+        // push r15; push r14; push r13.
+        queue_update: Function {
+            rva: 0x220_C530,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            rip_relative: &[],
+        },
+        // sub rsp, 48h; mov r10, rcx.
+        xbl_update_async: Function {
+            rva: 0x55E_BDE0,
+            entry: &[0x48, 0x83, 0xEC, 0x48, 0x4C, 0x8B, 0xD1],
+            rip_relative: &[],
+        },
+        // mov [rsp+18h], rbx; mov [rsp+10h], rdx.
+        xbl_get_async: Function {
+            rva: 0x55E_BBF0,
+            entry: &[0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10],
+            rip_relative: &[],
+        },
+        // sub rsp, 38h; mov qword ptr [rsp+20h], 0.
+        xbl_get_result: Function {
+            rva: 0x55E_BDB0,
+            entry: &[0x48, 0x83, 0xEC, 0x38, 0x48, 0xC7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00],
+            rip_relative: &[],
+        },
+        // mov [rsp+8], rbx; mov [rsp+10h], rsi.
+        xbl_result_get: Function {
+            rva: 0x55E_BAE0,
+            entry: &[0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10],
+            rip_relative: &[],
+        },
+        // sub rsp, 2D8h.
+        xbl_result_close: Function {
+            rva: 0x55E_BE40,
+            entry: &[0x48, 0x81, 0xEC, 0xD8, 0x02, 0x00, 0x00],
+            rip_relative: &[],
+        },
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2314,6 +2363,30 @@ pub struct Population {
     pub vehicle_density: Function,
     /// `CVehiclePopulation` parked/ambient vehicle density multiplier (leaf returning `f32` in `xmm0`).
     pub vehicle_parked_density: Function,
+}
+
+/// Achievement manager and statically-linked XSAPI achievement entry points
+/// (`apps/larp/src/achievements.rs`, `larp_hle::achievements`).
+#[derive(Debug, Clone, Copy)]
+pub struct Achievements {
+    /// Static array of `table_count` 40-byte `rlAchievementInfo` entries in `.data`.
+    pub table_rva: usize,
+    pub table_count: usize,
+    /// Initializes all `table_count` entries of the achievement table at startup.
+    pub init_table: Function,
+    /// `CPlayerAchievementMgr::QueueUpdate(index, entry_ptr, delay_ms)` called on every
+    /// progress update or unlock regardless of online service state.
+    pub queue_update: Function,
+    /// `XblAchievementsUpdateAchievementForTitleIdAsync`.
+    pub xbl_update_async: Function,
+    /// `XblAchievementsGetAchievementsForTitleIdAsync`.
+    pub xbl_get_async: Function,
+    /// `XblAchievementsGetAchievementsForTitleIdResult`.
+    pub xbl_get_result: Function,
+    /// `XblAchievementsResultGetAchievements`.
+    pub xbl_result_get: Function,
+    /// `XblAchievementsResultCloseHandle`.
+    pub xbl_result_close: Function,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -2460,5 +2533,14 @@ mod tests {
         assert_eq!(r.watermark, r.capacity + 0x12);
         assert_eq!(r.head_a, r.capacity + 0x14);
         assert_eq!(r.head_b, r.capacity + 0x16);
+    }
+
+    #[test]
+    fn achievements_init_table_points_to_the_55_entry_table() {
+        let a = retail().achievements.expect("1.0.2.1 achievements entry");
+        assert_eq!(a.table_count, 55);
+        assert_eq!(a.init_table.entry[4..7], [0x48, 0x8D, 0x0D], "lea rcx, [rip+disp32]");
+        let disp = i32::from_le_bytes(a.init_table.entry[7..11].try_into().unwrap()) as isize;
+        assert_eq!((a.init_table.rva + 11).wrapping_add_signed(disp), a.table_rva);
     }
 }

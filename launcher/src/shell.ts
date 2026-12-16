@@ -7,6 +7,7 @@ import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, showPrevious
 import { icons, pathsReady } from './controls'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
 import { setLanguage, t } from './i18n'
+import { achievementsPage, refreshAchievements, runAchievementAction } from './pages/achievements'
 import { updateCrashCard } from './pages/crash-card'
 import { refreshBindings } from './pages/keybinds'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
@@ -68,6 +69,7 @@ const pages: Record<Tab, { label: string; icon: string; page: Page }> = {
   Play: { label: 'Play', icon: icons.play, page: playPage },
   Settings: { label: 'Settings', icon: icons.settings, page: settingsPage },
   Saves: { label: 'Saves', icon: icons.folder, page: savesPage },
+  Achievements: { label: 'Achievements', icon: icons.trophy, page: achievementsPage },
   Mods: { label: 'Mods', icon: icons.mods, page: modsPage },
   System: { label: 'System', icon: icons.setup, page: systemPage },
   Logs: { label: 'Logs', icon: icons.console, page: logsPage },
@@ -92,6 +94,8 @@ function getTopbarSubtitle(): string {
       return t('Changes apply the next time you play.')
     case 'Saves':
       return t('VODKA backs up your saves before every import or update.')
+    case 'Achievements':
+      return t('Unlocked automatically while playing and viewable in game with F10.')
     case 'Logs':
       return ''
   }
@@ -143,6 +147,14 @@ function updateChrome(): void {
   }
 
   updateSystemBadge()
+
+  const achBadge = el('nav-badge-achievements')
+  if (achBadge) {
+    const ov = state.achievementsOverview
+    const show = !!ov && ov.total > 0
+    achBadge.hidden = !show
+    if (show) achBadge.textContent = `${ov.unlocked}/${ov.total}`
+  }
 
   const consoleDot = el('nav-dot-console')
   if (consoleDot) consoleDot.hidden = !state.process?.active
@@ -401,6 +413,7 @@ function normalizeTab(value: string): Tab {
     case 'Play':
     case 'Settings':
     case 'Saves':
+    case 'Achievements':
     case 'Mods':
     case 'System':
     case 'Logs': return value
@@ -423,6 +436,7 @@ function selectTab(destination: string, focus = false): void {
       if (!state.runtimeBusy) void refreshRuntimes()
     }
     if (state.tab === 'Saves') void refreshSaveSources()
+    if (state.tab === 'Achievements') void refreshAchievements()
     if (state.tab === 'Mods') void refreshMods()
   }
   if (focus) el('tab-' + next)?.focus()
@@ -440,6 +454,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'mods-clear':
     case 'mods-browse':
       await runModAction(name, triggerBtn)
+      break
+    case 'achievements-refresh':
+    case 'achievements-open':
+    case 'achievements-filter':
+    case 'achievements-reset':
+      await runAchievementAction(name, triggerBtn)
       break
     case 'dismiss-shader-result':
       state.shaderResult = undefined
@@ -691,6 +711,7 @@ function mountShell(): void {
                 ${item.icon}
                 <span class="nav-label">${tx(item.label)}</span>
                 <span class="nav-meta">
+                  ${id === 'Achievements' ? '<span class="nav-pill" id="nav-badge-achievements" aria-hidden="true" hidden>0/0</span>' : ''}
                   ${id === 'System' ? '<span class="nav-pill" id="nav-badge-system" aria-hidden="true" hidden>0</span>' : ''}
                   ${id === 'Logs' ? '<span class="dot live" id="nav-dot-console" hidden></span>' : ''}
                 </span>

@@ -1,6 +1,21 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Achievements": "成就",
+  "Unlocked automatically while playing and viewable in game with F10.": "遊玩時自動解鎖，在遊戲中按 F10 即可檢視。",
+  "{0} / {1} Unlocked": "已解鎖 {0} / {1}",
+  "Platinum": "白金",
+  "Unlocked": "已解鎖",
+  "In progress": "進行中",
+  "Locked": "未解鎖",
+  "Filter achievements": "篩選成就",
+  "Search achievements…": "搜尋成就…",
+  "Loading achievements…": "正在載入成就…",
+  "Choose your data folder first to view saved achievements.": "請先選擇資料資料夾以檢視已儲存的成就。",
+  "No achievements registered yet. Start the game once to register its achievements automatically, or press F10 → Achievements in game.": "尚未註冊任何成就。啟動一次遊戲即可自動註冊，或在遊戲中按 F10 → Achievements 檢視。",
+  "No achievements match the current filter.": "沒有符合目前篩選條件的成就。",
+  "Reset all local achievement progress for this game?": "要重設此遊戲的所有本機成就進度嗎？",
+  "Local achievements reset.": "本機成就已重設。",
   "Approx. VRAM fit": "預估顯示記憶體用量",
   "{0} / {1} GB usable": "{0} / {1} GB 可用",
   "Heavy VRAM": "顯示記憶體用量高",

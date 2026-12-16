@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod achievements;
 mod bindings;
 mod budget;
 mod config;
@@ -741,6 +742,9 @@ fn main() {
             save_import::commands::preview_save_import,
             save_import::commands::import_save_slots,
             save_import::commands::open_saves_folder,
+            achievements::get_achievements,
+            achievements::open_achievements_folder,
+            achievements::reset_achievements,
         ])
         .run(tauri::generate_context!())
         .expect("LARP Launcher failed to start");

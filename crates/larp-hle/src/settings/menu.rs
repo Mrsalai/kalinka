@@ -64,8 +64,9 @@ const PICTURE_PAGE: usize = 0;
 const HDR_FX_PAGE: usize = 1;
 const UNTESTED_PAGE: usize = 2;
 const CONTROLS_PAGE: usize = 3;
-const PAGE_COUNT: usize = 4;
-const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "HDR & FX", "Untested", "Controls"];
+const ACHIEVEMENTS_PAGE: usize = 4;
+const PAGE_COUNT: usize = 5;
+const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "HDR & FX", "Untested", "Controls", "Achievements"];
 
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
@@ -166,6 +167,10 @@ pub(super) struct Menu {
     /// The advisor's generation the `Limiter:` row was drawn at
     /// (`larp_gpu::overlay::advisor::generation`).
     limiter_seen: u64,
+    /// Achievement store generation last drawn on `ACHIEVEMENTS_PAGE`.
+    achievements_seen: u64,
+    /// Filter on `ACHIEVEMENTS_PAGE`: 0 = all, 1 = unlocked, 2 = locked.
+    achievements_filter: u8,
 }
 
 /// Split `[picture]` only in F10. New settings stay on Picture unless routed here.
@@ -235,6 +240,20 @@ pub fn input(held: u32, anything: bool) -> bool {
 /// Returns true if the title is to get no input from this poll.
 pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     input_with_pad_ids(held, anything, raw_vks, [0; BACK_PADS]).0
+}
+
+/// Opens the F10 overlay directly on the Achievements tab (e.g. from `XGameUiShowAchievementsAsync`).
+pub fn open_achievements() {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return;
+    };
+    s.menu.open = true;
+    s.menu.page = ACHIEVEMENTS_PAGE;
+    s.menu.edit = None;
+    s.menu.rebind = None;
+    s.menu.swallow = None;
+    show(s);
 }
 
 /// Return full capture and the individual closing presses still hidden
@@ -379,7 +398,11 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
-    } else if fov::mouse(s) || s.menu.limiter_seen != advisor::generation() {
+    } else if fov::mouse(s)
+        || s.menu.limiter_seen != advisor::generation()
+        || (s.menu.page == ACHIEVEMENTS_PAGE
+            && s.menu.achievements_seen != crate::achievements::generation())
+    {
         // The `Limiter:` row follows the advisor's samples (twice a
         // second at most, only when its text changed).
         show(s);
@@ -629,10 +652,63 @@ fn act_on_controls(s: &mut State, act: u32) {
     }
 }
 
+fn filtered_achievements(filter: u8) -> (crate::achievements::Snapshot, Vec<usize>) {
+    let snap = crate::achievements::snapshot();
+    let indices = snap
+        .records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| match filter {
+            1 => r.unlocked,
+            2 => !r.unlocked,
+            _ => true,
+        })
+        .map(|(i, _)| i)
+        .collect();
+    (snap, indices)
+}
+
+fn act_on_achievements(s: &mut State, act: u32) {
+    let (_, list) = filtered_achievements(s.menu.achievements_filter);
+    let len = list.len();
+    let at = s.menu.cursor[ACHIEVEMENTS_PAGE].min(len.saturating_sub(1));
+    s.menu.note = None;
+
+    if act & UP != 0 && len > 0 {
+        s.menu.cursor[ACHIEVEMENTS_PAGE] = (at + len - 1) % len;
+    } else if act & DOWN != 0 && len > 0 {
+        s.menu.cursor[ACHIEVEMENTS_PAGE] = (at + 1) % len;
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = (s.menu.page + PAGE_COUNT - 1) % PAGE_COUNT;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = (s.menu.page + 1) % PAGE_COUNT;
+    } else if act & CONFIRM != 0 {
+        s.menu.achievements_filter = (s.menu.achievements_filter + 1) % 3;
+        s.menu.cursor[ACHIEVEMENTS_PAGE] = 0;
+        s.menu.top[ACHIEVEMENTS_PAGE] = 0;
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
+
+    let page = s.menu.page;
+    let at = s.menu.cursor[page];
+    let top = &mut s.menu.top[page];
+    if at < *top {
+        *top = at;
+    } else if at >= *top + VISIBLE {
+        *top = at + 1 - VISIBLE;
+    }
+}
+
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
     if page == CONTROLS_PAGE {
         act_on_controls(s, act);
+        return;
+    }
+    if page == ACHIEVEMENTS_PAGE {
+        act_on_achievements(s, act);
         return;
     }
     let list = on_page(s, page);
@@ -987,6 +1063,197 @@ fn show_controls(s: &State) {
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 
+fn clip_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
+    }
+    let mut out: String = text.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+fn show_achievements(s: &mut State) {
+    s.menu.achievements_seen = crate::achievements::generation();
+    let (snap, list) = filtered_achievements(s.menu.achievements_filter);
+    let len = list.len();
+    let at = s.menu.cursor[ACHIEVEMENTS_PAGE].min(len.saturating_sub(1));
+    if len == 0 {
+        s.menu.cursor[ACHIEVEMENTS_PAGE] = 0;
+        s.menu.top[ACHIEVEMENTS_PAGE] = 0;
+    } else {
+        s.menu.cursor[ACHIEVEMENTS_PAGE] = at;
+        if at < s.menu.top[ACHIEVEMENTS_PAGE] {
+            s.menu.top[ACHIEVEMENTS_PAGE] = at;
+        } else if at >= s.menu.top[ACHIEVEMENTS_PAGE] + VISIBLE {
+            s.menu.top[ACHIEVEMENTS_PAGE] = at + 1 - VISIBLE;
+        }
+    }
+    let top = s.menu.top[ACHIEVEMENTS_PAGE];
+
+    let pct = if snap.total > 0 {
+        (snap.unlocked * 100) / snap.total
+    } else {
+        0
+    };
+    let filter_name = match s.menu.achievements_filter {
+        1 => "Unlocked",
+        2 => "Locked",
+        _ => "All",
+    };
+    let mut summary = format!(
+        "Unlocked: {}/{} ({pct}%)   Filter: {filter_name}",
+        snap.unlocked, snap.total
+    );
+    if snap.total_gamerscore > 0 {
+        summary.push_str(&format!("   {}G/{}G", snap.earned_gamerscore, snap.total_gamerscore));
+    }
+
+    let mut rows = Vec::new();
+    rows.push(title_bar(ACHIEVEMENTS_PAGE));
+    rows.push(limiter_row());
+    let counter = if len > 0 {
+        format!("{}/{len}", at + 1)
+    } else {
+        "0/0".to_owned()
+    };
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(1, clip_text(&summary, (WHEN_AT + 4) as usize), Tone::Text),
+            span(WHEN_AT + 6, counter, Tone::Dim),
+        ],
+    ));
+    let bar_fill = if snap.total > 0 {
+        ((snap.unlocked as u64 * u64::from(u16::MAX)) / snap.total as u64) as u16
+    } else {
+        0
+    };
+    rows.push(row(
+        Band::Meter { parts: vec![(bar_fill, [0x4a, 0xde, 0x80])], mark: None, thick: 4 },
+        Vec::new(),
+    ));
+    rows.push(rule());
+
+    if len == 0 {
+        let empty_msg = if snap.total == 0 {
+            "No achievements registered yet. Play to discover and unlock achievements."
+        } else {
+            "No achievements match this filter. Press Enter/A to switch filter."
+        };
+        rows.push(row(Band::Plain, vec![span(LABEL_AT, empty_msg, Tone::Dim)]));
+        for _ in 1..VISIBLE {
+            rows.push(row(Band::Plain, Vec::new()));
+        }
+    } else {
+        for slot in 0..VISIBLE {
+            let Some(&rec_idx) = list.get(top + slot) else {
+                rows.push(row(Band::Plain, Vec::new()));
+                continue;
+            };
+            let rec = &snap.records[rec_idx];
+            let selected = top + slot == at;
+            let (badge, badge_tone) = if rec.unlocked {
+                if rec.is_platinum() {
+                    ("[PLAT]".to_owned(), Tone::Now)
+                } else {
+                    ("[DONE]".to_owned(), Tone::Now)
+                }
+            } else if rec.percent > 0 {
+                (format!("[{:3}%]", rec.percent), Tone::Value)
+            } else {
+                ("[LOCK]".to_owned(), Tone::Dim)
+            };
+            let title_tone = if selected {
+                Tone::Heading
+            } else if rec.unlocked {
+                Tone::Text
+            } else {
+                Tone::Dim
+            };
+            let progress_col = if rec.unlocked {
+                rec.gamerscore
+                    .map(|g| format!("{g}G"))
+                    .unwrap_or_else(|| "100%".to_owned())
+            } else if rec.max_progress > 1 {
+                format!("{}/{}", rec.progress, rec.max_progress)
+            } else {
+                format!("{}%", rec.percent)
+            };
+            let id_col = format!("#{}", rec.id);
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                vec![
+                    span(LABEL_AT, badge, badge_tone),
+                    span(10, clip_text(&rec.display_title(), 43), title_tone),
+                    span(55, clip_text(&progress_col, 10), if rec.unlocked { Tone::Now } else { Tone::Value }),
+                    span(67, clip_text(&id_col, 8), Tone::Dim),
+                ],
+            ));
+        }
+    }
+
+    rows.push(rule());
+    let selected_rec = list.get(at).map(|&idx| &snap.records[idx]);
+    let about_text = selected_rec.map_or_else(
+        || "Achievements are saved automatically under your VODKA data folder.".to_owned(),
+        |rec| rec.display_subtitle(),
+    );
+    let mut about = wrap(&about_text, (COLUMNS - 2) as usize);
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+
+    let (detail_line, detail_tone) = match selected_rec {
+        Some(rec) if rec.unlocked => {
+            let when = rec
+                .unlocked_at
+                .map(crate::achievements::store::format_utc_datetime)
+                .unwrap_or_else(|| "Unlocked".to_owned());
+            (
+                format!(
+                    "Unlocked: {when}   Progress: {}/{} (100%)",
+                    rec.progress, rec.max_progress
+                ),
+                Tone::Now,
+            )
+        }
+        Some(rec) => (
+            format!(
+                "Locked   Progress: {}/{} ({}%)   Xbox ID: {}   Hash: 0x{:08X}",
+                rec.progress, rec.max_progress, rec.percent, rec.id, rec.name_hash
+            ),
+            Tone::Later,
+        ),
+        None => (String::new(), Tone::Dim),
+    };
+    rows.push(row(Band::Plain, vec![span(1, clip_text(&detail_line, (COLUMNS - 2) as usize), detail_tone)]));
+    rows.push(row(
+        Band::Plain,
+        vec![span(
+            1,
+            clip_text(
+                &format!("Saved to: {}", crate::runtime::title().achievements_file().display()),
+                (COLUMNS - 2) as usize,
+            ),
+            Tone::Dim,
+        )],
+    ));
+    rows.push(rule());
+    rows.push(row(
+        Band::Plain,
+        vec![span(
+            1,
+            "Up/Down move  Left/Right tab  Enter/A filter  Esc close  F10 hide",
+            Tone::Dim,
+        )],
+    ));
+    overlay::show(Panel { columns: COLUMNS, rows });
+}
+
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &mut State) {
     let page = s.menu.page;
@@ -994,6 +1261,10 @@ fn show(s: &mut State) {
     let mut previous = s.menu.slider.take();
     if page == CONTROLS_PAGE {
         show_controls(s);
+        return;
+    }
+    if page == ACHIEVEMENTS_PAGE {
+        show_achievements(s);
         return;
     }
     let list = on_page(s, page);
@@ -1196,7 +1467,7 @@ mod tests {
 
     #[test]
     fn title_tabs_fit_with_room_between_spans_on_every_page() {
-        let names = ["Picture", "HDR & FX", "Untested", "Controls"];
+        let names = ["Picture", "HDR & FX", "Untested", "Controls", "Achievements"];
         for page in 0..names.len() {
             let title = title_bar(page);
             assert_eq!(title.spans.len(), names.len() + 1);
@@ -1224,19 +1495,21 @@ mod tests {
     fn page_keys_and_arrows_wrap_and_preserve_scroll_positions() {
         let mut s = menu_with_options();
         assert_eq!(s.menu.page, 0);
-        for page in 0..4 {
+        for page in 0..PAGE_COUNT {
             assert_eq!(s.menu.page, page);
             assert_eq!((s.menu.cursor[page], s.menu.top[page]), (0, 0));
             act_on(&mut s, UP);
-            assert!(s.menu.top[page] > 0);
+            if page != ACHIEVEMENTS_PAGE {
+                assert!(s.menu.top[page] > 0);
+            }
             act_on(&mut s, NEXT_PAGE);
         }
         assert_eq!(s.menu.page, 0);
         let positions = (s.menu.cursor, s.menu.top);
         for (action, order) in [
-            (PREV_PAGE, [3, 2, 1, 0]),
-            (RIGHT, [1, 2, 3, 0]),
-            (LEFT, [3, 2, 1, 0]),
+            (PREV_PAGE, [4, 3, 2, 1, 0]),
+            (RIGHT, [1, 2, 3, 4, 0]),
+            (LEFT, [4, 3, 2, 1, 0]),
         ] {
             for page in order {
                 act_on(&mut s, action);

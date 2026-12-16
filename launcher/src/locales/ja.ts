@@ -1,6 +1,21 @@
 // Full Japanese (ja) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Achievements": "実績",
+  "Unlocked automatically while playing and viewable in game with F10.": "プレイ中に自動で解除され、ゲーム内では F10 で確認できます。",
+  "{0} / {1} Unlocked": "{0} / {1} 解除済み",
+  "Platinum": "プラチナ",
+  "Unlocked": "解除済み",
+  "In progress": "進行中",
+  "Locked": "未解除",
+  "Filter achievements": "実績をフィルター",
+  "Search achievements…": "実績を検索…",
+  "Loading achievements…": "実績を読み込み中…",
+  "Choose your data folder first to view saved achievements.": "保存された実績を表示するには、まずデータフォルダーを選択してください。",
+  "No achievements registered yet. Start the game once to register its achievements automatically, or press F10 → Achievements in game.": "まだ実績が登録されていません。ゲームを一度起動して自動登録するか、ゲーム内で F10 → Achievements を開いてください。",
+  "No achievements match the current filter.": "現在のフィルターに一致する実績はありません。",
+  "Reset all local achievement progress for this game?": "このゲームのローカル実績の進行状況をすべてリセットしますか？",
+  "Local achievements reset.": "ローカル実績をリセットしました。",
   "Approx. VRAM fit": "VRAM 使用量の目安",
   "{0} / {1} GB usable": "{0} / {1} GB（使用可能）",
   "Heavy VRAM": "VRAM 負荷大",

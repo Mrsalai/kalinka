@@ -1,8 +1,10 @@
+import type { AchievementsOverview } from './api/achievements'
 import type { DiagnosticStatus } from './api/diagnostics'
 import type { CurrentSaves, SaveBackup } from './api/saves'
 import { type ModList } from './mods'
 import { ShaderStats } from './shaderStats'
 import {
+  type AchievementFilter,
   type Bindings,
   type BindingsPayload,
   type Bootstrap,
@@ -102,6 +104,13 @@ class LauncherState {
   mods: ModList | undefined
   modsBusy = false
   modsRequest = 0
+  achievementsOverview: AchievementsOverview | undefined
+  achievementsLoading = false
+  achievementsBusy = false
+  achievementsError: string | undefined
+  achievementsRequest = 0
+  achievementsFilter: AchievementFilter = 'all'
+  achievementsSearch = ''
   setupChecks: SetupCheck[] = []
   setupLoading = false
   setupRevision = 0

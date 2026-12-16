@@ -1,6 +1,21 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Achievements": "도전 과제",
+  "Unlocked automatically while playing and viewable in game with F10.": "플레이 중 자동으로 잠금 해제되며 게임 내에서 F10으로 볼 수 있습니다.",
+  "{0} / {1} Unlocked": "{0} / {1} 잠금 해제됨",
+  "Platinum": "플래티넘",
+  "Unlocked": "잠금 해제됨",
+  "In progress": "진행 중",
+  "Locked": "잠김",
+  "Filter achievements": "도전 과제 필터",
+  "Search achievements…": "도전 과제 검색…",
+  "Loading achievements…": "도전 과제 불러오는 중…",
+  "Choose your data folder first to view saved achievements.": "저장된 도전 과제를 보려면 먼저 데이터 폴더를 선택하세요.",
+  "No achievements registered yet. Start the game once to register its achievements automatically, or press F10 → Achievements in game.": "아직 등록된 도전 과제가 없습니다. 게임을 한 번 실행해 자동으로 등록하거나 게임 내에서 F10 → Achievements를 누르세요.",
+  "No achievements match the current filter.": "현재 필터와 일치하는 도전 과제가 없습니다.",
+  "Reset all local achievement progress for this game?": "이 게임의 모든 로컬 도전 과제 진행 상황을 초기화할까요?",
+  "Local achievements reset.": "로컬 도전 과제가 초기화되었습니다.",
   "Approx. VRAM fit": "예상 VRAM 사용량",
   "{0} / {1} GB usable": "{0} / {1} GB 사용 가능",
   "Heavy VRAM": "VRAM 사용량 높음",

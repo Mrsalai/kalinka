@@ -1,6 +1,21 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Achievements": "Succès",
+  "Unlocked automatically while playing and viewable in game with F10.": "Débloqués automatiquement en jouant et consultables en jeu avec F10.",
+  "{0} / {1} Unlocked": "{0} / {1} débloqués",
+  "Platinum": "Platine",
+  "Unlocked": "Débloqués",
+  "In progress": "En cours",
+  "Locked": "Verrouillés",
+  "Filter achievements": "Filtrer les succès",
+  "Search achievements…": "Rechercher des succès…",
+  "Loading achievements…": "Chargement des succès…",
+  "Choose your data folder first to view saved achievements.": "Choisissez d’abord votre dossier de données pour voir les succès enregistrés.",
+  "No achievements registered yet. Start the game once to register its achievements automatically, or press F10 → Achievements in game.": "Aucun succès enregistré pour l’instant. Lancez le jeu une fois pour les enregistrer automatiquement, ou appuyez sur F10 → Achievements en jeu.",
+  "No achievements match the current filter.": "Aucun succès ne correspond au filtre actuel.",
+  "Reset all local achievement progress for this game?": "Réinitialiser toute la progression locale des succès pour ce jeu ?",
+  "Local achievements reset.": "Succès locaux réinitialisés.",
   "Approx. VRAM fit": "Utilisation estimée de la VRAM",
   "{0} / {1} GB usable": "{0} / {1} Go utilisables",
   "Heavy VRAM": "VRAM élevée",
