@@ -113,7 +113,7 @@ fn translation_inputs() {
     pin(
         "classifier and shader cache",
         [sources[11], SHADER],
-        "c9361c229f20eb0fc91a89196509680fa77d763de54aa4d8164a01201adc41ee",
+        "e8b1ad423226b8d56913f36a0917d83d3cfbacc6eeca85c7ee0a06764b61d557",
     );
     pin(
         "remaining translator sources",
