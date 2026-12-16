@@ -1677,6 +1677,20 @@ fn prior_quads() -> &'static HashSet<String> {
     QUADS.get_or_init(super::created::quads)
 }
 
+fn street_pair(a: (&str, &str), b: (&str, &str)) -> bool {
+    let (first, pixel) = match (a, b) {
+        (stage, ("pixel", ps)) | (("pixel", ps), stage) => (stage, ps),
+        _ => return false,
+    };
+    // First-use stalls on the street. Restrict these to the observed
+    // zero-target pass, including when a material has other render states.
+    matches!((first, pixel),
+        (("mesh", "31613f728a8d1b31"), "0f48a5ffcdc36d9a") |
+        (("mesh", "b72347041b006e92"), "f6fb5d0c99ca49c2") |
+        (("mesh", "2cbda451a35c5306"), "6cd8843e64e7e16f")
+    )
+}
+
 // Whiskey v0.1.1 (@frizzynero) identified these exact stage pairs and
 // the 8755... mesh. The other mesh blocked a local first draw at zero RTs.
 // A material using the same mesh is a different candidate.
@@ -1720,6 +1734,7 @@ fn cut_limit<'a>(
         (Some(("mesh", "308fb94acd6bff45")), None, None) if zero_targets() => CUT_LIMIT,
         (Some(("mesh", "87558b78c7580ac2")), None, None) if zero_targets() => CUT_LIMIT - 8,
         (Some(a), Some(b), None) if cut_pair(a, b) => CUT_LIMIT - 8,
+        (Some(a), Some(b), None) if street_pair(a, b) && zero_targets() => CUT_LIMIT - 8,
         _ => 0,
     }
 }
@@ -4279,6 +4294,25 @@ mod tests {
         let drawn = HashSet::from([list[0].key()]);
         select_lazy(&mut list, Some((&drawn, &empty)), &empty, true);
         assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn street_pairs_only_predict_the_recorded_zero_target_pass() {
+        for (ms, ps) in [
+            ("31613f728a8d1b31", "0f48a5ffcdc36d9a"),
+            ("b72347041b006e92", "f6fb5d0c99ca49c2"),
+            ("2cbda451a35c5306", "6cd8843e64e7e16f"),
+        ] {
+            let mesh = ("mesh", ms);
+            let pixel = ("pixel", ps);
+            for pair in [[mesh, pixel], [pixel, mesh]] {
+                assert_eq!(cut_limit(pair.into_iter(), || true), CUT_LIMIT - 8);
+                assert_eq!(cut_limit(pair.into_iter(), || false), 0);
+            }
+            assert_eq!(cut_limit([("vertex", ms), pixel].into_iter(), || true), 0);
+            assert_eq!(cut_limit([mesh, ("pixel", ms)].into_iter(), || true), 0);
+            assert_eq!(cut_limit([mesh, pixel, pixel].into_iter(), || true), 0);
+        }
     }
 
     #[test]
