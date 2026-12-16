@@ -45,3 +45,30 @@ class FrameStats(unittest.TestCase):
                 stats.main([str(path)])
             self.assertEqual(json.loads(out.getvalue())["present_fps"], 20)
             self.assertNotIn("private", out.getvalue())
+
+    def test_restarts_of_same_build_remain_independent(self):
+        start = 'INFO vodka: vodka build version="0.7.6" build="VODKA-BUILD-ID:0f331e0875b1-20261216010048;"'
+        lines = [start, report(), start, "no frames", start, report(50)]
+        with self.assertRaisesRegex(ValueError, "multiple runs"):
+            stats.select(lines)
+        result = stats.select(lines, list_runs=True)
+        self.assertEqual([r["present_fps"] for r in result], [20, 10])
+        self.assertEqual(result[1]["build"], "0f331e0875b1")
+        self.assertEqual(stats.select(lines, run=2), result[1])
+        for bad in (0, -1, 3):
+            with self.assertRaisesRegex(ValueError, "between"):
+                stats.select(lines, run=bad)
+
+    def test_headerless_fragment_never_inherits_a_later_build(self):
+        lines = [report(), 'vodka build version="local" build="private"', report(80)]
+        runs = stats.select(lines, list_runs=True)
+        self.assertEqual([r["build"] for r in runs], [None, None])
+        self.assertNotIn("private", json.dumps(runs))
+
+    def test_older_build_headers_and_launcher_only_restarts(self):
+        old = 'INFO vodka: vodka build build="VODKA-BUILD-ID:ad61e45734ef-20261212201213;"'
+        lines = ["[launcher] Play • example", old, report(), old, report(90),
+                 "[launcher] Play finished", "[launcher] Play • example", report(110)]
+        runs = stats.select(lines, list_runs=True)
+        self.assertEqual([r["frames"] for r in runs], [100, 90, 110])
+        self.assertEqual([r["build"] for r in runs], ["ad61e45734ef", "ad61e45734ef", None])
