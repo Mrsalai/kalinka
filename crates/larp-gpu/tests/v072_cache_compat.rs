@@ -95,13 +95,12 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn translation_inputs() {
-    // Pin the actual length-framed BLAKE3 stream from v0.7.3 before
-    // appending host settings. The old raw-text digest also changed on
-    // comment edits even when the runtime key stayed identical.
+    // The encoder, zero folding and classifier updates change the global
+    // translator prefix. Pin the runtime stream after compatibility mapping.
     assert_eq!(
         larp_gpu::shader_cache::source_prefix().finalize().to_hex().as_str(),
-        "3ae5f2567d1d343cc4541f15d5c0f620314187267085ece4a2317fc83fd5dbdf",
-        "translator inputs changed since v0.7.3",
+        "2c917819810bb57cbdc922d99ece38d71421b06c149745f8d9eef8323db71e20",
+        "translator inputs changed since the encoder and classifier updates",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");

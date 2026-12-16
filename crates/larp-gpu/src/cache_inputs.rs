@@ -69,7 +69,7 @@ mod release_cache_tests {
     }
 
     #[test]
-    fn reads_v073_entry_without_translation() {
+    fn old_entries_remain_readable_but_changed_lowering_requires_a_new_key() {
         // Generated on 8ae22b02 with tests::shader(), the original source
         // prefix and a fixed suffix in place of hardware-dependent settings.
         const ENTRY: &[u8] = &[
@@ -106,21 +106,31 @@ mod release_cache_tests {
         std::fs::create_dir(&dir).unwrap();
         let disk = Cache::open(dir.clone()).unwrap();
         disk.store(&key(&old), ENTRY).unwrap();
+        let mut current = source_prefix();
+        current.update(b"fixed test host");
+        assert_ne!(current.finalize(), old);
         drop(disk);
         let reopened = ShaderCache::new();
         reopened.open(dir.clone());
-        let mut current = source_prefix();
-        current.update(b"fixed test host");
+        // The format is unchanged but reusing pre-change output is incorrect.
         let hit = reopened
             .cached(
                 b"container",
-                || key(&current.finalize()),
+                || key(&old),
                 |_| panic!("unexpected retranslation"),
             )
             .unwrap();
         assert_eq!(hit.dxil, [1, 2, 3, 4]);
         assert_eq!(reopened.hits.load(Ordering::Relaxed), 1);
         assert_eq!(reopened.misses.load(Ordering::Relaxed), 0);
+        assert_eq!(reopened.cached_dxil(|| key(&current.finalize())), None);
+        // A new translation must be encoded with its own key checksum.
+        reopened.cached(b"container", || key(&current.finalize()), |_| Ok(hit)).unwrap();
+        assert_eq!(reopened.misses.load(Ordering::Relaxed), 1);
+        drop(reopened);
+        let reopened = ShaderCache::new();
+        reopened.open(dir.clone());
+        assert_eq!(reopened.cached_dxil(|| key(&current.finalize())), Some(vec![1, 2, 3, 4]));
         current.update(b"changed setting");
         assert_eq!(reopened.cached_dxil(|| key(&current.finalize())), None);
         drop(reopened);
