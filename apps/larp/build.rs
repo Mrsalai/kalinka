@@ -80,7 +80,12 @@ fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
     }
 }
 
-fn dxc() -> PathBuf {
+fn dxc() -> &'static Path {
+    static COMPILER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    COMPILER.get_or_init(resolve_dxc)
+}
+
+fn resolve_dxc() -> PathBuf {
     if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
         return named.into();
     }
@@ -167,7 +172,7 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<Str
     let queue = std::sync::Mutex::new(jobs.into_iter());
     let worker = || {
         std::iter::from_fn(|| queue.lock().unwrap().next())
-            .filter_map(|(from, to, profile, opt)| compile(&compiler, from, &to, profile, opt).err())
+            .filter_map(|(from, to, profile, opt)| compile(compiler, from, &to, profile, opt).err())
             .collect::<Vec<_>>()
     };
     std::thread::scope(|scope| {
@@ -201,6 +206,19 @@ fn replacements() {
         .open(repo.join("target").join("shader-replace.lock"))
         .expect("open shader replacement build lock");
     guard.lock().expect("lock shader replacement outputs");
+    // Cargo reruns this script on a DXC switch even if no HLSL changed.
+    // Keep the marker outside the shipped directory, under the same lock.
+    let compiler = dxc();
+    let stamp = repo.join("target/shader-replace.dxc");
+    let mut key = compiler.as_os_str().as_encoded_bytes().to_vec();
+    key.push(0);
+    if let Ok(version) = Command::new(compiler).arg("--version").output()
+        && version.status.success()
+    {
+        key.extend_from_slice(&version.stdout);
+        key.extend_from_slice(&version.stderr);
+    }
+    let reuse = shader_output::begin_compiler(&stamp, &key).expect("check shader compiler marker");
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut jobs = Vec::new();
@@ -231,7 +249,7 @@ fn replacements() {
             }
             continue;
         }
-        let fresh = |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
+        let fresh = |to: &Path| reuse && modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
         if !fresh(&to) {
             jobs.push((path.as_path(), to, profile, "-O3"));
         }
@@ -248,4 +266,7 @@ fn replacements() {
     compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
     stage_replacements(&out, &built);
+    if !reuse {
+        std::fs::write(&stamp, key).expect("record shader compiler after compilation");
+    }
 }
