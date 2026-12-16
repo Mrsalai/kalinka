@@ -60,7 +60,7 @@ pub(super) struct ArchiveFailure {
     pub(super) offset: u64,
     pub(super) file: String,
     pub(super) zeros: bool,
-    oversized_anim: bool,
+    single_hint: Option<&'static str>,
 }
 
 impl ArchiveFailure {
@@ -85,20 +85,21 @@ impl ArchiveFailure {
                     size.parse::<u32>().is_ok_and(|n| n != 0)
                         && s.split_once(' ').is_some_and(|(read, _)| read == size)
                 });
-        // #2878 has a single terminal decode failure before the resource
-        // breakpoint. A short read or a free-form request name is not enough.
-        let oversized_anim = file == "anim.rpf"
-            && cause == "output exceeds destination"
-            && fields.strip_prefix("source_size=").and_then(|s| s.split_once(" read="))
-                .is_some_and(|(size, rest)| {
-                    size.parse::<u32>().is_ok_and(|n| n > 0)
-                        && rest.split_once(" destination_size=").is_some_and(|(read, tail)| {
-                            read == size && tail.split_once(' ').is_some_and(|(dest, _)|
-                                dest.parse::<u32>().is_ok_and(|n| n > 0))
-                        })
-                });
-        if !packs && !zeros && !oversized_anim {
-            return None;
+        // #2878 and #2990 each have one terminal failure. A short read,
+        // zero destination or free-form request name cannot identify it.
+        let single_hint = match (file, cause) {
+            ("anim.rpf", "output exceeds destination") => Some("An anim.rpf entry exceeded its expected size. Verify your game files and check that they match the same release."),
+            ("levels.rpf", "incorrect data check") => Some("A levels.rpf entry failed its checksum. Verify levels.rpf against a known-good copy of the same game version."),
+            _ => None,
+        };
+        if !packs && !zeros {
+            single_hint?;
+            let (size, rest) = fields.strip_prefix("source_size=")?.split_once(" read=")?;
+            let (read, tail) = rest.split_once(" destination_size=")?;
+            let (dest, _) = tail.split_once(' ')?;
+            if size != read || size.parse::<u32>().ok()? == 0 || dest.parse::<u32>().ok()? == 0 {
+                return None;
+            }
         }
         Some(Self {
             at: Instant::now(),
@@ -106,7 +107,7 @@ impl ArchiveFailure {
             offset: offset.parse().ok()?,
             file: file.to_owned(),
             zeros,
-            oversized_anim,
+            single_hint,
         })
     }
 }
@@ -158,12 +159,12 @@ impl Diagnostics {
             let pair = std::mem::take(&mut self.archive_failures);
             self.archive_fault = match pair {
                 [_, Some(b)]
-                    if b.oversized_anim
+                    if b.single_hint.is_some()
                         && b.at.elapsed() <= Duration::from_secs(2)
                         && self.stderr_lines - b.line < 64
                         && archive_breakpoint(trimmed) =>
                 {
-                    Some((Instant::now(), "An anim.rpf entry exceeded its expected size. Verify your game files and check that they match the same release."))
+                    b.single_hint.map(|hint| (Instant::now(), hint))
                 }
                 [Some(a), Some(b)]
                     if a.at.elapsed() <= Duration::from_secs(2)
