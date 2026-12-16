@@ -267,9 +267,15 @@ impl Prefix {
     }
 
     fn take(&mut self, summaries: &[Summary]) {
-        let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied());
-        super::join_ranges(&mut self.written, writes().map(|(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut self.by_copy, writes());
+        self.take_including(summaries, std::iter::empty);
+    }
+
+    fn take_including<I>(&mut self, summaries: &[Summary], extra: impl FnOnce() -> I)
+    where
+        I: Iterator<Item = (usize, usize, usize)>,
+    {
+        let writes = summaries.iter().flat_map(|s| s.writes.iter().copied()).chain(extra());
+        super::join_writes(&mut self.written, &mut self.by_copy, writes);
         if self.skip_reads {
             return;
         }
@@ -337,16 +343,12 @@ struct Plan {
 #[derive(Default)]
 struct PlanScratch {
     seen: super::FastSet<This>,
-    written: Vec<(usize, usize)>,
-    by_copy: Vec<(usize, usize, usize)>,
 }
 
 impl PlanScratch {
     fn clear(&mut self) {
         use super::Reuse;
         self.seen.reuse();
-        self.written.reuse();
-        self.by_copy.reuse();
     }
 }
 
@@ -397,7 +399,7 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
 }
 
 fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
-    let PlanScratch { seen, written, by_copy } = scratch;
+    let seen = &mut scratch.seen;
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
         add(CUT_TWICE, 1);
         return Plan {
@@ -409,11 +411,12 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
     }
     let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
     let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
-    {
+    let snapshot;
+    let (written, by_copy) = {
         let line = super::line();
-        written.extend_from_slice(&line.written);
-        by_copy.extend_from_slice(&line.by_copy);
-    }
+        snapshot = line.snapshot();
+        (snapshot.written.as_slice(), snapshot.by_copy.as_slice())
+    };
     let mut textures = TextureWrites::new();
     let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
         let mut summary = summary(hosts, Some((written, by_copy)), &mut textures);
@@ -837,6 +840,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_writes_keep_owner_boundaries_when_actual_ranges_extend_the_prefix() {
+        let mut prefix = Prefix::default();
+        prefix.take(&[Summary {
+            writes: vec![(3, 10, 20), (3, 20, 30), (8, 30, 30)],
+            ..Summary::default()
+        }]);
+        assert_eq!(prefix.written, [(10, 30)]);
+        assert!(!meets_other(&prefix, 3, 10, 30));
+        // A one-shot source models the actual writes added during preparation.
+        let actual = vec![(0, 25, 45), (9, 80, 90), (7, 42, 42)];
+        prefix.take_including(&[Summary {
+            writes: vec![(9, 90, 95)],
+            ..Summary::default()
+        }], || actual.into_iter());
+        prefix.take(&[Summary::default()]);
+        assert_eq!(prefix.written, [(10, 45), (80, 95)]);
+        assert_eq!(prefix.by_copy, [(0, 25, 45), (3, 10, 30), (9, 80, 95)]);
+        assert!(meets_other(&prefix, 3, 25, 26));
+        assert!(!meets_other(&prefix, 3, 24, 25));
+    }
+
+    #[test]
     fn only_heavy_batches_are_split_at_title_list_boundaries() {
         let mut lists = [63, 64, 128].map(|weight| Summary { weight, ..Summary::default() });
         assert_eq!(cut_bounds(&lists, 3), [0, 3]);
@@ -920,16 +945,14 @@ mod tests {
     }
 
     #[test]
-    fn planner_reuses_storage_without_carrying_lists_or_flight_ranges() {
+    fn planner_reuses_storage_without_carrying_lists() {
         let mut scratch = PlanScratch::default();
         let list: This = std::ptr::dangling();
         assert_eq!(plan_in(&[list, list], 512, &mut scratch).cuts, Cuts::Fallback);
-        scratch.written.push((10, 20));
-        scratch.by_copy.push((1, 10, 20));
-        let capacities = (scratch.seen.capacity(), scratch.written.capacity(), scratch.by_copy.capacity());
+        let capacities = scratch.seen.capacity();
         scratch.clear();
-        assert!(scratch.seen.is_empty() && scratch.written.is_empty() && scratch.by_copy.is_empty());
-        assert_eq!(capacities, (scratch.seen.capacity(), scratch.written.capacity(), scratch.by_copy.capacity()));
+        assert!(scratch.seen.is_empty());
+        assert_eq!(capacities, scratch.seen.capacity());
         assert!(scratch.seen.insert(list));
     }
 
