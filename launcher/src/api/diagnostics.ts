@@ -5,7 +5,9 @@ export interface Crash {
   id: string
   /** Unsigned process status, or null when the OS supplied no exit code. */
   exitCode: number | null
+  exceptionCode: number | null
   faultingModule: string | null
+  faultingOffset: number | null
   likelyCause: string
   nextSteps: string[]
   confidence: 'likely' | 'unknown'
