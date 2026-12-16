@@ -1325,6 +1325,7 @@ export default {
   "{0} GB RAM.": "{0} GB RAM.",
   "{0} GB RAM: 16 GB or more is needed; keep the pagefile System Managed and close other apps.": "{0} GB RAM. Potrzeba co najmniej 16 GB. Pozostaw zarządzanie plikiem stronicowania systemowi i zamknij inne aplikacje.",
   "{0} GB free on the shader cache drive.": "Wolne miejsce na dysku z pamięcią podręczną shaderów: {0} GB.",
+  "Driver shader caches outside VODKA's cache folder: {0} GB on the system drive (D3DSCache, NVIDIA DXCache).": "Pamięci podręczne shaderów sterownika poza folderem pamięci podręcznej VODKA: {0} GB na dysku systemowym (D3DSCache, NVIDIA DXCache).",
   "{0} GiB": "{0} GiB",
   "{0} KiB": "{0} KiB",
   "{0} MiB": "{0} MiB",

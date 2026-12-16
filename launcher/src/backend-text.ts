@@ -19,6 +19,7 @@ const formattedMessages: readonly [RegExp, string][] = [
   [/\b(\d+) GB RAM\./, '{0} GB RAM.'],
   [/Only (\d+) GB free on the shader cache drive: keep at least 20 GB free\.$/, 'Only {0} GB free on the shader cache drive: keep at least 20 GB free.'],
   [/\b(\d+) GB free on the shader cache drive\.$/, '{0} GB free on the shader cache drive.'],
+  [/Driver shader caches outside VODKA's cache folder: (\d+) GB on the system drive \(D3DSCache, NVIDIA DXCache\)\./, "Driver shader caches outside VODKA's cache folder: {0} GB on the system drive (D3DSCache, NVIDIA DXCache)."],
   [/^Fetching checksums for v([^\s]+)…$/, 'Fetching checksums for v{0}…'],
   [/^Downloading VODKA v([^\s]+)…$/, 'Downloading VODKA v{0}…'],
   [/^Installing VODKA v([^\s]+)…$/, 'Installing VODKA v{0}…'],

@@ -481,6 +481,9 @@ pub(crate) fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
             notes.push(format!("{:.0} GB RAM.", facts.ram_gb));
         }
     }
+    // Before the free space: the launcher's translation of that note
+    // expects it to end the text.
+    notes.extend(driver_cache_note(facts.driver_cache_bytes));
     if let Some(free) = (!cache_dir.as_os_str().is_empty())
         .then(|| free_gb(cache_dir))
         .flatten()
@@ -497,9 +500,63 @@ pub(crate) fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
     Check::new("memory", title, status, notes.join(" "))
 }
 
+/// The D3D12 runtime's and NVIDIA's shader caches, which Windows and the
+/// driver manage on the system drive whatever `cacheDir` says (#3194).
+const DRIVER_CACHES: [&str; 2] = ["D3DSCache", "NVIDIA\\DXCache"];
+
+/// Bytes in [`DRIVER_CACHES`] under `%LOCALAPPDATA%`; 0 if unreadable.
+pub(crate) fn driver_cache_bytes() -> u64 {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return 0;
+    };
+    let local = Path::new(&local);
+    // A bound on the entries read, so a huge cache cannot stall PC Setup.
+    let mut left = 50_000u32;
+    DRIVER_CACHES
+        .iter()
+        .map(|dir| dir_bytes(&local.join(dir), 3, &mut left))
+        .sum()
+}
+
+/// The size of the files in `dir`, `depth` levels down, reading at most
+/// `left` entries. Links are not followed.
+pub(crate) fn dir_bytes(dir: &Path, depth: u32, left: &mut u32) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0;
+    for entry in entries.flatten() {
+        if *left == 0 {
+            break;
+        }
+        *left -= 1;
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_file() {
+            total += entry.metadata().map_or(0, |m| m.len());
+        } else if kind.is_dir() && depth > 0 {
+            total += dir_bytes(&entry.path(), depth - 1, left);
+        }
+    }
+    total
+}
+
+/// A note on [`DRIVER_CACHES`] once they hold a gigabyte or more: where
+/// the space went, for a drive that fills up.
+pub(crate) fn driver_cache_note(bytes: u64) -> Option<String> {
+    let gb = bytes as f64 / (1u64 << 30) as f64;
+    (gb >= 1.0).then(|| {
+        format!(
+            "Driver shader caches outside VODKA's cache folder: {gb:.0} GB on the system drive (D3DSCache, NVIDIA DXCache)."
+        )
+    })
+}
+
 /// Every check, for the launcher's config and the settings it read.
 pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
-    let facts = facts();
+    let mut facts = facts();
+    facts.driver_cache_bytes = driver_cache_bytes();
     let procs = processes();
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));

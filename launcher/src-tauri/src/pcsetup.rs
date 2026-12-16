@@ -411,6 +411,11 @@ pub(crate) struct Facts {
     pub(crate) adapters: usize,
     #[cfg(windows)]
     pub(crate) ram_gb: f64,
+    /// Bytes in the D3D12 runtime's and NVIDIA's own shader caches under
+    /// `%LOCALAPPDATA%`, which VODKA's pipelines fill but `cacheDir` does
+    /// not hold. Read for PC Setup only (0 elsewhere).
+    #[cfg(windows)]
+    pub(crate) driver_cache_bytes: u64,
 }
 
 pub(crate) fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
@@ -665,6 +670,55 @@ mod tests {
         }
         let unreadable = gpu_pref_check(None);
         assert_eq!((unreadable.status, unreadable.fix), (Status::Info, None));
+    }
+
+    #[test]
+    fn driver_shader_caches_are_reported_once_they_hold_a_gigabyte() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(driver_cache_note(0), None);
+        assert_eq!(driver_cache_note(GIB - 1), None);
+        let note = driver_cache_note(17 * GIB).unwrap();
+        assert!(
+            note.contains(" 17 GB ")
+                && note.contains("D3DSCache")
+                && note.contains("NVIDIA DXCache"),
+            "{note}"
+        );
+        // Informational: the note never turns the check into a warning.
+        let facts = Facts {
+            ram_gb: 32.0,
+            driver_cache_bytes: 17 * GIB,
+            ..Default::default()
+        };
+        let check = check_memory(&facts, Path::new(""));
+        assert_eq!(check.status, Status::Ok);
+        assert!(check.detail.contains(&note), "{}", check.detail);
+        let facts = Facts {
+            ram_gb: 32.0,
+            ..Default::default()
+        };
+        let detail = check_memory(&facts, Path::new("")).detail;
+        assert!(!detail.contains("Driver shader caches"), "{detail}");
+    }
+
+    #[test]
+    fn dir_bytes_sums_nested_files_within_its_bounds() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("a.bin"), [0u8; 100]).unwrap();
+        fs::create_dir_all(root.join("x/y/z")).unwrap();
+        fs::write(root.join("x/b.bin"), [0u8; 20]).unwrap();
+        fs::write(root.join("x/y/z/c.bin"), [0u8; 3]).unwrap();
+        let mut left = 100;
+        assert_eq!(dir_bytes(root, 3, &mut left), 123);
+        // One level down reads x but not y.
+        let mut left = 100;
+        assert_eq!(dir_bytes(root, 1, &mut left), 120);
+        // The entry bound stops the walk early.
+        let mut left = 0;
+        assert_eq!(dir_bytes(root, 3, &mut left), 0);
+        let mut left = 100;
+        assert_eq!(dir_bytes(&root.join("missing"), 3, &mut left), 0);
     }
 
     #[test]

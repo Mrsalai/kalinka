@@ -1325,6 +1325,7 @@ export default {
   "{0} GB RAM.": "{0} GB RAM.",
   "{0} GB RAM: 16 GB or more is needed; keep the pagefile System Managed and close other apps.": "{0} GB RAM. En az 16 GB gerekiyor. Disk belleği dosyasını sistem yönetiminde tutun ve diğer uygulamaları kapatın.",
   "{0} GB free on the shader cache drive.": "Shader önbelleğinin bulunduğu sürücüde {0} GB boş alan var.",
+  "Driver shader caches outside VODKA's cache folder: {0} GB on the system drive (D3DSCache, NVIDIA DXCache).": "VODKA önbellek klasörü dışındaki sürücü gölgelendirici önbellekleri: sistem sürücüsünde {0} GB (D3DSCache, NVIDIA DXCache).",
   "{0} GiB": "{0} GiB",
   "{0} KiB": "{0} KiB",
   "{0} MiB": "{0} MiB",

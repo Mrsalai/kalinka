@@ -1325,6 +1325,7 @@ export default {
   "{0} GB RAM.": "{0} GB RAM.",
   "{0} GB RAM: 16 GB or more is needed; keep the pagefile System Managed and close other apps.": "{0} GB RAM. Mindestens 16 GB sind nötig. Lass Windows die Auslagerungsdatei verwalten und schließe andere Apps.",
   "{0} GB free on the shader cache drive.": "{0} GB frei auf dem Laufwerk mit dem Shader-Cache.",
+  "Driver shader caches outside VODKA's cache folder: {0} GB on the system drive (D3DSCache, NVIDIA DXCache).": "Shader-Caches des Treibers außerhalb des VODKA-Cache-Ordners: {0} GB auf dem Systemlaufwerk (D3DSCache, NVIDIA DXCache).",
   "{0} GiB": "{0} GiB",
   "{0} KiB": "{0} KiB",
   "{0} MiB": "{0} MiB",

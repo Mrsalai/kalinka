@@ -1271,6 +1271,7 @@ export default {
   "{0} GB RAM.": "RAM {0} GB。",
   "{0} GB RAM: 16 GB or more is needed; keep the pagefile System Managed and close other apps.": "RAM {0} GB: 16 GB 以上が必要です。ページング ファイルは「システム管理サイズ」のままにし、ほかのアプリを閉じてください。",
   "{0} GB free on the shader cache drive.": "シェーダーキャッシュのドライブの空き容量 {0} GB。",
+  "Driver shader caches outside VODKA's cache folder: {0} GB on the system drive (D3DSCache, NVIDIA DXCache).": "VODKA のキャッシュフォルダー外にあるドライバーのシェーダーキャッシュ: システムドライブ上に {0} GB (D3DSCache、NVIDIA DXCache)。",
   "{0} GiB": "{0} GiB",
   "{0} KiB": "{0} KiB",
   "{0} MiB": "{0} MiB",

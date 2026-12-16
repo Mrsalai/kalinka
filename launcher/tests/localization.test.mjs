@@ -1021,3 +1021,17 @@ test('updater lines without a version are translated whole, never as a file name
   }
   await setLanguage('en', null)
 })
+
+test('System: the Memory and disk note translates every sentence, driver shader caches included', async () => {
+  const note = "32 GB RAM. Driver shader caches outside VODKA's cache folder: 17 GB on the system drive (D3DSCache, NVIDIA DXCache). 120 GB free on the shader cache drive."
+  try {
+    for (const code of languages) {
+      await setLanguage(code, null)
+      const text = backendText(note)
+      assert.ok(!text.includes('Driver shader caches') && !text.includes('free on the shader cache drive'), `${code}: ${text}`)
+      assert.ok(text.includes('17') && text.includes('120') && text.includes('32'), `${code}: ${text}`)
+    }
+  } finally {
+    await setLanguage('en', null)
+  }
+})

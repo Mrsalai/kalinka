@@ -1325,6 +1325,7 @@ export default {
   "{0} GB RAM.": "ذاكرة الوصول العشوائي: {0} غيغابايت.",
   "{0} GB RAM: 16 GB or more is needed; keep the pagefile System Managed and close other apps.": "ذاكرة الوصول العشوائي: {0} غيغابايت. يلزم 16 غيغابايت على الأقل. اترك إدارة ملف ترحيل الصفحات للنظام وأغلق التطبيقات الأخرى.",
   "{0} GB free on the shader cache drive.": "المساحة المتاحة على قرص التخزين المؤقت للمظللات: {0} غيغابايت.",
+  "Driver shader caches outside VODKA's cache folder: {0} GB on the system drive (D3DSCache, NVIDIA DXCache).": "ذاكرات التخزين المؤقت للمظللات الخاصة بالتعريف خارج مجلد ذاكرة VODKA المؤقتة: {0} غيغابايت على قرص النظام (D3DSCache وNVIDIA DXCache).",
   "{0} GiB": "{0} GiB",
   "{0} KiB": "{0} KiB",
   "{0} MiB": "{0} MiB",
