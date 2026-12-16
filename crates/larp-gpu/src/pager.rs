@@ -2587,6 +2587,39 @@ mod tests {
     }
 
     #[test]
+    fn small_host_configured_cap_reads_windows_memory_and_override() {
+        use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+
+        // The limit is cached for the process. Give each case a fresh OnceLock
+        // without changing the environment of other tests.
+        const EXPECTED: &str = "TEST_EXPECTED_WARM_CAP";
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            assert_eq!(configured_warm_cap(), expected.parse::<u64>().unwrap());
+            return;
+        }
+
+        // Check the production GlobalMemoryStatusEx path against a separate
+        // Windows source of total RAM, independent of free RAM and page files.
+        let mut info = PERFORMANCE_INFORMATION::default();
+        let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
+        // SAFETY: info is writable and size is its size in bytes.
+        assert_ne!(unsafe { GetPerformanceInfo(&mut info, size) }, 0);
+        let bytes = info.PhysicalTotal as u64 * info.PageSize as u64;
+        assert!(bytes > 0);
+        let default = if bytes <= 16 << 30 { 64 << 20 } else { WARM_CAP_NORMAL };
+        for (setting, expected) in [(None, default), (Some("invalid"), default), (Some(" 32 "), 32 << 20)] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", std::thread::current().name().unwrap()])
+                .env(EXPECTED, expected.to_string())
+                .env_remove("LARP_ARENA_KEEP");
+            if let Some(value) = setting {
+                child.env("LARP_ARENA_KEEP", value);
+            }
+            assert!(child.status().unwrap().success(), "LARP_ARENA_KEEP={setting:?}");
+        }
+    }
+
+    #[test]
     fn small_host_evicts_pages_above_64_mib_even_with_plenty_of_commit() {
         let mut pool = WarmPool::default();
         let mut pending = Vec::new();
