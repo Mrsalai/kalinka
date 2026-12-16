@@ -1,7 +1,6 @@
 // Full Japanese (ja) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
-  "An access violation in the NVIDIA driver (nvwgf2umx.dll, 0xC0000005) preceded the game breakpoint (0x80000003). Include launcher.log in your report.": "ゲームのブレークポイント (0x80000003) の前に NVIDIA ドライバー (nvwgf2umx.dll) でアクセス違反 (0xC0000005) が発生しました。報告には launcher.log を添付してください。",
   "Approx. VRAM fit": "VRAM 使用量の目安",
   "{0} / {1} GB usable": "{0} / {1} GB（使用可能）",
   "Heavy VRAM": "VRAM 負荷大",
@@ -169,6 +168,7 @@ export default {
   "The game closed unexpectedly. The exit code alone does not explain why.": "ゲームが予期せず終了しました。終了コードだけでは原因がわかりません。",
   "The game could not start its HTTP client (libHttpClient.GDK.dll!HCInitialize).": "ゲームが HTTP クライアントを開始できませんでした (libHttpClient.GDK.dll!HCInitialize)。",
   "The game could not use hardware ray tracing.": "ゲームがハードウェア レイトレーシングを使用できませんでした。",
+  "An access violation in the NVIDIA driver (nvwgf2umx.dll, 0xC0000005) preceded the game breakpoint (0x80000003). Include launcher.log in your report.": "ゲームのブレークポイント (0x80000003) の前に NVIDIA ドライバー (nvwgf2umx.dll) でアクセス違反 (0xC0000005) が発生しました。報告には launcher.log を添付してください。",
   "The game may have timed out waiting for a frame or shader compilation.": "フレームまたはシェーダーのコンパイルを待っている間にタイムアウトした可能性があります。",
   "The game or one of its components could not handle a C++ exception.": "ゲームまたはそのコンポーネントが C++ 例外を処理できませんでした。",
   "The game repeatedly failed to read an archive.": "ゲームがアーカイブの読み込みに繰り返し失敗しました。",
