@@ -167,6 +167,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OVERLAY_THEME",
     "LARP_DLSS_PRESET",
     "LARP_XESS_FG",
+    "LARP_FRAME_GENERATION_UI",
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "LARP_FRAME_RATE",
     "LARP_MEM_LOG",
