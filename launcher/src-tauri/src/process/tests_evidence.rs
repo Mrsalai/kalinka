@@ -863,6 +863,15 @@ fn shader_prepare_crashes_get_their_own_advice() {
 }
 
 #[test]
+fn removal_code_precedes_a_truncated_dred_report() {
+    let line = "larp: host GPU failure: removed_hr=0x887A0006; breadcrumbs [truncated]";
+    assert_eq!(removal_reason(line), Some("DXGI_ERROR_DEVICE_HUNG (0x887A0006)"));
+    assert_eq!(removal_reason(&line.replace("0006;", "00060;")), None);
+    assert_eq!(removal_reason(&line.replace("removed_hr", "debug layer: removed_hr")), None);
+    assert_eq!(removal_reason(&line.replace("0006;", "0005;")), None);
+}
+
+#[test]
 fn panics_are_not_reported_as_vram_problems() {
     let text = diagnose_panic(
         Kind::Shaders,
@@ -872,13 +881,4 @@ fn panics_are_not_reported_as_vram_problems() {
     assert!(text.contains("internal VODKA error (0x00000065)"));
     assert!(text.contains("opt.rs:4211"));
     assert!(!text.contains("VRAM"));
-}
-
-#[test]
-fn removal_code_precedes_a_truncated_dred_report() {
-    let line = "larp: host GPU failure: removed_hr=0x887A0006; breadcrumbs [truncated]";
-    assert_eq!(removal_reason(line), Some("DXGI_ERROR_DEVICE_HUNG (0x887A0006)"));
-    assert_eq!(removal_reason(&line.replace("0006;", "00060;")), None);
-    assert_eq!(removal_reason(&line.replace("removed_hr", "debug layer: removed_hr")), None);
-    assert_eq!(removal_reason(&line.replace("0006;", "0005;")), None);
 }
