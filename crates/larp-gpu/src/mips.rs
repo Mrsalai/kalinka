@@ -2605,8 +2605,6 @@ impl Store {
         }
     }
 
-    /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
     /// The kept textures `which` picks leave the store (counted, as
     /// [`Store::drop_oldest`]'s): how many.
     /// (LarpCity PR #5691: heap compaction.)
@@ -2627,6 +2625,8 @@ impl Store {
         dropped
     }
 
+    /// The least recently kept texture leaves the store (counted): its
+    /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         self.drop_named(frame, name)
@@ -2737,10 +2737,12 @@ fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
 // (`object_asked`: the object has the texture itself) and its upload has
 // gone. Textures of several planes are left where they are.
 //
-// By default, submit places textures under pressure, outside the handles
-// lock. LARP_COMPACT_TEXTURES=worker tests background placement under the
-// same pressure policy. Both publish on submit. 0 disables compaction,
-// and always forces fragmentation checks even without pressure.
+// By default (`LARP_COMPACT_TEXTURES` unset, or `worker`) a background worker
+// places the destinations under the pressure policy, so placement never
+// blocks the submission thread (`mips/maintenance.rs`). `1` or `sync` places
+// them on submit, outside the handles lock, under the same pressure policy.
+// Both publish on submit. `0` or `off` disables compaction, and `always`
+// forces fragmentation checks even without pressure.
 
 /// The most bytes and textures moved at one look under VRAM pressure.
 const COMPACT_MOST_BYTES: u64 = 32 << 20;

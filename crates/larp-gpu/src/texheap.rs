@@ -57,6 +57,7 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_pool_bytes(heaps: *mut c_void, out: *mut u64);
     // LarpCity PR #5691: heap compaction.
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
@@ -324,6 +325,16 @@ const COMPACT_SLACK_BLOCKS: u64 = 3;
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
     block_usage().map(|[count, pooled, all, _]| [count, pooled, all])
+}
+
+/// Per pool (medium, targets, 4 KiB small, large, huge): `[heap bytes, bytes taken]`.
+/// Read-only, for the card memory summary; `None` before the first texture.
+pub(crate) fn pool_bytes() -> Option<[[u64; 2]; 5]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut out = [0u64; 10];
+    // SAFETY: the allocator is live for the run; `out` holds the ten entries the shim writes.
+    unsafe { larp_d3d12ma_pool_bytes(allocator.raw, out.as_mut_ptr()) };
+    Some(std::array::from_fn(|i| [out[2 * i], out[2 * i + 1]]))
 }
 
 /// Same pass, including allocated bytes for compaction.

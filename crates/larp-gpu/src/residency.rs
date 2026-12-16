@@ -48,6 +48,16 @@ static PENDING: AtomicU64 = AtomicU64::new(0);
 /// [`settle`], queue waits put by [`gate`].
 static ASYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Instrumentation only (no behavior): microseconds the CPU blocked in
+/// [`wait_for`], microseconds spent inside [`gate`] (lock, prune, queue
+/// waits), the number of [`gate`] calls that found paging pending, and the
+/// most entries pending at once.
+static TIMING: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const T_CPU_WAIT_US: usize = 0;
+const T_GATE_US: usize = 1;
+const T_GATE_BUSY: usize = 2;
+const T_PEAK_PENDING: usize = 3;
+
 fn paging() -> std::sync::MutexGuard<'static, Paging> {
     PAGING.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -119,6 +129,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
         waited: Vec::new(),
     });
     PENDING.store(p.pending.len() as u64, Ordering::Release);
+    TIMING[T_PEAK_PENDING].fetch_max(p.pending.len() as u64, Ordering::Relaxed);
     ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -158,6 +169,8 @@ fn gate(queue: &ID3D12CommandQueue) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
+    let started = std::time::Instant::now();
+    TIMING[T_GATE_BUSY].fetch_add(1, Ordering::Relaxed);
     let mut retired = Vec::new(); // Release COM references outside the paging lock.
     let key = queue.as_raw() as usize;
     let mut p = paging();
@@ -187,6 +200,7 @@ fn gate(queue: &ID3D12CommandQueue) {
     for (fence, value) in fallback {
         wait_for(&fence, value);
     }
+    TIMING[T_GATE_US].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 /// Before a view of `resource` is written where a list already sent may
@@ -214,6 +228,14 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
 }
 
 fn wait_for(fence: &ID3D12Fence, value: u64) {
+    let started = std::time::Instant::now();
+    wait_for_untimed(fence, value);
+    let us = started.elapsed().as_micros() as u64;
+    TIMING[T_CPU_WAIT_US].fetch_add(us, Ordering::Relaxed);
+    crate::host::note_hitch_us(crate::host::HITCH_RESIDENCY, us);
+}
+
+fn wait_for_untimed(fence: &ID3D12Fence, value: u64) {
     // SAFETY: a null event waits synchronously. On failure, poll until
     // completion or device removal (GetCompletedValue returns u64::MAX).
     unsafe {
@@ -232,4 +254,11 @@ fn wait_for(fence: &ID3D12Fence, value: u64) {
 /// enqueues refused, views that waited, queue waits.
 pub(crate) fn async_counts() -> [u64; 4] {
     ASYNC_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+/// Instrumentation for the line of `crate::made`: microseconds the CPU
+/// blocked on residency, microseconds inside [`gate`], [`gate`] calls that
+/// found paging pending, and the most textures pending at once.
+pub(crate) fn timing_counts() -> [u64; 4] {
+    TIMING.each_ref().map(|c| c.load(Ordering::Relaxed))
 }

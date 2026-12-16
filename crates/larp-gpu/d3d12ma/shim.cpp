@@ -641,6 +641,18 @@ extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3
     return hr;
 }
 
+// Per-pool block bytes and allocated bytes, for the card memory summary (read-only; pools are
+// indexed as in `pool_for`: 0 medium, 1 targets, 2 4 KiB small, 3 large, 4 huge). `out` has 10
+// entries: block bytes then allocation bytes, pool by pool.
+extern "C" void larp_d3d12ma_pool_bytes(Heaps* heaps, UINT64* out) {
+    for (int i = 0; i < 5; ++i) {
+        D3D12MA::Statistics s = {};
+        heaps->pools[i]->GetStatistics(&s);
+        out[2 * i] = s.BlockBytes;
+        out[2 * i + 1] = s.AllocationBytes;
+    }
+}
+
 // The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What
 // `larp_d3d12ma_bytes` counts beyond these bytes is in heaps of one texture.
 extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) {
