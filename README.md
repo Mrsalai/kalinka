@@ -1,7 +1,5 @@
 # VODKA
 
-**Experimental VIctory profile** · See [setup, trade-offs and A/B checks](docs/victory-performance.md).
-
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
 VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
@@ -165,6 +163,8 @@ In **Settings → Graphics → Post-Processing & Screen Effects** (also in `sett
 All five shader/hook toggles default to **On** (leaving the title's look and full shader cache untouched until toggled off).
 
 ## Performance
+
+**Experimental VIctory profile** · See [setup, trade-offs and A/B checks](docs/victory-performance.md).
 
 Measured on an **RTX 3070 8 GB** + **Ryzen 5 7600 (6C/12T)**, Xbox Series S preset, **1920×1080**, **DLSS Quality (Preset K)**, **Hardware Ray Tracing ON**, **Native / Frame Generation OFF**, 8 subrender workers, warm caches:
 

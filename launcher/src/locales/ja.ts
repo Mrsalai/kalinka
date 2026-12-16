@@ -299,7 +299,7 @@ export default {
   "Connection failed.": "接続に失敗しました。",
   "Network request failed.": "ネットワーク要求に失敗しました。",
   "VIctory performance (experimental)": "VIctory パフォーマンス（試験運用）",
-  "Enables lazy compilation with draw history. On Radeon, prioritizes waiting frames over background reads. New scenes may stutter.": "描画履歴を使い、必要に応じてコンパイルします。Radeon ではバックグラウンド読み込みよりも待機中のフレームを優先します。新しいシーンではカクつく場合があります。",
+  "Prioritizes waiting frames on Radeon. Uses draw history when lazy compilation is enabled. Streaming may slow down.": "Radeon で待機中のフレームを優先します。遅延コンパイルが有効な場合に描画履歴を使用します。読み込みが遅くなる場合があります。",
   "GPU crash details": "GPU クラッシュの詳細",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "GPU のクラッシュ後に、詳しい情報を launcher.log に保存します。パフォーマンスが低下する場合があります。",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "このビルドには x86-64-v3 対応の CPU が必要です。利用できない機能: {0}。",

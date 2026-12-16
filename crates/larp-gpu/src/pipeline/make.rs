@@ -1659,8 +1659,8 @@ fn queue(p: &Arc<Pending>) {
 fn lazy_pipelines() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        crate::victory::enabled()
-            || std::env::var("LARP_LAZY_PIPELINES").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        std::env::var("LARP_LAZY_PIPELINES")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
     })
 }
 

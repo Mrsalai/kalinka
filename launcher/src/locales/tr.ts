@@ -300,7 +300,7 @@ export default {
   "Connection failed.": "Bağlantı kurulamadı.",
   "Network request failed.": "Ağ isteği başarısız oldu.",
   "VIctory performance (experimental)": "VIctory performansı (deneysel)",
-  "Enables lazy compilation with draw history. On Radeon, prioritizes waiting frames over background reads. New scenes may stutter.": "Çizim geçmişiyle isteğe bağlı derlemeyi açar. Radeon kartlarda bekleyen karelere arka plan okumalarından önce öncelik verir. Yeni sahnelerde takılmalar olabilir.",
+  "Prioritizes waiting frames on Radeon. Uses draw history when lazy compilation is enabled. Streaming may slow down.": "Radeon’da bekleyen karelere öncelik verir. Ertelenmiş derleme açıksa çizim geçmişini kullanır. Veri yükleme yavaşlayabilir.",
   "GPU crash details": "GPU çökme ayrıntıları",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "GPU çökerse launcher.log dosyasına ek bilgi kaydeder. Performansı düşürebilir.",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "Bu sürüm için x86-64-v3 işlemci gerekir. Kullanılamayan özellikler: {0}.",

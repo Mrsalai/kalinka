@@ -127,6 +127,18 @@ fn default_play_command() {
 }
 
 #[test]
+fn victory_play_keeps_lazy_compilation_disabled_when_requested() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = fixture(temp.path());
+    config.launch.victory_performance = true;
+    config.launch.lazy_pipelines = false;
+    let child = action(&config, temp.path(), Kind::Play, false);
+    for (name, value) in [("LARP_VICTORY_PERF", "1"), ("LARP_LAZY_PIPELINES", "0")] {
+        assert!(child.get_envs().any(|(key, val)| key == name && val == Some(std::ffi::OsStr::new(value))));
+    }
+}
+
+#[test]
 fn configured_play_and_balanced_have_distinct_environment_contracts() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

@@ -300,7 +300,7 @@ export default {
   "Connection failed.": "تعذّر الاتصال.",
   "Network request failed.": "فشل طلب الشبكة.",
   "VIctory performance (experimental)": "أداء VIctory (تجريبي)",
-  "Enables lazy compilation with draw history. On Radeon, prioritizes waiting frames over background reads. New scenes may stutter.": "يفعّل التجميع عند الطلب مع سجل الرسم. على بطاقات Radeon تحصل الإطارات المنتظرة على الأولوية على عمليات القراءة في الخلفية. قد يحدث تقطع في المشاهد الجديدة.",
+  "Prioritizes waiting frames on Radeon. Uses draw history when lazy compilation is enabled. Streaming may slow down.": "يعطي الأولوية للإطارات المنتظرة على Radeon. يستخدم سجل الرسم عند تفعيل الترجمة المؤجلة. قد يتباطأ تحميل البيانات.",
   "GPU crash details": "تفاصيل تعطل بطاقة الرسومات",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "يحفظ تفاصيل إضافية في launcher.log عند تعطل بطاقة الرسومات. قد يقلل الأداء.",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "يتطلب هذا الإصدار معالجًا يدعم x86-64-v3. الميزات غير المتاحة: {0}.",

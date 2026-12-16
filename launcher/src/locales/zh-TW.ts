@@ -302,7 +302,7 @@ export default {
   "Connection failed.": "連線失敗。",
   "Network request failed.": "網路要求失敗。",
   "VIctory performance (experimental)": "VIctory 效能模式（實驗性）",
-  "Enables lazy compilation with draw history. On Radeon, prioritizes waiting frames over background reads. New scenes may stutter.": "依據繪製記錄按需編譯。使用 Radeon 時，等候中的畫面優先於背景讀取。新場景可能會卡頓。",
+  "Prioritizes waiting frames on Radeon. Uses draw history when lazy compilation is enabled. Streaming may slow down.": "在 Radeon 上優先處理等候中的畫面。啟用延遲編譯時使用繪製記錄。載入速度可能降低。",
   "GPU crash details": "GPU 當機詳情",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "GPU 當機時將更多資訊儲存至 launcher.log。可能會降低效能。",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "此版本需要支援 x86-64-v3 的處理器。無法使用的功能：{0}。",

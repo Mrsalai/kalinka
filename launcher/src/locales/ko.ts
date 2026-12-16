@@ -302,7 +302,7 @@ export default {
   "Connection failed.": "연결할 수 없습니다.",
   "Network request failed.": "네트워크 요청에 실패했습니다.",
   "VIctory performance (experimental)": "VIctory 성능 (실험적)",
-  "Enables lazy compilation with draw history. On Radeon, prioritizes waiting frames over background reads. New scenes may stutter.": "그리기 기록을 사용해 필요할 때 컴파일합니다. Radeon에서는 백그라운드 읽기보다 대기 중인 프레임을 우선합니다. 새 장면에서 끊김이 생길 수 있습니다.",
+  "Prioritizes waiting frames on Radeon. Uses draw history when lazy compilation is enabled. Streaming may slow down.": "Radeon에서 대기 중인 프레임을 우선합니다. 지연 컴파일이 켜져 있으면 렌더링 기록을 사용합니다. 로딩이 느려질 수 있습니다.",
   "GPU crash details": "GPU 오류 세부 정보",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "GPU 오류 발생 시 launcher.log에 추가 정보를 기록합니다. 성능이 저하될 수 있습니다.",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "이 버전에는 x86-64-v3 CPU가 필요합니다. 사용할 수 없는 기능은 {0}입니다.",

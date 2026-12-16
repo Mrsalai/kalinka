@@ -877,16 +877,13 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
         if lanes.finished_waiters > 0 {
             scheduler.finished.notify_all();
         }
-        // Adapted from VIctory Bogdy v2.4.0, d38b4ba. Never sleep with the scheduler locked.
+        // Adapted from VIctory Bogdy v2.4.0, d38b4ba. Yield only after releasing the scheduler lock.
         if can_yield_read(burst, reader, lanes.finished_waiters)
             && larp_gpu::list::victory_yield_requested()
             && !lanes.lanes.values().any(|lane| lane.class >= 2 && !lane.reads.is_empty())
         {
             drop(lanes);
-            let stop = std::time::Instant::now() + std::time::Duration::from_millis(4);
-            while larp_gpu::list::victory_yield_requested() && std::time::Instant::now() < stop {
-                std::thread::sleep(std::time::Duration::from_micros(250));
-            }
+            std::thread::yield_now();
             lanes = scheduler.lock();
         }
     }

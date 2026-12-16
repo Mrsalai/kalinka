@@ -239,7 +239,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'victoryPerformance',
     label: 'VIctory performance (experimental)',
-    description: 'Enables lazy compilation with draw history. On Radeon, prioritizes waiting frames over background reads. New scenes may stutter.',
+    description: 'Prioritizes waiting frames on Radeon. Uses draw history when lazy compilation is enabled. Streaming may slow down.',
     control: 'toggle',
   },
   {

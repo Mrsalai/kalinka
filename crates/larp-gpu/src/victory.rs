@@ -7,7 +7,7 @@ pub(crate) fn enabled() -> bool {
     *ENABLED.get_or_init(|| {
         let on = std::env::var_os("LARP_VICTORY_PERF").is_some_and(|v| v == "1");
         if on {
-            tracing::info!("VIctory profile: selective pipeline startup, Radeon scheduling on AMD only");
+            tracing::info!("VIctory profile: enabled, draw history follows lazy compilation, Radeon scheduling on AMD only");
         }
         on
     })
