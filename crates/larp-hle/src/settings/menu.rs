@@ -6,6 +6,8 @@
 //! can delay handoff only briefly. Drawn by `larp_gpu::overlay`.
 
 mod fov;
+mod ru;
+pub(super) use ru::active as russian;
 
 use std::time::{Duration, Instant};
 
@@ -748,7 +750,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
     for word in text.split_whitespace() {
         let line = lines.last_mut().expect("one line at least");
-        if !line.is_empty() && line.len() + 1 + word.len() > width {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
             lines.push(word.to_owned());
         } else {
             if !line.is_empty() {
@@ -761,7 +763,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
-    Span { column, text: text.into(), tone }
+    Span { column, text: ru::display(text.into()), tone }
 }
 
 fn row(band: Band, spans: Vec<Span>) -> Row {
@@ -783,15 +785,16 @@ fn when_text(when: When) -> (&'static str, Tone) {
 fn title_bar(page: usize) -> Row {
     let mut title = vec![span(1, "Settings", Tone::Heading)];
     // Reserve two bracket columns per tab and one space after each.
-    let mut column = COLUMNS - PAGE_NAMES.iter().map(|name| name.len() as u16 + 3).sum::<u16>();
-    for (i, name) in PAGE_NAMES.iter().enumerate() {
+    let names = PAGE_NAMES.map(|name| ru::tr(name));
+    let mut column = COLUMNS - names.iter().map(|name| name.chars().count() as u16 + 3).sum::<u16>();
+    for (i, name) in names.iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
         } else {
             format!(" {name} ")
         };
-        let width = text.len() as u16 + 1;
+        let width = text.chars().count() as u16 + 1;
         title.push(span(column, text, tone));
         column += width;
     }
@@ -805,7 +808,7 @@ const LIMITER_AT: u16 = 10;
 /// What limits the frame rate now (`larp_gpu::overlay::advisor`), under
 /// the title on every page, so opening F10 says what to change.
 fn limiter_row() -> Row {
-    let (text, tone) = advisor::limiter();
+    let (text, tone) = ru::limiter();
     row(Band::Plain, vec![span(1, "Limiter:", Tone::Dim), span(LIMITER_AT, text, tone)])
 }
 
@@ -934,7 +937,7 @@ fn show_controls(s: &State) {
 
     rows.push(rule());
     let about_text = list.get(at).map_or("", |&item| control_row_view(item).3);
-    let mut about = wrap(about_text, (COLUMNS - 2) as usize);
+    let mut about = wrap(ru::tr(about_text), (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
@@ -947,7 +950,7 @@ fn show_controls(s: &State) {
     } else {
         "Applies immediately and saves to bindings.ini. Hotkeys: F5 on-foot, F6 cursor, F8 auto-center, [/] sens.".to_owned()
     };
-    let mut effect = wrap(&effect_text, (COLUMNS - 2) as usize);
+    let mut effect = wrap(&ru::display(effect_text), (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
     for line in effect.into_iter().take(EFFECT_ROWS) {
         rows.push(row(
@@ -960,6 +963,7 @@ fn show_controls(s: &State) {
         Some(p) => format!("File: {}", p.display()),
         None => "Inactive: Mouse & Keyboard disabled (LARP_MNK=0, Enabled=0, or invalid bindings.ini).".to_owned(),
     });
+    let status = ru::display(status);
     let max_status = (COLUMNS - 2) as usize;
     let status = if status.chars().count() > max_status {
         let tail: String = status
@@ -1064,7 +1068,7 @@ fn show(s: &mut State) {
     }
     rows.push(rule());
     let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(o.def.about, (COLUMNS - 2) as usize));
+    let mut about = selected.map_or_else(Vec::new, |o| wrap(ru::tr(o.def.about), (COLUMNS - 2) as usize));
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
@@ -1097,7 +1101,7 @@ fn show(s: &mut State) {
         },
         None => (String::new(), Tone::Dim, String::new()),
     };
-    let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
+    let mut effect = wrap(&ru::display(effect), (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
     for line in effect.into_iter().take(EFFECT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
@@ -1196,11 +1200,11 @@ mod tests {
 
     #[test]
     fn title_tabs_fit_with_room_between_spans_on_every_page() {
-        let names = ["Picture", "HDR & FX", "Untested", "Controls"];
+        let names = ["Picture", "HDR & FX", "Untested", "Controls"].map(|name| ru::tr(name));
         for page in 0..names.len() {
             let title = title_bar(page);
             assert_eq!(title.spans.len(), names.len() + 1);
-            assert_eq!(title.spans[0].text, "Settings");
+            assert_eq!(title.spans[0].text, ru::tr("Settings"));
             let mut end = 0;
             for span in &title.spans {
                 assert!(span.column > end, "{span:?}");
@@ -1671,8 +1675,8 @@ mod tests {
     fn the_limiter_row_fits_and_follows_the_advisor() {
         let r = limiter_row();
         assert_eq!(r.band, Band::Plain);
-        assert_eq!(r.spans[0].text, "Limiter:");
-        assert!(1 + r.spans[0].text.len() < usize::from(LIMITER_AT));
+        assert_eq!(r.spans[0].text, ru::tr("Limiter:"));
+        assert!(1 + r.spans[0].text.chars().count() < usize::from(LIMITER_AT));
         assert_eq!(r.spans[1].column, LIMITER_AT);
         // Every summary the advisor makes fits the menu's width.
         assert!(usize::from(LIMITER_AT) + advisor::SUMMARY_MOST <= usize::from(COLUMNS));

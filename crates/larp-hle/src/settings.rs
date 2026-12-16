@@ -489,6 +489,7 @@ pub fn prepare_screen_effects(path: &Path) {
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
 pub fn load(path: PathBuf) {
+    larp_gpu::overlay::set_russian(menu::russian());
     let text = match read_settings(&path) {
         Ok(Some(text)) => text,
         Ok(None) => {

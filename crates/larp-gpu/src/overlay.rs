@@ -23,6 +23,17 @@ pub mod perf;
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+static RUSSIAN: AtomicBool = AtomicBool::new(false);
+
+/// Share the F10 locale with the performance and compilation panels.
+pub fn set_russian(enabled: bool) {
+    RUSSIAN.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn russian() -> bool {
+    RUSSIAN.load(Ordering::Relaxed)
+}
+
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {

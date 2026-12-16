@@ -2389,6 +2389,11 @@ fn progress() {
 
 /// The progress panel: the count, and a bar under it.
 fn progress_panel(made: u64, of: u64, pressure: Option<Pressure>) -> crate::overlay::Panel {
+    localized_progress(made, of, pressure, crate::overlay::russian())
+}
+
+fn localized_progress(made: u64, of: u64, pressure: Option<Pressure>, ru: bool) -> crate::overlay::Panel {
+    let title = if ru { "Компиляция конвейеров" } else { "Compiling pipelines" };
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;
     let count = format!("{made} / {of}");
@@ -2399,7 +2404,7 @@ fn progress_panel(made: u64, of: u64, pressure: Option<Pressure>) -> crate::over
             Row {
                 band: Band::Plain,
                 spans: vec![
-                    Span { column: 0, text: "Compiling pipelines".into(), tone: Tone::Text },
+                    Span { column: 0, text: title.into(), tone: Tone::Text },
                     Span { column: COLUMNS - count.len() as u16, text: count, tone: Tone::Value },
                 ],
             },
@@ -2410,16 +2415,25 @@ fn progress_panel(made: u64, of: u64, pressure: Option<Pressure>) -> crate::over
         ],
     };
     if let Some(Pressure { resource, slots }) = pressure {
-        let resource = match resource {
-            super::MemoryLimit::Commit => "Windows commit",
-            super::MemoryLimit::Ram => "available RAM",
+        let text = if ru {
+            let reason = match resource {
+                super::MemoryLimit::Commit => "Лимит памяти Windows",
+                super::MemoryLimit::Ram => "Мало свободной ОЗУ",
+            };
+            format!("{reason}. Потоков: до {slots}")
+        } else {
+            let resource = match resource {
+                super::MemoryLimit::Commit => "Windows commit",
+                super::MemoryLimit::Ram => "available RAM",
+            };
+            let workers = if slots == 1 { "worker" } else { "workers" };
+            format!("Low {resource} - up to {slots} {workers}")
         };
-        let workers = if slots == 1 { "worker" } else { "workers" };
         panel.rows.push(Row {
             band: Band::Plain,
             spans: vec![Span {
                 column: 0,
-                text: format!("Low {resource} - up to {slots} {workers}"),
+                text,
                 tone: Tone::Value,
             }],
         });
@@ -4683,6 +4697,18 @@ mod tests {
     }
 
     #[test]
+    fn progress_russian_banner_fits() {
+        for resource in [crate::pipeline::MemoryLimit::Ram, crate::pipeline::MemoryLimit::Commit] {
+            let panel = localized_progress(102566, 102567, Some(Pressure { resource, slots: 16 }), true);
+            let spans = &panel.rows[0].spans;
+            assert_eq!(spans[0].text, "Компиляция конвейеров");
+            assert!(spans[0].text.chars().count() < usize::from(spans[1].column));
+            assert_eq!(spans[1].text, "102566 / 102567");
+            assert!(panel.rows[2].spans[0].text.chars().count() <= usize::from(panel.columns));
+        }
+    }
+
+    #[test]
     fn progress_tracks_memory_pressure_even_when_counts_are_unchanged() {
         let mut queue = Queue::new();
         let p = Arc::new(Pending::new(Vec::new(), None));
@@ -4694,7 +4720,7 @@ mod tests {
             (6527, 2500, "Low available RAM - up to 2 workers"),
         ] {
             assert!(queue.pause_for_memory(2, || Some((commit << 20, phys << 20))));
-            let panel = progress_panel(17, 42, queue.pressure(8));
+            let panel = localized_progress(17, 42, queue.pressure(8), false);
             assert_eq!(panel.rows[2].spans[0].text, message);
             assert!(message.len() <= usize::from(panel.columns));
             assert_eq!(queue.pressure(1), None);
