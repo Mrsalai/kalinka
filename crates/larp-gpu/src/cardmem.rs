@@ -141,7 +141,8 @@ impl Figures {
     /// full. A launch cap or the system budget alone never counts, or a cap under the use
     /// would hold every band coarsest and cycle thin/regrow.
     fn card_full(&self, ceiling: u64) -> bool {
-        ceiling > DEVICE_RESERVE && self.used >= ceiling - DEVICE_RESERVE
+        let reserve = device_reserve(ceiling);
+        ceiling > reserve && self.used >= ceiling - reserve
     }
 
     // vkd3d-proton (Linux) never reports use above the DXGI budget, so `used > budget` never fires there.
@@ -244,14 +245,27 @@ pub(crate) fn fresh_figures() -> Option<Figures> {
     })
 }
 
-/// What the device keeps for the display, other processes and the driver, under
-/// the NVML ceiling ([`effective_budget`]).
-const DEVICE_RESERVE: u64 = 800 << 20;
+/// The least the device keeps for the display, other processes and the driver,
+/// under the NVML ceiling ([`device_reserve`]). It was 800 MB, which thinned
+/// textures with over a gigabyte of the card free.
+const DEVICE_RESERVE_LEAST: u64 = 512 << 20;
+/// How far the target stays under the live brake's release line.
+const RELEASE_ROOM: u64 = 64 << 20;
+
+/// What the device keeps under the NVML ceiling `ceiling` ([`effective_budget`]):
+/// [`DEVICE_RESERVE_LEAST`], more on a small card, so the target (the budget less a
+/// thirty-second of it) stays under the live brake's release line
+/// (`pager::LIVE_RELEASE`), or the brake would never let go.
+fn device_reserve(ceiling: u64) -> u64 {
+    let margin = (ceiling / 32).max(MARGIN_LEAST);
+    (crate::pager::LIVE_RELEASE + RELEASE_ROOM).saturating_sub(margin).max(DEVICE_RESERVE_LEAST)
+}
 
 /// The least of the nonzero of the system's budget, the launch's and the
-/// device's ceiling less [`DEVICE_RESERVE`]; 0 for none.
+/// device's ceiling less [`device_reserve`]; 0 for none.
 fn effective_budget(system: u64, asked: u64, ceiling: u64) -> u64 {
-    let device = if ceiling > DEVICE_RESERVE { ceiling - DEVICE_RESERVE } else { 0 };
+    let reserve = device_reserve(ceiling);
+    let device = if ceiling > reserve { ceiling - reserve } else { 0 };
     [system, asked, device].into_iter().filter(|&b| b != 0).min().unwrap_or(0)
 }
 
@@ -525,6 +539,10 @@ pub(crate) fn pressure_tick(frame: u64) {
         return;
     }
     let card = figures();
+    if crate::perf_flags::live_stream_budget() {
+        let ceiling = crate::nvml::ceiling();
+        crate::pager::live_budgets(card.filter(|_| ceiling != 0).map(|f| (f.used, ceiling)));
+    }
     if card.is_some_and(release_empty_blocks) {
         // +1: the zero stamp means "never swept", due after the first second.
         let now = u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX) + 1;
@@ -1005,9 +1023,9 @@ mod tests {
         let (system, asked) = (13055 << 20, 12000 << 20);
         assert_eq!(effective_budget(system, asked, 0), asked);
         assert_eq!(effective_budget(system, 0, 0), system);
-        assert_eq!(effective_budget(system, asked, 12500 << 20), (12500 << 20) - DEVICE_RESERVE);
+        assert_eq!(effective_budget(system, asked, 12500 << 20), (12500 << 20) - DEVICE_RESERVE_LEAST);
         assert_eq!(effective_budget(system, asked, 14000 << 20), asked);
-        assert_eq!(effective_budget(system, 0, DEVICE_RESERVE), system);
+        assert_eq!(effective_budget(system, 0, DEVICE_RESERVE_LEAST), system);
     }
 
     #[test]
@@ -1024,7 +1042,7 @@ mod tests {
             assert_eq!(band.saturating_sub(adaptive_drop(CARD_FULL_PRESSURE, band)), 0);
         }
         let f = |mb: u64| Figures { budget: 13055 << 20, system: 13055 << 20, used: mb << 20 };
-        let device_full = (13055 << 20) + DEVICE_RESERVE;
+        let device_full = (13055 << 20) + DEVICE_RESERVE_LEAST;
         assert_eq!(f(13055).pressure_floor_at(device_full), CARD_FULL_PRESSURE);
         assert_eq!(f(13055).pressure_floor(), MOST_PRESSURE);
         assert_eq!(f(13007).pressure_floor_at(device_full), MOST_PRESSURE);
@@ -1039,13 +1057,26 @@ mod tests {
     #[test]
     fn only_the_device_line_not_a_launch_cap_raises_to_five() {
         let f = |used: u64| Figures { budget: 12000 << 20, system: 13000 << 20, used: used << 20 };
-        let ceiling = (12800 << 20) + DEVICE_RESERVE;
+        let ceiling = (12800 << 20) + DEVICE_RESERVE_LEAST;
         assert!(!f(12799).card_full(ceiling));
         assert!(f(12800).card_full(ceiling));
         assert!(!f(12900).card_full(0));
-        assert!(!f(5).card_full(DEVICE_RESERVE));
+        assert!(!f(5).card_full(DEVICE_RESERVE_LEAST));
         assert_eq!(f(12500).pressure_floor_at(0), MOST_PRESSURE);
         assert_eq!(f(12800).pressure_floor_at(ceiling), CARD_FULL_PRESSURE);
+    }
+
+    #[test]
+    fn the_target_stays_under_the_brake_release_line() {
+        for ceiling_mb in (3000u64..=24000).step_by(250) {
+            let ceiling = ceiling_mb << 20;
+            let budget = effective_budget(ceiling + GIB, 0, ceiling);
+            let f = Figures { budget, system: budget, used: 0 };
+            assert!(f.target() < ceiling - crate::pager::LIVE_RELEASE, "{ceiling_mb} MB");
+        }
+        // A 16 GB card keeps only the least; a small one more.
+        assert_eq!(device_reserve(13135 << 20), DEVICE_RESERVE_LEAST);
+        assert!(device_reserve(6000 << 20) > DEVICE_RESERVE_LEAST);
     }
 
     #[test]

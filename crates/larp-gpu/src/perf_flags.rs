@@ -48,6 +48,14 @@ pub(crate) fn heap_grow_one() -> bool {
     )
 }
 
+/// An emergency brake on the title's native stream pool budget: held at the pool's use while
+/// the card is nearly full (`crate::pager::live_budgets`, `LARP_LIVE_STREAM_BUDGET`, default on).
+#[inline]
+pub(crate) fn live_stream_budget() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_LIVE_STREAM_BUDGET", "the native stream pool budget held at its use while the card is nearly full")
+}
+
 /// Read-only title textures committed not resident and made resident by the
 /// paging queue, the host queues waiting for it (`crate::residency`,
 /// `LARP_ASYNC_RESIDENT`, default on).

@@ -88,7 +88,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -465,6 +465,26 @@ const NVIDIA_WINE_MOST: u64 = 3000 << 20;
 /// that call's arguments, and no hand-out comes before it. A budget is a
 /// multiple of 64 KiB. A target at or above the native pool changes nothing.
 fn lower_categories() {
+    // A re-open that leaves the budgets alone must not leave an earlier open's values to act on.
+    *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let t = title();
+    // SAFETY: init is paused and the title's native pool counter is live.
+    let own = unsafe { (t.budget as *const u64).read_volatile() };
+    if own != 0 {
+        *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Live {
+            cap: own,
+            now: own,
+            wrote: own,
+            changed: None,
+            gone_since: None,
+            engaged: false,
+            refused: REFUSED_FOR_BUDGET.load(Relaxed),
+            starve_since: None,
+            hold_until: None,
+            clock: Instant::now(),
+        });
+    }
+    LIVE_CEILING.store(0, Relaxed);
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
@@ -475,9 +495,6 @@ fn lower_categories() {
     if asked == 0 {
         return;
     }
-    let t = title();
-    // SAFETY: init is paused and the title's native pool counter is live.
-    let own = unsafe { (t.budget as *const u64).read_volatile() };
     if own == 0 || asked >= own {
         tracing::warn!(
             asked_mb = asked >> 20,
@@ -499,6 +516,197 @@ fn lower_categories() {
         mb(0),
         mb(1)
     );
+}
+
+/// What [`live_budgets`] keeps of the title's native pool budget.
+struct Live {
+    /// The native budget the title booted with (the most), the value now written, and the
+    /// one we last wrote: another value in the title's counter is its own write.
+    cap: u64,
+    now: u64,
+    wrote: u64,
+    /// Milliseconds on `clock` of the last write, and
+    /// since when the card's figures have been missing.
+    changed: Option<u64>,
+    gone_since: Option<u64>,
+    /// Whether the brake is on ([`live_step`]).
+    engaged: bool,
+    /// The cumulative budget refusals at the last tick, since when they have risen at every
+    /// tick while lowered, and until when no lowering follows a starved raise.
+    refused: u64,
+    starve_since: Option<u64>,
+    hold_until: Option<u64>,
+    clock: Instant,
+}
+
+/// The most the elastic budget may write while live has lowered the budget: live's value now
+/// (0: no limit). Elastic would otherwise undo a lowering within a few frames.
+static LIVE_CEILING: AtomicU64 = AtomicU64::new(0);
+/// The elastic budget's last write: a counter holding it is elastic's, not the title's.
+static ELASTIC_WROTE: AtomicU64 = AtomicU64::new(0);
+
+static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+
+/// The native budget never goes under this, nor under the title's pool use: a budget under
+/// the use made the title refuse loads by the thousand, hitch and reload the world. At the use
+/// it only stops the pool's growth, and the title evicts its own lowest priority to load more.
+const LIVE_LEAST: u64 = 2048 << 20;
+/// A live write needs the budget to move this much (except to reach the boot one). A lowering
+/// goes at most [`LIVE_STEP`] at a time (but for the first, from the boot value, which frees
+/// nothing) and not within [`LIVE_EVERY_MS`] of the last write.
+const LIVE_DEADBAND: u64 = 64 << 20;
+const LIVE_STEP: u64 = 256 << 20;
+const LIVE_EVERY_MS: u64 = 5_000;
+/// The brake engages this near the card's ceiling and lets go this far under it.
+const LIVE_ENGAGE: u64 = 400 << 20;
+pub(crate) const LIVE_RELEASE: u64 = 800 << 20;
+/// Figures missing this long with the budget lowered: the boot value returns.
+const LIVE_GONE_MS: u64 = 30_000;
+/// Refusals rising at every tick this long with the budget lowered: it goes up one step and no
+/// lowering follows for [`LIVE_HOLD_MS`].
+// Long enough that the refusals a lowering causes while the title evicts do not count as starving.
+const LIVE_STARVED_MS: u64 = 15_000;
+const LIVE_HOLD_MS: u64 = 10_000;
+
+/// The budget to write now, if any: an emergency brake. `pool` is the title's pool use, `card`
+/// the card's use and `ceiling` what it can hold (NVML's). The brake engages when `card` is
+/// within [`LIVE_ENGAGE`] of `ceiling` and lets go once it is [`LIVE_RELEASE`] under it (in
+/// between it holds). Engaged, the budget is the pool's use (at least [`LIVE_LEAST`], at most
+/// the boot value): that stops the pool's growth without forcing an eviction, and it may follow
+/// the use down by [`LIVE_STEP`] per [`LIVE_EVERY_MS`], never under it. Released, the boot value
+/// returns at once. Past the card's target but clear of the ceiling nothing is done: holding the
+/// budget at the use there made the title refuse its loads by the thousand.
+fn live_step(l: &mut Live, pool: u64, card: u64, ceiling: u64, at_ms: u64) -> Option<u64> {
+    if ceiling == 0 {
+        return None;
+    }
+    if card > ceiling.saturating_sub(LIVE_ENGAGE) {
+        l.engaged = true;
+    } else if card < ceiling.saturating_sub(LIVE_RELEASE) {
+        l.engaged = false;
+    }
+    if !l.engaged && l.now >= l.cap {
+        return None;
+    }
+    let want = if l.engaged { pool.max(LIVE_LEAST).min(l.cap) } else { l.cap };
+    let want = if want < l.now {
+        if l.hold_until.is_some_and(|h| at_ms < h) || l.changed.is_some_and(|c| at_ms.saturating_sub(c) < LIVE_EVERY_MS) {
+            return None;
+        }
+        // The first lowering, from the boot value, goes straight to the use: it frees nothing.
+        if l.now >= l.cap { want } else { want.max(l.now.saturating_sub(LIVE_STEP)) }
+    } else {
+        want
+    };
+    if want == l.now || (want.abs_diff(l.now) < LIVE_DEADBAND && want != l.cap) {
+        return None;
+    }
+    l.now = want;
+    l.changed = Some(at_ms);
+    Some(want)
+}
+
+/// Whether the card's figures have been missing for [`LIVE_GONE_MS`] with the budget lowered.
+fn live_gone(l: &mut Live, present: bool, at_ms: u64) -> bool {
+    if present || l.now >= l.cap {
+        l.gone_since = None;
+        return false;
+    }
+    at_ms.saturating_sub(*l.gone_since.get_or_insert(at_ms)) >= LIVE_GONE_MS
+}
+
+/// What a tick of [`live_budgets`] asks for.
+#[derive(Debug, PartialEq)]
+enum LiveAct {
+    /// The title's counter is not what we wrote: adopt it as the boot value.
+    Resync(u64),
+    Write(u64, &'static str),
+}
+
+/// One tick's decision, from the title's counter `seen`, its pool use `used`, its cumulative
+/// budget refusals `refused`, the elastic budget's last write `elastic`, the card's
+/// `(used, ceiling)` and the time `at`.
+fn live_decide(l: &mut Live, seen: u64, used: u64, refused: u64, elastic: u64, card: Option<(u64, u64)>, at: u64) -> Option<LiveAct> {
+    if seen != l.wrote {
+        l.gone_since = None;
+        if seen == elastic {
+            // The elastic budget moves the counter within its own bounds (it may not pass our
+            // ceiling while lowered): follow it, the boot value is not its to change.
+            l.now = seen;
+            l.wrote = seen;
+        } else {
+            // The title wrote its own value: it is the new boot value.
+            l.cap = seen;
+            l.now = seen;
+            l.wrote = seen;
+            l.changed = Some(at);
+            return Some(LiveAct::Resync(seen));
+        }
+    }
+    let rising = refused > l.refused;
+    l.refused = refused;
+    if l.now >= l.cap || !rising {
+        l.starve_since = None;
+    } else if at.saturating_sub(*l.starve_since.get_or_insert(at)) >= LIVE_STARVED_MS {
+        l.starve_since = None;
+        l.hold_until = Some(at + LIVE_HOLD_MS);
+        l.now = l.cap.min(l.now + LIVE_STEP);
+        l.changed = Some(at);
+        l.wrote = l.now;
+        return Some(LiveAct::Write(l.now, "title starved"));
+    }
+    let old = l.now;
+    let (want, why) = if live_gone(l, card.is_some(), at) {
+        l.now = l.cap;
+        l.engaged = false;
+        l.changed = Some(at);
+        l.gone_since = None;
+        (l.cap, "the card's figures stayed missing")
+    } else {
+        let (cu, ceiling) = card?;
+        l.gone_since = None;
+        let w = live_step(l, used, cu, ceiling, at)?;
+        (w, if w < old { "the card is within 400 MB of its ceiling" } else { "the card is 800 MB under its ceiling" })
+    };
+    l.wrote = want;
+    Some(LiveAct::Write(want, why))
+}
+
+/// Steers the title's native pool budget (`g_mem_stream_pool_budget`) during play, from the
+/// pressure tick: `card` is `(used, ceiling)` of the card by NVML, `None` without them. See [`live_step`] and [`live_gone`].
+///
+/// The pager reads the budget afresh at every hand-out ([`Locked::allows`]), under the
+/// title's lock, so an aligned 8-byte store under that lock is whole to it.
+pub(crate) fn live_budgets(card: Option<(u64, u64)>) {
+    let mut g = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(l) = g.as_mut() else { return };
+    let at = u64::try_from(l.clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (used, seen) = title_use();
+    let old = l.now;
+    let elastic = ELASTIC_WROTE.load(Relaxed);
+    match live_decide(l, seen, used, REFUSED_FOR_BUDGET.load(Relaxed), elastic, card, at) {
+        None => {}
+        Some(LiveAct::Resync(v)) => {
+            LIVE_CEILING.store(0, Relaxed);
+            tracing::info!("streamed memory: the title rewrote its native pool budget to {} MB; it is the boot value now", v >> 20)
+        }
+        Some(LiveAct::Write(want, why)) => {
+            let lock = Locked::take();
+            // Hand-outs landed since the sample must not leave the budget under the use.
+            let want = want.max(lock.used());
+            l.now = want;
+            l.wrote = want;
+            LIVE_CEILING.store(if want < l.cap { want } else { 0 }, Relaxed);
+            // SAFETY: the title's pool budget, eight bytes in its image, under its lock.
+            unsafe { (lock.0.budget as *mut u64).write_volatile(want) };
+            tracing::info!(
+                "streamed memory: native pool {} MB -> {} MB (used {} MB): {why}",
+                old >> 20,
+                want >> 20,
+                used >> 20
+            );
+        }
+    }
 }
 
 /// Lowers category targets without restricting the admission of required loads.
@@ -1980,12 +2188,20 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> O
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
     let most = ELASTIC_MOST.load(Relaxed);
-    let next = |used, budget| elastic_next(budget, base, most, used, refused, calm, card, room, target);
+    // Read at each use: live may lower its ceiling while this waits for the lock.
+    let next = |used, budget| {
+        elastic_next(budget, base, elastic_most(most, LIVE_CEILING.load(Relaxed)), used, refused, calm, card, room, target)
+    };
     let (used, budget) = title_use();
     if next(used, budget) == budget {
         return None;
     }
     apply_elastic_step(&Locked::take(), next)
+}
+
+/// The elastic ceiling under live's `ceiling` (0: none); never under `base`'s own lowering.
+fn elastic_most(most: u64, ceiling: u64) -> u64 {
+    if ceiling == 0 { most } else { most.min(ceiling) }
 }
 
 // The unlocked sample only avoids taking the lock on steady frames.
@@ -1999,6 +2215,7 @@ fn apply_elastic_step(l: &Locked<'_>, step: impl FnOnce(u64, u64) -> u64) -> Opt
     // SAFETY: the title's pool budget, eight bytes in its image, written
     // under its lock as its pager reads it.
     unsafe { (l.0.budget as *mut u64).write_volatile(next) };
+    ELASTIC_WROTE.store(next, Relaxed);
     Some(next)
 }
 
@@ -2190,6 +2407,202 @@ mod tests {
             // reduced category targets. Its required loads must still fit.
             assert!(t.allows(3799 * MIB));
         });
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    fn live(now: u64) -> Live {
+        Live { cap: 6236 * MIB, now, wrote: now, changed: None, gone_since: None, engaged: false, refused: 0, starve_since: None, hold_until: None, clock: Instant::now() }
+    }
+
+    const FLOOR: u64 = 2048 * MIB;
+
+    // No refusals and no elastic write, unless a test says otherwise.
+    fn live_decide_t(l: &mut Live, seen: u64, used: u64, card: Option<(u64, u64)>, at: u64) -> Option<LiveAct> {
+        live_decide(l, seen, used, 0, 0, card, at)
+    }
+
+    // The card's ceiling in the tests below: 16 000 MB, the brake engaging above 15 600 and
+    // letting go under 15 200.
+    const C: u64 = 16_000 * MIB;
+
+    #[test]
+    fn live_budget_is_not_engaged_past_the_target_while_the_card_is_under_the_ceiling_margin() {
+        let mut l = live(6236 * MIB);
+        for (at, card) in [(0, 12_000), (10_000, 14_000), (20_000, 15_600), (30_000, 15_599)] {
+            assert_eq!(live_step(&mut l, 3700 * MIB, card * MIB, C, at), None);
+        }
+        assert_eq!((l.now, l.engaged), (6236 * MIB, false));
+        assert_eq!(live_decide_t(&mut l, 6236 * MIB, 3700 * MIB, Some((15_000 * MIB, C)), 0), None);
+    }
+
+    #[test]
+    fn live_budget_engages_within_400_mb_of_the_ceiling_holds_to_800_then_restores_at_once() {
+        let mut l = live(6236 * MIB);
+        // Engaged: the use, in one write.
+        assert_eq!(live_step(&mut l, 3700 * MIB, 15_700 * MIB, C, 0), Some(3700 * MIB));
+        assert!(l.engaged);
+        // Between 400 and 800 under the ceiling it holds, and follows the use down.
+        assert_eq!(live_step(&mut l, 3500 * MIB, 15_300 * MIB, C, 5_000), Some(3500 * MIB));
+        assert!(l.engaged);
+        // Under 800: the boot value at once, whatever the write spacing.
+        assert_eq!(live_step(&mut l, 3500 * MIB, 15_199 * MIB, C, 5_001), Some(6236 * MIB));
+        assert!(!l.engaged);
+        assert_eq!(live_step(&mut l, 3500 * MIB, 15_199 * MIB, C, 99_000), None);
+    }
+
+    #[test]
+    fn live_budget_does_nothing_without_ceiling_figures() {
+        let mut l = live(6236 * MIB);
+        assert_eq!(live_step(&mut l, 3700 * MIB, 20_000 * MIB, 0, 0), None);
+        assert!(!l.engaged);
+        assert_eq!(live_decide_t(&mut l, 6236 * MIB, 3700 * MIB, None, 0), None);
+        // (Lowered and without figures for 30 s: it restores, see the next tests.)
+    }
+
+    #[test]
+    fn live_budget_raise_and_lowering_stay_off_a_64_mb_deadband() {
+        let mut l = live(4000 * MIB);
+        l.engaged = true;
+        assert_eq!(live_step(&mut l, 3990 * MIB, 15_700 * MIB, C, 0), None);
+        assert_eq!(live_step(&mut l, 4050 * MIB, 15_700 * MIB, C, 0), None);
+        assert_eq!(live_step(&mut l, 4100 * MIB, 15_700 * MIB, C, 0), Some(4100 * MIB));
+        // The boot value is reached exactly.
+        let mut l = live(6200 * MIB);
+        l.engaged = true;
+        assert_eq!(live_step(&mut l, 6300 * MIB, 15_700 * MIB, C, 0), Some(6236 * MIB));
+    }
+
+    #[test]
+    fn live_budget_steps_down_by_at_most_256_mb_every_5_s_once_lowered() {
+        // Lowered before (now under the boot value): steps, not a jump.
+        let mut l = live(6000 * MIB);
+        assert_eq!(live_step(&mut l, 3000 * MIB, 15_700 * MIB, C, 0), Some(5744 * MIB));
+        assert_eq!(live_step(&mut l, 3000 * MIB, 15_700 * MIB, C, 4_999), None);
+        assert_eq!(live_step(&mut l, 3000 * MIB, 15_700 * MIB, C, 5_000), Some(5488 * MIB));
+    }
+
+    #[test]
+    fn live_budget_floor_holds() {
+        let mut l = live(2200 * MIB);
+        assert_eq!(live_step(&mut l, 1000 * MIB, 15_700 * MIB, C, 0), Some(2048 * MIB));
+        assert_eq!(live_step(&mut l, 1000 * MIB, 15_700 * MIB, C, 99_000), None);
+        assert_eq!(l.now, 2048 * MIB);
+    }
+
+    #[test]
+    fn live_budget_never_goes_under_the_pool_use_while_it_falls_or_grows() {
+        let mut l = live(6236 * MIB);
+        let near = Some((15_700 * MIB, C));
+        // First lowering: straight to the use. Then it follows the use down, at most 256 MB a write.
+        for (used, at, want) in [
+            (4000, 0, Some(4000)),
+            (3900, 5_000, Some(3900)),
+            (3500, 10_000, Some(3644)),
+            (3000, 15_000, Some(3388)),
+            (2000, 20_000, Some(3132)),
+            (2000, 25_000, Some(2876)),
+            // The use rises between ticks: the budget rises with it at once.
+            (3500, 25_001, Some(3500)),
+        ] {
+            let seen = l.wrote;
+            let act = live_decide_t(&mut l, seen, used * MIB, near, at);
+            let why = if want.is_some_and(|w| w * MIB < seen) { "the card is within 400 MB of its ceiling" } else { "the card is 800 MB under its ceiling" };
+            assert_eq!(act, want.map(|w| LiveAct::Write(w * MIB, why)), "used {used}");
+            assert!(l.now >= used * MIB && l.now >= FLOOR);
+        }
+    }
+
+    #[test]
+    fn live_budget_returns_to_boot_when_the_figures_stay_missing_for_thirty_seconds() {
+        let mut l = live(5000 * MIB);
+        assert!(!live_gone(&mut l, false, 0));
+        assert!(!live_gone(&mut l, false, 29_999));
+        assert!(!live_gone(&mut l, true, 30_000));
+        assert!(!live_gone(&mut l, false, 40_000));
+        assert!(live_gone(&mut l, false, 70_000));
+        assert_eq!(live_decide_t(&mut l, 5000 * MIB, 0, None, 70_001), Some(LiveAct::Write(6236 * MIB, "the card's figures stayed missing")));
+        // Nothing lowered, nothing to restore.
+        let mut l = live(6236 * MIB);
+        assert!(!live_gone(&mut l, false, 0));
+        assert!(!live_gone(&mut l, false, 100_000));
+    }
+
+    #[test]
+    fn a_rewrite_by_the_title_is_detected_and_adopted() {
+        let mut l = live(5000 * MIB);
+        let past = Some((15_700 * MIB, 16_000 * MIB));
+        assert_eq!(live_decide_t(&mut l, 6236 * MIB, 3700 * MIB, past, 0), Some(LiveAct::Resync(6236 * MIB)));
+        assert_eq!((l.cap, l.now, l.wrote), (6236 * MIB, 6236 * MIB, 6236 * MIB));
+        // Then it steps from the new value, after the write spacing.
+        assert_eq!(live_decide_t(&mut l, 6236 * MIB, 3700 * MIB, past, 1_000), None);
+        assert_eq!(live_decide_t(&mut l, 6236 * MIB, 3700 * MIB, past, 5_000), Some(LiveAct::Write(3700 * MIB, "the card is within 400 MB of its ceiling")));
+    }
+
+    #[test]
+    fn elastic_is_clamped_while_live_has_lowered_and_free_at_the_boot_value() {
+        assert_eq!(elastic_most(8000 * MIB, 5000 * MIB), 5000 * MIB);
+        assert_eq!(elastic_next(5000 * MIB, 6236 * MIB, elastic_most(8000 * MIB, 5000 * MIB), 4000 * MIB, 1, 0, 0, 0, 12_500 * MIB), 5000 * MIB);
+        assert_eq!(elastic_most(8000 * MIB, 0), 8000 * MIB);
+        assert_eq!(elastic_next(6236 * MIB, 6236 * MIB, elastic_most(8000 * MIB, 0), 4000 * MIB, 1, 0, 0, 0, 12_500 * MIB), 6268 * MIB);
+    }
+
+    #[test]
+    fn an_elastic_write_does_not_move_the_boot_value() {
+        let mut l = live(6236 * MIB);
+        assert_eq!(live_decide(&mut l, 6268 * MIB, 3700 * MIB, 0, 6268 * MIB, None, 0), None);
+        assert_eq!((l.cap, l.now, l.wrote), (6236 * MIB, 6268 * MIB, 6268 * MIB));
+        // Elastic back at its base; a value that is not elastic's is still the title's.
+        assert_eq!(live_decide(&mut l, 6236 * MIB, 3700 * MIB, 0, 6236 * MIB, None, 1), None);
+        assert_eq!(live_decide(&mut l, 4000 * MIB, 3700 * MIB, 0, 6236 * MIB, None, 2), Some(LiveAct::Resync(4000 * MIB)));
+        assert_eq!(l.cap, 4000 * MIB);
+    }
+
+    #[test]
+    fn a_title_starved_for_fifteen_seconds_gets_a_step_and_no_lowering_for_ten() {
+        let mut l = live(5000 * MIB);
+        let past = Some((15_700 * MIB, 16_000 * MIB));
+        // Just under the target, without the raise's slack: only starving moves the budget.
+        let flat = Some((15_700 * MIB, 16_000 * MIB));
+        let d = |l: &mut Live, seen, r, card, at| live_decide(l, seen, 4744 * MIB, r, 0, card, at);
+        assert_eq!(d(&mut l, 5000 * MIB, 1, past, 0), Some(LiveAct::Write(4744 * MIB, "the card is within 400 MB of its ceiling")));
+        assert_eq!(d(&mut l, 4744 * MIB, 2, flat, 1_000), None);
+        // Refusals for a few seconds after a lowering are the title evicting, not starving.
+        assert_eq!(d(&mut l, 4744 * MIB, 3, flat, 3_000), None);
+        assert_eq!(d(&mut l, 4744 * MIB, 4, flat, 14_999), None);
+        assert_eq!(d(&mut l, 4744 * MIB, 5, flat, 15_000), Some(LiveAct::Write(5000 * MIB, "title starved")));
+        // Held: past the target, nothing lowers for 10 s, then it does.
+        assert_eq!(d(&mut l, 5000 * MIB, 5, past, 24_999), None);
+        assert_eq!(d(&mut l, 5000 * MIB, 5, past, 25_000), Some(LiveAct::Write(4744 * MIB, "the card is within 400 MB of its ceiling")));
+        // A tick without new refusals restarts the count (just under the target, without the raise's
+        // slack: nothing else moves).
+        let q = |l: &mut Live, r, at| live_decide(l, 4744 * MIB, 4744 * MIB, r, 0, Some((15_700 * MIB, 16_000 * MIB)), at);
+        assert_eq!(q(&mut l, 6, 32_000), None);
+        assert_eq!(q(&mut l, 6, 35_500), None);
+        assert_eq!(q(&mut l, 7, 36_000), None);
+        assert_eq!(q(&mut l, 8, 50_999), None);
+        assert_eq!(q(&mut l, 9, 51_000), Some(LiveAct::Write(5000 * MIB, "title starved")));
+    }
+
+    #[test]
+    fn live_budget_jumps_to_the_pool_use_then_follows_it() {
+        let mut l = live(6236 * MIB);
+        let past = Some((15_700 * MIB, 16_000 * MIB));
+        assert_eq!(live_decide_t(&mut l, 6236 * MIB, 3700 * MIB, past, 0), Some(LiveAct::Write(3700 * MIB, "the card is within 400 MB of its ceiling")));
+        assert_eq!(live_decide_t(&mut l, 3700 * MIB, 3500 * MIB, past, 4_999), None);
+        assert_eq!(live_decide_t(&mut l, 3700 * MIB, 3500 * MIB, past, 5_000), Some(LiveAct::Write(3500 * MIB, "the card is within 400 MB of its ceiling")));
+        // The 2048 MB floor bounds the jump.
+        let mut l = live(6236 * MIB);
+        assert_eq!(live_decide_t(&mut l, 6236 * MIB, 1000 * MIB, past, 0), Some(LiveAct::Write(2048 * MIB, "the card is within 400 MB of its ceiling")));
+    }
+
+    #[test]
+    fn live_writes_leave_the_categories_alone() {
+        // Only the native counter has a writer after the open: the category array is never given
+        // to the live path (`live_decide` takes no `Title`), and `scale_categories` is the open's.
+        let mut l = live(6236 * MIB);
+        let act = live_decide_t(&mut l, 6236 * MIB, 3700 * MIB, Some((15_700 * MIB, 16_000 * MIB)), 0);
+        assert_eq!(act, Some(LiveAct::Write(3700 * MIB, "the card is within 400 MB of its ceiling")));
     }
 
     #[test]
