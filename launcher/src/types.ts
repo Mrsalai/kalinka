@@ -38,6 +38,7 @@ export interface Paths {
 export interface LaunchOptions {
   console: string
   resolution: string
+  victoryPerformance: boolean
   skipIntro: boolean
   streamBudget: number | null
   cardBudget: number | null
@@ -50,7 +51,6 @@ export interface LaunchOptions {
   mipBias: number | null
   subrenderWorkers: number
   lazyPipelines: boolean
-  victoryPerformance: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
   perfOverlay: boolean
   hidePipelineBanner: boolean

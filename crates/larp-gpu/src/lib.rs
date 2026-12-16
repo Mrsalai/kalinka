@@ -29,6 +29,7 @@ mod cullfirst;
 pub mod nvprofile;
 mod pix;
 mod made;
+mod victory;
 mod heaps;
 mod refill;
 mod sparse;
@@ -144,7 +145,6 @@ pub mod wcheap;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
-mod victory;
 
 pub use draw::world_drawn_for;
 pub use host::{

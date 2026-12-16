@@ -80,6 +80,7 @@ mod ds_input {
 pub struct LaunchOptions {
     pub console: String,
     pub resolution: String,
+    pub victory_performance: bool,
     pub skip_intro: bool,
     pub stream_budget: Option<u64>,
     pub card_budget: Option<u64>,
@@ -93,7 +94,6 @@ pub struct LaunchOptions {
     /// Zero lets the runtime choose based on the available CPU threads.
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
-    pub victory_performance: bool,
     pub prepare_mode: String,
     pub perf_overlay: bool,
     pub hide_pipeline_banner: bool,
@@ -124,6 +124,7 @@ impl Default for LaunchOptions {
         Self {
             console: "series-s".into(),
             resolution: DEFAULT.into(),
+            victory_performance: false,
             skip_intro: true,
             stream_budget: None,
             card_budget: None,
@@ -136,7 +137,6 @@ impl Default for LaunchOptions {
             mip_bias: None,
             subrender_workers: 0,
             lazy_pipelines: false,
-            victory_performance: false,
             prepare_mode: "full".into(),
             perf_overlay: false,
             hide_pipeline_banner: false,
