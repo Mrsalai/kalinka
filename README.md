@@ -71,7 +71,7 @@ Run `.\vodka.exe config` to see the active data and cache paths. On Windows they
 
 ### Slow first start after a reboot (Microsoft Defender)
 
-The pipeline and shader cache holds about 100,000 small files. The first time the game reads them after a reboot, Microsoft Defender's real-time protection scans each one. On a Ryzen 7 5700G (16 threads) with an RTX 3060 and the cache on a SATA SSD, the startup pipeline queue took 35 s instead of 18 s, and Defender used about two cores on average, with peaks above five. Reading the whole cache with every core takes 1.5 s once Defender has seen the files, and 56 s right after a reboot, with Defender using most of the CPU. The disk is not what makes it slow.
+The pipeline and shader cache holds about 128,000 small files, and a start reads about 42,000 of them. The first time it reads them after a reboot, Microsoft Defender's real-time protection scans each one. On a Ryzen 7 5700G (16 threads) with an RTX 3060 and the cache on a SATA SSD, the startup pipeline queue took 35 s instead of 18 s, and Defender used about two cores on average, with peaks above five. Reading the whole cache with every core takes 1.5 s once Defender has seen the files, and 56 s right after a reboot, with Defender using most of the CPU. The disk is not what makes it slow.
 
 Excluding the cache's `pipelines` and `shaders` subfolders removes most of this delay. Those two subfolders hold the small files. In the same test, the first start after a reboot dropped from 44 s to 31 s, close to the 25 s of a later start. Excluding the whole cache folder measured the same, so there is no reason to exclude more:
 
