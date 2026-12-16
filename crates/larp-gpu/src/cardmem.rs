@@ -645,15 +645,20 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     let Some(f) = look.figures else { return true };
-    if bytes > placement_room_since(f, look.placed, upscaler_on()) {
+    if bytes > placement_room_with_reserve(f, look.placed, active_feature_reserve()) {
         return false;
     }
     look.placed += bytes;
     true
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
     placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(placed))
+}
+
+fn placement_room_with_reserve(f: Figures, placed: u64, reserve: u64) -> u64 {
+    placement_cap_with_reserve(f.budget, reserve).saturating_sub(f.used.saturating_add(placed))
 }
 
 /// What the copies leave on a card under [`SHARE_UNDER`] for Ray
@@ -663,21 +668,61 @@ fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
 /// guides are about 100 MB and frame generation's input copies 30 to 45 MB
 /// a frame held, and the runtimes' own share is not reported.
 const UPSCALER_ROOM: u64 = 512 << 20;
+const NR_ROOM: u64 = 768 << 20;
+const FG_BASE_ROOM: u64 = 512 << 20;
+const FG_EXTRA_FRAME_ROOM: u64 = 128 << 20;
+const FRAME_WARP_ROOM: u64 = 256 << 20;
+
+/// Combined VRAM reserve for active/requested NGX/Streamline/XeFG/Frame Warp
+/// features whose internal runtime allocations are outside `hostmem` pools.
+/// Stacked features add up (e.g. RR + NR + 4x MFG + Frame Warp = 2,304 MiB)
+/// while idle/off runs reserve 0 bytes.
+fn feature_reserve_bytes(rr: bool, nr: bool, fg_generated_each: u32, frame_warp: bool) -> u64 {
+    let mut reserve = 0u64;
+    if rr {
+        reserve += UPSCALER_ROOM;
+    }
+    if nr {
+        reserve += NR_ROOM;
+    }
+    if fg_generated_each > 0 {
+        let extra = u64::from(fg_generated_each.saturating_sub(1).min(2));
+        reserve += FG_BASE_ROOM + extra * FG_EXTRA_FRAME_ROOM;
+    }
+    if frame_warp {
+        reserve += FRAME_WARP_ROOM;
+    }
+    reserve
+}
+
+/// Active/requested VRAM reserve for the current session's enabled NGX and
+/// frame-generation features (including pre-first-present requests so world
+/// load does not fill VRAM before Streamline/NGX creates its features).
+fn active_feature_reserve() -> u64 {
+    let fg_each = crate::dlssfg::active_or_wanted_generated_each().max(u32::from(crate::xefg::on()));
+    feature_reserve_bytes(
+        crate::rr::ready(),
+        crate::dlss::nr::reserve_active(),
+        fg_each,
+        crate::framewarp::wants_inputs(),
+    )
+}
 
 /// The use the copies placed on the card may bring the card's to: four
-/// fifths of the budget, less [`UPSCALER_ROOM`] on a card under
-/// [`SHARE_UNDER`] with Ray Reconstruction or frame generation on. A copy
-/// past it is placed in the PC's memory, which costs reads over the bus;
-/// past the budget the system pages and the device is removed.
+/// fifths of the budget, less `reserve` (clamped to half the 80% cap so small
+/// cards never collapse to zero). Applied on all card sizes -- including
+/// 12 GB / 16 GB+ GPUs -- so stacked NGX/Streamline features keep real
+/// headroom below the DXGI budget.
+fn placement_cap_with_reserve(budget: u64, reserve: u64) -> u64 {
+    let cap = budget / 10 * 8;
+    cap.saturating_sub(reserve.min(cap / 2))
+}
+
+/// Legacy single-flag copy placement cap kept for compatibility helpers/tests.
+#[cfg_attr(not(test), allow(dead_code))]
 fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     let cap = budget / 10 * 8;
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
-}
-
-/// Whether Ray Reconstruction or frame generation is on, so takes card
-/// memory of its own ([`placement_cap`]).
-fn upscaler_on() -> bool {
-    crate::rr::ready() || crate::dlssfg::generated_each() > 0
 }
 
 /// Start checking for stranded texture memory once sampled use passes the
@@ -685,9 +730,14 @@ fn upscaler_on() -> bool {
 /// A copy can still spill earlier because [`may_place`] also counts the
 /// request and placements since the sample. Adapted from Arkenoz's VODKA #1008.
 pub(crate) fn compaction_threshold(f: Figures) -> u64 {
-    compaction_threshold_for(f, upscaler_on())
+    compaction_threshold_with_reserve(f, active_feature_reserve())
 }
 
+fn compaction_threshold_with_reserve(f: Figures, reserve: u64) -> u64 {
+    f.target().saturating_sub(256 << 20).min(placement_cap_with_reserve(f.budget, reserve))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
     f.target().saturating_sub(256 << 20).min(placement_cap(f.budget, upscaler))
 }
@@ -695,7 +745,8 @@ pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
 fn placement_room() -> u64 {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
-    look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on()))
+    look.figures
+        .map_or(0, |f| placement_room_with_reserve(f, look.placed, active_feature_reserve()))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -945,6 +996,46 @@ mod tests {
         let tiny = card(2 * GIB);
         assert_eq!(compaction_threshold_for(tiny, false), tiny.target() - (256 << 20));
         assert_eq!(compaction_threshold_for(card(256 << 20), false), 0);
+    }
+
+    #[test]
+    fn feature_reserve_scales_across_stacked_ngx_and_fg_features() {
+        assert_eq!(feature_reserve_bytes(false, false, 0, false), 0);
+        assert_eq!(feature_reserve_bytes(true, false, 0, false), 512 << 20);
+        assert_eq!(feature_reserve_bytes(false, true, 0, false), 768 << 20);
+        assert_eq!(feature_reserve_bytes(false, false, 1, false), 512 << 20);
+        assert_eq!(feature_reserve_bytes(false, false, 2, false), 640 << 20);
+        assert_eq!(feature_reserve_bytes(false, false, 3, false), 768 << 20);
+        assert_eq!(feature_reserve_bytes(false, false, 0, true), 256 << 20);
+        // Stacked RR + NR + 4x MFG + Frame Warp reserves 2,304 MiB.
+        assert_eq!(feature_reserve_bytes(true, true, 3, true), 2304 << 20);
+    }
+
+    #[test]
+    fn feature_reserve_applies_to_12gb_and_16gb_cards_and_clamps_small_budgets() {
+        let stacked = feature_reserve_bytes(true, true, 3, true);
+        for budget in [11 * GIB, 15 * GIB, 16 * GIB, 24 * GIB] {
+            let base = budget / 10 * 8;
+            assert_eq!(placement_cap_with_reserve(budget, 0), base);
+            assert_eq!(placement_cap_with_reserve(budget, stacked), base - stacked);
+            let f = Figures { budget, system: budget, used: 0 };
+            assert_eq!(compaction_threshold_with_reserve(f, stacked), base - stacked);
+        }
+        // Small budget clamps reserve at half of the 80% cap so placement never hits 0.
+        let small = 2 * GIB;
+        let small_cap = small / 10 * 8;
+        assert_eq!(placement_cap_with_reserve(small, stacked), small_cap - small_cap / 2);
+    }
+
+    #[test]
+    fn placement_room_with_reserve_blocks_copies_that_invade_feature_headroom() {
+        let budget = 15 * GIB;
+        let reserve = feature_reserve_bytes(true, true, 3, true);
+        let cap = placement_cap_with_reserve(budget, reserve);
+        let f = Figures { budget, system: budget, used: cap - (64 << 20) };
+        assert_eq!(placement_room_with_reserve(f, 0, reserve), 64 << 20);
+        assert_eq!(placement_room_with_reserve(f, 64 << 20, reserve), 0);
+        assert!(placement_room_with_reserve(f, 64 << 20, 0) >= reserve);
     }
 
     // LarpCity PR #5691: the streaming pressure.
