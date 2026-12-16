@@ -572,6 +572,9 @@ mod tests {
         producer.join().unwrap();
         assert!(duration.unwrap() < Duration::from_millis(100));
         assert_eq!(count, 50);
+        // The worker has just been released with a deliberately full backlog.
+        // Check delivery separately from the normal flush acknowledgement.
+        assert!(queue.wait_drained(Duration::from_secs(5)));
         assert!(queue.flush(FLUSH_TIMEOUT));
         let log = fs::read_to_string(&path).unwrap();
         assert_eq!(log.matches("info\n").count(), QUEUE_CAP);
@@ -614,6 +617,9 @@ mod tests {
         producer.join().unwrap();
         assert!(result.unwrap() < ERROR_TIMEOUT);
         assert_eq!(before_drain.unwrap().matches("urgent failure").count(), 4);
+        // The worker has just been released with a deliberately full backlog.
+        // Check delivery separately from the normal flush acknowledgement.
+        assert!(queue.wait_drained(Duration::from_secs(5)));
         assert!(queue.flush(FLUSH_TIMEOUT));
         assert!(queue.wait_drained(Duration::ZERO));
         let log = fs::read_to_string(path).unwrap();
