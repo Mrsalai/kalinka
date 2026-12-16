@@ -1072,7 +1072,7 @@ export default {
   "Shader Cache Directory": "مجلد التخزين المؤقت للمظللات",
   "Shader Replacements Folder": "مجلد المظللات البديلة",
   "Fast": "سريع",
-  "Full prepares the most before play. Balanced uses your play history. Fast saves time but may cause more stutter in new areas.": "يجهّز «كامل» أكبر قدر قبل اللعب. يعتمد «متوازن» على ما لعبته سابقًا. يوفّر «سريع» الوقت لكن قد يزيد التقطّع في المناطق الجديدة.",
+  "Fast translates shaders. Balanced also prepares compute pipelines. Full adds graphics shader variants from your play history.": "يترجم وضع «سريع» المظللات. ويُعدّ وضع «متوازن» مسارات الحوسبة أيضًا. ويضيف وضع «كامل» نُسخ مظللات الرسومات التي استُخدمت في جلسات اللعب السابقة.",
   "{0} files scanned · {1} shaders found · {2} processed": "تم فحص {0} ملف · تم العثور على {1} مظلل · تمت معالجة {2}",
   "VODKA version": "إصدار VODKA",
   "Previous versions": "الإصدارات السابقة",

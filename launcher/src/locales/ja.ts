@@ -1003,7 +1003,7 @@ export default {
   "Shader Cache Directory": "シェーダーキャッシュのフォルダー",
   "Shader Replacements Folder": "シェーダー置き換えフォルダー",
   "Fast": "高速",
-  "Full prepares the most before play. Balanced uses your play history. Fast saves time but may cause more stutter in new areas.": "「完全」はプレイ前に最も多く準備します。「バランス」はプレイ履歴を利用します。「高速」は時間を節約できますが、新しいエリアでカクつきが増えることがあります。",
+  "Fast translates shaders. Balanced also prepares compute pipelines. Full adds graphics shader variants from your play history.": "「高速」はシェーダーを変換します。「バランス」はコンピュートパイプラインも準備します。「完全」はさらに、過去のプレイで使用したグラフィックスシェーダーのバリエーションを準備します。",
   "{0} files scanned · {1} shaders found · {2} processed": "{0} 個のファイルをスキャン · {1} 個のシェーダーを検出 · {2} 個を処理",
   "VODKA version": "VODKA のバージョン",
   "Previous versions": "以前のバージョン",

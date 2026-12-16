@@ -213,7 +213,11 @@ To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before l
 .\vodka.exe prepare-shaders 'F:\Games\Xbox Series Title' --pipelines
 ```
 
-Choose **Settings → Advanced → Shader preparation**. **Full** is the launcher default. **Balanced** prepares compute shaders and graphics shaders used in previous draws. **Fast** translates shaders without preparing pipelines. On the command line, use `--prepare-mode full`, `--prepare-mode balanced` or `--prepare-mode fast`. The CLI defaults to Fast. The existing `--pipelines` flag selects Full and cannot be combined with `--prepare-mode`.
+Choose **Settings → Advanced → Shader preparation**. All modes translate shaders. **Fast** stops there. On hardware, **Balanced** also prepares the same compute pipelines used during play. **Full**, the launcher default, additionally translates quad-mask pixel shaders recorded during earlier play. Graphics pipelines still need the game's actual render state and are prepared at launch. With `LARP_WARP=1`, Balanced checks compute and previously drawn shaders, and Full checks all translated shaders. These software checks leave hardware pipeline blobs alone.
+
+On the command line, use `--prepare-mode full`, `--prepare-mode balanced` or `--prepare-mode fast`. The CLI defaults to Fast. The existing `--pipelines` flag selects Full and cannot be combined with `--prepare-mode`.
+
+Hardware preparation checks each saved compute pipeline on the current driver. It can repair stale or damaged entries without clearing the rest of the cache. With no draw history, normal Play waits for missing graphics pipelines at first use on builds with watchdog support. This can extend the first scene load. Lazy Pipeline Compilation keeps its asynchronous behavior.
 
 ## Diagnosing long frames
 
@@ -237,6 +241,9 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_ADAPTIVE_MIP_LIMITS=1` | Experimental. Allow up to four times as many texture requests per frame after two slow frames. Keeps the game's page budget and returns to normal under RAM or VRAM pressure. Off by default. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
 | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
+| `LARP_STARTUP_WARM=smart` | Experimental. With draw history, defer unseen depth-tested color geometry to first use. This can cause first-use stalls. First launches, synchronous waits and extra retention keep full warming. Lazy mode keeps its own selection. |
+| `LARP_QUAD_PREWARM=exact` | Warm only previously used quad-mask variants. The default `all` also warms related render targets. `off` disables mask prewarming, including offline preparation. Exact can stall on first use. With warming off, a fade can briefly draw without a mask. |
+| `LARP_PIPELINE_RECOVERY=0` | Disable gradual startup worker recovery when more RAM and commit become available. |
 | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |
 | `LARP_KEEP_GRAPHICS_PIPELINES=base` | Keep extra base pipelines in RAM. `all` adds quad variants. Both can increase startup time and memory use. Extra retention stops below 4 GiB of physical or commit headroom. Leave unset for selective preloading. |
 | `LARP_RR_PREWARM_SR=0` | Skip early creation of the fallback upscaler on high-memory GPUs. |

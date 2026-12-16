@@ -232,7 +232,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'prepareMode',
     label: 'Shader preparation',
-    description: 'Full prepares the most before play. Balanced uses your play history. Fast saves time but may cause more stutter in new areas.',
+    description: 'Fast translates shaders. Balanced also prepares compute pipelines. Full adds graphics shader variants from your play history.',
     control: 'select',
     choices: [['full', 'Full'], ['balanced', 'Balanced'], ['fast', 'Fast']],
   },

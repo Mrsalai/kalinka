@@ -1212,7 +1212,7 @@ export default {
   "Shader Cache Directory": "着色器缓存目录",
   "Shader Replacements Folder": "替换着色器文件夹",
   "Fast": "快速",
-  "Full prepares the most before play. Balanced uses your play history. Fast saves time but may cause more stutter in new areas.": "完整模式在游戏前准备得最充分。平衡模式会参考之前的游玩记录。快速模式节省时间，但进入新区域时可能更卡。",
+  "Fast translates shaders. Balanced also prepares compute pipelines. Full adds graphics shader variants from your play history.": "快速模式翻译着色器。平衡模式还会准备计算管线。完整模式会额外准备之前游戏中使用过的图形着色器变体。",
   "{0} files scanned · {1} shaders found · {2} processed": "已扫描 {0} 个文件 · 找到 {1} 个着色器 · 已处理 {2} 个",
   "VODKA version": "VODKA 版本",
   "Previous versions": "历史版本",

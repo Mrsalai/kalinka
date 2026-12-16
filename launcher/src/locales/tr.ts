@@ -1072,7 +1072,7 @@ export default {
   "Shader Cache Directory": "Shader önbelleği klasörü",
   "Shader Replacements Folder": "Alternatif shader klasörü",
   "Fast": "Hızlı",
-  "Full prepares the most before play. Balanced uses your play history. Fast saves time but may cause more stutter in new areas.": "Tam, oyun öncesinde en fazla hazırlığı yapar. Dengeli, oyun geçmişini kullanır. Hızlı zaman kazandırır ancak yeni bölgelerde takılmalar artabilir.",
+  "Fast translates shaders. Balanced also prepares compute pipelines. Full adds graphics shader variants from your play history.": "Hızlı, gölgelendiricileri çevirir. Dengeli, hesaplama işlem hatlarını da hazırlar. Tam, önceki oyun oturumlarında kullanılan grafik gölgelendirici çeşitlerini ekler.",
   "{0} files scanned · {1} shaders found · {2} processed": "{0} dosya tarandı · {1} gölgelendirici bulundu · {2} işlendi",
   "VODKA version": "VODKA sürümü",
   "Previous versions": "Önceki sürümler",

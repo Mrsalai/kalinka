@@ -1250,7 +1250,7 @@ export default {
   "Shader Cache Directory": "Папка кэша шейдеров",
   "Shader Replacements Folder": "Папка замен шейдеров",
   "Fast": "Быстрая",
-  "Full prepares the most before play. Balanced uses your play history. Fast saves time but may cause more stutter in new areas.": "Полная подготовка выполняет больше работы до игры. Режим «Баланс» учитывает прошлые сеансы. Быстрая подготовка экономит время, но в новых местах возможны рывки.",
+  "Fast translates shaders. Balanced also prepares compute pipelines. Full adds graphics shader variants from your play history.": "Быстрая подготовка переводит шейдеры. Режим «Баланс» также готовит вычислительные конвейеры. Полная подготовка добавляет варианты графических шейдеров из прошлых сеансов игры.",
   "{0} files scanned · {1} shaders found · {2} processed": "Проверено файлов: {0} · Найдено шейдеров: {1} · Обработано: {2}",
   "VODKA version": "Версия VODKA",
   "Previous versions": "Прошлые версии",

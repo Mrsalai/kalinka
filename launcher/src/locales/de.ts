@@ -1072,7 +1072,7 @@ export default {
   "Shader Cache Directory": "Ordner für den Shader-Cache",
   "Shader Replacements Folder": "Ordner für Ersatz-Shader",
   "Fast": "Schnell",
-  "Full prepares the most before play. Balanced uses your play history. Fast saves time but may cause more stutter in new areas.": "Voll bereitet vor Spielbeginn am meisten vor. Ausgewogen richtet sich nach bisherigen Spielsitzungen. Schnell spart Zeit, kann aber in neuen Gebieten stärker ruckeln.",
+  "Fast translates shaders. Balanced also prepares compute pipelines. Full adds graphics shader variants from your play history.": "Schnell übersetzt Shader. Ausgewogen bereitet zusätzlich Compute-Pipelines vor. Voll ergänzt Grafikshader-Varianten aus früheren Spielsitzungen.",
   "{0} files scanned · {1} shaders found · {2} processed": "{0} Dateien durchsucht · {1} Shader gefunden · {2} verarbeitet",
   "VODKA version": "VODKA-Version",
   "Previous versions": "Frühere Versionen",

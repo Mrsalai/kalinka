@@ -1224,7 +1224,7 @@ export default {
   "Shader Cache Directory": "셰이더 캐시 폴더",
   "Shader Replacements Folder": "셰이더 교체 폴더",
   "Fast": "빠르게",
-  "Full prepares the most before play. Balanced uses your play history. Fast saves time but may cause more stutter in new areas.": "최고는 플레이 전에 가장 많이 준비합니다. 균형은 이전 플레이 기록을 사용합니다. 빠르게는 시간을 줄이지만 새 지역에서 끊김이 늘 수 있습니다.",
+  "Fast translates shaders. Balanced also prepares compute pipelines. Full adds graphics shader variants from your play history.": "빠르게는 셰이더를 변환합니다. 균형은 컴퓨트 파이프라인도 준비합니다. 최고는 이전 플레이에서 사용한 그래픽 셰이더 변형까지 준비합니다.",
   "{0} files scanned · {1} shaders found · {2} processed": "파일 {0}개 검색 · 셰이더 {1}개 발견 · {2}개 처리",
   "VODKA version": "VODKA 버전",
   "Previous versions": "이전 버전",
