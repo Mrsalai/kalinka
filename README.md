@@ -248,6 +248,11 @@ Scheduling, pipeline retention and long-frame diagnostics incorporate work from 
 
 Install Rust via rustup, Visual Studio Build Tools with the C++ x64 workload and Windows SDK, and an x64 DirectX Shader Compiler. This checkout specifies its Rust toolchain in `rust-toolchain.toml`. Set `DXC` to select a specific compiler. The launcher also needs Node.js 24, pnpm 11 and WebView2. Install NSIS for the Windows installer.
 
+For the runtime checks and the exact release shader hash comparison, use
+x64 DXC **1.8.2502.11** from the [Microsoft.Windows.SDK.CPP 10.0.26100.7175 package](https://www.nuget.org/packages/Microsoft.Windows.SDK.CPP/10.0.26100.7175).
+Keep `dxc.exe`, `dxcompiler.dll` and `dxil.dll` from that package together and set `DXC` to the full path of `dxc.exe`.
+Compiler versions can produce different DXIL hashes even when the build succeeds.
+
 Run checks from the repository root in PowerShell. The launcher check installs the locked dependencies and builds the web UI before compiling the Tauri tests. These checks do not require game files.
 
 ```powershell
