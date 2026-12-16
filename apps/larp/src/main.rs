@@ -251,6 +251,11 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
+    // A crash log named for this run takes the place of the title's
+    // `crashes.log` and covers panics from the start.
+    if let Some(crash_log) = std::env::var_os("LARP_CRASH_LOG").filter(|v| !v.is_empty()) {
+        larp_loader::log_crashes_to(std::path::PathBuf::from(crash_log));
+    }
     struct LogFlushGuard;
     impl Drop for LogFlushGuard {
         fn drop(&mut self) {

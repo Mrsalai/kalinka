@@ -131,6 +131,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
     "LARP_LOG_FILE",
+    // Diagnostic Mode's log fields, crash log and minidumps.
+    "LARP_DIAGNOSTIC",
+    "LARP_CRASH_LOG",
+    "LARP_CRASH_DUMP_DIR",
     "LARP_CARD_TIMES",
     // Private recording paths, sample position and pacing have no effect
     // on translated title shaders or the pipeline descriptions they use.
@@ -930,7 +934,8 @@ mod tests {
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
-            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
+            "LARP_LOG_FILE", "LARP_DIAGNOSTIC", "LARP_CRASH_LOG", "LARP_CRASH_DUMP_DIR",
+            "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
             "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_RAIN_FIX", "LARP_VSYNC", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];

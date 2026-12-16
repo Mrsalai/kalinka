@@ -14,19 +14,25 @@ use std::fmt::{self, Write as _};
 use std::io::Write;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
-    EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
-    EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
+    CloseHandle, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
+    EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HANDLE,
+    HMODULE, INVALID_HANDLE_VALUE,
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
     RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
+};
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-    GetModuleFileNameW, GetModuleHandleExW,
+    GetModuleFileNameW, GetModuleHandleExW, GetProcAddress,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetCurrentThreadStackLimits,
+};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
@@ -38,18 +44,42 @@ static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new()
 static SEH_LOG: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
 
 /// Also appends every unhandled-exception report and panic to `file`, so a
-/// crash can be read after the console is gone.
+/// crash can be read after the console is gone. The first call names the
+/// file (`LARP_CRASH_LOG`, when set, is given first by `main`).
+///
+/// In Diagnostic Mode (`LARP_DIAGNOSTIC`) a panic's report has its
+/// backtrace (also with `RUST_BACKTRACE`), and an unhandled exception's
+/// has the loaded modules and a minidump, written to `LARP_CRASH_DUMP_DIR`
+/// or else next to `file`.
 pub fn log_crashes_to(file: std::path::PathBuf) {
     if LOG.set(file).is_ok() {
+        if let Some(parent) = LOG.get().and_then(|path| path.parent()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
         if let Some(handle) = LOG.get().and_then(|path| open_crash_log(path).ok()) {
             let _ = SEH_LOG.set(handle);
         }
+        let diagnostic = larp_core::logging::diagnostic_mode();
+        if diagnostic && let Some(path) = LOG.get() {
+            prepare_minidumps(path);
+        }
+        let backtrace = diagnostic || std::env::var_os("RUST_BACKTRACE").is_some_and(|v| v != "0");
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             larp_core::logging::flush();
+            let trace = if backtrace {
+                format!(
+                    "\nbacktrace:\n{}",
+                    std::backtrace::Backtrace::force_capture()
+                )
+            } else {
+                String::new()
+            };
             append_to_log(&format!(
-                "larp: panic on thread {:?}: {info}\n{}",
+                "larp: panic on thread {:?} (thread id {}): {info}{trace}\n{}",
                 std::thread::current().name().unwrap_or("?"),
+                // SAFETY: no preconditions.
+                unsafe { GetCurrentThreadId() },
                 title_output()
             ));
             print(info);
@@ -770,10 +800,19 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         write_header(handle);
     }
     let file = file.as_mut().map(|f| f as &mut dyn Write);
+    let overflow = record.ExceptionCode == EXCEPTION_STACK_OVERFLOW;
+    let diagnostic = to_file && !overflow && DIAGNOSTIC.load(std::sync::atomic::Ordering::Relaxed);
+    // Once, not per sink.
+    let dump = if diagnostic {
+        // SAFETY: forwarded from the caller.
+        unsafe { write_minidump(info) }
+    } else {
+        None
+    };
     report_to_sinks(file, &mut SehStderr, |out| {
         let mut line = |l: &str| report_line(out, l);
         // A stack overflow may leave too little space for the detailed report.
-        if record.ExceptionCode == EXCEPTION_STACK_OVERFLOW {
+        if overflow {
             line(
                 fixed!(
                     160,
@@ -787,7 +826,227 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             return;
         }
         report_details(what, record, context, to_file, &mut line);
+        if diagnostic {
+            report_modules(&mut line);
+            if let Some(path) = &dump {
+                line(fixed!(700, "  minidump: {path}").as_str());
+            }
+        }
     });
+}
+
+/// Diagnostic Mode (`LARP_DIAGNOSTIC`), as [`log_crashes_to`] found it.
+static DIAGNOSTIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `MiniDumpWriteDump` of `dbghelp.dll`.
+type MiniDumpWriteDump = unsafe extern "system" fn(
+    HANDLE,
+    u32,
+    HANDLE,
+    u32,
+    *const MinidumpExceptionInformation,
+    *const std::ffi::c_void,
+    *const std::ffi::c_void,
+) -> i32;
+
+/// `MINIDUMP_EXCEPTION_INFORMATION` (`dbghelp.h` packs it to 4 bytes).
+#[repr(C, packed(4))]
+struct MinidumpExceptionInformation {
+    thread_id: u32,
+    exception_pointers: *const EXCEPTION_POINTERS,
+    client_pointers: i32,
+}
+
+/// Where Diagnostic Mode's minidumps go and the function that writes them,
+/// both found before any crash: loading a library in the exception filter
+/// could wait on a loader lock the faulting thread holds.
+struct Minidumps {
+    write: MiniDumpWriteDump,
+    /// The folder, UTF-16 without a terminator.
+    dir: Vec<u16>,
+}
+
+static MINIDUMPS: std::sync::OnceLock<Minidumps> = std::sync::OnceLock::new();
+
+/// Turns on Diagnostic Mode's reports: minidumps to `LARP_CRASH_DUMP_DIR`,
+/// else the folder of the crash log `log`.
+fn prepare_minidumps(log: &std::path::Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+
+    DIAGNOSTIC.store(true, std::sync::atomic::Ordering::Relaxed);
+    let Some(dir) = std::env::var_os("LARP_CRASH_DUMP_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| log.parent().map(std::path::Path::to_owned))
+    else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let name: Vec<u16> = "dbghelp.dll\0".encode_utf16().collect();
+    // SAFETY: the system's own dbghelp, kept loaded for the process.
+    let module = unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    if module.is_null() {
+        return;
+    }
+    // SAFETY: looks up an export of the module just loaded.
+    let Some(found) = (unsafe { GetProcAddress(module, c"MiniDumpWriteDump".as_ptr().cast()) })
+    else {
+        return;
+    };
+    // SAFETY: `MiniDumpWriteDump` has this signature.
+    let write = unsafe {
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, MiniDumpWriteDump>(found)
+    };
+    let _ = MINIDUMPS.set(Minidumps {
+        write,
+        dir: dir.as_os_str().encode_wide().collect(),
+    });
+}
+
+/// Writes a minidump of the process at the exception `info`, into fixed
+/// storage only; its path, if it did.
+///
+/// # Safety
+/// `info` is the exception being dispatched.
+unsafe fn write_minidump(info: *const EXCEPTION_POINTERS) -> Option<Text<600>> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *const std::ffi::c_void,
+            disposition: u32,
+            flags: u32,
+            template: HANDLE,
+        ) -> HANDLE;
+        fn DeleteFileW(name: *const u16) -> i32;
+    }
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const CREATE_ALWAYS: u32 = 2;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    // MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory
+    // | MiniDumpWithThreadInfo.
+    const DUMP_TYPE: u32 = 0x20 | 0x40 | 0x1000;
+
+    let dumps = MINIDUMPS.get()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let name = fixed!(64, "\\crash-{now}-pid{}.dmp", std::process::id());
+    let mut path = [0u16; 600];
+    let mut len = dumps.dir.len();
+    // Room for the name and the terminator.
+    if len + name.as_str().len() >= path.len() {
+        return None;
+    }
+    path[..len].copy_from_slice(&dumps.dir);
+    for unit in name.as_str().encode_utf16() {
+        path[len] = unit;
+        len += 1;
+    }
+    // SAFETY: a terminated path in `path`.
+    let file = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    if file == INVALID_HANDLE_VALUE || file.is_null() {
+        return None;
+    }
+    let exception = MinidumpExceptionInformation {
+        // SAFETY: no preconditions.
+        thread_id: unsafe { GetCurrentThreadId() },
+        exception_pointers: info,
+        client_pointers: 0,
+    };
+    // SAFETY: this process, an open file and the live exception pointers.
+    let written = unsafe {
+        (dumps.write)(
+            GetCurrentProcess(),
+            GetCurrentProcessId(),
+            file,
+            DUMP_TYPE,
+            &exception,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    } != 0;
+    // SAFETY: the handle opened above.
+    unsafe { CloseHandle(file) };
+    if !written {
+        // SAFETY: the same terminated path.
+        unsafe { DeleteFileW(path.as_ptr()) };
+        return None;
+    }
+    let mut shown = Text::new();
+    for ch in char::decode_utf16(path[..len].iter().copied()) {
+        let _ = shown.write_char(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+    Some(shown)
+}
+
+/// Diagnostic Mode: the loaded modules, but for Windows' own in its system
+/// folder (its graphics runtimes and drivers are kept), so a report shows
+/// the overlays, hooks and other libraries in the process.
+fn report_modules(line: &mut impl FnMut(&str)) {
+    const MAX_MODULES: usize = 128;
+    const GRAPHICS: [&str; 6] = ["d3d12", "dxgi", "nv", "amd", "igc", "vulkan"];
+    // SAFETY: a snapshot of this process's modules, closed below.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0) };
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        return;
+    }
+    // SAFETY: plain data; `dwSize` is set before the first call.
+    let mut entry: MODULEENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<MODULEENTRY32W>() as u32;
+    line("  loaded modules (but for Windows' own; base, size, path):");
+    let mut listed = 0;
+    // SAFETY: a valid snapshot and an entry of the size it says.
+    let mut more = unsafe { Module32FirstW(snap, &mut entry) } != 0;
+    while more && listed < MAX_MODULES {
+        let len = entry
+            .szExePath
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExePath.len());
+        let mut path = Text::<1100>::new();
+        for ch in char::decode_utf16(entry.szExePath[..len].iter().copied()) {
+            let _ = path.write_char(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+        let p = path.as_str();
+        let windows_own = contains_ignoring_case(p, "\\windows\\system32\\")
+            && !GRAPHICS.iter().any(|g| contains_ignoring_case(p, g));
+        if !windows_own {
+            line(
+                fixed!(
+                    1200,
+                    "    {:#x} {} KB {p}",
+                    entry.modBaseAddr as usize,
+                    entry.modBaseSize / 1024
+                )
+                .as_str(),
+            );
+            listed += 1;
+        }
+        // SAFETY: as above.
+        more = unsafe { Module32NextW(snap, &mut entry) } != 0;
+    }
+    // SAFETY: the snapshot opened above.
+    unsafe { CloseHandle(snap) };
+}
+
+fn contains_ignoring_case(text: &str, part: &str) -> bool {
+    text.as_bytes()
+        .windows(part.len())
+        .any(|w| w.eq_ignore_ascii_case(part.as_bytes()))
 }
 
 #[inline(never)]
@@ -824,6 +1083,8 @@ fn report_details(
         )
         .as_str(),
     );
+    // SAFETY: no preconditions.
+    line(fixed!(32, "  thread id {}", unsafe { GetCurrentThreadId() }).as_str());
     line(
         fixed!(
             256,
@@ -1308,6 +1569,57 @@ mod report_tests {
             unsafe { report_unhandled(&info) };
             assert_eq!(ALLOCS.replace(None), Some(0), "exception {code:#x}");
         }
+    }
+
+    #[test]
+    fn diagnostic_mode_lists_modules_and_writes_a_minidump_without_heap() {
+        // Diagnostic Mode is read once per process.
+        const CHILD: &str = "LARP_TEST_SEH_DIAGNOSTIC_LOG";
+        let Some(path) = std::env::var_os(CHILD) else {
+            let dir = std::env::temp_dir().join(format!("larp-seh-diag-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("crashes.log");
+            let dumps = dir.join("dumps");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "crash::report_tests::diagnostic_mode_lists_modules_and_writes_a_minidump_without_heap"])
+                .env(CHILD, &path)
+                .env("LARP_DIAGNOSTIC", "1")
+                .env("LARP_CRASH_DUMP_DIR", &dumps)
+                .env("LARP_SYNC_LOG", "0")
+                .env("LARP_LOG", "info")
+                .env_remove("LARP_LOG_FILE")
+                .output().unwrap();
+            let log = std::fs::read_to_string(&path).unwrap_or_default();
+            let dumped = std::fs::read_dir(&dumps)
+                .map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "dmp")).count())
+                .unwrap_or(0);
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(log.contains("larp: unhandled exception 0xc0000005 at "));
+            assert!(log.contains("  thread id "));
+            assert!(log.contains("  loaded modules "));
+            assert!(log.contains("  minidump: "), "{log}");
+            assert_eq!(dumped, 1);
+            return;
+        };
+        larp_core::logging::init();
+        log_crashes_to(path.into());
+        // SAFETY: zero is valid for these structures. The zero stack pointer
+        // stops the walk at the synthetic faulting frame.
+        let mut record: windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD =
+            unsafe { std::mem::zeroed() };
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        record.ExceptionAddress = report_unhandled as *const () as *mut _;
+        context.Rip = record.ExceptionAddress as u64;
+        let info = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: &mut context,
+        };
+        ALLOCS.set(Some(0));
+        // SAFETY: all pointers refer to live records and context above.
+        unsafe { report_unhandled(&info) };
+        assert_eq!(ALLOCS.replace(None), Some(0));
     }
 
     #[test]

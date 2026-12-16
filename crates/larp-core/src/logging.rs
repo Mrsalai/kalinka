@@ -1,10 +1,12 @@
 //! One tracing setup for every binary.
 //!
 //! Filter with `LARP_LOG` (falls back to `RUST_LOG`), e.g.
-//! `LARP_LOG=larp_loader=trace,info`. A plain release build logs info
-//! and above whatever the filter asks for; a build with the `diagnostics`
-//! feature can log every level and by default logs the layer's own debug
-//! lines too. Set `LARP_LOG_FILE` to an absolute path to mirror the same
+//! `LARP_LOG=larp_loader=trace,info`. Every build logs the levels the
+//! filter asks for; without one, a plain release build logs info and above,
+//! and a build with the `diagnostics` feature also the layer's own debug
+//! lines. Diagnostic Mode (`LARP_DIAGNOSTIC=1`) gives a release build the
+//! diagnostics build's default filter and adds the thread, file and line to
+//! each event. Set `LARP_LOG_FILE` to an absolute path to mirror the same
 //! events to a plain-text file, replacing the previous run's log.
 //!
 //! Set `LARP_SYNC_LOG=1` to write each event synchronously for debugging.
@@ -55,35 +57,43 @@ use std::time::{Duration, Instant};
 use tracing_subscriber::fmt::MakeWriter;
 
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-/// The most verbose level this build can log.
-const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
-    LevelFilter::TRACE
-} else {
-    LevelFilter::INFO
-};
+/// The filter without `LARP_LOG`: info, and in a diagnostics build or in
+/// Diagnostic Mode the debug lines of the layer's own crates (every target
+/// starting `larp`).
+fn default_filter(diagnostic: bool) -> &'static str {
+    if cfg!(feature = "diagnostics") || diagnostic {
+        "info,larp=debug"
+    } else {
+        "info"
+    }
+}
 
-/// The filter without `LARP_LOG`: info, and in a diagnostics build the
-/// debug lines of the layer's own crates (every target starting `larp`).
-const DEFAULT: &str = if cfg!(feature = "diagnostics") {
-    "info,larp=debug"
-} else {
-    "info"
-};
+/// Whether Diagnostic Mode is on: `LARP_DIAGNOSTIC` set to anything but
+/// empty, `0` or `false`.
+pub fn diagnostic_mode() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_DIAGNOSTIC").is_ok_and(|v| diagnostic_value(&v)))
+}
+
+fn diagnostic_value(v: &str) -> bool {
+    let v = v.trim();
+    !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
+}
 
 pub fn init() {
+    let diagnostic = diagnostic_mode();
     let filter = std::env::var("LARP_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
-        .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+        .unwrap_or_else(|| EnvFilter::new(default_filter(diagnostic)));
     let path = std::env::var_os("LARP_LOG_FILE");
     let writer = AsyncMakeWriter::new(path.as_deref().map(Path::new));
     let queue = writer.queue.clone();
-    if with_writer(filter, writer).try_init().is_ok()
+    if with_writer(filter, writer, diagnostic).try_init().is_ok()
         && let Some(queue) = queue
     {
         let _ = ACTIVE_TX.set(queue);
@@ -469,16 +479,23 @@ fn drain(
 
 #[cfg(test)]
 fn subscriber(filter: EnvFilter, path: Option<&Path>) -> impl tracing::Subscriber + Send + Sync {
-    with_writer(filter, AsyncMakeWriter::new(path))
+    with_writer(filter, AsyncMakeWriter::new(path), false)
 }
 
+/// `diagnostic` adds the thread's id and name and the source file and line
+/// to every event.
 fn with_writer(
     filter: EnvFilter,
     writer: AsyncMakeWriter,
+    diagnostic: bool,
 ) -> impl tracing::Subscriber + Send + Sync {
-    tracing_subscriber::registry().with(CAP).with(filter).with(
+    tracing_subscriber::registry().with(filter).with(
         tracing_subscriber::fmt::layer()
             .with_target(true)
+            .with_thread_ids(diagnostic)
+            .with_thread_names(diagnostic)
+            .with_file(diagnostic)
+            .with_line_number(diagnostic)
             .with_writer(writer),
     )
 }
@@ -504,6 +521,31 @@ mod tests {
         assert!(!log.contains("previous run"));
         assert!(!log.contains("filtered out"));
         assert!(!log.contains('\x1b'));
+    }
+
+    #[test]
+    fn every_build_logs_the_levels_the_filter_asks_for() {
+        let dir = Scratch::new("log-trace");
+        let path = dir.0.join("last run.log");
+        let sub = subscriber(EnvFilter::new("trace"), Some(&path));
+        tracing::subscriber::with_default(sub, || {
+            tracing::debug!("a debug line");
+            tracing::trace!("a trace line");
+        });
+        let log = fs::read_to_string(&path).unwrap();
+        assert!(log.contains("a debug line"));
+        assert!(log.contains("a trace line"));
+    }
+
+    #[test]
+    fn diagnostic_mode_is_off_only_for_empty_zero_or_false() {
+        for on in ["1", "true", "yes", " 1 "] {
+            assert!(diagnostic_value(on), "{on:?}");
+        }
+        for off in ["", " ", "0", "false", "FALSE"] {
+            assert!(!diagnostic_value(off), "{off:?}");
+        }
+        assert_eq!(default_filter(true), "info,larp=debug");
     }
 
     #[test]
@@ -588,7 +630,7 @@ mod tests {
         let path = dir.0.join("log");
         let (writer, gate) = stalled(&path);
         let queue = writer.queue.clone().unwrap();
-        let sub = with_writer(EnvFilter::new("info"), writer);
+        let sub = with_writer(EnvFilter::new("info"), writer, false);
         let (done, ready) = mpsc::channel();
         // A fallback that takes the real stderr lock cannot signal completion.
         let stderr = io::stderr().lock();
