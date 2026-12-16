@@ -14,6 +14,9 @@
 //! Channels), front left and right, next to the submixes that feed it. Bed
 //! minus SFX Mix (2) and Speech (3) on those two channels leaves the sounds
 //! put there directly, which is the ring (`LARP_PADSPEAKER_RING=0` drops it).
+//! It peaks some 18 dB under the voices, so it is raised by
+//! `LARP_PADSPEAKER_RING_DB` (default 18) while `PadHaptics` vibrates, as it
+//! does with every ring. The few other sounds put there directly stay low.
 //!
 //! The group indices belong to one build of the title. The mixer hook already
 //! needs that build's code at its address; on top of that nothing is taken
@@ -39,7 +42,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_GROUPS: usize = 256;
@@ -129,17 +132,45 @@ fn env_db(name: &str, default: f32) -> f32 {
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite())
         .unwrap_or(default)
-        .clamp(-40.0, 12.0)
+        .clamp(-40.0, 24.0)
+}
+
+fn seen_within(seen: &Mutex<Option<Instant>>, hold: Duration) -> bool {
+    seen.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some_and(|t| t.elapsed() < hold)
 }
 
 fn scanner_active() -> bool {
-    SCANNER_SEEN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some_and(|t| t.elapsed() < SCANNER_HOLD)
+    seen_within(&SCANNER_SEEN, SCANNER_HOLD)
+}
+
+/// Raises the ring while the pad vibrates, sliding over the frame between
+/// the two levels so the change does not click.
+fn raise_ring(ring: &mut [f32]) {
+    let to = if seen_within(&VIBRATION_SEEN, VIBRATION_HOLD) {
+        f32::from_bits(RING_GAIN.load(Ordering::Relaxed))
+    } else {
+        1.0
+    };
+    let from = f32::from_bits(RING_LAST.swap(to.to_bits(), Ordering::Relaxed));
+    let n = ring.len() as f32;
+    for (i, s) in ring.iter_mut().enumerate() {
+        *s *= from + (to - from) * (i + 1) as f32 / n;
+    }
 }
 
 static RING_ON: AtomicBool = AtomicBool::new(false);
+/// `PadHaptics` this loud (-27 dBFS) is a vibration, such as the phone's
+/// (-24 to -19); a running engine stays under it.
+const VIBRATION: f32 = 0.045;
+/// How long after the last vibration the ring stays raised.
+const VIBRATION_HOLD: Duration = Duration::from_millis(250);
+static VIBRATION_SEEN: Mutex<Option<Instant>> = Mutex::new(None);
+/// The ring's raise while the pad vibrates, and the gain its last frame
+/// ended on, both linear as f32 bits.
+static RING_GAIN: AtomicU32 = AtomicU32::new(0);
+static RING_LAST: AtomicU32 = AtomicU32::new(0);
 /// The ring's ring buffer index.
 static RING_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// The submixes' latest front-left/right frames.
@@ -189,6 +220,9 @@ pub(super) fn init() {
         flag("LARP_PADSPEAKER_RING") != Some(false),
         Ordering::Relaxed,
     );
+    let ring_db = env_db("LARP_PADSPEAKER_RING_DB", 18.0);
+    RING_GAIN.store(10f32.powf(ring_db / 20.0).to_bits(), Ordering::Relaxed);
+    RING_LAST.store(1f32.to_bits(), Ordering::Relaxed);
     let scanner_db = env_db("LARP_PADSPEAKER_SCANNER_DB", -6.0);
     let scanner_eq_db = env_db("LARP_PADSPEAKER_SCANNER_EQ_DB", -8.0);
     SCANNER_GAIN.store(10f32.powf(scanner_db / 20.0).to_bits(), Ordering::Relaxed);
@@ -231,6 +265,7 @@ pub(super) fn init() {
         haptics = HAPTICS_ON.load(Ordering::Relaxed),
         moved = MOVE.load(Ordering::Relaxed),
         gain_db,
+        ring_db,
         "padspeaker: these mix groups go to the DualSense speaker over Bluetooth (LARP_PADSPEAKER, LARP_PADSPEAKER_GROUPS, LARP_PADSPEAKER_MOVE, LARP_PADSPEAKER_GAIN_DB)"
     );
 }
@@ -372,12 +407,22 @@ pub(super) unsafe fn observe(base: usize, group: usize) {
         }
         if index == 0
             && RING_ON.load(Ordering::Relaxed)
-            && let Some(ring) = ring_of(group)
+            && let Some(mut ring) = ring_of(group)
         {
+            raise_ring(&mut ring);
             push(RING_SLOT.load(Ordering::Relaxed), &ring);
         }
-        if HAPTICS_ON.load(Ordering::Relaxed) && group == haptics_at {
-            take_haptics(group);
+        if group == haptics_at {
+            if (0..2).any(|c| {
+                channel_of(group, c).is_some_and(|x| x.iter().any(|s| s.abs() > VIBRATION))
+            }) {
+                *VIBRATION_SEEN
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+            }
+            if HAPTICS_ON.load(Ordering::Relaxed) {
+                take_haptics(group);
+            }
             return;
         }
         if index == SCANNER_GROUP {
@@ -964,6 +1009,8 @@ mod tests {
         RING_ON.store(true, Ordering::Relaxed);
         HAPTICS_ON.store(true, Ordering::Relaxed);
         MOVE.store(true, Ordering::Relaxed);
+        RING_GAIN.store(2f32.to_bits(), Ordering::Relaxed);
+        RING_LAST.store(1f32.to_bits(), Ordering::Relaxed);
         SCANNER_GAIN.store(0.5f32.to_bits(), Ordering::Relaxed);
         *rings() = vec![VecDeque::new(); 2];
         ENABLED.store(true, Ordering::Relaxed);
@@ -1019,6 +1066,22 @@ mod tests {
         assert_eq!(haptics().len(), super::super::FRAME);
         assert_eq!(haptics()[0], [0.5, -0.5]);
         assert!(taken().is_empty());
+
+        // The phone vibrates with its ring: the ring slides up, then holds.
+        m.step(0);
+        let ring = taken();
+        assert!(ring[0] < 0.31 && (ring[255] - 0.6).abs() < 1e-5, "{ring:?}");
+        assert!(ring.windows(2).all(|w| w[1] - w[0] < 0.01));
+        m.step(0);
+        assert!(taken().iter().all(|s| (s - 0.6).abs() < 1e-5));
+        // A running engine is no ring, so it comes back down.
+        std::thread::sleep(VIBRATION_HOLD);
+        m.set(126, 0.035, 0.035);
+        m.step(126);
+        m.step(0);
+        assert!((taken()[255] - 0.3).abs() < 1e-5);
+        m.step(0);
+        assert!(taken().iter().all(|s| (s - 0.3).abs() < 1e-5));
 
         // While the scanner plays, the voice is softened.
         m.step(79);
