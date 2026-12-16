@@ -1807,6 +1807,48 @@ fn largest_first() -> bool {
     })
 }
 
+// Keep the direct search for short batches and short queues.
+const INDEX_BATCH: usize = 48;
+
+// The submission holds READY throughout promotion. For a large, scattered
+// batch, walk the queue once instead of searching and shifting it for
+// each pending recording.
+fn promote_indexed(
+    pending: &[Arc<Recording>],
+    ready: &mut ReadyQueue,
+) -> (Option<Arc<Recording>>, usize) {
+    let mut ranks =
+        crate::host::FastMap::with_capacity_and_hasher(pending.len(), Default::default());
+    // A list can occur more than once in a submission. Keep the first rank.
+    for (index, rec) in pending.iter().enumerate().rev() {
+        ranks.insert(Arc::as_ptr(rec), index);
+    }
+    // A recording has at most one queue entry (Inner::scheduled). Move
+    // that entry into its submission rank without changing the Arc count.
+    let mut picked = vec![None; pending.len()];
+    // Each iteration consumes one original entry. Appending unrelated
+    // work at the tail preserves its FIFO order, even across a wrap.
+    for _ in 0..ready.queue.len() {
+        let rec = ready.queue.pop_front().unwrap();
+        if let Some(&index) = ranks.get(&Arc::as_ptr(&rec))
+            && !rec.done()
+            && picked[index].is_none()
+        {
+            picked[index] = Some(rec);
+        } else {
+            ready.queue.push_back(rec);
+        }
+    }
+    let mut ordered = picked.into_iter().flatten();
+    let first = ordered.next();
+    let mut remaining = 0;
+    for rec in ordered.rev() {
+        ready.queue.push_front(rec);
+        remaining += 1;
+    }
+    (first, remaining.min(ready.idle))
+}
+
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
 // submission slots. Cache each key once as workers advance during the sort.
 fn promote_pending(
@@ -1821,6 +1863,16 @@ fn promote_pending(
     let mut ready = held(queue);
     if ready.queue.is_empty() {
         return (None, 0);
+    }
+    if pending.len() >= INDEX_BATCH && ready.queue.len() >= INDEX_BATCH {
+        // Keep removing near-front entries directly when the queue already
+        // follows submission priority. Completed jobs need no search.
+        let Some(first) = pending.iter().find(|r| !r.done()) else {
+            return (None, 0);
+        };
+        if !ready.queue.iter().take(4).any(|r| Arc::ptr_eq(first, r)) {
+            return promote_indexed(pending, &mut ready);
+        }
     }
     for rec in pending {
         if !rec.done()
@@ -3393,6 +3445,46 @@ mod scheduler_tests {
             assert!(Arc::ptr_eq(&ready.queue[0], expected[1]));
             assert!(Arc::ptr_eq(&ready.queue[1], expected[2]));
             assert!(Arc::ptr_eq(&ready.queue[2], &other));
+        }
+    }
+
+    #[test]
+    fn promotion_matches_submission_priority_on_a_scattered_queue() {
+        for count in [INDEX_BATCH - 2, INDEX_BATCH - 1, INDEX_BATCH] {
+            for by_size in [false, true] {
+                let batch: Vec<_> = (0..count)
+                    .map(|i| {
+                        let rec = Arc::new(Recording::new([0, 2, 3][i % 3]));
+                        rec.handed_words.store((i % 5) as u64 + 1, Release);
+                        rec
+                    })
+                    .collect();
+                // One completed, one running, and one repeated submission slot.
+                batch[0].done.store(true, Release);
+                let mut pending = batch.clone();
+                pending.push(batch[2].clone());
+                let mut expected = batch[2..].to_vec();
+                expected.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
+
+                // Unrelated work at the front and between batch entries stays FIFO.
+                let other: Vec<_> = (0..8).map(|_| job(false)).collect();
+                let mut queue: VecDeque<_> = other[..6].iter().cloned().collect();
+                queue.extend(batch[2..].iter().rev().cloned());
+                queue.insert(10, other[6].clone());
+                queue.push_back(other[7].clone());
+                let idle = if by_size { 3 } else { count };
+                let ready = Mutex::new(ReadyQueue { queue, idle });
+
+                let (first, wake) = promote_pending(&mut pending, &ready, by_size);
+                assert!(Arc::ptr_eq(&first.unwrap(), &expected[0]));
+                assert_eq!(wake, idle.min(expected.len() - 1));
+                let ready = held(&ready);
+                let rest = expected[1..].iter().chain(&other);
+                assert_eq!(ready.queue.len(), expected.len() - 1 + other.len());
+                for (got, want) in ready.queue.iter().zip(rest) {
+                    assert!(Arc::ptr_eq(got, want));
+                }
+            }
         }
     }
 
