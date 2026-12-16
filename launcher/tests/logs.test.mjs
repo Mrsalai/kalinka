@@ -106,13 +106,23 @@ test('filtered rows append once per frame, preserve matching text, and expire wi
   let copied
   navigator.clipboard = { writeText: text => { copied = text } }
   await runLogAction('copy-logs')
-  assert.equal(copied, '[13:00] [stdout] ' + shader.text + '\n')
+  assert.equal(copied, '[13:00] [stdout] [WARN] ' + shader.text + '\n')
   appendLogs(Array(MAX_LOG_LINES).fill(game), '13:03')
   queue.shift()()
   assert.equal(rows.childElementCount, 0)
   assert.equal(empty.textContent, 'No lines match.')
   await runLogAction('clear-logs')
   assert.match(empty.textContent, /No logs yet/)
+  Object.assign(state, { logFilter: 'all', logSearch: 'x' })
+  const dense = 'x'.repeat(8192) + ' tail'
+  appendLogs([{ ...game, text: dense }], '13:04')
+  queue.shift()()
+  const pieces = rows.firstElementChild.children[2].children
+  assert.equal(pieces.filter(part => part.tag === 'mark').length, 16)
+  assert.equal(pieces.map(part => part.textContent ?? part).join(''), dense)
+  await runLogAction('copy-logs')
+  assert.equal(copied, '[13:04] [stderr] [INFO] ' + dense + '\n')
+  await runLogAction('clear-logs')
 })
 
 const crash = {
