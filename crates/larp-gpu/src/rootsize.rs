@@ -187,10 +187,18 @@ pub(crate) fn bound(compute: bool, uav: bool, slot: u32, address: u64) -> Option
         SET.with(|set| {
             let entry = &set[usize::from(compute)];
             let (at, size, frame) = entry.get();
-            (at == address && crate::frame::current().saturating_sub(frame) <= 1).then(|| {
+            if at != address {
+                // Another address: a carry for this one stays pending.
+                return None;
+            }
+            if crate::frame::current().saturating_sub(frame) > 1 {
+                // The window has passed: the carry is used up, cleared here
+                // so no later bind of this address takes it again.
                 entry.set((0, 0, 0));
-                size
-            })
+                return None;
+            }
+            entry.set((0, 0, 0));
+            Some(size)
         })
         .filter(|&size| size > 0)
     };
@@ -320,5 +328,44 @@ pub(crate) fn report(frames: f64) {
             tally.past
         ),
         None => tracing::debug!("  root view sizes past the end of our copy of the buffer: none"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A carried size is used up: once the frame window has passed it is
+    /// cleared, and a later bind of the same address takes nothing until a
+    /// setter stores again.
+    #[test]
+    fn a_carry_past_its_window_is_cleared_and_never_taken_again() {
+        hooked();
+        learned(false, 0x1000, 4096);
+
+        // Within the window the carry is taken, and used up.
+        assert_eq!(bound(false, false, 0, 0x1000), Some(4096));
+        assert_eq!(bound(false, false, 0, 0x1000), None);
+
+        // A carry stored now, then the window passes: the bind takes nothing.
+        learned(false, 0x1000, 4096);
+        crate::frame::advance_frames(2);
+        assert_eq!(bound(false, false, 0, 0x1000), None);
+        // And the cell is cleared, not left live for a later bind.
+        assert_eq!(SET.with(|set| set[0].get()), (0, 0, 0));
+
+        // The stale entry is gone: the same address binds again with no
+        // setter and takes nothing, however many times.
+        assert_eq!(bound(false, false, 0, 0x1000), None);
+        assert_eq!(bound(false, false, 0, 0x1000), None);
+
+        // A setter after that carries again, within the window.
+        learned(false, 0x1000, 8192);
+        assert_eq!(bound(false, false, 0, 0x1000), Some(8192));
+
+        // A bind of another address leaves a pending carry for this one.
+        learned(false, 0x2000, 512);
+        assert_eq!(bound(false, false, 0, 0x3000), None);
+        assert_eq!(bound(false, false, 0, 0x2000), Some(512));
     }
 }
