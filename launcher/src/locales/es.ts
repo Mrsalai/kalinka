@@ -1181,6 +1181,7 @@ export default {
   "The change was not made (administrator approval canceled or failed).": "No se realizó el cambio. Se canceló la autorización de administrador o se produjo un error.",
   "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.": "La memoria reservada para shaders del controlador tiene el valor predeterminado de 512 MB. En tarjetas de 8 GB, la GPU puede reiniciarse con el error 0x887A0005.",
   "The files the game checks at start are there.": "Están presentes los archivos que el juego comprueba al iniciarse.",
+  "An anim.rpf entry exceeded its expected size. Verify your game files and check that they match the same release.": "Una entrada de anim.rpf superó el tamaño esperado. Verifica los archivos del juego y comprueba que sean de la misma versión.",
   "The game could not read packs.rpf. Verify your game files and try again.": "El juego no pudo leer packs.rpf. Verifica los archivos del juego y vuelve a intentarlo.",
   "The game read only zeros from a compressed archive entry twice. Verify your game files and check the storage drive.": "El juego leyó dos veces una entrada comprimida de un archivo y en ambos casos solo obtuvo ceros. Verifica los archivos del juego y revisa la unidad de almacenamiento.",
   "This PC has more than one GPU. Windows may run the game on the integrated one (very slow, or 0xC0000409 crashes).": "Este PC tiene varias GPU. Windows podría ejecutar el juego con la integrada, lo que puede causar mucha lentitud o cierres con el error 0xC0000409.",

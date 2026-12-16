@@ -60,6 +60,7 @@ pub(super) struct ArchiveFailure {
     pub(super) offset: u64,
     pub(super) file: String,
     pub(super) zeros: bool,
+    oversized_anim: bool,
 }
 
 impl ArchiveFailure {
@@ -84,7 +85,19 @@ impl ArchiveFailure {
                     size.parse::<u32>().is_ok_and(|n| n != 0)
                         && s.split_once(' ').is_some_and(|(read, _)| read == size)
                 });
-        if !packs && !zeros {
+        // #2878 has a single terminal decode failure before the resource
+        // breakpoint. A short read or a free-form request name is not enough.
+        let oversized_anim = file == "anim.rpf"
+            && cause == "output exceeds destination"
+            && fields.strip_prefix("source_size=").and_then(|s| s.split_once(" read="))
+                .is_some_and(|(size, rest)| {
+                    size.parse::<u32>().is_ok_and(|n| n > 0)
+                        && rest.split_once(" destination_size=").is_some_and(|(read, tail)| {
+                            read == size && tail.split_once(' ').is_some_and(|(dest, _)|
+                                dest.parse::<u32>().is_ok_and(|n| n > 0))
+                        })
+                });
+        if !packs && !zeros && !oversized_anim {
             return None;
         }
         Some(Self {
@@ -93,6 +106,7 @@ impl ArchiveFailure {
             offset: offset.parse().ok()?,
             file: file.to_owned(),
             zeros,
+            oversized_anim,
         })
     }
 }
@@ -143,6 +157,14 @@ impl Diagnostics {
             // first-chance stack (up to 40 frames plus registers and TLS).
             let pair = std::mem::take(&mut self.archive_failures);
             self.archive_fault = match pair {
+                [_, Some(b)]
+                    if b.oversized_anim
+                        && b.at.elapsed() <= Duration::from_secs(2)
+                        && self.stderr_lines - b.line < 64
+                        && archive_breakpoint(trimmed) =>
+                {
+                    Some((Instant::now(), "An anim.rpf entry exceeded its expected size. Verify your game files and check that they match the same release."))
+                }
                 [Some(a), Some(b)]
                     if a.at.elapsed() <= Duration::from_secs(2)
                         && self.stderr_lines - a.line < 64
