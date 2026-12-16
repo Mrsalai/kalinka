@@ -425,6 +425,10 @@ function renderSetupRow(check: SetupCheck): string {
   const busy = state.setupBusy === check.id
   const result = state.setupResults[check.id]
   const flags = [check.admin ? t('Admin') : '', check.reboot ? t('Restart') : ''].filter(Boolean)
+  // A new cache folder is chosen in Settings, beside its own help.
+  const target = check.id === 'cachedrive'
+    ? 'data-jump-settings="folders" data-focus-path="cacheDir"'
+    : `data-action="setup-fix" data-fix="${esc(check.id)}"`
   return `
     <article class="runtime-row setup-row" data-status="${esc(check.status)}">
       <div class="runtime-info">
@@ -439,7 +443,7 @@ function renderSetupRow(check: SetupCheck): string {
       </div>
       ${check.fix ? `<div class="runtime-actions" role="group" aria-label="${tx(check.title)}">
         ${flags.map(flag => `<span class="runtime-tag">${esc(flag)}</span>`).join('')}
-        <button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="setup-fix" data-fix="${esc(check.id)}"${state.setupBusy || state.setupLoading ? ' disabled' : ''}>
+        <button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" ${target}${state.setupBusy || state.setupLoading ? ' disabled' : ''}>
           ${busy ? icons.refresh : ''}<span>${busy ? tx('Applying…') : tx(check.fix)}</span>
         </button>
       </div>` : ''}
