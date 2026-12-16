@@ -1374,6 +1374,22 @@ mod tests {
     }
 
     #[test]
+    fn exact_fit_batch_closes_admission_before_another_decode() {
+        let dir = TempDir::new("batch-exact-fit");
+        let file = fake_file("batch.rpf");
+        let entry = make_entry(&file, 0x100, &[7; 4096]);
+        let cap = HEADER + (RECORD_HEAD + entry.path.len() + entry.bytes.data.len()) as u64;
+        static EXACT: OnceLock<Store> = OnceLock::new();
+        let store = EXACT.get_or_init(|| Store::new(&dir.0, cap));
+        let mut files = load(store, &dir.0).unwrap();
+        assert!(store.fits(0, 0));
+        append_batch(store, &mut files, &[entry], &mut Vec::new(), &mut Vec::new()).unwrap();
+        assert_eq!(files.data_end, cap);
+        assert!(!store.fits(0, 0));
+        assert!(store.keep(0, &[1; 4]).is_none());
+    }
+
+    #[test]
     fn one_oversized_record_does_not_close_the_store_to_later_fits() {
         let dir = TempDir::new("batch-later-fit");
         let file = fake_file("batch.rpf");
@@ -1512,22 +1528,6 @@ mod tests {
             assert_eq!(batch.iter().map(|entry| entry.bytes.data.len()).collect::<Vec<_>>(), expected);
         }
         assert!(queue.is_empty());
-    }
-
-    #[test]
-    fn exact_fit_batch_closes_admission_before_another_decode() {
-        let dir = TempDir::new("batch-exact-fit");
-        let file = fake_file("batch.rpf");
-        let entry = make_entry(&file, 0x100, &[7; 4096]);
-        let cap = HEADER + (RECORD_HEAD + entry.path.len() + entry.bytes.data.len()) as u64;
-        static EXACT: OnceLock<Store> = OnceLock::new();
-        let store = EXACT.get_or_init(|| Store::new(&dir.0, cap));
-        let mut files = load(store, &dir.0).unwrap();
-        assert!(store.fits(0, 0));
-        append_batch(store, &mut files, &[entry], &mut Vec::new(), &mut Vec::new()).unwrap();
-        assert_eq!(files.data_end, cap);
-        assert!(!store.fits(0, 0));
-        assert!(store.keep(0, &[1; 4]).is_none());
     }
 
     #[test]
