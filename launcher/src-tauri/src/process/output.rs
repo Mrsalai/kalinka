@@ -1,4 +1,5 @@
 use super::*;
+use std::io::BufWriter;
 
 pub(super) fn read_lines(stream: impl Read, source: &'static str, output: mpsc::SyncSender<Line>) {
     let mut reader = BufReader::new(stream);
@@ -37,9 +38,17 @@ pub(super) fn read_lines(stream: impl Read, source: &'static str, output: mpsc::
 pub(crate) struct Output {
     pub(super) installation: crate::instance::Installation,
     pub(super) app: AppHandle,
-    pub(super) log: File,
+    pub(super) log: BufWriter<File>,
     pub(super) status: Status,
     pub(super) history: Arc<Mutex<crate::diagnostics::History>>,
+}
+
+fn write_log_batch(log: &mut BufWriter<impl Write>, lines: &[Line]) {
+    for line in lines {
+        let _ = writeln!(log, "[{}] {}", line.source, line.text);
+    }
+    // Make even a single crash line visible before the UI receives the batch.
+    let _ = log.flush();
 }
 
 impl Output {
@@ -49,9 +58,7 @@ impl Output {
     }
 
     pub(super) fn lines(&mut self, lines: &[Line]) {
-        for line in lines {
-            let _ = writeln!(self.log, "[{}] {}", line.source, line.text);
-        }
+        write_log_batch(&mut self.log, lines);
         let events: Vec<_> = lines
             .iter()
             .map(|line| {
@@ -70,5 +77,38 @@ impl Output {
             source: "launcher",
             text: text.into(),
         }]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_batches_are_visible_without_dropping_the_writer() {
+        let mut log = BufWriter::with_capacity(32, Vec::new());
+        let lines = [
+            Line {
+                source: "stdout",
+                text: "Café".into(),
+            },
+            Line {
+                source: "stderr",
+                text: String::new(),
+            },
+        ];
+        write_log_batch(&mut log, &lines);
+        assert_eq!(log.get_ref(), "[stdout] Café\n[stderr] \n".as_bytes());
+
+        let long = "x".repeat(16 * 1024);
+        let line = Line {
+            source: "launcher",
+            text: long.clone(),
+        };
+        write_log_batch(&mut log, &[line]);
+        assert_eq!(
+            log.get_ref(),
+            format!("[stdout] Café\n[stderr] \n[launcher] {long}\n").as_bytes()
+        );
     }
 }
