@@ -318,6 +318,13 @@ impl Account {
         self.pools.iter().map(|p| p[place as usize]).sum::<u64>() + self.free[place as usize]
     }
 
+    /// Signed gap between independently sampled system and layer counters.
+    /// Includes driver and runtime allocations. Free layer heap space is
+    /// already counted by total, even when no texture occupies it.
+    pub(crate) fn unattributed_card_mb(&self, used: u64) -> i64 {
+        ((i128::from(used) - i128::from(self.total(Place::Card))) / (1 << 20)) as i64
+    }
+
     /// The pools at `place` with bytes, largest first.
     pub(crate) fn largest(&self, place: Place) -> Vec<(Pool, u64)> {
         let mut pools: Vec<(Pool, u64)> =
@@ -440,7 +447,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
                 mb(own[0]),
                 mb(shared[1]),
                 mb(shared[0]),
-                (own[1] as i64 - card as i64) / (1 << 20)
+                a.unattributed_card_mb(own[1])
             )
         },
     );
@@ -485,5 +492,21 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
         tracing::info!("{msg}");
     } else {
         tracing::debug!("{msg}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unattributed_card_memory_counts_free_heaps_and_preserves_signed_gaps() {
+        const MB: u64 = 1 << 20;
+        let mut a = Account { pools: [[0; 2]; N], free: [0; 2], streamed_free: 0 };
+        a.pools[0][Place::Card as usize] = 3 * MB + MB / 2;
+        a.free[Place::Card as usize] = MB;
+        assert_eq!(a.unattributed_card_mb(7 * MB), 2);
+        assert_eq!(a.unattributed_card_mb(4 * MB + MB / 2), 0);
+        assert_eq!(a.unattributed_card_mb(3 * MB), -1);
     }
 }
