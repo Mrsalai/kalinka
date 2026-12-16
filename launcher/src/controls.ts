@@ -632,6 +632,12 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '40', label: '40' },
     { value: '60', label: '60' },
   ],
+  panel_corner: [
+    { value: 'top_left', label: 'Top left', matches: ['default', 'top_left'] },
+    { value: 'top_right', label: 'Top right' },
+    { value: 'bottom_left', label: 'Bottom left' },
+    { value: 'bottom_right', label: 'Bottom right' },
+  ],
   perf_alerts: [
     { value: 'auto', label: 'Auto', matches: ['default', 'auto'] },
     { value: 'always', label: 'Always' },
