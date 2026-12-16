@@ -4,19 +4,22 @@
 //!
 //! The Xbox build makes no pad-speaker mix group, so the sounds are taken
 //! from the groups that carry them on this build (`LARP_PADSPEAKER_GROUPS`,
-//! group indices, default `117..=124`: the mono voice groups the scanner,
-//! GPS and phone-call voices play through), in front of each group's output
-//! step, like `PadHaptics`. They also stay on the main mix unless
-//! `LARP_PADSPEAKER_MOVE=1`. Those groups run hot (peaks above 0 dBFS before
+//! group indices, default `117..=124`: the title's eight `SpchDsp` groups,
+//! mono, for speech with an effect on it, as the scanner, GPS and phone calls
+//! have; nothing found marks which of it the PS5 sends to the pad), in front
+//! of each group's output step, like `PadHaptics`. They also stay on the main
+//! mix unless `LARP_PADSPEAKER_MOVE=1`. Those groups run hot (peaks above 0 dBFS before
 //! the mix's gain), hence the default gain of -12 dB and a soft clip.
 //!
-//! The ringtone: the phone's ring plays straight into group 0 (Bed
-//! Channels), front left and right, next to the submixes that feed it. Bed
-//! minus SFX Mix (2) and Speech (3) on those two channels leaves the sounds
-//! put there directly, which is the ring (`LARP_PADSPEAKER_RING=0` drops it).
-//! It peaks some 18 dB under the voices, so it is raised by
-//! `LARP_PADSPEAKER_RING_DB` (default 18) while `PadHaptics` vibrates, as it
-//! does with every ring. The few other sounds put there directly stay low.
+//! The sounds the title marks for the pad's speaker, the ringtone among them:
+//! they carry effect route 6, next to `PadHaptics`'s 7. Without a speaker
+//! this build plays route 6 as route 2, straight into group 0 (Bed
+//! Channels). A hook behind the step that sets a voice's sends
+//! ([`VOICE_SENDS`]) gives each such voice one more send, to group 125
+//! (`HdSt`, mono, otherwise unused), which is played on the pad and kept off
+//! the main mix (`LARP_PADSPEAKER_RING=0` leaves them out). They are some
+//! 18 dB under the voices, so they are raised by `LARP_PADSPEAKER_RING_DB`
+//! (default 18).
 //!
 //! The group indices belong to one build of the title. The mixer hook already
 //! needs that build's code at its address; on top of that nothing is taken
@@ -75,8 +78,6 @@ static MOVE: AtomicBool = AtomicBool::new(false);
 /// Group index -> ring slot + 1 (0: not taken).
 static SLOT_OF: [AtomicU8; MAX_GROUPS] = [const { AtomicU8::new(0) }; MAX_GROUPS];
 static RINGS: Mutex<Vec<VecDeque<f32>>> = Mutex::new(Vec::new());
-/// Groups subtracted from Bed Channels' front pair.
-const BED_SUBMIXES: [usize; 2] = [2, 3];
 const SCANNER_GROUP: usize = 79;
 /// How long after ScannerFE's last sound the voices stay softened.
 const SCANNER_HOLD: Duration = Duration::from_millis(400);
@@ -145,37 +146,52 @@ fn scanner_active() -> bool {
     seen_within(&SCANNER_SEEN, SCANNER_HOLD)
 }
 
-/// Raises the ring while the pad vibrates, sliding over the frame between
-/// the two levels so the change does not click.
-fn raise_ring(ring: &mut [f32]) {
-    let to = if seen_within(&VIBRATION_SEEN, VIBRATION_HOLD) {
-        f32::from_bits(RING_GAIN.load(Ordering::Relaxed))
-    } else {
-        1.0
-    };
-    let from = f32::from_bits(RING_LAST.swap(to.to_bits(), Ordering::Relaxed));
-    let n = ring.len() as f32;
-    for (i, s) in ring.iter_mut().enumerate() {
-        *s *= from + (to - from) * (i + 1) as f32 / n;
-    }
-}
-
 static RING_ON: AtomicBool = AtomicBool::new(false);
-/// `PadHaptics` this loud (-27 dBFS) is a vibration, such as the phone's
-/// (-24 to -19); a running engine stays under it.
-const VIBRATION: f32 = 0.045;
-/// How long after the last vibration the ring stays raised.
-const VIBRATION_HOLD: Duration = Duration::from_millis(250);
-static VIBRATION_SEEN: Mutex<Option<Instant>> = Mutex::new(None);
-/// The ring's raise while the pad vibrates, and the gain its last frame
-/// ended on, both linear as f32 bits.
+/// The raise of the speaker-route sounds, linear as f32 bits.
 static RING_GAIN: AtomicU32 = AtomicU32::new(0);
-static RING_LAST: AtomicU32 = AtomicU32::new(0);
 /// The ring's ring buffer index.
 static RING_SLOT: AtomicUsize = AtomicUsize::new(0);
-/// The submixes' latest front-left/right frames.
-static SUBMIX_FRONT: Mutex<[[[f32; super::FRAME]; 2]; 2]> =
-    Mutex::new([[[0.0; super::FRAME]; 2]; 2]);
+/// The step that writes a voice's sends (title offset) and its first bytes
+/// (three pushes, `sub rsp, 0x4a0`, `vmovaps [rsp+0x490], xmm8`: position
+/// independent).
+const VOICE_SENDS: usize = 0x4de_6730;
+const VOICE_PROLOGUE: [u8; 19] = [
+    0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xa0, 0x04, 0x00, 0x00, 0xc5, 0x78, 0x29, 0x84, 0x24, 0x90,
+    0x04, 0x00, 0x00,
+];
+static VOICE_TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
+/// In a voice: its effect route (i8) and its sends (pointer).
+const VOICE_ROUTE: usize = 0x52e;
+const VOICE_SENDS_AT: usize = 0x548;
+/// The pad speaker's effect route.
+const SPEAKER_ROUTE: i8 = 6;
+/// The sends: a 16-float matrix each, then 4 bytes each with the group's
+/// index in the low 15 bits ([`NO_GROUP`]: free) and a flag in byte 2.
+const SENDS: usize = 15;
+const SEND_MATRIX: usize = 0x40;
+const SEND_IDS: usize = 0x3c0;
+const NO_GROUP: u16 = 0x7fff;
+/// The borrowed group, and where a group keeps the hash of its name.
+const PAD_GROUP: usize = 125;
+const GROUP_NAME: usize = 0x810;
+const PAD_GROUP_NAME: u32 = joaat(b"hdst");
+/// The mixer is the expected build's, seen by [`observe`].
+static READY: AtomicBool = AtomicBool::new(false);
+
+/// The title's name hash, of a lower-case name.
+const fn joaat(name: &[u8]) -> u32 {
+    let mut h = 0u32;
+    let mut i = 0;
+    while i < name.len() {
+        h = h.wrapping_add(name[i] as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+        i += 1;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
 static HAPTICS_ON: AtomicBool = AtomicBool::new(false);
 /// `PadHaptics`, stereo at 48 kHz.
 static HAPTICS: Mutex<VecDeque<[f32; 2]>> = Mutex::new(VecDeque::new());
@@ -222,7 +238,6 @@ pub(super) fn init() {
     );
     let ring_db = env_db("LARP_PADSPEAKER_RING_DB", 18.0);
     RING_GAIN.store(10f32.powf(ring_db / 20.0).to_bits(), Ordering::Relaxed);
-    RING_LAST.store(1f32.to_bits(), Ordering::Relaxed);
     let scanner_db = env_db("LARP_PADSPEAKER_SCANNER_DB", -6.0);
     let scanner_eq_db = env_db("LARP_PADSPEAKER_SCANNER_EQ_DB", -8.0);
     SCANNER_GAIN.store(10f32.powf(scanner_db / 20.0).to_bits(), Ordering::Relaxed);
@@ -301,45 +316,127 @@ unsafe fn mono_of(group: usize) -> Option<[f32; super::FRAME]> {
     }
 }
 
-/// Channel `c` of the group's frame.
+/// Gives a voice on the speaker's route a send to [`PAD_GROUP`], as loud as
+/// its send to group 0; with MOVE it takes that send's place.
 ///
 /// # Safety
-/// `group` is a live group during its output step.
-unsafe fn channel_of(group: usize, c: usize) -> Option<[f32; super::FRAME]> {
-    // SAFETY: as `mono_of`.
+/// `voice` is a live voice of the title whose sends were just written.
+unsafe fn send_to_pad(voice: usize) {
+    if !READY.load(Ordering::Relaxed)
+        || !RING_ON.load(Ordering::Relaxed)
+        || !CONNECTED.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    // SAFETY: fields of the title's voice and its own sends.
     unsafe {
-        let channels =
-            std::ptr::read_volatile((group + super::GROUP_CHANNELS) as *const u32) as usize;
-        if c >= channels.min(16) {
-            return None;
+        if ((voice + VOICE_ROUTE) as *const i8).read() != SPEAKER_ROUTE {
+            return;
         }
-        let b = *((group + super::GROUP_BUFFERS) as *const *const f32).add(c);
-        if b.is_null() {
-            return None;
+        let sends = ((voice + VOICE_SENDS_AT) as *const usize).read();
+        if sends == 0 {
+            return;
         }
-        let mut out = [0f32; super::FRAME];
-        out.copy_from_slice(std::slice::from_raw_parts(b, super::FRAME));
-        Some(out)
+        let id_at = |i: usize| (sends + SEND_IDS + 4 * i) as *mut u16;
+        let find = |group: u16| (0..SENDS).find(|&i| id_at(i).read() & NO_GROUP == group);
+        let Some(bed) = find(0) else {
+            return;
+        };
+        let to = if MOVE.load(Ordering::Relaxed) {
+            bed
+        } else if let Some(free) = find(NO_GROUP) {
+            free
+        } else {
+            return;
+        };
+        let matrix = ((sends + SEND_MATRIX * bed) as *const [f32; 16]).read_unaligned();
+        let gain = matrix.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let mut mono = [0f32; 16];
+        mono[0] = gain;
+        ((sends + SEND_MATRIX * to) as *mut [f32; 16]).write_unaligned(mono);
+        let flag = (id_at(bed) as *const u8).add(2).read();
+        (id_at(to) as *mut u8).add(2).write(flag);
+        id_at(to).write((id_at(to).read() & !NO_GROUP) | PAD_GROUP as u16);
     }
 }
 
-/// Bed Channels' front pair minus its submixes', mixed to mono.
+type VoiceSends =
+    unsafe extern "system" fn(usize, f32, f32, f32, usize, usize, usize, usize) -> usize;
+
+/// In place of the title's step at [`VOICE_SENDS`].
+unsafe extern "system" fn voice_sends(
+    engine: usize,
+    a: f32,
+    b: f32,
+    c: f32,
+    voice: usize,
+    d: usize,
+    e: usize,
+    f: usize,
+) -> usize {
+    let original = VOICE_TRAMPOLINE.load(Ordering::Relaxed);
+    // SAFETY: the trampoline runs the displaced prologue and jumps back; the
+    // voice is the title's, its sends now written.
+    unsafe {
+        let r = std::mem::transmute::<usize, VoiceSends>(original)(engine, a, b, c, voice, d, e, f);
+        send_to_pad(voice);
+        r
+    }
+}
+
+/// Hooks [`VOICE_SENDS`]; without it the speaker's route is left out.
 ///
 /// # Safety
-/// `group` is group 0 during its output step.
-unsafe fn ring_of(group: usize) -> Option<[f32; super::FRAME]> {
-    // SAFETY: as `channel_of`.
-    let (left, right) = unsafe { (channel_of(group, 0)?, channel_of(group, 1)?) };
-    let front = SUBMIX_FRONT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut out = [0f32; super::FRAME];
-    for (i, o) in out.iter_mut().enumerate() {
-        let l = left[i] - front.iter().map(|f| f[0][i]).sum::<f32>();
-        let r = right[i] - front.iter().map(|f| f[1][i]).sum::<f32>();
-        *o = 0.5 * (l + r);
+/// The image of `size` bytes at `base` is mapped and nothing of it runs yet.
+pub(super) unsafe fn hook_voices(base: usize, size: usize) {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
+    };
+    const N: usize = VOICE_PROLOGUE.len();
+    if flag("LARP_PADSPEAKER") == Some(false) || flag("LARP_PADSPEAKER_RING") == Some(false) {
+        return;
     }
-    Some(out)
+    let at = base + VOICE_SENDS;
+    // SAFETY: read only when inside the mapped image.
+    if VOICE_SENDS + N > size
+        || unsafe { std::slice::from_raw_parts(at as *const u8, N) } != VOICE_PROLOGUE
+    {
+        tracing::warn!("padspeaker: no speaker-route sounds, the title's code is another build's");
+        return;
+    }
+    let jump = |to: usize| {
+        let mut j = [0u8; 14];
+        j[..2].copy_from_slice(&[0xff, 0x25]);
+        j[6..].copy_from_slice(&(to as u64).to_le_bytes());
+        j
+    };
+    // SAFETY: a fresh page of ours, then the title's function head, which
+    // nothing runs yet, made writable for the write and put back.
+    unsafe {
+        let page = VirtualAlloc(
+            std::ptr::null(),
+            64,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_EXECUTE_READWRITE,
+        )
+        .cast::<u8>();
+        if page.is_null() {
+            return;
+        }
+        std::ptr::copy_nonoverlapping(VOICE_PROLOGUE.as_ptr(), page, N);
+        std::ptr::copy_nonoverlapping(jump(at + N).as_ptr(), page.add(N), 14);
+        VOICE_TRAMPOLINE.store(page as usize, Ordering::Release);
+        let mut patch = [0x90u8; N];
+        patch[..14].copy_from_slice(&jump(voice_sends as VoiceSends as usize));
+        let mut old = 0;
+        if VirtualProtect(at as *const _, N, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            tracing::warn!("padspeaker: no speaker-route sounds, the code is not writable");
+            return;
+        }
+        std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, N);
+        VirtualProtect(at as *const _, N, old, &mut old);
+    }
+    tracing::info!("padspeaker: sounds on the pad speaker's route (6) are taken");
 }
 
 fn push(ring_index: usize, mono: &[f32]) {
@@ -396,30 +493,26 @@ pub(super) unsafe fn observe(base: usize, group: usize) {
         if count != TITLE_GROUPS || super::pad_haptics_group(base) != Some(haptics_at) {
             return;
         }
-        // Submixes' front pair, then the ring out of Bed Channels.
-        if let Some(k) = BED_SUBMIXES.iter().position(|&g| g == index) {
-            let mut front = SUBMIX_FRONT
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for c in 0..2 {
-                front[k][c] = channel_of(group, c).unwrap_or([0.0; super::FRAME]);
+        let pad_at = groups + PAD_GROUP * super::GROUP_SIZE;
+        READY.store(
+            std::ptr::read_volatile((pad_at + GROUP_NAME) as *const u32) == PAD_GROUP_NAME,
+            Ordering::Relaxed,
+        );
+        if index == PAD_GROUP {
+            let name = std::ptr::read_volatile((group + GROUP_NAME) as *const u32);
+            if name == PAD_GROUP_NAME && RING_ON.load(Ordering::Relaxed) {
+                if let Some(mut mono) = mono_of(group) {
+                    let gain = f32::from_bits(RING_GAIN.load(Ordering::Relaxed));
+                    for s in mono.iter_mut() {
+                        *s *= gain;
+                    }
+                    push(RING_SLOT.load(Ordering::Relaxed), &mono);
+                }
+                silence(group);
             }
-        }
-        if index == 0
-            && RING_ON.load(Ordering::Relaxed)
-            && let Some(mut ring) = ring_of(group)
-        {
-            raise_ring(&mut ring);
-            push(RING_SLOT.load(Ordering::Relaxed), &ring);
+            return;
         }
         if group == haptics_at {
-            if (0..2).any(|c| {
-                channel_of(group, c).is_some_and(|x| x.iter().any(|s| s.abs() > VIBRATION))
-            }) {
-                *VIBRATION_SEEN
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
-            }
             if HAPTICS_ON.load(Ordering::Relaxed) {
                 take_haptics(group);
             }
@@ -957,6 +1050,9 @@ mod tests {
                     }
                 }
             }
+            let name = groups + PAD_GROUP * h::GROUP_SIZE + GROUP_NAME;
+            // SAFETY: inside the groups.
+            unsafe { (name as *mut u32).write(PAD_GROUP_NAME) };
             m.identify(TITLE_GROUPS, TITLE_PAD_HAPTICS);
             m
         }
@@ -1010,7 +1106,6 @@ mod tests {
         HAPTICS_ON.store(true, Ordering::Relaxed);
         MOVE.store(true, Ordering::Relaxed);
         RING_GAIN.store(2f32.to_bits(), Ordering::Relaxed);
-        RING_LAST.store(1f32.to_bits(), Ordering::Relaxed);
         SCANNER_GAIN.store(0.5f32.to_bits(), Ordering::Relaxed);
         *rings() = vec![VecDeque::new(); 2];
         ENABLED.store(true, Ordering::Relaxed);
@@ -1049,16 +1144,13 @@ mod tests {
         assert_eq!(m.buffers[240], [0.0; super::super::FRAME]);
         taken();
 
-        // The ring is what Bed Channels holds beyond SFX Mix and Speech.
-        m.set(2, 0.1, 0.2);
-        m.set(3, 0.2, 0.1);
-        m.set(0, 0.7, 0.5);
-        for g in [2, 3, 0] {
-            m.step(g);
-        }
-        let ring = taken();
-        assert_eq!(ring.len(), super::super::FRAME);
-        assert!(ring.iter().all(|s| (s - 0.3).abs() < 1e-6));
+        // What the borrowed group holds is raised, and kept off the main mix.
+        m.step(PAD_GROUP);
+        assert!(taken().iter().all(|s| (s - 0.5).abs() < 1e-6));
+        assert_eq!(m.buffers[PAD_GROUP * 2], [0.0; super::super::FRAME]);
+        // Bed Channels, with the music in it, stays off the pad.
+        m.step(0);
+        assert!(taken().is_empty());
 
         // PadHaptics goes to the actuators, in stereo, not to the speaker.
         m.set(126, 0.5, -0.5);
@@ -1067,27 +1159,73 @@ mod tests {
         assert_eq!(haptics()[0], [0.5, -0.5]);
         assert!(taken().is_empty());
 
-        // The phone vibrates with its ring: the ring slides up, then holds.
+        // Vibration changes nothing for the speaker.
         m.step(0);
-        let ring = taken();
-        assert!(ring[0] < 0.31 && (ring[255] - 0.6).abs() < 1e-5, "{ring:?}");
-        assert!(ring.windows(2).all(|w| w[1] - w[0] < 0.01));
-        m.step(0);
-        assert!(taken().iter().all(|s| (s - 0.6).abs() < 1e-5));
-        // A running engine is no ring, so it comes back down.
-        std::thread::sleep(VIBRATION_HOLD);
-        m.set(126, 0.035, 0.035);
-        m.step(126);
-        m.step(0);
-        assert!((taken()[255] - 0.3).abs() < 1e-5);
-        m.step(0);
-        assert!(taken().iter().all(|s| (s - 0.3).abs() < 1e-5));
+        assert!(taken().is_empty());
 
         // While the scanner plays, the voice is softened.
         m.step(79);
         m.set(120, 0.25, 0.25);
         m.step(120);
         assert!(taken().iter().all(|s| (s - 0.125).abs() < 1e-6));
+    }
+
+    /// A voice as the title leaves it: its route, and sends to `groups`.
+    fn sends_after(route: i8, groups: &[u16]) -> Vec<(u16, [f32; 16])> {
+        let mut sends = vec![0u64; 0x440 / 8];
+        let mut voice = vec![0u64; 0x600 / 8];
+        let at = sends.as_mut_ptr() as usize;
+        let v = voice.as_mut_ptr() as usize;
+        // SAFETY: inside the two vectors.
+        unsafe {
+            for i in 0..SENDS {
+                let id = groups.get(i).copied().unwrap_or(NO_GROUP);
+                ((at + SEND_IDS + 4 * i) as *mut u16).write(id);
+                if i < groups.len() {
+                    let mut m = [0f32; 16];
+                    (m[0], m[1]) = (0.2, 0.4);
+                    ((at + SEND_MATRIX * i) as *mut [f32; 16]).write(m);
+                }
+            }
+            ((v + VOICE_ROUTE) as *mut i8).write(route);
+            ((v + VOICE_SENDS_AT) as *mut usize).write(at);
+            send_to_pad(v);
+            (0..SENDS)
+                .map(|i| {
+                    (
+                        ((at + SEND_IDS + 4 * i) as *const u16).read(),
+                        ((at + SEND_MATRIX * i) as *const [f32; 16]).read(),
+                    )
+                })
+                .filter(|s| s.0 != NO_GROUP)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn only_the_speakers_route_gets_a_send_to_the_pad() {
+        if !isolated("LARP_TEST_PADSPEAKER_SENDS") {
+            return;
+        }
+        // The title's own hash of a known group's name.
+        assert_eq!(joaat(b"speech"), 0x09bb_f7c4);
+        RING_ON.store(true, Ordering::Relaxed);
+        READY.store(true, Ordering::Relaxed);
+        let ids = |s: &[(u16, [f32; 16])]| s.iter().map(|s| s.0).collect::<Vec<_>>();
+        // No pad: untouched.
+        assert_eq!(ids(&sends_after(6, &[0, 126])), [0, 126]);
+        CONNECTED.store(true, Ordering::Relaxed);
+        // The front-end's own sounds and music stay as they are.
+        assert_eq!(ids(&sends_after(2, &[0])), [0]);
+        // The speaker's get one more, mono, as loud as on the main mix.
+        let s = sends_after(6, &[0, 126]);
+        assert_eq!(ids(&s), [0, 126, 125]);
+        assert_eq!((s[2].1[0], s[2].1[1]), (0.4, 0.0));
+        // Every send in use: left alone.
+        assert_eq!(sends_after(6, &[0; SENDS]).len(), SENDS);
+        // MOVE takes it off the main mix, not off the actuators.
+        MOVE.store(true, Ordering::Relaxed);
+        assert_eq!(ids(&sends_after(6, &[0, 126])), [125, 126]);
     }
 
     #[test]

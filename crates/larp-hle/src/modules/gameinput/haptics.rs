@@ -611,6 +611,8 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
     HOOKED.store(true, Ordering::Release);
+    // SAFETY: as this function; nothing of the image runs yet.
+    unsafe { padspeaker::hook_voices(base, size) };
     padspeaker::init();
     #[cfg(feature = "diagnostics")]
     cadence::on_hook(Ok(()));
