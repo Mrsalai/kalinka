@@ -1034,7 +1034,17 @@ fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
         } else {
             startup_warm_mode() == StartupWarm::Smart
         };
-        let protect = protected_first_use(lazy_pipelines(), prior_draws().is_empty(), p.preload_tier(), selective);
+        let uncached_default_quad = p.base.is_some()
+            && !p.lasting()
+            && !selective
+            && !p.warmed.load(Ordering::Relaxed);
+        let protect = protected_first_use(
+            lazy_pipelines(),
+            prior_draws().is_empty(),
+            p.preload_tier(),
+            selective,
+            uncached_default_quad,
+        );
         if wait_for_graphics(p, protect, wait_all_graphics(), quad_variant_waits()) {
             wait_for(p, frame, protect);
         }
@@ -1047,9 +1057,18 @@ fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
 }
 
 // Opting into less speculative work must not turn the first draw of a
-// deferred base or mask into a missing object or an unmasked fade.
-fn protected_first_use(lazy: bool, empty_history: bool, tier: u8, selective: bool) -> bool {
-    !lazy && (empty_history || tier == TIER_DRAWN || selective)
+// deferred base or mask into a missing object or an unmasked fade. On a
+// default first launch with empty history, protect warmed/base graphics while
+// letting un-warmed non-lasting quad variants fall back to their ready base
+// PSO (#1640) instead of causing multi-second cold compile stalls.
+fn protected_first_use(
+    lazy: bool,
+    empty_history: bool,
+    tier: u8,
+    selective: bool,
+    uncached_default_quad: bool,
+) -> bool {
+    !lazy && (tier == TIER_DRAWN || selective || (empty_history && !uncached_default_quad))
 }
 
 fn wait_for_graphics(p: &Pending, protect: bool, wait_all: bool, wait_quads: bool) -> bool {
@@ -2861,10 +2880,58 @@ impl Queue {
         p.queue_state.store(MAKING, Ordering::Relaxed);
     }
 
+    /// Prefer fast warmed blob loads and critical compute/lasting/cull requests
+    /// ahead of cold un-warmed async/quad compiles so a 2 ms blob load never
+    /// sits seconds behind a cold background quad compile in `self.requested`.
+    fn pop_from_requested(requested: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
+        while requested.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != REQUESTED) {
+            requested.pop_front();
+        }
+        if requested.is_empty() {
+            return None;
+        }
+        let fast = |p: &Pending| {
+            p.warmed.load(Ordering::Relaxed) || p.computes() || p.lasting() || p.culls()
+        };
+        if fast(&requested[0]) {
+            return requested.pop_front();
+        }
+        let at = requested
+            .iter()
+            .take(64)
+            .position(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED && fast(p))
+            .unwrap_or(0);
+        requested.remove(at)
+    }
+
+    /// Schedule largest compute shader containers first (LPT) within a bounded
+    /// window so multi-second compute compiles start with every worker free
+    /// instead of straggling at the tail.
+    fn pop_from_compute(lane: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
+        while lane.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            lane.pop_front();
+        }
+        if lane.len() <= 1 {
+            return lane.pop_front();
+        }
+        let mut best_idx = 0usize;
+        let mut best_size = lane[0].shaders.iter().map(|s| s.container.len()).sum::<usize>();
+        for (i, p) in lane.iter().enumerate().take(GRAPHICS_SCAN).skip(1) {
+            if p.queue_state.load(Ordering::Relaxed) != QUEUED {
+                continue;
+            }
+            let size = p.shaders.iter().map(|s| s.container.len()).sum::<usize>();
+            if size > best_size {
+                best_size = size;
+                best_idx = i;
+            }
+        }
+        lane.remove(best_idx)
+    }
+
     fn pop_requested(&mut self, worker: usize) -> Option<Arc<Pending>> {
         self.done(worker);
-        let p = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)?;
+        let p = Self::pop_from_requested(&mut self.requested)?;
         self.begin(worker, &p);
         Some(p)
     }
@@ -2877,17 +2944,13 @@ impl Queue {
     fn pop_any(&mut self, worker: usize) -> Option<(Arc<Pending>, bool)> {
         self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        let requested = Self::pop_from_requested(&mut self.requested);
         // Compute pipelines ahead of graphics preloads (drawn -> rts=0 shadows
         // -> other graphics_no_depth -> async depth-tested geometry), using
         // lookahead to avoid compiling the same brand-new shader on two workers.
         let is_requested = requested.is_some();
         let p = requested
-            .or_else(|| {
-                std::iter::from_fn(|| self.compute_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
+            .or_else(|| Self::pop_from_compute(&mut self.compute_queued))
             .or_else(|| Self::pop_from_graphics(&mut self.preload_drawn, &self.compiling))
             .or_else(|| Self::pop_from_graphics(&mut self.preload_shadows, &self.compiling))
             .or_else(|| Self::pop_from_graphics(&mut self.preload_other, &self.compiling))
@@ -4985,14 +5048,69 @@ mod tests {
     #[test]
     fn first_launch_and_nonresident_drawn_history_wait_but_lazy_streams() {
         for tier in [TIER_NONE, TIER_PREDICTED, TIER_NO_DEPTH_OTHER, TIER_DRAWN] {
-            assert!(protected_first_use(false, true, tier, false));
-            assert_eq!(protected_first_use(false, false, tier, false), tier == TIER_DRAWN);
+            // Warmed/base geometry on empty history stays protected (zero missing meshes).
+            assert!(protected_first_use(false, true, tier, false, false));
+            // Un-warmed non-lasting quad variants in default TargetSets mode fall back to their
+            // ready base PSO on empty history unless already TIER_DRAWN.
+            assert_eq!(protected_first_use(false, true, tier, false, true), tier == TIER_DRAWN);
+            assert_eq!(protected_first_use(false, false, tier, false, false), tier == TIER_DRAWN);
+            assert_eq!(protected_first_use(false, false, tier, false, true), tier == TIER_DRAWN);
             for empty in [false, true] {
-                assert!(protected_first_use(false, empty, tier, true));
-                assert!(!protected_first_use(true, empty, tier, false));
-                assert!(!protected_first_use(true, empty, tier, true));
+                for uncached_quad in [false, true] {
+                    assert!(protected_first_use(false, empty, tier, true, uncached_quad));
+                    assert!(!protected_first_use(true, empty, tier, false, uncached_quad));
+                    assert!(!protected_first_use(true, empty, tier, true, uncached_quad));
+                }
             }
         }
+    }
+
+    #[test]
+    fn requested_queue_prioritizes_warmed_loads_ahead_of_cold_quads() {
+        let mut state = GraphicsState::default();
+        state.targets.NumRenderTargets = 1;
+        let depth = [16u32, 40];
+        // SAFETY: complete depth format subobject.
+        assert!(unsafe { state.read(16, depth.as_ptr().cast()) });
+        let cold_base = Arc::new(Pending::new(vec![test_shader("pixel", "cold")], Some(state.into())));
+        let cold_quad = Arc::new(Pending::quad_of(&cold_base));
+        let warm_base = Arc::new(Pending::new(vec![test_shader("pixel", "warm")], None));
+        warm_base.warmed.store(true, Ordering::Relaxed);
+
+        let mut queue = Queue::new();
+        queue.push(&cold_quad, REQUESTED);
+        queue.push(&warm_base, REQUESTED);
+        assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &warm_base));
+        assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &cold_quad));
+    }
+
+    #[test]
+    fn compute_queue_schedules_largest_containers_first() {
+        let make_cs = |hash: &str, bytes: usize| {
+            let shader = Arc::new(Shader {
+                stage: "compute",
+                hash: hash.to_owned(),
+                cull: false,
+                container: vec![0u8; bytes],
+                builder_spilled: OnceLock::new(),
+                compile_started: Default::default(),
+                translated: OnceLock::new(),
+                unreplaced: OnceLock::new(),
+                quad: OnceLock::new(),
+            });
+            Arc::new(Pending::new(vec![shader], None))
+        };
+        let small = make_cs("0000000000000001", 1024);
+        let huge = make_cs("0000000000000002", 262_144);
+        let medium = make_cs("0000000000000003", 16_384);
+
+        let mut queue = Queue::new();
+        queue.push(&small, QUEUED);
+        queue.push(&huge, QUEUED);
+        queue.push(&medium, QUEUED);
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &huge));
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &medium));
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &small));
     }
 
     #[test]

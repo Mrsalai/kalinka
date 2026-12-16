@@ -1,5 +1,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 
@@ -38,6 +40,8 @@ impl CacheKey {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    // Lock-free 256-bit bitmap tracking which `00`..`ff` bucket dirs exist.
+    created_buckets: Arc<[AtomicU64; 4]>,
 }
 
 impl Cache {
@@ -46,7 +50,21 @@ impl Cache {
         let root = root.into();
         larp_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache { root })
+        Ok(Cache {
+            root,
+            created_buckets: Arc::new([const { AtomicU64::new(0) }; 4]),
+        })
+    }
+
+    fn ensure_bucket(&self, bucket: u8, dir: &Path) -> std::io::Result<()> {
+        let word = usize::from(bucket >> 6);
+        let mask = 1u64 << (bucket & 63);
+        if self.created_buckets[word].load(Ordering::Relaxed) & mask != 0 {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dir)?;
+        self.created_buckets[word].fetch_or(mask, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
@@ -79,13 +97,28 @@ impl Cache {
         let path = self.path_for(key);
         let _zone = larp_tracy::zone!("cache: write");
         let dir = path.parent().expect("hashed path has a parent");
-        std::fs::create_dir_all(dir)?;
+        let bucket = key.as_bytes()[0];
+        self.ensure_bucket(bucket, dir)?;
         // Write-then-rename so readers never see partial output.
         let tmp = tempfile_in(dir);
-        let mut file = std::fs::OpenOptions::new()
+        let mut file = match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&tmp)?;
+            .open(&tmp)
+        {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Bucket directory was removed externally; recreate and retry once.
+                let word = usize::from(bucket >> 6);
+                let mask = 1u64 << (bucket & 63);
+                self.created_buckets[word].fetch_and(!mask, Ordering::Relaxed);
+                self.ensure_bucket(bucket, dir)?;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)?
+            }
+            result => result?,
+        };
         let written = file.write_all(output);
         drop(file);
         if let Err(error) = written.and_then(|()| std::fs::rename(&tmp, &path)) {

@@ -1532,6 +1532,17 @@ pub fn start_driver_cache_trim() {
     crate::drivercache::start();
 }
 
+/// Keeps pipeline blob writer threads at normal priority while offline
+/// preparation is running so they are not EcoQoS-starved behind compile workers.
+pub fn set_offline_preparing(active: bool) {
+    blobs::set_offline_preparing(active);
+}
+
+/// Opts the current offline worker thread out of Windows 11 EcoQoS throttling.
+pub fn disable_thread_power_throttling() {
+    crate::host::disable_thread_power_throttling();
+}
+
 /// Hardware preparation uses the same replacement, native resources, root
 /// signature, guarded driver calls and fallback paths as a gameplay dispatch.
 /// A checked PSO can still fail to persist. Check the writer at the end.
@@ -1603,11 +1614,17 @@ pub fn warm_recorded_quad_shaders(threads: usize) -> usize {
         return 0;
     }
     let pixels = recorded_pixels(created::list(), &drawn, &quads);
+    if pixels.is_empty() {
+        return 0;
+    }
     let wanted = pixels.iter().map(String::as_str).collect();
     let shaders: Vec<_> = created::selected_containers(&wanted)
         .into_values()
         .map(|mut stored| stored.resolve("pixel"))
         .collect();
+    if shaders.is_empty() {
+        return 0;
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let warmed = std::sync::atomic::AtomicUsize::new(0);
     let workers = compile_budget(threads.min(shaders.len())).0;
@@ -1630,7 +1647,7 @@ pub fn warm_recorded_quad_shaders(threads: usize) -> usize {
 }
 
 /// Reasons offline preparation could not save pipeline cache entries.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheFlushFailures {
     pub write_failed: u64,
     pub no_blob_from_host: u64,

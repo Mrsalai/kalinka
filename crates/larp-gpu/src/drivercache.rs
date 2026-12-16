@@ -488,6 +488,18 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         PRESSURE_CHECK.store(adaptive, Ordering::Relaxed);
     }
     if proactive {
+        // Long cold startup compiles can run past LOOKS (4m15s) while
+        // `recovering_preloads()` suppresses proactive completion bursts. Keep
+        // trimming on the normal 60 s cadence until bulk startup ends so
+        // faulted-back DXCache pages do not trip BulkLimit RAM throttling.
+        let every = schedule.interval();
+        while crate::pipeline::recovering_preloads() {
+            bursts.wait(Some(Instant::now() + every), || inspect(None, false));
+            if crate::pipeline::recovering_preloads() {
+                RETRIM.store(true, Ordering::Relaxed);
+                inspect(None, false);
+            }
+        }
         bursts.wait(None, || inspect(None, false));
     }
 }

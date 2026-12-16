@@ -57,9 +57,26 @@ fn visit_slice(data: &[u8], packed: bool, emit: &mut impl FnMut(Cow<'_, [u8]>) -
     true
 }
 
+fn open_sequential(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_SEQUENTIAL_SCAN: enables aggressive OS read-ahead across large archives.
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path)
+    }
+}
+
 /// Stop reading candidates as soon as the downstream queue declines a record.
 pub(super) fn visit(path: &Path, mut emit: impl FnMut(Cow<'_, [u8]>) -> bool) -> io::Result<()> {
-    let mut file = File::open(path)?;
+    let mut file = open_sequential(path)?;
     let len = file.metadata()?.len();
     if len > MAX_FILE {
         return Ok(());
@@ -88,6 +105,9 @@ fn scan(
     let mut archive = false;
     let mut buf = Vec::new();
     reserve(&mut buf, len.min(BLOCK + BEFORE + AFTER))?;
+    let dxbc_finder = memmem::Finder::new(b"DXBC");
+    let sgd5_finder = memmem::Finder::new(sgd5::MAGIC);
+    let marker_finder = memmem::Finder::new(&sgd5::MARKER);
     let mut previous = 0;
     let mut start = 0usize;
     while start < len {
@@ -103,10 +123,10 @@ fn scan(
         }
         let until = (start + BLOCK).min(len);
         let data = &buf[..];
-        archive = archive || sgd5::is_sgd5(data);
+        archive = archive || sgd5_finder.find(data).is_some();
         let from = start - left;
         let markers = &data[from..(until - left + 3).min(data.len())];
-        for pos in memmem::find_iter(markers, b"DXBC") {
+        for pos in dxbc_finder.find_iter(markers) {
             // Size is only a read hint. Container::parse still validates
             // the complete header, offsets and parts below.
             let at = start + pos;
@@ -123,7 +143,7 @@ fn scan(
                 }
             }
         }
-        for (offset, size) in sgd5::record_headers(data) {
+        for (offset, size) in sgd5::record_headers_with(data, &marker_finder) {
             let at = left + offset;
             if (start..until).contains(&at) && size <= len - at {
                 cover(&mut packed, at - BEFORE..at + size);

@@ -8,7 +8,7 @@
 //! ```
 
 pub const MAGIC: &[u8; 4] = b"SGD5";
-const MARKER: [u8; 4] = 0x000D_DCE7_u32.to_le_bytes();
+pub const MARKER: [u8; 4] = 0x000D_DCE7_u32.to_le_bytes();
 /// Containers are at most a few MiB; refuse to allocate for absurd sizes.
 const MAX_UNPACKED: usize = 64 << 20;
 
@@ -112,6 +112,17 @@ pub fn unpacked(file: &[u8]) -> impl Iterator<Item = Vec<u8>> {
 /// each marker. The body may continue past the end of this input window.
 pub fn record_headers(file: &[u8]) -> impl Iterator<Item = (usize, usize)> {
     memchr::memmem::find_iter(file, &MARKER).filter_map(|at| {
+        let (size, _) = header(file, at)?;
+        Some((at, size))
+    })
+}
+
+/// Same as [`record_headers`], reusing a pre-built finder for [`MARKER`].
+pub fn record_headers_with<'a>(
+    file: &'a [u8],
+    finder: &'a memchr::memmem::Finder<'_>,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    finder.find_iter(file).filter_map(|at| {
         let (size, _) = header(file, at)?;
         Some((at, size))
     })

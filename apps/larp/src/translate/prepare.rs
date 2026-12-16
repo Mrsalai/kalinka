@@ -1,8 +1,10 @@
 //! Offline shader preparation. Scan large files in windows and send distinct
 //! containers to workers as they are decoded. Only the scanner owns the hash set.
-use std::collections::{HashSet, VecDeque};
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BinaryHeap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -72,9 +74,84 @@ fn byte_budget(slots: usize) -> usize {
     }
 }
 
+struct SizedJob {
+    len: usize,
+    seq: u64,
+    bytes: Vec<u8>,
+    hash: blake3::Hash,
+}
+
+impl PartialEq for SizedJob {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.seq == other.seq
+    }
+}
+
+impl Eq for SizedJob {}
+
+impl PartialOrd for SizedJob {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SizedJob {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        // Largest containers first (LPT), FIFO on ties.
+        self.len.cmp(&other.len).then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+enum Waiting {
+    Fifo(VecDeque<(Vec<u8>, blake3::Hash)>),
+    LargestFirst(BinaryHeap<SizedJob>),
+}
+
+impl Default for Waiting {
+    fn default() -> Self {
+        Self::Fifo(VecDeque::new())
+    }
+}
+
+impl Waiting {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Fifo(q) => q.is_empty(),
+            Self::LargestFirst(h) => h.is_empty(),
+        }
+    }
+
+    fn push(&mut self, bytes: Vec<u8>, hash: blake3::Hash, seq: u64) {
+        match self {
+            Self::Fifo(q) => q.push_back((bytes, hash)),
+            Self::LargestFirst(h) => h.push(SizedJob {
+                len: bytes.len(),
+                seq,
+                bytes,
+                hash,
+            }),
+        }
+    }
+
+    fn pop(&mut self) -> Option<(Vec<u8>, blake3::Hash)> {
+        match self {
+            Self::Fifo(q) => q.pop_front(),
+            Self::LargestFirst(h) => h.pop().map(|j| (j.bytes, j.hash)),
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Fifo(q) => q.clear(),
+            Self::LargestFirst(h) => h.clear(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
-    waiting: VecDeque<(Vec<u8>, blake3::Hash)>,
+    waiting: Waiting,
+    next_seq: u64,
     // Includes containers being processed. Admit a single oversized item alone.
     bytes: usize,
     active: usize,
@@ -92,6 +169,19 @@ struct Queue {
 }
 
 impl Queue {
+    fn new(largest_first: bool) -> Self {
+        Self {
+            state: Mutex::new(State {
+                waiting: if largest_first {
+                    Waiting::LargestFirst(BinaryHeap::new())
+                } else {
+                    Waiting::Fifo(VecDeque::new())
+                },
+                ..State::default()
+            }),
+            ..Self::default()
+        }
+    }
     fn push(
         &self,
         bytes: Vec<u8>,
@@ -138,7 +228,9 @@ impl Queue {
                 .0;
         }
         q.bytes += size;
-        q.waiting.push_back((bytes, hash));
+        let seq = q.next_seq;
+        q.next_seq = q.next_seq.wrapping_add(1);
+        q.waiting.push(bytes, hash, seq);
         self.ready.notify_one();
         Ok(())
     }
@@ -171,7 +263,7 @@ impl Queue {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
-        let bytes = q.waiting.pop_front()?;
+        let bytes = q.waiting.pop()?;
         q.active += 1;
         Some(bytes)
     }
@@ -350,6 +442,11 @@ fn check_read(path: &std::path::Path, result: std::io::Result<()>) -> Result<()>
     Ok(())
 }
 
+fn scanner_threads(files: usize, workers: usize) -> usize {
+    files.min(workers).clamp(1, 6)
+}
+
+#[cfg(test)]
 fn scan(
     paths: &[PathBuf],
     submit: impl FnMut(Vec<u8>, blake3::Hash, &mut dyn FnMut()) -> Result<()>,
@@ -358,6 +455,7 @@ fn scan(
     scan_with_interval(paths, SCAN_REPORT_INTERVAL, submit, report)
 }
 
+#[cfg(test)]
 fn scan_with_interval(
     paths: &[PathBuf],
     report_interval: Duration,
@@ -399,6 +497,114 @@ fn scan_with_interval(
         tick(seen.len());
     }
     Ok((seen.len(), hashing))
+}
+
+fn scan_parallel_with_interval(
+    paths: &[PathBuf],
+    max_scanners: usize,
+    report_interval: Duration,
+    submit: &(impl Fn(Vec<u8>, blake3::Hash, &mut dyn FnMut()) -> Result<()> + Sync),
+    report: &(impl Fn(usize, usize) + Sync),
+) -> Result<(usize, Duration)> {
+    let files: Vec<PathBuf> = super::input_files(paths).map(|e| e.into_path()).collect();
+    if files.is_empty() {
+        return Ok((0, Duration::ZERO));
+    }
+    let scanners = scanner_threads(files.len(), max_scanners);
+    let next_file = AtomicUsize::new(0);
+    let files_started = AtomicUsize::new(0);
+    let unique_count = AtomicUsize::new(0);
+    let hashing_us = AtomicU64::new(0);
+    let seen = Mutex::new(HashSet::new());
+    let last_report = Mutex::new(Instant::now());
+    let stop = AtomicBool::new(false);
+    let first_error: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+
+    let record_error = |err: anyhow::Error| {
+        stop.store(true, AtomicOrdering::Release);
+        let mut slot = lock(&first_error);
+        if slot.is_none() {
+            *slot = Some(err);
+        }
+    };
+
+    let tick = || {
+        if stop.load(AtomicOrdering::Acquire) {
+            return;
+        }
+        let Ok(mut last) = last_report.try_lock() else {
+            return;
+        };
+        if last.elapsed() >= report_interval {
+            report(
+                files_started.load(AtomicOrdering::Acquire),
+                unique_count.load(AtomicOrdering::Acquire),
+            );
+            *last = Instant::now();
+        }
+    };
+
+    let worker = || {
+        larp_gpu::pipeline::disable_thread_power_throttling();
+        while !stop.load(AtomicOrdering::Acquire) {
+            let index = next_file.fetch_add(1, AtomicOrdering::Relaxed);
+            let Some(path) = files.get(index) else {
+                break;
+            };
+            files_started.fetch_add(1, AtomicOrdering::Release);
+            let mut submitted = Ok(());
+            let read = super::discovery::visit(path, |bytes| {
+                if stop.load(AtomicOrdering::Acquire) {
+                    return false;
+                }
+                let before = Instant::now();
+                let hash = blake3::hash(&bytes);
+                let fresh = lock(&seen).insert(hash);
+                hashing_us.fetch_add(before.elapsed().as_micros() as u64, AtomicOrdering::Relaxed);
+                if fresh {
+                    // Increment unique before pushing so processed never exceeds unique.
+                    unique_count.fetch_add(1, AtomicOrdering::Release);
+                    let mut on_wait = || tick();
+                    submitted = submit(bytes.into_owned(), hash, &mut on_wait);
+                    if submitted.is_err() {
+                        return false;
+                    }
+                }
+                tick();
+                true
+            });
+            if let Err(err) = submitted {
+                record_error(err);
+                return;
+            }
+            if let Err(err) = check_read(path, read) {
+                record_error(err);
+                return;
+            }
+            tick();
+        }
+    };
+
+    if scanners == 1 {
+        worker();
+    } else {
+        std::thread::scope(|scope| {
+            for i in 1..scanners {
+                let _ = std::thread::Builder::new()
+                    .name(format!("larp-scan-{i}"))
+                    .spawn_scoped(scope, worker);
+            }
+            worker();
+        });
+    }
+
+    if let Some(err) = lock(&first_error).take() {
+        return Err(err);
+    }
+    Ok((
+        unique_count.load(AtomicOrdering::Acquire),
+        Duration::from_micros(hashing_us.load(AtomicOrdering::Relaxed)),
+    ))
 }
 
 /// Resolve the same profile as run.rs without mounting the title, creating
@@ -493,7 +699,17 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let device = preparation_device(mode, d3d12x::prepare_host_for_cache, larp_gpu::shader_cache::pipeline_host)?;
     let hardware_real = device.is_some() && !larp_gpu::pipeline::offline_warp();
     let warp = device.filter(|_| !hardware_real).map(|h| (h, host::stub_ps()));
+    struct OfflinePreparingGuard(bool);
+    impl Drop for OfflinePreparingGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                larp_gpu::pipeline::set_offline_preparing(false);
+            }
+        }
+    }
+    let _offline_guard = OfflinePreparingGuard(hardware_real);
     if hardware_real {
+        larp_gpu::pipeline::set_offline_preparing(true);
         larp_gpu::pipeline::start_driver_cache_trim();
     }
     let mesh_support = warp
@@ -524,7 +740,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let slots = || larp_gpu::pipeline::compile_budget(threads);
     let compile_slots = || larp_gpu::pipeline::compile_budget(compile_cap).0;
     let compile_gate = CompileGate::default();
-    let queue = Queue::default();
+    let queue = Queue::new(hardware_real);
     let stats = Mutex::new(Stats::default());
     // A failed stub pair does not identify a failing gameplay pipeline.
     // Keep a small sample of actual check errors, even on software devices
@@ -538,13 +754,14 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         HashSet::new()
     };
     let history = start.elapsed();
-    let mut blocked = Duration::ZERO;
+    let blocked_us = AtomicU64::new(0);
     let ((total, hashing), discovery) = std::thread::scope(|scope| -> Result<_> {
         let _producer = Close(&queue);
         std::thread::Builder::new().name("larp-prepare-limits".into()).spawn_scoped(scope, || {
             queue.report_status(PROGRESS_INTERVAL, print_status, || lock(&stats).report(print_status));
         })?;
         super::spawn_workers(scope, threads, || {
+            larp_gpu::pipeline::disable_thread_power_throttling();
             let _worker = Close(&queue);
             let mut stubs = VertexStubs::default();
             while let Some((bytes, hash)) = queue.take(&slots) {
@@ -604,22 +821,27 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                 s.report_completion(print_status);
             }
         })?;
-        let mut reporter = ScanReporter::new(print_status);
-        let counts = scan(
+        let reporter = Mutex::new(ScanReporter::new(print_status));
+        let scan_started = Instant::now();
+        let counts = scan_parallel_with_interval(
             &paths,
-            |bytes, hash, on_wait| {
+            threads,
+            SCAN_REPORT_INTERVAL,
+            &|bytes, hash, on_wait| {
                 let before = Instant::now();
                 queue.push(bytes, hash, || byte_budget(slots().0), on_wait)?;
-                blocked += before.elapsed();
+                blocked_us.fetch_add(before.elapsed().as_micros() as u64, AtomicOrdering::Relaxed);
                 Ok(())
             },
-            |files, unique| reporter.report(files, unique, lock(&stats).done),
+            &|files, unique| lock(&reporter).report(files, unique, lock(&stats).done),
         )?;
+        let scan_wall = scan_started.elapsed();
         let mut s = lock(&stats);
         s.total = Some(counts.0);
         s.report(print_status);
-        Ok((counts, start.elapsed().saturating_sub(blocked + history)))
+        Ok((counts, scan_wall))
     })?;
+    let blocked = Duration::from_micros(blocked_us.load(AtomicOrdering::Relaxed));
 
     if total == 0 {
         println!("prepared     0/0 shaders (no shader containers found)");
@@ -650,7 +872,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         );
     }
     println!(
-        "timing       wall_ms={} scan_ms={} dedup_ms={} enqueue_ms={} shader_worker_ms={} pipeline_worker_ms={} workers={threads} compile_workers={compile_cap} quad_shaders={quads} mode={mode:?} history_ms={}",
+        "timing       wall_ms={} scan_ms={} dedup_ms={} enqueue_ms={} shader_worker_ms={} pipeline_worker_ms={} workers={threads} compile_workers={compile_cap} quad_shaders={quads} mode={mode:?} history_ms={} no_blob_from_host={} not_flushed={}",
         start.elapsed().as_millis(),
         discovery.as_millis(),
         hashing.as_millis(),
@@ -658,6 +880,8 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         s.shader_time.as_millis(),
         s.pipeline_time.as_millis(),
         history.as_millis(),
+        blob_errors.no_blob_from_host,
+        blob_errors.not_flushed,
     );
     println!(
         "prepared     {}/{total} shaders ({hits} cached, {misses} newly translated, {} pipelines, {} skipped)",
@@ -1616,5 +1840,68 @@ mod tests {
         });
         assert!(peak.load(Ordering::Relaxed) <= 2);
         assert_eq!(active.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn largest_first_queue_schedules_heaviest_containers_first_with_fifo_ties() {
+        let queue = Queue::new(true);
+        for (len, tag) in [(32, 1u8), (256, 2), (128, 3), (256, 4), (64, 5)] {
+            let mut bytes = vec![0u8; len];
+            bytes[0] = tag;
+            let hash = blake3::hash(&bytes);
+            queue.push(bytes, hash, || 4096, || {}).unwrap();
+        }
+        drop(Close(&queue));
+        let mut order = Vec::new();
+        while let Some((bytes, _)) = queue.take(&|| (1, None)) {
+            order.push((bytes.len(), bytes[0]));
+            queue.finish(bytes.capacity());
+        }
+        assert_eq!(order, [(256, 2), (256, 4), (128, 3), (64, 5), (32, 1)]);
+    }
+
+    #[test]
+    fn parallel_scan_deduplicates_across_files_and_stops_on_worker_error() -> std::io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("vodka-parscan-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let mut paths = Vec::new();
+        for i in 0..8u8 {
+            let p = root.join(format!("f{i}.bin"));
+            // Share fixture 1 across every file plus a unique fixture per file.
+            let mut data = Vec::new();
+            data.extend_from_slice(&dxbc_fixture(1));
+            data.extend_from_slice(&dxbc_fixture(10 + i));
+            std::fs::write(&p, data)?;
+            paths.push(p);
+        }
+
+        let submitted = Mutex::new(HashSet::new());
+        let (unique, _) = scan_parallel_with_interval(
+            &paths,
+            4,
+            Duration::from_millis(1),
+            &|bytes, hash, _| {
+                assert!(lock(&submitted).insert(hash), "duplicate hash submitted");
+                assert_eq!(bytes.len(), 32);
+                Ok(())
+            },
+            &|_, _| {},
+        )
+        .unwrap();
+        assert_eq!(unique, 9);
+        assert_eq!(lock(&submitted).len(), 9);
+
+        let err = scan_parallel_with_interval(
+            &paths,
+            4,
+            Duration::from_secs(60),
+            &|_, _, _| anyhow::bail!("worker stopped"),
+            &|_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "worker stopped");
+
+        std::fs::remove_dir_all(&root)
     }
 }
