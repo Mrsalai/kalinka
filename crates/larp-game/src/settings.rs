@@ -56,6 +56,14 @@ pub enum Target {
     /// The size its model works at, each side as a part of the picture's
     /// (`larp_gpu::dlss::nr::ask_scale`): 1, 0.75, 0.5 or 0.25.
     NeuralRenderingScale,
+    /// How strongly its result replaces the picture (`DLSSNR.Intensity`,
+    /// `larp_gpu::dlss::nr::ask_strength`): 1, 0.75, 0.5 or 0.25.
+    NeuralRenderingStrength,
+    /// Its local tone adjustment (`DLSSNR.LocalToneStrength`): 0, 0.5 or 1.
+    NeuralRenderingTone,
+    /// DLSSNR-AMD's network, written to its `dlssnr-amd.ini` before the
+    /// core loads: 0 CC_SMALL_FP8, 1 CC_SILVER_AARDWOLD.
+    NeuralRenderingNetwork,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -113,6 +121,9 @@ impl Target {
             Target::RayReconstruction => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
+            Target::NeuralRenderingStrength => Some("100%"),
+            Target::NeuralRenderingTone => Some("off"),
+            Target::NeuralRenderingNetwork => Some("small"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -147,6 +158,9 @@ impl Target {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NeuralRenderingStrength
+            | Target::NeuralRenderingTone
+            | Target::NeuralRenderingNetwork
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -688,6 +702,36 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("1.0", 1.0), c("1.5", 1.5), c("1.9", 1.9), c("2.5", 2.5), c("3.0", 3.0), c("4.0", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_WARP_MAX_DEG"),
+    },
+    Setting {
+        key: "neural_rendering_strength",
+        page: Page::Picture,
+        label: "Neural Rendering strength",
+        about: "How much of the model's picture replaces the original. Lower keeps more of the game's own look.",
+        target: Target::NeuralRenderingStrength,
+        choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_tone",
+        page: Page::Picture,
+        label: "Neural Rendering local tone",
+        about: "Lets the model also adjust local contrast and lighting. Off keeps the game's tone mapping.",
+        target: Target::NeuralRenderingTone,
+        choices: &[c("off", 0.0), c("half", 0.5), c("full", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_network",
+        page: Page::Picture,
+        label: "Neural Rendering network (AMD)",
+        about: "AMD only. Small is faster. Large needs CC_SILVER_AARDWOLD.bin and more GPU time. Restart to switch.",
+        target: Target::NeuralRenderingNetwork,
+        choices: &[c("small", 0.0), c("large", 1.0)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "texture_detail",

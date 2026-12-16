@@ -216,12 +216,125 @@ unsafe extern "C" {
     fn _putenv_s(name: *const u8, value: *const u8) -> i32;
 }
 
+/// `[Network] Model` of the core's `dlssnr-amd.ini`, the one key Vodka
+/// owns there; the core fills in every other key it misses.
+fn choose_network(folder: &std::path::Path, large: bool) {
+    let large = large && folder.join(DATA).join(LARGE).is_file();
+    if crate::dlss::nr::large_network_asked() && !large {
+        tracing::warn!("DLSS neural rendering: the large network needs {LARGE}; using the small one");
+    }
+    let name = if large { "CC_SILVER_AARDWOLD" } else { "CC_SMALL_FP8" };
+    let ini = folder.join("dlssnr-amd.ini");
+    let text = std::fs::read_to_string(&ini).unwrap_or_default();
+    let chosen = with_network(&text, name);
+    if chosen != text {
+        if let Err(error) = std::fs::write(&ini, chosen) {
+            tracing::warn!(%error, "DLSS neural rendering: could not choose the DLSSNR-AMD network");
+        }
+    }
+}
+
+const LARGE: &str = "CC_SILVER_AARDWOLD.bin";
+
+fn with_network(text: &str, name: &str) -> String {
+    let model = format!("Model = {name}");
+    let mut out = Vec::new();
+    let (mut inside, mut found, mut set) = (false, false, false);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            if inside && !set {
+                out.push(model.clone());
+                set = true;
+            }
+            inside = trimmed.eq_ignore_ascii_case("[Network]");
+            found |= inside;
+        } else if inside
+            && trimmed
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("Model"))
+        {
+            if !set {
+                out.push(model.clone());
+                set = true;
+            }
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    if inside && !set {
+        out.push(model.clone());
+    }
+    if !found {
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.push("[Network]".into());
+        out.push(model);
+    }
+    let mut joined = out.join("\n");
+    joined.push('\n');
+    joined
+}
+
+/// The core's status block (`nr_control_shared.hpp`, version 19), which it
+/// keeps in `dlssnr-amd\control.bin` beside itself.
+static STATUS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+const STATUS_MAGIC: u32 = 0x4C4F_5243;
+const STATUS_VERSION: u32 = 19;
+const STATUS_BYTES: usize = 3468;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Status {
+    pub running: bool,
+    pub building: bool,
+    pub progress: f32,
+    pub gpu_ms: f32,
+    pub network: &'static str,
+}
+
+/// What the core last wrote, for the F9 panel; None before it loads or for
+/// a core of another status layout.
+pub(crate) fn status() -> Option<Status> {
+    use std::os::windows::fs::FileExt;
+    let file = std::fs::File::open(STATUS.get()?).ok()?;
+    let mut block = vec![0u8; STATUS_BYTES];
+    file.seek_read(&mut block, 0).ok().filter(|&n| n == STATUS_BYTES)?;
+    parse_status(&block)
+}
+
+fn parse_status(b: &[u8]) -> Option<Status> {
+    let word = |at: usize| Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?));
+    let real = |at: usize| word(at).map(f32::from_bits);
+    if word(0)? != STATUS_MAGIC || word(4)? != STATUS_VERSION {
+        return None;
+    }
+    let net = |n: u32| match n {
+        0 => "small",
+        1 => "large",
+        2..=8 => "optimized",
+        _ => "-",
+    };
+    let building = word(72)? != 0;
+    Some(Status {
+        running: word(20)? != 0 && !building,
+        building,
+        progress: real(1496)?.clamp(0.0, 1.0),
+        gpu_ms: real(24)?,
+        network: net(if building { word(1492)? } else { word(64)? }),
+    })
+}
+
 impl Session {
     pub(super) fn open(install: &Install, device: &ID3D12Device) -> Result<(Calls, Self), String> {
         // Its attach scans loaded modules for OptiScaler-NR builds to patch.
         // There are none in this process; skip the scan.
         // SAFETY: terminated ASCII strings.
         unsafe { _putenv_s(c"NR_OPTISCALER_FIX".as_ptr().cast(), c"0".as_ptr().cast()) };
+        if let Some(folder) = install.path.parent() {
+            choose_network(folder, crate::dlss::nr::large_network_asked());
+            let _ = STATUS.set(folder.join(DATA).join("control.bin"));
+        }
         let path: Vec<_> = install
             .path
             .as_os_str()
@@ -386,6 +499,43 @@ mod tests {
         let dir = std::env::var("LARP_TEST_AMD_DIR").expect("LARP_TEST_AMD_DIR");
         let install = install(std::path::Path::new(&dir)).expect("dlss-nr-amd");
         assert_eq!(install._models.len(), 2);
+    }
+
+    #[test]
+    fn network_choice_rewrites_only_its_key() {
+        let ini = "[Network]\n\nModel = CC_SMALL_FP8\n\nHotkey = Ctrl+F11\n[Preprocess]\nModel = x\n";
+        let large = with_network(ini, "CC_SILVER_AARDWOLD");
+        assert_eq!(
+            large,
+            "[Network]\n\nModel = CC_SILVER_AARDWOLD\n\nHotkey = Ctrl+F11\n[Preprocess]\nModel = x\n"
+        );
+        assert_eq!(with_network(&large, "CC_SILVER_AARDWOLD"), large);
+        assert_eq!(with_network("", "CC_SMALL_FP8"), "[Network]\nModel = CC_SMALL_FP8\n");
+        assert_eq!(
+            with_network("[Network]\nHotkey = F11\n[X]\n", "CC_SMALL_FP8"),
+            "[Network]\nHotkey = F11\nModel = CC_SMALL_FP8\n[X]\n"
+        );
+    }
+
+    #[test]
+    fn status_block_reads_the_cores_fields() {
+        let mut b = vec![0u8; STATUS_BYTES];
+        let put = |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(&mut b, 0, STATUS_MAGIC);
+        put(&mut b, 4, STATUS_VERSION);
+        put(&mut b, 20, 1);
+        put(&mut b, 24, 6.5f32.to_bits());
+        let s = parse_status(&b).unwrap();
+        assert!(s.running && !s.building);
+        assert_eq!((s.gpu_ms, s.network), (6.5, "small"));
+        put(&mut b, 72, 1);
+        put(&mut b, 1492, 1);
+        put(&mut b, 1496, 0.4f32.to_bits());
+        let s = parse_status(&b).unwrap();
+        assert!(s.building && !s.running);
+        assert_eq!((s.progress, s.network), (0.4, "large"));
+        put(&mut b, 4, 18);
+        assert_eq!(parse_status(&b), None);
     }
 
     #[test]

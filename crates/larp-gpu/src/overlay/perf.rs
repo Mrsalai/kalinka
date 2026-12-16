@@ -767,6 +767,9 @@ mod sampler {
             if let Some([rw, rh, ow, oh]) = crate::dlss::dispatch_sizes() {
                 rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
             }
+            if let Some((value, running)) = crate::dlss::nr::overlay() {
+                rows.push(line("NR", value, if running { Tone::Value } else { Tone::Dim }));
+            }
             let limiter = super::super::advisor::latest();
             if Size::of(self.toggles) == Size::Simple {
                 if let Some([one, _, _]) = super::frame_lows(self.minute.iter().copied()) {
