@@ -12,7 +12,7 @@ import {
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
 import { PALETTE_PRESETS } from '../src/palette.ts'
-import { bindingConflicts, yawOverridesRb } from '../src/pages/settings/bindings.ts'
+import { bindingConflicts, showYawFallbackHint } from '../src/pages/settings/bindings.ts'
 import { ShaderStats } from '../src/shaderStats.ts'
 
 // Resolve the extensionless imports that Vite normally handles.
@@ -779,7 +779,7 @@ function keyboardFixture() {
     ts.isFunctionDeclaration(node) && ['renderBindingSwitch', 'renderKeybindsTab'].includes(node.name?.text))
   const state = {
     bindingsLoading: false, bindingsSource: undefined, bindingsState: { keys: {}, aimSensitivity: 0.0015, sensitivity: 0.135 },
-    bindingConflicts, yawOverridesRb, autoPadLayoutControl, keybindGroups, boot: { singleKeyActions: [] }, capturingBind: null, lookKeysOpen: false,
+    bindingConflicts, showYawFallbackHint, autoPadLayoutControl, keybindGroups, boot: { singleKeyActions: [] }, capturingBind: null, lookKeysOpen: false,
     promptStyleOptions, autoCenterOptions, sprintModeOptions, icons: {}, dualsenseFields: [], renderFieldByKey: () => '',
     t, tx: (...args) => esc(t(...args)), esc, renderSwitch, renderChoices,
   }
@@ -791,7 +791,7 @@ test('pilot yaw explains RB only while the keys overlap and driving is enabled',
   const state = keyboardFixture()
   state.formatKeyLabel = String
   const b = state.bindingsState
-  Object.assign(b, { enabled: true, keyboardDriving: true, keys: { AircraftYawLeft: ['Q'], RB: ['Q', 'Mouse5'] } })
+  Object.assign(b, { enabled: true, keyboardDriving: true, keys: { AircraftYawLeft: ['Q'], RB: ['Q', 'Mouse5'], X: ['Space', 'X'], Handbrake: ['Space'] } })
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
     const hint = state.renderKeybindsTab().match(/kb-yaw-hint">([^<]+)/)?.[1]
@@ -801,11 +801,21 @@ test('pilot yaw explains RB only while the keys overlap and driving is enabled',
   await setLanguage('en', null)
   b.keys.RB = ['Mouse5', '0x51']
   assert.match(state.renderKeybindsTab(), /Space for RB/)
+  const stock = b.keys
+  for (const override of [
+    { AircraftFire: ['G'] }, { AircraftFire: ['Space'] }, { X: ['X'] }, { A: ['0x20'] },
+    { AircraftYawRight: ['Space'] }, { RB: ['Q', 'Space'] },
+  ]) {
+    b.keys = { ...stock, ...override }
+    assert.doesNotMatch(state.renderKeybindsTab(), /kb-yaw-hint/, JSON.stringify(override))
+  }
+  b.keys = { ...stock, AircraftFire: [], X: ['0x20'] }
+  assert.match(state.renderKeybindsTab(), /Space for RB/)
   b.keys.AircraftYawLeft = ['Z']
   assert.doesNotMatch(state.renderKeybindsTab(), /kb-yaw-hint/)
   b.keys.AircraftYawRight = ['Q']
   assert.match(state.renderKeybindsTab(), /kb-yaw-hint/)
-  assert.equal(yawOverridesRb({ ...b, keys: { AircraftYawRight: ['Shift'], RB: ['LShift'] } }, 'AircraftYawRight'), false)
+  assert.equal(showYawFallbackHint({ ...b, keys: { X: ['Space'], AircraftYawRight: ['Shift'], RB: ['LShift'] } }, 'AircraftYawRight'), false)
   b.keyboardDriving = false
   assert.doesNotMatch(state.renderKeybindsTab(), /kb-yaw-hint/)
   b.keyboardDriving = true

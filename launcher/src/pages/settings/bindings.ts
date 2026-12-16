@@ -70,12 +70,23 @@ function codes(token: string): (number | string)[] {
   return [vk ?? token]
 }
 
+// Match the pad buttons in gameinput/mnk.rs. A vehicle handbrake on Space
+// does not take Space away from the pilot.
+const otherPadButtons = ['A', 'B', 'Y', 'LB', 'RB', 'LS', 'RS', 'Menu', 'View', 'DpadUp', 'DpadDown', 'DpadLeft', 'DpadRight']
+
 // Pilot yaw intentionally takes precedence over RB. Explain the fallback
 // without asking users to clear a valid on-foot binding.
-export function yawOverridesRb(b: Bindings, action: string): boolean {
+export function showYawFallbackHint(b: Bindings, action: string): boolean {
   if (!b.enabled || !b.keyboardDriving || (action !== 'AircraftYawLeft' && action !== 'AircraftYawRight')) return false
   const yaw = b.keys[action]?.[0]
   if (!yaw) return false
+  // FlightControls::resolve only assigns the RB fallback when Space is X
+  // alone and neither yaw key takes it. A dedicated fire binding (#1603)
+  // can supersede the fallback, so avoid promising Space in that case.
+  const isSpace = (key: string) => codes(key).includes(0x20)
+  if (b.keys.AircraftFire?.length || !b.keys.X?.some(isSpace)) return false
+  if (otherPadButtons.some(button => b.keys[button]?.some(isSpace))) return false
+  if (b.keys.AircraftYawLeft?.slice(0, 1).some(isSpace) || b.keys.AircraftYawRight?.slice(0, 1).some(isSpace)) return false
   // The runtime compares virtual keys exactly, including modifier sides.
   const physical = codes(yaw)
   return (b.keys.RB ?? []).some(key => {

@@ -1,5 +1,4 @@
 export default {
-  "In flight, {0} controls yaw. With default bindings, press Space for RB mission actions. F5 toggles keyboard driving.": "W locie {0} steruje odchyleniem. Przy domyślnych ustawieniach naciśnij spację, aby wykonać akcję misji przypisaną do RB. F5 przełącza sterowanie pojazdem z klawiatury.",
   "Approx. VRAM fit": "Szacowane użycie VRAM",
   "{0} / {1} GB usable": "{0} / {1} GB do dyspozycji",
   "Heavy VRAM": "Duże użycie VRAM",
@@ -349,6 +348,7 @@ export default {
   "Air B": "Lot B",
   "Air X": "Lot X",
   "Aircraft Yaw Left": "Obrót w lewo w locie",
+  "In flight, {0} controls yaw. With default bindings, press Space for RB mission actions. F5 toggles keyboard driving.": "W locie {0} steruje odchyleniem. Przy domyślnych ustawieniach naciśnij spację, aby wykonać akcję misji przypisaną do RB. F5 przełącza sterowanie pojazdem z klawiatury.",
   "Aircraft Yaw Right": "Obrót w prawo w locie",
   "All": "Wszystko",
   "All 14 CSS Tokens": "Wszystkie zmienne CSS (14)",

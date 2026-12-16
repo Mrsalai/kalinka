@@ -1,5 +1,4 @@
 export default {
-  "In flight, {0} controls yaw. With default bindings, press Space for RB mission actions. F5 toggles keyboard driving.": "Em voo, {0} controla a guinada. Com as teclas padrão, pressione Espaço para ações de missão do RB. F5 ativa ou desativa a direção pelo teclado.",
   "Approx. VRAM fit": "Uso estimado de VRAM",
   "{0} / {1} GB usable": "{0} / {1} GB utilizáveis",
   "Heavy VRAM": "Alto uso de VRAM",
@@ -349,6 +348,7 @@ export default {
   "Air B": "Aeronave B",
   "Air X": "Aeronave X",
   "Aircraft Yaw Left": "Virar aeronave à esquerda",
+  "In flight, {0} controls yaw. With default bindings, press Space for RB mission actions. F5 toggles keyboard driving.": "Em voo, {0} controla a guinada. Com as teclas padrão, pressione Espaço para ações de missão do RB. F5 ativa ou desativa a direção pelo teclado.",
   "Aircraft Yaw Right": "Virar aeronave à direita",
   "All": "Todos",
   "All 14 CSS Tokens": "Todos os 14 tokens CSS",

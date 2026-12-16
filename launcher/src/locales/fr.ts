@@ -1,7 +1,6 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
-  "In flight, {0} controls yaw. With default bindings, press Space for RB mission actions. F5 toggles keyboard driving.": "En vol, {0} commande le lacet. Par défaut, utilisez Espace pour les actions de mission RB. F5 active ou désactive la conduite au clavier.",
   "Approx. VRAM fit": "Utilisation estimée de la VRAM",
   "{0} / {1} GB usable": "{0} / {1} Go utilisables",
   "Heavy VRAM": "VRAM élevée",
@@ -348,6 +347,7 @@ export default {
   "Air B": "Avion B",
   "Air X": "Avion X",
   "Aircraft Yaw Left": "Lacet aéronef à gauche",
+  "In flight, {0} controls yaw. With default bindings, press Space for RB mission actions. F5 toggles keyboard driving.": "En vol, {0} commande le lacet. Par défaut, utilisez Espace pour les actions de mission RB. F5 active ou désactive la conduite au clavier.",
   "Aircraft Yaw Right": "Lacet aéronef à droite",
   "All": "Tout",
   "All 14 CSS Tokens": "Les 14 jetons CSS",
