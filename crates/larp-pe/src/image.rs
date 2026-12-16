@@ -206,18 +206,34 @@ impl ImageInfo {
     }
 
     /// Maps an RVA to an offset in the file, if it is backed by file data.
+    ///
+    /// Section tables are not required to be sorted by RVA and may overlap,
+    /// so the tightest containing section (largest `rva` that still covers
+    /// the address) wins; ties are broken by table order.
     pub fn rva_to_file_offset(&self, rva: u32) -> Option<u32> {
-        self.sections.iter().find_map(|s| {
-            let delta = rva.checked_sub(s.rva)?;
+        let mut best: Option<(u32, u32)> = None;
+        for s in &self.sections {
+            let delta = match rva.checked_sub(s.rva) {
+                Some(d) => d,
+                None => continue,
+            };
             // Raw data may be padded past the virtual size; that padding is
             // not part of the section in memory.
             let backed = match s.virtual_size {
                 0 => s.file_size,
                 vs => vs.min(s.file_size),
             };
+            if delta >= backed {
+                continue;
+            }
             // Header values are untrusted: an offset near 4 GiB overflows.
-            (delta < backed).then(|| s.file_offset.checked_add(delta))?
-        })
+            let offset = s.file_offset.checked_add(delta)?;
+            match best {
+                Some((best_rva, _)) if best_rva >= s.rva => {}
+                _ => best = Some((s.rva, offset)),
+            }
+        }
+        best.map(|(_, offset)| offset)
     }
 
     pub fn import_count(&self) -> usize {
@@ -399,4 +415,82 @@ fn va_to_rva(va: u64, image_base: u64) -> Result<u32, PeError> {
     va.checked_sub(image_base)
         .and_then(|rva| u32::try_from(rva).ok())
         .ok_or_else(|| PeError::Malformed(format!("VA 0x{va:x} is outside the image")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn section(name: &str, rva: u32, virtual_size: u32, file_offset: u32, file_size: u32) -> SectionInfo {
+        SectionInfo {
+            name: name.to_string(),
+            rva,
+            virtual_size,
+            file_offset,
+            file_size,
+            characteristics: 0,
+        }
+    }
+
+    fn info(sections: Vec<SectionInfo>) -> ImageInfo {
+        ImageInfo {
+            machine: 0,
+            characteristics: 0,
+            timestamp: 0,
+            subsystem: 0,
+            dll_characteristics: 0,
+            image_base: 0,
+            size_of_image: 0,
+            entry_rva: 0,
+            stack_reserve: 0,
+            stack_commit: 0,
+            sections,
+            imports: Vec::new(),
+            delay_imports: Vec::new(),
+            exports: Vec::new(),
+            tls: None,
+            has_relocations: false,
+            has_exception_table: false,
+            has_load_config: false,
+            codeview: None,
+        }
+    }
+
+    #[test]
+    fn rva_to_file_offset_picks_tightest_section_when_overlapping() {
+        // Two sections cover RVA 0x1200: ".data" at a lower RVA listed first,
+        // ".text" at a higher RVA listed second. The tightest containing
+        // section is ".text", so its offset must win regardless of table order.
+        let data = section(".data", 0x1000, 0x2000, 0x400, 0x2000);
+        let text = section(".text", 0x1200, 0x1000, 0x800, 0x1000);
+        let img = info(vec![data.clone(), text.clone()]);
+        assert_eq!(img.rva_to_file_offset(0x1200), Some(0x800));
+
+        // Reversed table order must give the same answer.
+        let img = info(vec![text, data]);
+        assert_eq!(img.rva_to_file_offset(0x1200), Some(0x800));
+    }
+
+    #[test]
+    fn rva_to_file_offset_prefers_higher_rva_section() {
+        // ".low" covers 0x0..0x2000, ".high" covers 0x1000..0x3000.
+        // RVA 0x1800 lies in both; the tightest is ".high".
+        let low = section(".low", 0x0, 0x2000, 0x0, 0x2000);
+        let high = section(".high", 0x1000, 0x2000, 0x2000, 0x2000);
+        let img = info(vec![low, high]);
+        assert_eq!(img.rva_to_file_offset(0x1800), Some(0x2800));
+    }
+
+    #[test]
+    fn rva_to_file_offset_non_overlapping_unchanged() {
+        let text = section(".text", 0x1000, 0x1000, 0x400, 0x1000);
+        let data = section(".data", 0x3000, 0x500, 0x1400, 0x500);
+        let img = info(vec![text, data]);
+        assert_eq!(img.rva_to_file_offset(0x1000), Some(0x400));
+        assert_eq!(img.rva_to_file_offset(0x1800), Some(0xC00));
+        assert_eq!(img.rva_to_file_offset(0x3100), Some(0x1500));
+        // Outside every section.
+        assert_eq!(img.rva_to_file_offset(0x0), None);
+        assert_eq!(img.rva_to_file_offset(0x3600), None);
+    }
 }
