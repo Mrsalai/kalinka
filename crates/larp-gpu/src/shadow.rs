@@ -300,9 +300,11 @@ static CARD_ANY_DIRTY: AtomicBool = AtomicBool::new(false);
 static CARD_ACTIVE_SENT: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
-    /// Reusable scratch buffer for `crate::watch::writes_into` so refreshes
+    /// Reusable scratch buffer for `crate::watch::writes_marked_into` so refreshes
     /// do not allocate/free a fresh `Vec<(usize, u64)>` on every range check.
     static WATCH_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Reusable scratch buffer for `LARP_COLD_SKIP` per-2 MiB chunk marks.
+    static MARKS_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -544,6 +546,12 @@ fn card_sweep_due(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
     true
 }
 
+/// Lock-free hint: whether [`card_dirty`] has any pending dirty ranges or
+/// unmerged sent ranges to sweep.
+pub(crate) fn card_sweep_pending() -> bool {
+    CARD_ANY_DIRTY.load(Ordering::Acquire) || CARD_ACTIVE_SENT.load(Ordering::Acquire) != 0
+}
+
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     if !card_sweep_due(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT) {
         return Vec::new();
@@ -668,8 +676,8 @@ pub(crate) fn relay_fetched(number: u64) {
 #[derive(Default)]
 struct Pending {
     list: Vec<(usize, usize)>,
-    set: std::collections::HashSet<(usize, usize)>,
-    closed: std::collections::HashSet<(usize, usize)>,
+    set: crate::host::FastSet<(usize, usize)>,
+    closed: crate::host::FastSet<(usize, usize)>,
 }
 
 impl Pending {
@@ -709,7 +717,7 @@ impl std::ops::Deref for Pending {
 }
 
 #[derive(Default)]
-struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
+struct Flights(crate::host::FastMap<(usize, usize), (u32, u64)>);
 
 impl Flights {
     /// Submission `number` declares `range`: counted once for it, however
@@ -3504,7 +3512,9 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                if let Some((now, written)) = crate::watch::writes_marked(first, last, true, None) {
+                let watched_copied = WATCH_SCRATCH.with(|cell| {
+                    let mut written = cell.borrow_mut();
+                    let now = crate::watch::writes_marked_into(first, last, true, None, &mut written)?;
                     if self.watched.load(Ordering::Relaxed) == 0 {
                         let _ = self.watched.compare_exchange(
                             0,
@@ -3533,6 +3543,9 @@ impl Shadow {
                         add(C::Checked, asked as u64);
                         add(C::Unchanged, asked.saturating_sub(copied) as u64);
                     }
+                    Some(copied)
+                });
+                if let Some(copied) = watched_copied {
                     bytes += copied;
                     continue;
                 }
@@ -3620,107 +3633,149 @@ impl Shadow {
 
             drop(spans);
             let skip = cold_skip();
-            let mut marks = Vec::new();
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
 
-            // Known guarded view spans go straight to guards without touching GetWriteWatch.
-            if mode == WATCHED_GUARDED {
-                if let Some((now, written)) =
-                    crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
-                {
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        let us = asking.elapsed().as_micros() as u64;
-                        crate::regions::asked(from, us);
-                        crate::askwhy::asked(from, to, us);
-                    }
-                    let copied =
-                        self.copy_stale(from, to, now, &written, &[], skip.then_some(marks.as_slice()));
-                    if let Some(ep) = crate::watch::clean_guarded_or_journal(from, to, now, None) {
-                        let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
-                        if spans.len() >= 8192 {
-                            spans.clear();
+            let watched_copied = WATCH_SCRATCH.with(|wcell| {
+                MARKS_SCRATCH.with(|mcell| {
+                    let mut written = wcell.borrow_mut();
+                    let mut marks = mcell.borrow_mut();
+                    marks.clear();
+
+                    // Known guarded view spans go straight to guards without touching GetWriteWatch.
+                    if mode == WATCHED_GUARDED {
+                        if let Some(now) = crate::watch::writes_guarded_marked_into(
+                            from,
+                            to,
+                            skip.then_some(&mut *marks),
+                            &mut written,
+                        ) {
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                let us = asking.elapsed().as_micros() as u64;
+                                crate::regions::asked(from, us);
+                                crate::askwhy::asked(from, to, us);
+                            }
+                            let copied = self.copy_stale(
+                                from,
+                                to,
+                                now,
+                                &written,
+                                &[],
+                                skip.then_some(marks.as_slice()),
+                            );
+                            if let Some(ep) =
+                                crate::watch::clean_guarded_or_journal(from, to, now, None)
+                            {
+                                let mut spans =
+                                    self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
+                                if spans.len() >= 8192 {
+                                    spans.clear();
+                                }
+                                spans.insert((from, to), (true, now, ep));
+                            }
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                use crate::copystat::{C, add};
+                                add(C::Checked, (to - from) as u64);
+                                add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
+                            }
+                            return Some(copied);
                         }
-                        spans.insert((from, to), (true, now, ep));
+                        marks.clear();
                     }
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        use crate::copystat::{C, add};
-                        add(C::Checked, (to - from) as u64);
-                        add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
-                    }
-                    return copied;
-                }
-                marks.clear();
-            }
 
-            if let Some((now, written)) =
-                crate::watch::writes_marked(from, to, false, skip.then_some(&mut marks))
-            {
-                self.watched.store(1, Ordering::Relaxed);
-                #[cfg(feature = "diagnostics")]
-                {
-                    crate::watch::observe(from, to);
-                    let us = asking.elapsed().as_micros() as u64;
-                    crate::regions::asked(from, us);
-                    crate::askwhy::asked(from, to, us);
-                }
-                let subs = if written.is_empty() {
-                    Vec::new()
-                } else {
-                    crate::watch::subpages(from, to)
-                };
-                let copied = self.copy_stale(
-                    from,
-                    to,
-                    now,
-                    &written,
-                    &subs,
-                    skip.then_some(marks.as_slice()),
-                );
-                if let Some(ep) = crate::watch::clean_ahead_or_journal(from, to, now, None) {
-                    let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
-                    if spans.len() >= 8192 {
-                        spans.clear();
+                    if let Some(now) = crate::watch::writes_marked_into(
+                        from,
+                        to,
+                        false,
+                        skip.then_some(&mut *marks),
+                        &mut written,
+                    ) {
+                        self.watched.store(1, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            crate::watch::observe(from, to);
+                            let us = asking.elapsed().as_micros() as u64;
+                            crate::regions::asked(from, us);
+                            crate::askwhy::asked(from, to, us);
+                        }
+                        let subs = if written.is_empty() {
+                            Vec::new()
+                        } else {
+                            crate::watch::subpages(from, to)
+                        };
+                        let copied = self.copy_stale(
+                            from,
+                            to,
+                            now,
+                            &written,
+                            &subs,
+                            skip.then_some(marks.as_slice()),
+                        );
+                        if let Some(ep) =
+                            crate::watch::clean_ahead_or_journal(from, to, now, None)
+                        {
+                            let mut spans =
+                                self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
+                            if spans.len() >= 8192 {
+                                spans.clear();
+                            }
+                            spans.insert((from, to), (false, now, ep));
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            use crate::copystat::{C, add};
+                            add(C::Checked, (to - from) as u64);
+                            add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
+                        }
+                        return Some(copied);
                     }
-                    spans.insert((from, to), (false, now, ep));
-                }
-                #[cfg(feature = "diagnostics")]
-                {
-                    use crate::copystat::{C, add};
-                    add(C::Checked, (to - from) as u64);
-                    add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
-                }
-                return copied;
-            }
 
-            marks.clear();
-            if let Some((now, written)) =
-                crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
-            {
-                self.watched.store(WATCHED_GUARDED, Ordering::Relaxed);
-                #[cfg(feature = "diagnostics")]
-                {
-                    let us = asking.elapsed().as_micros() as u64;
-                    crate::regions::asked(from, us);
-                    crate::askwhy::asked(from, to, us);
-                }
-                let copied =
-                    self.copy_stale(from, to, now, &written, &[], skip.then_some(marks.as_slice()));
-                if let Some(ep) = crate::watch::clean_guarded_or_journal(from, to, now, None) {
-                    let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
-                    if spans.len() >= 8192 {
-                        spans.clear();
+                    marks.clear();
+                    if let Some(now) = crate::watch::writes_guarded_marked_into(
+                        from,
+                        to,
+                        skip.then_some(&mut *marks),
+                        &mut written,
+                    ) {
+                        self.watched.store(WATCHED_GUARDED, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            let us = asking.elapsed().as_micros() as u64;
+                            crate::regions::asked(from, us);
+                            crate::askwhy::asked(from, to, us);
+                        }
+                        let copied = self.copy_stale(
+                            from,
+                            to,
+                            now,
+                            &written,
+                            &[],
+                            skip.then_some(marks.as_slice()),
+                        );
+                        if let Some(ep) =
+                            crate::watch::clean_guarded_or_journal(from, to, now, None)
+                        {
+                            let mut spans =
+                                self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
+                            if spans.len() >= 8192 {
+                                spans.clear();
+                            }
+                            spans.insert((from, to), (true, now, ep));
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            use crate::copystat::{C, add};
+                            add(C::Checked, (to - from) as u64);
+                            add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
+                        }
+                        return Some(copied);
                     }
-                    spans.insert((from, to), (true, now, ep));
-                }
-                #[cfg(feature = "diagnostics")]
-                {
-                    use crate::copystat::{C, add};
-                    add(C::Checked, (to - from) as u64);
-                    add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
-                }
+                    None
+                })
+            });
+            if let Some(copied) = watched_copied {
                 return copied;
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
