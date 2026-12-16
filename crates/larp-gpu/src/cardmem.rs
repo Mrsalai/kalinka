@@ -645,11 +645,15 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     let Some(f) = look.figures else { return true };
-    if bytes > placement_room_with_reserve(f, look.placed, active_feature_reserve()) {
+    if bytes > placement_room_now(f, look.placed) {
         return false;
     }
     look.placed += bytes;
     true
+}
+
+pub(crate) fn placement_room_now(f: Figures, placed: u64) -> u64 {
+    placement_room_with_reserve(f, placed, active_feature_reserve())
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -719,26 +723,28 @@ fn placement_cap_with_reserve(budget: u64, reserve: u64) -> u64 {
     cap.saturating_sub(reserve.min(cap / 2))
 }
 
-/// Legacy single-flag copy placement cap kept for compatibility helpers/tests.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Stock single-flag copy placement cap used by [`compaction_threshold`].
 fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     let cap = budget / 10 * 8;
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
+/// Whether Ray Reconstruction or frame generation is currently active
+/// (stock predicate for [`compaction_threshold`]).
+fn upscaler_on() -> bool {
+    crate::rr::ready() || crate::dlssfg::generated_each() > 0
+}
+
 /// Start checking for stranded texture memory once sampled use passes the
-/// copy placement cap, or sooner if the card is within 256 MiB of its target.
-/// A copy can still spill earlier because [`may_place`] also counts the
-/// request and placements since the sample. Adapted from Arkenoz's VODKA #1008.
+/// stock copy placement cap, or sooner if the card is within 256 MiB of its
+/// target. Kept on the stock predicate so adding multi-feature placement
+/// reserves does not trigger earlier `mips::sparse_heaps` scans or lower the
+/// GPU detile scratch growth limit (`detile_gpu`). Adapted from Arkenoz's
+/// VODKA #1008.
 pub(crate) fn compaction_threshold(f: Figures) -> u64 {
-    compaction_threshold_with_reserve(f, active_feature_reserve())
+    compaction_threshold_for(f, upscaler_on())
 }
 
-fn compaction_threshold_with_reserve(f: Figures, reserve: u64) -> u64 {
-    f.target().saturating_sub(256 << 20).min(placement_cap_with_reserve(f.budget, reserve))
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
     f.target().saturating_sub(256 << 20).min(placement_cap(f.budget, upscaler))
 }
@@ -746,8 +752,7 @@ pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
 fn placement_room() -> u64 {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
-    look.figures
-        .map_or(0, |f| placement_room_with_reserve(f, look.placed, active_feature_reserve()))
+    look.figures.map_or(0, |f| placement_room_now(f, look.placed))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -1019,8 +1024,6 @@ mod tests {
             let base = budget / 10 * 8;
             assert_eq!(placement_cap_with_reserve(budget, 0), base);
             assert_eq!(placement_cap_with_reserve(budget, stacked), base - stacked);
-            let f = Figures { budget, system: budget, used: 0 };
-            assert_eq!(compaction_threshold_with_reserve(f, stacked), base - stacked);
         }
         // Small budget clamps reserve at half of the 80% cap so placement never hits 0.
         let small = 2 * GIB;

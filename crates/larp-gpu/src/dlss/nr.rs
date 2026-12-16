@@ -1674,6 +1674,7 @@ mod tests {
         let base_cap = card16.budget / 10 * 8;
         assert!(!asked());
         assert!(!reserve_active());
+        assert_eq!(crate::cardmem::placement_room_now(card16, 0), base_cap);
         assert_eq!(crate::cardmem::compaction_threshold(card16), base_cap);
         assert_eq!(scale(), 1.0);
         assert_eq!(epoch(), 0);
@@ -1681,9 +1682,14 @@ mod tests {
         assert!(asked());
         assert!(reserve_active());
         assert_eq!(
-            crate::cardmem::compaction_threshold(card16),
+            crate::cardmem::placement_room_now(card16, 0),
             base_cap - (768 << 20),
-            "active NR request must lower live cardmem compaction_threshold on 16 GiB budgets"
+            "active NR request must lower live cardmem placement_room_now on 16 GiB budgets"
+        );
+        assert_eq!(
+            crate::cardmem::compaction_threshold(card16),
+            base_cap,
+            "compaction_threshold stays on stock predicate so sparse scan threshold is unchanged"
         );
         assert_eq!(epoch(), 0, "no probe has passed");
         EPOCH.store(PENDING + 1, Relaxed);
@@ -1695,6 +1701,7 @@ mod tests {
         ask(None);
         assert!(!asked());
         assert!(!reserve_active());
+        assert_eq!(crate::cardmem::placement_room_now(card16, 0), base_cap);
         assert_eq!(crate::cardmem::compaction_threshold(card16), base_cap);
         assert_eq!(epoch(), 0);
     }
