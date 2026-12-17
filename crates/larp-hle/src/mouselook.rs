@@ -1832,6 +1832,134 @@ unsafe fn install_menus(base: usize) {
             Ok(()) => tracing::info!("menu mouse: hover-to-select on the title's menus hooked"),
             Err(e) => tracing::warn!("menu mouse: no hover-to-select ({e})"),
         }
+        // `UI_SCREENS_LOOP` is never reached on this build (#3818): the hover
+        // runs from the input poll instead, over the lists under the root of
+        // the last focus list that took focus.
+        match unsafe { callhook::hook_entry(base + FOCUS_LIST_TAKE, &FOCUS_LIST_TAKE_PROLOGUE, focus_list_taken) } {
+            Ok(()) => tracing::info!("menu mouse: hover follows the menus' lists on the input poll"),
+            Err(e) => tracing::warn!("menu mouse: no list hover ({e})"),
+        }
+    }
+}
+
+/// Called with `rcx` = a focus list as it takes focus (when a menu or page
+/// opens).
+const FOCUS_LIST_TAKE: usize = 0x0232_e970;
+/// `push r14; push rsi; push rdi; push rbp; push rbx`.
+const FOCUS_LIST_TAKE_PROLOGUE: [u8; 6] = [0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
+/// The state hash a focused row's highlight carries at `+0x12c`; the same in
+/// the pause menu, its pages and Settings. Unfocused rows carry another.
+const ROW_STATE_FOCUSED: u32 = 0x4f96_f920;
+/// The top widget above the last focus list that took focus.
+static MENU_ROOT: AtomicU64 = AtomicU64::new(0);
+
+unsafe extern "C" fn focus_list_taken(regs: *mut Regs) {
+    // SAFETY: callhook's saved registers; checked pointers.
+    unsafe {
+        let list = (*regs).rcx;
+        if ptr_ok(list)
+            && let Some(w) = widget_from_holder(((list + 0x30) as *const u64).read_unaligned())
+        {
+            MENU_ROOT.store(top_root_widget(w), Ordering::Relaxed);
+        }
+    }
+}
+
+/// A widget whose vtable lies in the title's image: guards walks over widget
+/// trees against stale or foreign child pointers.
+unsafe fn widget_sane(base: usize, w: u64) -> bool {
+    // SAFETY: checked pointer.
+    ptr_ok(w) && {
+        let vt = unsafe { (w as *const u64).read_unaligned() };
+        vt >= base as u64 && vt < base as u64 + 0x0c00_0000
+    }
+}
+
+unsafe fn widget_kids(base: usize, w: u64) -> Vec<u64> {
+    // SAFETY: a sane widget; child count/array at +0x16c/+0x170.
+    unsafe {
+        let count = ((w + 0x16c) as *const i32).read_unaligned();
+        let children = ((w + 0x170) as *const u64).read_unaligned();
+        if !(1..=64).contains(&count) || !ptr_ok(children) {
+            return Vec::new();
+        }
+        (0..count as usize)
+            .map(|i| ((children + (i * 8) as u64) as *const u64).read_unaligned())
+            .filter(|&c| widget_sane(base, c))
+            .collect()
+    }
+}
+
+/// Visible lists under `w`: widgets with two or more visible children that
+/// carry the row highlight.
+unsafe fn scan_lists(base: usize, w: u64, depth: u32, out: &mut Vec<u64>) {
+    // SAFETY: sane widgets only.
+    unsafe {
+        if depth > 14 || out.len() > 16 || !widget_sane(base, w) || !widget_visible(w) {
+            return;
+        }
+        let kids = widget_kids(base, w);
+        if kids.iter().filter(|&&c| widget_visible(c) && row_has_highlight(base, c)).count() >= 2 {
+            out.push(w);
+            return;
+        }
+        for c in kids {
+            scan_lists(base, c, depth + 1, out);
+        }
+    }
+}
+
+/// The hover on the input poll. On a visible vertical list under the cursor,
+/// steps the focus with the d-pad from the focused row (its highlight in the
+/// focused state) to the row under the cursor; a click waits for the steps.
+pub(crate) fn hover_poll() {
+    if ui_mode() != UiMode::Menu || !mm::menu_steps_idle() {
+        return;
+    }
+    let base = BASE.load(Ordering::Acquire);
+    let root = MENU_ROOT.load(Ordering::Relaxed);
+    if base == 0 || root == 0 {
+        return;
+    }
+    let Some([nx, ny]) = mm::take_hover_if_moved() else { return };
+    let (px, py) = (nx * 3840.0, ny * 2160.0);
+    let hl_vt = (base as u64).wrapping_add(ROW_HIGHLIGHT_VTABLE);
+    // SAFETY: sane widgets only.
+    unsafe {
+        if !widget_sane(base, root) {
+            return;
+        }
+        let mut lists = Vec::new();
+        scan_lists(base, root, 0, &mut lists);
+        for l in lists {
+            // (bounds, focused) of each row, top to bottom.
+            let mut rows: Vec<([f32; 4], bool)> = Vec::new();
+            for c in widget_kids(base, l) {
+                let kids = widget_kids(base, c);
+                if !widget_visible(c) || kids.len() < 2 {
+                    continue;
+                }
+                let Some(h) = kids.iter().copied().find(|&k| (k as *const u64).read_unaligned() == hl_vt) else { continue };
+                let Some(b) = widget_bounds(base, c) else { continue };
+                rows.push((b, ((h + 0x12c) as *const u32).read_unaligned() == ROW_STATE_FOCUSED));
+            }
+            rows.sort_by(|a, b| a.0[1].total_cmp(&b.0[1]));
+            // One column, rows not overlapping.
+            if rows.len() < 2
+                || rows.iter().any(|r| (r.0[0] - rows[0].0[0]).abs() > 1.0)
+                || rows.windows(2).any(|w| w[1].0[1] < w[0].0[1] + w[0].0[3] - 1.0)
+            {
+                continue;
+            }
+            let Some(target) = rows.iter().position(|r| rect_area_at(r.0, px, py).is_some()) else { continue };
+            let focused: Vec<usize> = rows.iter().enumerate().filter(|r| r.1.1).map(|r| r.0).collect();
+            if let [current] = focused[..]
+                && current != target
+            {
+                mm::set_menu_steps(current as i32 - target as i32);
+            }
+            return;
+        }
     }
 }
 

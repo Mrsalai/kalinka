@@ -177,6 +177,8 @@ struct Ui {
     /// The wheel's press: up or down, and since when; then a gap until.
     wheel_now: Option<(bool, Instant)>,
     wheel_free_at: Option<Instant>,
+    /// A menu click, sent once the hover's d-pad steps are done.
+    a_after_steps: bool,
 }
 
 static UI: Mutex<Ui> = Mutex::new(Ui {
@@ -192,7 +194,20 @@ static UI: Mutex<Ui> = Mutex::new(Ui {
     wheel_rest: 0,
     wheel_now: None,
     wheel_free_at: None,
+    a_after_steps: false,
 });
+
+/// Move a menu's focus by `steps` d-pad presses (positive: up), replacing
+/// any not yet sent. The hover uses it to reach the row under the cursor.
+pub fn set_menu_steps(steps: i32) {
+    lock(&UI).wheel_steps = steps.clamp(-16, 16);
+}
+
+/// No d-pad steps are queued or being pressed.
+pub fn menu_steps_idle() -> bool {
+    let ui = lock(&UI);
+    ui.wheel_steps == 0 && ui.wheel_now.is_none()
+}
 
 impl Ui {
     fn poll_buttons(&mut self, buttons_held: u32) {
@@ -344,7 +359,9 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
                 ui.last_xy = Some(at);
                 set_map_cursor_active(true);
             } else {
-                ui.pulse(A);
+                // Sent from the pad poll, once the hover has moved the focus
+                // to the row under the cursor.
+                ui.a_after_steps = true;
             }
         }
         wm::WM_LBUTTONUP => {
@@ -402,6 +419,7 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
 /// held now (bits by virtual key, as `GetAsyncKeyState` has them), so a
 /// release the window missed lets go.
 pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
+    crate::mouselook::hover_poll();
     let mut ui = lock(&UI);
     ui.sync(mode);
     if mode == UiMode::None {
@@ -411,7 +429,13 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
     let now = Instant::now();
     ui.pulses.retain(|(_, at)| now.duration_since(*at) < PULSE);
     let mut buttons = ui.pulses.iter().fold(0, |v, (b, _)| v | b);
-    if mode == UiMode::Menu && ui.lmb.down {
+    let steps_busy = ui.wheel_steps != 0 || ui.wheel_now.is_some() || ui.wheel_free_at.is_some_and(|t| now < t);
+    if ui.a_after_steps && !steps_busy {
+        ui.a_after_steps = false;
+        ui.pulse(A);
+        buttons |= A;
+    }
+    if mode == UiMode::Menu && ui.lmb.down && !ui.a_after_steps && !steps_busy {
         buttons |= A;
     }
     if ui.rmb {
