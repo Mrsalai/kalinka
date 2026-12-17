@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Graphics
+- Make NVIDIA Image Scaling the default DLSS sharpener. RCAS and CAS remain selectable; NIS can emphasize bright-edge halos and bloom.
+
 ## 0.7.7 - Shareable profiles, Photo Mode PNGs and GPU-specific shader caching
 
 **Upgrade from v0.7.6.** Keep the cache and allow one shader translation pass, pipeline preparation and a startup manifest refresh. VSH5 translations use new keys. Compatible driver PSO blobs remain reusable. With matching verified GPU profiles, future releases can keep unchanged shader outputs warm. Water replacements, pixel discard cleanup and Radeon translation changes can require new pipelines.
