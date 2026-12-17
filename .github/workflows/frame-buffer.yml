@@ -1,0 +1,54 @@
+name: Frame buffer groundwork
+on:
+  push:
+    branches: ['feat/frame-buffer-integration']
+    paths:
+      - 'third-party/frame-scheduler/**'
+      - '.github/workflows/frame-buffer.yml'
+  pull_request:
+    paths:
+      - 'third-party/frame-scheduler/**'
+      - '.github/workflows/frame-buffer.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  core:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            compiler: g++
+          - os: macos-latest
+            compiler: clang++
+          - os: windows-2022
+            compiler: clang++
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Install Windows Clang
+        if: runner.os == 'Windows'
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: '21.1.8'
+          directory: ${{ runner.temp }}/llvm
+      - name: Verify C++ compiler
+        run: ${{ matrix.compiler }} --version
+      - name: Test imported offline component
+        env:
+          CXX: ${{ matrix.compiler }}
+        run: python third-party/frame-scheduler/tools/test_core.py
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check address and undefined behavior
+        run: python third-party/frame-scheduler/tools/test_core.py --sanitize
