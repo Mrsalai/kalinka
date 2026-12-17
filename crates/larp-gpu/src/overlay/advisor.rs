@@ -531,9 +531,87 @@ impl Diagnosis {
         }
     }
 
+    // Keep the English summary in diagnostics and logs. Only the menu
+    // and performance panel use the translated text below.
+    fn summary_zh_cn(&self) -> String {
+        match *self {
+            Diagnosis::Measuring => "测量中...".into(),
+            Diagnosis::VramFull { usage, fix } => {
+                let fix = match fix {
+                    VramFix::NeuralRendering => "关闭神经渲染或降低纹理细节",
+                    VramFix::RayReconstruction => "降低纹理细节或关闭光线重建",
+                    VramFix::TextureDetail => "降低纹理细节或调低 DLSS 档位",
+                };
+                match usage {
+                    Some(u) => format!("显存已满 ({:.1}/{:.1} GB) - {fix}", gb(u.used), gb(u.budget)),
+                    None => format!("显存已满 - {fix}"),
+                }
+            }
+            Diagnosis::LowMemory { left, shared } => {
+                let kind = if shared { "共享显存" } else { "内存" };
+                format!("{kind}不足 (剩余 {:.1} GB) - 关闭后台应用", gb(left))
+            }
+            Diagnosis::CompilingShaders { left } => format!("正在准备管线 (剩余 {left} 条)"),
+            Diagnosis::FrameCap { cap } if cap >= HIGHEST_CAP => {
+                format!("已限制为 {cap} FPS (F10 -> 帧率上限)")
+            }
+            Diagnosis::FrameCap { cap } => format!("帧率上限 ({cap} FPS) - 在 F10 中调高上限"),
+            Diagnosis::GpuBound { busy, fix } => {
+                let fix = match fix {
+                    GpuFix::NeuralRendering => "关闭神经渲染或调低 DLSS 档位",
+                    GpuFix::FrameGeneration => "开启帧生成或调低 DLSS 档位",
+                    GpuFix::Resolution => "调低 DLSS 档位或降低分辨率",
+                };
+                format!("GPU (占用率 {busy:.0}%) - {fix}")
+            }
+            Diagnosis::CpuBound { busy, frame_generation } => {
+                let fix = if frame_generation { "关闭后台应用" } else { "开启帧生成" };
+                format!("CPU (GPU 占用率 {busy:.0}%) - {fix}，降低画质无效")
+            }
+        }
+    }
+
+    fn short_zh_cn(&self) -> String {
+        match *self {
+            Diagnosis::Measuring => "-".into(),
+            Diagnosis::VramFull { usage: Some(u), .. } => format!("显存 {:.1}/{:.1} GB", gb(u.used), gb(u.budget)),
+            Diagnosis::VramFull { usage: None, .. } => "显存已满".into(),
+            Diagnosis::LowMemory { left, shared: false } => format!("内存剩余 {:.1} GB", gb(left)),
+            Diagnosis::LowMemory { left, shared: true } => format!("共享显存余 {:.1} GB", gb(left)),
+            Diagnosis::CompilingShaders { left } if left > 999_999 => "管线剩余 999k+".into(),
+            Diagnosis::CompilingShaders { left } => format!("管线剩余 {left} 条"),
+            Diagnosis::FrameCap { cap } => format!("上限 {cap} FPS"),
+            Diagnosis::GpuBound { busy, .. } => format!("GPU 占用率 {busy:.0}%"),
+            Diagnosis::CpuBound { busy, .. } => format!("CPU (GPU {busy:.0}%)"),
+        }
+    }
+
+    fn tip_zh_cn(&self) -> Option<&'static str> {
+        Some(match *self {
+            Diagnosis::Measuring => return None,
+            Diagnosis::VramFull { fix, .. } => match fix {
+                VramFix::NeuralRendering => "关闭神经渲染或降低纹理细节",
+                VramFix::RayReconstruction => "降低纹理细节或关闭光线重建",
+                VramFix::TextureDetail => "降低纹理细节或调低 DLSS 档位",
+            },
+            Diagnosis::LowMemory { .. } => "关闭后台应用",
+            Diagnosis::CompilingShaders { .. } => "等待管线准备完成",
+            Diagnosis::FrameCap { cap } if cap >= HIGHEST_CAP => "已达 F10 最高帧率上限",
+            Diagnosis::FrameCap { .. } => "在 F10 中调高帧率上限",
+            Diagnosis::GpuBound { fix: GpuFix::NeuralRendering, .. } => "关闭神经渲染",
+            Diagnosis::GpuBound { fix: GpuFix::FrameGeneration, .. } => "开启帧生成",
+            Diagnosis::GpuBound { fix: GpuFix::Resolution, .. } => "调低 DLSS 档位或降低分辨率",
+            Diagnosis::CpuBound { frame_generation: false, .. } => "开启帧生成，降低画质无效",
+            Diagnosis::CpuBound { frame_generation: true, .. } => "关闭后台应用",
+        })
+    }
+
     /// The figure for the performance panel's `limiter` row, at most 21
     /// characters.
     pub fn short(&self) -> String {
+        if super::zh_cn() {
+            return self.short_zh_cn();
+        }
         match *self {
             Diagnosis::Measuring => "-".into(),
             Diagnosis::VramFull { usage: Some(u), .. } => format!("VRAM {:.1}/{:.1} GB", gb(u.used), gb(u.budget)),
@@ -550,6 +628,9 @@ impl Diagnosis {
 
     /// What helps, for the performance panel, at most 30 characters.
     pub fn tip(&self) -> Option<&'static str> {
+        if super::zh_cn() {
+            return self.tip_zh_cn();
+        }
         Some(match *self {
             Diagnosis::Measuring => return None,
             Diagnosis::VramFull { fix, .. } => match fix {
@@ -862,7 +943,9 @@ pub fn generation() -> u64 {
 
 /// The settings menu's `Limiter:` row: its text and colour.
 pub fn limiter() -> (String, Tone) {
-    latest().map_or_else(|| ("measuring...".into(), Tone::Dim), |d| (d.summary(), d.tone()))
+    let d = latest().unwrap_or(Diagnosis::Measuring);
+    let text = if super::zh_cn() { d.summary_zh_cn() } else { d.summary() };
+    (text, d.tone())
 }
 
 /// What the alerts' state says for the settings menu; empty with nothing
@@ -870,6 +953,12 @@ pub fn limiter() -> (String, Tone) {
 pub fn status() -> String {
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     match mode() {
+        Mode::Auto if state.alerts.dismissed && super::zh_cn() => {
+            format!("已按 {DISMISS_KEY} 关闭本次游戏的提醒。")
+        }
+        Mode::Always if state.alerts.bar_hidden && super::zh_cn() => {
+            format!("已按 {DISMISS_KEY} 隐藏瓶颈栏，再按一次可显示。")
+        }
         Mode::Auto if state.alerts.dismissed => format!("Alerts dismissed with {DISMISS_KEY} for this session."),
         Mode::Always if state.alerts.bar_hidden => format!("Limiter bar hidden with {DISMISS_KEY}; press it again to show."),
         _ => String::new(),
@@ -1675,7 +1764,9 @@ mod tests {
         }
         // Figures up to four digits of GB.
         for bytes in [0, GB / 3, 15 * GB, 99 * GB + GB * 9 / 10, 128 * GB, 99_999 * GB / 10] {
-            cases.push(Diagnosis::VramFull { usage: usage(bytes, bytes), fix });
+            for fix in [VramFix::TextureDetail, VramFix::NeuralRendering, VramFix::RayReconstruction] {
+                cases.push(Diagnosis::VramFull { usage: usage(bytes, bytes), fix });
+            }
             cases.push(Diagnosis::LowMemory { left: bytes, shared: false });
             cases.push(Diagnosis::LowMemory { left: bytes, shared: true });
         }
@@ -1683,6 +1774,12 @@ mod tests {
         cases.extend([20, 30, 40, 60, 240].map(|cap| Diagnosis::FrameCap { cap }));
         cases.push(diagnose(&s));
         for d in cases {
+            use super::super::columns;
+            super::super::with_zh_cn(|| {
+                assert!(columns(&d.summary_zh_cn()) <= SUMMARY_MOST, "{}", d.summary_zh_cn());
+                assert!(columns(&d.short_zh_cn()) <= 21, "{}", d.short_zh_cn());
+                assert!(d.tip_zh_cn().is_none_or(|t| columns(t) <= 30), "{:?}", d.tip_zh_cn());
+            });
             let summary = d.summary();
             // F10 and the bar: "Limiter:" then the summary.
             assert!(summary.chars().count() <= SUMMARY_MOST, "{summary}");
