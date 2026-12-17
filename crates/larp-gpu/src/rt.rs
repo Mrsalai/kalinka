@@ -6362,7 +6362,7 @@ fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resourc
 /// named the copy stage. On Windows the UAV barriers are enough, and nothing
 /// is recorded.
 fn structure_copy_wait(l: &HostList, wait: crate::barriers::Wait) {
-    if crate::host::on_wine() {
+    if crate::vendor::policy().wine() {
         crate::barriers::wait(l, wait);
     }
 }

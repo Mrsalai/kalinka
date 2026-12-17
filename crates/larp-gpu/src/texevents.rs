@@ -1043,7 +1043,7 @@ const VIEW_AGE_HELD: u8 = 2;
 /// What [`view_age`] does in this run ([`view_age_mode_of`]).
 pub(crate) fn view_age_mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| view_age_mode_of(std::env::var_os("LARP_VIEW_AGE").as_deref(), crate::host::on_wine()))
+    *MODE.get_or_init(|| view_age_mode_of(std::env::var_os("LARP_VIEW_AGE").as_deref(), crate::vendor::policy().wine()))
 }
 
 /// The mode for `LARP_VIEW_AGE`'s value and whether we run under Wine:

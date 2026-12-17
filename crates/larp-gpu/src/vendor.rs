@@ -185,6 +185,10 @@ pub(crate) struct HostPolicy {
 }
 
 impl HostPolicy {
+    pub(crate) fn wine(&self) -> bool {
+        self.translator.wine
+    }
+
     fn detect(
         vendor: Vendor,
         device_id: u32,
