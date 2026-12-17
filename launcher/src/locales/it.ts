@@ -695,6 +695,7 @@ export default {
   "Frame-rate cap": "Limite FPS",
   "Free up 20+ GB on your Windows drive (or add a pagefile on another SSD) and close browsers/heavy apps.": "Libera almeno 20 GB sull’unità di Windows (o aggiungi un file di paging su un altro SSD) e chiudi i browser e le app più pesanti.",
   "Full": "Completo",
+  "Simple": "Semplice",
   "Fur display quality": "Qualità della pelliccia",
   "GPU failure (0x{0})": "Errore GPU (0x{0})",
   "GPU preferences are a Windows setting.": "Le preferenze della GPU si impostano in Windows.",

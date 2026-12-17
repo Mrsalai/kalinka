@@ -388,6 +388,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     let held = keys.iter().any(|k| k.virtual_key == F9);
     if HELD.swap(held, Ordering::Relaxed) != held && held {
         larp_gpu::overlay::perf::toggle();
+        crate::settings::sync_perf_overlay(larp_gpu::overlay::perf::size());
     }
     keys.retain(|k| k.virtual_key != F9);
     keys

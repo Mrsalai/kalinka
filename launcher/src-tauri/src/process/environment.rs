@@ -413,15 +413,10 @@ pub(super) fn build(
     } else {
         child.env("LARP_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
     }
-    child
-        .env(
-            "LARP_LAZY_PIPELINES",
-            if launch.lazy_pipelines { "1" } else { "0" },
-        )
-        .env(
-            "LARP_PERF_OVERLAY",
-            if launch.perf_overlay { "1" } else { "0" },
-        );
+    child.env(
+        "LARP_LAZY_PIPELINES",
+        if launch.lazy_pipelines { "1" } else { "0" },
+    );
     if launch.hide_pipeline_banner {
         child.env("LARP_HIDE_PIPELINE_BANNER", "1");
     }

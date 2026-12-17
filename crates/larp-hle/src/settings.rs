@@ -303,6 +303,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::PerfAlerts => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
+        Target::PerfOverlay => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "mini" | "small" | "simple" => Some(1.0),
+            "1" | "on" | "true" | "yes" | "full" | "2" => Some(2.0),
+            _ => None,
+        },
         Target::PanelScale => parse_panel_scale_env(&text),
         Target::HdrPaperWhite => larp_gpu::hdr::parse_paper_white(&text).map(f64::from),
     };
@@ -369,6 +375,15 @@ fn ours(target: Target, value: Option<f64>) {
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
+        Target::PerfOverlay => {
+            use larp_gpu::overlay::perf::{self, Size};
+            let size = match value.map(|v| v.round() as u32) {
+                Some(1) => Size::Simple,
+                Some(2) => Size::Full,
+                _ => Size::Off,
+            };
+            perf::set_size(size);
+        }
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::StickSensitivity(stick) => sticks::set_sensitivity(stick, value.unwrap_or(1.0)),
         Target::StickCurve(stick) => sticks::set_quadratic(stick, value == Some(1.0)),
@@ -423,6 +438,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::FirstPersonFov
         | Target::ScreenEffect(_)
         | Target::DrawScale
+        | Target::PerfOverlay
         | Target::PanelScale
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
@@ -481,6 +497,28 @@ fn save_choice(
     save(path, previous.as_deref(), &pending.text())?;
     *file = pending;
     Ok(())
+}
+
+/// Keeps `perf_overlay` in sync with F9 toggles when not fixed by `LARP_PERF_OVERLAY`.
+pub(crate) fn sync_perf_overlay(size: larp_gpu::overlay::perf::Size) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    let Some(o) = s.opts.iter().position(|o| o.def.target == Target::PerfOverlay) else {
+        return;
+    };
+    if s.opts[o].env.is_some() {
+        return;
+    }
+    let pick = Some(size as usize);
+    s.opts[o].wanted = pick;
+    s.opts[o].running = pick;
+    let def = s.opts[o].def;
+    if !s.path.as_os_str().is_empty()
+        && let Err(e) = save_choice(&s.path, &mut s.file, def, def.choices[size as usize].text)
+    {
+        tracing::warn!(path = %s.path.display(), %e, "settings: F9 perf_overlay choice not saved");
+    }
+    menu::sync_perf_overlay(s, o, pick);
 }
 
 /// Offline translation needs the same screen effects as gameplay before
@@ -840,6 +878,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::PerfOverlay
             | Target::PanelScale
             | Target::RainFix
             | Target::StickSensitivity(_)
@@ -886,6 +925,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::PerfOverlay
             | Target::PanelScale
             | Target::RainFix
             | Target::StickSensitivity(_)
@@ -1736,6 +1776,97 @@ mod tests {
         let def = SETTINGS.iter().find(|d| d.key == "frame_rate").unwrap();
         let highest = def.choices.iter().map(|c| c.value).fold(f64::MIN, f64::max);
         assert_eq!(highest, f64::from(larp_gpu::overlay::advisor::HIGHEST_CAP));
+    }
+
+    #[test]
+    fn perf_overlay_round_trips_f10_f9_and_env() {
+        use larp_gpu::overlay::perf::{self, Size};
+        use std::fs;
+
+        let def = SETTINGS.iter().find(|d| d.target == Target::PerfOverlay).unwrap();
+        assert_eq!(parse(def, "off"), Some(Some(0)));
+        assert_eq!(parse(def, "Simple"), Some(Some(1)));
+        assert_eq!(parse(def, "FULL"), Some(Some(2)));
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(parse(def, "0"), Some(Some(0)));
+        assert_eq!(parse(def, "1"), Some(Some(1)));
+        assert_eq!(parse(def, "2"), Some(Some(2)));
+        assert_eq!(parse(def, "mini"), None);
+        assert!(file::default_text().contains("perf_overlay = default\n"));
+
+        const CHILD: &str = "LARP_TEST_PERF_OVERLAY";
+        let Ok(case) = std::env::var(CHILD) else {
+            for (value, env_val) in [("file", None), ("env", Some("simple"))] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, value);
+                match env_val {
+                    Some(v) => {
+                        cmd.env("LARP_PERF_OVERLAY", v);
+                    }
+                    None => {
+                        cmd.env_remove("LARP_PERF_OVERLAY");
+                    }
+                }
+                let output = cmd.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{value}: {stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+
+        let path = std::env::temp_dir().join(format!("larp-perf-overlay-{}.ini", std::process::id()));
+        let text = "[picture]\nperf_overlay = simple\n; keep\n";
+        fs::write(&path, text).unwrap();
+        load(path.clone());
+        let press = |action| {
+            assert!(input(action, true));
+            input(0, false);
+        };
+        press(TOGGLE);
+        press(NEXT_PAGE);
+        press(UP);
+        press(UP);
+        press(UP); // Performance Overlay sits just above panel_scale and perf_alerts on HDR & FX.
+        if case == "file" {
+            assert_eq!(perf::size(), Size::Simple);
+            for (label, expected) in [
+                ("full", Size::Full),
+                ("default", Size::Off),
+                ("off", Size::Off),
+                ("simple", Size::Simple),
+            ] {
+                press(CONFIRM);
+                press(RIGHT);
+                press(CONFIRM);
+                assert_eq!(perf::size(), expected, "{label}");
+                assert_eq!(fs::read_to_string(&path).unwrap(), text.replace("simple", label));
+                assert!(!QUEUED.load(Ordering::Acquire));
+            }
+            // F9 syncs opt.wanted, opt.running, and settings.ini, so F10 can still switch back.
+            perf::toggle();
+            sync_perf_overlay(perf::size());
+            assert_eq!(perf::size(), Size::Full);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text.replace("simple", "full"));
+            press(CONFIRM);
+            press(LEFT);
+            press(CONFIRM);
+            assert_eq!(perf::size(), Size::Simple);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        } else {
+            assert_eq!(perf::size(), Size::Simple);
+            press(CONFIRM);
+            press(RIGHT);
+            press(CONFIRM);
+            assert_eq!(perf::size(), Size::Simple);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        press(TOGGLE);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

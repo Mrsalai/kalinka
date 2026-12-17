@@ -64,6 +64,41 @@ pub(super) fn panel_open() -> bool {
     Size::of(toggles()) != Size::Off
 }
 
+/// The panel's current size.
+pub fn size() -> Size {
+    Size::of(toggles())
+}
+
+/// Sets the performance overlay size monotonically under the sampler lock,
+/// preserving collected frame history when switching between Simple and Full
+/// and hiding/clearing when switching to Off.
+pub fn set_size(target: Size) {
+    toggles();
+    // Under the sampler's lock, so that a panel being made as it is hidden
+    // is not shown after.
+    let mut held = sampler::lock();
+    let cur = TOGGLES.load(Ordering::Acquire);
+    if Size::of(cur) == target {
+        return;
+    }
+    let step = (target as u32 + 3 - (cur % 3)) % 3;
+    let next = TOGGLES.fetch_add(step, Ordering::AcqRel).wrapping_add(step);
+    match target {
+        Size::Off => {
+            *held = None;
+            sampler::clear();
+            super::hide_corner();
+        }
+        Size::Simple | Size::Full => {
+            // Preserve collected frame history when switching Simple <-> Full
+            // and force an immediate redraw on the next frame.
+            if let Some(s) = held.as_mut() {
+                s.switch_session(next);
+            }
+        }
+    }
+}
+
 /// Cycles the performance overlay: Off -> Simple -> Full -> Off.
 pub fn toggle() {
     toggles();
@@ -1013,6 +1048,61 @@ mod sampler {
                     assert_eq!(value.text, "2 + 123454 queued");
                 }
             }
+        }
+
+        #[test]
+        fn set_size_advances_toggles_monotonically_and_clears_when_off() {
+            const CHILD: &str = "LARP_TEST_PERF_SET_SIZE";
+            if std::env::var_os(CHILD).is_none() {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, "1")
+                    .env_remove("LARP_PERF_OVERLAY")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return;
+            }
+
+            assert_eq!(super::super::size(), Size::Off);
+            let t0 = toggles();
+            super::super::set_size(Size::Off);
+            assert_eq!(TOGGLES.load(Ordering::Acquire), t0);
+
+            super::super::set_size(Size::Full);
+            assert_eq!(super::super::size(), Size::Full);
+            let t1 = TOGGLES.load(Ordering::Acquire);
+            assert!(t1 > t0);
+
+            {
+                let mut held = lock();
+                *held = Some(Sampler::new(t1, Instant::now()));
+            }
+            super::super::set_size(Size::Simple);
+            assert_eq!(super::super::size(), Size::Simple);
+            let t2 = TOGGLES.load(Ordering::Acquire);
+            assert!(t2 > t1);
+            assert_eq!(lock().as_ref().unwrap().toggles, t2);
+
+            super::super::set_size(Size::Simple);
+            assert_eq!(TOGGLES.load(Ordering::Acquire), t2);
+
+            super::super::set_size(Size::Full);
+            assert_eq!(super::super::size(), Size::Full);
+            let t3 = TOGGLES.load(Ordering::Acquire);
+            assert!(t3 > t2);
+            assert_eq!(lock().as_ref().unwrap().toggles, t3);
+
+            super::super::set_size(Size::Off);
+            assert_eq!(super::super::size(), Size::Off);
+            let t4 = TOGGLES.load(Ordering::Acquire);
+            assert!(t4 > t3);
+            assert!(lock().is_none());
         }
 
         #[test]

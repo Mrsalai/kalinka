@@ -291,11 +291,13 @@ test('PlayStation input uses one localized select and preserves effects while SD
 
 test('Graphics groups the F9 size with its switch and translates both the label and hint', async () => {
   assert.equal(graphicsTabFields.filter(key => key === 'panel_scale').length, 1)
-  assert.equal(graphicsTabFields[graphicsTabFields.indexOf('perfOverlay') + 1], 'panel_scale')
+  assert.equal(graphicsTabFields[graphicsTabFields.indexOf('perf_overlay') + 1], 'panel_scale')
+  assert.deepEqual(segmentedTitleControls.perf_overlay.map(o => o.value), ['off', 'simple', 'full'])
   for (const code of languages) {
     const catalog = (await import('../src/locales/' + code + '.ts')).default
     assert.ok(catalog['Performance overlay size'], code)
     assert.ok(catalog[friendlyDescriptions.panel_scale]?.includes('F9'), code)
+    assert.ok(catalog['Simple']?.trim(), code)
   }
 })
 

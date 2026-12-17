@@ -183,7 +183,7 @@ fn picture_page(key: &str) -> usize {
         | "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
         | "aim_vignette" | "dark_edges" | "heat_haze" | "motion_blur" | "motion_blur_limit"
         | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval" | "rain_fix"
-        | "panel_scale" | "perf_alerts" => HDR_FX_PAGE,
+        | "perf_overlay" | "panel_scale" | "perf_alerts" => HDR_FX_PAGE,
         "left_stick_sensitivity" | "left_stick_curve" | "right_stick_sensitivity" | "right_stick_curve" => CONTROLS_PAGE,
         _ => PICTURE_PAGE,
     }
@@ -722,6 +722,20 @@ fn act_on(s: &mut State, act: u32) {
     }
 }
 
+pub(super) fn sync_perf_overlay(s: &mut State, o: usize, pick: Pick) {
+    if !s.menu.open {
+        return;
+    }
+    if s.menu.page == HDR_FX_PAGE && s.menu.edit.is_some() {
+        let list = on_page(s, HDR_FX_PAGE);
+        let at = s.menu.cursor[HDR_FX_PAGE].min(list.len().saturating_sub(1));
+        if list.get(at).copied() == Some(o) {
+            s.menu.edit = Some(index(pick));
+        }
+    }
+    show(s);
+}
+
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 fn change(s: &mut State, o: usize, to: Pick) {
@@ -1230,7 +1244,7 @@ mod tests {
             "gamma", "first_person", "first_person_fov", "depth_of_field", "vignette",
             "aim_vignette", "dark_edges", "heat_haze", "motion_blur", "motion_blur_limit",
             "motion_blur_scale", "scaling_mode", "taa", "sync_interval", "rain_fix",
-            "panel_scale", "perf_alerts",
+            "perf_overlay", "panel_scale", "perf_alerts",
         ] {
             assert!(fx.contains(&key), "{key}");
         }

@@ -716,6 +716,7 @@ export default {
   "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.": "游戏目标帧率，决定每帧间隔和游戏时钟的最小步长。",
   "Free up 20+ GB on your Windows drive (or add a pagefile on another SSD) and close browsers/heavy apps.": "请在 Windows 系统盘腾出至少 20 GB 空间，或在另一块固态硬盘上添加页面文件。请同时关闭浏览器和占用大量内存的程序。",
   "Full": "完整",
+  "Simple": "简洁",
   "Fur display quality": "毛皮渲染质量",
   "GPU Driver Reset / Device Removed ({0})": "GPU 驱动已重置或设备被移除（{0}）",
   "GPU failure (0x{0})": "显卡出错（0x{0}）",

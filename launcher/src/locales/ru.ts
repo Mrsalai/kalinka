@@ -734,6 +734,7 @@ export default {
   "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.": "Целевая частота кадров игры. Определяет запрашиваемый интервал между кадрами и минимальный шаг игровых часов.",
   "Free up 20+ GB on your Windows drive (or add a pagefile on another SSD) and close browsers/heavy apps.": "Освободите не менее 20 ГБ на системном диске или добавьте файл подкачки на другом SSD. Закройте браузеры и программы, расходующие много памяти.",
   "Full": "Полная",
+  "Simple": "Простая",
   "Fur display quality": "Качество отображения меха",
   "GPU Driver Reset / Device Removed ({0})": "Сбой драйвера или потеря графического устройства ({0})",
   "GPU failure (0x{0})": "Сбой видеокарты (0x{0})",

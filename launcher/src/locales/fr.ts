@@ -752,6 +752,7 @@ export default {
   "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.": "Images par seconde visées par le jeu : l’intervalle d’image qu’il demande et le plus petit pas de son horloge de jeu.",
   "Free up 20+ GB on your Windows drive (or add a pagefile on another SSD) and close browsers/heavy apps.": "Libérez au moins 20 Go sur votre disque Windows (ou ajoutez un fichier de pagination sur un autre SSD) et fermez les navigateurs et les applications gourmandes.",
   "Full": "Complet",
+  "Simple": "Simple",
   "Fur display quality": "Qualité du rendu de la fourrure",
   "GPU Driver Reset / Device Removed ({0})": "Réinitialisation du pilote GPU / périphérique supprimé ({0})",
   "GPU failure (0x{0})": "Erreur du GPU (0x{0})",

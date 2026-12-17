@@ -98,12 +98,6 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
-    key: 'perfOverlay',
-    label: 'Performance Overlay',
-    description: 'Press F9 to show FPS, frame time and video memory use.',
-    control: 'toggle',
-  },
-  {
     key: 'hidePipelineBanner',
     label: 'Hide shader progress',
     description: 'Hide the progress bar while shaders and pipelines are prepared.',
@@ -481,7 +475,7 @@ export const graphicsTabFields: string[] = [
   'vsync',
   'frame_rate',
   'gamma',
-  'perfOverlay',
+  'perf_overlay',
   'panel_scale',
   'perf_alerts',
   'hidePipelineBanner',
@@ -594,6 +588,7 @@ export const friendlyDescriptions: Record<string, string> = {
   draw_scale: 'Lower this to show fewer distant objects and improve FPS.',
   crowd_density: 'Fewer pedestrians can improve FPS in busy areas.',
   traffic_density: 'Fewer vehicles can improve FPS in busy areas.',
+  perf_overlay: 'Press F9 to show FPS, frame time and video memory use.',
   panel_scale: 'Size of the F9 performance overlay. Smaller covers less of the HUD.',
   left_stick_sensitivity: 'Controller only. Below 100%, a full push no longer reaches full speed.',
   left_stick_curve: 'Controller only. Quadratic softens small movements and keeps full speed at the edge.',
@@ -659,6 +654,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
+  ],
+  perf_overlay: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'simple', label: 'Simple' },
+    { value: 'full', label: 'Full' },
   ],
   perf_alerts: [
     { value: 'auto', label: 'Auto', matches: ['default', 'auto'] },

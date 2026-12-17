@@ -89,6 +89,8 @@ pub enum Target {
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`larp_hle::population`).
     TrafficDensity,
+    /// F9 performance overlay mode (`larp_gpu::overlay::perf::Size`): 0 off, 1 simple, 2 full.
+    PerfOverlay,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
@@ -137,6 +139,7 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
+            Target::PerfOverlay => Some("off"),
             Target::PerfAlerts => Some("auto"),
             Target::StickCurve(_) => Some("linear"),
             Target::DrawScale
@@ -173,6 +176,7 @@ impl Target {
             | Target::HdrPaperWhite
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::PerfOverlay
             | Target::PanelScale
             | Target::RainFix
             | Target::PerfAlerts
@@ -384,6 +388,9 @@ const DRAW_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
+/// `perf_overlay`, in the order F9 cycles and F10 offers them.
+const PERF_OVERLAY: &[Choice] = &[c("off", 0.0), c("simple", 1.0), c("full", 2.0)];
+
 const PANEL_SCALES: &[Choice] = &[
     c("75%", 0.75),
     c("100%", 1.0),
@@ -948,6 +955,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "perf_overlay",
+        page: Page::Picture,
+        label: "Performance Overlay",
+        about: "Show FPS, frame time and GPU/CPU metrics in the corner (off, simple, or full). F9 also cycles it live.",
+        target: Target::PerfOverlay,
+        choices: PERF_OVERLAY,
+        when: When::Now,
+        env: Some("LARP_PERF_OVERLAY"),
+    },
+    Setting {
         key: "panel_scale",
         page: Page::Picture,
         label: "Performance overlay size",
@@ -1208,6 +1225,24 @@ mod tests {
             assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only(), "{key}");
             assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{key}");
         }
+    }
+
+    #[test]
+    fn perf_overlay_is_a_live_picture_setting_with_three_modes() {
+        let def = SETTINGS.iter().find(|s| s.key == "perf_overlay").unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::PerfOverlay);
+        assert_eq!(def.target.layer_default(), Some("off"));
+        assert_eq!(def.when, When::Now);
+        assert_eq!(def.env, Some("LARP_PERF_OVERLAY"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{}", def.about);
+        let texts: Vec<&str> = def.choices.iter().map(|c| c.text).collect();
+        assert_eq!(texts, ["off", "simple", "full"]);
+        let values: Vec<f64> = def.choices.iter().map(|c| c.value).collect();
+        assert_eq!(values, [0.0, 1.0, 2.0]);
+        let at = |key| SETTINGS.iter().position(|s| s.key == key).unwrap();
+        assert_eq!(at("panel_scale"), at("perf_overlay") + 1);
     }
 
     #[test]

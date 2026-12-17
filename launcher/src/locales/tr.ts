@@ -672,6 +672,7 @@ export default {
   "Frame-rate cap": "Kare hızı sınırı",
   "Free up 20+ GB on your Windows drive (or add a pagefile on another SSD) and close browsers/heavy apps.": "Windows'un yüklü olduğu sürücüde en az 20 GB yer açın (veya başka bir SSD'ye disk belleği dosyası ekleyin). Tarayıcıları ve çok kaynak kullanan uygulamaları kapatın.",
   "Full": "Tam",
+  "Simple": "Basit",
   "Fur display quality": "Kürk görüntüleme kalitesi",
   "GPU failure (0x{0})": "GPU hatası (0x{0})",
   "GPU preferences are a Windows setting.": "GPU tercihleri Windows ayarlarından yönetilir.",

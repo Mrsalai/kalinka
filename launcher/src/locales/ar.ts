@@ -672,6 +672,7 @@ export default {
   "Frame-rate cap": "الحد الأقصى لمعدل الإطارات",
   "Free up 20+ GB on your Windows drive (or add a pagefile on another SSD) and close browsers/heavy apps.": "وفّر 20 غيغابايت على الأقل على قرص Windows (أو أضف ملف ترحيل صفحات على قرص SSD آخر)، وأغلق المتصفحات والتطبيقات التي تستهلك موارد كثيرة.",
   "Full": "كامل",
+  "Simple": "بسيط",
   "Fur display quality": "جودة عرض الفراء",
   "GPU failure (0x{0})": "عطل في بطاقة الرسومات (0x{0})",
   "GPU preferences are a Windows setting.": "تفضيلات بطاقة الرسومات من إعدادات Windows.",

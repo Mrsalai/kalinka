@@ -614,6 +614,7 @@ export default {
   "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.": "タイトルが目標とする 1 秒あたりのフレーム数です。要求するフレーム間隔と、ゲーム内時計の最小ステップを決めます。",
   "Free up 20+ GB on your Windows drive (or add a pagefile on another SSD) and close browsers/heavy apps.": "Windows ドライブに 20 GB 以上の空きを作り (または別の SSD にページング ファイルを追加し)、ブラウザーや重いアプリを閉じてください。",
   "Full": "完全",
+  "Simple": "シンプル",
   "Fur display quality": "毛皮の表示品質",
   "GPU failure (0x{0})": "GPU エラー (0x{0})",
   "GPU used by vodka.exe": "vodka.exe が使用する GPU",

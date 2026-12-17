@@ -721,6 +721,7 @@ export default {
   "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.": "게임이 목표로 하는 초당 프레임 수(프레임 간격 및 게임 클럭 최소 단위)입니다.",
   "Free up 20+ GB on your Windows drive (or add a pagefile on another SSD) and close browsers/heavy apps.": "Windows가 설치된 드라이브에 20 GB 이상을 확보하거나 다른 SSD에 페이징 파일을 추가하세요. 브라우저와 메모리를 많이 쓰는 앱도 닫으세요.",
   "Full": "최고",
+  "Simple": "간단히",
   "Fur display quality": "동물 털 렌더링 품질",
   "GPU Driver Reset / Device Removed ({0})": "GPU 드라이버 재설정 / 장치 제거됨 ({0})",
   "GPU failure (0x{0})": "GPU 오류(0x{0})",
