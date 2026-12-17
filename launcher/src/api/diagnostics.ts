@@ -31,9 +31,15 @@ export async function copyDiagnostics(config: Config, linesPerSource = 40): Prom
   // The browser checks focus when the write is called, so hand over the text later:
   // building the report takes long enough for the player to switch windows.
   const report = buildDiagnostics(config, linesPerSource)
-  const item = new ClipboardItem({ 'text/plain': report.then(text => new Blob([text], { type: 'text/plain' })) })
-  // A failed build rejects the write with a browser error; show the build's own.
-  await navigator.clipboard.write([item]).catch(async error => { await report; throw error })
+  try {
+    const blob = report.then(text => new Blob([text], { type: 'text/plain' }))
+    blob.catch(() => {}) // Nothing else listens if the item is never made.
+    await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })])
+  } catch {
+    // Not every webview takes a pending item: write once the report is ready.
+    // A failed build throws its own error here, not the browser's.
+    await navigator.clipboard.writeText(await report)
+  }
 }
 
 export function reportIssue(): Promise<void> {
