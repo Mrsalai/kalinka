@@ -8,7 +8,9 @@
 //! It never loads NVIDIA's DLL: the user's `nvngx_dlssnr.dll` is turned
 //! into the model's `.bin` weights by upstream's extractor beforehand.
 //!
-//! Layout beside vodka.exe, all hash-pinned:
+//! Layout beside vodka.exe. The core and models are SHA-256 pinned on
+//! locked handles; the shader folder is checked against a digest when
+//! discovered (the core reads it again by name later):
 //!
 //! ```text
 //! dlss-nr-amd/dlssnr_core.dll
@@ -33,19 +35,27 @@ const FOLDER: &str = "dlss-nr-amd";
 const DATA: &str = "dlssnr-amd";
 const CORE: &str = "dlssnr_core.dll";
 
-const MISSING: &str = "AMD NR runtime missing. Use Get Runtimes";
-const BAD_CORE: &str = "Unknown AMD NR core. Reinstall via Get Runtimes";
+const MISSING: &str = "AMD NR runtime missing. See install-dlss-nr-amd.sh";
+const BAD_CORE: &str = "Unknown AMD NR core. Rerun install-dlss-nr-amd.sh";
 const NO_MODEL: &str = "AMD NR model missing. Import nvngx_dlssnr.dll";
 const BAD_MODEL: &str = "AMD NR model does not match 310.9.16. Re-import";
-const NO_SHADERS: &str = "AMD NR shaders missing. Reinstall via Get Runtimes";
+const NO_SHADERS: &str = "AMD NR shaders missing. Rerun install-dlss-nr-amd.sh";
+const BAD_SHADERS: &str = "AMD NR shaders changed. Rerun install-dlss-nr-amd.sh";
 const NO_PROTON: &str = "AMD NR needs Proton (vkd3d-proton)";
 const NO_CARD: &str = "AMD NR requires a Radeon RX 9000 GPU";
 const NO_LAYOUT: &str = "AMD NR parameter maps have no known layout";
 
-/// `dlssnr_core.dll` (upstream's `_nvngx.dll`) built from upstream 9419050
-/// by `linux/build/build_optiscaler_nr.sh`. Bump with the shaders: the core
-/// refuses a shader folder built with other defines.
+/// `dlssnr_core.dll`: `artifacts/optiscaler/nr/_nvngx.dll` as DLSSNR-AMD's own
+/// `linux/build/build_optiscaler_nr.sh` builds it at commit 9419050 of
+/// gitlab.com/mochizuki0323/DLSSNR-AMD (that repository, not this one).
+/// Vodka's launcher does not provide it: `linux/install-dlss-nr-amd.sh`
+/// installs a build. Bump with [`SHADERS`]: the core refuses a shader
+/// folder built with other defines.
 const CORES: &[&str] = &["041DF668980DF142C1B20BFCBCA6367850F9DC29B3AE6DAB9C338A0A73D80F24"];
+
+/// [`shaders_digest`] of `dlssnr-amd/shaders` as DLSSNR-AMD's
+/// `linux/build/assemble_product_data.sh` lays it out at the same commit.
+const SHADERS: &[&str] = &["A4AA697181FCFFC1E331F2D5EA443B51B5A824C128C58E1A9475628341EE1B2E"];
 
 /// The weights upstream's extractor makes from NVIDIA's 310.9.16.0 DLL
 /// (SHA-256 2BC19BC0…E28789F, the launcher's `dlss-nr` member).
@@ -143,8 +153,15 @@ fn install(folder: &std::path::Path) -> Result<Install, &'static str> {
         model.recheck(&data.join(name))?;
         models.push(model);
     }
-    if !data.join("shaders").join("shader-constants.txt").is_file() {
+    let shaders = data.join("shaders");
+    if !shaders.join("shader-constants.txt").is_file() {
         return Err(NO_SHADERS);
+    }
+    // Read once here; the core reads them again by name when it builds its
+    // network, so this is a check of the installed folder, not a pin.
+    let digest = shaders_digest(&shaders).ok_or(BAD_SHADERS)?;
+    if !SHADERS.contains(&digest.as_str()) {
+        return Err(BAD_SHADERS);
     }
     tracing::info!(
         core = &hash[..12],
@@ -216,6 +233,36 @@ unsafe extern "C" {
     fn _putenv_s(name: *const u8, value: *const u8) -> i32;
 }
 
+/// SHA-256 over every file under `dir`, in byte order of their `/`-separated
+/// relative paths: one `path NUL sha256 LF` line each. None for a link or
+/// reparse point anywhere inside.
+fn shaders_digest(dir: &std::path::Path) -> Option<String> {
+    fn walk(dir: &std::path::Path, prefix: &str, out: &mut Vec<(String, String)>) -> Option<()> {
+        use std::os::windows::fs::MetadataExt;
+        for entry in std::fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+            if meta.file_attributes() & 0x400 != 0 || meta.file_type().is_symlink() {
+                return None;
+            }
+            let name = entry.file_name().into_string().ok()?;
+            let relative = format!("{prefix}{name}");
+            if meta.is_dir() {
+                walk(&entry.path(), &format!("{relative}/"), out)?;
+            } else {
+                let hash = digest::sha256(std::fs::File::open(entry.path()).ok()?)?;
+                out.push((relative, hash));
+            }
+        }
+        Some(())
+    }
+    let mut files = Vec::new();
+    walk(dir, "", &mut files)?;
+    files.sort();
+    let listing: String = files.iter().map(|(path, hash)| format!("{path}\0{hash}\n")).collect();
+    digest::sha256(listing.as_bytes())
+}
+
 /// `[Network] Model` of the core's `dlssnr-amd.ini`, the one key Vodka
 /// owns there; the core fills in every other key it misses.
 fn choose_network(folder: &std::path::Path, large: bool) {
@@ -228,13 +275,35 @@ fn choose_network(folder: &std::path::Path, large: bool) {
     let text = std::fs::read_to_string(&ini).unwrap_or_default();
     let chosen = with_network(&text, name);
     if chosen != text {
-        if let Err(error) = std::fs::write(&ini, chosen) {
+        if let Err(error) = write_local(&ini, chosen.as_bytes()) {
             tracing::warn!(%error, "DLSS neural rendering: could not choose the DLSSNR-AMD network");
         }
     }
 }
 
 const LARGE: &str = "CC_SILVER_AARDWOLD.bin";
+
+/// Write `path` through a handle that does not follow a reparse point, and
+/// only if what it opened is a plain file (as the pinned files are checked).
+/// The folder itself passed [`discover`]'s walk.
+fn write_local(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .share_mode(0)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_attributes() & 0x400 != 0 || meta.is_dir() {
+        return Err(std::io::Error::other("not a plain local file"));
+    }
+    file.set_len(0)?;
+    file.write_all(bytes)
+}
 
 fn with_network(text: &str, name: &str) -> String {
     let model = format!("Model = {name}");
@@ -328,7 +397,9 @@ fn parse_status(b: &[u8]) -> Option<Status> {
 impl Session {
     pub(super) fn open(install: &Install, device: &ID3D12Device) -> Result<(Calls, Self), String> {
         // Its attach scans loaded modules for OptiScaler-NR builds to patch.
-        // There are none in this process; skip the scan.
+        // There are none in this process; skip the scan. The core reads it
+        // from the process environment, so it is set for the process; no
+        // other module of Vodka reads NR_OPTISCALER_FIX.
         // SAFETY: terminated ASCII strings.
         unsafe { _putenv_s(c"NR_OPTISCALER_FIX".as_ptr().cast(), c"0".as_ptr().cast()) };
         if let Some(folder) = install.path.parent() {
@@ -354,7 +425,7 @@ impl Session {
         };
         if module.is_null() {
             tracing::warn!(error = %std::io::Error::last_os_error(), "DLSS neural rendering: DLSSNR-AMD load failed");
-            return Err("Cannot load the AMD NR core. Check Get Runtimes".into());
+            return Err("Cannot load the AMD NR core. See vodka's log".into());
         }
         let library = Library(module as usize);
         let mut loaded = vec![0u16; 32768];
@@ -541,7 +612,8 @@ mod tests {
     #[test]
     fn errors_fit_one_f10_row() {
         for why in [
-            MISSING, BAD_CORE, NO_MODEL, BAD_MODEL, NO_SHADERS, NO_PROTON, NO_CARD, NO_LAYOUT,
+            MISSING, BAD_CORE, NO_MODEL, BAD_MODEL, NO_SHADERS, BAD_SHADERS, NO_PROTON, NO_CARD,
+            NO_LAYOUT,
         ] {
             assert!(
                 format!("{why}. Restart to retry.").chars().count() <= 74,
