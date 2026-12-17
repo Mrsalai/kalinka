@@ -111,3 +111,16 @@ fn incomplete_promoted_replacement_falls_back_to_translation() {
     check(true);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn interrupted_compiler_switch_also_invalidates_the_previous_compiler() {
+    let dir = std::env::temp_dir().join(format!("vodka-dxc-switch-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let stamp = dir.join("compiler");
+    assert!(!shader_output::begin_compiler(&stamp, b"a").unwrap());
+    fs::write(&stamp, b"a").unwrap();
+    assert!(shader_output::begin_compiler(&stamp, b"a").unwrap());
+    assert!(!shader_output::begin_compiler(&stamp, b"b").unwrap());
+    assert!(!shader_output::begin_compiler(&stamp, b"a").unwrap());
+    fs::remove_dir(dir).unwrap();
+}

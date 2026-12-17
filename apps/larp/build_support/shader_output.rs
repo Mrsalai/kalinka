@@ -28,3 +28,14 @@ pub fn stage(dir: &Path, built: &[PathBuf]) -> io::Result<bool> {
     }
     Ok(true)
 }
+
+/// Invalidate before replacing any outputs. A failed switch can leave a
+/// mixture of old and new binaries, even if the next build switches back.
+pub fn begin_compiler(stamp: &Path, key: &[u8]) -> io::Result<bool> {
+    match fs::read(stamp) {
+        Ok(previous) if previous == key => Ok(true),
+        Ok(_) => fs::remove_file(stamp).map(|()| false),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
