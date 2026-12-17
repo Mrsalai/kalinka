@@ -20,6 +20,7 @@ import {
   selectedRuntimes,
   settingValue,
   tx,
+  withAutoDetail,
 } from '../render'
 import { playWhenDone, shadersReady } from '../preparation'
 import { ShaderStats } from '../shaderStats'
@@ -196,7 +197,8 @@ function renderPresetRow(): { hint: string; control: string } {
 }
 
 function generatorSelect(disabled: boolean): string {
-  const options = segmentedTitleControls.frame_generator.filter(option => option.value !== 'dlss' || isNvidiaGpu())
+  const options = withAutoDetail('frame_generator', segmentedTitleControls.frame_generator)
+    .filter(option => option.value !== 'dlss' || isNvidiaGpu())
   const current = settingValue('frame_generator')
   return `<div class="select-wrap generator-select">
     <select class="select-native" id="quick-generator" aria-label="${tx('Frame generator')}" data-setting="frame_generator"${disabled ? ' disabled' : ''}>

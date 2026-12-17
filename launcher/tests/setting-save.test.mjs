@@ -4,13 +4,13 @@ import test from 'node:test'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 import { fovSlider, friendlyDescriptions, hdrSliderFields, percentageKeys, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
-import { vendor } from '../src/runtimePlan.ts'
+import { automaticProvider, vendor } from '../src/runtimePlan.ts'
 
 // Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
 const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
   'generatorSelect', 'detectHardware', 'compactGpuName', 'getFieldDimState', 'presetOverrides', 'renderQuickGraphicsInner', 'renderTitleSettingRow', 'refreshSettings',
-  'formatSliderReadout',
+  'formatSliderReadout', 'autoDetail', 'withAutoDetail',
 ]
 const variables = ['TITLE_CASE']
 const launcherState = statements.find(node => ts.isClassDeclaration(node) && node.name.text === 'LauncherState')
@@ -30,7 +30,7 @@ function launcher(hardware, saved) {
       ['hdr', { label: 'HDR' }], ['display_mode', { label: 'Display mode' }], ['texture_detail', { label: 'Texture detail' }],
     ]),
     friendlyDescriptions, hdrSliderFields, segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
-    vendor, hardware, hardwarePending: true,
+    vendor, automaticProvider, hardware, hardwarePending: true,
     flushSettingWrites(message) {
       state.flashes.push(message)
       state.batch = { ...state.pendingSettingWrites }
@@ -377,4 +377,34 @@ test('Frame Warp is an NVIDIA switch that can always be turned off', () => {
       assert.equal(app.getFieldDimState('frame_warp_reach').disabled, true)
     }
   }
+})
+
+test('Auto buttons name the value the launcher knows it resolves to (#3498)', () => {
+  const autoLabel = (app, key, options) => app.withAutoDetail(key, options).find(opt => opt.value === 'default').label
+  const app = launcher(nvidia, {})
+  app.t = (text, ...args) => text.replace(/\{(\d+)\}/g, (_, i) => args[i])
+  app.definitions.set('reflex', { defaultDetail: 'on' })
+  app.definitions.set('vignette', { defaultDetail: 'on' })
+  app.definitions.set('upscaler', { defaultDetail: 'DLSS where the card has it, else FSR' })
+  app.definitions.set('taa', { defaultDetail: null })
+  app.definitions.set('rain_fix', { defaultDetail: 'launcher' })
+  // Hardware still unknown: the GPU-dependent choices keep a plain Auto.
+  assert.equal(autoLabel(app, 'upscaler', segmentedTitleControls.upscaler), 'Auto')
+  app.hardwarePending = false
+  assert.equal(autoLabel(app, 'upscaler', segmentedTitleControls.upscaler), 'Auto (DLSS)')
+  assert.equal(autoLabel(app, 'frame_generator', segmentedTitleControls.frame_generator), 'Auto (DLSS)')
+  app.hardware = amd
+  assert.equal(autoLabel(app, 'upscaler', segmentedTitleControls.upscaler), 'Auto (FSR)')
+  app.hardware = intel
+  assert.equal(autoLabel(app, 'frame_generator', segmentedTitleControls.frame_generator), 'Auto (FSR)')
+  assert.equal(autoLabel(app, 'reflex', segmentedTitleControls.reflex), 'Auto (On)')
+  assert.equal(autoLabel(app, 'vignette', segmentedTitleControls.motion_blur), 'Auto (On)')
+  // Title fields and free-text defaults are left alone.
+  assert.equal(autoLabel(app, 'taa', segmentedTitleControls.taa), 'Auto')
+  assert.equal(autoLabel(app, 'rain_fix', segmentedTitleControls.motion_blur), 'Auto')
+  assert.equal(autoLabel(app, 'frame_rate', segmentedTitleControls.frame_rate), 'Auto')
+  // Only the Auto button changes, and the shared option list is not mutated.
+  const options = app.withAutoDetail('reflex', segmentedTitleControls.reflex)
+  assert.deepEqual(options.slice(1), segmentedTitleControls.reflex.slice(1))
+  assert.equal(segmentedTitleControls.reflex[0].label, 'Auto')
 })

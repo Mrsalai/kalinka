@@ -19,7 +19,7 @@ import {
   type SegmentedOption,
 } from './controls'
 import { getLanguage, t } from './i18n'
-import { runtimePlan, vendor } from './runtimePlan'
+import { automaticProvider, runtimePlan, vendor } from './runtimePlan'
 import { state } from './state'
 import { type Definition, type LaunchOptions, type Paths, type SetupCheck, type Values } from './types'
 import { esc, renderChoices, renderSwitch } from './ui'
@@ -301,6 +301,22 @@ function formatChoiceLabel(value: string): string {
   return t(value.charAt(0).toUpperCase() + value.slice(1))
 }
 
+// Show what an Auto button resolves to where the launcher knows it (#3498).
+// Title fields keep a plain Auto: their value comes from the game itself.
+function autoDetail(key: string): string | null {
+  if (key === 'upscaler' || key === 'frame_generator') {
+    return state.hardwarePending || !state.hardware ? null : formatChoiceLabel(automaticProvider(state.hardware))
+  }
+  const detail = state.definitions.get(key)?.defaultDetail
+  return detail && TITLE_CASE[detail] && detail !== 'default' ? formatChoiceLabel(detail) : null
+}
+
+function withAutoDetail(key: string, options: SegmentedOption[]): SegmentedOption[] {
+  const detail = autoDetail(key)
+  if (!detail) return options
+  return options.map(opt => opt.value === 'default' && opt.label === 'Auto' ? { ...opt, label: t('Auto ({0})', detail) } : opt)
+}
+
 function renderSegmentedHtml(
   kind: 'setting' | 'option',
   key: string,
@@ -313,6 +329,7 @@ function renderSegmentedHtml(
     options = options.filter(option => option.value !== 'dlss')
     if (current === 'dlss') current = 'default'
   }
+  if (kind === 'setting') options = withAutoDetail(key, options)
   const pinned = !!state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)
   return renderChoices(kind, key, label ?? key, current, options, disabled || pinned)
 }
@@ -730,4 +747,5 @@ export {
   selectedRuntimes,
   settingValue,
   tx,
+  withAutoDetail,
 }
