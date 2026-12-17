@@ -65,7 +65,8 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   add('console', x ? 'Series X' : 'Series S', x ? 570 : 540, 'base')
   add('resolution', 'Resolution', outputCost(output), 'base')
   if (rr) add('ray_reconstruction', 'Ray Reconstruction', 90, 'experimental')
-  if (nvidia && up !== 'off' && values.neural_rendering === 'on' && !linux) {
+  const nr = (nvidia && values.neural_rendering === 'on' && !linux) || (linux && values.neural_rendering === 'amd')
+  if (up !== 'off' && nr) {
     add('neural_rendering', 'Neural Rendering (DLSS 5)', 80, 'experimental')
   }
   add('frame_generation', 'Frame generation', fg, 'feature')

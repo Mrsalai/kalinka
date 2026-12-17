@@ -50,7 +50,8 @@ pub enum Target {
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
     /// DLSS 5 neural rendering on the finished picture
-    /// (`larp_gpu::dlss::nr`, experimental): 0 off, 1 on.
+    /// (`larp_gpu::dlss::nr`, experimental): 0 off, 1 on (NVIDIA NGX),
+    /// 2 on through DLSSNR-AMD (Radeon RX 9000 under Proton).
     NeuralRendering,
     /// The size its model works at, each side as a part of the picture's
     /// (`larp_gpu::dlss::nr::ask_scale`): 1, 0.75, 0.5 or 0.25.
@@ -658,9 +659,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "neural_rendering",
         page: Page::Picture,
         label: "Neural Rendering (DLSS 5)",
-        about: "Off by default. Native Windows + upscaler. Get Runtimes in System. RTX 50 uses NVIDIA-signed NGX. RTX 20/30/40 uses hash-pinned openNR.",
+        about: "Off by default. Needs an upscaler. On: RTX via NGX or openNR (native Windows). AMD: DLSSNR-AMD on RX 9000 under Proton. Restart to switch.",
         target: Target::NeuralRendering,
-        choices: &[c("off", 0.0), c("on", 1.0)],
+        choices: &[c("off", 0.0), c("on", 1.0), c("amd", 2.0)],
         when: When::Now,
         env: None,
     },

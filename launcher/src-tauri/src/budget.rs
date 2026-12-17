@@ -130,11 +130,10 @@ fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
             "experimental",
         );
     }
-    if nvidia
-        && value("upscaler") != "off"
-        && value("neural_rendering") == "on"
-        && !cfg!(target_os = "linux")
-    {
+    let linux = cfg!(target_os = "linux");
+    let nr = (nvidia && value("neural_rendering") == "on" && !linux)
+        || (linux && value("neural_rendering") == "amd");
+    if value("upscaler") != "off" && nr {
         add(
             "neural_rendering",
             "Neural Rendering (DLSS 5)",

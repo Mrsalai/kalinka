@@ -266,6 +266,18 @@ pub fn asked() -> bool {
     EPOCH.load(Relaxed) != 0
 }
 
+/// `neural_rendering = amd`: DLSSNR-AMD's core in place of NVIDIA's NGX
+/// ([`runtime`]). Read once, at the first runtime check of a run.
+static ASKED_AMD: AtomicBool = AtomicBool::new(false);
+
+pub fn ask_backend(amd: bool) {
+    ASKED_AMD.store(amd, Relaxed);
+}
+
+pub(crate) fn amd_asked() -> bool {
+    ASKED_AMD.load(Relaxed)
+}
+
 /// The dispatch path only needs an atomic read. Never verify a DLL or ask
 /// the driver from a dispatch, a settings query or offline preparation.
 pub(crate) fn epoch() -> u64 {

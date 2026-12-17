@@ -119,6 +119,12 @@ function neuralRenderingGpu(gpu: string): boolean {
     || /^PRO (?:500|1000|2000|3000|4000|4500|5000|6000) Blackwell(?: Generation)?$/i.test(model)
 }
 
+// Keep in sync with amd_card in dlss/nr/runtime/amd.rs: Radeon RX 9000 (RDNA4).
+export function amdNeuralRenderingGpu(gpu: string): boolean {
+  const name = gpu.replace(/\0+$/, '')
+  return /(?:^|[ (])RX 9\d{3}(?:[ )]|$)/i.test(name) || /(?:^|[ (])GFX12\w*/i.test(name)
+}
+
 function isIntelGpu(): boolean {
   return vendor(state.hardware) === 'intel'
 }
@@ -248,12 +254,13 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (key === 'neural_rendering' || key === 'neural_rendering_scale') {
     // A stale preference must always be switchable off. The runtime checks
     // the selected adapter, model signature and driver before collecting guides.
-    const enabled = settingValue('neural_rendering') === 'on'
+    const enabled = ['on', 'amd'].includes(settingValue('neural_rendering'))
     if (key === 'neural_rendering' && enabled) return { disabled: false }
-    if (state.boot?.platform?.runnerChoices?.length !== 0) {
-      return { disabled: true, offHint: t(friendlyDescriptions.neural_rendering) }
-    }
-    if (state.hardware?.vendorId !== 0x10de || !neuralRenderingGpu(state.hardware.gpu ?? '')) {
+    const runner = state.boot?.platform?.runnerChoices?.length !== 0
+    const gpu = state.hardware?.gpu ?? ''
+    const nvidia = !runner && state.hardware?.vendorId === 0x10de && neuralRenderingGpu(gpu)
+    const amd = runner && state.hardware?.vendorId === 0x1002 && amdNeuralRenderingGpu(gpu)
+    if (!nvidia && !amd) {
       return { disabled: true, offHint: t(friendlyDescriptions.neural_rendering) }
     }
     if (!['default', 'dlss', 'fsr', 'xess'].includes(up)) {
