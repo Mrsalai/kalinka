@@ -433,6 +433,11 @@ impl Layout {
         if !valid {
             return Err(Error::Invalid);
         }
+        // The linear layout and copy path account for one sample per pixel.
+        // Do not report a single-sample allocation for a multisample image.
+        if d.swizzle == Swizzle::LINEAR && d.samples != 1 {
+            return Err(Error::Unsupported);
+        }
         if block_log2 == 0 {
             Ok(Layout::linear(d))
         } else {
@@ -2239,6 +2244,17 @@ mod tests {
             mips(texture(Dimension::Tex2d, [0, 64, 1], 0, 28)),
             Err(Error::Invalid)
         );
+    }
+
+    #[test]
+    fn linear_multisample_layout_is_not_treated_as_single_sample() {
+        let base = desc(Dimension::Tex2d, [64, 32, 1], 1, 4, 1, Swizzle::LINEAR);
+        assert!(Layout::new(&base).unwrap().addressable());
+        for samples in [2, 4, 8] {
+            assert_eq!(Layout::new(&Desc { samples, ..base }), Err(Error::Unsupported));
+            let tiled = Layout::new(&Desc { samples, swizzle: Swizzle::SW_64KB_S, ..base }).unwrap();
+            assert!(!tiled.addressable());
+        }
     }
 
     #[test]
