@@ -1798,7 +1798,9 @@ fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &A
         if count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1)).is_err() {
             return;
         }
-    } else if !sibling || !matches!(tier, TIER_NONE | TIER_NO_DEPTH_OTHER) {
+    } else if !sibling || !matches!(tier, TIER_NONE | TIER_NO_DEPTH_OTHER | TIER_NO_DEPTH_SHADOW) {
+        // Non-lazy shadow PSOs already returned above. Lazy ones need
+        // promotion or preload_on_creation discards the selected sibling.
         return;
     }
     if p.preload_tier.compare_exchange(tier, TIER_PREDICTED, Ordering::Relaxed, Ordering::Relaxed).is_err()
@@ -4526,6 +4528,27 @@ mod tests {
         for mode in [Off, Drawn, All, Force] {
             assert_eq!(preload_floor_for(mode, TIER_PREDICTED), None);
         }
+    }
+
+    #[test]
+    fn only_selected_lazy_shadow_siblings_need_promotion() {
+        let p = Pending::new(
+            vec![test_shader("mesh", "3580bc948bfb4cf2"), test_shader("pixel", "f606efd1e77b56fa")],
+            Some(Arc::new(GraphicsState::default())),
+        );
+        let count = AtomicUsize::new(0);
+        assert_eq!(p.preload_tier(), TIER_NO_DEPTH_SHADOW);
+        mark_prediction(&p, false, false, true, &count);
+        assert_eq!(p.preload_tier(), TIER_NO_DEPTH_SHADOW);
+        mark_prediction(&p, true, false, false, &count);
+        assert!(!preload_on_creation(true, false, p.preload_tier()));
+        mark_prediction(&p, true, false, true, &count);
+        assert_eq!(p.preload_tier(), TIER_PREDICTED);
+        assert!(preload_on_creation(true, false, p.preload_tier()));
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        p.mark_preload_drawn();
+        mark_prediction(&p, true, false, true, &count);
+        assert_eq!(p.preload_tier(), TIER_DRAWN);
     }
 
     #[test]
