@@ -29,6 +29,7 @@ use crate::platform::LaunchContext;
 pub(crate) use environment::dry_check;
 #[cfg(windows)]
 pub(crate) use environment::is_managed_larp_env;
+pub(crate) use environment::MANAGED_LARP_ENV_KEYS;
 use environment::*;
 mod evidence;
 use evidence::*;

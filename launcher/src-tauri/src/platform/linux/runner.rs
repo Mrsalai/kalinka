@@ -1,7 +1,7 @@
 use super::{Environment, Install};
 use crate::{
     config::Config,
-    process::Kind,
+    process::{Kind, MANAGED_LARP_ENV_KEYS},
     settings::{SETTINGS, Values},
 };
 use anyhow::{Context, Result, ensure};
@@ -67,6 +67,61 @@ pub(super) const PIN_KEYS: [&str; 5] = [
     "upscaler_mode",
     "frame_generation",
 ];
+
+/// The five graphics choices whose Inherit mode deliberately reads the
+/// environment instead of pinning a value.
+fn inherited_env(name: &str) -> bool {
+    PIN_KEYS.iter().any(|key| {
+        SETTINGS
+            .iter()
+            .find(|def| def.key == *key)
+            .and_then(|def| def.env)
+            .is_some_and(|env| env.eq_ignore_ascii_case(name))
+    })
+}
+
+/// Whether a variable is the environment form of a setting the launcher
+/// persists to settings.ini. Launch-only options keep inheriting: `build()`
+/// sets them itself when the GUI has a value, so the default stays inherited.
+fn setting_env(name: &str) -> bool {
+    SETTINGS
+        .iter()
+        .filter(|def| !def.at_launch())
+        .filter_map(|def| def.env)
+        .any(|env| env.eq_ignore_ascii_case(name))
+}
+
+/// Path and infrastructure variables the runner script fills in itself, so an
+/// inherited value still means something there.
+const RUNNER_ENV_KEYS: &[&str] = &[
+    "LARP_LOG",
+    "LARP_GAME_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_SHADER_REPLACE",
+    "LARP_DATA_DIR",
+    "LARP_DLSS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_XESS_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_MNK_BINDINGS",
+    "LARP_MODS_DIR",
+    "LARP_DLSS_INT8_DIR",
+    "LARP_MFG_UNLOCKER",
+];
+
+/// The runtime lets a `LARP_*` variable win over settings.ini, so a stale
+/// export would outvote the launcher. Clear the settings-backed names and the
+/// launch switches it owns, as the Windows launcher does, and keep the
+/// graphics choices whose Inherit mode reads the environment plus the paths the
+/// runner resolves itself.
+fn strip_managed_env(env: &mut Environment) {
+    env.0.retain(|key, _| {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        inherited_env(&name)
+            || RUNNER_ENV_KEYS.contains(&name.as_str())
+            || !(setting_env(&name) || MANAGED_LARP_ENV_KEYS.contains(&name.as_str()))
+    });
+}
 impl Options {
     pub(crate) fn overrides(&self) -> Result<Vec<(&'static str, String)>> {
         self.pins
@@ -157,6 +212,7 @@ impl LaunchContext {
         c.paths.shader_replace = install.shaders.clone();
         // Do not inherit entitlement flags from a different launcher session.
         env.0.remove(OsStr::new("LARP_OWNED"));
+        strip_managed_env(&mut env);
         let game = env.selected_game(c)?;
         c.paths.game_dir = game.parent().unwrap().to_owned();
         if game.file_name() != Some(OsStr::new(crate::config::GAME_EXE)) {
@@ -293,5 +349,51 @@ impl LaunchContext {
     }
     pub(crate) fn mouse_override(&self) -> Option<std::ffi::OsString> {
         self.env.0.get(OsStr::new("LARP_MOUSE_RAW_THREAD")).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+
+    fn environment(vars: &[(&str, &str)]) -> Environment {
+        Environment(
+            vars.iter()
+                .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+                .collect::<BTreeMap<_, _>>(),
+        )
+    }
+
+    #[test]
+    fn managed_settings_environment_is_cleared_but_graphics_inherit_survives() {
+        let mut env = environment(&[
+            ("LARP_PANEL_SCALE", "125"),
+            ("LARP_HDR_PAPER_WHITE", "203"),
+            ("LARP_FRAME_RATE", "60"),
+            ("LARP_AMD_GLASS_PREPASS", "0"),
+            ("LARP_VSYNC", "1"),
+            ("LARP_MIP_BIAS", "1"),
+            ("LARP_KEPT_MIPS_MB", "4096"),
+            ("LARP_FSR_PATH", "/run/media/test/fsr"),
+            ("LARP_RESOLUTION", "1280x720"),
+            ("PATH", "/usr/bin"),
+        ]);
+        strip_managed_env(&mut env);
+        assert!(env.value("LARP_PANEL_SCALE").is_none());
+        assert!(env.value("LARP_HDR_PAPER_WHITE").is_none());
+        assert_eq!(env.value("LARP_FRAME_RATE"), Some(OsStr::new("60")));
+        assert_eq!(env.value("LARP_AMD_GLASS_PREPASS"), Some(OsStr::new("0")));
+        // Switches the launcher owns are stale when its own value is off.
+        assert!(env.value("LARP_VSYNC").is_none());
+        assert!(env.value("LARP_MIP_BIAS").is_none());
+        assert!(env.value("LARP_KEPT_MIPS_MB").is_none());
+        assert_eq!(
+            env.value("LARP_FSR_PATH"),
+            Some(OsStr::new("/run/media/test/fsr"))
+        );
+        assert_eq!(env.value("LARP_RESOLUTION"), Some(OsStr::new("1280x720")));
+        assert!(env.value("PATH").is_some());
     }
 }

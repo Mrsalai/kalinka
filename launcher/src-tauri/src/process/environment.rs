@@ -60,8 +60,7 @@ pub(super) fn overlay_theme_env(theme: &config::Theme) -> String {
 /// The `LARP_*` variables `prepare_command` sets (or leaves unset on purpose) from the
 /// launcher's settings. The settings page's own launch keys (`SETTINGS` entries with an `env`,
 /// such as `LARP_RESOLUTION`) are managed too, through [`is_managed_larp_env`].
-#[cfg(windows)]
-pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
+pub(crate) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_LOG",
     "LARP_GAME_DIR",
     "LARP_CACHE_DIR",
