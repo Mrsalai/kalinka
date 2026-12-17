@@ -2,6 +2,12 @@
 
 ## Deferred NTC cache preparation
 
+The game's capture, cache indexing, resident sampling, and restoration paths
+currently accept BC1 only. The standalone chain helper can also decode unsigned
+BC2, BC3, BC4, BC5, and BC7 input for offline experiments, but refuses to
+publish those formats as game cache entries until the runtime identifies and
+restores them correctly. Signed BC4/BC5 and HDR BC6H are not supported.
+
 The opt-in hook preserves the original mip and snapshots eligible BC1 reads
 to a bounded queue. A background worker detiles those reads and writes pending
 mips to disk; the streaming thread never runs the encoder or waits for disk.

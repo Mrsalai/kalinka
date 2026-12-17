@@ -203,6 +203,8 @@ pub(super) fn startup_cache_pass() {
         tracing::info!(seconds, limit, "NTC startup cache pass started");
         let start = std::time::Instant::now();
         let budget = std::time::Duration::from_secs(seconds);
+        let mut refresh_time = start;
+        let mut refreshed_conversions = 0;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => { tracing::info!(?status, "NTC startup cache pass finished"); break; }
@@ -219,6 +221,14 @@ pub(super) fn startup_cache_pass() {
             let values = std::fs::read_to_string(&progress).ok().map(|s| {
                 s.split_whitespace().filter_map(|n| n.parse::<u64>().ok()).collect::<Vec<_>>()
             });
+            if let Some([queried, _, _, converted, ..]) = values.as_deref() {
+                crate::ntc::set_queried_textures((*queried).min(usize::MAX as u64) as usize);
+                if *converted > refreshed_conversions && refresh_time.elapsed() >= std::time::Duration::from_secs(5)
+                    && crate::ntc::refresh_catalog_async() {
+                    refreshed_conversions = *converted;
+                    refresh_time = std::time::Instant::now();
+                }
+            }
             startup_progress_panel(values.as_deref(), budget.saturating_sub(elapsed));
             std::thread::sleep(std::time::Duration::from_millis(200));
         }

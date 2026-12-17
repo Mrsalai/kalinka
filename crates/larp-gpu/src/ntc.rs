@@ -38,7 +38,7 @@ pub(crate) fn overlay_stats() -> Option<OverlayStats> {
         saved_bytes: i128::from(REPLACED_BC1_BYTES.load(Relaxed)) - i128::from(RESIDENT_CACHE_BYTES.load(Relaxed)) })
 }
 pub(crate) fn set_queried_textures(count: usize) {
-    QUERIED_TEXTURES.store(count as u64, std::sync::atomic::Ordering::Relaxed);
+    QUERIED_TEXTURES.fetch_max(count as u64, std::sync::atomic::Ordering::Relaxed);
 }
 fn replaced_handles() -> &'static Mutex<std::collections::HashMap<u64, u64>> {
     static HANDLES: OnceLock<Mutex<std::collections::HashMap<u64, u64>>> = OnceLock::new();
@@ -354,7 +354,7 @@ impl Catalog {
         // otherwise valid NTC chains from the catalog.
         for entry in entries.filter_map(Result::ok)
             .filter(|entry| entry.path().extension().is_some_and(|e| e == "vni"))
-            .take(4096) {
+            .take(16384) {
             let sidecar = entry.path();
             let Ok(meta) = entry.metadata() else { continue };
             if meta.len() > 648 { continue; }
@@ -509,12 +509,31 @@ pub(crate) fn refresh_catalog() {
     let Some(dir) = dir else { return };
     let found = Catalog::load(build, &dir);
     let mut current = catalog().lock().unwrap_or_else(|e| e.into_inner());
+    let mut known: std::collections::HashSet<_> = current.candidates.iter().map(|old| old.path.clone()).collect();
     for candidate in found.candidates {
-        if !current.candidates.iter().any(|old| old.path == candidate.path) {
+        if known.insert(candidate.path.clone()) {
             current.add(candidate);
         }
     }
     CONVERTED_TEXTURES.store(current.by_asset.len() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Keep catalog I/O off the loading thread and coalesce overlapping refreshes.
+pub(crate) fn refresh_catalog_async() -> bool {
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) { return false; }
+    if std::thread::Builder::new().name("ntc-startup-index".into()).spawn(|| {
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) { RUNNING.store(false, std::sync::atomic::Ordering::Release); }
+        }
+        let _done = Done;
+        refresh_catalog();
+    }).is_err() {
+        RUNNING.store(false, std::sync::atomic::Ordering::Release);
+        return false;
+    }
+    true
 }
 
 /// Called on the background detiling worker, never on the streaming thread.
