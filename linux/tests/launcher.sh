@@ -52,7 +52,7 @@ export HOME="$scratch/home" PATH="$scratch/bin:/usr/bin:/bin" RECORD="$scratch/a
 export PROTONPATH="$scratch/Proton" VODKA_RUNNER=proton WINEPREFIX="$scratch/prefix"
 export LARP_LINUX_DATA="$scratch/saves" LARP_LINUX_CACHE="$scratch/cache"
 export WINEDLLOVERRIDES='test=n' PRESSURE_VESSEL_FILESYSTEMS_RW='/existing'
-unset CARGO_TARGET_DIR WINE LARP_GAME_EXE LARP_LOG_FILE
+unset VODKA_GAMESCOPE CARGO_TARGET_DIR WINE LARP_GAME_EXE LARP_LOG_FILE
 cd -- "$scratch"
 
 reject() {
@@ -164,6 +164,29 @@ STATUS=17 LARP_GAME_EXE="$game" bash "$run" || rc=$?
 mapfile -d '' -t args < "$RECORD"
 [[ ${#args[@]} == 4 && ${args[3]} == --execute ]]
 
+# Gamescope is opt-in and must preserve the runner's exact argument vector.
+cat > "$scratch/bin/gamescope" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+[[ $1 == -f && $2 == -- ]]
+shift 2
+printf '%s' "$1" > "$RECORD.compositor"
+exec "$@"
+STUB
+chmod +x "$scratch/bin/gamescope"
+reject 'VODKA_GAMESCOPE must' env VODKA_GAMESCOPE=other bash "$run" "$game"
+VODKA_GAMESCOPE=1 bash "$run" --print-env "$game" > "$scratch/preview"
+grep -Fq 'gamescope -f -- ' "$scratch/preview"
+VODKA_GAMESCOPE=1 bash "$run" --prepare full "$game"
+bash "$run" "$game" -- -- 'literal $HOME'
+[[ ! -e $RECORD.compositor ]]
+cp "$RECORD" "$scratch/plain"
+rc=0
+VODKA_GAMESCOPE=1 STATUS=19 bash "$run" "$game" -- -- 'literal $HOME' || rc=$?
+[[ $rc == 19 && $(cat "$RECORD.compositor") == "$scratch/bin/umu-run" ]]
+cmp "$scratch/plain" "$RECORD"
+bash "$run" "$game"
+
 # Every mode scans the executable's own directory and shares Play's cache,
 # prefix, working directory, shader pack, mounts and DLL overrides.
 cp "$RECORD.env" "$scratch/play.env"
@@ -225,7 +248,7 @@ env -u LARP_FSR_PATH bash "$run" "$game"
 grep -Fxq "Z:${package//\//\\}\\fsr" "$RECORD.paths"
 env -u LARP_FSR_PATH bash "$run" --prepare balanced "$game"
 grep -Fxq "Z:${package//\//\\}\\fsr" "$RECORD.paths"
-LARP_FSR_PATH= bash "$run" "$game"
+LARP_FSR_PATH='' bash "$run" "$game"
 [[ -z $(head -n 1 "$RECORD.paths") ]]
 
 # Absolute Linux overrides pass through the same Z: mapping as the game.
