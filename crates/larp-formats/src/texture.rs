@@ -1130,21 +1130,17 @@ fn copy_block<const DETILE: bool>(
         }
     }
 
-    // Trailing partial-run elements on the rightmost column of an unaligned width.
+    // The right edge is a prefix of one contiguous run. SwizzleTable::build
+    // verifies every run and keeps Y and Z out of its low bits. Tables that
+    // fall back to one element per run never have a remainder.
     if rem_start < tile_w {
+        let x_off = table.axes[0][rem_start] as usize;
+        let linear = block.lin_base + rem_start * block.elem_bytes;
+        let bytes = (tile_w - rem_start) * block.elem_bytes;
         for y in 0..tile_h {
             let yz = (table.axes[1][y] as usize) | block.z_off;
-            let lin_row = block.lin_base + y * block.row_pitch;
-            for x in rem_start..tile_w {
-                let off = block.block_start + ((table.axes[0][x] as usize) | yz);
-                copy_run::<DETILE>(
-                    src,
-                    dst,
-                    off,
-                    lin_row + x * block.elem_bytes,
-                    block.elem_bytes,
-                );
-            }
+            let tiled = block.block_start + (x_off | yz);
+            copy_run::<DETILE>(src, dst, tiled, linear + y * block.row_pitch, bytes);
         }
     }
 }
@@ -1905,6 +1901,40 @@ mod tests {
     }
 
     #[test]
+    fn partial_runs_copy_only_active_bytes_across_tile_boundaries() {
+        for swizzle in [Swizzle::SW_256B_S, Swizzle::SW_4KB_D, Swizzle::SW_64KB_S] {
+            for bpe in [1, 2, 4, 8] {
+                for extra in 1..16 {
+                    let d = desc(Dimension::Tex2d, [256 + extra, 7, 1], 1, bpe, 1, swizzle);
+                    let layout = Layout::new(&d).unwrap();
+                    let row = (d.width * bpe) as usize;
+                    let pitch = row + 3;
+                    let len = 6 * pitch + row;
+                    let mut tiled = vec![0; layout.size as usize];
+                    fill_pattern(&mut tiled, 0x1234);
+                    let mut linear = vec![0xAA; len];
+                    let mut expected = linear.clone();
+                    let mut back = vec![0x55; tiled.len()];
+                    let mut expected_back = back.clone();
+                    for y in 0..d.height {
+                        for x in 0..d.width {
+                            let at = layout.offset(0, x, y, 0).unwrap() as usize;
+                            let to = y as usize * pitch + (x * bpe) as usize;
+                            let bytes = &tiled[at..at + bpe as usize];
+                            expected[to..to + bytes.len()].copy_from_slice(bytes);
+                            expected_back[at..at + bytes.len()].copy_from_slice(bytes);
+                        }
+                    }
+                    layout.detile(&tiled, 0, 0, &mut linear, pitch, len).unwrap();
+                    assert_eq!(linear, expected, "detile {d:?}");
+                    layout.tile(&mut back, 0, 0, &linear, pitch, len).unwrap();
+                    assert_eq!(back, expected_back, "tile {d:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn odd_bc_mips_accept_the_exact_tiled_prefix() {
         for element_bytes in [8, 16] {
             let d = desc(
@@ -2389,6 +2419,21 @@ mod tests {
         use std::time::Instant;
 
         let cases: &[(&str, Desc, usize)] = &[
+            (
+                "854x480 R8 SW_64KB_S",
+                desc(Dimension::Tex2d, [854, 480, 1], 1, 1, 1, Swizzle::SW_64KB_S),
+                256,
+            ),
+            (
+                "511x511 R16 SW_64KB_S",
+                desc(Dimension::Tex2d, [511, 511, 1], 1, 2, 1, Swizzle::SW_64KB_S),
+                256,
+            ),
+            (
+                "255x255 R8 SW_64KB_S",
+                desc(Dimension::Tex2d, [255, 255, 1], 1, 1, 1, Swizzle::SW_64KB_S),
+                1024,
+            ),
             (
                 "4K BC7 SW_64KB_S (16B)",
                 desc(Dimension::Tex2d, [4096, 4096, 1], 1, 16, 4, Swizzle::SW_64KB_S),
