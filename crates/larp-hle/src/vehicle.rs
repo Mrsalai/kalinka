@@ -388,9 +388,82 @@ fn in_play(base: usize) -> bool {
 }
 
 /// Whether the supported title has a local player and gameplay input is active.
-pub(crate) fn in_world() -> bool {
+pub fn in_world() -> bool {
     let base = BASE.load(Ordering::Acquire);
     base != 0 && in_play(base)
+}
+
+/// Whether the game is paused in the world: a player exists but gameplay
+/// input is off (the map and the pause menu both read this way; the game's
+/// pause flags are identical for them, checked live on build 1.0.2.1). The
+/// real main menu has no player, so it is not "paused".
+pub fn paused_in_world() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: build 1.0.2.1 local-player pointer read, same as in_play.
+    base != 0 && !in_play(base) && unsafe { ((base + LOCAL_PLAYER) as *const u64).read_unaligned() } != 0
+}
+
+/// The playable characters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Character {
+    Jason,
+    Lucia,
+}
+
+/// Which character the local player is (also while paused), or `None` with no
+/// player, unhooked, or
+/// when the value is neither character's. Read from the dword at +0x5c of the
+/// player entity (0x3cdd2f00 Jason, 0xbd6d9170 Lucia), which held steady for
+/// each character across game restarts; the slot in the character list did
+/// not (it follows load order) and the flags at +0x6f4 and +0x83c changed
+/// with state. Observed on build 1.0.2.1.
+pub fn player_character() -> Option<Character> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: build 1.0.2.1 local player, pointer-checked; the entity is at
+    // least 0x60 bytes (the field read is inside it).
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            return None;
+        }
+        let at = |off: u64| ((player + off) as *const u32).read_unaligned();
+        match at(0x5c) {
+            0x3cdd_2f00 => Some(Character::Jason),
+            0xbd6d_9170 => Some(Character::Lucia),
+            _ => None,
+        }
+    }
+}
+
+/// The model-name hash of the vehicle the local player is in (any seat): the
+/// joaat hash of the lower-case model name, at +0x68 of the vehicle's model
+/// info (copy at +0x118). Observed on build 1.0.2.1: "sultan" 0x39da2754,
+/// "elegy" 0x0bba2261. `None` on foot, out of play, or unhooked.
+pub fn player_vehicle_model() -> Option<u32> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: build 1.0.2.1 local player and vehicle, pointer-checked at every
+    // step, as in `seat`; the model info is at least 0x120 bytes.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            return None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        let veh = vehicle_ped_is_in(base, player, handle)? & !0x0f;
+        let model_info = ((veh + 0x20) as *const u64).read_unaligned();
+        if !ptr_ok(model_info)
+            || ((model_info + 0x99) as *const u8).read() & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
+        {
+            return None;
+        }
+        Some(((model_info + 0x68) as *const u32).read_unaligned())
+    }
 }
 
 /// Where the local player sits (`None` on foot, out of play, or unhooked).
