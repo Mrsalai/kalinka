@@ -7,7 +7,9 @@ export const presetAdvice = 'DLSS preset {0} is demanding on this GPU. Try prese
 const tightMargin = 55
 const trims = [
   ['neural_rendering', 'off'], ['ray_reconstruction', 'off'], ['frame_warp', 'off'],
-  ['dlssInt8', 'off'], ['dlssPreset', 'default'], ['frame_generation', 'off'], ['upscaler_mode', 'performance'], ['console', 'series-s'],
+  ['dlssInt8', 'off'], ['dlssPreset', 'default'], ['frame_generation', 'off'],
+  // Disabling FSR or XeSS generation can reactivate a saved Frame Warp choice.
+  ['frame_warp', 'off'], ['upscaler_mode', 'performance'], ['console', 'series-s'],
 ] as const
 type TrimKey = typeof trims[number][0]
 type TrimAction = { key: TrimKey; value: string }

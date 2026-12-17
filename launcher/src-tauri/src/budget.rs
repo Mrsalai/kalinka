@@ -243,6 +243,8 @@ pub(crate) fn evaluate_config_fit(hw: &Hardware, config: &Config, settings: &Val
         ("dlssInt8", "off"),
         ("dlssPreset", "default"),
         ("frame_generation", "off"),
+        // Disabling FSR or XeSS generation can reactivate a saved Frame Warp choice.
+        ("frame_warp", "off"),
         ("upscaler_mode", "performance"),
         ("console", "series-s"),
     ] {
