@@ -1202,6 +1202,32 @@ fn should_demote(required: bool, waiting: bool) -> bool {
     !required && !waiting
 }
 
+/// How many title threads are held up by list translation now: a
+/// submission whose recordings are not done ([`submitted`]), or a wait on
+/// one ([`Recording::wait_for_change`]). Read by the DirectStorage
+/// workers' yield (`LARP_DSTORAGE_YIELD_MS`).
+static WAITING_ON_TRANSLATORS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a title thread is held up by list translation now.
+pub fn translators_awaited() -> bool {
+    WAITING_ON_TRANSLATORS.load(Relaxed) != 0
+}
+
+struct AwaitingTranslators;
+
+impl AwaitingTranslators {
+    fn begin() -> Self {
+        WAITING_ON_TRANSLATORS.fetch_add(1, AcqRel);
+        Self
+    }
+}
+
+impl Drop for AwaitingTranslators {
+    fn drop(&mut self) {
+        WAITING_ON_TRANSLATORS.fetch_sub(1, Release);
+    }
+}
+
 fn boost_owner(rec: &Recording, blocked: bool) {
     if priority_mode().peak_priority() == 0 {
         return;
@@ -1461,6 +1487,7 @@ impl Recording {
             inner.progress_waiters += 1;
         }
         self.waiters.fetch_add(1, AcqRel);
+        let _awaiting = AwaitingTranslators::begin();
         // Publish the waiter before donating so the next chunk cannot
         // mistake this for a completed external call and immediately demote.
         boost_owner(self, true);
@@ -2025,6 +2052,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
     let incomplete = pending.len();
     if !pending.is_empty() {
+        // The submitting thread is held up by translation (its own inline
+        // work or a worker's) until the loop below ends.
+        let _awaiting = AwaitingTranslators::begin();
         // Immediately elevate any worker already translating an in-flight
         // recording from this batch so it runs in parallel with our inline work.
         if demand_boost {
