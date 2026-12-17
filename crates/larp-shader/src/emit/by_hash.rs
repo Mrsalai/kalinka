@@ -132,6 +132,40 @@ fn water_tap_rules(
         .filter(move |r| r.len == len && r.fnv == fnv && enabled())
 }
 
+// Adapted from fablinoo/kelvaroq (GPL-3.0-or-later): the title's lighting-tile
+// programs carry a tile's column in the low 8 bits of their coordinate word,
+// whole to 255; a render of more than the title's 3840 columns overflows it at
+// pixel 4096, and every lighting tile past the overflow loses the sun, the dark
+// band at the right of a 5120x2160 frame. The entries rewrite one packing
+// (Writer) or unpacking (Reader) site of each of the title's lighting-tile
+// programs to the widened word (9 column bits, whole to 511, decoding as the
+// title's below 256, [`crate::wide_tiles`]). They are the title's own stored
+// code, keyed as the tables above are; every entry holds on every host.
+// `LARP_WIDE_TILES=0` holds them off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TileRole {
+    Writer,
+    Reader,
+}
+
+pub(crate) struct WideTile {
+    /// Which side of the tile pipeline the patch is on. Nothing in the
+    /// translation reads it; the source layer's verification tooling does, and
+    /// the table carries it.
+    #[allow(dead_code)]
+    pub role: TileRole,
+    pub code: Code,
+}
+
+const WIDE_TILES: &[WideTile] = include!("by_hash/wide_tiles.rs");
+
+fn wide_tile_rules(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    WIDE_TILES
+        .iter()
+        .map(|t| &t.code)
+        .filter(move |r| crate::wide_tiles::enabled() && r.len == len && r.fnv == fnv)
+}
+
 const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules for a program's GFX10 code as stored, on this host, in the table's
@@ -143,6 +177,7 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     code_rules_with(len, fnv, sun_tile_pack)
         .chain(water_tap_rules(len, fnv, water_taps_enabled))
+        .chain(wide_tile_rules(len, fnv))
 }
 
 fn code_rules_with(

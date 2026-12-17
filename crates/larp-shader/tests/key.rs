@@ -647,6 +647,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ("ir.rs", "tls", "GONE", ThreadScope),
     ("lib.rs", "paired_shadows", "ENABLED", EnvCache("LARP_PAIRED_SHADOWS")),
     ("structure.rs", "tls", "LIVE_QUADS", ThreadScope),
+    ("wide_tiles.rs", "enabled", "ENABLED", EnvCache("LARP_WIDE_TILES")),
 ];
 
 fn production(text: &str) -> Vec<&str> {
