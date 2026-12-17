@@ -216,6 +216,18 @@ fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     (v.is_finite() && (min..=max).contains(&v)).then_some(v)
 }
 
+fn generation_value(s: &Setting, text: &str) -> Option<f64> {
+    match text {
+        "0" => Some(0.0),
+        "1" | "2" => Some(1.0),
+        "3" => Some(2.0),
+        "4" => Some(3.0),
+        "5" => Some(4.0),
+        "6" => Some(5.0),
+        t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+    }
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -260,14 +272,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // Degrees, using the exact same parse + clamp policy as `larp_gpu::framewarp`.
         Target::FrameWarpReach => larp_gpu::framewarp::parse_reach_env(&text).map(f64::from),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
-        // to each frame, 3 two, 4 three.
-        Target::FrameGeneration => match text.trim() {
-            "0" => Some(0.0),
-            "1" | "2" => Some(1.0),
-            "3" => Some(2.0),
-            "4" => Some(3.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
-        },
+        // to each frame, 3 to 6 request two to five generated pictures.
+        Target::FrameGeneration => generation_value(s, text.trim()),
         // One of the title's sizes, by its text (`2560x1440`).
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
@@ -1564,6 +1570,21 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generation_accepts_the_same_multipliers_in_settings_and_environment() {
+        let fg = SETTINGS.iter().find(|s| s.target == Target::FrameGeneration).unwrap();
+        for (text, value) in [("off", 0.0), ("2x", 1.0), ("3x", 2.0), ("4x", 3.0), ("5x", 4.0), ("6x", 5.0)] {
+            let index = parse(fg, text).unwrap().unwrap();
+            assert_eq!(fg.choices[index].value, value);
+            assert_eq!(generation_value(fg, text), Some(value));
+        }
+        for (text, value) in [("0", 0.0), ("1", 1.0), ("2", 1.0), ("5", 4.0), ("6", 5.0), ("6X", 5.0)] {
+            assert_eq!(generation_value(fg, text), Some(value));
+        }
+        assert_eq!(generation_value(fg, "7"), None);
+        assert_eq!(parse(fg, "7x"), None);
+    }
 
     #[test]
     fn upscaler_mode_keeps_auto_distinct_from_every_explicit_choice() {
