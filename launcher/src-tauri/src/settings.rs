@@ -547,9 +547,16 @@ mod tests {
         ]);
         let loaded = save(temp.path(), &edits).unwrap();
         assert_eq!(loaded, edits);
-        let filter = definitions().into_iter().find(|d| d.key == "color_filter").unwrap();
+        let filter = definitions()
+            .into_iter()
+            .find(|d| d.key == "color_filter")
+            .unwrap();
         assert_eq!(filter.default_detail, Some("0%"));
-        assert!(rewrite("", &Values::from([("color_filter".into(), "80%".into())])).is_err());
-        assert!(rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err());
+        assert!(
+            rewrite("", &Values::from([("color_filter".into(), "80%".into())])).is_err()
+        );
+        assert!(
+            rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err()
+        );
     }
 }

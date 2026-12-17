@@ -208,7 +208,12 @@ fn parse_panel_scale_env(text: &str) -> Option<f64> {
 
 fn parse_color_filter_env(text: &str) -> Option<f64> {
     let text = text.trim();
-    let percent = text.strip_suffix('%').unwrap_or(text).trim().parse::<f64>().ok()?;
+    let percent = text
+        .strip_suffix('%')
+        .unwrap_or(text)
+        .trim()
+        .parse::<f64>()
+        .ok()?;
     (percent.is_finite() && (0.0..=100.0).contains(&percent)).then_some(percent)
 }
 

@@ -296,16 +296,29 @@ pub(crate) fn record(
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
-        let mut flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
+        let mut flags: u32 = if hdr && blend {
+            2
+        } else if hdr {
+            1
+        } else {
+            0
+        };
         let reduction = if let Layer::Corrected(strength) = layer {
-            if matches!(viewed, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+            if matches!(
+                viewed,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            ) {
                 flags |= 4;
             }
             strength
         } else {
             0.0
         };
-        let constants = [crate::hdr::paper_white().to_bits(), flags, reduction.to_bits()];
+        let constants = [
+            crate::hdr::paper_white().to_bits(),
+            flags,
+            reduction.to_bits(),
+        ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -316,8 +329,15 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         }]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
-        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        list.RSSetScissorRects(&[RECT {
+            left: 0,
+            top: 0,
+            right: size[0] as i32,
+            bottom: size[1] as i32,
+        }]);
+        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(
+            4,
+        ));
         list.DrawInstanced(3, 1, 0, 0);
     }
     true
