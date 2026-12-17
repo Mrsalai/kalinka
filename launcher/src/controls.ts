@@ -446,7 +446,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
     title: 'Menus & D-Pad',
     actions: [
       { key: 'Menu', label: 'Pause Menu', pad: 'Menu', description: '' },
-      { key: 'View', label: 'Map / View', pad: 'View', description: 'Sends the View button to open the map. For Quick Navigation, hold D-Pad Down and press Space to cycle cameras. Press F7 for first-person view.' },
+      { key: 'View', label: 'View (Controller)', pad: 'View', description: 'Sends the View button using the active controller layout. For Quick Navigation, hold D-Pad Down and press Space to cycle cameras. Press F7 for first-person view.' },
       { key: 'DpadUp', label: 'D-Pad Up / Phone', pad: 'D-Up', description: 'Opens phone / navigates up.' },
       { key: 'DpadDown', label: 'D-Pad Down', pad: 'D-Down', description: 'Hold for Quick Navigation. Press Space while holding to cycle cameras.' },
       { key: 'DpadLeft', label: 'D-Pad Left', pad: 'D-Left', description: 'Left contextual action / radio.' },

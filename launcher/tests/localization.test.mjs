@@ -869,13 +869,13 @@ function keyboardFixture() {
   return state
 }
 
-test('Map / View stays rebindable and explains the camera shortcuts in every language', async () => {
+test('Controller View stays rebindable and describes the layout and camera shortcuts in every language', async () => {
   const actions = keybindGroups.flatMap(group => group.actions)
   const view = actions.find(action => action.key === 'View')
   const down = actions.find(action => action.key === 'DpadDown')
-  assert.equal(view.label, 'Map / View')
+  assert.equal(view.label, 'View (Controller)')
   assert.equal(view.pad, 'View')
-  assert.match(view.description, /View button.*open the map.*Quick Navigation.*D-Pad Down.*Space.*F7.*first-person/)
+  assert.match(view.description, /View button.*active controller layout.*Quick Navigation.*D-Pad Down.*Space.*F7.*first-person/)
   const runtime = read('../../crates/larp-hle/src/modules/gameinput/mnk.rs').replaceAll('\r\n', '\n')
   for (const [row, binding] of [[view, 'V'], [down, 'Down']]) {
     const meta = runtime.split('\n').find(line => line.includes('ControlMeta { key: "' + row.key + '"'))
