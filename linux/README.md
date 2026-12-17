@@ -86,6 +86,24 @@ The graphics driver must expose Shader Model 6.6 and enhanced barriers through v
 - If the log says `Load4` is missing on `RWByteAddressBuffer` while compiling `copies of positions`, check which shader compiler Wine loaded. Run `bash linux/setup.sh --check` from the extracted archive. If the compiler is missing, use `bash linux/setup.sh --install-compiler`, then launch through `linux/run.sh`. It requests the native compiler for that launch only. The expected x64 DLL SHA-256 is `3e56c1a0867aa04cbca948b3664fcac5d51275865cd044a45a3fd6ce636ee914`. With hardware ray tracing enabled and supported, look for `host ray tracing: on` in the startup log. See [the Proton report in #3](https://github.com/skuza-oss/vodka/issues/3).
 - For a vkd3d-proton shader translation failure, try the experimental `LARP_LOOP_SHAPE=1` on a build that includes [#745](https://github.com/skuza-oss/vodka/pull/745). This changes shader translation and may rebuild caches. Unset it to restore the default. Include the runner, GPU, driver and terminal output when reporting a problem.
 
+### Check a Linux GPU play log
+
+From the source checkout, check one completed Proton or Wine play log before
+launching again. The checker looks for frame timings and fails on device loss
+or a GPU wait that exceeded the runtime limit, even after successful frames.
+
+```bash
+python3 linux/tests/check_gpu_log.py ~/.cache/vodka/last-run.log
+```
+
+For [#2424](https://github.com/skuza-oss/vodka/pull/2424), add `--view-age`
+to require an active guard with at least one texture view made ahead. Add
+`--fg` only for DLSS Frame Generation runs to require a successful sample
+with at least two frames presented. If filtering logs with `RUST_LOG`, include
+`larp_gpu::host=info,larp_gpu::texevents=info,larp_gpu::dlssfg=info`.
+These checks cover the recorded samples only. A short run cannot rule out a
+later hang. Check the kernel journal separately for NVIDIA Xid errors.
+
 ## Build from a source checkout
 
 The source-only `linux/build.sh` cross-compiles the Windows CLI. It requires rustup, [cargo-xwin](https://github.com/rust-cross/cargo-xwin), LLVM (`clang-cl`, `llvm-lib`, `lld-link`) and the Linux [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler/releases) on PATH. Set `DXC` to the compiler executable if needed. On Ubuntu 22.04, DXC v1.8.2505.1 works with the system glibc. Review cargo-xwin's Microsoft license terms before building. It may download SDK and CRT files on first use.
