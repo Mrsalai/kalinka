@@ -570,8 +570,119 @@ pub(crate) fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
     Check::new("memory", title, status, notes.join(" "))
 }
 
+/// What backs a drive letter, as Windows' storage cmdlets report it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DriveStorage {
+    /// `C:`.
+    pub(crate) drive: String,
+    /// `NVMe`, `SATA`, `USB`, `RAID`, ... (`Get-Disk`).
+    pub(crate) bus: String,
+    /// `SSD`, `HDD` or `Unspecified` (`Get-PhysicalDisk`).
+    pub(crate) media: String,
+    pub(crate) model: String,
+}
+
+/// One `letter|bus|media|model` line per lettered partition.
+const DRIVE_STORAGE_SCRIPT: &str = "$ErrorActionPreference='SilentlyContinue'; \
+    $disks = @{}; Get-Disk | ForEach-Object { $disks[[string]$_.Number] = $_ }; \
+    $media = @{}; Get-PhysicalDisk | ForEach-Object { $media[[string]$_.DeviceId] = $_.MediaType }; \
+    Get-Partition | Where-Object DriveLetter | ForEach-Object { \
+      $n = [string]$_.DiskNumber; $d = $disks[$n]; \
+      Write-Output ([string]$_.DriveLetter + '|' + $d.BusType + '|' + $media[$n] + '|' + $d.FriendlyName) }";
+
+pub(crate) fn drive_storage() -> Vec<DriveStorage> {
+    let args = ["-NoProfile", "-NonInteractive", "-Command", DRIVE_STORAGE_SCRIPT];
+    parse_drive_storage(&run("powershell.exe", &args).unwrap_or_default())
+}
+
+pub(crate) fn parse_drive_storage(text: &str) -> Vec<DriveStorage> {
+    let mut drives: Vec<DriveStorage> = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.trim().splitn(4, '|').map(str::trim);
+        let Some(letter) = parts.next().filter(|l| l.len() == 1 && l.as_bytes()[0].is_ascii_alphabetic())
+        else {
+            continue;
+        };
+        let drive = format!("{}:", letter.to_ascii_uppercase());
+        if drives.iter().all(|d| d.drive != drive) {
+            let mut next = || parts.next().unwrap_or_default().to_owned();
+            let (bus, media, model) = (next(), next(), next());
+            drives.push(DriveStorage {
+                drive,
+                bus,
+                media,
+                model,
+            });
+        }
+    }
+    drives
+}
+
+pub(crate) fn check_cache_drive(cache_dir: &Path, drives: &[DriveStorage]) -> Option<Check> {
+    let path = cache_dir.to_string_lossy();
+    let drive = extract_drive(path.trim_start_matches(r"\\?\"))?;
+    Some(cache_drive_check(&drive, drives))
+}
+
+/// The kind of disk the shader cache's many small files are written to and
+/// read from: an NVMe SSD, another SSD, or a hard disk.
+pub(crate) fn cache_drive_check(drive: &str, drives: &[DriveStorage]) -> Check {
+    let title = "Shader cache drive";
+    let Some(info) = drives.iter().find(|d| d.drive == drive) else {
+        return Check::new(
+            "cachedrive",
+            title,
+            Status::Info,
+            format!("Could not read the storage type of {drive}."),
+        );
+    };
+    let label = if info.model.is_empty() {
+        drive.to_owned()
+    } else {
+        format!("{drive} ({})", info.model)
+    };
+    let nvme: Vec<&str> = drives
+        .iter()
+        .filter(|d| d.bus.eq_ignore_ascii_case("nvme"))
+        .map(|d| d.drive.as_str())
+        .collect();
+    if info.bus.eq_ignore_ascii_case("nvme") {
+        Check::new("cachedrive", title, Status::Ok, format!("{label} is an NVMe SSD."))
+    } else if info.media.eq_ignore_ascii_case("hdd") {
+        Check::new(
+            "cachedrive",
+            title,
+            Status::Warn,
+            format!("{label} is a hard disk: shader preparation and loading are very slow there. Move the shader cache to an SSD."),
+        )
+        .fix("Change cache folder", false, false)
+    } else if info.media.eq_ignore_ascii_case("ssd") && nvme.is_empty() {
+        Check::new("cachedrive", title, Status::Ok, format!("{label} is an SSD."))
+    } else if info.media.eq_ignore_ascii_case("ssd") {
+        Check::new(
+            "cachedrive",
+            title,
+            Status::Info,
+            format!(
+                "{label} is an SSD, not NVMe. Shaders prepare and load faster from an NVMe SSD ({}).",
+                nvme.join(", ")
+            ),
+        )
+        .fix("Change cache folder", false, false)
+    } else {
+        Check::new(
+            "cachedrive",
+            title,
+            Status::Info,
+            format!("Could not read the storage type of {drive}."),
+        )
+    }
+}
+
 /// Every check, for the launcher's config and the settings it read.
 pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
+    // The storage cmdlets take a second or more: query them beside the other checks.
+    let storage = std::thread::spawn(drive_storage);
     let facts = facts();
     let procs = processes();
     let mut checks = vec![check_gpu(&facts)];
@@ -592,6 +703,8 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
+    let drives = storage.join().unwrap_or_default();
+    checks.extend(check_cache_drive(&config.paths.cache_dir, &drives));
     checks
 }
 
@@ -776,6 +889,52 @@ mod tests {
         // Crafted relative path containing quotes/PowerShell syntax must never execute anything.
         assert_eq!(free_gb(Path::new("C'); Start-Process calc; #")), None);
         assert_eq!(free_gb(Path::new("")), None);
+    }
+
+    #[test]
+    fn cache_drive_tells_nvme_other_ssds_and_hard_disks_apart() {
+        let drives = parse_drive_storage(
+            "C|NVMe|SSD|NVMe Drive 2TB\r\n\
+             c|SATA|HDD|duplicate letter\r\n\
+             E|SATA|SSD|SATA SSD 1TB\r\n\
+             F|SATA|HDD|\r\n\
+             G|USB|Unspecified|USB Stick\r\n\
+             not a drive line\r\n",
+        );
+        assert_eq!(drives.len(), 4);
+        assert_eq!(drives[0].model, "NVMe Drive 2TB");
+
+        let nvme = cache_drive_check("C:", &drives);
+        assert_eq!((nvme.id, nvme.status, nvme.fix), ("cachedrive", Status::Ok, None));
+        assert_eq!(nvme.detail, "C: (NVMe Drive 2TB) is an NVMe SSD.");
+
+        let sata = cache_drive_check("E:", &drives);
+        assert_eq!((sata.status, sata.fix), (Status::Info, Some("Change cache folder")));
+        assert!(sata.detail.ends_with("from an NVMe SSD (C:)."), "{}", sata.detail);
+        let only_sata = cache_drive_check("E:", &drives[1..]);
+        assert_eq!((only_sata.status, only_sata.fix), (Status::Ok, None));
+
+        let hdd = cache_drive_check("F:", &drives);
+        assert_eq!((hdd.status, hdd.fix), (Status::Warn, Some("Change cache folder")));
+        assert!(hdd.detail.starts_with("F: is a hard disk"), "{}", hdd.detail);
+
+        for drive in ["G:", "Z:"] {
+            let unknown = cache_drive_check(drive, &drives);
+            assert_eq!((unknown.status, unknown.fix), (Status::Info, None));
+            assert_eq!(unknown.detail, format!("Could not read the storage type of {drive}."));
+        }
+        assert!(check_cache_drive(Path::new(""), &drives).is_none());
+        assert!(check_cache_drive(Path::new(r"\\server\share\cache"), &drives).is_none());
+        let verbatim = check_cache_drive(Path::new(r"\\?\c:\vodka\cache"), &drives).unwrap();
+        assert_eq!(verbatim.status, Status::Ok);
+    }
+
+    #[test]
+    #[ignore = "reads this PC's disks through PowerShell's storage cmdlets"]
+    fn drive_storage_reads_the_system_drive() {
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let drives = drive_storage();
+        assert!(drives.iter().any(|d| d.drive.eq_ignore_ascii_case(&system)), "{drives:?}");
     }
 
     #[test]
