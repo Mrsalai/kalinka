@@ -131,19 +131,7 @@ fn run(client_id: String, game_running: Arc<Mutex<bool>>, receive: mpsc::Receive
         Some(0x8086) => Some("intel"),
         _ => None,
     };
-    let os = if hardware.os.starts_with("Windows ·") {
-    let version = if hardware.os.contains("Windows 11") {
-        "Windows 11"
-    } else {
-        "Windows 10"
-    };
-
-    hardware.os.replacen("Windows ·", &format!("{version} ·"), 1)
-    } else {
-        hardware.os.clone()
-    };
-
-let os = os.split('(').next().unwrap_or(&os).trim().to_string();
+    let os = host_os_label(&hardware.os);
     let version = format!("v{}", crate::updater::CURRENT_VERSION);
     let mut ipc: Option<Ipc> = None;
     loop {
@@ -191,4 +179,26 @@ let os = os.split('(').next().unwrap_or(&os).trim().to_string();
             }),
         );
     }
+}
+
+fn host_os_label(os: &str) -> String {
+    if os.starts_with("Windows 11") {
+        return "Windows 11".into();
+    }
+    if os.starts_with("Windows") {
+        return "Windows 10".into();
+    }
+
+    let distro = os.split('(').next().unwrap_or(os).trim();
+    let words: Vec<_> = distro.split_whitespace().collect();
+    let without_version = words
+        .iter()
+        .position(|word| word.chars().any(|ch| ch.is_ascii_digit()))
+        .map(|end| words[..end].join(" "))
+        .unwrap_or_else(|| distro.to_owned());
+    without_version
+        .strip_suffix(" Linux")
+        .unwrap_or(&without_version)
+        .trim()
+        .to_owned()
 }

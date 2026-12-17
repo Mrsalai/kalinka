@@ -666,6 +666,10 @@ fn open_cache_rejects_missing_or_relative_paths_without_creating_them() {
 #[used]
 static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
+/// The shader manifest compiled into this launcher, checked against the ZIP.
+#[used]
+static SHADER_PACK_ID: &str = concat!("VODKA-SHADER-PACK:", env!("VODKA_SHADER_PACK_SHA256"), ";");
+
 fn startup_failure(app: &AppHandle, error: anyhow::Error) {
     let message = format!("{error:#}");
     eprintln!("{message}");
@@ -707,6 +711,7 @@ fn main() {
         "VODKA-SOURCE:", env!("VODKA_SOURCE_COMMIT"), ":", env!("CARGO_PKG_VERSION"), ";"
     ));
     std::hint::black_box(BUILD_ID);
+    std::hint::black_box(SHADER_PACK_ID);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {

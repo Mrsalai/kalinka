@@ -113,6 +113,12 @@ function Get-BuildIds([byte[]]$Bytes) {
         Select-Object -Unique)
 }
 
+function Get-ShaderPackIds([byte[]]$Bytes) {
+    $text = [Text.Encoding]::GetEncoding(28591).GetString($Bytes)
+    @([regex]::Matches($text, 'VODKA-SHADER-PACK:([0-9a-f]{64});') | ForEach-Object { $_.Groups[1].Value } |
+        Select-Object -Unique)
+}
+
 # Throws unless the executable carries exactly the expected build ID.
 function Assert-BuildId([string]$Name, [byte[]]$Bytes, [string]$Expected) {
     $ids = @(Get-BuildIds $Bytes)
@@ -295,6 +301,11 @@ if ($SkipBuild) {
 
 Assert-BuildId 'vodka.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
 Assert-BuildId 'vodka-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
+$embeddedShaderPacks = @(Get-ShaderPackIds ([IO.File]::ReadAllBytes($launcherExe)))
+if ($embeddedShaderPacks.Count -ne 1) {
+    throw "vodka-launcher.exe has $($embeddedShaderPacks.Count) embedded shader-pack fingerprints; refusing to package an unverified launcher."
+}
+$embeddedShaderPack = $embeddedShaderPacks[0]
 
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
 $shaderSource = Join-Path $repo 'shaders\replace'
@@ -359,6 +370,29 @@ foreach ($source in $sources) {
         }
         $shaderFiles[$odName] = $od
     }
+}
+
+# Match the launcher's embedded fingerprint to the exact shader files that
+# will be packaged. This accepts the build's actual DXC output while blocking
+# stale launcher binaries or changed shader payloads.
+[string[]]$shaderNames = @($shaderFiles.Keys)
+[Array]::Sort($shaderNames, [StringComparer]::Ordinal)
+$packHash = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA256)
+$fileHash = [Security.Cryptography.SHA256]::Create()
+try {
+    foreach ($name in $shaderNames) {
+        $packHash.AppendData([Text.Encoding]::UTF8.GetBytes($name))
+        $packHash.AppendData([byte[]]@(0))
+        $fileDigest = $fileHash.ComputeHash([IO.File]::ReadAllBytes($shaderFiles[$name].FullName))
+        $packHash.AppendData($fileDigest)
+    }
+    $fingerprint = [BitConverter]::ToString($packHash.GetHashAndReset()).Replace('-', '').ToLowerInvariant()
+} finally {
+    $fileHash.Dispose()
+    $packHash.Dispose()
+}
+if ($fingerprint -cne $embeddedShaderPack) {
+    throw "Windows shader pack fingerprint $fingerprint differs from the launcher's embedded fingerprint $embeddedShaderPack. Rebuild the launcher after building shader outputs before packaging."
 }
 
 $package = 'vodka-win64'
