@@ -187,6 +187,22 @@ test('a crash replaces the failure notice, View log resets stale filters, and di
   assert.equal(state.notice.actions[0].action, 'notice-pick-game')
 })
 
+// The browser allows a write only if the page has focus when the call is made.
+// A ClipboardItem may hand over its text later.
+globalThis.ClipboardItem = class { constructor(items) { this.items = items } }
+function fakeClipboard(copy, focused = () => true) {
+  navigator.clipboard = {
+    async write([item]) {
+      if (!focused()) throw Error('Document is not focused.')
+      copy(await (await item.items['text/plain']).text())
+    },
+    async writeText(text) {
+      if (!focused()) throw Error('Document is not focused.')
+      copy(text)
+    },
+  }
+}
+
 test('both support actions use the diagnostics API and report copy failure without a success toast', async () => {
   const calls = []
   let toast
@@ -200,13 +216,13 @@ test('both support actions use the diagnostics API and report copy failure witho
     setTimeout() {},
     __TAURI_INTERNALS__: { invoke(cmd, args) { calls.push([cmd, args]); return 'Redacted fixture' } },
   }
-  navigator.clipboard = { writeText() { throw Error('Clipboard unavailable') } }
+  fakeClipboard(() => { throw Error('Clipboard unavailable') })
   await runLogAction('copy-diagnostics')
   assert.equal(toast, undefined)
   assert.equal(state.notice.error, true)
   assert.match(state.notice.text, /Clipboard unavailable/)
   let copied
-  navigator.clipboard = { writeText: text => { copied = text } }
+  fakeClipboard(text => { copied = text })
   await runLogAction('copy-diagnostics')
   assert.equal(state.notice, undefined)
   assert.equal(copied, 'Redacted fixture')
@@ -214,4 +230,18 @@ test('both support actions use the diagnostics API and report copy failure witho
   assert.deepEqual(calls[1], ['build_diagnostics', { config: state.config, linesPerSource: 40 }])
   await runLogAction('report-issue')
   assert.deepEqual(calls[2], ['open_link', { name: 'report-issue' }])
+})
+
+test('the report is copied if the launcher loses focus while it is built, and build errors stay readable', async () => {
+  let focused = true
+  let copied
+  fakeClipboard(text => { copied = text }, () => focused)
+  window.__TAURI_INTERNALS__.invoke = async () => { await null; focused = false; return 'Redacted fixture' }
+  await runLogAction('copy-diagnostics')
+  assert.equal(state.notice, undefined)
+  assert.equal(copied, 'Redacted fixture')
+  focused = true
+  window.__TAURI_INTERNALS__.invoke = async () => { throw 'Could not build diagnostics.' }
+  await runLogAction('copy-diagnostics')
+  assert.match(state.notice.text, /Could not build diagnostics/)
 })

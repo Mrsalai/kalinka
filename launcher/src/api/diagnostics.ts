@@ -28,7 +28,12 @@ export function buildDiagnostics(config: Config, linesPerSource = 40): Promise<s
 
 /** Call from Copy diagnostics or Copy report. Surface clipboard failures to the user. */
 export async function copyDiagnostics(config: Config, linesPerSource = 40): Promise<void> {
-  await navigator.clipboard.writeText(await buildDiagnostics(config, linesPerSource))
+  // The browser checks focus when the write is called, so hand over the text later:
+  // building the report takes long enough for the player to switch windows.
+  const report = buildDiagnostics(config, linesPerSource)
+  const item = new ClipboardItem({ 'text/plain': report.then(text => new Blob([text], { type: 'text/plain' })) })
+  // A failed build rejects the write with a browser error; show the build's own.
+  await navigator.clipboard.write([item]).catch(async error => { await report; throw error })
 }
 
 export function reportIssue(): Promise<void> {
