@@ -35,13 +35,68 @@ mod water;
 type Lookup<T> = Result<Option<T>, UploadUnavailable>;
 
 /// A root argument as the title set it.
+// A separate four-word variant keeps the length out of the payload at
+// full capacity. This fits in the same space as Vec on x64, even in Root.
+#[derive(Debug, Clone)]
+enum RootConstants {
+    Short(u8, [u32; 3]),
+    Four([u32; 4]),
+    Long(Vec<u32>),
+}
+
+impl std::ops::Deref for RootConstants {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        match self {
+            Self::Short(len, words) => &words[..*len as usize],
+            Self::Four(words) => words,
+            Self::Long(words) => words,
+        }
+    }
+}
+
+impl RootConstants {
+    fn write(&mut self, offset: usize, values: &[u32]) {
+        let end = offset + values.len();
+        let dst: &mut [u32] = match self {
+            Self::Short(len, words) if end <= 3 => {
+                *len = (*len).max(end as u8);
+                words
+            }
+            Self::Four(words) if end <= 4 => words,
+            Self::Long(words) => {
+                if words.len() < end {
+                    words.resize(end, 0);
+                }
+                words
+            }
+            Self::Short(_, words) if end == 4 => {
+                let mut full = [words[0], words[1], words[2], 0];
+                full[offset..end].copy_from_slice(values);
+                *self = Self::Four(full);
+                return;
+            }
+            _ => {
+                let mut words = Vec::with_capacity(end);
+                words.extend_from_slice(self);
+                words.resize(offset, 0);
+                words.extend_from_slice(values);
+                *self = Self::Long(words);
+                return;
+            }
+        };
+        dst[offset..end].copy_from_slice(values);
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 enum Root {
     #[default]
     None,
     /// A descriptor table's first descriptor (an address in a heap).
     Table(u64),
-    Constants(Vec<u32>),
+    Constants(RootConstants),
     /// A root view's GPU address, and the size the engine's setter stored
     /// for it right before the bind (`crate::rootsize`; 0: none).
     View(u64, u64),
@@ -5735,14 +5790,10 @@ impl State {
         let roots = self.roots(compute);
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
-            set(roots, slot, Root::Constants(Vec::new()));
+            set(roots, slot, Root::Constants(RootConstants::Short(0, [0; 3])));
         }
         if let Root::Constants(c) = &mut roots[s] {
-            let end = offset as usize + values.len();
-            if c.len() < end {
-                c.resize(end, 0);
-            }
-            c[offset as usize..end].copy_from_slice(values);
+            c.write(offset as usize, values);
         }
     }
 
@@ -14989,6 +15040,46 @@ mod tests {
         assert!(starts.iter().all(|p| p.chunk == 20));
         let word_off = (starts[0].offset / 4) as usize;
         assert_eq!(&backing[word_off..word_off + 6], &[1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn root_constants_match_vector_for_partial_writes_and_growth() {
+        for initial in 0..=8 {
+            for offset in 0..=8 {
+                for count in 0..=8 {
+                    let mut c = RootConstants::Short(0, [0; 3]);
+                    let mut expected = vec![7; initial];
+                    c.write(0, &expected);
+                    let values = &[9; 8][..count];
+                    c.write(offset, values);
+                    expected.resize(initial.max(offset + count), 0);
+                    expected[offset..offset + count].copy_from_slice(values);
+                    assert_eq!(&c[..], expected.as_slice());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_root_constants_stay_inline_and_preserve_partial_writes() {
+        let mut s = State::default();
+        s.set_constants(false, 2, &[7, 8], 2);
+        s.set_constants(false, 2, &[3], 1);
+        s.set_constants(true, 2, &[9], 0);
+        let Root::Constants(c) = &s.roots(false)[2] else { panic!() };
+        assert_eq!(&c[..], &[0, 3, 7, 8]);
+        assert!(!matches!(c, RootConstants::Long(_)));
+        s.set_constants(false, 2, &[11], 6);
+        let Root::Constants(c) = &s.roots(false)[2] else { panic!() };
+        assert_eq!(&c[..], &[0, 3, 7, 8, 0, 0, 11]);
+        let Root::Constants(c) = &s.roots(true)[2] else { panic!() };
+        assert_eq!(&c[..], &[9]);
+        s.set_view(false, 2, 0x1000, 16);
+        s.set_constants(false, 2, &[1], 1);
+        let Root::Constants(c) = &s.roots(false)[2] else { panic!() };
+        assert_eq!(&c[..], &[0, 1]);
+        assert!(!matches!(c, RootConstants::Long(_)));
+        assert!(std::mem::size_of::<Root>() <= std::mem::size_of::<Vec<u32>>());
     }
 
     #[test]
