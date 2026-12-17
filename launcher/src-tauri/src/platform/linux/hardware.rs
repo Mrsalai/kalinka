@@ -1,7 +1,41 @@
-//! Read-only fallback for native Linux. List every DRM card because its index
-//! cannot tell us which one Wine selected. Kernel versions are not Mesa versions.
-use crate::hardware::Hardware;
+//! Read-only fallback for native Linux. A DRM index cannot tell us which card
+//! Wine selected, so a card is reported as the GPU only when its dedicated memory
+//! singles it out; otherwise every card is listed. Kernel versions are not Mesa
+//! versions.
+use crate::hardware::{AdditionalAdapter, Hardware, architecture};
 use std::{fs, path::Path};
+
+struct Card {
+    label: String,
+    driver: String,
+    vendor: Option<u32>,
+    vram: Option<usize>,
+}
+
+/// The card to report as the GPU; any others become additional adapters.
+/// vkd3d-proton and DXVK prefer a discrete GPU, and an APU's
+/// `mem_info_vram_total` is only its BIOS carve-out, so with several cards the
+/// one with the most dedicated memory wins. Intel cards, and NVIDIA cards that
+/// nvidia-smi did not describe, have no figure, and a discrete card without one
+/// must not lose to an iGPU, so every card needs one and the largest must be unique.
+fn primary(cards: &[Card]) -> Option<usize> {
+    if let [_] = cards {
+        return Some(0);
+    }
+    let sizes = cards
+        .iter()
+        .map(|card| card.vram)
+        .collect::<Option<Vec<_>>>()?;
+    let largest = *sizes.iter().max()?;
+    let mut top = sizes
+        .iter()
+        .enumerate()
+        .filter(|(_, size)| **size == largest);
+    match (top.next(), top.next()) {
+        (Some((index, _)), None) => Some(index),
+        _ => None,
+    }
+}
 
 fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> usize {
     if let Ok(os) = fs::read_to_string(root.join("etc/os-release"))
@@ -73,29 +107,47 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> usize {
                     .ok()
             })
             .filter(|v| *v > 0);
-        let label = gpu.map_or_else(
-            || format!("{name} PCI {pci}"),
-            |(label, _)| format!("{name} {label}"),
-        );
-        cards.push((
+        // amdgpu names the board only where it has a FRU EEPROM, mostly workstation cards.
+        let product = fs::read_to_string(device.join("product_name")).unwrap_or_default();
+        let product = product.trim();
+        let label = match gpu {
+            Some((label, _)) => format!("{name} {label}"),
+            None if !product.is_empty() && !product.contains(char::is_control) => {
+                format!("{name} {product}")
+            }
+            None => format!("{name} PCI {pci}"),
+        };
+        cards.push(Card {
             label,
-            format!("{name} kernel {driver} {}", version.trim())
+            driver: format!("{name} kernel {driver} {}", version.trim())
                 .trim_end()
                 .to_owned(),
-            u32::from_str_radix(vendor, 16).ok(),
+            vendor: u32::from_str_radix(vendor, 16).ok(),
             vram,
-        ));
+        });
     }
     let count = cards.len();
-    if let [(name, _, vendor, vram)] = cards.as_slice() {
-        hardware.arch = crate::hardware::architecture(Some(name));
-        hardware.vendor_id = *vendor;
-        hardware.vram_bytes = *vram;
-    }
-    if !cards.is_empty() {
-        cards.sort();
-        let (gpus, drivers): (Vec<_>, Vec<_>) =
-            cards.into_iter().map(|(g, d, _, _)| (g, d)).unzip();
+    cards.sort_by(|a, b| a.label.cmp(&b.label));
+    if let Some(index) = primary(&cards) {
+        let card = cards.remove(index);
+        hardware.arch = architecture(Some(&card.label));
+        hardware.vendor_id = card.vendor;
+        hardware.vram_bytes = card.vram;
+        hardware.gpu = Some(card.label);
+        hardware.driver = Some(card.driver);
+        hardware.additional_adapters = cards
+            .into_iter()
+            .map(|card| AdditionalAdapter {
+                gpu: card.label,
+                vram_bytes: card.vram.unwrap_or_default(),
+                driver_version: Some(card.driver),
+            })
+            .collect();
+    } else if !cards.is_empty() {
+        let (gpus, drivers): (Vec<_>, Vec<_>) = cards
+            .into_iter()
+            .map(|card| (card.label, card.driver))
+            .unzip();
         hardware.gpu = Some(gpus.join(", "));
         hardware.driver = Some(drivers.join(", "));
     }
@@ -227,4 +279,138 @@ fn vram_is_correlated_by_pci_address() {
     );
     assert_eq!(h.vram_bytes, Some(4096 * 1024 * 1024));
     assert!(h.gpu.unwrap().contains("Card"));
+}
+
+#[cfg(test)]
+fn blank() -> Hardware {
+    Hardware {
+        arch: "unknown".into(),
+        gpu: None,
+        vendor_id: None,
+        vram_bytes: None,
+        logical_cores: 1,
+        os: String::new(),
+        driver: None,
+        driver_version: None,
+        additional_adapters: vec![],
+    }
+}
+
+/// Writes `sys/class/drm/<card>/device` with a uevent and an optional memory figure.
+#[cfg(test)]
+fn fake_card(root: &Path, card: &str, uevent: &str, vram: Option<&str>) -> std::path::PathBuf {
+    let device = root.join("sys/class/drm").join(card).join("device");
+    fs::create_dir_all(&device).unwrap();
+    fs::write(device.join("uevent"), uevent).unwrap();
+    if let Some(vram) = vram {
+        fs::write(device.join("mem_info_vram_total"), vram).unwrap();
+    }
+    device
+}
+
+#[test]
+fn hybrid_amdgpu_reports_the_card_with_the_most_vram() {
+    // #3637: the Ryzen 9000 iGPU is card0 and the RX 9070 XT is card1.
+    let t = tempfile::tempdir().unwrap();
+    fake_card(
+        t.path(),
+        "card0",
+        "DRIVER=amdgpu\nPCI_ID=1002:13C0\nPCI_SLOT_NAME=0000:7c:00.0\n",
+        Some("536870912\n"),
+    );
+    let dgpu = fake_card(
+        t.path(),
+        "card1",
+        "DRIVER=amdgpu\nPCI_ID=1002:7550\nPCI_SLOT_NAME=0000:03:00.0\n",
+        Some("17179869184\n"),
+    );
+    // Consumer boards have no FRU name; older kernels still create the file empty.
+    fs::write(dgpu.join("product_name"), "\n").unwrap();
+    for other in ["card1-DP-1", "renderD128"] {
+        fs::create_dir_all(t.path().join("sys/class/drm").join(other)).unwrap();
+    }
+    let mut h = blank();
+    assert_eq!(describe(&mut h, t.path(), ""), 2);
+    assert_eq!(h.gpu.as_deref(), Some("card1 PCI 1002:7550"));
+    assert_eq!(h.driver.as_deref(), Some("card1 kernel amdgpu"));
+    assert_eq!((h.vendor_id, h.vram_bytes), (Some(0x1002), Some(16 << 30)));
+    let [igpu] = h.additional_adapters.as_slice() else {
+        panic!("expected the iGPU as the only additional adapter");
+    };
+    assert_eq!(igpu.gpu, "card0 PCI 1002:13C0");
+    assert_eq!(igpu.vram_bytes, 512 << 20);
+    assert_eq!(igpu.driver_version.as_deref(), Some("card0 kernel amdgpu"));
+}
+
+#[test]
+fn single_amdgpu_card_reports_its_vram_and_board_name() {
+    let t = tempfile::tempdir().unwrap();
+    let device = fake_card(
+        t.path(),
+        "card1",
+        "DRIVER=amdgpu\nPCI_ID=1002:7448\n",
+        Some("51539607552\n"),
+    );
+    fs::write(device.join("product_name"), "AMD Radeon PRO W7900\n").unwrap();
+    let mut h = blank();
+    assert_eq!(describe(&mut h, t.path(), ""), 1);
+    assert_eq!(h.gpu.as_deref(), Some("card1 AMD Radeon PRO W7900"));
+    assert_eq!((h.vendor_id, h.vram_bytes), (Some(0x1002), Some(48 << 30)));
+    assert!(h.additional_adapters.is_empty());
+}
+
+#[test]
+fn several_cards_without_a_clear_memory_lead_are_all_listed() {
+    // The NVIDIA driver publishes no mem_info_vram_total, so the iGPU must not win.
+    let t = tempfile::tempdir().unwrap();
+    fake_card(
+        t.path(),
+        "card0",
+        "DRIVER=amdgpu\nPCI_ID=1002:13C0\n",
+        Some("536870912\n"),
+    );
+    fake_card(t.path(), "card1", "DRIVER=nvidia\nPCI_ID=10DE:2C02\n", None);
+    // A card without a uevent is skipped.
+    fs::create_dir_all(t.path().join("sys/class/drm/card2/device")).unwrap();
+    let mut h = blank();
+    assert_eq!(describe(&mut h, t.path(), ""), 2);
+    assert_eq!(
+        h.gpu.as_deref(),
+        Some("card0 PCI 1002:13C0, card1 PCI 10DE:2C02")
+    );
+    assert_eq!(
+        h.driver.as_deref(),
+        Some("card0 kernel amdgpu, card1 kernel nvidia")
+    );
+    assert_eq!((h.vendor_id, h.vram_bytes), (None, None));
+    assert_eq!(h.arch, "unknown");
+    assert!(h.additional_adapters.is_empty());
+
+    // An unreadable or zero figure counts as missing, and equal figures tie.
+    for (igpu, dgpu) in [
+        ("n/a\n", "17179869184\n"),
+        ("0\n", "17179869184\n"),
+        ("8589934592\n", "8589934592\n"),
+    ] {
+        fake_card(
+            t.path(),
+            "card0",
+            "DRIVER=amdgpu\nPCI_ID=1002:13C0\n",
+            Some(igpu),
+        );
+        fake_card(
+            t.path(),
+            "card1",
+            "DRIVER=amdgpu\nPCI_ID=1002:7550\n",
+            Some(dgpu),
+        );
+        let mut h = blank();
+        assert_eq!(describe(&mut h, t.path(), ""), 2);
+        assert_eq!(
+            h.gpu.as_deref(),
+            Some("card0 PCI 1002:13C0, card1 PCI 1002:7550"),
+            "{igpu:?} {dgpu:?}"
+        );
+        assert_eq!(h.vram_bytes, None);
+    }
 }
