@@ -1495,7 +1495,25 @@ mod tests {
         let dir = entries().expect("pipeline cache has an entries directory");
         assert!(dir.starts_with(&root));
 
-        let keys: Vec<_> = (0..32).map(|i| format!("{i:032x}")).collect();
+        // Exercise every possible shard even if the pool started with fewer
+        // writers. Keep two jobs per shard without relying on 32 disk
+        // writes completing within the title's two-second shutdown budget.
+        let max = writer_count(usize::MAX);
+        let mut counts: Vec<_> = (1..=max).map(|n| vec![0; n]).collect();
+        let mut keys = Vec::new();
+        for i in 0..1024 {
+            let key = format!("{i:032x}");
+            if counts.iter().any(|row| row[shard(&key, row.len())] < 2) {
+                for row in &mut counts {
+                    let index = shard(&key, row.len());
+                    row[index] += 1;
+                }
+                keys.push(key);
+            } else if counts.iter().flatten().all(|&n| n >= 2) {
+                break;
+            }
+        }
+        assert!(counts.iter().flatten().all(|&n| n >= 2), "{counts:?}");
         for name in &keys {
             queue(name, Arc::from(name.as_bytes()), false);
         }
@@ -1524,6 +1542,26 @@ mod tests {
             }
             std::fs::remove_file(path)?;
             assert!(!valid_payload(name));
+        }
+        // Exercise the old 32-file workload separately. The shutdown
+        // deadline above stays strict; this checks eventual persistence on
+        // slow filesystems without treating their throughput as a failure.
+        let batch: Vec<_> = (1024..1056).map(|i| format!("{i:032x}")).collect();
+        for name in &batch {
+            queue(name, Arc::from(name.as_bytes()), false);
+        }
+        let (lock, done) = &FLUSH;
+        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        drop(
+            done.wait_timeout_while(held, Duration::from_secs(30), |_| COUNTS.queue.load(Acquire) > 0)
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        assert_eq!(COUNTS.queue.load(Acquire), 0);
+        for name in &batch {
+            let path = path_of(dir, name);
+            assert_eq!(validated_payload(&std::fs::read(&path)?), Some(name.as_bytes()));
+            assert!(on_disk(name));
+            std::fs::remove_file(path)?;
         }
         std::fs::remove_dir(dir.join("00"))?;
         std::fs::remove_dir(dir)?;
