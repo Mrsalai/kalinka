@@ -225,6 +225,16 @@ impl Runner {
                         } else {
                             let (message, startup_error, crash) =
                                 diagnose_exit(kind, &report, &root, &config.paths.data_dir, vendor);
+                            if kind == Kind::Shaders
+                                && let Some(line) = preparation_checkpoint(
+                                    report.exit.code(),
+                                    output.status.done,
+                                    output.status.total,
+                                    &report.diagnostics.fault,
+                                )
+                            {
+                                output.note(line);
+                            }
                             output.status.startup_error = startup_error;
                             output.status.crash = crash;
                             if let Some(hint) =

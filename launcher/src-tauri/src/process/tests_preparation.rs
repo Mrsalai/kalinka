@@ -167,6 +167,21 @@ fn preparation_detects_unsaved_shaders_even_with_successful_pipelines() {
 }
 
 #[test]
+fn preparation_failure_pairs_progress_with_the_same_child_fault() {
+    let fault = ["larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x1285ed1".to_owned()];
+    let exit = Some(0xc0000409u32 as i32);
+    let note = preparation_checkpoint(exit, Some(21912), Some(25985), &fault).unwrap();
+    assert!(note.contains("21912/25985, exit 0xC0000409, exception 0xC0000005"));
+    assert!(note.ends_with("nvwgf2umx.dll+0x1285ed1"));
+    let other = preparation_checkpoint(Some(1), Some(4), Some(4), &fault).unwrap();
+    assert!(!other.contains("nvwgf2umx"));
+    assert!(preparation_checkpoint(Some(0), Some(4), Some(4), &fault).is_none());
+    assert!(preparation_checkpoint(exit, None, Some(4), &fault).is_none());
+    assert!(preparation_checkpoint(exit, Some(5), Some(4), &fault).is_none());
+    assert!(preparation_checkpoint(exit, Some(0), Some(0), &fault).is_none());
+}
+
+#[test]
 fn shader_progress_accepts_both_cli_formats() {
     assert_eq!(progress("PROGRESS 4/12 compiling"), Some((4, 12)));
     assert_eq!(
