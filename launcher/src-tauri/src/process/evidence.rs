@@ -10,7 +10,11 @@ pub(super) enum StartupError {
 }
 
 pub(super) fn d3d12_startup_error(line: &str) -> Option<StartupError> {
-    if line == "Error: VODKA requires Direct3D 12 enhanced barriers (0x887A0004)." {
+    // The runtime may add a hint between the requirement and the code (#3470),
+    // so match the start and the code at the end rather than the whole line.
+    if line.starts_with("Error: VODKA requires Direct3D 12 enhanced barriers")
+        && line.strip_suffix('.').unwrap_or(line).ends_with("(0x887A0004)")
+    {
         return Some(StartupError::EnhancedBarriers);
     }
     // The HRESULT alone does not identify a missing capability.

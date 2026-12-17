@@ -4,6 +4,8 @@ const HOST: &str = "2026-12-12T10:41:33.655710Z ERROR larp_gpu::host: host devic
 const SDK: &str = "Error: The D3D12 SDK version configuration of the host exe is invalid.";
 const INIT: &str = "Error: VODKA could not initialize Direct3D 12 (0x80004005).";
 const BARRIERS: &str = "Error: VODKA requires Direct3D 12 enhanced barriers (0x887A0004).";
+// The runtime's longer message since #3470, with a driver hint before the code.
+const BARRIERS_HINT: &str = "Error: VODKA requires Direct3D 12 enhanced barriers, which this GPU driver does not expose. Update to the latest GPU driver; GPUs whose drivers lack them (e.g. AMD Polaris/RX 400/500) are not supported. (0x887A0004)";
 const PIECES: &str = "Error: no table of the pieces' functions for this build (pieces): streamed buffers cannot be bound";
 const THROW: &str =
     "larp: unhandled exception 0xe06d7363 at KERNELBASE.dll+0xc56ca (C++ .J = 0x887e0003 thrown)";
@@ -295,6 +297,7 @@ fn startup_recovery_matches_explicit_d3d12_play_and_preparation_failures() {
     for (text, expected) in [
         (INIT, StartupError::D3d12(0x8000_4005)),
         (BARRIERS, StartupError::EnhancedBarriers),
+        (BARRIERS_HINT, StartupError::EnhancedBarriers),
     ] {
         assert_eq!(recovery(Kind::Shaders, 1, &[text]), Some(expected));
         assert_eq!(recovery(Kind::Shaders, 1, &[HOST, text]), Some(expected));
@@ -321,6 +324,7 @@ fn startup_recovery_matches_explicit_d3d12_play_and_preparation_failures() {
         INIT.replace("80004005", "+0004005"),
         INIT.replace("80004005", "8000400G"),
         BARRIERS.replace("887A0004", "80004005"),
+        BARRIERS_HINT.replace("887A0004", "80004005"),
     ] {
         assert_eq!(recovery(Kind::Play, 1, &[&invalid]), None, "{invalid}");
     }
