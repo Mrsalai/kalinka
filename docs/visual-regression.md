@@ -24,6 +24,8 @@ $env:LARP_LOG = 'info'
 
 Use Python 3 with NumPy and Pillow. Keep original frames unchanged. Place copies of the selected PNGs in three separate directories with matching names such as `010.png` and `020.png`. Keep a manifest mapping each to the original frame, event, run and settings. Use a fresh output directory per comparison. Add `--sequence` only for an aligned contiguous burst in lexical order.
 
+Use single-frame 8-bit screenshots. The checker rejects 16-bit PNGs as `invalid_png` because decoding them as 8-bit RGB can hide differences in the low byte of each channel.
+
 ```powershell
 python -B scripts/visual_compare.py --reference $reference --control $repeat --candidate $candidate --out $report --require-metadata
 python -B -m unittest discover -s scripts/tests -p test_visual_compare.py

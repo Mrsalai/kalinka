@@ -5,9 +5,11 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
+import zlib
 
 import numpy as np
 from PIL import Image
@@ -44,6 +46,28 @@ class VisualCompareTests(unittest.TestCase):
         self.assertTrue(report["human_review_required"])
         self.assertEqual(report["sequence"], sequence)
         return report
+
+    def test_16_bit_samples_are_rejected_before_losing_the_low_byte(self):
+        def chunk(tag, data):
+            return (struct.pack(">I", len(data)) + tag + data
+                    + struct.pack(">I", zlib.crc32(tag + data)))
+
+        # Pillow can expose 16-bit RGB, gray+alpha and RGBA as 8-bit RGB(A).
+        # Dropping the low byte turns 0x80ff into the reference value of 128.
+        self.base = np.full((1, 1, 3), 128, dtype=np.uint8)
+        for color, channels in [(0, 1), (2, 3), (4, 2), (6, 4)]:
+            name = f"{color}.png"
+            self.write(name, self.base)
+            header = struct.pack(">IIBBBBB", 1, 1, 16, color, 0, 0, 0)
+            row = b"\x00" + b"\x80\xff" * channels
+            (self.root / "candidate" / name).write_bytes(
+                b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+                + chunk(b"IDAT", zlib.compress(row)) + chunk(b"IEND", b""))
+
+        report = self.report(code=2)
+        self.assertEqual(report["flags"], ["invalid_png"])
+        self.assertEqual([e["name"] for e in report["errors"]], ["0.png", "2.png", "4.png", "6.png"])
+        self.assertEqual(report["frames"], [])
 
     def test_identical_and_no_overwrite(self):
         self.write("010.png", self.base)
