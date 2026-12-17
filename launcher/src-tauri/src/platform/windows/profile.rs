@@ -1,6 +1,10 @@
-use super::command;
+use super::{super::NvProfileAttempt, command};
 use crate::process::Output;
 use std::{path::Path, process::Command};
+
+pub(crate) const NVPROFILE_UNAVAILABLE: &str =
+    "NVIDIA driver settings are unavailable. The shader profile was not applied.";
+
 pub(crate) fn ps_single_quote(text: &str) -> String {
     // PowerShell reads U+2018, U+2019, U+201A and U+201B as a single quote too.
     let mut quoted = String::with_capacity(text.len() + 2);
@@ -17,13 +21,13 @@ pub(crate) fn ps_single_quote(text: &str) -> String {
 
 /// A declined UAC prompt exits 1223 (ERROR_CANCELLED), not `exit $null` (0).
 #[cfg(windows)]
-pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
+pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> NvProfileAttempt {
     let script = format!(
         "try {{ $p = Start-Process -FilePath {} -ArgumentList 'nvprofile' -WorkingDirectory {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop }} catch {{ exit 1223 }}; if (-not $p) {{ exit 1223 }}; exit $p.ExitCode",
         ps_single_quote(&exe.to_string_lossy()),
         ps_single_quote(&root.to_string_lossy()),
     );
-    command("powershell.exe")
+    let status = command("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -32,8 +36,8 @@ pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
             "-Command",
             &script,
         ])
-        .status()
-        .is_ok_and(|s| s.success() || s.code() == Some(3))
+        .status();
+    NvProfileAttempt::from_exit_code(status.ok().and_then(|s| s.code()))
 }
 
 pub(crate) fn nvprofile_probe(gpu: Option<&str>, exe: &Path, root: &Path) -> Option<Command> {
@@ -59,10 +63,12 @@ pub(crate) fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
     if status.code() == Some(2) {
         output.message("Applying NVIDIA driver shader profile (UAC prompt)…");
         output.note("NVIDIA driver shader heap profile needs one-time administrator approval.");
-        if run_nvprofile_elevated(exe, root) {
-            output.note("NVIDIA driver shader heap profile applied.");
-        } else {
-            output.note("Skipped NVIDIA driver shader heap profile (elevation canceled or failed); continuing launch.");
+        match run_nvprofile_elevated(exe, root) {
+            NvProfileAttempt::Applied => output.note("NVIDIA driver shader heap profile applied."),
+            NvProfileAttempt::Unavailable => output.note(NVPROFILE_UNAVAILABLE),
+            NvProfileAttempt::Failed => {
+                output.note("Skipped NVIDIA driver shader heap profile (elevation canceled or failed); continuing launch.");
+            }
         }
     }
 }

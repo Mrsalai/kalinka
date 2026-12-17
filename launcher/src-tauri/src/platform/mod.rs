@@ -23,6 +23,34 @@ use tauri::{State, async_runtime};
 /// The Linux shell owns the guest lifecycle, paths and preparation output.
 pub(crate) const WRAPPED: bool = cfg!(target_os = "linux");
 pub(crate) const UPDATES: bool = cfg!(windows);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NvProfileAttempt {
+    Applied,
+    Unavailable,
+    Failed,
+}
+
+impl NvProfileAttempt {
+    /// The runtime's nvprofile command returns 3 without applying settings.
+    fn from_exit_code(code: Option<i32>) -> Self {
+        match code {
+            Some(0) => Self::Applied,
+            Some(3) => Self::Unavailable,
+            _ => Self::Failed,
+        }
+    }
+}
+
+#[test]
+fn profile_command_noop_is_distinct_from_an_applied_profile() {
+    assert_eq!(NvProfileAttempt::from_exit_code(Some(0)), NvProfileAttempt::Applied);
+    assert_eq!(NvProfileAttempt::from_exit_code(Some(3)), NvProfileAttempt::Unavailable);
+    for code in [None, Some(1), Some(2), Some(1223)] {
+        assert_eq!(NvProfileAttempt::from_exit_code(code), NvProfileAttempt::Failed);
+    }
+}
+
 pub(crate) fn authorize_update() -> Reply<()> {
     if UPDATES {
         Ok(())

@@ -302,7 +302,9 @@ impl Runner {
             && !self.active.lock().unwrap().cancelled
         {
             output.message("Applying NVIDIA shader profile (UAC prompt)…");
-            if run_nvprofile_elevated(&config.paths.larp_exe, root) {
+            if run_nvprofile_elevated(&config.paths.larp_exe, root)
+                != crate::platform::NvProfileAttempt::Failed
+            {
                 let recheck = planned(ctx, config, root, kind, false)?;
                 return self.execute(recheck, output, false);
             }

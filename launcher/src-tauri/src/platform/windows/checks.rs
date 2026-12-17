@@ -644,12 +644,13 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             if let Some(reason) = crate::cpu::incompatibility(exe) {
                 bail!(reason);
             }
-            if crate::process::run_nvprofile_elevated(exe, root) {
-                Ok("NVIDIA shader cache profile applied.".into())
-            } else {
-                bail!(
+            use crate::platform::NvProfileAttempt;
+            match crate::process::run_nvprofile_elevated(exe, root) {
+                NvProfileAttempt::Applied => Ok("NVIDIA shader cache profile applied.".into()),
+                NvProfileAttempt::Unavailable => bail!(super::NVPROFILE_UNAVAILABLE),
+                NvProfileAttempt::Failed => bail!(
                     "The NVIDIA profile was not applied (administrator approval canceled or failed)."
-                )
+                ),
             }
         }
         SetupFix::GpuPref(exe) => {
