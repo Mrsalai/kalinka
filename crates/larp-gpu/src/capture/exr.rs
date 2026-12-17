@@ -76,16 +76,21 @@ pub(crate) fn preview_tonemap_u8(rgb: [f32; 3]) -> [u8; 3] {
 }
 
 /// Bytes per pixel for formats supported by linear EXR / float readback.
+/// Includes `*_TYPELESS` variants because RAGE allocates aliased HDR targets
+/// as typeless resources with typed float/unorm views bound over them.
 pub(crate) fn float_pixel_size(format: DXGI_FORMAT) -> Result<usize> {
     match format {
-        DXGI_FORMAT_R8G8B8A8_UNORM
+        DXGI_FORMAT_R8G8B8A8_TYPELESS
+        | DXGI_FORMAT_R8G8B8A8_UNORM
         | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        | DXGI_FORMAT_B8G8R8A8_TYPELESS
         | DXGI_FORMAT_B8G8R8A8_UNORM
         | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        | DXGI_FORMAT_R10G10B10A2_TYPELESS
         | DXGI_FORMAT_R10G10B10A2_UNORM
         | DXGI_FORMAT_R11G11B10_FLOAT => Ok(4),
-        DXGI_FORMAT_R16G16B16A16_FLOAT => Ok(8),
-        DXGI_FORMAT_R32G32B32A32_FLOAT => Ok(16),
+        DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => Ok(8),
+        DXGI_FORMAT_R32G32B32A32_TYPELESS | DXGI_FORMAT_R32G32B32A32_FLOAT => Ok(16),
         _ => bail!("unsupported RAW capture format {}", format.0),
     }
 }
@@ -124,17 +129,17 @@ pub(crate) fn decode_linear_rgb(
     for row in rows[..need].chunks(pitch).take(h) {
         for p in row.chunks_exact(pixel_size).take(w) {
             let rgb = match format {
-                DXGI_FORMAT_R16G16B16A16_FLOAT => [0, 2, 4].map(|i| {
+                DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => [0, 2, 4].map(|i| {
                     sanitize(crate::primitive::half_to_f32(u16::from_le_bytes([p[i], p[i + 1]])) * scale)
                 }),
-                DXGI_FORMAT_R32G32B32A32_FLOAT => [0, 4, 8].map(|i| {
+                DXGI_FORMAT_R32G32B32A32_TYPELESS | DXGI_FORMAT_R32G32B32A32_FLOAT => [0, 4, 8].map(|i| {
                     sanitize(f32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]) * scale)
                 }),
                 DXGI_FORMAT_R11G11B10_FLOAT => {
                     let word = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
                     r11g11b10_to_f32(word).map(|c| sanitize(c * scale))
                 }
-                DXGI_FORMAT_R10G10B10A2_UNORM => {
+                DXGI_FORMAT_R10G10B10A2_TYPELESS | DXGI_FORMAT_R10G10B10A2_UNORM => {
                     let word = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
                     let c = [word & 1023, (word >> 10) & 1023, (word >> 20) & 1023];
                     if let Some(pq) = pq {
@@ -149,7 +154,9 @@ pub(crate) fn decode_linear_rgb(
                         c.map(|v| srgb_to_linear(v as f32 / 1023.0))
                     }
                 }
-                DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => [
+                DXGI_FORMAT_B8G8R8A8_TYPELESS
+                | DXGI_FORMAT_B8G8R8A8_UNORM
+                | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => [
                     srgb_to_linear(p[2] as f32 / 255.0),
                     srgb_to_linear(p[1] as f32 / 255.0),
                     srgb_to_linear(p[0] as f32 / 255.0),

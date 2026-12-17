@@ -109,6 +109,10 @@ pub(crate) fn maybe_capture_dlss_output(
     }
 }
 
+pub(crate) fn has_raw_scene() -> bool {
+    RAW_SLOT.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
 pub(crate) fn take_raw_scene() -> Option<RawSceneReadback> {
     let mut slot = RAW_SLOT.lock().unwrap_or_else(|e| e.into_inner());
     slot.take()
@@ -135,6 +139,8 @@ pub struct CapturedPhoto {
 pub(crate) struct PendingPhoto {
     pub(crate) sender: Sender<PhotoFrame>,
     pub(crate) scene_only: bool,
+    pub(crate) want_raw: bool,
+    pub(crate) skips: u8,
 }
 
 struct PhotoRequests {
@@ -157,8 +163,18 @@ impl PhotoRequests {
         ensure!(slot.is_none(), "a photo is already waiting for a frame");
         let id = self.next.fetch_add(1, Relaxed);
         let (send, receive) = mpsc::channel();
-        *slot = Some((id, PendingPhoto { sender: send, scene_only }));
+        *slot = Some((
+            id,
+            PendingPhoto {
+                sender: send,
+                scene_only,
+                want_raw,
+                skips: 0,
+            },
+        ));
         if want_raw {
+            // Clear any stale raw buffer and arm the next DLSS dispatch.
+            let _ = take_raw_scene();
             RAW_REQUESTED.store(true, Relaxed);
         }
         self.pending.store(true, Relaxed);
@@ -190,7 +206,18 @@ impl PhotoRequests {
         if !self.pending.load(Relaxed) {
             return None;
         }
-        self.clear_if(|_| true)
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, pending)) = slot.as_mut() {
+            // If the request wants the pre-tonemap linear HDR buffer from DLSS
+            // and arrived mid-frame after this frame's DLSS dispatch already ran,
+            // wait up to 2 presents so the next DLSS dispatch populates RAW_SLOT.
+            if pending.want_raw && crate::dlss::on() && !has_raw_scene() && pending.skips < 2 {
+                pending.skips += 1;
+                return None;
+            }
+        }
+        self.pending.store(false, Relaxed);
+        slot.take().map(|(_, pending)| pending)
     }
 
     fn clear_if(&self, matches: impl FnOnce(u64) -> bool) -> Option<PendingPhoto> {
@@ -333,7 +360,14 @@ impl PhotoFrame {
             }
         };
 
-        let raw_decoded = self.decode_raw_scene_linear().and_then(|r| r.ok());
+        let raw_decoded = match self.decode_raw_scene_linear() {
+            Some(Ok(v)) => Some(v),
+            Some(Err(err)) => {
+                tracing::warn!(%err, "photo RAW: failed to decode pre-tonemap DLSS buffer; falling back to backbuffer");
+                None
+            }
+            None => None,
+        };
         let pre_tonemap_hdr = raw_decoded.is_some();
 
         let (exr, raw_scaled) = if want_raw {
