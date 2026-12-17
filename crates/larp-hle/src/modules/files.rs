@@ -160,8 +160,14 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     }
     let mut out = prefix.to_vec();
     out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
-    if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
+    // `X:` and `X:name` are relative to the root. A drive root keeps its own
+    // separator, so one is not added after it, and the tail's is dropped: the
+    // `\\?\` form does no clean-up and would refuse `D:\\name`.
+    let is_separator = |c: &u16| SEPARATORS.contains(c);
+    let ends_in_separator = root.last().is_some_and(is_separator);
+    let starts_with_separator = tail.first().is_some_and(is_separator);
+    let tail = if ends_in_separator && starts_with_separator { &tail[1..] } else { tail };
+    if !ends_in_separator && !starts_with_separator {
         out.push(b'\\'.into());
     }
     let verbatim = !prefix.is_empty();
@@ -815,5 +821,39 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wide_text(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    fn host_path(path: &str) -> Option<String> {
+        translate(&wide_text(path)).map(|p| String::from_utf16(&p[..p.len() - 1]).unwrap())
+    }
+
+    #[test]
+    fn a_drive_root_mount_does_not_double_the_separator() {
+        // A folder that is a drive root keeps its trailing separator.
+        mount_at('Q', Path::new("D:\\"));
+        mount_at('R', Path::new("D:\\game"));
+        for (title, host) in [
+            // The verbatim form does no clean-up: `D:\\name` is an invalid path there.
+            ("\\\\?\\Q:\\dir/name", "\\\\?\\D:\\dir\\name"),
+            ("\\\\?\\Q:name", "\\\\?\\D:\\name"),
+            ("\\\\?\\Q:", "\\\\?\\D:\\"),
+            ("\\\\?\\R:\\name", "\\\\?\\D:\\game\\name"),
+            ("\\\\?\\R:name", "\\\\?\\D:\\game\\name"),
+            // Other forms still reach the host as they did.
+            ("R:\\name", "D:\\game\\name"),
+            ("R:name", "D:\\game\\name"),
+            ("R:", "D:\\game\\"),
+        ] {
+            assert_eq!(host_path(title).as_deref(), Some(host), "{title}");
+        }
     }
 }
