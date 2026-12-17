@@ -626,6 +626,11 @@ struct Bindings {
     /// LT/RT holds and their top-row decrease/increase keys. Zero means unavailable.
     light_triggers: [u8; 2],
     trigger_trim: [[u8; 2]; 2],
+    /// Held on foot to push the left stick only part way, so the character
+    /// strolls instead of walking briskly (`Walk`; default none). Zero means unbound.
+    walk: u8,
+    /// How far the left stick goes while `walk` is held (`WalkScale`, 0.1..=1.0, default 0.3).
+    walk_scale: f32,
 }
 
 /// Resolve collisions once per bindings revision. Keep the original lists for
@@ -1010,6 +1015,8 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         right_stick_mouse: 0x12,
         light_triggers: [0; 2],
         trigger_trim: [[0; 2]; 2],
+        walk: 0,
+        walk_scale: 0.3,
     };
     let mut focus_explicit = false;
     let mut horn_explicit = false;
@@ -1078,6 +1085,19 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
             b.native_actions.wheel_weapon_switch = flag(input).ok_or_else(err)?;
             continue;
         }
+        if out.eq_ignore_ascii_case("WalkScale") || out.eq_ignore_ascii_case("walk_scale") {
+            b.walk_scale = input
+                .trim()
+                .trim_end_matches('%')
+                .parse::<f32>()
+                .ok()
+                .filter(|s| s.is_finite() && *s > 0.0)
+                // Accept 40 as well as 0.4.
+                .map(|s| if s > 1.0 { s / 100.0 } else { s })
+                .ok_or_else(err)?
+                .clamp(0.1, 1.0);
+            continue;
+        }
         let mut single = || {
             has_actions = true;
             let value = primary_key(input).ok_or_else(err)?;
@@ -1086,6 +1106,10 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
             }
             Ok::<u8, String>(value)
         };
+        if out.eq_ignore_ascii_case("Walk") {
+            b.walk = single()?;
+            continue;
+        }
         if out.eq_ignore_ascii_case("Headlights") {
             b.native_actions.headlights = single()?;
             continue;
@@ -2646,7 +2670,10 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     if gameplay && !mode.paired() {
         gameplay_controls.blocked_triggers = m.triggers.held_over;
     }
-    let pad = eval_pad(
+    // Slow walk: while `Walk` is held on foot, push the left stick only part
+    // way (`WalkScale`). Vehicles, aircraft and menus are left alone.
+    let walking = foot_gameplay && b.walk != 0 && held(b.walk);
+    let mut pad = eval_pad(
         b,
         held,
         keys,
@@ -2659,6 +2686,10 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         m.stick,
         gameplay_controls,
     );
+    if walking {
+        pad.left_x *= b.walk_scale;
+        pad.left_y *= b.walk_scale;
+    }
     Some(m.triggers.finish(pad, on_foot && !unlocked))
 }
 
@@ -3567,6 +3598,18 @@ mod tests {
         assert_eq!(press(b"UO"), [0.0; 2]);
         let custom = parse("LT = Mouse2\nRT = Mouse1\nRightStickMouse = P").unwrap();
         assert_eq!(trigger_sample(&mut mouse, &custom, Instant::now(), false, b"PUO"), [0.5; 2]);
+    }
+
+    #[test]
+    fn walk_key_and_scale_parse() {
+        let b = parse("Walk = LAlt\nWalkScale = 0.5").unwrap();
+        assert_eq!(b.walk, 0xA4);
+        assert_eq!(b.walk_scale, 0.5);
+        assert_eq!(parse("Walk = LAlt\nWalkScale = 40").unwrap().walk_scale, 0.4);
+        assert_eq!(parse("Walk = LAlt\nWalkScale = 40%").unwrap().walk_scale, 0.4);
+        assert_eq!(parse("Walk = LAlt\nWalkScale = 5000").unwrap().walk_scale, 1.0);
+        let stock = stock_bindings();
+        assert_eq!((stock.walk, stock.walk_scale), (0, 0.3));
     }
 
     #[test]
