@@ -485,16 +485,26 @@ fn release_held_flagged(all: bool, by: Releaser) {
     }
 }
 
+// Own the addresses so WAITING can be unlocked before taking any queue
+// lock. Reuse spill storage if a pass has to revisit many queues.
+type WaitingSnapshot = smallvec::SmallVec<[usize; 4]>;
+
+fn snapshot_waiting(queues: &mut WaitingSnapshot, waiting: &[usize]) {
+    queues.clear();
+    queues.extend_from_slice(waiting);
+}
+
 /// One pass over the waiting queues, [`RELEASING`] held by the caller.
 fn drain_held(all: bool) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
+    let mut queues = WaitingSnapshot::new();
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        snapshot_waiting(&mut queues, &lock(&WAITING));
         let mut moved = false;
-        for q in queues {
+        for &q in &queues {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
@@ -1381,5 +1391,23 @@ mod tests {
         assert_eq!(release_com(q), 0);
         assert_eq!(refs(gate), 1, "releasing the queue drops held fence references");
         assert_eq!(release_com(gate), 0);
+    }
+
+    #[test]
+    fn waiting_snapshot_replaces_stale_queues_and_reuses_overflow() {
+        let mut queues = WaitingSnapshot::new();
+        let mut waiting = vec![3, 1, 4, 2];
+        snapshot_waiting(&mut queues, &waiting);
+        waiting.clear();
+        assert_eq!(&queues[..], &[3, 1, 4, 2]);
+        assert!(!queues.spilled());
+        snapshot_waiting(&mut queues, &[9, 8, 7, 6, 5]);
+        assert_eq!(&queues[..], &[9, 8, 7, 6, 5]);
+        let capacity = queues.capacity();
+        snapshot_waiting(&mut queues, &[7]);
+        assert_eq!(&queues[..], &[7]);
+        snapshot_waiting(&mut queues, &[]);
+        assert!(queues.is_empty());
+        assert_eq!(queues.capacity(), capacity);
     }
 }
