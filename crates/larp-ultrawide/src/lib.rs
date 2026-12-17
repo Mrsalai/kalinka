@@ -62,6 +62,13 @@ pub fn start(dir: PathBuf, game_dir: Option<PathBuf>) -> Started {
 /// block, the render-target heaps and the page pool are left to VODKA
 /// ([`options::Options::hosted`]).
 pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u32)>) -> Started {
+    start_on_display(dir, game_dir, custom, None)
+}
+
+/// Use the selected screen for automatic sizing only.
+pub fn start_on_display(
+    dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u32)>, screen: Option<(u32, u32)>,
+) -> Started {
     let _ = std::fs::create_dir_all(&dir);
     let _ = sys::DIR.set(dir.clone());
     if let Some(game) = game_dir
@@ -70,7 +77,7 @@ pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, custom: Option<(u32, u3
         set_env("VICTORY_GAME_DIR", &game.to_string_lossy());
     }
     patches::restore_exe();
-    let o = resolve_options(custom, options::options);
+    let o = resolve_options(custom, || options::options(screen));
     let ui = patches::ui_size(&o);
     if o.disable_upscaling != options::DisableUpscaling::Off {
         set_env("VICTORY_RENDER_SCALE", "1");

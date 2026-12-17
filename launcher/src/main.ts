@@ -1,7 +1,9 @@
 import { editRunner, resolvePendingImport, runRunnerAction } from './runner-actions'
 import type { DiagnosticLogLine, DiagnosticStatus } from './api/diagnostics'
-import { listenForProcessStatus } from './api/launcherShell'
-import { fovSetting, hdrSliderFields, percentageKeys, titleSwitchOff } from './controls'
+import { listenForProcessStatus, monitorLabels } from './api/launcherShell'
+import { availableMonitors } from '@tauri-apps/api/window'
+import { displayChoices } from './display-options'
+import { launchFields, fovSetting, hdrSliderFields, percentageKeys, titleSwitchOff } from './controls'
 import { setNotice } from './feedback'
 import { setLanguage, t } from './i18n'
 import { type ModChange } from './mods'
@@ -512,6 +514,16 @@ async function main(): Promise<void> {
   state.config.rememberWindowState ??= true
   state.firstRunPending = state.boot.firstRun
   await setLanguage(state.config.language, state.boot.systemLanguage).catch(() => setLanguage('en', null))
+  const displayField = launchFields.find(field => field.key === 'targetDisplay')
+  if (displayField) {
+    const [monitors, labels] = await Promise.all([
+      availableMonitors().catch(() => []),
+      monitorLabels().catch(() => ({})),
+    ])
+    displayField.choices = displayChoices(
+      monitors, state.config.launch.targetDisplay, t('Disconnected · using default'), labels, t('Internal display'),
+    )
+  }
   if (state.boot.platform?.importPath) {
     applyThemeToDocument(state.config.theme)
     await resolvePendingImport(app)

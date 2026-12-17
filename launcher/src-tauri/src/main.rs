@@ -5,6 +5,7 @@ mod budget;
 mod config;
 mod cpu;
 mod diagnostics;
+mod display_names;
 mod first_run;
 mod hardware;
 mod instance;
@@ -79,6 +80,11 @@ struct Bootstrap {
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
     startup_status: Option<serde_json::Value>,
+}
+
+#[tauri::command]
+fn monitor_labels() -> std::collections::BTreeMap<String, Option<String>> {
+    display_names::active()
 }
 
 #[tauri::command]
@@ -725,6 +731,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            monitor_labels,
             platform::check_setup,
             platform::install_compiler_ipc,
             platform::import_launcher_settings,

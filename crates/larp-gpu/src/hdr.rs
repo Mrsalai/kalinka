@@ -142,7 +142,7 @@ pub(crate) fn pq_word([r, g, b]: [u8; 3], white: f32) -> u32 {
     cr | cg << 10 | cb << 20 | 3 << 30
 }
 
-/// The display to go by: the first output (of any card) in HDR, else the first.
+/// Honor the selected output even when another display supports HDR and this one does not.
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     let mut all = Vec::new();
     // SAFETY: DXGI calls on interfaces we own.
@@ -155,6 +155,18 @@ fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
                 all.extend(output.cast::<IDXGIOutput6>().ok().and_then(|o6| o6.GetDesc1().ok()));
             }
         }
+    }
+    if let Some(name) = crate::host::startup_display_name() {
+        let selected = all.iter().find(|d| {
+            let end = d.DeviceName.iter().position(|&c| c == 0).unwrap_or(d.DeviceName.len());
+            String::from_utf16_lossy(&d.DeviceName[..end]).eq_ignore_ascii_case(name)
+        });
+        if let Some(desc) = selected {
+            tracing::info!(name, "HDR: selected startup display");
+            return Some(*desc);
+        }
+        tracing::warn!(name, "HDR: selected output missing from DXGI; using SDR");
+        return None;
     }
     let picked = pick_output(&all, |d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)?;
     Some(all[picked])

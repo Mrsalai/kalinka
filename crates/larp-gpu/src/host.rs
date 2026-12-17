@@ -18124,6 +18124,15 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        let early = EARLY_TITLE_WINDOW.load(Ordering::Acquire);
+        if early != 0 && early != WINDOW_CREATING {
+            if early == hwnd.0 as usize {
+                tracing::info!(hwnd = ?hwnd.0, "startup display: presenter matches title window");
+            } else {
+                tracing::warn!(early, presenter = ?hwnd.0,
+                    "startup display: first title window is not the presentation window");
+            }
+        }
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -18165,7 +18174,10 @@ impl Host {
                     let m = monitor.rcMonitor;
                     let mw = u32::try_from(m.right - m.left).unwrap_or(0);
                     let mh = u32::try_from(m.bottom - m.top).unwrap_or(0);
-                    mw > 0 && mh > 0 && (width > mw || height > mh)
+                    let oversized = mw > 0 && mh > 0 && (width > mw || height > mh);
+                    tracing::info!(swap_width = width, swap_height = height, monitor_width = mw,
+                        monitor_height = mh, oversized, "presentation: initial monitor dimensions");
+                    oversized
                 } else {
                     false
                 }
@@ -20107,6 +20119,200 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
     }
 }
 
+/// Resolve the launcher's physical desktop rectangle once, before title startup.
+/// Wine can assign different device names than the native Linux launcher.
+struct StartupOutput {
+    name: String,
+    size: (u32, u32),
+}
+
+fn startup_output() -> Option<&'static StartupOutput> {
+    static OUTPUT: OnceLock<Option<StartupOutput>> = OnceLock::new();
+    OUTPUT.get_or_init(|| {
+        let value = std::env::var("LARP_STARTUP_MONITOR").ok()?;
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        let _dpi = PerMonitorDpiAwareness::enter();
+        let mut outputs: Vec<StartupOutput> = Vec::new();
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+        };
+        struct Query<'a> {
+            key: &'a str,
+            matches: &'a mut Vec<StartupOutput>,
+        }
+        unsafe extern "system" fn visit(
+            monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM,
+        ) -> windows::core::BOOL {
+            // SAFETY: the synchronous enumeration owns the live Query.
+            let q = unsafe { &mut *(data.0 as *mut Query<'_>) };
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            // SAFETY: monitor came from this enumeration and info is writable.
+            if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+                let r = info.monitorInfo.rcMonitor;
+                let w = r.right - r.left;
+                let h = r.bottom - r.top;
+                let end = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+                let name = String::from_utf16_lossy(&info.szDevice[..end]);
+                let key = format!("rect:{},{},{w},{h}", r.left, r.top);
+                if w > 0 && h > 0 && (q.key == key || name.eq_ignore_ascii_case(q.key)) {
+                    q.matches.push(StartupOutput { name, size: (w as u32, h as u32) });
+                }
+            }
+            true.into()
+        }
+        let mut query = Query { key: value, matches: &mut outputs };
+        // SAFETY: EnumDisplayMonitors does not retain the callback context.
+        let ok = unsafe {
+            EnumDisplayMonitors(None, None, Some(visit), LPARAM(&raw mut query as isize))
+        };
+        if !ok.as_bool() || outputs.len() != 1 {
+            tracing::warn!(value, "startup monitor unavailable or ambiguous; using defaults");
+            return None;
+        }
+        let output = outputs.pop()?;
+        tracing::info!(value, device = %output.name, size = ?output.size, "startup display resolved");
+        Some(output)
+    }).as_ref()
+}
+
+pub(crate) fn startup_display_name() -> Option<&'static str> {
+    startup_output().map(|output| output.name.as_str())
+}
+
+/// Physical size for ultrawide auto_res. Explicit resolution settings retain precedence.
+pub fn startup_display_size() -> Option<(u32, u32)> {
+    startup_output().map(|output| output.size)
+}
+
+// A title can create auxiliary windows as well as its game window. Reserve
+// placement once across both CreateWindowEx hooks, including reentrant calls.
+// A failed creation releases the reservation. The renderer still chooses its
+// window in title_window(), as it did before adding monitor selection.
+static EARLY_TITLE_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const WINDOW_CREATING: usize = usize::MAX;
+
+/// A creation-time reservation for the first eligible title window.
+pub struct StartupWindowPlacement<'a> {
+    slot: &'a std::sync::atomic::AtomicUsize,
+    pub rect: (i32, i32, i32, i32),
+    committed: bool,
+}
+
+impl StartupWindowPlacement<'_> {
+    /// Keep the reservation only after Win32 created a window.
+    pub fn finish(mut self, hwnd: *mut std::ffi::c_void) {
+        if !hwnd.is_null() {
+            self.slot.store(hwnd as usize, Ordering::Release);
+            self.committed = true;
+            tracing::info!(?hwnd, "startup display: title window created");
+        }
+    }
+}
+
+impl Drop for StartupWindowPlacement<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.slot.store(0, Ordering::Release);
+        }
+    }
+}
+
+fn reserve_title_placement(
+    slot: &std::sync::atomic::AtomicUsize,
+    eligible: bool,
+    rect: impl FnOnce() -> Option<(i32, i32, i32, i32)>,
+) -> Option<StartupWindowPlacement<'_>> {
+    if !eligible || slot.load(Ordering::Acquire) != 0 {
+        return None;
+    }
+    let rect = rect()?;
+    slot.compare_exchange(0, WINDOW_CREATING, Ordering::AcqRel, Ordering::Acquire).ok()?;
+    Some(StartupWindowPlacement { slot, rect, committed: false })
+}
+
+/// Only root, unowned, activatable title windows can reserve startup placement.
+/// At CreateWindowEx the final presentation HWND is not yet known.
+pub fn claim_startup_window(
+    parent: *mut std::ffi::c_void, style: u32, ex_style: u32, width: i32, height: i32,
+) -> Option<StartupWindowPlacement<'static>> {
+    reserve_title_placement(
+        &EARLY_TITLE_WINDOW,
+        eligible_startup_window(parent as usize, style, ex_style)
+            && SHOWN_IN.load(Ordering::Acquire) == 0,
+        || {
+            let rect = startup_window_rect(width, height)?;
+            // A visible title window can already exist through another path.
+            // Do not redirect a later window in that case.
+            title_window().is_none().then_some(rect)
+        },
+    )
+}
+
+fn eligible_startup_window(parent: usize, style: u32, ex_style: u32) -> bool {
+    parent == 0 && style & WS_CHILD.0 == 0
+        && ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 == 0
+}
+
+/// Optional startup placement, in the creating thread's coordinate space.
+/// Use the GDI name (e.g. \\.\DISPLAY2), not the Windows desktop ordinal.
+/// Query and create the HWND in the same DPI context.
+fn startup_window_rect(width: i32, height: i32) -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    };
+    let requested = startup_display_name()?;
+    struct Search<'a> {
+        requested: &'a str,
+        work: Option<RECT>,
+    }
+    unsafe extern "system" fn visit(
+        monitor: HMONITOR, _dc: HDC, _rect: *mut RECT, data: LPARAM,
+    ) -> windows::core::BOOL {
+        // SAFETY: EnumDisplayMonitors is synchronous; the context is live.
+        let search = unsafe { &mut *(data.0 as *mut Search<'_>) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+            let end = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+            let name = String::from_utf16_lossy(&info.szDevice[..end]);
+            if name.eq_ignore_ascii_case(search.requested) {
+                search.work = Some(info.monitorInfo.rcWork);
+                return false.into();
+            }
+        }
+        true.into()
+    }
+    let mut search = Search { requested, work: None };
+    // SAFETY: callback only accesses this live stack context.
+    let _ = unsafe {
+        EnumDisplayMonitors(None, None, Some(visit), LPARAM(&raw mut search as isize))
+    };
+    let Some(area) = search.work else {
+        tracing::warn!(requested, "startup monitor not found; using default placement");
+        return None;
+    };
+    let aw = area.right - area.left;
+    let ah = area.bottom - area.top;
+    if aw <= 0 || ah <= 0 {
+        tracing::warn!(requested, "startup monitor has invalid work area; using default placement");
+        return None;
+    }
+    // Resolve CW_USEDEFAULT to a reasonable window before choosing its monitor.
+    let w = if width > 0 { width } else { aw * 3 / 4 };
+    let h = if height > 0 { height } else { ah * 3 / 4 };
+    let scale = 1.0_f64.min(f64::from(aw) / f64::from(w)).min(f64::from(ah) / f64::from(h));
+    let w = ((f64::from(w) * scale) as i32).max(1);
+    let h = ((f64::from(h) * scale) as i32).max(1);
+    let x = area.left + (aw - w) / 2;
+    let y = area.top + (ah - h) / 2;
+    tracing::info!(requested, x, y, width = w, height = h, "startup monitor: initial window placement");
+    Some((x, y, w, h))
+}
+
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = w!("larp");
     // SAFETY: registers our class once and creates a window of it.
@@ -20128,15 +20334,18 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let (x, y, w, h) = startup_window_rect(w, h)
+            .unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT, w, h));
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("larp"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
+            x,
+            y,
+            w,
+            h,
             None,
             None,
             Some(instance.into()),
@@ -21348,6 +21557,39 @@ mod borderless_tests {
         ASKED_BORDERLESS, ASKED_WINDOWED, Borderless, PerMonitorDpiAwareness, fit_aspect,
         startup_borderless,
     };
+
+    #[test]
+    fn startup_placement_is_reserved_once_and_failed_creation_can_retry() {
+        use super::{reserve_title_placement, WINDOW_CREATING};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let slot = AtomicUsize::new(0);
+        let rect = || Some((-3840, 0, 1920, 1080));
+        assert!(reserve_title_placement(&slot, false, rect).is_none());
+        assert!(reserve_title_placement(&slot, true, || None).is_none());
+        assert_eq!(slot.load(Ordering::Acquire), 0);
+
+        let first = reserve_title_placement(&slot, true, rect).unwrap();
+        assert_eq!(first.rect, rect().unwrap());
+        assert_eq!(slot.load(Ordering::Acquire), WINDOW_CREATING);
+        assert!(reserve_title_placement(&slot, true, rect).is_none());
+        first.finish(std::ptr::null_mut());
+        assert_eq!(slot.load(Ordering::Acquire), 0);
+
+        let second = reserve_title_placement(&slot, true, rect).unwrap();
+        second.finish(2usize as *mut std::ffi::c_void);
+        assert_eq!(slot.load(Ordering::Acquire), 2);
+        assert!(reserve_title_placement(&slot, true, rect).is_none());
+    }
+
+    #[test]
+    fn startup_placement_excludes_child_owned_tool_and_noactivate_windows() {
+        use super::{eligible_startup_window, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE};
+        assert!(eligible_startup_window(0, 0, 0));
+        assert!(!eligible_startup_window(1, 0, 0));
+        assert!(!eligible_startup_window(0, WS_CHILD.0, 0));
+        assert!(!eligible_startup_window(0, 0, WS_EX_TOOLWINDOW.0));
+        assert!(!eligible_startup_window(0, 0, WS_EX_NOACTIVATE.0));
+    }
 
     #[cfg(windows)]
     #[test]

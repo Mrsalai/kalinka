@@ -1,4 +1,8 @@
 export default {
+  "Internal display": "الشاشة الداخلية",
+  "Target display": "شاشة العرض المستهدفة",
+  "Choose where the game opens on the next launch.": "اختر الشاشة التي ستفتح عليها اللعبة عند التشغيل التالي.",
+  "Disconnected · using default": "غير متصلة · سيُستخدم الإعداد الافتراضي",
   "Settings profile": "ملف إعدادات شخصي",
   "Manage profiles": "إدارة الملفات الشخصية",
   "Choose the settings to use next time you play.": "اختر الإعدادات التي ستستخدمها في المرة القادمة التي تلعب فيها.",

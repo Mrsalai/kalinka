@@ -1,4 +1,8 @@
 export default {
+  "Internal display": "Dahili ekran",
+  "Target display": "Hedef ekran",
+  "Choose where the game opens on the next launch.": "Oyunun bir sonraki başlatmada açılacağı ekranı seçin.",
+  "Disconnected · using default": "Bağlantı kesildi · varsayılan kullanılacak",
   "Settings profile": "Ayar profili",
   "Manage profiles": "Profilleri yönet",
   "Choose the settings to use next time you play.": "Bir sonraki oyun oturumunda kullanılacak ayarları seç.",

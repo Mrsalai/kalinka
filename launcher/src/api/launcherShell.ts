@@ -2,6 +2,10 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import type { DiagnosticStatus } from './diagnostics'
 
+export function monitorLabels() {
+  return invoke<Record<string, string | null>>('monitor_labels')
+}
+
 // Subscribe before bootstrap can consume the hidden owner's snapshot. Keep
 // live events in order until the shell is ready, then switch to direct delivery.
 export async function listenForProcessStatus(onStatus: (status: DiagnosticStatus) => void) {

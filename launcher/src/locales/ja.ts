@@ -1,6 +1,10 @@
 // Full Japanese (ja) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Internal display": "内蔵ディスプレイ",
+  "Target display": "出力先ディスプレイ",
+  "Choose where the game opens on the next launch.": "次回起動時にゲームを表示する画面を選択します。",
+  "Disconnected · using default": "未接続 · デフォルトを使用中",
   "Settings profile": "設定プロファイル",
   "Manage profiles": "プロファイルを管理",
   "Choose the settings to use next time you play.": "次回のプレイで使用する設定を選択します。",

@@ -165,6 +165,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RAIN_FIX",
     "LARP_VSYNC",
     "LARP_NO_TEARING",
+    "LARP_STARTUP_MONITOR",
     "LARP_PERF_OVERLAY",
     "LARP_PANEL_SCALE",
     "LARP_HDR_PAPER_WHITE",
@@ -965,6 +966,23 @@ mod tests {
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
         assert_eq!(names, [&b"LARP_PRELOADX"[..], b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+    }
+
+    #[test]
+    fn startup_monitor_reuses_the_shader_prep_manifest() {
+        let prep = parts();
+        let bytes = encode(&prep.identity(), vec![(name(1), name(2))]);
+        for (key, value) in [
+            ("LARP_STARTUP_MONITOR", "rect:0,0,2560,1600"),
+            ("LARP_STARTUP_MONITOR", "rect:-3840,0,3840,2160"),
+            ("larp_startup_monitor", "rect:2560,0,3840,2160"),
+        ] {
+            let mut play = prep.clone();
+            play.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            assert_eq!(play.identity(), prep.identity());
+            assert!(decode(&bytes, &play.identity()).is_some());
+        }
+        assert!(affects_blobs(OsStr::new("LARP_STARTUP_MONITOR_EXTRA")));
     }
 
     #[test]

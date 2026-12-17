@@ -1,5 +1,9 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Internal display": "内置显示器",
+  "Target display": "目标显示器",
+  "Choose where the game opens on the next launch.": "选择下次启动游戏时使用的显示器。",
+  "Disconnected · using default": "已断开连接 · 使用默认显示器",
   "Settings profile": "设置方案",
   "Manage profiles": "管理方案",
   "Choose the settings to use next time you play.": "选择下次启动游戏时使用的设置。",

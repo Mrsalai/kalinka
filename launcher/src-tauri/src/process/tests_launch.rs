@@ -236,6 +236,21 @@ fn shader_preparation_forwards_the_profile_without_creating_it() {
 }
 
 #[test]
+fn target_display_only_applies_to_play() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut cfg = shader_config(root);
+    let key = "LARP_STARTUP_MONITOR";
+    let play = prepare_command(&cfg, root, Kind::Play).unwrap();
+    assert!(child_env(&play, key).is_none());
+    cfg.launch.target_display = "rect:-3840,0,3840,2160".into();
+    let play = prepare_command(&cfg, root, Kind::Play).unwrap();
+    assert_eq!(child_env(&play, key), Some(std::ffi::OsStr::new(&cfg.launch.target_display)));
+    let prep = prepare_command_for_adapter(&cfg, root, Kind::Shaders, None).unwrap();
+    assert!(child_env(&prep, key).is_none());
+}
+
+#[test]
 fn balanced_matches_play_manifest_inputs_without_play_side_effects() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

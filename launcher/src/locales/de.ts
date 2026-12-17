@@ -1,4 +1,8 @@
 export default {
+  "Internal display": "Internes Display",
+  "Target display": "Zielbildschirm",
+  "Choose where the game opens on the next launch.": "Wähle den Bildschirm für den nächsten Spielstart.",
+  "Disconnected · using default": "Nicht verbunden · Standard wird verwendet",
   "Settings profile": "Einstellungsprofil",
   "Manage profiles": "Profile verwalten",
   "Choose the settings to use next time you play.": "Wähle die Einstellungen für den nächsten Spielstart.",

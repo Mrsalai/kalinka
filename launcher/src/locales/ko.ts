@@ -1,6 +1,10 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Internal display": "내장 디스플레이",
+  "Target display": "대상 디스플레이",
+  "Choose where the game opens on the next launch.": "다음 실행 시 게임이 열릴 화면을 선택하세요.",
+  "Disconnected · using default": "연결 끊김 · 기본값 사용",
   "Settings profile": "설정 프로필",
   "Manage profiles": "프로필 관리",
   "Choose the settings to use next time you play.": "다음에 게임을 시작할 때 사용할 설정을 선택하세요.",

@@ -1,4 +1,8 @@
 export default {
+  "Internal display": "Ekran wbudowany",
+  "Target display": "Ekran docelowy",
+  "Choose where the game opens on the next launch.": "Wybierz ekran, na którym gra otworzy się przy następnym uruchomieniu.",
+  "Disconnected · using default": "Odłączony · użyto domyślnego",
   "Settings profile": "Profil ustawień",
   "Manage profiles": "Zarządzaj profilami",
   "Choose the settings to use next time you play.": "Wybierz ustawienia na następne uruchomienie gry.",

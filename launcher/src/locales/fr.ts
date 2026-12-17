@@ -1,6 +1,10 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Internal display": "Écran interne",
+  "Target display": "Écran cible",
+  "Choose where the game opens on the next launch.": "Choisissez l’écran sur lequel le jeu s’ouvrira au prochain lancement.",
+  "Disconnected · using default": "Déconnecté · écran par défaut utilisé",
   "Settings profile": "Profil de réglages",
   "Manage profiles": "Gérer les profils",
   "Choose the settings to use next time you play.": "Choisissez les réglages à utiliser au prochain lancement du jeu.",

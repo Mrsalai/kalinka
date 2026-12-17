@@ -1,5 +1,9 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Internal display": "Встроенный дисплей",
+  "Target display": "Целевой дисплей",
+  "Choose where the game opens on the next launch.": "Выберите экран для следующего запуска игры.",
+  "Disconnected · using default": "Отключён · используется экран по умолчанию",
   "Settings profile": "Профиль настроек",
   "Manage profiles": "Управление профилями",
   "Choose the settings to use next time you play.": "Выберите настройки для следующего запуска игры.",
