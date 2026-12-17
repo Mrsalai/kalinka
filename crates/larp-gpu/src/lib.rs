@@ -92,6 +92,7 @@ mod formatviews;
 mod halves;
 mod host;
 mod indirect;
+pub use indirect::set_full_reflection_grid;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;

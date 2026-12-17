@@ -298,6 +298,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::NeuralRendering
         | Target::NeuralRenderingScale
         | Target::RainFix
+        | Target::ReflectionResolution
         | Target::StickSensitivity(_)
         | Target::StickCurve(_)
         | Target::PerfAlerts => None,
@@ -376,7 +377,7 @@ fn ours(target: Target, value: Option<f64>) {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
         }
-        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
+        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale | Target::ReflectionResolution => {}
     }
 }
 
@@ -419,7 +420,8 @@ fn ours_status(def: &Setting) -> String {
                 "Stick response inactive on this build. Your choices are saved.".into()
             }
         }
-        Target::FirstPerson
+        Target::ReflectionResolution
+        | Target::FirstPerson
         | Target::FirstPersonFov
         | Target::ScreenEffect(_)
         | Target::DrawScale
@@ -660,6 +662,15 @@ pub fn output_size() -> Option<(u32, u32)> {
     o.env.as_ref().map(|(_, v)| size_of(*v))
 }
 
+/// The launch choice. A change in F10 is saved for the next run.
+pub fn full_reflections() -> bool {
+    state()
+        .as_ref()
+        .and_then(|s| s.opts.iter().find(|o| o.def.target == Target::ReflectionResolution))
+        .and_then(Opt::written)
+        == Some(1.0)
+}
+
 /// Whether this run keeps one of the title's screen effects (the variable's value, else the
 /// file's at the start; kept at default and before the settings are loaded): for
 /// `apps/larp`'s patch before the title runs.
@@ -831,6 +842,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::ReflectionResolution
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -877,6 +889,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::ReflectionResolution
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1736,6 +1749,21 @@ mod tests {
         let def = SETTINGS.iter().find(|d| d.key == "frame_rate").unwrap();
         let highest = def.choices.iter().map(|c| c.value).fold(f64::MIN, f64::max);
         assert_eq!(highest, f64::from(larp_gpu::overlay::advisor::HIGHEST_CAP));
+    }
+
+    #[test]
+    fn full_reflections_are_opt_in_and_require_a_restart() {
+        let def = SETTINGS.iter().find(|d| d.key == "reflection_resolution").unwrap();
+        assert_eq!(env(def), None);
+        assert!(matches!(def.when, When::Start(_)));
+        assert!(!def.target.in_block());
+        assert_eq!(def.target.layer_default(), Some("auto"));
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(parse(def, "Auto"), Some(None));
+        assert_eq!(parse(def, "Full"), Some(Some(0)));
+        assert_eq!(def.choices[0].value, 1.0);
+        assert_eq!(parse(def, "extra"), None);
+        assert!(file::default_text().contains("reflection_resolution = default\n"));
     }
 
     #[test]

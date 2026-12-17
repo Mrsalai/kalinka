@@ -571,8 +571,8 @@ const SPLIT_BYTES: u64 = SPLIT as u64 * PART_BYTES;
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
-/// (`larp_shader::emit::USER_GROUP_BASE`), from [`OVER`] or a large
-/// redirected full-resolution water resolve, into a
+/// (`larp_shader::emit::USER_GROUP_BASE`), from [`OVER`], an active full-size
+/// reflection grid or a large redirected water resolve, into a
 /// device-local scratch buffer ([`record_clamp_at`]). Each of the [`SPLIT`]
 /// consecutive records covers up to [`PART`] groups in x, with unused
 /// records set to zero groups. Returns the buffer and its starting offset.
@@ -685,6 +685,25 @@ const OVER: &[&str] = &[
     "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
 ];
+
+// From DILH's direct reflection dispatch list. Full can quadruple the
+// number of pixels even below Ultra. Keep the separate probe grid alone.
+const FULL_REFLECTIONS: &[&str] = &[
+    "03e3e26783a5799b", // CS_RayBudgeting_Cull_RayBinning
+    "63381c3250b287fa", // SpatialFilter_Std
+    "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+    "7168dd781ca7efb9", // CS_RayPrePass_Opaque_SSR
+    "d2b169b82f67ec5b", // CS_RayPrePass_Alpha
+    "dd411d22d78b3625", // CS_GenerateRayBins
+    "ff6fdf23ce0b9048", // SpatialFilter
+];
+
+static DIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Use the existing dispatch splitter for full-size reflection work.
+pub fn set_full_reflection_grid(active: bool) {
+    DIRECT.store(active, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
 /// order.
@@ -827,9 +846,13 @@ pub(crate) fn bound_guarded(
 }
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
+/// made it, or split into smaller dispatches.
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search(&hash).is_ok() {
+    bounded_at(hash, DIRECT.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn bounded_at(hash: &str, direct: bool) -> Option<Bound> {
+    if OVER.binary_search(&hash).is_ok() || (direct && FULL_REFLECTIONS.binary_search(&hash).is_ok()) {
         return None;
     }
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
@@ -1097,6 +1120,27 @@ mod guarded_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_full_reflection_dispatches_change() {
+        assert!(FULL_REFLECTIONS.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(bounded("63381c3250b287fa"), Some(Bound::Screen));
+        for &hash in FULL_REFLECTIONS {
+            assert!(bounded_at(hash, false).is_some(), "{hash} already split");
+            assert_eq!(bounded_at(hash, true), None);
+        }
+        for &hash in OVER {
+            assert_eq!(bounded_at(hash, true), None);
+        }
+        for &(hash, _) in BOUNDED {
+            if !FULL_REFLECTIONS.contains(&hash) {
+                assert_eq!(bounded_at(hash, true), bounded_at(hash, false));
+            }
+        }
+        // Full changes the reflection grid only. Leave screen probes alone.
+        let probe = "f22a76fcb967ee59";
+        assert_eq!(bounded_at(probe, true), bounded_at(probe, false));
+    }
 
     #[test]
     fn both_final_gathers_split_through_native_5k2k() {
@@ -1375,6 +1419,20 @@ mod tests {
         clamp.release();
         copy.release();
         records
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 to run the clamp and read back its records"]
+    fn full_reflection_records_keep_the_tail_above_the_dispatch_limit() {
+        let spatial_filter = "63381c3250b287fa";
+        assert_eq!(bounded_at(spatial_filter, true), None);
+        for x in [PART, PART + 1, 129_600, PART * 2 + 1] {
+            let records = split_on_card_for(spatial_filter, [x, 1, 1]);
+            for (part, record) in records.into_iter().enumerate() {
+                let groups = x.saturating_sub(part as u32 * PART).min(PART);
+                assert_eq!(record, [groups, 1, 1]);
+            }
+        }
     }
 
     #[test]
