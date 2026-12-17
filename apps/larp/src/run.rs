@@ -7,19 +7,114 @@ use crate::{Console, Unimplemented};
 #[path = "gi_ultra.rs"]
 mod gi_ultra;
 
+/// Periodic LLVM profile writes for `-Cprofile-generate` training runs: the
+/// title exits through `TerminateProcess`, so the runtime's own write at exit
+/// never runs.
+///
+/// rustc names the profile `default_%m.profraw`. `%m` turns on online merging:
+/// every write first adds the file's counts into the live counters, then writes
+/// them back. Writing the same cumulative counters again would roughly double
+/// the file at every flush, so after each merged write the live counters are
+/// reset and the next write adds only the new interval.
 #[cfg(feature = "pgo-flush")]
 fn start_pgo_flusher() {
     unsafe extern "C" {
         fn __llvm_profile_write_file() -> i32;
+        fn __llvm_profile_reset_counters();
     }
-    let _ = std::thread::Builder::new().name("pgo-flush".into()).spawn(|| {
+    let pattern = std::env::var_os("LLVM_PROFILE_FILE").map(|p| p.to_string_lossy().into_owned());
+    let Some(reset) = pgo_flush_resets(pattern.as_deref()) else {
+        tracing::info!("pgo: continuous mode (%c) keeps the profile current; no periodic flush");
+        return;
+    };
+    let _ = std::thread::Builder::new().name("pgo-flush".into()).spawn(move || {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(30));
             // SAFETY: libclang_rt.profile is linked when built with -Cprofile-generate.
+            // This thread is the runtime's only periodic caller.
             let rc = unsafe { __llvm_profile_write_file() };
-            tracing::info!(rc, "pgo: flushed llvm profile data");
+            if rc == 0 && reset {
+                // SAFETY: as above. Counts other threads add between the write
+                // and the reset are lost (a few per interval), never counted twice.
+                unsafe { __llvm_profile_reset_counters() };
+            }
+            tracing::info!(rc, reset, "pgo: flushed llvm profile data");
         }
     });
+}
+
+/// `None` in continuous mode (`%c`), where the counters live in the file and a
+/// reset would erase it. Otherwise whether each write merges (`%m` or `%<N>m`,
+/// and rustc's default when `LLVM_PROFILE_FILE` is unset or empty) and so must
+/// reset the counters after it. A write that does not merge replaces the file
+/// with the cumulative counts, which is already correct.
+///
+/// Scans as compiler-rt's `parseFilenamePattern` does: the byte after each `%`
+/// is always consumed as its specifier (there is no `%%` escape: the second `%`
+/// is an unknown specifier and dropped), `c` counts only directly after `%`, and
+/// `m` may follow a run of digits. Digits not followed by `m` consume only the
+/// first byte after `%`.
+#[cfg(any(feature = "pgo-flush", test))]
+fn pgo_flush_resets(pattern: Option<&str>) -> Option<bool> {
+    let Some(pattern) = pattern.filter(|p| !p.is_empty()) else {
+        return Some(true);
+    };
+    let b = pattern.as_bytes();
+    let (mut merge, mut continuous) = (false, false);
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        let spec = i + 1;
+        let digits = b[spec..].iter().take_while(|d| d.is_ascii_digit()).count();
+        if b.get(spec + digits) == Some(&b'm') {
+            merge = true;
+            i = spec + digits + 1;
+        } else {
+            continuous |= b.get(spec) == Some(&b'c');
+            i = spec + 1;
+        }
+    }
+    if continuous { None } else { Some(merge) }
+}
+
+#[cfg(test)]
+mod pgo_flush_tests {
+    use super::pgo_flush_resets;
+
+    #[test]
+    fn merged_profiles_reset_after_each_flush() {
+        // rustc's own default (`default_%m.profraw`) applies when the variable is unset or empty.
+        assert_eq!(pgo_flush_resets(None), Some(true));
+        assert_eq!(pgo_flush_resets(Some("")), Some(true));
+        assert_eq!(pgo_flush_resets(Some("pgo/default_%m.profraw")), Some(true));
+        assert_eq!(pgo_flush_resets(Some("pgo/run-%4m-%p.profraw")), Some(true));
+        assert_eq!(pgo_flush_resets(Some("pgo/run-%0m.profraw")), Some(true));
+        // `%1` consumes only the `1`; the `2` is plain text and `%m` still merges.
+        assert_eq!(pgo_flush_resets(Some("pgo/run-%12%m.profraw")), Some(true));
+    }
+
+    #[test]
+    fn replacing_profiles_keep_cumulative_counters() {
+        assert_eq!(pgo_flush_resets(Some("pgo/run-%p.profraw")), Some(false));
+        assert_eq!(pgo_flush_resets(Some("pgo/run.profraw")), Some(false));
+        assert_eq!(pgo_flush_resets(Some("pgo/run-%")), Some(false));
+        // The byte after `%` is always its specifier, so the `m` or `c` that
+        // follows `%p` or a second `%` is plain text.
+        assert_eq!(pgo_flush_resets(Some("pgo/%pm.profraw")), Some(false));
+        assert_eq!(pgo_flush_resets(Some("pgo/run-%%m.profraw")), Some(false));
+        assert_eq!(pgo_flush_resets(Some("pgo/run-%%c.profraw")), Some(false));
+        // `c` counts only directly after `%`; a count before it is not continuous mode.
+        assert_eq!(pgo_flush_resets(Some("pgo/run-%4c.profraw")), Some(false));
+    }
+
+    #[test]
+    fn continuous_mode_is_never_flushed_or_reset() {
+        assert_eq!(pgo_flush_resets(Some("pgo/%c%m.profraw")), None);
+        assert_eq!(pgo_flush_resets(Some("pgo/run-%c.profraw")), None);
+    }
 }
 
 pub fn run(
