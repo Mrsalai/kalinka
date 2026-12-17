@@ -37,7 +37,7 @@ function fixture() {
     updateChrome() {}, setNotice(message) { state.notice = message },
     started: [], starting: false, runtimeBusy: false, modsBusy: false, telemetry: {},
     setPlayWhenDone() {}, resetLiveMetrics() {}, isBusyProcess: () => state.starting, flushPendingWrites: () => state.configQueue,
-    cacheWrite: undefined, structuredClone, configQueue: Promise.resolve(), savingCount: 0,
+    cacheWrite: undefined, structuredClone, configQueue: Promise.resolve(), settingsQueue: Promise.resolve(), bindingsQueue: Promise.resolve(), savingCount: 0,
     updateSyncPill() {}, flashSaved() {}, reportSaveFailure(error) { state.notice = error },
     open: () => state.pick,
     invoke(command, { key, path, config }) {
@@ -71,6 +71,62 @@ function fixture() {
   }
   return Object.assign(state, { type, press, click, input, button, checks, saves, opened, dot, label })
 }
+
+test('a new data folder reloads settings only after the queued save settles', async () => {
+  const s = fixture()
+  s.config.paths.dataDir = 'F:/old'
+  s.settingsRequest = 0
+  s.settingsLoaded = true
+  s.values = { frame_rate: '60' }
+  s.pendingSettingWrites = {}
+  s.refreshSettings = () => {
+    s.refreshed = (s.refreshed ?? 0) + 1
+    s.savingAtRefresh = s.savingCount
+  }
+  const changing = s.changePath('dataDir', 'F:/new')
+  await tick()
+  assert.equal(s.refreshed, 1)
+  assert.equal(s.savingAtRefresh, 0, 'refresh must wait for the save chain')
+  // Readiness revalidates the cache folder through the deferred IPC mock.
+  const check = s.checks.find(item => item.path === 'F:/old')
+  assert.ok(check, 'cache readiness check')
+  check.resolve()
+  await changing
+  assert.equal(s.config.paths.dataDir, 'F:/new')
+})
+
+test('a pending settings save keeps the data folder reload waiting', async () => {
+  const s = fixture()
+  const settings = Promise.withResolvers()
+  s.settingsQueue = settings.promise
+  s.savingCount = 1
+  s.config.paths.dataDir = 'F:/old'
+  s.settingsRequest = 0
+  s.settingsLoaded = true
+  s.values = { frame_rate: '60' }
+  s.pendingSettingWrites = {}
+  s.refreshSettings = () => {
+    s.refreshed = (s.refreshed ?? 0) + 1
+    s.savingAtRefresh = s.savingCount
+  }
+  // Resolve whatever readiness check the launcher asks for, then let the queued
+  // microtasks run; no timers are involved, so this cannot hide a real wait.
+  const settle = async (until = () => false) => {
+    for (let step = 0; step < 10 && !until(); step += 1) {
+      s.checks.forEach(check => check.resolve())
+      await tick()
+    }
+  }
+  const changing = s.changePath('dataDir', 'F:/new')
+  await settle()
+  assert.equal(s.refreshed, undefined, 'reload waits for the settings queue')
+  s.savingCount -= 1
+  settings.resolve()
+  await settle(() => s.refreshed !== undefined)
+  assert.equal(s.savingAtRefresh, 0)
+  await settle()
+  await changing
+})
 
 test('Open waits for validation, saving and readiness even when blur finishes before click', async () => {
   for (const earlyClick of [true, false]) {

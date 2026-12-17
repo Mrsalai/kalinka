@@ -180,6 +180,13 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
     if (edit && (edit !== state.cacheEdit || revision !== state.updateRevision)) return false
 
     if (key === 'dataDir') {
+      // refreshSettings refuses to load while any save is in flight, and a save
+      // can be counted before its queue settles: config, settings.ini and
+      // bindings each keep their own queue. Await all three, and again while a
+      // save queued meanwhile keeps the counter above zero.
+      while (state.savingCount > 0) {
+        await Promise.all([state.configQueue, state.settingsQueue, state.bindingsQueue])
+      }
       state.settingsRequest++
       state.settingsLoaded = false
       state.values = {}
