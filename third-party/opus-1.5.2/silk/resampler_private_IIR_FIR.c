@@ -32,6 +32,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "SigProc_FIX.h"
 #include "resampler_private.h"
 #include "stack_alloc.h"
+#ifdef OPUS_X86_PRESUME_SSE2
+#include <emmintrin.h>
+#endif
 
 static OPUS_INLINE opus_int16 *silk_resampler_private_IIR_FIR_INTERPOL(
     opus_int16  *out,
@@ -44,11 +47,29 @@ static OPUS_INLINE opus_int16 *silk_resampler_private_IIR_FIR_INTERPOL(
     opus_int16 *buf_ptr;
     opus_int32 table_index;
 
+#ifdef OPUS_X86_PRESUME_SSE2
+    /* Expand the twelve mirrored rows once per block, outside the sample loop. */
+    __m128i taps[12];
+    for (table_index = 0; table_index < 12; ++table_index) {
+        __m128i lo = _mm_loadl_epi64((const __m128i *)silk_resampler_frac_FIR_12[table_index]);
+        __m128i hi = _mm_loadl_epi64((const __m128i *)silk_resampler_frac_FIR_12[11 - table_index]);
+        taps[table_index] = _mm_unpacklo_epi64(lo, _mm_shufflelo_epi16(hi, 0x1b));
+    }
+#endif
     /* Interpolate upsampled signal and store in output array */
     for( index_Q16 = 0; index_Q16 < max_index_Q16; index_Q16 += index_increment_Q16 ) {
         table_index = silk_SMULWB( index_Q16 & 0xFFFF, 12 );
         buf_ptr = &buf[ index_Q16 >> 16 ];
 
+#ifdef OPUS_X86_PRESUME_SSE2
+        /* Same eight signed products, mirrored second half, one final rounding.
+           Read exactly four coefficients per row and eight unaligned samples. */
+        {
+            __m128i sum = _mm_madd_epi16(_mm_loadu_si128((const __m128i *)buf_ptr), taps[table_index]);
+            sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 8));
+            res_Q15 = _mm_cvtsi128_si32(_mm_add_epi32(sum, _mm_srli_si128(sum, 4)));
+        }
+#else
         res_Q15 = silk_SMULBB(          buf_ptr[ 0 ], silk_resampler_frac_FIR_12[      table_index ][ 0 ] );
         res_Q15 = silk_SMLABB( res_Q15, buf_ptr[ 1 ], silk_resampler_frac_FIR_12[      table_index ][ 1 ] );
         res_Q15 = silk_SMLABB( res_Q15, buf_ptr[ 2 ], silk_resampler_frac_FIR_12[      table_index ][ 2 ] );
@@ -57,6 +78,7 @@ static OPUS_INLINE opus_int16 *silk_resampler_private_IIR_FIR_INTERPOL(
         res_Q15 = silk_SMLABB( res_Q15, buf_ptr[ 5 ], silk_resampler_frac_FIR_12[ 11 - table_index ][ 2 ] );
         res_Q15 = silk_SMLABB( res_Q15, buf_ptr[ 6 ], silk_resampler_frac_FIR_12[ 11 - table_index ][ 1 ] );
         res_Q15 = silk_SMLABB( res_Q15, buf_ptr[ 7 ], silk_resampler_frac_FIR_12[ 11 - table_index ][ 0 ] );
+#endif
         *out++ = (opus_int16)silk_SAT16( silk_RSHIFT_ROUND( res_Q15, 15 ) );
     }
     return out;
