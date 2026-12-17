@@ -365,3 +365,39 @@ fn array_lod_reads_only_spatial_vgprs() {
         }
     }
 }
+
+#[test]
+fn inline_float_constants_are_doubles_in_64_bit_operands() {
+    // s_mov_b64 s[12:13], 1.0 holds the double 1.0: 0 in s12, 0x3ff00000 in s13,
+    // as the same dwords moved one at a time.
+    const S_MOV_B64_ONE: u32 = 0xBE80_0000 | 12 << 16 | 0x04 << 8 | 242;
+    for dword in [12, 13] {
+        let pair = emit_image_load_cs(&[S_MOV_B64_ONE, vop1(1, 0, dword)]);
+        let dwords = emit_image_load_cs(&[
+            s_mov_b32(12, 128),
+            s_mov_b32(13, 255),
+            0x3ff0_0000,
+            vop1(1, 0, dword),
+        ]);
+        assert!(
+            pair == dwords,
+            "dword s{dword} of 1.0 in a 64-bit scalar operand"
+        );
+    }
+
+    // v_lshrrev_b64 v[6:7], 32, 1.0 leaves 0x3ff00000, the high dword of the
+    // double 1.0, in v6 (the f32 bits widened would leave 0 there).
+    let [lo, hi] = vop3(0x300, 6, 160, 242, 0);
+    let shifted = emit_image_load_cs(&[lo, hi, vop1(1, 0, 256 + 6)]);
+    let mut constants = Vec::new();
+    dxil_records(&shifted, |block, code, ops| {
+        if (block, code) == (11, 4) {
+            constants.push(ops[0]);
+        }
+    });
+    // Integer constants are signed VBRs: the value shifted up, the sign in bit 0.
+    assert!(
+        constants.contains(&(0x3ff0_0000 << 1)),
+        "high dword of 1.0 in a 64-bit vector operand"
+    );
+}

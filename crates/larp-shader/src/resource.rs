@@ -2541,3 +2541,23 @@ pub(crate) fn inline(code: u8) -> Option<u32> {
         _ => None,
     }
 }
+
+/// The value of an inline constant in a 64-bit operand: integers
+/// sign-extended, the float constants as doubles (1.0 is
+/// 0x3FF0_0000_0000_0000 there, not 0x3F80_0000 widened).
+pub(crate) fn inline64(code: u8) -> Option<u64> {
+    let double = |f: f64| Some(f.to_bits());
+    match code {
+        128..=208 => inline(code).map(|x| i64::from(x as i32) as u64),
+        240 => double(0.5),
+        241 => double(-0.5),
+        242 => double(1.0),
+        243 => double(-1.0),
+        244 => double(2.0),
+        245 => double(-2.0),
+        246 => double(4.0),
+        247 => double(-4.0),
+        248 => Some(0x3FC4_5F30_6DC9_C882),
+        _ => None,
+    }
+}
