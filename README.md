@@ -232,6 +232,8 @@ Each hitch report shows the time and volume of data copied from the game's memor
 
 Optional environment variables for troubleshooting are listed below. Restart the game after changing one.
 
+`LARP_AUTO_PASS=1` enables experimental startup confirmation, including when the game is unfocused. It retries a virtual confirm up to ten times while the average draw count remains between 5 and 20 per frame, and stops when that pattern changes after a press or the player interacts with the game. This heuristic can also match other startup screens. It is off by default.
+
 | Variable | Effect |
 | --- | --- |
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |

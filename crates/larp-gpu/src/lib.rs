@@ -80,6 +80,10 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+/// Number of host draws submitted since startup.
+pub fn total_draws() -> u64 {
+    draw::drawn()
+}
 mod drivercache;
 pub mod dxgi;
 pub mod fence;

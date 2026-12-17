@@ -48,6 +48,7 @@ pub(crate) use mnk::aim_settings;
 pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
 }
+mod autopass;
 mod script;
 mod sdl;
 mod stats;
@@ -1895,7 +1896,13 @@ impl Hub {
             Default::default()
         };
         let chord = host_pad.buttons & (VIEW | MENU) == (VIEW | MENU) && menu_chord(&pads, hid_ps_pad);
-        let (pad, keys) = hotkeys_and_menu(host_pad, keys, back, chord);
+        let manual = autopass::configured()
+            && autopass::game_focused()
+            && (host_pad.pressed() || !keys.is_empty() || autopass::mouse_pressed());
+        let (mut pad, keys) = hotkeys_and_menu(host_pad, keys, back, chord);
+        if autopass::confirm(manual, f10_open(), larp_gpu::pipeline::holding_input()) {
+            pad.get_or_insert_with(PadState::default).buttons |= A;
+        }
         // A full push at 25% no longer clears pressed()'s threshold. Use
         // the original reading for prompt arbitration even with keys held.
         let pad_pressed = pad.is_some_and(|p| p.pressed());

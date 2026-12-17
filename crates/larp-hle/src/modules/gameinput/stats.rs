@@ -367,6 +367,7 @@ pub(super) fn changed(device: usize, sequence: u64, at: u64) {
 
 /// After each present (`larp_gpu::queue::on_present`).
 pub(super) fn presented() {
+    super::autopass::presented();
     let at = now();
     let frame = frame();
     let mut s = stats();
