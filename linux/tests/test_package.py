@@ -56,6 +56,7 @@ class PackageTests(unittest.TestCase):
         else:
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn("Traceback", result.stderr)
+        return result
 
     def launcher_args(self):
         path = self.base / "native launcher"
@@ -110,6 +111,23 @@ class PackageTests(unittest.TestCase):
         self.launcher.rename(other)
         self.launcher.symlink_to(other)
         self.package(success=False)
+        self.assertFalse(self.output.exists())
+
+    def test_a_lone_shadow_variant_is_rejected_instead_of_dropped(self):
+        (self.portable / "shader-replace" / SHADOW).unlink()
+        result = self.package(success=False)
+        self.assertIn("nvidia-od", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Unix filesystem links")
+    def test_a_broken_shadow_link_is_rejected_instead_of_dropped(self):
+        shaders = self.portable / "shader-replace"
+        (shaders / SHADOW).unlink()
+        nested = shaders / "nvidia-od" / SHADOW
+        nested.unlink()
+        nested.symlink_to(self.base / "absent")
+        result = self.package(success=False)
+        self.assertIn("nvidia-od", result.stderr)
         self.assertFalse(self.output.exists())
 
     def test_promoted_sidecars_ship_with_their_shader(self):

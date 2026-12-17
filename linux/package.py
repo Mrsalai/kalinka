@@ -76,6 +76,12 @@ def payload(root: Path) -> dict[str, Path]:
     if SHADOW in names:
         checked(shaders / "nvidia-od", directory=True)
         names.append(f"nvidia-od/{SHADOW}")
+    elif os.path.lexists(shaders / "nvidia-od" / SHADOW):
+        # A broken link still means the variant is there: exists() would follow
+        # it, report it missing and drop the shadow shader the same silent way.
+        raise ValueError(
+            f"The nvidia-od shader variant is missing its {SHADOW} counterpart"
+        )
     files = {name: checked(root / name) for name in REQUIRED}
     for name in sorted(names):
         files[f"shader-replace/{name}"] = checked(shaders / name)
