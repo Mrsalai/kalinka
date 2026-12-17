@@ -346,6 +346,14 @@ fn fsr_version() -> String {
     })
 }
 
+/// The frames asked to be generated to each of the title's (0: off), as
+/// the settings gave them (any generator, XeSS included): steady from
+/// startup, unlike [`generated_each`], which stays 0 until the first
+/// present that generates (menus, loading) and so changes mid-run.
+pub fn asked_each() -> u32 {
+    asked()
+}
+
 /// What was asked for.
 fn asked() -> u32 {
     ASKED.load(Relaxed)
