@@ -32,6 +32,9 @@
 .mod-warning { padding: 10px 12px; border-inline-start: 3px solid var(--warn); }
 .mod-warning summary { cursor: pointer; }
 .mod-buttons { flex-wrap: wrap; }
+.mod-hook { display: flex; align-items: center; gap: 8px; }
+.mod-hook > .mod-row { flex: 1; min-width: 0; }
+.mods-page .mod-hook > .mod-row:first-child { font-size: inherit; font-weight: inherit; }
 @media (max-width: 580px) {
   .mod-head, .mod-folder { align-items: flex-start; gap: 8px; }
   .mod-row, .mod-folder { padding-inline: 6px; }

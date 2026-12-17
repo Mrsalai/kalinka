@@ -3,6 +3,7 @@ import { t } from './i18n'
 import { esc, renderSwitch } from './ui'
 
 type ModFile = { name: string; enabled: boolean; conflict: boolean }
+type ScriptHookEntry = { path: string; enabled: boolean; problem: string | null }
 type NativeMod = ModFile & { path: string; folder: string; shadowed: boolean; viaViceHook: boolean }
 type Vise = {
   enabled: boolean; canToggle: boolean; pluginsDir: string; scriptsDir: string
@@ -14,6 +15,8 @@ export interface ModList {
   noMods: boolean
   warnings: string[]
   vise: Vise | null
+  /** Null where the launcher does not pass script hooks. */
+  scriptHooks?: ScriptHookEntry[] | null
 }
 
 // Each row is bound to the exact file shown. A rescan or reordering never
@@ -22,6 +25,7 @@ export type ModChange =
   | { kind: 'native' | 'vise' }
   | { kind: 'file'; path: string }
   | { kind: 'plugin' | 'script'; name: string }
+  | { kind: 'hook'; path: string }
 
 export function renderMods(list: ModList | undefined, extra: string, nativeOff: boolean, busy: boolean) {
   const refresh = `<button class="btn sm" id="mods-refresh" data-action="mods-refresh">${icons.refresh}${esc(t('Refresh'))}</button>`
@@ -65,6 +69,23 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
       ${group('script', vise.scriptsDir, vise.scripts)}
       ${vise.scripts.length ? `<p class="setting-desc">${esc(t('Scripts require vise-luau.asi.'))} ${vise.watch ? '' : esc(t('Live reload is off.'))}</p>` : ''}
     </section>` : ''
+  const hooks = list.scriptHooks
+  const hookPanel = hooks ? `
+    <section class="card">
+      <div class="mod-head">
+        <div><strong>${esc(t('Script hooks'))}</strong>
+          <p class="setting-desc">${esc(t('DLLs kept in a folder of their own. They load after the native mods and find the files beside them first.'))}</p>
+        </div>
+        <div class="mod-buttons">
+          <button id="mods-hook-add" class="btn sm" data-action="mods-hook-add" ${busy ? 'disabled' : ''}>${esc(t('Add script hook'))}</button>
+        </div>
+      </div>
+      ${hooks.map((hook, index) => `<div class="mod-hook">
+        ${row(hook.path, { kind: 'hook', path: hook.path }, hook.enabled, hook.problem ?? (disabled ? paused : ''))}
+        <button id="mods-hook-remove-${index}" class="btn sm" data-action="mods-hook-remove" data-hook="${esc(encodeURIComponent(hook.path))}" ${busy ? 'disabled' : ''}>${esc(t('Remove'))}</button>
+      </div>`).join('')}
+      ${hooks.length ? '' : `<p class="setting-desc">${esc(t('No script hooks added.'))}</p>`}
+    </section>` : ''
   return `<div class="mods-page">
     <div class="mod-head"><p class="setting-desc">${esc(t('Only add mods you trust. Copy .dll or .asi files directly into the mods folder.'))}</p>${refresh}</div>
     ${busy ? `<p class="callout" role="status">${esc(t('Stop the current operation before changing mods.'))}</p>` : ''}
@@ -86,6 +107,7 @@ export function renderMods(list: ModList | undefined, extra: string, nativeOff: 
       </div>
     </section>
     ${visePanel}
+    ${hookPanel}
     <div class="mod-head"><p class="setting-desc">${esc(t('Check Logs for mods that failed to load.'))}</p>
       <button class="btn sm" data-tab="Logs">${esc(t('Logs'))}</button></div>
   </div>`

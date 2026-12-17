@@ -73,6 +73,7 @@ fn empty_config_has_the_windows_wire_defaults() {
         "activeProfile": "Default", "profiles": {},
         "language": "auto",
         "rememberWindowState": true,
+        "scriptHooks": [],
         "theme": {"preset": "ember", "colors": {}},
         "paths": {
             "gameDir": "", "larpExe": "", "dataDir": "", "cacheDir": "",
