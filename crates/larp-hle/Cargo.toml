@@ -21,10 +21,12 @@ zlib-rs.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
-# DualSense audio haptics (`gameinput/haptics.rs`, from larpcity/larp).
+# DualSense audio haptics (`gameinput/haptics.rs`) and screen narration
+# (`modules/speech.rs`), both from larpcity/larp.
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Media_Audio",
+    "Win32_Media_Speech",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",

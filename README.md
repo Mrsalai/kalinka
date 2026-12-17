@@ -60,6 +60,10 @@ Turn on HDR in Windows, enable **HDR10** in **Settings → Graphics**, then rest
 
 If the picture starts dim, change an HDR picture value in F10 and change it back. The game normally gets a one-frame black level adjustment shortly after the world appears to refresh its HDR settings. Set `LARP_HDR_REFRESH=0` to disable this startup workaround for troubleshooting.
 
+### Screen narration
+
+The game's own **Screen Narration** option speaks through the voice selected in Windows under **Control Panel → Speech Recognition → Text to Speech**. Set `LARP_SPEECH_VOICE` to part of an installed voice's name, such as `Zira`, to use another one, or `LARP_SPEECH=0` to keep narration silent.
+
 ### Linux launcher
 
 Windows and Linux use the same Tauri launcher. On Linux, install GTK 3 and WebKitGTK 4.1, extract `vodka-linux-x86_64.tar.gz` on a Linux filesystem and run `./vodka-launcher` inside the extracted `vodka` directory. In **System**, choose Proton with umu or an initialized Wine prefix for the Windows runtime, then select **Check setup**. Linux support is experimental. See the [Linux guide](linux/README.md) for dependencies, manual updates and command-line helpers.

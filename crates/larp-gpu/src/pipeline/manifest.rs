@@ -97,6 +97,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PSO_PREBIND",
     "LARP_BG_ECORES",
     "LARP_PIPELINE_BANNER",
+    // Screen narration speaks through Windows SAPI and never changes a PSO.
+    "LARP_SPEECH",
+    "LARP_SPEECH_VOICE",
     // Scheduling and input switches do not change a PSO (hodenbaer #1201).
     "LARP_PIPELINE_WORKERS",
     "LARP_PIPELINE_RECOVERY",
@@ -1120,6 +1123,13 @@ mod tests {
         }
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+        }
+    }
+
+    #[test]
+    fn speech_knobs_do_not_change_the_cache_identity() {
+        for knob in ["LARP_SPEECH", "LARP_SPEECH_VOICE"] {
+            assert!(!affects_blobs(OsStr::new(knob)), "{knob} would rebuild the shader cache");
         }
     }
 
