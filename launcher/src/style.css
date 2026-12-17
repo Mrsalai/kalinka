@@ -2858,3 +2858,12 @@ html[dir="rtl"] .link-btn[data-jump-settings="graphics"] > svg {
 .kb-sens-control .input.num {
   width: 108px;
 }
+
+/* While a game runs and the launcher is not the focused window (main.ts,
+   quietWhilePlaying): an endless animation would keep the WebView presenting
+   frames beside the game. */
+html.quiet-while-playing *,
+html.quiet-while-playing *::before,
+html.quiet-while-playing *::after {
+  animation-play-state: paused !important;
+}

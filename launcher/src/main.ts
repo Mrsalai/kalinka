@@ -504,9 +504,20 @@ function handleProcessStatus(payload: DiagnosticStatus): void {
   if (autoPlay) void launchProcess('play')
 }
 
+// An endless animation (the status dot's pulse) keeps the WebView presenting frames at the
+// display's refresh rate, beside the game. None runs while a game is running and the
+// launcher is not the focused window (`html.quiet-while-playing` in style.css).
+function quietWhilePlaying(): void {
+  const playing = !!state.process?.active && state.process.kind === 'play'
+  document.documentElement.classList.toggle('quiet-while-playing', playing && !document.hasFocus())
+}
+
 async function main(): Promise<void> {
   // Quick play can already be running or finishing as the UI opens.
-  const deliverStartupStatus = await listenForProcessStatus(handleProcessStatus)
+  const deliverStartupStatus = await listenForProcessStatus(status => {
+    handleProcessStatus(status)
+    quietWhilePlaying()
+  })
   state.boot = await invoke<Bootstrap>('bootstrap')
   state.config = state.boot.config.linux ? structuredClone(state.boot.config) : state.boot.config
   state.config.rememberWindowState ??= true
@@ -544,6 +555,8 @@ async function main(): Promise<void> {
     void syncWindowMaxState()
     void applyUiScale()
   })
+  window.addEventListener('blur', quietWhilePlaying)
+  window.addEventListener('focus', quietWhilePlaying)
 
   if (state.boot.notice) {
     setNotice(state.boot.notice + '\n' + state.boot.configPath, true)
