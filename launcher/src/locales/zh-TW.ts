@@ -1656,5 +1656,13 @@ export default {
   "You're up to date": "已是最新版本",
   "Your settings, saves and shader cache are kept.": "設定、存檔和著色器快取都會保留。",
   "{0} {1} + {0} FG 2×": "{0} {1}模式 + {0} 2× 影格生成",
-  "{0} · {1} video memory": "{0} · {1} 顯示記憶體"
+  "{0} · {1} video memory": "{0} · {1} 顯示記憶體",
+  "Rumble Meter (Experimental)": "手把震動條（實驗性）",
+  "Shows the title's rumble requests as LOW/HIGH bars with percentages and history, even with no controller connected. Auto shows it only while rumbling.": "即使未連接手把，也會將遊戲的震動請求顯示為 LOW/HIGH 長條，並附上百分比與歷史曲線。自動模式僅在震動時顯示。",
+  "Rumble Meter override (F10)": "手把震動條覆寫（F10）",
+  "Rumble Meter X offset (F10)": "手把震動條 X 位移（F10）",
+  "Rumble Meter Y offset (F10)": "手把震動條 Y 位移（F10）",
+  "Default follows the launcher's rumble meter switch. Off hides the meter, On keeps it visible, Auto shows it while rumbling.": "預設跟隨啟動器的手把震動條開關。關閉會隱藏震動條，開啟會保持顯示，自動僅在遊戲震動時顯示。",
+  "Moves the rumble meter left or right by a share of the screen width: 0% is the right side, -100% the left edge.": "依螢幕寬度的百分比左右移動手把震動條：0% 為右側，-100% 為左邊緣。",
+  "Moves the rumble meter up or down by a share of the screen height: 0% is the middle of the right side, positive up, negative down.": "依螢幕高度的百分比上下移動手把震動條：0% 為右側中間，正值向上，負值向下。"
 } satisfies Record<string, string>

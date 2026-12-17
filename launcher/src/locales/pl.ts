@@ -1421,5 +1421,13 @@ export default {
   "You're up to date": "Masz najnowszą wersję",
   "Your settings, saves and shader cache are kept.": "Ustawienia, zapisy gry i pamięć podręczna shaderów zostaną zachowane.",
   "{0} {1} + {0} FG 2×": "{0} {1} + generowanie klatek {0} 2×",
-  "{0} · {1} video memory": "{0} · pamięć wideo: {1}"
+  "{0} · {1} video memory": "{0} · pamięć wideo: {1}",
+  "Rumble Meter (Experimental)": "Miernik wibracji kontrolera (eksperymentalny)",
+  "Shows the title's rumble requests as LOW/HIGH bars with percentages and history, even with no controller connected. Auto shows it only while rumbling.": "Pokazuje żądania wibracji gry jako słupki LOW/HIGH z procentami i historią, nawet bez podłączonego kontrolera. Tryb Automatycznie pokazuje go tylko podczas wibracji.",
+  "Rumble Meter override (F10)": "Nadpisanie wskaźnika wibracji (F10)",
+  "Rumble Meter X offset (F10)": "Przesunięcie X wskaźnika wibracji (F10)",
+  "Rumble Meter Y offset (F10)": "Przesunięcie Y wskaźnika wibracji (F10)",
+  "Default follows the launcher's rumble meter switch. Off hides the meter, On keeps it visible, Auto shows it while rumbling.": "Domyślnie używany jest przełącznik wskaźnika wibracji z launchera. Wył. ukrywa wskaźnik, Wł. utrzymuje go widocznym, a Auto pokazuje go podczas wibracji.",
+  "Moves the rumble meter left or right by a share of the screen width: 0% is the right side, -100% the left edge.": "Przesuwa wskaźnik wibracji w lewo lub w prawo o procent szerokości ekranu: 0% to prawa strona, -100% lewa krawędź.",
+  "Moves the rumble meter up or down by a share of the screen height: 0% is the middle of the right side, positive up, negative down.": "Przesuwa wskaźnik wibracji w górę lub w dół o procent wysokości ekranu: 0% to środek prawej strony, wartości dodatnie w górę, ujemne w dół."
 } satisfies Record<string, string>

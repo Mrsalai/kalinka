@@ -292,15 +292,18 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             }
             _ => None,
         },
-        // `perf_alerts` is settings.ini only, like `frame_warp`: no
-        // launch variable, nothing in the shader cache's key.
+        // `perf_alerts`, `rumble_meter` and its offsets are settings.ini
+        // only: no launch variable, nothing in the shader cache's key.
         Target::FirstPersonFov
         | Target::NeuralRendering
         | Target::NeuralRenderingScale
         | Target::RainFix
         | Target::StickSensitivity(_)
         | Target::StickCurve(_)
-        | Target::PerfAlerts => None,
+        | Target::PerfAlerts
+        | Target::RumbleMeter
+        | Target::RumbleMeterX
+        | Target::RumbleMeterY => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
@@ -376,6 +379,12 @@ fn ours(target: Target, value: Option<f64>) {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
         }
+        Target::RumbleMeter => {
+            use larp_gpu::overlay::rumble::{self, Mode};
+            rumble::set_mode(value.map(Mode::from_setting));
+        }
+        Target::RumbleMeterX => larp_gpu::overlay::ask_rumble_x(value.map_or(0, |v| v.round() as i32)),
+        Target::RumbleMeterY => larp_gpu::overlay::ask_rumble_y(value.map_or(0, |v| v.round() as i32)),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -424,6 +433,9 @@ fn ours_status(def: &Setting) -> String {
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
+        | Target::RumbleMeter
+        | Target::RumbleMeterX
+        | Target::RumbleMeterY
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -844,7 +856,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RainFix
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
-            | Target::PerfAlerts => None,
+            | Target::PerfAlerts
+            | Target::RumbleMeter
+            | Target::RumbleMeterX
+            | Target::RumbleMeterY => None,
         }
     }
 }
@@ -890,7 +905,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RainFix
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
-            | Target::PerfAlerts => {}
+            | Target::PerfAlerts
+            | Target::RumbleMeter
+            | Target::RumbleMeterX
+            | Target::RumbleMeterY => {}
         }
     }
 }
@@ -1779,7 +1797,10 @@ mod tests {
         };
         press(TOGGLE);
         press(NEXT_PAGE);
-        press(UP); // Wrap to the performance alerts row at the bottom of HDR & FX.
+        // Wrap to the performance alerts row above the rumble meter rows at the bottom of HDR & FX.
+        for _ in 0..4 {
+            press(UP);
+        }
         // F10 offers default, auto, always, off; each applies at once.
         for (label, mode) in [("off", Mode::Off), ("default", Mode::Auto), ("auto", Mode::Auto), ("always", Mode::Always)] {
             press(CONFIRM);
@@ -1797,6 +1818,99 @@ mod tests {
         fs::write(&path, "[picture]\n").unwrap();
         load(path.clone());
         assert_eq!(advisor::mode(), Mode::Auto);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rumble_meter_and_offsets_switch_live_in_f10_and_reset_to_the_launcher() {
+        use larp_gpu::overlay::rumble::{self, Mode};
+        use std::fs;
+
+        let mode_def = SETTINGS.iter().find(|d| d.target == Target::RumbleMeter).unwrap();
+        let x_def = SETTINGS.iter().find(|d| d.target == Target::RumbleMeterX).unwrap();
+        let y_def = SETTINGS.iter().find(|d| d.target == Target::RumbleMeterY).unwrap();
+        assert_eq!(env(mode_def), None);
+        assert_eq!(env(x_def), None);
+        assert_eq!(env(y_def), None);
+        assert_eq!(parse(mode_def, "Auto"), Some(Some(2)));
+        assert_eq!(parse(mode_def, "0"), Some(Some(0)));
+        assert_eq!(parse(mode_def, "default"), Some(None));
+        assert_eq!(parse(x_def, "-10"), Some(Some(18)));
+        assert_eq!(parse(y_def, "-20%"), Some(Some(6)));
+        assert_eq!(parse(x_def, "10"), None);
+        for key in ["rumble_meter", "rumble_meter_x", "rumble_meter_y"] {
+            assert!(file::default_text().contains(&format!("{key} = default\n")), "{key}");
+        }
+
+        // Isolate the meter's process-wide atomics from concurrent settings tests.
+        const CHILD: &str = "LARP_TEST_RUMBLE_SETTINGS";
+        if std::env::var(CHILD).is_err() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .env("LARP_RUMBLE_METER", "auto")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let path = std::env::temp_dir().join(format!("larp-rumble-{}.ini", std::process::id()));
+        let text = "[picture]\nrumble_meter = on\nrumble_meter_x = -10%\nrumble_meter_y = -20%\n; keep\n";
+        fs::write(&path, text).unwrap();
+        load(path.clone());
+        assert_eq!(rumble::mode(), Mode::On);
+        assert_eq!(larp_gpu::overlay::rumble_offset(), (-10, -20));
+
+        let press = |action| {
+            assert!(input(action, true));
+            input(0, false);
+        };
+        press(TOGGLE);
+        press(NEXT_PAGE);
+        // Up from the top of HDR & FX wraps to the bottom: y, then x, then mode.
+        press(UP); // rumble_meter_y
+        press(CONFIRM);
+        press(RIGHT); // -20% -> -15%
+        press(CONFIRM);
+        assert_eq!(larp_gpu::overlay::rumble_offset(), (-10, -15));
+        assert!(fs::read_to_string(&path).unwrap().contains("rumble_meter_y = -15%\n"));
+
+        press(UP); // rumble_meter_x
+        press(CONFIRM);
+        press(RIGHT); // -10% -> -5%
+        press(CONFIRM);
+        assert_eq!(larp_gpu::overlay::rumble_offset(), (-5, -15));
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("rumble_meter_x = -5%\n") && saved.contains("; keep\n"));
+
+        press(UP); // rumble_meter
+        press(CONFIRM);
+        press(RIGHT); // on -> auto
+        press(CONFIRM);
+        assert_eq!(rumble::mode(), Mode::Auto);
+        assert!(fs::read_to_string(&path).unwrap().contains("rumble_meter = auto\n"));
+
+        press(CONFIRM);
+        press(RIGHT); // auto -> wraps to default
+        press(RIGHT); // off
+        press(CONFIRM);
+        assert_eq!(rumble::mode(), Mode::Off);
+        assert!(fs::read_to_string(&path).unwrap().contains("rumble_meter = off\n"));
+
+        press(CONFIRM);
+        press(LEFT); // off -> default
+        press(CONFIRM);
+        assert_eq!(rumble::mode(), Mode::Auto, "default follows LARP_RUMBLE_METER=auto");
+        assert!(fs::read_to_string(&path).unwrap().contains("rumble_meter = default\n"));
+
+        press(TOGGLE);
+        assert!(!QUEUED.load(Ordering::Acquire));
         fs::remove_file(path).unwrap();
     }
 
@@ -1835,8 +1949,11 @@ mod tests {
         };
         press(TOGGLE);
         press(NEXT_PAGE);
-        press(UP);
-        press(UP); // Performance overlay size sits just above alerts on HDR & FX.
+        // From the top of HDR & FX, Up wraps to the bottom and climbs:
+        // rumble_meter_y, rumble_meter_x, rumble_meter, perf_alerts, panel_scale.
+        for _ in 0..5 {
+            press(UP);
+        }
         if case == "50" {
             // An invalid override leaves the saved choice editable.
             assert_eq!(panel_scale(), 75);

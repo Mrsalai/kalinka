@@ -107,6 +107,8 @@ With DLSS, FSR or XeSS, Auto selects Quality on Series S and Performance on Seri
 
 Choose **Performance overlay size** in **Graphics** or **F10 → HDR & FX** to resize the F9 panel from 75% to 200%. The panel shrinks to fit smaller windows. The default is 100%. An explicit `LARP_PANEL_SCALE` value such as `125%` overrides the saved size.
 
+**Controller rumble meter (Experimental)** — Choose **Off**, **On** or **Auto** under **Settings → Display → Rumble Meter (Experimental)** (next to the F9 performance overlay), or set `LARP_RUMBLE_METER` to `off`, `on` or `auto`. On keeps the bottom-right panel visible, Auto shows it while the title is rumbling (with an `auto` status hint in its title row) and hides it about 1.2s after the rumble stops, and Off hides it. The panel shows the title's requested LOW (left / large) and HIGH (right / small) motors with live percentages, recent peak ticks and about two seconds of history; it reads the GameInput rumble requests directly, so it works with no controller connected and with HID pads too. Off by default.
+
 **XeSS frame generation** — Install **Intel XeSS** under **Runtimes**, set **Frame generation** to **2x**, then select **XeSS** as the **Frame generator** on NVIDIA or AMD. Restart the game. You can keep DLSS as your upscaler. This selects Intel’s swap chain and skips MFG Unlocker. It does not load a separate XeSS engine from an external SM86 pack.
 
 FSR is also available for both upscaler and frame generator (`frame_generator = fsr`, `frame_generation = 2x`). The benchmark figures below count native rendered frames with frame generation disabled.

@@ -104,6 +104,17 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'rumbleMeter',
+    label: 'Rumble Meter (Experimental)',
+    description: "Shows the title's rumble requests as LOW/HIGH bars with percentages and history, even with no controller connected. Auto shows it only while rumbling.",
+    control: 'segmented',
+    choices: [
+      ['off', 'Off'],
+      ['on', 'On'],
+      ['auto', 'Auto'],
+    ],
+  },
+  {
     key: 'hidePipelineBanner',
     label: 'Hide shader progress',
     description: 'Hide the progress bar while shaders and pipelines are prepared.',
@@ -484,6 +495,10 @@ export const graphicsTabFields: string[] = [
   'perfOverlay',
   'panel_scale',
   'perf_alerts',
+  'rumbleMeter',
+  'rumble_meter',
+  'rumble_meter_x',
+  'rumble_meter_y',
   'hidePipelineBanner',
 ]
 

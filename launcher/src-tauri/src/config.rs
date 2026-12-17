@@ -96,6 +96,8 @@ pub struct LaunchOptions {
     pub lazy_pipelines: bool,
     pub prepare_mode: String,
     pub perf_overlay: bool,
+    /// `LARP_RUMBLE_METER`: off, on or auto.
+    pub rumble_meter: String,
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
     pub game_language: String,
@@ -173,6 +175,7 @@ impl Default for LaunchOptions {
             lazy_pipelines: false,
             prepare_mode: "full".into(),
             perf_overlay: false,
+            rumble_meter: "off".into(),
             hide_pipeline_banner: false,
             auto_minimize: true,
             game_language: "auto".into(),
@@ -334,6 +337,10 @@ impl Config {
                     config.launch.game_language = "auto".into();
                     dirty = true;
                 }
+                if !matches!(config.launch.rumble_meter.as_str(), "off" | "on" | "auto") {
+                    config.launch.rumble_meter = "off".into();
+                    dirty = true;
+                }
                 if config.migrate_profiles() || dirty {
                     let _ = config.save(base);
                 }
@@ -415,6 +422,10 @@ impl Config {
         ensure!(
             matches!(options.prepare_mode.as_str(), "full" | "balanced" | "fast"),
             "Choose a supported shader preparation mode"
+        );
+        ensure!(
+            matches!(options.rumble_meter.as_str(), "off" | "on" | "auto"),
+            "Choose a supported rumble meter mode"
         );
         ensure!(
             matches!(options.subrender_workers, 0 | 5..=8),

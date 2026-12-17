@@ -1583,5 +1583,13 @@ export default {
   "{0}. VODKA is tuned and tested on NVIDIA only.": "{0}。VODKA は NVIDIA でのみ調整とテストを行っています。",
   "{0}. VODKA is tuned and tested on NVIDIA only; AMD cards often crash in the shader compiler. LarpCity has a separate AMD build.": "{0}。VODKA は NVIDIA でのみ調整とテストを行っています。AMD のカードはシェーダーコンパイラーでクラッシュすることがよくあります。LarpCity には AMD 向けの別ビルドがあります。",
   "{0}/{1} runtimes verified": "{0}/{1} ランタイム検証済み",
-  "Press F9 in game for the performance overlay.": "ゲーム中に F9 を押すとパフォーマンスオーバーレイを表示します。"
+  "Press F9 in game for the performance overlay.": "ゲーム中に F9 を押すとパフォーマンスオーバーレイを表示します。",
+  "Rumble Meter (Experimental)": "コントローラーの振動メーター（実験的）",
+  "Shows the title's rumble requests as LOW/HIGH bars with percentages and history, even with no controller connected. Auto shows it only while rumbling.": "コントローラーが接続されていなくても、ゲームの振動リクエストを LOW/HIGH のバーでパーセンテージと履歴付きで表示します。自動モードでは振動中のみ表示されます。",
+  "Rumble Meter override (F10)": "振動メーターの上書き (F10)",
+  "Rumble Meter X offset (F10)": "振動メーター X オフセット (F10)",
+  "Rumble Meter Y offset (F10)": "振動メーター Y オフセット (F10)",
+  "Default follows the launcher's rumble meter switch. Off hides the meter, On keeps it visible, Auto shows it while rumbling.": "既定ではランチャーの振動メータースイッチに従います。オフは表示を隠し、オンは常に表示し、自動は振動中のみ表示します。",
+  "Moves the rumble meter left or right by a share of the screen width: 0% is the right side, -100% the left edge.": "画面幅に対する割合で振動メーターを左右に移動します。0% が右端、-100% が左端です。",
+  "Moves the rumble meter up or down by a share of the screen height: 0% is the middle of the right side, positive up, negative down.": "画面高に対する割合で振動メーターを上下に移動します。0% が右側の中央で、正の値は上、負の値は下です。"
 } satisfies Record<string, string>

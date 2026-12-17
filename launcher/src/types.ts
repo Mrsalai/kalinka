@@ -52,6 +52,7 @@ export interface LaunchOptions {
   lazyPipelines: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
   perfOverlay: boolean
+  rumbleMeter: 'off' | 'on' | 'auto'
   hidePipelineBanner: boolean
   autoMinimize: boolean
   gameLanguage: string

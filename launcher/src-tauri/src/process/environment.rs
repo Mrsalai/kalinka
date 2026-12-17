@@ -83,6 +83,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
     "LARP_PERF_OVERLAY",
+    "LARP_RUMBLE_METER",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
     "LARP_ULTRAWIDE",
@@ -472,6 +473,7 @@ pub(super) fn build(
     if kind == Kind::Shaders {
         return Ok(child);
     }
+    child.env("LARP_RUMBLE_METER", &launch.rumble_meter);
     ctx.play(&mut child, config);
     child.args(["--console", &launch.console]);
     for (flag, value) in [

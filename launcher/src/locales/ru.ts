@@ -1671,5 +1671,13 @@ export default {
   "You're up to date": "У вас последняя версия",
   "Your settings, saves and shader cache are kept.": "Настройки, сохранения и кэш шейдеров останутся на месте.",
   "{0} {1} + {0} FG 2×": "{0} «{1}» + генерация кадров {0} 2×",
-  "{0} · {1} video memory": "{0} · видеопамять: {1}"
+  "{0} · {1} video memory": "{0} · видеопамять: {1}",
+  "Rumble Meter (Experimental)": "Индикатор вибрации геймпада (экспериментально)",
+  "Shows the title's rumble requests as LOW/HIGH bars with percentages and history, even with no controller connected. Auto shows it only while rumbling.": "Показывает запросы вибрации игры в виде полос LOW/HIGH с процентами и историей, даже без подключённого геймпада. В режиме Авто он отображается только при вибрации.",
+  "Rumble Meter override (F10)": "Переопределение индикатора вибрации (F10)",
+  "Rumble Meter X offset (F10)": "Смещение индикатора вибрации по X (F10)",
+  "Rumble Meter Y offset (F10)": "Смещение индикатора вибрации по Y (F10)",
+  "Default follows the launcher's rumble meter switch. Off hides the meter, On keeps it visible, Auto shows it while rumbling.": "По умолчанию используется переключатель индикатора вибрации из лаунчера. Выкл. скрывает индикатор, Вкл. оставляет его видимым, Авто показывает его во время вибрации.",
+  "Moves the rumble meter left or right by a share of the screen width: 0% is the right side, -100% the left edge.": "Перемещает индикатор вибрации влево или вправо на процент ширины экрана: 0% — правая сторона, -100% — левый край.",
+  "Moves the rumble meter up or down by a share of the screen height: 0% is the middle of the right side, positive up, negative down.": "Перемещает индикатор вибрации вверх или вниз на процент высоты экрана: 0% — середина правой стороны, положительные значения вверх, отрицательные вниз."
 } satisfies Record<string, string>

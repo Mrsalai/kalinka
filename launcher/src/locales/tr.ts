@@ -1421,5 +1421,13 @@ export default {
   "You're up to date": "En son sürümü kullanıyorsunuz",
   "Your settings, saves and shader cache are kept.": "Ayarlarınız, oyun kayıtlarınız ve shader önbelleği korunur.",
   "{0} {1} + {0} FG 2×": "{0} {1} + {0} 2× kare oluşturma",
-  "{0} · {1} video memory": "{0} · Ekran kartı belleği: {1}"
+  "{0} · {1} video memory": "{0} · Ekran kartı belleği: {1}",
+  "Rumble Meter (Experimental)": "Controller Titreşim Ölçer (Deneysel)",
+  "Shows the title's rumble requests as LOW/HIGH bars with percentages and history, even with no controller connected. Auto shows it only while rumbling.": "Bağlı bir kontrol olmasa bile oyunun titreşim isteklerini yüzde ve geçmişle birlikte LOW/HIGH çubukları olarak gösterir. Otomatik modda yalnızca titreşim sırasında görünür.",
+  "Rumble Meter override (F10)": "Titreşim göstergesi geçersiz kılma (F10)",
+  "Rumble Meter X offset (F10)": "Titreşim göstergesi X kaydırması (F10)",
+  "Rumble Meter Y offset (F10)": "Titreşim göstergesi Y kaydırması (F10)",
+  "Default follows the launcher's rumble meter switch. Off hides the meter, On keeps it visible, Auto shows it while rumbling.": "Varsayılan olarak başlatıcıdaki titreşim göstergesi anahtarı kullanılır. Kapalı göstergeyi gizler, Açık görünür tutar, Otomatik ise yalnızca titreşirken gösterir.",
+  "Moves the rumble meter left or right by a share of the screen width: 0% is the right side, -100% the left edge.": "Titreşim göstergesini ekran genişliğinin bir yüzdesi kadar sola veya sağa taşır: 0% sağ kenardır, -100% sol kenardır.",
+  "Moves the rumble meter up or down by a share of the screen height: 0% is the middle of the right side, positive up, negative down.": "Titreşim göstergesini ekran yüksekliğinin bir yüzdesi kadar yukarı veya aşağı taşır: 0% sağ tarafın ortasıdır, pozitif yukarı, negatif aşağı."
 } satisfies Record<string, string>

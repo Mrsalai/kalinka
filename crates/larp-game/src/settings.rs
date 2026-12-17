@@ -97,6 +97,16 @@ pub enum Target {
     /// (`larp_gpu::overlay::advisor::Mode`): 0 off, 1 auto (problems only,
     /// default), 2 always.
     PerfAlerts,
+    /// The controller rumble meter (`larp_gpu::overlay::rumble::Mode`):
+    /// 0 off, 1 on, 2 auto. Default follows the launcher's
+    /// `LARP_RUMBLE_METER`.
+    RumbleMeter,
+    /// Horizontal offset of the controller rumble meter in percent of the
+    /// screen width: positive right, negative left.
+    RumbleMeterX,
+    /// Vertical offset of the controller rumble meter in percent of the
+    /// screen height: positive up, negative down.
+    RumbleMeterY,
     /// How strong one of the pad's sticks is (`larp_hle` `gameinput::sticks`).
     StickSensitivity(Stick),
     /// How one of the pad's sticks answers small moves: 0 linear, 1 quadratic.
@@ -138,6 +148,8 @@ impl Target {
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
             Target::PerfAlerts => Some("auto"),
+            Target::RumbleMeter => Some("launcher"),
+            Target::RumbleMeterX | Target::RumbleMeterY => Some("0%"),
             Target::StickCurve(_) => Some("linear"),
             Target::DrawScale
             | Target::CrowdDensity
@@ -176,6 +188,9 @@ impl Target {
             | Target::PanelScale
             | Target::RainFix
             | Target::PerfAlerts
+            | Target::RumbleMeter
+            | Target::RumbleMeterX
+            | Target::RumbleMeterY
             | Target::StickSensitivity(_)
             | Target::StickCurve(_) => false,
         }
@@ -394,6 +409,61 @@ const PANEL_SCALES: &[Choice] = &[
 
 /// `perf_alerts`, in the order the launcher and F10 offer them.
 const PERF_ALERTS: &[Choice] = &[c("auto", 1.0), c("always", 2.0), c("off", 0.0)];
+
+/// `rumble_meter`, matching `LARP_RUMBLE_METER`: off 0, on 1, auto 2.
+const RUMBLE_METER: &[Choice] = &[c("off", 0.0), c("on", 1.0), c("auto", 2.0)];
+
+/// `rumble_meter_x`: percentages of the output's width left of the right
+/// edge, in steps of 5. Spanning the whole width takes -100%.
+const RUMBLE_X_OFFSETS: &[Choice] = &[
+    c("-100%", -100.0),
+    c("-95%", -95.0),
+    c("-90%", -90.0),
+    c("-85%", -85.0),
+    c("-80%", -80.0),
+    c("-75%", -75.0),
+    c("-70%", -70.0),
+    c("-65%", -65.0),
+    c("-60%", -60.0),
+    c("-55%", -55.0),
+    c("-50%", -50.0),
+    c("-45%", -45.0),
+    c("-40%", -40.0),
+    c("-35%", -35.0),
+    c("-30%", -30.0),
+    c("-25%", -25.0),
+    c("-20%", -20.0),
+    c("-15%", -15.0),
+    c("-10%", -10.0),
+    c("-5%", -5.0),
+    c("0%", 0.0),
+];
+
+/// `rumble_meter_y`: percentages of the output's height from the middle,
+/// in steps of 5.
+const RUMBLE_Y_OFFSETS: &[Choice] = &[
+    c("-50%", -50.0),
+    c("-45%", -45.0),
+    c("-40%", -40.0),
+    c("-35%", -35.0),
+    c("-30%", -30.0),
+    c("-25%", -25.0),
+    c("-20%", -20.0),
+    c("-15%", -15.0),
+    c("-10%", -10.0),
+    c("-5%", -5.0),
+    c("0%", 0.0),
+    c("5%", 5.0),
+    c("10%", 10.0),
+    c("15%", 15.0),
+    c("20%", 20.0),
+    c("25%", 25.0),
+    c("30%", 30.0),
+    c("35%", 35.0),
+    c("40%", 40.0),
+    c("45%", 45.0),
+    c("50%", 50.0),
+];
 
 const STICK_SCALES: &[Choice] = &[
     c("25%", 0.25),
@@ -968,6 +1038,36 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "rumble_meter",
+        page: Page::Picture,
+        label: "Rumble Meter override (F10)",
+        about: "Default follows the launcher's rumble meter switch. Off hides the meter, On keeps it visible, Auto shows it while rumbling.",
+        target: Target::RumbleMeter,
+        choices: RUMBLE_METER,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "rumble_meter_x",
+        page: Page::Picture,
+        label: "Rumble Meter X offset (F10)",
+        about: "Moves the rumble meter left or right by a share of the screen width: 0% is the right side, -100% the left edge.",
+        target: Target::RumbleMeterX,
+        choices: RUMBLE_X_OFFSETS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "rumble_meter_y",
+        page: Page::Picture,
+        label: "Rumble Meter Y offset (F10)",
+        about: "Moves the rumble meter up or down by a share of the screen height: 0% is the middle of the right side, positive up, negative down.",
+        target: Target::RumbleMeterY,
+        choices: RUMBLE_Y_OFFSETS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "left_stick_sensitivity",
         page: Page::Picture,
         label: "Left stick sensitivity",
@@ -1247,6 +1347,45 @@ mod tests {
         // Next to the performance overlay's own option.
         let at = |key| SETTINGS.iter().position(|s| s.key == key).unwrap();
         assert_eq!(at("perf_alerts"), at("panel_scale") + 1);
+    }
+
+    #[test]
+    fn rumble_meter_mode_and_offsets_are_live_f10_options() {
+        let index = |key| SETTINGS.iter().position(|s| s.key == key).unwrap();
+        assert_eq!(index("rumble_meter"), index("perf_alerts") + 1);
+        assert_eq!(index("rumble_meter_x"), index("rumble_meter") + 1);
+        assert_eq!(index("rumble_meter_y"), index("rumble_meter_x") + 1);
+
+        let mode = &SETTINGS[index("rumble_meter")];
+        assert_eq!(mode.target, Target::RumbleMeter);
+        assert_eq!(mode.target.layer_default(), Some("launcher"));
+        assert_eq!(mode.env, None, "the launcher's LARP_RUMBLE_METER must not lock F10");
+        assert_eq!(mode.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [
+            ("off", 0.0),
+            ("on", 1.0),
+            ("auto", 2.0),
+        ]);
+
+        for (key, target, first) in [
+            ("rumble_meter_x", Target::RumbleMeterX, -100.0),
+            ("rumble_meter_y", Target::RumbleMeterY, -50.0),
+        ] {
+            let def = &SETTINGS[index(key)];
+            assert_eq!((def.target, def.target.layer_default()), (target, Some("0%")), "{key}");
+            assert_eq!(def.choices.len(), 21, "{key}");
+            for (i, choice) in def.choices.iter().enumerate() {
+                let value = first + 5.0 * i as f64;
+                assert_eq!(choice.value, value, "{key}");
+                assert_eq!(choice.text, format!("{value}%"), "{key}");
+            }
+        }
+
+        for key in ["rumble_meter", "rumble_meter_x", "rumble_meter_y"] {
+            let def = &SETTINGS[index(key)];
+            assert_eq!((def.page, def.when, def.env), (Page::Picture, When::Now, None), "{key}");
+            assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only(), "{key}");
+            assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{key}: {}", def.about);
+        }
     }
 
     #[test]

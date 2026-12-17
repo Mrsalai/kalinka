@@ -2514,20 +2514,28 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index != PAD {
         return;
     }
-    let feedback = Feedback::current();
-    if !feedback.enabled() {
-        return;
-    }
     let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+    // Show the title's request before the host scales or drops it (offline
+    // meter, no controller and HID paths included).
+    larp_gpu::overlay::rumble::report(
+        speed(low),
+        speed(high),
+        left_trigger,
+        right_trigger,
+    );
+    let feedback = Feedback::current();
+    if !feedback.enabled() {
+        return;
+    }
     if playstation::enabled() {
         playstation::set_levels(feedback, left_trigger, right_trigger);
     }
-    let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
     // this from its input update; the host's call can block, and under the

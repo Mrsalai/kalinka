@@ -6,7 +6,7 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 import {
-  dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys, percentageSlider, segmentedTitleControls,
+  dualsenseFields, friendlyDescriptions, graphicsTabFields, launchFields, pathFields, percentageKeys, percentageSlider, segmentedTitleControls,
 } from '../src/controls.ts'
 import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
 import {
@@ -62,6 +62,27 @@ test('Game pairs the experimental rain toggle with its live F10 override', () =>
   assert.ok(game.keys.includes('rainFix'))
   assert.ok(game.keys.includes('rain_fix'))
   assert.equal(regular.find(m => m[1] === 'rain_fix')[3], 'Now')
+})
+
+test('Display includes the experimental rumble meter with translated labels', async () => {
+  const graphics = settingsSections(definitions).find(s => s.id === 'graphics')
+  const field = launchFields.find(f => f.key === 'rumbleMeter')
+  assert.equal(field.label, 'Rumble Meter (Experimental)')
+  assert.equal(field.control, 'segmented')
+  assert.deepEqual(field.choices.map(([value]) => value), ['off', 'on', 'auto'])
+  assert.ok(graphics.keys.includes('rumbleMeter'))
+  assert.equal(graphicsTabFields[graphicsTabFields.indexOf('perf_alerts') + 1], 'rumbleMeter')
+  assert.ok(field.description.includes('Auto shows it only while rumbling'))
+  for (const [code] of LAUNCHER_LANGUAGES) {
+    if (code === 'auto' || code === 'en') continue
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    for (const key of [field.label, field.description, ...field.choices.map(([, label]) => label)]) {
+      assert.ok(catalog[key]?.trim(), code + ' missing ' + key)
+    }
+    for (const key of [field.label, field.description]) {
+      assert.notEqual(catalog[key], key, code + ' untranslated ' + key)
+    }
+  }
 })
 
 const stickKeys = ['left_stick_sensitivity', 'left_stick_curve', 'right_stick_sensitivity', 'right_stick_curve']

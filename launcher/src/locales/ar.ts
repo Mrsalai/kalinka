@@ -1421,5 +1421,13 @@ export default {
   "You're up to date": "لديك أحدث إصدار",
   "Your settings, saves and shader cache are kept.": "سيُحتفظ بإعداداتك وملفات الحفظ وذاكرة التخزين المؤقت للمظللات.",
   "{0} {1} + {0} FG 2×": "{0} {1} + توليد الإطارات بتقنية {0} 2×",
-  "{0} · {1} video memory": "{0} · ذاكرة الفيديو: {1}"
+  "{0} · {1} video memory": "{0} · ذاكرة الفيديو: {1}",
+  "Rumble Meter (Experimental)": "مقياس اهتزاز وحدة التحكم (تجريبي)",
+  "Shows the title's rumble requests as LOW/HIGH bars with percentages and history, even with no controller connected. Auto shows it only while rumbling.": "يعرض طلبات اهتزاز اللعبة على شكل شريطين LOW/HIGH مع النسب والمخطط الزمني، حتى بدون توصيل وحدة تحكم. يعرضه الوضع التلقائي أثناء الاهتزاز فقط.",
+  "Rumble Meter override (F10)": "تجاوز مقياس اهتزاز وحدة التحكم (F10)",
+  "Rumble Meter X offset (F10)": "إزاحة مقياس الاهتزاز X (F10)",
+  "Rumble Meter Y offset (F10)": "إزاحة مقياس الاهتزاز Y (F10)",
+  "Default follows the launcher's rumble meter switch. Off hides the meter, On keeps it visible, Auto shows it while rumbling.": "يتبع الافتراضي مفتاح مقياس الاهتزاز في المشغّل. إيقاف التشغيل يخفي المقياس، والتشغيل يبقيه ظاهرًا، والتلقائي يعرضه أثناء الاهتزاز فقط.",
+  "Moves the rumble meter left or right by a share of the screen width: 0% is the right side, -100% the left edge.": "يحرك مقياس الاهتزاز يسارًا أو يمينًا بنسبة من عرض الشاشة: 0% هو الجانب الأيمن، و-100% الحافة اليسرى.",
+  "Moves the rumble meter up or down by a share of the screen height: 0% is the middle of the right side, positive up, negative down.": "يحرك مقياس الاهتزاز أعلى أو أسفل بنسبة من ارتفاع الشاشة: 0% هو منتصف الجانب الأيمن، والقيم الموجبة إلى الأعلى والسالبة إلى الأسفل."
 } satisfies Record<string, string>

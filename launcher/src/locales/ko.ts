@@ -1632,5 +1632,13 @@ export default {
   "You're up to date": "최신 버전입니다",
   "Your settings, saves and shader cache are kept.": "설정, 저장 데이터, 셰이더 캐시는 유지됩니다.",
   "{0} {1} + {0} FG 2×": "{0} {1} + {0} 2× 프레임 생성",
-  "{0} · {1} video memory": "{0} · 비디오 메모리 {1}"
+  "{0} · {1} video memory": "{0} · 비디오 메모리 {1}",
+  "Rumble Meter (Experimental)": "컨트롤러 진동 미터 (실험적)",
+  "Shows the title's rumble requests as LOW/HIGH bars with percentages and history, even with no controller connected. Auto shows it only while rumbling.": "컨트롤러가 연결되어 있지 않아도 게임의 진동 요청을 LOW/HIGH 막대로 표시하며 백분율과 기록을 함께 보여줍니다. 자동 모드에서는 진동 중에만 표시됩니다.",
+  "Rumble Meter override (F10)": "진동 표시기 덮어쓰기 (F10)",
+  "Rumble Meter X offset (F10)": "진동 표시기 X 오프셋 (F10)",
+  "Rumble Meter Y offset (F10)": "진동 표시기 Y 오프셋 (F10)",
+  "Default follows the launcher's rumble meter switch. Off hides the meter, On keeps it visible, Auto shows it while rumbling.": "기본값은 런처의 진동 표시기 스위치를 따릅니다. 끄기는 표시기를 숨기고, 켜기는 계속 표시하며, 자동은 진동할 때만 표시합니다.",
+  "Moves the rumble meter left or right by a share of the screen width: 0% is the right side, -100% the left edge.": "화면 너비에 대한 비율로 진동 표시기를 왼쪽이나 오른쪽으로 이동합니다. 0%는 오른쪽, -100%는 왼쪽 끝입니다.",
+  "Moves the rumble meter up or down by a share of the screen height: 0% is the middle of the right side, positive up, negative down.": "화면 높이에 대한 비율로 진동 표시기를 위나 아래로 이동합니다. 0%는 오른쪽 중앙이며 양수는 위쪽, 음수는 아래쪽입니다."
 } satisfies Record<string, string>
