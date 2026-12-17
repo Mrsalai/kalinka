@@ -374,6 +374,18 @@ pub(crate) fn dlss_wanted() -> bool {
     }
 }
 
+/// Frames DLSS Frame Generation is asked to generate to each of the title's
+/// (within what it offers; 0: off, another generator or XeSS).
+pub(crate) fn dlss_wanted_count() -> u32 {
+    if crate::xefg::on() {
+        return 0;
+    }
+    match wanted() {
+        (Generator::Dlss, count) => count,
+        _ => 0,
+    }
+}
+
 /// The frames generated to each of the title's as of its last present (0:
 /// off), and the generator (its index and one; 0: off). A stopped side
 /// can still own in-flight submissions.

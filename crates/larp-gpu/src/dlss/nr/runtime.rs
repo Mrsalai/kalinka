@@ -461,17 +461,60 @@ impl Evidence {
         self.conflict(
             super::DIRECT_LEGACY.load(std::sync::atomic::Ordering::Relaxed),
             crate::streamline::mfg_unlocker_resident(),
-            || dlss_fg(crate::dlssfg::dlss_wanted(), crate::dlssfg::running()),
+            || {
+                dlss_generated(
+                    crate::dlssfg::dlss_wanted_count(),
+                    crate::dlssfg::running(),
+                    crate::dlssfg::generated_each(),
+                )
+            },
         )
     }
 
-    fn conflict(&self, allow: bool, resident: bool, fg: impl FnOnce() -> bool) -> bool {
-        self.card == Card::Legacy && self.route == Route::OpenNrDirect && !allow && resident && fg()
+    /// openNR direct pauses only while the MFG Unlocker actually generates
+    /// for DLSS FG (#3756: 4x + Unlocker hangs the GPU). RTX 40 / RTX Ada
+    /// generate one frame (2x) natively, so a resident Unlocker is idle
+    /// there at 2x (#3785, the launcher presets load it for every DLSS FG).
+    /// RTX 20/30 have no native FG: any DLSS FG count goes through it.
+    fn conflict(&self, allow: bool, resident: bool, generated: impl FnOnce() -> u32) -> bool {
+        self.card == Card::Legacy
+            && self.route == Route::OpenNrDirect
+            && !allow
+            && resident
+            && unlocker_generates(native_fg(&self.model), generated())
     }
 }
 
-fn dlss_fg(wanted: bool, running: Option<crate::dlssfg::Generator>) -> bool {
-    wanted || matches!(running, Some(crate::dlssfg::Generator::Dlss))
+/// Whether DLSS FG generating `generated` frames to each of the title's
+/// needs the MFG Unlocker on a card with (`native`) or without native FG.
+fn unlocker_generates(native: bool, generated: u32) -> bool {
+    generated > u32::from(native)
+}
+
+/// The most DLSS frames asked for or running: `wanted` (0: off), and while
+/// DLSS runs at least one, or `each` as of its last present.
+fn dlss_generated(wanted: u32, running: Option<crate::dlssfg::Generator>, each: u32) -> u32 {
+    match running {
+        Some(crate::dlssfg::Generator::Dlss) => wanted.max(each).max(1),
+        _ => wanted,
+    }
+}
+
+/// Ada Lovelace (GeForce RTX 40, RTX Ada workstation and laptop GPUs)
+/// generates one DLSS frame natively; RTX 20/30 and A-series do not.
+fn native_fg(model: &str) -> bool {
+    let name = model.to_ascii_uppercase();
+    let words: Vec<&str> = name.trim_end_matches('\0').split_ascii_whitespace().collect();
+    if words.contains(&"ADA") {
+        return true;
+    }
+    words.windows(2).any(|pair| {
+        let digits = pair[1]
+            .strip_suffix("TI")
+            .or_else(|| pair[1].strip_suffix('D'))
+            .unwrap_or(pair[1]);
+        pair[0] == "RTX" && matches!(digits.as_bytes(), [b'4', b'0', b'1'..=b'9', b'0'..=b'9'])
+    })
 }
 
 struct Selection {
@@ -798,15 +841,16 @@ mod tests {
             driver: Some(MIN_DRIVER),
             route: Route::OpenNrDirect,
         };
+        // No native FG: any DLSS FG count runs through the Unlocker.
         for (wanted, running, blocked) in [
-            (false, None, false), // FG off or XeSS
-            (true, None, true),
-            (false, Some(Dlss), true),
-            (true, Some(Fsr), true),
-            (false, Some(Fsr), false),
-            (false, None, false),
+            (0, None, false), // FG off or XeSS
+            (1, None, true),
+            (0, Some(Dlss), true),
+            (1, Some(Fsr), true),
+            (0, Some(Fsr), false),
+            (3, None, true),
         ] {
-            let fg = || dlss_fg(wanted, running);
+            let fg = || dlss_generated(wanted, running, 0);
             assert_eq!(evidence.conflict(false, true, fg), blocked);
             assert!(!evidence.conflict(false, false, fg));
             assert!(!evidence.conflict(true, true, fg));
@@ -816,10 +860,54 @@ mod tests {
             assert!(description.contains(field));
         }
         evidence.route = Route::SignedNgx;
-        assert!(!evidence.conflict(false, true, || true));
+        assert!(!evidence.conflict(false, true, || 3));
         evidence.route = Route::OpenNrDirect;
         evidence.card = Card::Blackwell;
-        assert!(!evidence.conflict(false, true, || true));
+        assert!(!evidence.conflict(false, true, || 3));
+    }
+
+    #[test]
+    fn native_fg_2x_with_a_resident_unlocker_is_not_a_conflict() {
+        use crate::dlssfg::Generator::{Dlss, Fsr};
+        for model in ["NVIDIA GeForce RTX 4070", "NVIDIA GeForce RTX 4090D", "RTX 5000 Ada Generation"] {
+            let evidence = Evidence {
+                model: model.into(),
+                card: Card::Legacy,
+                driver: Some(MIN_DRIVER),
+                route: Route::OpenNrDirect,
+            };
+            for (wanted, running, each, blocked) in [
+                (0, None, 0, false),
+                (1, None, 0, false),         // presets: FG 2x, native (#3785)
+                (1, Some(Dlss), 1, false),
+                (0, Some(Dlss), 0, false),
+                (2, None, 0, true),          // 3x needs the Unlocker
+                (3, Some(Dlss), 3, true),    // 4x (#3756)
+                (1, Some(Dlss), 3, true),    // still generating 4x
+                (3, Some(Fsr), 0, true),
+            ] {
+                let fg = || dlss_generated(wanted, running, each);
+                assert_eq!(evidence.conflict(false, true, fg), blocked, "{model} {wanted} {each}");
+                assert!(!evidence.conflict(false, false, fg));
+                assert!(!evidence.conflict(true, true, fg));
+            }
+        }
+    }
+
+    #[test]
+    fn native_fg_is_ada_only() {
+        for (model, native) in [
+            ("NVIDIA GeForce RTX 4060 Laptop GPU", true),
+            ("NVIDIA GeForce RTX 4080 SUPER", true),
+            ("GeForce RTX 4070Ti", true),
+            ("NVIDIA RTX 2000 Ada Generation Laptop GPU", true),
+            ("NVIDIA GeForce RTX 3090", false),
+            ("NVIDIA GeForce RTX 2080 Ti", false),
+            ("NVIDIA RTX A4500", false),
+            ("NVIDIA RTX A4000 Laptop GPU", false),
+        ] {
+            assert_eq!(native_fg(model), native, "{model}");
+        }
     }
 
     #[test]
