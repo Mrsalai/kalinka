@@ -359,7 +359,7 @@ mod tests {
             compatibility_mode: false,
             diagnostics: Diagnostics::default(),
         };
-        let (message, startup, crash) = diagnose_exit(Kind::Play, &report, temp.path(), temp.path(), None);
+        let (message, _, startup, crash) = diagnose_exit(Kind::Play, &report, temp.path(), temp.path(), None);
         let crash = crash.unwrap();
         assert_eq!(startup, None);
         assert!(message.contains("NVIDIA / Frame Gen driver"));

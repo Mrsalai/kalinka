@@ -1421,5 +1421,9 @@ export default {
   "You're up to date": "En son sürümü kullanıyorsunuz",
   "Your settings, saves and shader cache are kept.": "Ayarlarınız, oyun kayıtlarınız ve shader önbelleği korunur.",
   "{0} {1} + {0} FG 2×": "{0} {1} + {0} 2× kare oluşturma",
-  "{0} · {1} video memory": "{0} · Ekran kartı belleği: {1}"
+  "{0} · {1} video memory": "{0} · Ekran kartı belleği: {1}",
+  "CPU and RAM stability": "CPU ve RAM kararlılığı",
+  "No hardware errors logged by Windows in the last 7 days.": "Windows son 7 günde donanım hatası kaydetmedi.",
+  "{0} hardware errors logged by Windows (WHEA-Logger) in the last 7 days. An unstable CPU or RAM (overclock, XMP/EXPO, PBO) causes random crashes, often during shader preparation. Reset the BIOS to defaults or lower the CPU clock before changing drivers.": "Windows son 7 günde {0} donanım hatası kaydetti (WHEA-Logger). Kararsız CPU veya RAM (hız aşırtma, XMP/EXPO, PBO), çoğunlukla shader hazırlığı sırasında rastgele çökmelere neden olur. Sürücü değiştirmeden önce BIOS'u varsayılanlara sıfırlayın veya CPU saat hızını düşürün.",
+  "VODKA crashed and Windows logged CPU or RAM hardware errors (WHEA-Logger) today. An unstable CPU or RAM (overclock, XMP/EXPO, PBO) is the likely cause, not the GPU driver: reset the BIOS to defaults or lower the CPU clock, then try again. Details: PC Setup.": "VODKA çöktü ve Windows bugün CPU veya RAM donanım hataları kaydetti (WHEA-Logger). Olası neden GPU sürücüsü değil, kararsız CPU veya RAM'dir (hız aşırtma, XMP/EXPO, PBO): BIOS'u varsayılanlara sıfırlayın veya CPU saat hızını düşürün, ardından tekrar deneyin. Ayrıntılar: PC Kurulumu."
 } satisfies Record<string, string>

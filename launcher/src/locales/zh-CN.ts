@@ -1616,5 +1616,9 @@ export default {
   "You're up to date": "已是最新版本",
   "Your settings, saves and shader cache are kept.": "设置、存档和着色器缓存都会保留。",
   "{0} {1} + {0} FG 2×": "{0} {1}模式 + {0} 2× 帧生成",
-  "{0} · {1} video memory": "{0} · {1} 显存"
+  "{0} · {1} video memory": "{0} · {1} 显存",
+  "CPU and RAM stability": "CPU 和内存稳定性",
+  "No hardware errors logged by Windows in the last 7 days.": "过去 7 天内 Windows 未记录硬件错误。",
+  "{0} hardware errors logged by Windows (WHEA-Logger) in the last 7 days. An unstable CPU or RAM (overclock, XMP/EXPO, PBO) causes random crashes, often during shader preparation. Reset the BIOS to defaults or lower the CPU clock before changing drivers.": "过去 7 天内 Windows 记录了 {0} 个硬件错误（WHEA-Logger）。不稳定的 CPU 或内存（超频、XMP/EXPO、PBO）会导致随机崩溃，常见于着色器准备期间。更换驱动程序前，请将 BIOS 恢复默认设置或降低 CPU 频率。",
+  "VODKA crashed and Windows logged CPU or RAM hardware errors (WHEA-Logger) today. An unstable CPU or RAM (overclock, XMP/EXPO, PBO) is the likely cause, not the GPU driver: reset the BIOS to defaults or lower the CPU clock, then try again. Details: PC Setup.": "VODKA 已崩溃，且 Windows 今天记录了 CPU 或内存硬件错误（WHEA-Logger）。可能原因是 CPU 或内存不稳定（超频、XMP/EXPO、PBO），而不是 GPU 驱动程序：请将 BIOS 恢复默认设置或降低 CPU 频率后重试。详情：电脑设置。"
 } satisfies Record<string, string>

@@ -1658,5 +1658,9 @@ export default {
   "You're up to date": "Vous avez la dernière version",
   "Your settings, saves and shader cache are kept.": "Vos paramètres, vos sauvegardes et le cache de shaders seront conservés.",
   "{0} {1} + {0} FG 2×": "{0} {1} + génération d’images {0} 2×",
-  "{0} · {1} video memory": "{0} · {1} de mémoire vidéo"
+  "{0} · {1} video memory": "{0} · {1} de mémoire vidéo",
+  "CPU and RAM stability": "Stabilité du CPU et de la RAM",
+  "No hardware errors logged by Windows in the last 7 days.": "Aucune erreur matérielle enregistrée par Windows au cours des 7 derniers jours.",
+  "{0} hardware errors logged by Windows (WHEA-Logger) in the last 7 days. An unstable CPU or RAM (overclock, XMP/EXPO, PBO) causes random crashes, often during shader preparation. Reset the BIOS to defaults or lower the CPU clock before changing drivers.": "{0} erreurs matérielles enregistrées par Windows (WHEA-Logger) au cours des 7 derniers jours. Un CPU ou une RAM instable (overclocking, XMP/EXPO, PBO) provoque des plantages aléatoires, souvent pendant la préparation des shaders. Réinitialisez le BIOS par défaut ou baissez la fréquence du CPU avant de changer de pilote.",
+  "VODKA crashed and Windows logged CPU or RAM hardware errors (WHEA-Logger) today. An unstable CPU or RAM (overclock, XMP/EXPO, PBO) is the likely cause, not the GPU driver: reset the BIOS to defaults or lower the CPU clock, then try again. Details: PC Setup.": "VODKA a planté et Windows a enregistré aujourd’hui des erreurs matérielles CPU ou RAM (WHEA-Logger). La cause probable est un CPU ou une RAM instable (overclocking, XMP/EXPO, PBO), pas le pilote GPU : réinitialisez le BIOS par défaut ou baissez la fréquence du CPU, puis réessayez. Détails : Configuration du PC."
 } satisfies Record<string, string>

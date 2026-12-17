@@ -49,7 +49,7 @@ pub(super) fn diagnose_exit(
     root: &Path,
     data_dir: &Path,
     vendor: Option<u32>,
-) -> (String, Option<StartupError>, Option<crash::Crash>) {
+) -> (String, Option<&'static str>, Option<StartupError>, Option<crash::Crash>) {
     let tail = crash_tail(report, root, data_dir);
     #[cfg(target_os = "linux")]
     {
@@ -57,6 +57,7 @@ pub(super) fn diagnose_exit(
         if let Some(signal) = report.exit.signal() {
             return (
                 format!("Linux runner terminated by signal {signal}"),
+                None,
                 None,
                 None,
             );
@@ -72,17 +73,30 @@ pub(super) fn diagnose_exit(
                 ),
                 None,
                 None,
+                None,
             );
         }
     }
     let code = guest_code(&tail).or_else(|| report.exit.code());
     let diagnostics = &report.diagnostics;
-    // Keep the original diagnosis in launcher.log even when the UI offers recovery.
     let message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
+    // The caller keeps the original diagnosis in launcher.log and shows this hint instead.
+    let hardware_hint = hardware_error_hint(code, crate::platform::recent_hardware_errors);
     let startup = diagnostics.startup_error(kind, code, &tail);
     let crash = (kind == Kind::Play && !report.exit.success())
         .then(|| crash::classify(code, diagnostics, &tail, startup, vendor));
-    (message, startup, crash)
+    (message, hardware_hint, startup, crash)
+}
+
+/// Access violations and illegal instructions in the same day as WHEA-Logger
+/// CPU or RAM errors point at unstable hardware, not the GPU driver (#3505).
+pub(super) fn hardware_error_hint(
+    code: Option<i32>,
+    recent_errors: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    matches!(code.map(|c| c as u32), Some(0xC000_0005 | 0xC000_001D))
+        .then(recent_errors)?
+        .then_some("VODKA crashed and Windows logged CPU or RAM hardware errors (WHEA-Logger) today. An unstable CPU or RAM (overclock, XMP/EXPO, PBO) is the likely cause, not the GPU driver: reset the BIOS to defaults or lower the CPU clock, then try again. Details: PC Setup.")
 }
 
 /// VODKA stopped on an internal error of its own (a Rust panic). Those also

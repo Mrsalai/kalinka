@@ -20,6 +20,10 @@ use std::{path::Path, process::Command};
 pub(crate) fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
     Command::new(path)
 }
+/// WHEA-Logger is Windows-only.
+pub(crate) fn recent_hardware_errors() -> bool {
+    false
+}
 pub(crate) fn run_nvprofile_elevated(_: &Path, _: &Path) -> bool {
     false
 }

@@ -482,13 +482,13 @@ fn matching_crash_file_suppresses_plain_startup_recovery() {
         "unix time 16, process 42\nwindows commit limit reached",
     )
     .unwrap();
-    assert_eq!(diagnose().1, Some(StartupError::GameBuild));
+    assert_eq!(diagnose().2, Some(StartupError::GameBuild));
     fs::write(
         &log,
         "unix time 17, process 42\nwindows commit limit reached",
     )
     .unwrap();
-    let (message, hint, crash) = diagnose();
+    let (message, _, hint, crash) = diagnose();
     assert_eq!(crash.unwrap().id, "commit-limit");
     assert!(message.contains("os error 1455"));
     assert_eq!(hint, None);
@@ -641,7 +641,7 @@ fn play_removal_uses_only_a_fresh_matching_crash_record_without_a_stderr_fault()
         report
             .diagnostics
             .observe(Kind::Play, &stdout, &stdout.text.to_ascii_lowercase());
-        let (message, startup, _) =
+        let (message, _, startup, _) =
             diagnose_exit(Kind::Play, &report, Path::new(""), temp.path(), None);
         (message, startup)
     };
@@ -860,4 +860,15 @@ fn panics_are_not_reported_as_vram_problems() {
     assert!(text.contains("internal VODKA error (0x00000065)"));
     assert!(text.contains("opt.rs:4211"));
     assert!(!text.contains("VRAM"));
+}
+
+#[test]
+fn hardware_error_hint_needs_a_crash_code_and_logged_whea_errors() {
+    let access = Some(0xC000_0005_u32 as i32);
+    let illegal = Some(0xC000_001D_u32 as i32);
+    assert!(hardware_error_hint(access, || true).is_some_and(|m| m.contains("WHEA-Logger")));
+    assert!(hardware_error_hint(illegal, || true).is_some());
+    assert_eq!(hardware_error_hint(access, || false), None);
+    assert_eq!(hardware_error_hint(Some(0xC000_0409_u32 as i32), || panic!("not queried")), None);
+    assert_eq!(hardware_error_hint(None, || panic!("not queried")), None);
 }

@@ -17,6 +17,11 @@ pub(crate) use paths::*;
 use crate::config::Config;
 use anyhow::Result;
 use std::path::Path;
+/// Windows logged CPU or RAM hardware errors (WHEA-Logger) in the last day.
+pub(crate) fn recent_hardware_errors() -> bool {
+    checks::whea_errors(24).is_some_and(|n| n > 0)
+}
+
 pub(crate) fn ready(_: &Path) -> Result<()> {
     Ok(())
 }

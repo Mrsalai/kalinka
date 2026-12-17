@@ -1421,5 +1421,9 @@ export default {
   "You're up to date": "Masz najnowszą wersję",
   "Your settings, saves and shader cache are kept.": "Ustawienia, zapisy gry i pamięć podręczna shaderów zostaną zachowane.",
   "{0} {1} + {0} FG 2×": "{0} {1} + generowanie klatek {0} 2×",
-  "{0} · {1} video memory": "{0} · pamięć wideo: {1}"
+  "{0} · {1} video memory": "{0} · pamięć wideo: {1}",
+  "CPU and RAM stability": "Stabilność CPU i RAM",
+  "No hardware errors logged by Windows in the last 7 days.": "Windows nie zarejestrował błędów sprzętowych w ciągu ostatnich 7 dni.",
+  "{0} hardware errors logged by Windows (WHEA-Logger) in the last 7 days. An unstable CPU or RAM (overclock, XMP/EXPO, PBO) causes random crashes, often during shader preparation. Reset the BIOS to defaults or lower the CPU clock before changing drivers.": "Windows zarejestrował {0} błędów sprzętowych (WHEA-Logger) w ciągu ostatnich 7 dni. Niestabilny procesor lub RAM (podkręcanie, XMP/EXPO, PBO) powoduje losowe awarie, często podczas przygotowywania shaderów. Przed zmianą sterowników przywróć domyślne ustawienia BIOS lub obniż taktowanie procesora.",
+  "VODKA crashed and Windows logged CPU or RAM hardware errors (WHEA-Logger) today. An unstable CPU or RAM (overclock, XMP/EXPO, PBO) is the likely cause, not the GPU driver: reset the BIOS to defaults or lower the CPU clock, then try again. Details: PC Setup.": "VODKA uległa awarii, a Windows zarejestrował dziś błędy sprzętowe procesora lub RAM (WHEA-Logger). Prawdopodobną przyczyną jest niestabilny procesor lub RAM (podkręcanie, XMP/EXPO, PBO), a nie sterownik GPU: przywróć domyślne ustawienia BIOS lub obniż taktowanie procesora i spróbuj ponownie. Szczegóły: Konfiguracja PC."
 } satisfies Record<string, string>

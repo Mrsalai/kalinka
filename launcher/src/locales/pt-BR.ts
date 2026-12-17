@@ -1421,5 +1421,9 @@ export default {
   "You're up to date": "Você está na versão mais recente",
   "Your settings, saves and shader cache are kept.": "As configurações, os jogos salvos e o cache de shaders serão mantidos.",
   "{0} {1} + {0} FG 2×": "{0} em {1} + {0} FG 2×",
-  "{0} · {1} video memory": "{0} · {1} de memória de vídeo"
+  "{0} · {1} video memory": "{0} · {1} de memória de vídeo",
+  "CPU and RAM stability": "Estabilidade da CPU e da RAM",
+  "No hardware errors logged by Windows in the last 7 days.": "Nenhum erro de hardware registrado pelo Windows nos últimos 7 dias.",
+  "{0} hardware errors logged by Windows (WHEA-Logger) in the last 7 days. An unstable CPU or RAM (overclock, XMP/EXPO, PBO) causes random crashes, often during shader preparation. Reset the BIOS to defaults or lower the CPU clock before changing drivers.": "O Windows registrou {0} erros de hardware (WHEA-Logger) nos últimos 7 dias. CPU ou RAM instável (overclock, XMP/EXPO, PBO) causa travamentos aleatórios, muitas vezes durante a preparação de shaders. Restaure os padrões da BIOS ou reduza o clock da CPU antes de trocar de driver.",
+  "VODKA crashed and Windows logged CPU or RAM hardware errors (WHEA-Logger) today. An unstable CPU or RAM (overclock, XMP/EXPO, PBO) is the likely cause, not the GPU driver: reset the BIOS to defaults or lower the CPU clock, then try again. Details: PC Setup.": "O VODKA travou e o Windows registrou hoje erros de hardware de CPU ou RAM (WHEA-Logger). A causa provável é CPU ou RAM instável (overclock, XMP/EXPO, PBO), não o driver da GPU: restaure os padrões da BIOS ou reduza o clock da CPU e tente novamente. Detalhes: Configuração do PC."
 } satisfies Record<string, string>
