@@ -59,6 +59,9 @@ const CALLS: [Call; 2] = [
 const SLOT_BYTES: usize = size_of::<u64>();
 
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
+/// Recoveries so far, and how many of them are logged.
+static RECOVERED: AtomicUsize = AtomicUsize::new(0);
+const LOGGED: usize = 8;
 
 /// Enables the recovery of the two [`CALLS`] for one mapped Series 1.0.2.1 image.
 /// Call before running title code, with the original title hash and mapped base.
@@ -174,11 +177,18 @@ fn recover_for(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool
     ctx.Rbp = vm as u64;
     ctx.Rdi = (call.args * SLOT_BYTES) as u64;
     ctx.Rip = (base + DISPATCH_RVA) as u64;
-    tracing::warn!(
-        script = format_args!("{:#010x}", call.program),
-        at = format_args!("{:#x}", call.next_pc),
-        "script call on an absent object: answered with 0, where the title would have ended"
-    );
+    // The faulting thread is in the title's interpreter, so it can't hold a lock of the
+    // log itself. A script that tries again every frame must not fill the log, though.
+    let times = RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
+    if times <= LOGGED {
+        tracing::warn!(
+            script = format_args!("{:#010x}", call.program),
+            at = format_args!("{:#x}", call.next_pc),
+            times,
+            "script call on an absent object: answered with 0, where the title would have ended{}",
+            if times == LOGGED { " (not logged again)" } else { "" }
+        );
+    }
     true
 }
 
