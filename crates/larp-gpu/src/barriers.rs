@@ -2121,6 +2121,58 @@ pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList7) {
     record(list, &[FULL], &[]);
 }
 
+/// The title dispatches a list records between two full barriers of
+/// [`before_dispatch`] on an NVIDIA card under Wine. A GeForce RTX 5070 Ti
+/// (620.85.02) stopped six times in the same mission in long lists of
+/// dispatches, at the same command of two of them with different shaders,
+/// once with Xid 13 `SKEDCHECK36_DEPENDENCE_COUNTER_UNDERFLOW`; with a full
+/// barrier every 64 dispatches the mission went through.
+const COMPUTE_RUN_NVIDIA_WINE: u32 = 64;
+
+fn compute_run_limit(asked: Option<&str>, nvidia: bool, wine: bool) -> u32 {
+    asked.and_then(|s| s.trim().parse().ok()).unwrap_or(if nvidia && wine { COMPUTE_RUN_NVIDIA_WINE } else { 0 })
+}
+
+/// The dispatches between two full barriers (`LARP_COMPUTE_RUN`), 0 for
+/// none.
+fn compute_run() -> u32 {
+    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let asked = std::env::var("LARP_COMPUTE_RUN").ok();
+        let limit = compute_run_limit(asked.as_deref(), larp_shader::emit::host_nvidia(), crate::host::on_wine());
+        if limit != 0 {
+            tracing::info!("compute runs: a full barrier every {limit} dispatches of a list (LARP_COMPUTE_RUN; 0: none)");
+        }
+        limit
+    })
+}
+
+/// Counts a dispatch in `run`: whether `limit` of them (0: no limit) went
+/// before it since the last barrier, so that one is due.
+fn run_is_full(run: &std::sync::atomic::AtomicU32, limit: u32) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if limit == 0 {
+        return false;
+    }
+    // One thread records a list at a time.
+    let before = run.load(Relaxed);
+    let full = before >= limit;
+    run.store(if full { 1 } else { before + 1 }, Relaxed);
+    full
+}
+
+/// Right before a title dispatch on `list`, direct or indirect: a full
+/// barrier where the list has gone [`compute_run`] dispatches without one.
+/// It only orders more than the title asked for.
+pub(crate) fn before_dispatch(list: &HostList) {
+    if run_is_full(&list.compute_run, compute_run()) {
+        list.flush_pending_barriers();
+        sync_on(&list.list7);
+        #[cfg(feature = "diagnostics")]
+        recorded(list, stats::SITE_SYNC);
+    }
+}
+
 /// What `crate::barriers` keeps of a host list's draws and barrier calls
 /// (`crate::host::HostList::barrier_marks`), for the list numbered `id`
 /// ([`HostList::id`]): taken anew when the number is not the list's now.
@@ -2637,6 +2689,25 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_runs_are_cut_on_nvidia_under_wine_only() {
+        assert_eq!(compute_run_limit(None, true, true), COMPUTE_RUN_NVIDIA_WINE);
+        assert_eq!(compute_run_limit(None, true, false), 0);
+        assert_eq!(compute_run_limit(None, false, true), 0);
+        assert_eq!(compute_run_limit(Some(" 0 "), true, true), 0);
+        assert_eq!(compute_run_limit(Some("16"), false, false), 16);
+        assert_eq!(compute_run_limit(Some("many"), true, true), COMPUTE_RUN_NVIDIA_WINE);
+    }
+
+    #[test]
+    fn a_barrier_goes_before_the_dispatch_past_each_full_run() {
+        let run = std::sync::atomic::AtomicU32::new(0);
+        let due: Vec<u32> = (1..=10).filter(|_| run_is_full(&run, 4)).collect();
+        assert_eq!(due, [5, 9]);
+        let never = std::sync::atomic::AtomicU32::new(0);
+        assert!((0..1000).all(|_| !run_is_full(&never, 0)));
+    }
 
     fn transition(mip: u32, slice: u32) -> Texture {
         Texture {
