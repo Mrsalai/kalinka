@@ -8,6 +8,7 @@ import { icons, pathsReady } from './controls'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
 import { setLanguage, t } from './i18n'
 import { updateCrashCard } from './pages/crash-card'
+import { showFirstRun } from './pages/first-run'
 import { refreshBindings } from './pages/keybinds'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
@@ -158,7 +159,12 @@ function updateChrome(): void {
   if (state.tab !== 'Play') el('play-facts')?.setAttribute('hidden', '')
   const titleEl = el('topbar-title')
   const metaEl = el('topbar-meta')
-  if (titleEl) titleEl.innerHTML = getPageTitleHtml()
+  if (titleEl) {
+    titleEl.innerHTML = getPageTitleHtml()
+    // Setup, active processes and crash recovery keep their localized headings.
+    titleEl.classList.toggle('play-cover', state.tab === 'Play' && !showFirstRun() &&
+      !state.process?.active && !state.process?.crash)
+  }
   if (metaEl) metaEl.textContent = getTopbarSubtitle()
   const recheck = el<HTMLButtonElement>('setup-recheck')
   if (recheck) {
@@ -697,10 +703,6 @@ function mountShell(): void {
 
       <div class="shell">
         <aside class="rail" aria-label="${tx('Launcher navigation')}">
-          <div class="wordmark" data-tauri-drag-region aria-label="VODKA ${tx('by skuza')}">
-            <span class="wordmark-name" data-tauri-drag-region>VODKA</span>
-            <span class="wordmark-by" data-tauri-drag-region>${tx('by skuza')}</span>
-          </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">
             ${Object.entries(pages).map(
               ([id, item]) => `
@@ -727,6 +729,10 @@ function mountShell(): void {
               </button>
             </div>
             ${updateMenu()}
+            <div class="wordmark" data-tauri-drag-region aria-label="VODKA ${tx('by skuza')}">
+              <span class="wordmark-name" data-tauri-drag-region>VODKA</span>
+              <span class="wordmark-by" data-tauri-drag-region>${tx('by skuza')}</span>
+            </div>
           </div>
         </aside>
 
