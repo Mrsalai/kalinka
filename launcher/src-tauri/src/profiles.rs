@@ -428,7 +428,8 @@ mod tests {
         assert!(loaded.launch.vsync);
         assert_eq!(values["frame_rate"], "60");
         assert!(loaded.profiles.contains_key("Quality"));
-        assert_eq!(Config::load(base).unwrap(), loaded);
+        // Compare the saved config before Linux fills in automatic paths on load.
+        assert_eq!(Config::read_saved(base).unwrap().unwrap(), loaded);
 
         let renamed = base.join("Performance.json");
         export(loaded.clone(), &renamed).unwrap();
@@ -442,7 +443,7 @@ mod tests {
         )
         .unwrap();
         assert!(edit(base, loaded.clone(), Action::Import(invalid)).is_err());
-        assert_eq!(Config::load(base).unwrap(), loaded);
+        assert_eq!(Config::read_saved(base).unwrap().unwrap(), loaded);
         assert_eq!(
             settings::load(&loaded.paths.data_dir).unwrap()["frame_rate"],
             "60"
@@ -546,7 +547,7 @@ mod tests {
         let (config, _) = edit(base, config, Action::Create("Fast".into())).unwrap();
         assert!(edit(base, config.clone(), Action::Rename("éCO".into())).is_err());
         assert!(edit(base, config.clone(), Action::Select("Missing".into())).is_err());
-        assert_eq!(Config::load(base).unwrap(), config);
+        assert_eq!(Config::read_saved(base).unwrap().unwrap(), config);
         assert!(export(config, &base.join("launcher-config.json")).is_err());
     }
 
