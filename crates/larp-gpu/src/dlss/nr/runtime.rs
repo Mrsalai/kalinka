@@ -325,6 +325,25 @@ fn compatibility(program: &Path) -> Result<Compatibility, &'static str> {
     Ok(Compatibility { copy, path })
 }
 
+/// The first NVIDIA-signed copy NGX would load, pinned for a direct load.
+fn signed_direct(
+    program: &Path,
+    model: Option<&str>,
+    extra_dirs: &[String],
+) -> Result<Compatibility, &'static str> {
+    for dir in std::iter::once(program)
+        .chain(model.map(Path::new))
+        .chain(extra_dirs.iter().map(Path::new))
+    {
+        if let Some(copy) = verify_copy(dir)? {
+            let path = dir.join(RUNTIME);
+            copy.recheck(&path)?;
+            return Ok(Compatibility { copy, path });
+        }
+    }
+    Err(MISSING)
+}
+
 // NvAPI_SYS_GetDriverAndBranchVersion (nvapi_interface.h). The minimum
 // follows the Windows driver gate in OptiScaler-NR-PreSR-MFG #60. Forcing
 // direct mode on drivers without Feature 18 support can hang the GPU.
@@ -361,6 +380,7 @@ impl Capabilities {
 enum Route {
     SignedNgx,
     OpenNrDirect,
+    SignedDirect,
 }
 
 fn select(
@@ -374,6 +394,14 @@ fn select(
     }
     if signed && caps.available == Some(1) {
         return Ok(Route::SignedNgx);
+    }
+    if signed && card == Card::Blackwell {
+        // Drivers before NGX offers feature 18 (616.xx publish no DLSSNR.*
+        // capability and fail its creation with 0xBAD0000B) still run
+        // NVIDIA's signed model when it is initialized directly, as
+        // RenoDX's DLSS 5 add-on does on the same drivers.
+        driver.ok_or("Cannot verify NVIDIA driver version for direct mode")?;
+        return Ok(Route::SignedDirect);
     }
     if card == Card::Legacy {
         // A missing driver version cannot establish that direct mode is safe.
@@ -526,10 +554,24 @@ fn discover(host: &Host) -> Result<Selection, &'static str> {
         return Err(UPDATE);
     }
     let caps = Parameters::new(ngx)?.probe();
+    tracing::info!(
+        ?card,
+        ?driver,
+        signed_copies = copies.len(),
+        available = ?caps.available,
+        needs_updated_driver = ?caps.needs_driver,
+        feature_init_result = ?caps.init_result.map(|v| format!("{v:#x}")),
+        "DLSS neural rendering: NGX capability probe"
+    );
     let route = select(card, !copies.is_empty(), driver, caps)?;
     let compat = match route {
         Route::SignedNgx => None,
         Route::OpenNrDirect => Some(compatibility(program)?),
+        Route::SignedDirect => Some(signed_direct(
+            program,
+            ngx.model_dir.as_deref(),
+            &ngx.extra_dirs,
+        )?),
     };
     tracing::info!(?route, ?driver, "DLSS neural rendering: selected runtime");
     Ok(Selection {
@@ -1017,10 +1059,14 @@ mod tests {
             for signed in [false, true] {
                 for caps in [Capabilities::default(), unsupported] {
                     let fallback = select(adapter, signed, Some(61088), caps);
-                    if expected == Card::Blackwell {
-                        assert!(fallback.is_err(), "{name} must stay signed-NGX-only");
-                    } else {
-                        assert_eq!(fallback, Ok(Route::OpenNrDirect));
+                    match (expected, signed) {
+                        // Blackwell runs only NVIDIA's signed model: through
+                        // NGX when offered, else loaded directly.
+                        (Card::Blackwell, true) => {
+                            assert_eq!(fallback, Ok(Route::SignedDirect), "{name}")
+                        }
+                        (Card::Blackwell, false) => assert_eq!(fallback, Err(MISSING), "{name}"),
+                        (Card::Legacy, _) => assert_eq!(fallback, Ok(Route::OpenNrDirect)),
                     }
                 }
             }
