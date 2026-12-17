@@ -30,6 +30,7 @@ pub(crate) struct Crash {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ImageError {
     Malformed,
+    BadFormat,
     Load,
 }
 
@@ -42,7 +43,17 @@ impl ImageError {
             && line.contains("larp-image-")
             && line.contains(".dll) failed:")
         {
-            Some(Self::Load)
+            // The Windows message is localized. Match only the numeric suffix
+            // of the loader error, including the optional relocation note.
+            let (_, reason) = line.rsplit_once(".dll) failed:")?;
+            let reason = reason
+                .strip_suffix(" (image has no relocations; its preferred base may be taken)")
+                .unwrap_or(reason);
+            if reason.ends_with("(os error 193)") {
+                Some(Self::BadFormat)
+            } else {
+                Some(Self::Load)
+            }
         } else {
             None
         }
@@ -92,6 +103,7 @@ const RULES: &[Rule] = &[
     Rule("d3d12", |e| matches!(e.startup, Some(StartupError::D3d12(_) | StartupError::EnhancedBarriers)), Likely, "Direct3D 12 could not start with the required features.", &[SYSTEM, LOGS]),
     Rule("game-build", |e| e.startup == Some(StartupError::GameBuild), Likely, "VODKA could not recognize this game build.", &[VERIFY, UPDATE]),
     Rule("malformed-image", |e| e.image == Some(ImageError::Malformed), Likely, "VODKA could not read the executable image.", &[SYSTEM, VERIFY]),
+    Rule("image-format", |e| e.image == Some(ImageError::BadFormat), Likely, "Windows rejected the generated game image as an invalid executable format (error 193).", &[VERIFY, "Check the game build reported in Logs and include it when reporting this error.", UPDATE]),
     Rule("load-image", |e| e.image == Some(ImageError::Load), Likely, "Windows could not load the cached game image.", &[LOGS, VERIFY, UPDATE]),
     Rule("panic", |e| e.panic, Likely, "VODKA stopped on an internal error.", &[UPDATE]),
     Rule("archive", |e| e.archive, Likely, "The game repeatedly failed to read an archive.", &[VERIFY, "Check the storage drive for errors."]),
@@ -399,6 +411,19 @@ mod tests {
         // Another exit status never borrows an earlier fault.
         let crash = card(1, &[DRIVER_AV], None);
         assert_eq!((crash.exception_code, crash.faulting_module), (None, None));
+    }
+
+    #[test]
+    fn image_format_requires_the_terminal_windows_code() {
+        let line = r"Error: LoadLibraryExW(C:\cache\larp-image-123.dll) failed: Formato incorrecto (os error 193)";
+        let note = " (image has no relocations; its preferred base may be taken)";
+        assert_eq!(card(1, &[line], None).id, "image-format");
+        assert_eq!(card(1, &[&format!("{line}{note}")], None).id, "image-format");
+        assert_eq!(card(1, &[&format!("  {line}{note}  \r")], None).id, "image-format");
+        assert_eq!(card(1, &[line, "Error: different"], None).id, "unknown");
+        assert_eq!(card(1, &[&line.replace("193", "1930")], None).id, "load-image");
+        let path = r"Error: LoadLibraryExW(C:\(os error 193)\larp-image-a.dll) failed: (os error 998)";
+        assert_eq!(card(1, &[path], None).id, "load-image");
     }
 
     #[test]

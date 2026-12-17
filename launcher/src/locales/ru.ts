@@ -202,6 +202,8 @@ export default {
   "VODKA could not read the executable image.": "VODKA не удалось прочитать образ исполняемого файла.",
   "VODKA could not recognize this game build.": "VODKA не удалось распознать эту сборку игры.",
   "VODKA stopped on an internal error.": "Работа VODKA прервана из-за внутренней ошибки.",
+  "Windows rejected the generated game image as an invalid executable format (error 193).": "Windows отклонила созданный образ игры из-за неверного формата исполняемого файла (ошибка 193).",
+  "Check the game build reported in Logs and include it when reporting this error.": "Проверьте версию сборки игры в журналах и укажите её в отчёте об ошибке.",
   "Windows could not load the cached game image.": "Windows не удалось загрузить образ игры из кэша.",
   "No saves found in that folder. Choose another install or a backup folder.": "В этой папке нет сохранений. Выберите другую установку или папку с резервной копией.",
   "Try again": "Повторить",

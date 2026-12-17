@@ -203,6 +203,8 @@ export default {
   "VODKA could not read the executable image.": "VODKA が実行ファイルのイメージを読み込めませんでした。",
   "VODKA could not recognize this game build.": "VODKA がこのゲームのビルドを認識できませんでした。",
   "VODKA stopped on an internal error.": "VODKA が内部エラーで停止しました。",
+  "Windows rejected the generated game image as an invalid executable format (error 193).": "生成されたゲームイメージの実行形式が無効なため、Windows が読み込みを拒否しました（エラー 193）。",
+  "Check the game build reported in Logs and include it when reporting this error.": "ログに表示されているゲームのビルドを確認し、エラー報告に記載してください。",
   "Windows could not load the cached game image.": "Windows がキャッシュされたゲームイメージを読み込めませんでした。",
   "No saves found in that folder. Choose another install or a backup folder.": "そのフォルダーにセーブデータが見つかりません。別のインストール先かバックアップフォルダーを選んでください。",
   "Try again": "再試行",
