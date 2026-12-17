@@ -16,6 +16,17 @@
 //! byte for byte the same, so the driver's own shader cache still serves
 //! what it holds, and pipelines without static samplers, AMD, Intel and Wine
 //! are as before.
+//!
+//! Under Wine, vkd3d-proton only describes a root signature's static
+//! samplers to the driver, which gives a sampler its place when the first
+//! pipeline sampling through it is compiled: root signatures do not fix the
+//! places there, and a driver cache entry made with other places is
+//! compiled again. With the workers' order changing from run to run, warm
+//! starts compiled tens of thousands of pipelines again. So under Wine the
+//! title's samplers are each made in a compute pipeline of their own, in the
+//! table's order, on every GPU ([`prime_wine`]; the same as larp's
+//! 25878b160, after larpcity/larp #1008). Blob names do not change there: a
+//! blob made with other places costs a compile, never wrong sampling.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -84,8 +95,13 @@ static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
-    if crate::host::on_wine() || !nvidia(device) {
-        return;
+    match how(crate::host::on_wine(), || nvidia(device)) {
+        Prime::InPipelines => {
+            prime_wine(device);
+            return;
+        }
+        Prime::No => return,
+        Prime::InRoots => {}
     }
     let mut roots = Vec::with_capacity(TITLE.len());
     for w in &TITLE {
@@ -100,6 +116,28 @@ pub(crate) fn prime(device: &ID3D12Device) {
     }
     tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
     let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+}
+
+/// How [`prime`] gives the driver the title's samplers in a fixed order.
+#[derive(Debug, PartialEq, Eq)]
+enum Prime {
+    /// Under Wine, on any card: vkd3d-proton places a static sampler when
+    /// it compiles a pipeline, not a root signature ([`prime_wine`]).
+    InPipelines,
+    /// Native NVIDIA: root signatures place them.
+    InRoots,
+    /// Elsewhere the order does not matter.
+    No,
+}
+
+fn how(wine: bool, nvidia: impl FnOnce() -> bool) -> Prime {
+    if wine {
+        Prime::InPipelines
+    } else if nvidia() {
+        Prime::InRoots
+    } else {
+        Prime::No
+    }
 }
 
 /// What the name of a blob takes besides its root signature: the places of
@@ -222,8 +260,140 @@ fn words(s: &StaticSampler) -> Words {
     ]
 }
 
-fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {
-    let sampler = D3D12_STATIC_SAMPLER_DESC {
+/// Under Wine: the pipelines the title's samplers were made in, kept so
+/// that the driver keeps their places.
+struct WineMade {
+    _roots: Vec<ID3D12RootSignature>,
+    _pipelines: Vec<ID3D12PipelineState>,
+}
+
+// SAFETY: D3D12 objects are free-threaded; these are only held.
+unsafe impl Send for WineMade {}
+unsafe impl Sync for WineMade {}
+
+static WINE_MADE: OnceLock<WineMade> = OnceLock::new();
+
+/// Under Wine, gives the driver the title's samplers in [`TITLE`]'s order,
+/// each by compiling a compute pipeline that samples through it. A refused
+/// one ends the order there: the places after it are the workers' again,
+/// which costs compiles, not wrong sampling.
+fn prime_wine(device: &ID3D12Device) {
+    let began = std::time::Instant::now();
+    let mut made = WineMade { _roots: Vec::with_capacity(TITLE.len()), _pipelines: Vec::with_capacity(TITLE.len()) };
+    for w in &TITLE {
+        match pipeline_with(device, w) {
+            Ok((root, pipeline)) => {
+                made._roots.push(root);
+                made._pipelines.push(pipeline);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, sampler = ?w, made = made._pipelines.len(), "static samplers (Wine): one was refused, the order ends there");
+                break;
+            }
+        }
+    }
+    tracing::info!(
+        samplers = made._pipelines.len(),
+        ms = began.elapsed().as_millis() as u64,
+        "static samplers: made first, in a fixed order (Wine, in pipelines)"
+    );
+    let _ = WINE_MADE.set(made);
+}
+
+/// [`pipeline_with`]'s shaders: one samples through `s0`, the other compares
+/// through it (for a sampler with a comparison filter); either writes what it
+/// read, so that the compiler keeps the sampler.
+const SAMPLE_SOURCE: &str = r"
+Texture2D<float4> t : register(t0);
+RWByteAddressBuffer o : register(u0);
+SamplerState s : register(s0);
+[numthreads(1, 1, 1)]
+void main() { o.Store(0, asuint(t.SampleLevel(s, float2(0.5, 0.5), 0.0).x)); }
+";
+const COMPARE_SOURCE: &str = r"
+Texture2D<float> t : register(t0);
+RWByteAddressBuffer o : register(u0);
+SamplerComparisonState s : register(s0);
+[numthreads(1, 1, 1)]
+void main() { o.Store(0, asuint(t.SampleCmpLevelZero(s, float2(0.5, 0.5), 0.5))); }
+";
+
+/// Whether sampler `w` compares: its filter's reduction type (bits 7-8) is
+/// D3D12_FILTER_REDUCTION_TYPE_COMPARISON.
+fn compares(w: &Words) -> bool {
+    (w[0] >> 7) & 3 == 1
+}
+
+/// The code of [`pipeline_with`]'s shader, compiled once per process.
+fn sampling_code(compare: bool) -> Option<&'static [u8]> {
+    static SAMPLE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    static COMPARE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    let (cell, source) = if compare { (&COMPARE, COMPARE_SOURCE) } else { (&SAMPLE, SAMPLE_SOURCE) };
+    cell.get_or_init(|| {
+        crate::host::compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .inspect_err(|e| tracing::warn!(error = %e, compare, "static samplers: the pipelines' shader did not compile"))
+            .ok()
+    })
+    .as_deref()
+}
+
+/// A compute pipeline that samples through the one static sampler `w`, and
+/// its root signature: under vkd3d-proton the driver gives `w` its place
+/// when it compiles it. Never run.
+fn pipeline_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let code = sampling_code(compares(w)).ok_or_else(windows::core::Error::empty)?;
+    let sampler = sampler_desc(w);
+    let range = D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    };
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: 1,
+        pStaticSamplers: &sampler,
+        ..Default::default()
+    };
+    // SAFETY: the descriptions point at locals that live through the calls;
+    // the blob is read in full before it is released; the pipeline's
+    // description borrows `root` without a reference of its own, and `root`
+    // outlives the call.
+    unsafe {
+        let mut blob: Option<ID3DBlob> = None;
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+        let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        let pipeline_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        let pipeline = device.CreateComputePipelineState(&pipeline_desc)?;
+        Ok((root, pipeline))
+    }
+}
+
+/// `w` as the host is given it, at `s0`, seen by every stage.
+fn sampler_desc(w: &Words) -> D3D12_STATIC_SAMPLER_DESC {
+    D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER(w[0] as i32),
         AddressU: D3D12_TEXTURE_ADDRESS_MODE(w[1] as i32),
         AddressV: D3D12_TEXTURE_ADDRESS_MODE(w[2] as i32),
@@ -237,7 +407,11 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
         ShaderRegister: 0,
         RegisterSpace: 0,
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-    };
+    }
+}
+
+fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {
+    let sampler = sampler_desc(w);
     let desc = D3D12_ROOT_SIGNATURE_DESC { NumStaticSamplers: 1, pStaticSamplers: &sampler, ..Default::default() };
     // SAFETY: the description points at `sampler`, which lives through the
     // call; the blob is read before it is released.
@@ -253,6 +427,52 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wine_orders_the_samplers_in_pipelines_on_every_card() {
+        // Under Wine the order comes from pipelines whatever the vendor (the
+        // card is not even asked); natively only NVIDIA needs it, in roots.
+        assert_eq!(how(true, || panic!("the card is not asked under Wine")), Prime::InPipelines);
+        assert_eq!(how(false, || true), Prime::InRoots);
+        assert_eq!(how(false, || false), Prime::No);
+    }
+
+    #[test]
+    fn the_titles_comparing_samplers_are_the_ones_with_a_comparison() {
+        // A comparing sampler is primed through SampleCmp, the others
+        // through Sample: the shader must match how the title uses it.
+        for w in &TITLE {
+            assert_eq!(compares(w), w[6] != 1, "{w:x?}");
+        }
+        assert_eq!(TITLE.iter().filter(|w| compares(w)).count(), 2);
+    }
+
+    #[test]
+    fn the_priming_shaders_compile() {
+        assert!(sampling_code(false).is_some_and(|c| !c.is_empty()));
+        assert!(sampling_code(true).is_some_and(|c| !c.is_empty()));
+    }
+
+    #[test]
+    fn a_primed_sampler_reaches_the_host_as_the_title_gave_it() {
+        for w in &TITLE {
+            let d = sampler_desc(w);
+            let back = [
+                d.Filter.0 as u32,
+                d.AddressU.0 as u32,
+                d.AddressV.0 as u32,
+                d.AddressW.0 as u32,
+                d.MipLODBias.to_bits(),
+                d.MaxAnisotropy,
+                d.ComparisonFunc.0 as u32,
+                d.BorderColor.0 as u32,
+                d.MinLOD.to_bits(),
+                d.MaxLOD.to_bits(),
+            ];
+            assert_eq!(&back, w);
+            assert_eq!((d.ShaderRegister, d.RegisterSpace), (0, 0));
+        }
+    }
 
     fn sampler(w: &Words) -> StaticSampler {
         StaticSampler {
