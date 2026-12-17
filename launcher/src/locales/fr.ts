@@ -1535,7 +1535,7 @@ export default {
   "Volumetric full resolution": "Effets volumétriques en pleine résolution",
   "Volumetric lighting quality": "Qualité de l’éclairage volumétrique",
   "Volumetrics quality": "Qualité des effets volumétriques",
-  "W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving.": "W/S accélérateur et frein, Espace frein à main (voitures) / saut de bateau (bateaux) / conduite auto (cinématique). Aéronefs : W/S poussée, Maj/Ctrl tangage, Q/E lacet, G train d’atterrissage. F5 désactive en direct.",
+  "W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving. With default driving controls, Shift and Ctrl move the left stick up and down for vehicle tools. With default pilot controls, Space sends RB to spray.": "W/S accélérateur et frein, Espace frein à main (voitures) / saut de bateau (bateaux) / conduite auto (cinématique). Aéronefs : W/S poussée, Maj/Ctrl tangage, Q/E lacet, G train d’atterrissage. F5 désactive en direct. Par défaut, en conduite, Maj et Ctrl déplacent le stick gauche vers le haut et le bas pour les outils du véhicule. Avec les commandes de vol par défaut, Espace active RB pour pulvériser.",
   "Wait for runtime installation to finish before updating.": "Attendez la fin de l’installation des composants avant de mettre à jour.",
   "Walk backward or brake/reverse vehicles.": "Reculer à pied, freiner ou faire marche arrière en véhicule.",
   "Walk, run, or accelerate vehicles forward.": "Marcher, courir ou accélérer en véhicule vers l’avant.",

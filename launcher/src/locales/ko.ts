@@ -1515,7 +1515,7 @@ export default {
   "Volumetric full resolution": "볼류메트릭 효과 최대 해상도",
   "Volumetric lighting quality": "볼류메트릭 조명 품질",
   "Volumetrics quality": "볼류메트릭 효과 품질",
-  "W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving.": "W/S 가속·브레이크, Space 사이드 브레이크(차량)·점프(보트)·자동 주행(시네마틱). 항공기: W/S 스로틀, Shift/Ctrl 피치, Q/E 방향타, G 랜딩 기어. F5로 실시간 전환합니다.",
+  "W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving. With default driving controls, Shift and Ctrl move the left stick up and down for vehicle tools. With default pilot controls, Space sends RB to spray.": "W/S 가속·브레이크, Space 사이드 브레이크(차량)·점프(보트)·자동 주행(시네마틱). 항공기: W/S 스로틀, Shift/Ctrl 피치, Q/E 방향타, G 랜딩 기어. F5로 실시간 전환합니다. 기본 운전 설정에서는 Shift와 Ctrl로 왼쪽 스틱을 위아래로 움직여 차량 장비를 조작합니다. 기본 비행 조작에서는 스페이스바를 누르면 분사합니다(RB).",
   "Wait for runtime installation to finish before updating.": "런타임 설치가 완료된 후 업데이트를 진행하세요.",
   "Walk backward or brake/reverse vehicles.": "뒤로 걷거나 차량 브레이크·후진을 합니다.",
   "Walk, run, or accelerate vehicles forward.": "앞으로 걷기·달리기 또는 차량 가속을 합니다.",

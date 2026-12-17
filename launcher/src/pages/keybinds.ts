@@ -469,7 +469,7 @@ function renderKeybindsTab(): string {
           'Scroll wheel cycles weapons on foot and items inside the Weapon Wheel (Map zoom and Menus unaffected).')}
 
         ${renderBindingSwitch('keyboardDriving', 'Per-Seat Keyboard Driving & Aircraft',
-          'W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving.')}
+          'W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving. With default driving controls, Shift and Ctrl move the left stick up and down for vehicle tools. With default pilot controls, Space sends RB to spray.')}
 
         <div class="setting-row" data-row-key="vehicleAutoCenter">
           <div class="setting-info">

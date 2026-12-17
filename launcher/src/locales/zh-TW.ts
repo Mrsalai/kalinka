@@ -1531,7 +1531,7 @@ export default {
   "Volumetric full resolution": "全解析度體積效果",
   "Volumetric lighting quality": "體積光品質",
   "Volumetrics quality": "體積效果品質",
-  "W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving.": "W/S 加速或剎車，空格用於汽車手剎、船隻躍起或電影視角自動駕駛。飛行器：W/S 控制油門，Shift/Ctrl 控制俯仰，Q/E 控制偏航，G 收放起落架。可按 F5 即時關閉。",
+  "W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving. With default driving controls, Shift and Ctrl move the left stick up and down for vehicle tools. With default pilot controls, Space sends RB to spray.": "W/S 加速或剎車，空格用於汽車手剎、船隻躍起或電影視角自動駕駛。飛行器：W/S 控制油門，Shift/Ctrl 控制俯仰，Q/E 控制偏航，G 收放起落架。可按 F5 即時關閉。 使用預設駕駛按鍵時，Shift 和 Ctrl 分別對應左搖桿向上和向下，可操作車輛工具。 使用預設飛行按鍵時，按空白鍵噴灑（RB）。",
   "Wait for runtime installation to finish before updating.": "請等待執行環境安裝完成，再更新啟動器。",
   "Walk backward or brake/reverse vehicles.": "步行後退，或駕駛載具剎車及倒車。",
   "Walk, run, or accelerate vehicles forward.": "步行、奔跑或駕駛載具向前加速。",

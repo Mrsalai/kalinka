@@ -1312,7 +1312,7 @@ export default {
   "Volumetric full resolution": "Volumetrische Effekte in voller Auflösung",
   "Volumetric lighting quality": "Qualität volumetrischer Beleuchtung",
   "Volumetrics quality": "Qualität volumetrischer Effekte",
-  "W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving.": "W/S zum Gasgeben und Bremsen, Space für Handbremse (Auto), Sprung (Boot) oder automatisches Fahren (Kinoperspektive). Im Flug: W/S Schub, Shift/Ctrl Nicken, Q/E Drehen, G Fahrwerk. Mit F5 schaltest du die Funktion im Spiel aus.",
+  "W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving. With default driving controls, Shift and Ctrl move the left stick up and down for vehicle tools. With default pilot controls, Space sends RB to spray.": "W/S zum Gasgeben und Bremsen, Space für Handbremse (Auto), Sprung (Boot) oder automatisches Fahren (Kinoperspektive). Im Flug: W/S Schub, Shift/Ctrl Nicken, Q/E Drehen, G Fahrwerk. Mit F5 schaltest du die Funktion im Spiel aus. Mit der Standardbelegung für Fahrzeuge bewegen Umschalt und Strg den linken Stick für Anbaugeräte nach oben und unten. Mit der Standardbelegung im Flug sendet die Leertaste RB zum Sprühen.",
   "Wait for runtime installation to finish before updating.": "Warte mit dem Update, bis die Runtime-Installation abgeschlossen ist.",
   "Walk backward or brake/reverse vehicles.": "Rückwärts gehen oder im Fahrzeug bremsen bzw. rückwärtsfahren.",
   "Walk, run, or accelerate vehicles forward.": "Vorwärts gehen, rennen oder im Fahrzeug Gas geben.",

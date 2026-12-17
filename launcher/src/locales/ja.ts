@@ -1250,7 +1250,7 @@ export default {
   "Volumetric full resolution": "ボリュメトリックのフル解像度",
   "Volumetric lighting quality": "ボリュメトリックライティングの品質",
   "Volumetrics quality": "ボリュメトリックの品質",
-  "W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving.": "W/S でアクセルとブレーキ、Space でハンドブレーキ、ボートジャンプ、シネマティック自動運転。飛行中は W/S でスロットル、Shift/Ctrl でピッチ、Q/E でヨー、G でランディングギアを操作します。F5 でキーボード運転を切り替えます。",
+  "W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving. With default driving controls, Shift and Ctrl move the left stick up and down for vehicle tools. With default pilot controls, Space sends RB to spray.": "W/S でアクセルとブレーキ、Space でハンドブレーキ、ボートジャンプ、シネマティック自動運転。飛行中は W/S でスロットル、Shift/Ctrl でピッチ、Q/E でヨー、G でランディングギアを操作します。F5 でキーボード運転を切り替えます。 標準の運転操作では、Shift と Ctrl で左スティックを上下に動かし、車両の装備を操作できます。 操縦時の初期設定ではスペースキーで噴霧（RB）します。",
   "Wait for runtime installation to finish before updating.": "更新する前に、ランタイムのインストールが終わるまでお待ちください。",
   "Warm editorial white": "温かみのあるエディトリアルホワイト",
   "Water & Reflections": "水と反射",

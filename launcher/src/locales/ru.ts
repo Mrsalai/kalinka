@@ -1552,7 +1552,7 @@ export default {
   "Volumetric full resolution": "Объёмные эффекты в полном разрешении",
   "Volumetric lighting quality": "Качество объёмного освещения",
   "Volumetrics quality": "Качество объёмных эффектов",
-  "W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving.": "W/S — газ и тормоз. Пробел — ручник, прыжок лодки или автопилот в кинорежиме. В воздухе: W/S — тяга, Shift/Ctrl — тангаж, Q/E — поворот, G — шасси. Нажмите F5 в игре для отключения.",
+  "W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving. With default driving controls, Shift and Ctrl move the left stick up and down for vehicle tools. With default pilot controls, Space sends RB to spray.": "W/S — газ и тормоз. Пробел — ручник, прыжок лодки или автопилот в кинорежиме. В воздухе: W/S — тяга, Shift/Ctrl — тангаж, Q/E — поворот, G — шасси. Нажмите F5 в игре для отключения. При стандартном управлении транспортом Shift и Ctrl отклоняют левый стик вверх и вниз для работы с навесным оборудованием. При стандартном управлении в полёте пробел включает распыление (RB).",
   "Wait for runtime installation to finish before updating.": "Дождитесь окончания установки компонентов перед обновлением.",
   "Walk backward or brake/reverse vehicles.": "Движение назад, торможение или задний ход.",
   "Walk, run, or accelerate vehicles forward.": "Ходьба, бег или ускорение транспорта.",

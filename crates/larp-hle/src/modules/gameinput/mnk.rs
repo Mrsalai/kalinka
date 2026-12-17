@@ -4867,6 +4867,22 @@ mod tests {
     }
 
     #[test]
+    fn driving_keeps_vertical_stick_independent_of_mouse_and_pedals() {
+        let b = stock_bindings();
+        let drive = |vks: &[u8]| flight_pad(&b, vks, Seat::Driver, UiMode::None);
+        // Mouse1 is held throughout, as with a vehicle attachment (#2313).
+        let throttle = drive(&[1, b'W']);
+        assert_eq!((throttle.right_trigger, throttle.left_y), (1.0, 0.0));
+        let brake = drive(&[1, b'S']);
+        assert_eq!((brake.left_trigger, brake.left_y), (1.0, 0.0));
+        for (vk, y) in [(0xA0, 1.0), (0xA1, 1.0), (0xA2, -1.0), (0xA3, -1.0)] {
+            let pad = drive(&[1, vk]);
+            assert_eq!(pad.left_y, y);
+            assert_ne!(pad.buttons & RIGHT_SHOULDER, 0);
+        }
+    }
+
+    #[test]
     fn aircraft_defaults_and_old_files_separate_throttle_pitch_and_gear() {
         for b in [parse(DEFAULT_BINDINGS_INI).unwrap(), stock_bindings()] {
             let fly = |vks| flight_pad(&b, vks, Seat::AircraftPilot, UiMode::None);

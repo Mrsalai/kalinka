@@ -1312,7 +1312,7 @@ export default {
   "Volumetric full resolution": "التأثيرات الحجمية بالدقة الكاملة",
   "Volumetric lighting quality": "جودة الإضاءة الحجمية",
   "Volumetrics quality": "جودة التأثيرات الحجمية",
-  "W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving.": "استخدم W/S للتسارع والفرملة، وSpace لفرامل اليد في السيارات أو القفز بالقوارب أو القيادة التلقائية في الوضع السينمائي. في الطائرات: W/S لدواسة الوقود، وShift/Ctrl لخفض المقدمة ورفعها، وQ/E لتوجيه المقدمة، وG لعجلات الهبوط. اضغط F5 للتعطيل أثناء اللعب.",
+  "W/S gas and brake, Space for handbrake, boat jump or cinematic Auto Drive. In flight, W/S control throttle, Shift/Ctrl pitch, Q/E yaw and G landing gear. F5 toggles keyboard driving. With default driving controls, Shift and Ctrl move the left stick up and down for vehicle tools. With default pilot controls, Space sends RB to spray.": "استخدم W/S للتسارع والفرملة، وSpace لفرامل اليد في السيارات أو القفز بالقوارب أو القيادة التلقائية في الوضع السينمائي. في الطائرات: W/S لدواسة الوقود، وShift/Ctrl لخفض المقدمة ورفعها، وQ/E لتوجيه المقدمة، وG لعجلات الهبوط. اضغط F5 للتعطيل أثناء اللعب. في إعدادات القيادة الافتراضية، يحرك Shift وCtrl العصا اليسرى لأعلى ولأسفل لتشغيل أدوات المركبة. في إعدادات الطيران الافتراضية، اضغط على مفتاح المسافة للرش (RB).",
   "Wait for runtime installation to finish before updating.": "انتظر حتى يكتمل تثبيت مكونات التشغيل قبل التحديث.",
   "Walk backward or brake/reverse vehicles.": "المشي للخلف أو الفرملة أو الرجوع بالمركبة.",
   "Walk, run, or accelerate vehicles forward.": "المشي أو الجري أو التسارع بالمركبة إلى الأمام.",
