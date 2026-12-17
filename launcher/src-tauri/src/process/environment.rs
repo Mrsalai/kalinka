@@ -57,6 +57,16 @@ pub(super) fn overlay_theme_env(theme: &config::Theme) -> String {
     parts.join(";")
 }
 
+/// Language the in-game overlay should render its Chinese strings in, taken from the
+/// launcher's own language setting. `auto` (and an empty value) resolves to the system
+/// language, matching what the launcher itself picks on first start.
+pub(super) fn overlay_language(config: &config::Config) -> String {
+    match config.language.trim() {
+        "" | "auto" => crate::config::system_language().unwrap_or_else(|| "en".to_string()),
+        other => other.to_string(),
+    }
+}
+
 /// The `LARP_*` variables `prepare_command` sets (or leaves unset on purpose) from the
 /// launcher's settings. The settings page's own launch keys (`SETTINGS` entries with an `env`,
 /// such as `LARP_RESOLUTION`) are managed too, through [`is_managed_larp_env`].
@@ -73,6 +83,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_STREAMLINE_DIR",
     "LARP_MNK_BINDINGS",
     "LARP_OVERLAY_THEME",
+    "LARP_UI_LANG",
     "LARP_XESS_FG",
     "LARP_MFG_UNLOCKER",
     "LARP_DLSS_PRESET",
@@ -262,6 +273,7 @@ pub(super) fn build(
             child.env("LARP_MNK_BINDINGS", bindings);
         }
         child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
+        child.env("LARP_UI_LANG", overlay_language(config));
     }
 
     // Balanced looks up Play's warm manifest before checking previously drawn shaders.
