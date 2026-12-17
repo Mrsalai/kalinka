@@ -406,6 +406,9 @@ pub(crate) struct Facts {
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
     #[cfg(windows)]
     pub(crate) nvidia_driver: Option<(u32, u32)>,
+    /// AMD's driver package version (e.g. 26.11.2), from the registry.
+    #[cfg(windows)]
+    pub(crate) amd_driver: Option<(u32, u32, u32)>,
     /// Hardware (non-software) adapters.
     #[cfg(windows)]
     pub(crate) adapters: usize,
@@ -733,6 +736,46 @@ mod tests {
         assert_eq!(check.status, Status::Info);
         assert!(check.fix.is_none());
         assert!(check_driver(&facts).is_none());
+    }
+
+    #[test]
+    fn amd_driver_versions_come_from_the_matching_adapter_key() {
+        assert_eq!(amd_version("26.11.2"), Some((26, 11, 2)));
+        assert_eq!(amd_version(" 26.11 "), Some((26, 11, 0)));
+        assert_eq!(amd_version("26.11.2.1"), Some((26, 11, 2)));
+        assert_eq!(amd_version("26.11.2-rc"), Some((26, 11, 2)));
+        assert_eq!(amd_version(""), None);
+        assert_eq!(amd_version("26"), None);
+
+        let class = r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+        let versions = format!(
+            "\r\n{class}\\0000\r\n    RadeonSoftwareVersion    REG_SZ    27.1.1\r\n\r\n\
+             {class}\\0001\r\n    RadeonSoftwareVersion    REG_SZ    26.10.1\r\n\r\n"
+        );
+        let names = format!(
+            "\r\n{class}\\0000\r\n    DriverDesc    REG_SZ    AMD Radeon(TM) Graphics\r\n\r\n\
+             {class}\\0001\r\n    DriverDesc    REG_SZ    AMD Radeon RX 7900 XTX\r\n\r\n"
+        );
+        let pick = |gpu| pick_amd_driver(&versions, &names, gpu);
+        assert_eq!(pick("amd radeon rx 7900 xtx"), Some((26, 10, 1)));
+        assert_eq!(pick("Unknown adapter"), Some((27, 1, 1)));
+        assert_eq!(pick_amd_driver("", &names, "AMD Radeon RX 7900 XTX"), None);
+
+        let check = |version| {
+            let facts = Facts {
+                vendor: 0x1002,
+                amd_driver: Some(version),
+                ..Facts::default()
+            };
+            check_amd_driver(&facts).unwrap()
+        };
+        let current = check((26, 11, 2));
+        assert_eq!((current.id, current.status, current.fix), ("driver", Status::Ok, None));
+        assert_eq!(current.detail, "Version 26.11.2.");
+        let old = check((26, 10, 9));
+        assert_eq!((old.status, old.fix), (Status::Warn, Some("Get the latest driver")));
+        assert_eq!(old.detail, "Version 26.10.9. Older than 26.11.2: update the AMD driver.");
+        assert!(check_amd_driver(&Facts::default()).is_none());
     }
 
     #[test]

@@ -372,7 +372,8 @@ async function applySetupFix(id: string): Promise<boolean> {
     } else if (id === 'gpu') {
       await invoke<void>('open_link', { name: 'larpcity-releases' })
     } else if (id === 'driver') {
-      await invoke<void>('open_link', { name: 'nvidia-driver' })
+      const amd = state.hardware?.vendorId === 0x1002
+      await invoke<void>('open_link', { name: amd ? 'amd-driver' : 'nvidia-driver' })
     } else {
       state.setupResults[id] = await invoke<string>('pc_fix', { config: state.config, id })
     }

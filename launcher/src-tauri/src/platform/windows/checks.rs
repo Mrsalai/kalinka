@@ -124,6 +124,9 @@ pub(crate) fn facts() -> Facts {
             facts.ram_gb = memory.ullTotalPhys as f64 / (1u64 << 30) as f64;
         }
     }
+    if facts.vendor == 0x1002 {
+        facts.amd_driver = amd_driver_version(&facts.gpu);
+    }
     facts
 }
 
@@ -142,6 +145,67 @@ pub(crate) fn nvidia_version(umd: u64) -> Option<(u32, u32)> {
 
 /// The oldest NVIDIA driver the Setup tab is happy with.
 const MIN_NVIDIA_DRIVER: (u32, u32) = (572, 16);
+
+const DISPLAY_CLASS: &str =
+    r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+
+/// AMD's driver package version (e.g. 26.11.2): `RadeonSoftwareVersion` of
+/// the display adapter key whose `DriverDesc` is `gpu`, else the newest one,
+/// else the one AMD's installer keeps under `SOFTWARE\AMD\CN`.
+pub(crate) fn amd_driver_version(gpu: &str) -> Option<(u32, u32, u32)> {
+    let query = |name| run("reg.exe", &["query", DISPLAY_CLASS, "/s", "/v", name]);
+    let versions = query("RadeonSoftwareVersion").unwrap_or_default();
+    let names = query("DriverDesc").unwrap_or_default();
+    pick_amd_driver(&versions, &names, gpu).or_else(|| {
+        reg_value(r"HKLM\SOFTWARE\AMD\CN", "RadeonSoftwareVersion").and_then(|v| amd_version(&v))
+    })
+}
+
+/// Value `name` of each key in recursive `reg query /s /v name` output.
+fn values_by_key<'a>(text: &'a str, name: &str) -> Vec<(&'a str, String)> {
+    let mut key = "";
+    let mut values = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("HKEY_") {
+            key = line;
+        } else if let Some(value) = parse_reg_value(line, name) {
+            values.push((key, value));
+        }
+    }
+    values
+}
+
+pub(crate) fn pick_amd_driver(versions: &str, names: &str, gpu: &str) -> Option<(u32, u32, u32)> {
+    let names = values_by_key(names, "DriverDesc");
+    let versions: Vec<_> = values_by_key(versions, "RadeonSoftwareVersion")
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, amd_version(&value)?)))
+        .collect();
+    let adapter = |key: &str| {
+        names
+            .iter()
+            .any(|(k, name)| *k == key && name.eq_ignore_ascii_case(gpu))
+    };
+    versions
+        .iter()
+        .find(|(key, _)| adapter(key))
+        .or_else(|| versions.iter().max_by_key(|(_, version)| *version))
+        .map(|(_, version)| *version)
+}
+
+/// `26.11.2` (also `26.11` or `26.11.2.1`) as (major, minor, patch).
+pub(crate) fn amd_version(text: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = text.trim().split('.').map(|part| {
+        let digits = part.len() - part.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        part[..digits].parse::<u32>().ok()
+    });
+    let major = parts.next()??;
+    let minor = parts.next()??;
+    Some((major, minor, parts.next().flatten().unwrap_or(0)))
+}
+
+/// The oldest AMD driver package the Setup tab is happy with.
+const MIN_AMD_DRIVER: (u32, u32, u32) = (26, 11, 2);
 
 // ---------------------------------------------------------------------------
 // Checks
@@ -180,6 +244,24 @@ pub(crate) fn check_driver(facts: &Facts) -> Option<Check> {
             title,
             Status::Warn,
             format!("{detail} Older than {}.{:02}: update for DLSS 4 / Frame Generation and fewer driver resets.", MIN_NVIDIA_DRIVER.0, MIN_NVIDIA_DRIVER.1),
+        )
+        .fix("Get the latest driver", false, false)
+    })
+}
+
+pub(crate) fn check_amd_driver(facts: &Facts) -> Option<Check> {
+    let (major, minor, patch) = facts.amd_driver?;
+    let title = "AMD driver";
+    let detail = format!("Version {major}.{minor}.{patch}.");
+    Some(if (major, minor, patch) >= MIN_AMD_DRIVER {
+        Check::new("driver", title, Status::Ok, detail)
+    } else {
+        let (major, minor, patch) = MIN_AMD_DRIVER;
+        Check::new(
+            "driver",
+            title,
+            Status::Warn,
+            format!("{detail} Older than {major}.{minor}.{patch}: update the AMD driver."),
         )
         .fix("Get the latest driver", false, false)
     })
@@ -576,6 +658,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     let procs = processes();
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
+    checks.extend(check_amd_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
     if let Ok(exe) = setup_runner(&config.paths.larp_exe) {
