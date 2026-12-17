@@ -191,6 +191,26 @@ test('trim clears INT8 on the launch config, undo restores it and mode changes i
   assert.equal(app.values.ray_reconstruction, 'on')
 })
 
+test('trim revisits Frame Warp after XeSS generation only if still over budget and unpinned', () => {
+  const app = fixture()
+  app.config = config({ console: 'series-x' })
+  app.values = { upscaler: 'xess', frame_generator: 'xess', frame_generation: '2x', frame_warp: 'on' }
+  const original = { ...app.values }
+  app.handleFitAction('trim-fit')
+  assert.equal(app.config.launch.console, 'series-x')
+  assert.deepEqual({ ...app.writes.at(-1) }, { frame_generation: 'off', frame_warp: 'off' })
+  assert.equal(app.currentFit().estimated_gb, 6.8)
+  app.handleFitAction('undo-fit')
+  assert.deepEqual(app.values, original)
+
+  const roomier = { ...ampere, vramBytes: 8.125 * 2 ** 30 }
+  const below = evaluateConfigFit(roomier, app.config, original)
+  assert.deepEqual(below.trim_actions.map(a => a.key), ['frame_generation'])
+  const pinned = { ...app.config, linux: { pins: { frame_warp: 'on' } } }
+  const fit = evaluateConfigFit(ampere, pinned, original)
+  assert.deepEqual(fit.trim_actions.map(a => a.key), ['frame_generation', 'console'])
+})
+
 test('trim restores inherited choices and never offers a no-op on a small GPU', () => {
   const app = fixture()
   app.hardware = { ...ampere, vramBytes: 6.25 * 2 ** 30 }

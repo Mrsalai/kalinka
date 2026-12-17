@@ -192,6 +192,14 @@
     "flagged": ["console", "resolution", "ray_reconstruction", "frame_generation", "frame_warp"], "trim": ["ray_reconstruction"]
   },
   {
+    "name": "Disabling FSR generation exposes Frame Warp before a Series X downgrade",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"console": "series-x"},
+    "settings": {"upscaler": "fsr", "frame_generator": "fsr", "frame_generation": "2x", "frame_warp": "on"},
+    "estimate": 7.25, "budget": 7.04, "verdict": "over",
+    "flagged": ["console", "resolution", "frame_generation"], "trim": ["frame_generation", "frame_warp"]
+  },
+  {
     "name": "Trim falls back to Series S only if 4K still exceeds budget",
     "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 7.5,
     "launch": {"console": "series-x"},
