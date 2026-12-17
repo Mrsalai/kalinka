@@ -73,11 +73,52 @@ impl Fields {
 }
 
 /// `LARP_SECONDARY_MIP_BIAS`: include the console's secondary sampler LOD bias
-/// (word 12) when building host samplers. Defaults on; `0` / `off` disables it
-/// for matched visual comparisons.
+/// (word 12) when building host samplers. Off unless set to `1` / `on`: added
+/// to the title's own (already negative) bias it made fine repeating textures
+/// alias into moire in motion (#3849), and what the console does with the
+/// field is not confirmed yet.
 fn secondary_bias_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::perf_flags::env_bool(&ON, "LARP_SECONDARY_MIP_BIAS", "secondary sampler mip bias")
+    *ON.get_or_init(|| {
+        let on = opted_in(std::env::var_os("LARP_SECONDARY_MIP_BIAS").as_deref());
+        tracing::info!(on, "perf: secondary sampler mip bias (LARP_SECONDARY_MIP_BIAS, off unless 1)");
+        on
+    })
+}
+
+/// Whether an opt-in switch is set: `1` or `on`, trimmed (a `.cmd` keeps
+/// the space in `set NAME=1 `).
+fn opted_in(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
+}
+
+/// The distinct secondary biases the title has asked for, each logged once
+/// with the primary bias it came with, so a log shows how far word 12 moves
+/// the samplers whether or not it is applied. The title makes its samplers
+/// once at start; past [`SEEN_MOST`] distinct values the rest go unlogged.
+const SEEN_MOST: usize = 32;
+
+fn note_secondary(primary: f32, secondary: f32, applied: bool) {
+    static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    if secondary == 0.0 {
+        return;
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bits = secondary.to_bits();
+    if seen.len() >= SEEN_MOST || seen.contains(&bits) {
+        return;
+    }
+    seen.push(bits);
+    tracing::info!(
+        primary,
+        secondary,
+        applied,
+        result = level_bias(primary, secondary, applied),
+        "sampler: the title gave a secondary LOD bias (word 12)"
+    );
 }
 
 /// Secondary bias is signed 1.4. Combine the title fields before the
@@ -108,7 +149,11 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: level_bias(f(11), f(12), secondary_bias_enabled()),
+        bias: {
+            let applied = secondary_bias_enabled();
+            note_secondary(f(11), f(12), applied);
+            level_bias(f(11), f(12), applied)
+        },
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
@@ -120,6 +165,9 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 mod tests {
     use super::*;
 
+    /// Opted in (`LARP_SECONDARY_MIP_BIAS=1`), the words are combined
+    /// before the shared host policy; by default `console` keeps the
+    /// title's primary bias alone.
     #[test]
     fn combine_bias_words_before_host_policy() {
         let mut words = [0; 27];
@@ -138,7 +186,25 @@ mod tests {
         ] {
             words[11] = primary.to_bits();
             words[12] = secondary.to_bits();
-            assert_eq!(console(&words).MipLODBias.to_bits(), expected.to_bits());
+            assert_eq!(level_bias(primary, secondary, true).to_bits(), expected.to_bits());
+            assert_eq!(console(&words).MipLODBias.to_bits(), level_bias(primary, secondary, false).to_bits());
+        }
+    }
+
+    #[test]
+    fn the_secondary_bias_is_opt_in() {
+        use std::ffi::OsStr;
+        for (value, on) in [
+            (None, false),
+            (Some(""), false),
+            (Some("0"), false),
+            (Some("off"), false),
+            (Some("yes"), false),
+            (Some("1"), true),
+            (Some(" 1 "), true),
+            (Some("ON"), true),
+        ] {
+            assert_eq!(opted_in(value.map(OsStr::new)), on, "{value:?}");
         }
     }
 
