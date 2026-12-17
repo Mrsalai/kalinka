@@ -468,23 +468,38 @@ fn play_sets_dlss_int8_environment_only_when_enabled() {
 fn mfg_first_launch_menu_is_marked_seen() {
     assert_eq!(
         mfg_menu_marked_seen("").unwrap(),
-        "[Overlay]\r\nFirstLaunchMenuShown=1\r\n"
+        "[Overlay]\r\nFirstLaunchMenuShown=1\r\nToggleKey=45\r\n"
     );
     assert_eq!(
         mfg_menu_marked_seen("[Overlay]\nLayoutScale=1.5\n[Diagnostics]\nLogging=0\n").unwrap(),
-        "[Overlay]\r\nLayoutScale=1.5\r\nFirstLaunchMenuShown=1\r\n[Diagnostics]\r\nLogging=0\r\n"
+        "[Overlay]\nLayoutScale=1.5\nFirstLaunchMenuShown=1\nToggleKey=45\n[Diagnostics]\nLogging=0\n"
     );
     assert_eq!(
         mfg_menu_marked_seen("[Overlay]\r\nFirstLaunchMenuShown=0\r\n").unwrap(),
-        "[Overlay]\r\nFirstLaunchMenuShown=1\r\n"
+        "[Overlay]\r\nFirstLaunchMenuShown=1\r\nToggleKey=45\r\n"
     );
     assert_eq!(
-        mfg_menu_marked_seen("[overlay]\nFirstLaunchMenuShown = 1\n"),
+        mfg_menu_marked_seen("[overlay]\nFirstLaunchMenuShown = 1\n").unwrap(),
+        "[overlay]\nFirstLaunchMenuShown = 1\nToggleKey=45\n"
+    );
+    assert_eq!(
+        mfg_menu_marked_seen("[overlay]\nFirstLaunchMenuShown = 1\ntogglekey = 8\n"),
         None
     );
     assert_eq!(
+        mfg_menu_marked_seen("[Overlay]\r\nFirstLaunchMenuShown=0\r\nToggleKey = 119\r\n").unwrap(),
+        "[Overlay]\r\nFirstLaunchMenuShown=1\r\nToggleKey = 119\r\n"
+    );
+    assert_eq!(
+        mfg_menu_marked_seen(
+            "[Overlay]\n;ToggleKey=8\n# ToggleKey = 9\nFirstLaunchMenuShown=1\n[Other]\nToggleKey=8\n"
+        )
+        .unwrap(),
+        "[Overlay]\n;ToggleKey=8\n# ToggleKey = 9\nFirstLaunchMenuShown=1\nToggleKey=45\n[Other]\nToggleKey=8\n"
+    );
+    assert_eq!(
         mfg_menu_marked_seen("[Diagnostics]\nLogging=0").unwrap(),
-        "[Diagnostics]\r\nLogging=0\r\n\r\n[Overlay]\r\nFirstLaunchMenuShown=1\r\n"
+        "[Diagnostics]\nLogging=0\n\n[Overlay]\nFirstLaunchMenuShown=1\nToggleKey=45\n"
     );
 }
 
@@ -773,14 +788,19 @@ fn unreadable_mfg_settings_are_left_alone() {
     prepare_command(&config, &root, Kind::Play).unwrap();
     assert_eq!(
         fs::read(&ini).unwrap(),
-        b"[Overlay]\r\nFirstLaunchMenuShown=1\r\n"
+        b"[Overlay]\r\nFirstLaunchMenuShown=1\r\nToggleKey=45\r\n"
     );
     fs::write(&ini, b"[Overlay]\r\nLayoutScale=1.5\r\n").unwrap();
     prepare_command(&config, &root, Kind::Play).unwrap();
     assert_eq!(
         fs::read(&ini).unwrap(),
-        b"[Overlay]\r\nLayoutScale=1.5\r\nFirstLaunchMenuShown=1\r\n"
+        b"[Overlay]\r\nLayoutScale=1.5\r\nFirstLaunchMenuShown=1\r\nToggleKey=45\r\n"
     );
+    // An explicit ToggleKey (including Backspace = 8) is preserved.
+    let custom = b"[Overlay]\r\nFirstLaunchMenuShown=1\r\nToggleKey=8\r\n";
+    fs::write(&ini, custom).unwrap();
+    prepare_command(&config, &root, Kind::Play).unwrap();
+    assert_eq!(fs::read(&ini).unwrap(), custom);
 }
 
 #[test]
