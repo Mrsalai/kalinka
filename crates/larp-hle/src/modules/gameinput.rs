@@ -32,9 +32,13 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 mod feedback;
+mod haptic_motors;
 mod haptics;
 pub(crate) mod menumouse;
 pub mod mnk;
+mod probe;
+mod trigger_effects;
+mod winrt_motors;
 pub mod playstation;
 mod ps5_trigger;
 pub(crate) mod sticks;
@@ -2514,16 +2518,17 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index != PAD {
         return;
     }
-    let feedback = Feedback::current();
-    if !feedback.enabled() {
-        return;
-    }
     let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    probe::rumble(low, high, left_trigger, right_trigger, playstation::enabled());
+    let feedback = Feedback::current();
+    if !feedback.enabled() {
+        return;
+    }
     if playstation::enabled() {
         playstation::set_levels(feedback, left_trigger, right_trigger);
     }
@@ -2800,6 +2805,9 @@ mod host {
                 | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
                 | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
             let pad = convert(&state.Gamepad);
+            if slot == 0 {
+                output::triggers(pad.left_trigger, pad.right_trigger);
+            }
             self.packets.read(slot, state.dwPacketNumber, down);
             Some((pad, 0))
         }
@@ -2810,6 +2818,14 @@ mod host {
 
         fn rumbler(&self) -> Rumbler {
             Box::new(|slot, request| {
+                // With the Xbox rumble translation on, the output thread
+                // merges the title's grip speeds with the haptics output
+                // stage and sends them; only hand the title's speeds over.
+                if super::haptic_motors::master_enabled() {
+                    let (low, high) = request.speeds();
+                    output::title(slot, low, high);
+                    return;
+                }
                 // Every slot is asked to rumble; XInput is slow on an empty one.
                 if !CONNECTED[slot].load(Ordering::Relaxed) {
                     return;
@@ -2824,6 +2840,212 @@ mod host {
                 unsafe { XInputSetState(slot as u32, &speeds) };
                 stats::set_state(asked.elapsed());
             })
+        }
+    }
+
+    /// The Xbox rumble translation's output on the XInput host (no SDL):
+    /// the same merge the SDL thread does (`sdl.rs` `Thread::rumble`), on a
+    /// thread of its own. The title's grip speeds and the haptics output
+    /// stage's four levels (slot 0) are merged and sent through
+    /// `Windows.Gaming.Input` (all four motors) when it lists the pad, else
+    /// through XInput (the two grips).
+    mod output {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::time::{Duration, Instant};
+
+        use windows_sys::Win32::UI::Input::XboxController::{XINPUT_VIBRATION, XInputSetState};
+
+        use super::super::{PADS, haptic_motors, stats, trigger_effects, winrt_motors};
+        use super::CONNECTED;
+
+        /// The output stage ticks this often; the mixer frame is 5.3 ms.
+        const TICK: Duration = Duration::from_millis(2);
+        /// Fastest two changed outputs may be sent (as `sdl.rs`).
+        const OUTPUT_MIN: Duration = Duration::from_millis(4);
+        /// An unchanged, non-zero output is sent again this often (as `sdl.rs`).
+        const RESEND: Duration = Duration::from_secs(1);
+
+        /// Per slot: the title's held grip speeds, `low << 16 | high`.
+        static TITLE: [AtomicU32; PADS] = [const { AtomicU32::new(0) }; PADS];
+        /// Slot 0's trigger travel (f32 bits), for the trigger effects.
+        static TRIGGERS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+        static STARTED: AtomicBool = AtomicBool::new(false);
+
+        /// Takes the title's grip speeds for `slot` and starts the thread.
+        pub(in super::super) fn title(slot: usize, low: u16, high: u16) {
+            if slot >= PADS {
+                return;
+            }
+            TITLE[slot].store(u32::from(low) << 16 | u32::from(high), Ordering::Relaxed);
+            start();
+        }
+
+        /// Notes slot 0's trigger travel (0..=1).
+        pub(in super::super) fn triggers(left: f32, right: f32) {
+            if haptic_motors::master_enabled() {
+                TRIGGERS[0].store(left.to_bits(), Ordering::Relaxed);
+                TRIGGERS[1].store(right.to_bits(), Ordering::Relaxed);
+                start();
+            }
+        }
+
+        fn start() {
+            if STARTED.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            std::thread::spawn(run);
+        }
+
+        /// The merged target for one slot: the title's grips, raised to the
+        /// output stage's grips on slot 0, plus its trigger levels there.
+        pub(in super::super) fn merged(
+            slot: usize,
+            title: (u16, u16),
+            haptic: [u16; 4],
+        ) -> [u16; 4] {
+            if slot == 0 {
+                [
+                    title.0.max(haptic[0]),
+                    title.1.max(haptic[1]),
+                    haptic[2],
+                    haptic[3],
+                ]
+            } else {
+                [title.0, title.1, 0, 0]
+            }
+        }
+
+        /// Whether to send `target` now (as `sdl.rs`): a stop at once, a
+        /// change after [`OUTPUT_MIN`], an unchanged output after [`RESEND`].
+        pub(in super::super) fn due(
+            target: [u16; 4],
+            sent: [u16; 4],
+            since: Option<Duration>,
+        ) -> bool {
+            let stopping = target == [0; 4] && sent != [0; 4];
+            let changed = target != sent;
+            let gap_ok = since.is_none_or(|t| t >= OUTPUT_MIN);
+            let resend = since.is_none_or(|t| t >= RESEND);
+            stopping || (changed && gap_ok) || (resend && target != [0; 4])
+        }
+
+        fn run() {
+            larp_tracy::thread_name("gameinput: xinput haptics");
+            // SAFETY: WinRT needs an apartment on this thread for the pad vibration calls.
+            unsafe {
+                let _ = windows::Win32::System::WinRT::RoInitialize(
+                    windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+                );
+            }
+            tracing::info!(
+                "host pads: Xbox rumble translation on the XInput path (no SDL): haptics merged into the pad's motors"
+            );
+            let mut winrt: Vec<winrt_motors::Pad> = Vec::new();
+            let mut winrt_scan = Instant::now();
+            let mut winrt_noted = false;
+            let mut sent = [[0u16; 4]; PADS];
+            let mut sent_at: [Option<Instant>; PADS] = [None; PADS];
+            loop {
+                std::thread::sleep(TICK);
+                let now = Instant::now();
+                if winrt.is_empty() && now >= winrt_scan {
+                    winrt = winrt_motors::open();
+                    if winrt.is_empty() {
+                        winrt_scan = now + Duration::from_millis(700);
+                    } else {
+                        tracing::info!(
+                            pads = winrt.len(),
+                            "host pads: WinRT four-motor vibration ready on the XInput path (trigger motors included)"
+                        );
+                    }
+                }
+                let fx = trigger_effects::snapshot();
+                let left = f32::from_bits(TRIGGERS[0].load(Ordering::Relaxed));
+                let right = f32::from_bits(TRIGGERS[1].load(Ordering::Relaxed));
+                let fx_drive = [
+                    trigger_effects::drive(&fx, true, left),
+                    trigger_effects::drive(&fx, false, right),
+                ];
+                // Ticks every pass: it advances the rotor model even when nothing is sent.
+                let haptic = haptic_motors::tick(fx_drive);
+                for slot in 0..PADS {
+                    if !CONNECTED[slot].load(Ordering::Relaxed) {
+                        sent[slot] = [0; 4];
+                        sent_at[slot] = None;
+                        continue;
+                    }
+                    let title = TITLE[slot].load(Ordering::Relaxed);
+                    let target = merged(slot, ((title >> 16) as u16, title as u16), haptic);
+                    if !due(
+                        target,
+                        sent[slot],
+                        sent_at[slot].map(|t| now.duration_since(t)),
+                    ) {
+                        continue;
+                    }
+                    let mut ok = match winrt.get(slot) {
+                        Some(pad) => pad.set(target),
+                        None => false,
+                    };
+                    if !ok && winrt.get(slot).is_some() {
+                        tracing::warn!(
+                            slot,
+                            "host pads: WinRT vibration failed; XInput grips only"
+                        );
+                        winrt.clear();
+                        winrt_scan = now + Duration::from_secs(3);
+                    }
+                    if !ok {
+                        if slot == 0 && (target[2] != 0 || target[3] != 0) && !winrt_noted {
+                            winrt_noted = true;
+                            tracing::warn!(
+                                "host pads: WinRT vibration not ready; haptic trigger motors have no output yet (grips still get the haptics)"
+                            );
+                        }
+                        let speeds = XINPUT_VIBRATION {
+                            wLeftMotorSpeed: target[0],
+                            wRightMotorSpeed: target[1],
+                        };
+                        let asked = Instant::now();
+                        // SAFETY: a valid vibration; an empty slot just fails.
+                        ok = unsafe { XInputSetState(slot as u32, &speeds) } == 0;
+                        stats::set_state(asked.elapsed());
+                    }
+                    if ok {
+                        sent[slot] = target;
+                        sent_at[slot] = Some(now);
+                    }
+                }
+            }
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn slot_zero_takes_the_louder_grip_and_the_trigger_levels() {
+                assert_eq!(
+                    merged(0, (1000, 9000), [5000, 2000, 300, 400]),
+                    [5000, 9000, 300, 400]
+                );
+                assert_eq!(
+                    merged(1, (1000, 9000), [5000, 2000, 300, 400]),
+                    [1000, 9000, 0, 0]
+                );
+            }
+
+            #[test]
+            fn sends_stops_at_once_changes_after_the_gap_and_holds_by_resending() {
+                let ms = Duration::from_millis;
+                assert!(due([1, 0, 0, 0], [0; 4], None));
+                assert!(due([0; 4], [1, 0, 0, 0], Some(ms(1))));
+                assert!(!due([2, 0, 0, 0], [1, 0, 0, 0], Some(ms(1))));
+                assert!(due([2, 0, 0, 0], [1, 0, 0, 0], Some(ms(4))));
+                assert!(!due([1, 0, 0, 0], [1, 0, 0, 0], Some(ms(500))));
+                assert!(due([1, 0, 0, 0], [1, 0, 0, 0], Some(ms(1000))));
+                assert!(!due([0; 4], [0; 4], Some(ms(5000))));
+            }
         }
     }
 
