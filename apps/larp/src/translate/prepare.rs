@@ -184,6 +184,7 @@ impl Queue {
     fn report_status(
         &self,
         interval: Duration,
+        mut ram_pressure: impl FnMut(usize),
         mut report: impl FnMut(String),
         mut progress: impl FnMut(),
     ) {
@@ -203,6 +204,11 @@ impl Queue {
                     Some((MemoryLimit::Ram, n)) => format!("COMPILE_LIMIT ram {n}"),
                     None => "COMPILE_LIMIT none 0".into(),
                 });
+                if !drained && let Some((MemoryLimit::Ram, slots)) = limit {
+                    // This listener has released the queue lock. Admission still
+                    // depends entirely on the next real memory sample.
+                    ram_pressure(slots);
+                }
                 next_limit = Instant::now() + LIMIT_INTERVAL;
                 q = lock(&self.state);
                 continue;
@@ -499,7 +505,10 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let ((total, hashing), discovery) = std::thread::scope(|scope| -> Result<_> {
         let _producer = Close(&queue);
         std::thread::Builder::new().name("larp-prepare-limits".into()).spawn_scoped(scope, || {
-            queue.report_status(PROGRESS_INTERVAL, print_status, || lock(&stats).report(print_status));
+            queue.report_status(
+                PROGRESS_INTERVAL, larp_gpu::pipeline::preparation_ram_pressure,
+                print_status, || lock(&stats).report(print_status),
+            );
         })?;
         super::spawn_workers(scope, threads, || {
             let _worker = Close(&queue);
@@ -710,7 +719,7 @@ mod tests {
         stats.total = Some(1);
         stats.report(&mut emit);
         drop(Close(&queue));
-        queue.report_status(PROGRESS_INTERVAL, |_| unreachable!(), || unreachable!());
+        queue.report_status(PROGRESS_INTERVAL, |_| unreachable!(), |_| unreachable!(), || unreachable!());
         stats.record(None, PipelineCheck::NotRequested);
         stats.report_completion(emit);
         assert_eq!(lines, ["PROGRESS 0/1", "PROGRESS 1/1"]);
@@ -738,7 +747,7 @@ mod tests {
             let (tx, rx) = channel();
             let (q, s) = (&queue, &stats);
             scope.spawn(move || {
-                q.report_status(Duration::from_millis(10), |_| unreachable!(), || {
+                q.report_status(Duration::from_millis(10), |_| unreachable!(), |_| unreachable!(), || {
                     lock(s).report(emit);
                     let _ = tx.send(());
                 });
@@ -790,7 +799,7 @@ mod tests {
             let (q, s) = (&queue, &stats);
             scope.spawn(move || {
                 let mut ticks = 0;
-                q.report_status(Duration::from_millis(10), |_| unreachable!(), || {
+                q.report_status(Duration::from_millis(10), |_| unreachable!(), |_| unreachable!(), || {
                     ticks += 1;
                     if ticks == 3 {
                         // Let the worker publish 128 before this late tick reads stats.
@@ -829,7 +838,7 @@ mod tests {
             let (done_tx, done_rx) = channel();
             let q = &queue;
             scope.spawn(move || {
-                q.report_status(Duration::from_secs(30), |line| limit_tx.send(line).unwrap(), || {});
+                q.report_status(Duration::from_secs(30), |_| unreachable!(), |line| limit_tx.send(line).unwrap(), || {});
                 let _ = done_tx.send(());
             });
             let limit = limit_rx.recv_timeout(timeout);
@@ -866,7 +875,13 @@ mod tests {
         let phase = AtomicUsize::new(0);
         let (tx, rx) = channel();
         std::thread::scope(|scope| {
-            scope.spawn(|| queue.report_status(PROGRESS_INTERVAL, |line| tx.send(line).unwrap(), || {}));
+            let listener = scope.spawn(|| {
+                let mut limits = Vec::new();
+                queue.report_status(
+                    PROGRESS_INTERVAL, |n| limits.push(n), |line| tx.send(line).unwrap(), || {},
+                );
+                limits
+            });
             let last = scope.spawn(|| {
                 let _worker = Close(&queue);
                 queue.take(&|| match phase.load(Ordering::Acquire) {
@@ -886,6 +901,7 @@ mod tests {
             queue.finish(second.0.capacity());
             let job = last.join().unwrap();
             queue.finish(job.0.capacity());
+            assert_eq!(listener.join().unwrap(), [2, 1]);
             assert_eq!(job.0, [3]);
             let lines: Vec<_> = messages.into_iter().map(|message| message.unwrap()).collect();
             assert_eq!(lines, [

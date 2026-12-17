@@ -1427,6 +1427,8 @@ impl MemoryLimit {
     }
 }
 
+pub use crate::drivercache::preparation_ram_pressure;
+
 /// Report the constraint from the same Windows sample used for admission.
 pub fn compile_budget(max: usize) -> (usize, Option<MemoryLimit>) {
     budget_for(max, make::avail_memory_headroom())
