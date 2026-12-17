@@ -22,6 +22,24 @@ pub(super) fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Ou
     ));
 }
 
+/// `launcher.log` past this size is moved to `launcher.previous.log` when the
+/// next operation starts, so the log keeps the current and previous few
+/// sessions instead of growing with every run.
+const LAUNCHER_LOG_ROTATE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Opens `launcher.log` for appending, first moving a large one aside. A
+/// failed move (the file held open elsewhere) keeps appending to it.
+pub(super) fn open_launcher_log(logs: &Path) -> Result<File> {
+    fs::create_dir_all(logs)?;
+    let path = logs.join("launcher.log");
+    if fs::metadata(&path).is_ok_and(|meta| meta.len() >= LAUNCHER_LOG_ROTATE_BYTES) {
+        let previous = logs.join("launcher.previous.log");
+        let _ = fs::remove_file(&previous);
+        let _ = fs::rename(&path, &previous);
+    }
+    Ok(OpenOptions::new().create(true).append(true).open(path)?)
+}
+
 pub(super) struct RunReport {
     pub(super) exit: ExitStatus,
     pub(super) pid: u32,
@@ -130,12 +148,7 @@ impl Runner {
             let changes = ctx.settings_changes(&config, changes);
             settings::save(&config.paths.data_dir, &changes)?;
         }
-        let logs = base.join("logs");
-        fs::create_dir_all(&logs)?;
-        let log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(logs.join("launcher.log"))?;
+        let log = open_launcher_log(&base.join("logs"))?;
         let mut output = Output {
             installation,
             app,
@@ -476,6 +489,35 @@ impl Runner {
             diagnostics,
         })
     }
+}
+
+#[test]
+fn launcher_log_rotates_once_it_passes_the_limit() {
+    let dir = std::env::temp_dir().join(format!("vodka-log-rotation-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let log = dir.join("launcher.log");
+    let previous = dir.join("launcher.previous.log");
+
+    // A small log is appended to and left in place.
+    write!(open_launcher_log(&dir).unwrap(), "small").unwrap();
+    write!(open_launcher_log(&dir).unwrap(), " run").unwrap();
+    assert_eq!(fs::read_to_string(&log).unwrap(), "small run");
+    assert!(!previous.exists());
+
+    // A log at the limit moves aside, replacing an older previous log.
+    fs::write(&previous, "older").unwrap();
+    fs::File::create(&log)
+        .unwrap()
+        .set_len(LAUNCHER_LOG_ROTATE_BYTES)
+        .unwrap();
+    write!(open_launcher_log(&dir).unwrap(), "fresh").unwrap();
+    assert_eq!(fs::read_to_string(&log).unwrap(), "fresh");
+    assert_eq!(
+        fs::metadata(&previous).unwrap().len(),
+        LAUNCHER_LOG_ROTATE_BYTES
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
