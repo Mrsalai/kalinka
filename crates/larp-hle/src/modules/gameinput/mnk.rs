@@ -120,10 +120,10 @@ impl MouseButtons {
 
     /// A release outside the client area may never reach the window (#1125,
     /// Kal0s-design). Reconcile holds for both readers with the pad poll's
-    /// existing physical sample. Each reader still owns its unread clicks.
-    fn poll_pad(&self, physical: u32, now: u64) -> u32 {
-        self.bits.fetch_and(!0xff | physical, Relaxed);
-        physical | self.take(PAD_PRESS, now)
+    /// sample in logical button order. Each reader still owns its unread clicks.
+    fn poll_pad(&self, held: u32, now: u64) -> u32 {
+        self.bits.fetch_and(!0xff | held, Relaxed);
+        held | self.take(PAD_PRESS, now)
     }
 
     fn clear(&self) {
@@ -287,6 +287,32 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
     }
 }
 
+/// Window messages carry the *logical* button (with the primary and secondary
+/// buttons swapped, the physical right button sends `WM_LBUTTONDOWN`), while
+/// `GetAsyncKeyState(VK_LBUTTON)` always reports the *physical* left button
+/// regardless of that setting. Every latch here is fed by messages, so a
+/// sampled mask is converted once, here, before it meets any of them. Only the
+/// Mouse1/Mouse2 bits trade places; the rest are untouched.
+fn logical_buttons(physical: u32, swapped: bool) -> u32 {
+    if !swapped {
+        return physical;
+    }
+    (physical & !0b110) | ((physical & 0b010) << 1) | ((physical & 0b100) >> 1)
+}
+
+/// Whether the user swapped the primary and secondary mouse buttons.
+fn buttons_swapped() -> bool {
+    // SAFETY: plain Win32 query with no arguments to validate.
+    unsafe { wm::GetSystemMetrics(wm::SM_SWAPBUTTON) != 0 }
+}
+
+/// Whether the OS reports logical button `vk` (`1..=6`) down right now.
+pub(crate) fn os_button_down(vk: u8) -> bool {
+    let physical = logical_buttons(1 << vk, buttons_swapped()).trailing_zeros();
+    // SAFETY: plain Win32 query.
+    (unsafe { GetAsyncKeyState(physical as i32) }) < 0
+}
+
 /// True while mouse button `vk` (`1..=6`) is held in-world (combining `WM_*BUTTONDOWN`
 /// latching with live `GetAsyncKeyState` while respecting `SWALLOWED`, a click
 /// that brought the window to the front (`FOCUS_CLICK`) and UI focus).
@@ -297,8 +323,7 @@ pub(crate) fn mouse_button_held(vk: u8, presses: u32) -> bool {
     if larp_gpu::pipeline::holding_input() || ignored_buttons() & (1 << vk) != 0 {
         return false;
     }
-    // SAFETY: plain Win32 query.
-    (presses | LATCHED.bits.load(Relaxed)) & (1 << vk) != 0 || unsafe { GetAsyncKeyState(i32::from(vk)) } < 0
+    (presses | LATCHED.bits.load(Relaxed)) & (1 << vk) != 0 || os_button_down(vk)
 }
 
 pub(crate) fn force_on_foot_mode() -> bool {
@@ -2197,7 +2222,10 @@ fn eval_pad(
     // while keeping steering, throttle and brake available.
     let driving_buttons = driving && !radial_wheel;
     let driving_shortcuts = driving_buttons && !cinematic && !quick_nav_held;
-    let horn_active = driving_shortcuts && b.horn != 0;
+    // Keep Horn active in scripted / cinematic vehicle cameras so mission
+    // prompts (e.g., honking to signal a passenger) remain reachable while
+    // Ctrl stays reserved for leaning. Still yield to radial wheel and Quick Nav.
+    let horn_active = driving_buttons && !quick_nav_held && b.horn != 0;
     let handbrake_active = driving_shortcuts && seat == Seat::Driver && b.handbrake != 0;
     let piloting = flying && !quick_nav_held;
     let yaw_left_vk = if piloting { b.aircraft_yaw_left } else { 0 };
@@ -2316,6 +2344,10 @@ fn eval_pad(
         // VehicleAim is handled separately from the brake. Cinematic cameras
         // keep the original triggers for the speed prompts.
         if cinematic {
+            if vehicle_actions != 0 {
+                let (mapped, _, _) = gameplay_controls.route(vehicle_actions, 0.0, 0.0);
+                buttons |= mapped;
+            }
             left_trigger = left_trigger.max(move_down);
             right_trigger = right_trigger.max(move_up);
         } else {
@@ -2435,12 +2467,17 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         return Some(Sample { pad: PadState::default(), retain_taps: false });
     }
     m.sync_window(hwnd as usize, &LATCHED, taps);
-    // The mouse buttons held now, a bit per virtual key.
+    // The mouse buttons held now, a bit per virtual key, as the window's
+    // messages name them (logical): see `logical_buttons`.
+    let swapped = buttons_swapped();
     // SAFETY: plain Win32 queries.
-    let physical = [1u8, 2, 4, 5, 6]
-        .into_iter()
-        .filter(|vk| unsafe { GetAsyncKeyState((*vk).into()) } < 0)
-        .fold(0u32, |v, vk| v | 1 << vk);
+    let held_buttons = logical_buttons(
+        [1u8, 2, 4, 5, 6]
+            .into_iter()
+            .filter(|vk| unsafe { GetAsyncKeyState((*vk).into()) } < 0)
+            .fold(0u32, |v, vk| v | 1 << vk),
+        swapped,
+    );
     // On the title's menus and map the mouse is theirs (`menumouse`): its
     // buttons and wheel are not the bindings'. Back in the world, a button
     // still held from a menu's click does nothing until let go.
@@ -2451,21 +2488,21 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         *wheel() = Wheel::default();
         crate::native_actions::clear_wheel();
     } else if ui == UiMode::None && was_ui {
-        SWALLOWED.store(physical, Relaxed);
+        SWALLOWED.store(held_buttons, Relaxed);
         forget_buttons();
     }
     // A button pressed while the title is held for its pipelines does
     // nothing until let go, so one held as the hold ends presses nothing.
     if larp_gpu::pipeline::holding_input() {
-        SWALLOWED.fetch_or(physical, Relaxed);
+        SWALLOWED.fetch_or(held_buttons, Relaxed);
         forget_buttons();
     }
     // A focus click let go where the window missed its button-up.
-    FOCUS_CLICK.fetch_and(physical, Relaxed);
-    SWALLOWED.fetch_and(physical, Relaxed);
-    let swallowed = ignored_buttons() & physical;
-    let mouse_buttons = LATCHED.poll_pad(physical, super::now());
-    let ui_pad = super::menumouse::pad(ui, physical);
+    FOCUS_CLICK.fetch_and(held_buttons, Relaxed);
+    SWALLOWED.fetch_and(held_buttons, Relaxed);
+    let swallowed = ignored_buttons() & held_buttons;
+    let mouse_buttons = LATCHED.poll_pad(held_buttons, super::now());
+    let ui_pad = super::menumouse::pad(ui, held_buttons);
     let now = Instant::now();
     static START: OnceLock<Instant> = OnceLock::new();
     let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
@@ -2963,6 +3000,40 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // GetAsyncKeyState is physical, window messages are logical: with the
+    // buttons swapped, only the Mouse1/Mouse2 bits trade places.
+    #[test]
+    fn swapped_buttons_trade_only_mouse1_and_mouse2() {
+        assert_eq!(logical_buttons(1 << 1, true), 1 << 2);
+        assert_eq!(logical_buttons(1 << 2, true), 1 << 1);
+        assert_eq!(logical_buttons((1 << 1) | (1 << 2), true), (1 << 1) | (1 << 2));
+        assert_eq!(logical_buttons((1 << 1) | (1 << 4) | (1 << 5) | (1 << 6), true), (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6));
+        assert_eq!(logical_buttons(0, true), 0);
+        for mask in 0..128 {
+            let swapped = logical_buttons(mask, true);
+            assert_eq!(swapped & !0b110, mask & !0b110);
+            assert_eq!(swapped & 2, (mask & 4) >> 1);
+            assert_eq!(swapped & 4, (mask & 2) << 1);
+            assert_eq!(logical_buttons(mask, false), mask);
+            assert_eq!(logical_buttons(logical_buttons(mask, true), true), mask);
+        }
+    }
+
+    #[test]
+    fn logical_holds_survive_polling_until_the_physical_release() {
+        for swapped in [false, true] {
+            for vk in [1, 2, 4, 5, 6] {
+                let buttons = MouseButtons::default();
+                buttons.note(vk, true, 0);
+                let physical = if swapped && vk <= 2 { 3 - vk } else { vk };
+                let held = logical_buttons(1 << physical, swapped);
+                assert_eq!(buttons.poll_pad(held, TAP_KEEP_US + 1), 1 << vk);
+                assert_eq!(buttons.poll_pad(held, TAP_KEEP_US + 2), 1 << vk);
+                assert_eq!(buttons.poll_pad(0, TAP_KEEP_US + 3), 0);
+            }
+        }
+    }
 
     #[test]
     fn old_single_key_lists_keep_the_rest_of_the_map_active() {
@@ -4572,6 +4643,30 @@ mod tests {
     }
 
     #[test]
+    fn cinematic_horn_yields_to_navigation_wheels_and_passenger_bindings() {
+        let press = |b: &Bindings, seat, cinematic, wheel, keys: &[KeyState]| {
+            eval_pad(
+                b, |vk| key_held(keys, vk), keys, seat, cinematic, wheel,
+                UiMode::None, PadState::default(), 0, [0.0; 2], GameplayControls::default(),
+            )
+        };
+        let stock = stock_bindings();
+        let pad = press(&stock, Seat::Driver, true, false, &[ks(b'N'), ks(b'W'), ks(0xA2)]);
+        assert_eq!(pad.buttons, LEFT_STICK);
+        assert_eq!((pad.right_trigger, pad.left_y), (1.0, -1.0));
+
+        let shared = parse("Horn = E\nDpadRight = E, Right\nDpadDown = Down\n").unwrap();
+        let e = [ks(b'E')];
+        for cinematic in [false, true] {
+            assert_eq!(press(&shared, Seat::Driver, cinematic, false, &e).buttons, LEFT_STICK);
+            assert_eq!(press(&shared, Seat::Driver, cinematic, true, &e).buttons, RIGHT);
+            assert_eq!(press(&shared, Seat::Passenger, cinematic, false, &e).buttons, RIGHT);
+            let nav = press(&shared, Seat::Driver, cinematic, false, &[ks(b'E'), ks(40)]);
+            assert_eq!(nav.buttons, DOWN | RIGHT);
+        }
+    }
+
+    #[test]
     fn driving_remaps_gas_brake_lean_handbrake_and_cinematic_auto_drive() {
         let b = stock_bindings();
         let keys = [ks(b'W'), ks(0xA0), ks(0x20)];
@@ -4678,6 +4773,12 @@ mod tests {
             assert!(rebind_button(down, param, &swallowed, &captured));
             assert_eq!(captured.swap(0, Acquire), vk);
             assert_eq!(swallowed.load(Relaxed), 1 << vk);
+            for swapped in [false, true] {
+                let physical = if swapped && vk <= 2 { 3 - vk } else { vk };
+                let held = logical_buttons(1 << physical, swapped);
+                swallowed.fetch_and(held, Relaxed);
+                assert_eq!(held & !swallowed.load(Relaxed), 0);
+            }
             // Up must reach normal release handling, not be re-captured.
             assert!(!rebind_button(up, param, &swallowed, &captured));
             assert_eq!(captured.load(Acquire), 0);
@@ -4697,6 +4798,11 @@ mod tests {
         assert_ne!(ignored_buttons() & (1 << 1), 0);
         assert!(focus_click(wm::WM_LBUTTONDOWN, 0, 0));
         assert_eq!(FOCUS_CLICK.load(Relaxed), 1 << 1);
+        for (physical, swapped) in [(1, false), (2, true)] {
+            let held = logical_buttons(1 << physical, swapped);
+            FOCUS_CLICK.fetch_and(held, Relaxed);
+            assert_eq!(held & !ignored_buttons(), 0);
+        }
         assert!(focus_click(wm::WM_LBUTTONUP, 0, 0));
         assert_eq!(FOCUS_CLICK.load(Relaxed), 0);
         // The next click, in the window already in front, is a click.
