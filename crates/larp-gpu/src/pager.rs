@@ -2160,6 +2160,10 @@ fn decommit_placed_pages(pages: &[(usize, usize)], enabled: bool) -> std::borrow
     if pages.is_empty() || !enabled {
         return std::borrow::Cow::Borrowed(pages);
     }
+    // Keep STATE through VirtualFree and recording the holes. A batch's
+    // arena guard alone would not pin a live block. Release and reuse
+    // could put a new allocation at the same address before the syscall.
+    // Only successful calls create holes. A failed range stays committed.
     let mut g = state();
     let Some(st) = g.as_mut() else {
         return std::borrow::Cow::Borrowed(pages);
@@ -2198,6 +2202,9 @@ fn decommit_placed_pages(pages: &[(usize, usize)], enabled: bool) -> std::borrow
             let seg_end = end.min(bpage + b.committed);
             // Only decommit inside large GPU blocks (never small pages or order-0 blocks
             // that trim/unslot can convert into small pages) with no in-flight storage read.
+            // As documented in streamed::placed, these texture bytes must be final
+            // until release. The in-flight check cannot exclude future writes.
+            // A live hole is inaccessible, unlike discarded committed memory.
             if b.order == 0 || b.kind != Kind::Gpu || st.written(bpage, b.order as usize) {
                 remnants.push((st.address(cur), st.address(seg_end)));
                 cur = seg_end;

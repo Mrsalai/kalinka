@@ -151,8 +151,9 @@ fn budget_mb(ram: Option<u64>) -> usize {
 }
 
 fn adaptive_budget_mb(base_mb: usize, avail_commit_mib: u64, prev_mb: usize) -> usize {
-    // Apply hysteresis at each step, including on smaller base budgets.
-    for (cap, enter, recover) in [(32, 2560, 3072), (256, 4096, 5121), (384, 6144, 6656)] {
+    // The 192 MiB tier needs smaller intermediate caps to shrink before 2.5 GiB.
+    let (moderate, tight) = if base_mb <= 192 { (96, 64) } else { (384, 256) };
+    for (cap, enter, recover) in [(32, 2560, 3072), (tight, 4096, 5121), (moderate, 6144, 6656)] {
         if avail_commit_mib < enter || (prev_mb <= cap && avail_commit_mib < recover) {
             return base_mb.min(cap);
         }
@@ -233,11 +234,13 @@ fn budget() -> usize {
                     retired.clear();
                 }
             }
+        }
+        if next_mb != prev_mb {
             tracing::info!(
                 prev_mb,
                 next_mb,
                 avail_commit_mib = commit_mib,
-                "dstorage: trimmed decoded zlib cache under commit pressure"
+                "dstorage: adjusted decoded zlib cache budget"
             );
         }
         return next_mb * MIB / SHARDS;
@@ -1042,7 +1045,7 @@ pub(super) mod tests {
 
     #[test]
     fn adaptive_cache_shrinks_early_and_recovers_in_steps() {
-        for base in [0, 192, 512, 768] {
+        for base in [0, 512, 768] {
             let budget = |commit, prev| adaptive_budget_mb(base, commit, prev);
             assert_eq!(budget(2559, base), base.min(32));
             assert_eq!(budget(2560, base), base.min(256));
@@ -1054,6 +1057,20 @@ pub(super) mod tests {
             assert_eq!(budget(5121, 256), base.min(384));
             assert_eq!(budget(6655, 384), base.min(384));
             assert_eq!(budget(6656, 384), base);
+        }
+    }
+
+    #[test]
+    fn small_automatic_cache_steps_down_and_recovers_with_hysteresis() {
+        let base = budget_mb(Some(16));
+        assert_eq!(base, 192);
+        let mut active = base;
+        for (commit, expected) in [
+            (6144, 192), (6143, 96), (4096, 96), (4095, 64), (2560, 64), (2559, 32),
+            (3071, 32), (3072, 64), (5120, 64), (5121, 96), (6655, 96), (6656, 192),
+        ] {
+            active = adaptive_budget_mb(base, commit, active);
+            assert_eq!(active, expected, "commit headroom {commit} MiB");
         }
     }
 
