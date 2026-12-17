@@ -16,8 +16,8 @@ export class ShaderStats {
       this.compileLimit = null
       return true
     }
-    const limit = text.match(/^COMPILE_LIMIT (commit|ram) ([12])$/)
-    if (limit) {
+    const limit = text.match(/^COMPILE_LIMIT (commit|ram) (\d+)$/)
+    if (limit && Number(limit[2]) > 0) {
       this.compileLimit = { reason: limit[1] === 'commit' ? 'commit' : 'ram', workers: Number(limit[2]) }
       return true
     }

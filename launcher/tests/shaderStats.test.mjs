@@ -12,11 +12,16 @@ test('compile limits change and recover without replacing preparation progress',
       assert.equal(stats.summary(false), 'Shader preparation incomplete · Processed 2 / 5')
     }
   }
-  for (const text of ['COMPILE_LIMIT ram 0', 'COMPILE_LIMIT commit 3', 'COMPILE_LIMIT none 1',
+  for (const text of ['COMPILE_LIMIT ram 0', 'COMPILE_LIMIT none 1',
     'COMPILE_LIMIT other 2', 'log: COMPILE_LIMIT none 0', 'COMPILE_LIMIT ram 2 extra']) {
     assert.equal(stats.ingest(text), false)
     assert.deepEqual(stats.compileLimit, { reason: 'ram', workers: 1 })
   }
+  // Worker counts above 2 are real: the pipeline worker cap is configurable.
+  assert.ok(stats.ingest('COMPILE_LIMIT commit 4'))
+  assert.deepEqual(stats.compileLimit, { reason: 'commit', workers: 4 })
+  assert.ok(stats.ingest('COMPILE_LIMIT ram 8'))
+  assert.deepEqual(stats.compileLimit, { reason: 'ram', workers: 8 })
   assert.ok(stats.ingest('COMPILE_LIMIT none 0'))
   assert.equal(stats.compileLimit, null)
   stats.ingest('COMPILE_LIMIT commit 2')
