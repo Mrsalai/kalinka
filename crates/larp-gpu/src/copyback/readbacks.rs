@@ -109,6 +109,78 @@ fn upload_retries_a_landing_and_publishes_only_the_settled_bytes() {
 }
 
 #[test]
+fn concurrent_landings_retry_uploads_and_publish_whole_generations() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    const ROUNDS: u8 = 64;
+    const WAIT: Duration = Duration::from_secs(5);
+    let bytes = Arc::new(Mutex::new([0u8; 4096]));
+    let rb = upload_fixture(&*bytes.lock().unwrap());
+    let (start, round) = channel();
+    let (sampled, first_sample) = channel();
+    let (started, landing) = channel();
+    let (done, checked) = channel();
+
+    let writer = std::thread::spawn({
+        let (rb, bytes) = (rb.clone(), bytes.clone());
+        move || {
+            for generation in 1..=ROUNDS {
+                first_sample.recv_timeout(WAIT).unwrap();
+                let alive = rb.lock_alive();
+                assert!(*alive);
+                rb.begin_land();
+                // Lock the halves separately so the fixture itself cannot
+                // guarantee a coherent read across the two writes.
+                bytes.lock().unwrap()[..2048].fill(generation);
+                started.send(()).unwrap();
+                bytes.lock().unwrap()[2048..].fill(generation);
+                rb.finish_land(None);
+                drop(alive);
+            }
+        }
+    });
+    let reader = std::thread::spawn({
+        let (rb, bytes) = (rb.clone(), bytes.clone());
+        move || {
+            let mut out = [0; 4096];
+            for generation in 1..=ROUNDS {
+                round.recv_timeout(WAIT).unwrap();
+                for expected_reads in [2, 1] {
+                    let mut reads = 0;
+                    assert!(rb.snapshot_upload(&mut out, |dst| {
+                        dst.copy_from_slice(&*bytes.lock().unwrap());
+                        reads += 1;
+                        if reads == 1 && expected_reads == 2 {
+                            sampled.send(()).unwrap();
+                        }
+                    }));
+                    assert_eq!(reads, expected_reads);
+                    assert!(out.iter().all(|&b| b == generation));
+                    assert_eq!(*rb.hash.lock().unwrap(), Some(*blake3::hash(&out).as_bytes()));
+                }
+                // One landing and two successful uploads, no stale publication.
+                assert_eq!(rb.seq.load(Relaxed), 6 * u64::from(generation));
+                done.send(()).unwrap();
+            }
+        }
+    });
+
+    for _ in 0..ROUNDS {
+        // Delay publication until the writer has invalidated the first
+        // sample. Neither worker needs to reverse the alive -> hash order.
+        let gate = rb.hash.lock().unwrap();
+        start.send(()).unwrap();
+        landing.recv_timeout(WAIT).unwrap();
+        drop(gate);
+        checked.recv_timeout(WAIT).unwrap();
+    }
+    writer.join().unwrap();
+    reader.join().unwrap();
+    assert!(released(rb.start));
+}
+
+#[test]
 fn exhausted_upload_retries_serialize_the_last_copy_and_force_one_resend() {
     let bytes = [3; 16];
     let rb = upload_fixture(&bytes);
