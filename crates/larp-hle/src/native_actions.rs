@@ -194,7 +194,7 @@ fn layout_target(seat: Option<Seat>, hash: u32) -> Option<LayoutTarget> {
 
 /// Minigame right-stick actions that require a steady positional 360-degree stick
 /// (dual-stick and single-stick lockpicking, car slimjim/hotwire, safe cracking,
-/// fishing reel, rotate-right-stick minigames).
+/// rotate-right-stick minigames), plus the fishing reel ([`REEL_RIGHT_STICK_HASHES`]).
 const MINIGAME_RIGHT_STICK_HASHES: &[u32] = &[
     joaat("INPUT_LOCKPICK_RIGHT_LR"),
     joaat("INPUT_LOCKPICK_RIGHT_UD"),
@@ -256,6 +256,14 @@ const MINIGAME_RIGHT_STICK_HASHES: &[u32] = &[
     // but leaves `INPUT_LOOK_*_ONLY` enabled, so the camera-look fallback below misses it.
     0x8ca2_e22a,
     0xbba2_a415,
+];
+
+/// The fishing reel, which turns with the right stick's rotation rather than its
+/// held angle. The mouse steers the stick along its motion there
+/// (`mnk::ReelStick`), so every mouse circle turns it one revolution.
+const REEL_RIGHT_STICK_HASHES: &[u32] = &[
+    joaat("INPUT_MINIGAME_FISHING_RIGHT_AXIS_X"),
+    joaat("INPUT_MINIGAME_FISHING_RIGHT_AXIS_Y"),
 ];
 
 /// Normal world camera-look right-stick actions. When NONE of these are enabled
@@ -501,6 +509,8 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static KBM_SUBSCRIBED: AtomicBool = AtomicBool::new(false);
 static TRIGGER_CONTEXT: AtomicU8 = AtomicU8::new(TriggerContext::Idle as u8);
 static STICK_CONTEXT: AtomicU8 = AtomicU8::new(StickContext::Idle as u8);
+/// The known minigame is the fishing reel. Stored before [`STICK_CONTEXT`].
+static STICK_REEL: AtomicBool = AtomicBool::new(false);
 static FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
 static FORCE_RESCAN: AtomicBool = AtomicBool::new(false);
 static SLOT_USES_BUTTON: [AtomicBool; SLOT_COUNT] = [const { AtomicBool::new(false) }; SLOT_COUNT];
@@ -526,6 +536,8 @@ struct EngineState {
     layout_seat: Option<Seat>,
     logged_layouts: [Option<PadLayout>; 3],
     minigame_ctls: Vec<u16>,
+    /// The subset of `minigame_ctls` in [`REEL_RIGHT_STICK_HASHES`].
+    reel_ctls: Vec<u16>,
     camera_look_ctls: Vec<u16>,
     jump_ctl: Option<u16>,
     // Indexed by control id, refreshed only when the array or seat changes.
@@ -579,6 +591,16 @@ impl StickContext {
 
 pub(crate) fn right_stick_context(seat: impl FnOnce() -> crate::vehicle::Seat) -> StickContext {
     StickContext::resolve(STICK_CONTEXT.load(Ordering::Acquire), seat)
+}
+
+/// The [`StickContext::Minigame`] is the fishing reel ([`REEL_RIGHT_STICK_HASHES`]).
+pub(crate) fn reel_minigame() -> bool {
+    STICK_REEL.load(Ordering::Acquire)
+}
+
+/// A known minigame whose first active control is a reel control.
+fn is_reel(context: StickContext, matched: Option<u16>, reel_ctls: &[u16]) -> bool {
+    context == StickContext::Minigame && matched.is_some_and(|ctl| reel_ctls.contains(&ctl))
 }
 
 /// Publish literal routing and pressure together so a poll cannot mix two frames.
@@ -752,7 +774,10 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             if due_scan {
                 log_new_right_stick_controls(base as u64, &mut st.seen_right_stick_hashes);
             }
-            if context as u8 != STICK_CONTEXT.swap(context as u8, Ordering::Release) {
+            let reel = is_reel(context, matched_ctl, &st.reel_ctls);
+            let reel_changed = reel != STICK_REEL.swap(reel, Ordering::Release);
+            let context_changed = context as u8 != STICK_CONTEXT.swap(context as u8, Ordering::Release);
+            if context_changed || reel_changed {
                 let matched_hash = matched_ctl.and_then(|ctl| {
                     controls_header(base as u64).and_then(|(count, cptr)| {
                         (usize::from(ctl) < count).then(|| control_hash(cptr, usize::from(ctl)))
@@ -761,6 +786,7 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                 tracing::info!(
                     active = context == StickContext::Minigame,
                     ?context,
+                    reel,
                     control_hash = format_args!("{:#010x}", matched_hash.unwrap_or(0)),
                     "native actions: right-stick minigame context switched"
                 );
@@ -894,6 +920,7 @@ unsafe fn update_control_indices(base: u64, st: &mut EngineState, seat: Option<S
     st.wanted.clear();
     st.target_indices.clear();
     st.minigame_ctls.clear();
+    st.reel_ctls.clear();
     st.camera_look_ctls.clear();
     st.jump_ctl = None;
     for i in 0..count {
@@ -912,6 +939,9 @@ unsafe fn update_control_indices(base: u64, st: &mut EngineState, seat: Option<S
             && let Ok(idx) = u16::try_from(i)
         {
             st.minigame_ctls.push(idx);
+            if REEL_RIGHT_STICK_HASHES.contains(&h) {
+                st.reel_ctls.push(idx);
+            }
         }
         if CAMERA_LOOK_RIGHT_STICK_HASHES.contains(&h)
             && let Ok(idx) = u16::try_from(i)
@@ -2046,6 +2076,9 @@ mod tests {
         assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0x4b91_c57f)); // INPUT_MINIGAME_ROTATE_RIGHT_STICK_Y
         assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0x8ca2_e22a)); // van slim jim break-in, X
         assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0xbba2_a415)); // van slim jim break-in, Y
+        // Only the fishing reel follows mouse motion; lockpicking and the rest hold their angle.
+        assert_eq!(REEL_RIGHT_STICK_HASHES, &[0x4fd4_e558, 0x95f2_f193]);
+        assert!(REEL_RIGHT_STICK_HASHES.iter().all(|h| MINIGAME_RIGHT_STICK_HASHES.contains(h)));
         // Case-insensitive parity.
         assert_eq!(joaat("input_next_weapon"), joaat("INPUT_NEXT_WEAPON"));
     }
@@ -2378,5 +2411,19 @@ mod tests {
         }
         assert_eq!(StickContext::resolve(Minigame as u8, || unreachable!()), Minigame);
         assert_eq!(StickContext::resolve(Idle as u8, || unreachable!()), Idle);
+    }
+
+    #[test]
+    fn only_a_known_reel_control_selects_the_reel_stick() {
+        use StickContext::*;
+        let (reel, lockpick) = (0x0210, 0x0042);
+        let reel_ctls = [reel];
+        assert!(is_reel(Minigame, Some(reel), &reel_ctls));
+        assert!(!is_reel(Minigame, Some(lockpick), &reel_ctls));
+        assert!(!is_reel(Minigame, None, &reel_ctls));
+        // A guessed single-stick minigame or the radio keeps the positional stick.
+        for context in [Idle, Inferred, Radio] {
+            assert!(!is_reel(context, Some(reel), &reel_ctls));
+        }
     }
 }
