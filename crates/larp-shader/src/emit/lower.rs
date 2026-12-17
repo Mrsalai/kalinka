@@ -1300,7 +1300,6 @@ struct Lower<'a> {
     s: Shader,
     #[cfg(all(feature = "ntc", target_os = "windows"))]
     ntc_mapped: Option<V>,
-    #[cfg(all(feature = "ntc", target_os = "windows"))]
     x: &'a Parts<'a>,
     shared: &'a Shared,
     bad: &'a HashMap<Value, Why>,
@@ -4109,7 +4108,6 @@ impl<'a> Lower<'a> {
             s,
             #[cfg(all(feature = "ntc", target_os = "windows"))]
             ntc_mapped,
-            #[cfg(all(feature = "ntc", target_os = "windows"))]
             x,
             shared,
             bad,
