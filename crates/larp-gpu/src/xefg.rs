@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::{A
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_FENCE_FLAG_NONE, D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
 use windows::core::{GUID, Interface};
 
@@ -218,6 +218,127 @@ fn startup() -> Startup {
 
 pub(crate) fn reserves_latency() -> bool {
     matches!(startup(), Startup::Pending | Startup::Active)
+}
+
+/// Interpolation queue + fence while XeFG runs on a compute queue: that
+/// queue waits for everything sent to the graphics queue so far before each
+/// present (the frame and the copies of its depth, motion vectors and
+/// picture it reads).
+struct ComputePath {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    value: AtomicU64,
+}
+static COMPUTE_PATH: OnceLock<ComputePath> = OnceLock::new();
+
+fn compute_path() -> Option<&'static ComputePath> {
+    COMPUTE_PATH.get()
+}
+
+/// XeFG's queue: a HIGH-priority compute queue of its own (the default), the
+/// shared host compute queue (`LARP_XEFG_QUEUE=host`), or `None` for the
+/// legacy graphics queue (`LARP_XEFG_QUEUE=graphics`).
+/// Falls back to graphics where the host queue is DIRECT-typed (async
+/// compute off) or XeFG's lists cannot be retyped to this build: XeFG
+/// records compute passes as DIRECT lists, and a DIRECT list on a compute
+/// queue removes the device at the first interpolated frame.
+pub(crate) fn queue_for(device: &ID3D12Device, host_compute: &ID3D12CommandQueue) -> Option<&'static ID3D12CommandQueue> {
+    let mode = std::env::var("LARP_XEFG_QUEUE").ok();
+    let graphics = mode
+        .as_deref()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("graphics"));
+    if graphics {
+        return None;
+    }
+    // The SDK's DLLs load lazily (api() runs on first use); find_xess needs
+    // libxess_fg.dll present now, so trigger the layer's own load first. A
+    // no-op once loaded; on failure start() below refuses cleanly.
+    let _ = api();
+    let host = mode.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("host"));
+    if host {
+        // The shared host compute queue. It is COMPUTE-typed
+        // exactly when the layer's async compute is on (host.rs creates it
+        // via queues::compute_type()).
+        if crate::queues::async_compute() {
+            // SAFETY: live device; the fence is initialized on it.
+            match unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) } {
+                Ok(fence) => {
+                    if crate::xefg_lists::start(device) {
+                        tracing::info!(
+                            "XeFG: interpolation on the host compute queue (LARP_XEFG_QUEUE=host), shared with the title's async compute"
+                        );
+                        let path = COMPUTE_PATH.get_or_init(|| ComputePath {
+                            queue: host_compute.clone(),
+                            fence,
+                            value: AtomicU64::new(0),
+                        });
+                        return Some(&path.queue);
+                    }
+                    tracing::warn!(
+                        "XeFG: this libxess_fg.dll build's lists are not known; interpolation stays on the graphics queue"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "XeFG: no fence for the shared host compute queue; interpolation stays on the graphics queue");
+                }
+            }
+        } else {
+            tracing::warn!(
+                "XeFG: shared host compute queue needs async compute (host queue is DIRECT-typed); interpolation stays on the graphics queue"
+            );
+        }
+        return None;
+    }
+    // A queue of its own: HIGH priority, like the title's async compute.
+    if !crate::xefg_lists::start(device) {
+        tracing::warn!(
+            "XeFG: this libxess_fg.dll build's lists are not known; interpolation stays on the graphics queue"
+        );
+        return None;
+    }
+    // SAFETY: live device; the queue and fence are initialized on it.
+    let queue = unsafe {
+        device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+            ..Default::default()
+        })
+    }
+    .ok();
+    let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok();
+    match (queue, fence) {
+        (Some(queue), Some(fence)) => {
+            tracing::info!("XeFG: interpolation on a compute queue of its own (LARP_XEFG_QUEUE=graphics keeps the graphics queue)");
+            let path = COMPUTE_PATH.get_or_init(|| ComputePath {
+                queue,
+                fence,
+                value: AtomicU64::new(0),
+            });
+            Some(&path.queue)
+        }
+        _ => {
+            crate::xefg_lists::stop();
+            tracing::warn!("XeFG: no compute queue for its interpolation; it stays on the graphics queue");
+            None
+        }
+    }
+}
+
+/// XeFG did not end up on a compute queue after all: its lists pass through.
+pub(crate) fn compute_off() {
+    crate::xefg_lists::stop();
+}
+
+/// Before each present while on a compute queue: that queue waits for
+/// everything sent to `graphics` so far. No-op on the graphics queue path.
+pub(crate) fn order_after(graphics: &ID3D12CommandQueue) {
+    let Some(path) = compute_path() else { return };
+    let value = path.value.fetch_add(1, Relaxed) + 1;
+    // SAFETY: live queues and fence of one device.
+    let ordered = unsafe { graphics.Signal(&path.fence, value).and_then(|()| path.queue.Wait(&path.fence, value)) };
+    if let Err(error) = ordered {
+        tracing::warn!(%error, "XeFG: the compute queue could not be put behind the graphics queue");
+    }
 }
 
 /// The frames shown to each of the title's while XeSS FG generates now (0: not generating).
