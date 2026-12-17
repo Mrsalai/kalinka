@@ -13,13 +13,13 @@
 //! `LARP_XBOX_HAPTIC=1` turns the translation on (off by default, also the
 //! launcher's "Xbox vibration translation" toggle); `LARP_HAPTIC_MOTORS=0`
 //! disables only the audio path while it is on.
-//! Tuning: `LARP_HAPTIC_MOTOR_GAIN` (master, 1.0), `LARP_HAPTIC_GRIP_GAIN`
+//! Tuning: `LARP_HAPTIC_MOTOR_GAIN` (master, 0.6), `LARP_HAPTIC_GRIP_GAIN`
 //! (default 1.0: extra drive for the two grips), `LARP_HAPTIC_TRIGGER_GAIN`
 //! (default 0.5: trims the trigger motors' audio share and effects),
 //! `LARP_HAPTIC_TRIGGER_SCALE` (default 0.3: audio share to the same side's
 //! trigger), `LARP_HAPTIC_OVERDRIVE` (default 1.5, 1.0 = off),
-//! `LARP_HAPTIC_FLOOR_DB` (-90), `LARP_HAPTIC_CEIL_DB` (0),
-//! `LARP_HAPTIC_GAMMA` (1.6), `LARP_HAPTIC_SPLIT_HZ` (150) and the envelope
+//! `LARP_HAPTIC_FLOOR_DB` (-50), `LARP_HAPTIC_CEIL_DB` (0),
+//! `LARP_HAPTIC_GAMMA` (2.0), `LARP_HAPTIC_SPLIT_HZ` (150) and the envelope
 //! times `LARP_HAPTIC_GRIP_{ATTACK,RELEASE}_MS`,
 //! `LARP_HAPTIC_TRIGGER_{ATTACK,RELEASE}_MS` (0 = no smoothing).
 #![allow(dead_code)]
@@ -106,14 +106,14 @@ static SETTINGS: LazyLock<Settings> = LazyLock::new(|| {
             .filter(|v| v.is_finite())
             .unwrap_or(default)
     };
-    let gain = number("LARP_HAPTIC_MOTOR_GAIN", 1.0).clamp(0.05, 1.0);
+    let gain = number("LARP_HAPTIC_MOTOR_GAIN", 0.6).clamp(0.05, 1.0);
     let grip_gain = number("LARP_HAPTIC_GRIP_GAIN", 1.0).clamp(0.05, 1.0);
     let trigger_gain = number("LARP_HAPTIC_TRIGGER_GAIN", 0.5).clamp(0.05, 1.0);
     let trigger_scale = number("LARP_HAPTIC_TRIGGER_SCALE", 0.3).clamp(0.0, 1.0);
     let overdrive = number("LARP_HAPTIC_OVERDRIVE", 1.5).clamp(1.0, 2.5);
-    let floor_db = number("LARP_HAPTIC_FLOOR_DB", -90.0).clamp(-90.0, -1.0);
+    let floor_db = number("LARP_HAPTIC_FLOOR_DB", -50.0).clamp(-90.0, -1.0);
     let ceil_db = number("LARP_HAPTIC_CEIL_DB", 0.0).clamp(floor_db + 1.0, 0.0);
-    let gamma = number("LARP_HAPTIC_GAMMA", 1.6).clamp(0.2, 2.0);
+    let gamma = number("LARP_HAPTIC_GAMMA", 2.0).clamp(0.2, 2.0);
     let split_hz = number("LARP_HAPTIC_SPLIT_HZ", 150.0).clamp(40.0, 600.0);
     let ms = |name: &str| number(name, 0.0).clamp(0.0, 500.0);
     Settings {

@@ -1,7 +1,7 @@
 import {
   advancedEngineFields, advancedOverrideFields, dualsenseFields, gameTabLaunchFields,
-  gameTabPathKeys, graphicsTabFields, keybindGroups, postfxFields, settingsTabs, upscalingTabFields, worldFields,
-  xboxHapticsFields,
+  gameTabPathKeys, graphicsTabFields, keybindGroups, postfxFields, settingsTabs, stickFields, upscalingTabFields,
+  worldFields, xboxHapticsFields,
 } from '../../controls'
 import type { Definition, SettingsTab } from '../../types'
 import { bindingDefaults } from './bindings'
@@ -15,7 +15,7 @@ export function settingsSections(definitions: Iterable<Definition>, overrides: r
     quality: worldFields,
     effects: postfxFields,
     keybinds: [...Object.keys(bindingDefaults), ...keybindGroups.flatMap(group => group.actions.map(action => action.key))],
-    controller: [...dualsenseFields, ...xboxHapticsFields],
+    controller: [...dualsenseFields, ...stickFields, ...xboxHapticsFields],
     game: ['language', 'uiScale', 'theme', 'palette', 'version', 'rememberWindowState', 'desktopShortcut', ...overrides.map(id => 'runner-' + id), ...gameTabLaunchFields],
     folders: [...gameTabPathKeys, 'importSaves', 'driverProfile'],
     advanced: [...advancedEngineFields, ...advancedOverrideFields, 'shaderReplace'],

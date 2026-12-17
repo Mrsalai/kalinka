@@ -70,6 +70,7 @@ pub(crate) fn isolated(setup: impl FnOnce(&mut Command, &Path), check: impl FnOn
 fn empty_config_has_the_windows_wire_defaults() {
     let defaults: serde_json::Value = serde_json::from_str(
         r#"{
+        "activeProfile": "Default", "profiles": {},
         "language": "auto",
         "rememberWindowState": true,
         "theme": {"preset": "ember", "colors": {}},
@@ -89,7 +90,7 @@ fn empty_config_has_the_windows_wire_defaults() {
             "weatherFix": false, "rainFix": false, "gpuCrashDiagnostics": false,
             "dsInput": "auto", "dsTriggers": true, "dsTriggerStrength": "strong",
             "dsLightbar": "dynamic", "dsHaptics": true,
-            "xboxHaptics": false, "hapticMotors": true, "hapticMotorGain": 1.0, "hapticGripGain": 1.0,
+            "xboxHaptics": false, "hapticMotors": true, "hapticMotorGain": 0.6, "hapticGripGain": 1.0,
             "hapticTriggerGain": 0.5,
             "dstorageCacheGb": null,
             "useMfgUnlocker": true, "mfgUnlocker": ""

@@ -65,7 +65,7 @@ fn play() -> Env {
         ("LARP_DS_TRIGGER_STRENGTH", "strong"),
         ("LARP_XBOX_HAPTIC", "0"),
         ("LARP_HAPTIC_MOTORS", "1"),
-        ("LARP_HAPTIC_MOTOR_GAIN", "1"),
+        ("LARP_HAPTIC_MOTOR_GAIN", "0.6"),
         ("LARP_HAPTIC_GRIP_GAIN", "1"),
         ("LARP_HAPTIC_TRIGGER_GAIN", "0.5"),
         ("LARP_LAZY_PIPELINES", "0"),
