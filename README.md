@@ -115,6 +115,17 @@ FSR is also available for both upscaler and frame generator (`frame_generator = 
 
 The launcher's **PC Setup** page checks the usual causes of crashes and low frame rates: pagefile, NVIDIA shader cache profile, which GPU runs `vodka.exe` on PCs with two GPUs, hardware-accelerated GPU scheduling, driver version, game files, controller remappers, overlays, RAM and disk space, plus settings for your card's VRAM. **Apply all recommended** fixes them in one go (pagefile and GPU scheduling ask for administrator approval and a restart). Coming from LarpCity? The same page finds your LarpCity saves and imports them, backing up VODKA's own saves first.
 
+### PS5 Pro profile
+
+`scripts\ps5pro.ps1` writes the game's own quality settings of a PS5 Pro style preset into `settings.ini`: ray-traced global illumination and reflections on high, the ultra BVH, ray-traced shadows, high shadows, water, hair and tessellation. It leaves the upscaler, render scale, frame generation, Reflex and motion blur as they are. It is heavier than the Series X defaults. Close the game first.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\ps5pro.ps1          # apply
+powershell -ExecutionPolicy Bypass -File .\scripts\ps5pro.ps1 -Undo    # put the settings from before back
+```
+
+`-DataDir` names another data folder than `%APPDATA%\Vodka\data` (or `LARP_DATA_DIR`).
+
 ### Mods
 
 Open **Mods** in the launcher and select **Open folder**. Copy trusted `.dll` or `.asi` files directly into the `mods` folder beside `vodka.exe`. Return to the launcher to refresh the list. Mods can access your files and run code on your PC.
