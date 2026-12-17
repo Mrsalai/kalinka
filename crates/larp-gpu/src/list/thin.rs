@@ -931,10 +931,15 @@ fn duplicate_current_thread_handle() -> usize {
 
 #[cfg(windows)]
 fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> bool {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
+    let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    set_thread_level_os(handle, is_self, level)
+}
+
+#[cfg(windows)]
+fn set_thread_level_os(handle: usize, is_self: bool, level: i32) -> bool {
     use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
-    };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
     let target: HANDLE = if handle != 0 {
         handle as HANDLE
     } else if is_self {
@@ -943,7 +948,6 @@ fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> b
     } else {
         return false;
     };
-    let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
     // SAFETY: `target` is either this thread's pseudo-handle or a live worker handle.
     unsafe { SetThreadPriority(target, level) != 0 }
 }
@@ -951,6 +955,39 @@ fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> b
 #[cfg(not(windows))]
 fn set_thread_priority_os(_handle: usize, _is_self: bool, _above_normal: bool) -> bool {
     false
+}
+
+#[cfg(not(windows))]
+fn set_thread_level_os(_handle: usize, _is_self: bool, _level: i32) -> bool {
+    false
+}
+
+/// The level a demand boost raises a translator to (`LARP_THIN_BOOST`):
+/// `above` (default, +1, `THREAD_PRIORITY_ABOVE_NORMAL`) ties with the
+/// title's threads, which `LARP_TITLE_PRIORITY_MAX` caps at +1; `highest`
+/// (or `2`, +2, `THREAD_PRIORITY_HIGHEST`) puts the translator a blocked
+/// title thread waits on ahead of them. Only the demand mode boosts this
+/// high; `LARP_THIN_PRIORITY=above` keeps +1.
+fn boost_level_for(asked: Option<&str>) -> i32 {
+    match asked.map(str::trim) {
+        Some(v) if v == "2" || v.eq_ignore_ascii_case("highest") => 2,
+        _ => 1,
+    }
+}
+
+fn boost_level() -> i32 {
+    static LEVEL: OnceLock<i32> = OnceLock::new();
+    *LEVEL.get_or_init(|| boost_level_for(std::env::var("LARP_THIN_BOOST").ok().as_deref()))
+}
+
+/// [`set_thread_priority_os`] for a boost: in the demand mode at
+/// [`boost_level`], else `ABOVE_NORMAL`; `NORMAL` when not boosted.
+fn set_boost_priority_os(handle: usize, is_self: bool, boosted: bool) -> bool {
+    if boosted && priority_mode() == PriorityMode::Demand && boost_level() != 1 {
+        set_thread_level_os(handle, is_self, boost_level())
+    } else {
+        set_thread_priority_os(handle, is_self, boosted)
+    }
 }
 
 pub(crate) struct WorkerRegistration<'a>(&'a WorkerSlot);
@@ -1029,7 +1066,7 @@ impl WorkerSlot {
     fn boost_if_epoch(&self, ep: u64, is_self: bool, blocked: bool) -> bool {
         self.boost_if_epoch_with(ep, is_self, |handle, own, above| {
             let limit = boost_limit(stream_pressure(), blocked);
-            reserve_boost(&BOOSTED_WORKERS, limit, || set_thread_priority_os(handle, own, above))
+            reserve_boost(&BOOSTED_WORKERS, limit, || set_boost_priority_os(handle, own, above))
         })
     }
 
@@ -3232,6 +3269,16 @@ mod scheduler_tests {
         for asked in ["1", "on", "true", "above", "above_normal", "always", " ABOVE "] {
             assert_eq!(priority_for(Some(asked)), 1);
             assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::AboveNormal);
+        }
+    }
+
+    #[test]
+    fn demand_boost_level_reads_its_switch() {
+        for asked in [None, Some(""), Some("above"), Some("1"), Some("x")] {
+            assert_eq!(boost_level_for(asked), 1);
+        }
+        for asked in ["highest", " HIGHEST ", "2"] {
+            assert_eq!(boost_level_for(Some(asked)), 2);
         }
     }
 
