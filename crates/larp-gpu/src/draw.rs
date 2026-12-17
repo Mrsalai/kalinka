@@ -12324,6 +12324,32 @@ impl State {
                         LOGGED.call_once(|| tracing::info!("RT lighting dispatch guard recorded (LARP_GUARD_RT_DISPATCH=1)"));
                         (Some(b), o, kind, stride)
                     })
+            } else if kind == MESH && max != 0 && crate::indirect::mesh_guard_enabled() {
+                // `LARP_GUARD_MESH_INDIRECT=1`: the mesh records clamped first
+                // (`crate::indirect::bound_mesh`). Where the clamp cannot run
+                // (layout, no budget), the records run as the title made them,
+                // as without the switch.
+                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                match crate::indirect::bound_mesh(list, (&args.buffer, offset), stride, max, count_arg) {
+                    Some((b, o)) => {
+                        ran_compute = true;
+                        static LOGGED: std::sync::Once = std::sync::Once::new();
+                        LOGGED.call_once(|| tracing::info!("indirect mesh guard recorded (LARP_GUARD_MESH_INDIRECT=1)"));
+                        Some((Some(b), o, kind, stride))
+                    }
+                    None => {
+                        static SAID: std::sync::Once = std::sync::Once::new();
+                        SAID.call_once(|| {
+                            tracing::warn!(
+                                stride,
+                                max,
+                                "indirect mesh guard: a record set could not be clamped; it runs as the title made it \
+                                 (said once)"
+                            )
+                        });
+                        Some((None, offset, kind, stride))
+                    }
+                }
             } else {
                 Some((None, offset, kind, stride))
             };
