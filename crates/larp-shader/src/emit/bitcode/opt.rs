@@ -2277,6 +2277,11 @@ impl Module {
             // Retyping and widening can expose matches after the first walk.
             self.merge(passes & (REUSE | FIXED), cfg);
         }
+        if passes & (IDIOMS | DEAD) == (IDIOMS | DEAD) {
+            // After the last merge: exposing a narrowing here must not enable
+            // another fast-fp round-trip fold. DCE can now discard unused packs.
+            self.bypass_half_packs();
+        }
         if passes & (LOADS | DEAD) == (LOADS | DEAD) {
             static FORWARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if self.abi_wide()
@@ -3598,6 +3603,53 @@ impl Module {
             });
         }
         self.rounded_half_source(bits)
+    }
+
+    /// LegacyF16ToF32 consumes bits 0..15 only. Bypass register packing at
+    /// that use alone, keeping both conversions and any full-word users.
+    fn bypass_half_packs(&mut self) {
+        for block in &self.blocks {
+            for &i in &block.body {
+                let Some(bits) = self.unary_arg(V::Inst(i), "dx.op.legacyF16ToF32", 131) else {
+                    continue;
+                };
+                let input = self.half_payload(bits);
+                if input != bits
+                    && let Op::Call(_, args) = &mut self.insts[i as usize].op
+                {
+                    args[1] = input;
+                }
+            }
+        }
+    }
+
+    fn half_payload(&self, bits: V) -> V {
+        let bits = self.and_mask(bits, 0xffff).unwrap_or(bits);
+        let high = |v| match self.op_of(v) {
+            Some(&Op::Bin(Bin::Shl, x, n)) if self.int_value(n) == Some(16) => Some(x),
+            _ => None,
+        };
+        match self.op_of(bits) {
+            Some(&Op::Bin(Bin::Or, a, b)) => [(a, b), (b, a)]
+                .into_iter()
+                .find_map(|(lo, hi)| {
+                    self.low_bits_zero(hi, 16, 6)
+                        .then(|| self.and_mask(lo, 0xffff).unwrap_or(lo))
+                })
+                .unwrap_or(bits),
+            Some(&Op::Bin(Bin::LShr, packed, n)) if self.int_value(n) == Some(16) => {
+                match self.op_of(packed) {
+                    Some(&Op::Bin(Bin::Or, a, b)) => [(a, b), (b, a)]
+                        .into_iter()
+                        .find_map(|(hi, lo)| {
+                            high(hi).filter(|_| self.unsigned_max(lo, 32, 6) <= 0xffff)
+                        })
+                        .unwrap_or(bits),
+                    _ => high(packed).unwrap_or(bits),
+                }
+            }
+            _ => bits,
+        }
     }
 
     fn low_ones_width(&self, v: V) -> Option<V> {
@@ -13832,6 +13884,56 @@ mod tests {
             }
             let special = calls(&s.m, block, "dx.op.isSpecialFloat.f32");
             assert_eq!(special.is_empty(), !native);
+        }
+    }
+
+    #[test]
+    fn widening_bypasses_only_proven_half_packs() {
+        for fast in [false, true] {
+            let mut s = Shader::new(false);
+            s.m.set_fast_fp(fast);
+            let b = s.entry;
+            let float = s.m.global("f", s.t.f32, 3);
+            let bits = s.m.global("i", s.t.i32, 3);
+            let x = s.m.load(b, bits);
+            let y = s.m.load(b, bits);
+            let mask = s.m.i32(0xffff);
+            let single = s.m.bin(b, Bin::And, y, mask);
+            let shift = s.m.i32(16);
+            let wrong = s.m.i32(15);
+            let lo = s.m.bin(b, Bin::And, mask, x);
+            let hi = s.m.bin(b, Bin::Shl, y, shift);
+            let packed = s.m.bin(b, Bin::Or, hi, lo);
+            let reversed = s.m.bin(b, Bin::Or, lo, hi);
+            let high = s.m.bin(b, Bin::LShr, packed, shift);
+            let rev_high = s.m.bin(b, Bin::LShr, reversed, shift);
+            let overlap = s.m.bin(b, Bin::Or, hi, x);
+            let mixed = s.m.bin(b, Bin::LShr, overlap, shift);
+            let partial = s.m.bin(b, Bin::LShr, packed, wrong);
+            let small_mask = s.m.i32(0x7fff);
+            let truncated = s.m.bin(b, Bin::And, x, small_mask);
+            for h in [
+                single, lo, packed, reversed, high, rev_high, mixed, partial, truncated,
+            ] {
+                let f = s.op(b, "legacyF16ToF32", Attr::ReadNone, s.t.f32, 131, &[h]);
+                s.m.store(b, float, f);
+            }
+            s.m.store(b, bits, packed);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(IDIOMS | DEAD);
+            let args: Vec<_> = calls(&s.m, b, "dx.op.legacyF16ToF32")
+                .into_iter()
+                .map(|v| s.m.unary_arg(v, "dx.op.legacyF16ToF32", 131).unwrap())
+                .collect();
+            assert_eq!(args, [y, x, x, x, y, y, mixed, partial, truncated]);
+            for dead in [single, high, rev_high, reversed] {
+                assert!(!s.m.blocks[b].body.iter().any(|&i| V::Inst(i) == dead));
+            }
+            assert!(
+                s.m.blocks[b].body.iter().any(|&i| {
+                    matches!(s.m.insts[i as usize].op, Op::Store(_, v) if v == packed)
+                })
+            );
         }
     }
 
