@@ -8,6 +8,7 @@
 
 mod convert;
 pub(crate) mod gbuffer;
+mod hit;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock};
@@ -43,7 +44,6 @@ static USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
-static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
 static VIEW: Mutex<Option<(View, u64)>> = Mutex::new(None);
 
 fn env_flag(name: &str) -> Option<bool> {
@@ -350,8 +350,13 @@ pub(crate) fn note_view(words: &[u32]) {
     }
 }
 
-pub(crate) fn note_hit_distance(resource: usize) {
-    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
+/// The temporal resolve is about to read the reflection rays' hit distance
+/// (`resource`), traced over the size in `words`: copied there, unless the
+/// hit-distance guide is off.
+pub(crate) fn copy_hit_distance(list: &HostList, resource: usize, words: &[u32]) {
+    if !hit_off() {
+        hit::copy(list, resource, words);
+    }
 }
 
 /// Whether `LARP_RR_<name>` (or `DARNER_RR_<name>`) turns a part of the
@@ -425,13 +430,14 @@ pub(crate) fn creation_failed() {
 // a camera cut, but discard every address before a target rebuild.
 pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     gbuffer::reset(keep_frame);
-    let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+    hit::reset(keep_frame);
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
 }
 
 pub(crate) fn release_guides() {
     reset_guides(None);
     convert::release_targets();
+    hit::release();
 }
 
 pub(crate) fn eval_failed(code: u32) {
@@ -528,16 +534,11 @@ pub(crate) fn gather(
         return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
     }
     let mut held = Vec::new();
-    let mut hit_tex = None;
-    if !hit_off() {
-        let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((res, frame)) = noted
-            && fresh.contains(&frame)
-            && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
-            && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
-        {
-            hit_tex = Some(tex);
-        }
+    // The copy made at the temporal resolve: the title's texture is
+    // released and reused before this evaluate.
+    let hit_tex = if hit_off() { None } else { hit::latest(&fresh) };
+    if let Some(tex) = &hit_tex {
+        list.keep(tex);
     }
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
         let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
@@ -626,7 +627,8 @@ pub(crate) fn gather(
     let hit = hit_tex.filter(|t| {
         // SAFETY: live texture.
         let desc = unsafe { t.GetDesc() };
-        desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
+        // Handed to NGX as it is: a single-channel distance of the render size.
+        matches!(desc.Format.0 as u32, 41 | 54) && desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
     });
     Some(Guides {
         albedo,
