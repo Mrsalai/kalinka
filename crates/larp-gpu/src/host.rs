@@ -18842,6 +18842,18 @@ impl Host {
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
     ) -> Option<ID3D12Resource> {
+        self.owned_title_buffer_as(size, placement, false)
+    }
+
+    /// [`Host::owned_title_buffer`], with `pages` for a buffer placed in a
+    /// slab whose slots are on pages (`crate::ownedslab`): made with tight
+    /// alignment where the host has it ([`tight_alignment`]).
+    pub(crate) fn owned_title_buffer_as(
+        &self,
+        size: u64,
+        placement: Option<(&ID3D12Heap, u64)>,
+        pages: bool,
+    ) -> Option<ID3D12Resource> {
         let device = self.device.cast::<ID3D12Device10>().ok()?;
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -18851,7 +18863,7 @@ impl Host {
             MipLevels: 1,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | tight_flag(pages && placement.is_some()),
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
@@ -19006,6 +19018,14 @@ impl Host {
     /// [`Host::uav_buffer_in_heap`]'s: it takes no memory of its own and
     /// shows the heap's bytes from `from` on.
     pub(crate) fn uav_buffer_from(&self, heap: &ID3D12Heap, from: u64, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_from_as(heap, from, size, false)
+    }
+
+    /// [`Host::uav_buffer_from`], with `pages` for a buffer placed in a slab
+    /// whose slots are on pages (`crate::ownedslab`), where `from` is a
+    /// multiple of 4 KiB: made with tight alignment where the host has it
+    /// ([`tight_alignment`]).
+    pub(crate) fn uav_buffer_from_as(&self, heap: &ID3D12Heap, from: u64, size: u64, pages: bool) -> Option<ID3D12Resource> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
@@ -19017,7 +19037,7 @@ impl Host {
                 Quality: 0,
             },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | tight_flag(pages),
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
@@ -21857,4 +21877,67 @@ mod removal_report_tests {
         assert_eq!(plane_range(crate::barriers::WHOLE, shape), Some([0, 4, 0, 3, 0, 2]));
         assert_eq!(plane_range([3, 2, 0, 1, 0, 1], shape), None);
     }
+}
+
+/// `D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT`, whose answer is one
+/// `D3D12_TIGHT_ALIGNMENT_TIER` (0 not supported, 1 the first tier), and
+/// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`: in the headers of the runtime
+/// shipped beside the executable, not yet in the `windows` crate's bindings.
+const FEATURE_TIGHT_ALIGNMENT: D3D12_FEATURE = D3D12_FEATURE(54);
+const RESOURCE_FLAG_USE_TIGHT_ALIGNMENT: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(0x400);
+
+/// Whether the host places buffers under 64 KiB on pages (tight alignment):
+/// `crate::ownedslab` then places the small copies on the card so.
+/// False until the device is there, then asked once; false where the
+/// runtime or the driver has none, where the device wants more than a page
+/// for such a buffer, and with `LARP_TIGHT_ALIGNMENT=0`.
+pub(crate) fn tight_alignment() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    if let Some(on) = ON.get() {
+        return *on;
+    }
+    let Some(host) = host() else { return false };
+    *ON.get_or_init(|| {
+        if !crate::perf_flags::env_bool(&WANTED, "LARP_TIGHT_ALIGNMENT", "small copies on the card placed on 4 KiB") {
+            return false;
+        }
+        let mut tier = 0u32;
+        // SAFETY: a plain query into four bytes, the feature's whole answer.
+        let asked = unsafe { host.device.CheckFeatureSupport(FEATURE_TIGHT_ALIGNMENT, (&raw mut tier).cast(), 4) };
+        let supported = asked.is_ok() && tier >= 1;
+        // The tier says the flag is taken, not what it gives: ask what each
+        // size a page slot holds needs, and take pages only if all fit one.
+        let page = crate::ownedslab::PAGE;
+        let (mut align, mut over) = (0, 0);
+        if supported {
+            for width in (page..1 << 16).step_by(page as usize) {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: width,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | RESOURCE_FLAG_USE_TIGHT_ALIGNMENT,
+                    ..Default::default()
+                };
+                // SAFETY: a plain query.
+                let info = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
+                align = align.max(info.Alignment);
+                over = over.max(info.SizeInBytes.saturating_sub(width));
+            }
+        }
+        let on = supported && align != 0 && page.is_multiple_of(align) && over == 0;
+        tracing::info!(on, tier, align, over, "host buffers: tight alignment");
+        on
+    })
+}
+
+/// [`RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`] for a buffer placed in a slab whose
+/// slots are on `pages` (`crate::ownedslab`), where [`tight_alignment`] is;
+/// none otherwise, and the buffer is made as it always was.
+fn tight_flag(pages: bool) -> D3D12_RESOURCE_FLAGS {
+    if pages && tight_alignment() { RESOURCE_FLAG_USE_TIGHT_ALIGNMENT } else { D3D12_RESOURCE_FLAGS(0) }
 }
