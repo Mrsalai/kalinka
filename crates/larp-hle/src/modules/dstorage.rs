@@ -1074,7 +1074,7 @@ impl Lanes {
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
-        let (_, stream_yield) = self.publish_pressure();
+        let stream_yield = self.publish_pressure().is_some();
         Some(Job {
             lane: id,
             seq,
@@ -1152,14 +1152,19 @@ impl Lanes {
         batch.limit = lane.room();
         drop(batch);
         lane.flush();
-        stats::depth(self.publish_pressure().0);
+        let depth = self.publish_pressure();
+        if cfg!(feature = "diagnostics") {
+            stats::depth(depth.unwrap_or_else(|| self.lanes.values().map(|l| l.reads.len()).sum()));
+        }
     }
 
-    // The scheduler lock already serializes lane fronts. Publish only scalars,
-    // never call into the GPU device or take a second queue lock here.
-    // Return queue depth and the GPU scheduler's cached opt-in together so
-    // readers and translators always use the same streaming policy.
-    fn publish_pressure(&self) -> (usize, bool) {
+    // Only scan lane fronts under the scheduler lock when translators use
+    // pressure. Some(0) publishes an empty queue and still enables reader
+    // boosts for the last request. None means stream yielding is disabled.
+    fn publish_pressure(&self) -> Option<usize> {
+        if !larp_gpu::list::dstorage_pressure_enabled() {
+            return None;
+        }
         let mut waiting = 0;
         let mut oldest = None;
         let mut urgent = false;
@@ -1170,8 +1175,8 @@ impl Lanes {
                 urgent |= lane.class >= 2;
             }
         }
-        let enabled = larp_gpu::list::update_dstorage_pressure(waiting, oldest, urgent);
-        (waiting, enabled)
+        larp_gpu::list::update_dstorage_pressure(waiting, oldest, urgent);
+        Some(waiting)
     }
 }
 
@@ -2374,6 +2379,36 @@ mod queue_tests {
             .unsubmitted.lock().unwrap()
             .push(Command::Read(QueuedRequest::new(test_req(source_size, ZLIB)), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn pressure_publication_distinguishes_a_drained_queue_from_disabled_yielding() {
+        let enabled = larp_gpu::list::dstorage_pressure_enabled();
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.insert(2, Lane::new(1, 8));
+        push_read(&mut lanes, 1, 4096);
+        push_read(&mut lanes, 2, 4096);
+        assert_eq!(lanes.publish_pressure(), enabled.then_some(2));
+
+        let first = lanes.start().unwrap();
+        assert_eq!(lanes.publish_pressure(), enabled.then_some(1));
+        lanes.finish(&first, Ok(()));
+        // Age the remaining request without sleeping or relying on lane order.
+        for lane in lanes.lanes.values_mut() {
+            if let Some((_, _, submitted, _)) = lane.reads.front_mut() {
+                submitted.at -= Duration::from_millis(40);
+            }
+        }
+        let last = lanes.start().unwrap();
+        let expected = if enabled {
+            ReadBoost::Urgent
+        } else {
+            ReadBoost::Normal
+        };
+        assert_eq!(last.boost, expected);
+        assert_eq!(lanes.publish_pressure(), enabled.then_some(0));
+        lanes.finish(&last, Ok(()));
     }
 
     #[test]
