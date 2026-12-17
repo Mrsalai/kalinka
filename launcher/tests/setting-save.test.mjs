@@ -8,7 +8,7 @@ import { vendor } from '../src/runtimePlan.ts'
 
 // Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
 const names = [
-  'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
+  'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu', 'amdNeuralRenderingGpu',
   'generatorSelect', 'detectHardware', 'compactGpuName', 'getFieldDimState', 'presetOverrides', 'renderQuickGraphicsInner', 'renderTitleSettingRow', 'refreshSettings',
   'formatSliderReadout',
 ]
@@ -300,12 +300,45 @@ test('Neural Rendering is opt-in on eligible native RTX GPUs with an upscaler an
     assert.equal(dim(rtx, { upscaler, neural_rendering: 'on' })('neural_rendering'), false)
     assert.equal(dim(rtx, { upscaler, neural_rendering: 'on' })('neural_rendering_scale'), true)
   }
-  assert.equal(titleSwitchOff.neural_rendering, 'off')
+  assert.equal(titleSwitchOff.neural_rendering, undefined)
+  assert.deepEqual(segmentedTitleControls.neural_rendering.map(o => o.value), ['off', 'on', 'amd'])
   assert.deepEqual(segmentedTitleControls.neural_rendering_scale.map(o => o.value), ['default', '75%', '50%', '25%'])
   const app = launcher(rtx, { neural_rendering: 'on' })
   app.saveTitleSetting('neural_rendering_scale', '25%')
   assert.deepEqual(app.batch, { neural_rendering_scale: '25%' })
   assert.equal(app.settingValue('neural_rendering'), 'on')
+})
+
+test('AMD Neural Rendering is offered only on a Radeon RX 9000 under a runner', () => {
+  const dim = (gpu, saved = {}, runnerChoices = ['proton', 'wine']) => {
+    const app = launcher(gpu, saved)
+    app.config = { launch: {} }
+    app.boot = { platform: { runnerChoices } }
+    app.friendlyDescriptions = { neural_rendering: 'Experimental DLSS 5' }
+    return key => app.getFieldDimState(key).disabled
+  }
+  for (const name of ['AMD Radeon RX 9070 XT', 'AMD Radeon RX 9060 XT (RADV GFX1200)', 'AMD Radeon Graphics (RADV GFX1201)']) {
+    const gpu = { ...amd, gpu: name }
+    assert.equal(dim(gpu)('neural_rendering'), false, name)
+    assert.equal(dim(gpu)('neural_rendering_network'), true, name)
+    const on = dim(gpu, { neural_rendering: 'amd' })
+    for (const key of ['neural_rendering_strength', 'neural_rendering_tone', 'neural_rendering_network']) {
+      assert.equal(on(key), false, `${name} ${key}`)
+    }
+    assert.equal(dim(gpu, { neural_rendering: 'on' })('neural_rendering_network'), true, name)
+    assert.equal(dim(gpu, { neural_rendering: 'amd', upscaler: 'off' })('neural_rendering_strength'), true, name)
+    // Native Windows has no AMD route.
+    assert.equal(dim(gpu, {}, [])('neural_rendering'), true, name)
+    assert.equal(dim(gpu, { neural_rendering: 'amd' }, [])('neural_rendering'), false, name)
+  }
+  for (const name of ['AMD Radeon RX 7900 XTX', 'AMD Radeon RX 90700', 'AMD Radeon Graphics (RADV GFX1103_R1)']) {
+    assert.equal(dim({ ...amd, gpu: name })('neural_rendering'), true, name)
+  }
+  assert.equal(dim({ ...nvidia, gpu: 'AMD Radeon RX 9070 XT' })('neural_rendering'), true)
+  const app = launcher({ ...amd, gpu: 'AMD Radeon RX 9070 XT' }, { neural_rendering: 'amd' })
+  app.saveTitleSetting('neural_rendering_network', 'large')
+  assert.deepEqual(app.batch, { neural_rendering_network: 'large' })
+  assert.equal(app.settingValue('neural_rendering'), 'amd')
 })
 
 test('Frame Warp works with DLSS or Auto Frame Generation on NVIDIA regardless of upscaler brand', () => {

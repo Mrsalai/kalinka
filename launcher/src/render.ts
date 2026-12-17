@@ -120,7 +120,7 @@ function neuralRenderingGpu(gpu: string): boolean {
 }
 
 // Keep in sync with amd_card in dlss/nr/runtime/amd.rs: Radeon RX 9000 (RDNA4).
-export function amdNeuralRenderingGpu(gpu: string): boolean {
+function amdNeuralRenderingGpu(gpu: string): boolean {
   const name = gpu.replace(/\0+$/, '')
   return /(?:^|[ (])RX 9\d{3}(?:[ )]|$)/i.test(name) || /(?:^|[ (])GFX12\w*/i.test(name)
 }

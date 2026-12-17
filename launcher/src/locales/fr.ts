@@ -697,7 +697,7 @@ export default {
   "Experimental": "Expérimental",
   "Experimental (build 1.0.2.1). Off removes extra dark vignette when aiming or driving fast.": "Expérimental (version du jeu 1.0.2.1). Désactivé, cet effet évite l’assombrissement supplémentaire de l’image lorsque vous visez ou roulez vite.",
   "Experimental (partial). Off removes dark top/bottom/side screen gradients; re-enable if blocky artifacts appear.": "Expérimental (partiel). Désactivé, cet effet supprime l’assombrissement en haut, en bas et sur les côtés de l’écran. Réactivez-le si des carrés ou des défauts d’image apparaissent.",
-  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.": "Éclairage et détails expérimentaux avec DLSS 5, désactivés par défaut. Nécessite Windows en mode natif, un pilote à jour et la mise à l’échelle activée. Installation dans Système → Composants d’exécution. Les RTX 50 utilisent dlss/nvngx_dlssnr.dll signé par NVIDIA. Les RTX 20/30/40 utilisent le fichier openNR non signé dlss-nr-compat/nvngx_dlssnr.dll, vérifié par SHA-256. Réduit les FPS et consomme plus de VRAM.",
+  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. AMD runs DLSSNR-AMD on a Radeon RX 9000 under Proton (GE-Proton or Proton Experimental) from dlss-nr-amd beside vodka.exe, with model files made from your own nvngx_dlssnr.dll. Reduces FPS and uses more VRAM.": "Éclairage et détails expérimentaux avec DLSS 5, désactivés par défaut. Nécessite Windows en mode natif, un pilote à jour et la mise à l’échelle activée. Installation dans Système → Composants d’exécution. Les RTX 50 utilisent dlss/nvngx_dlssnr.dll signé par NVIDIA. Les RTX 20/30/40 utilisent le fichier openNR non signé dlss-nr-compat/nvngx_dlssnr.dll, vérifié par SHA-256. Sur AMD, DLSSNR-AMD fonctionne sur une Radeon RX 9000 sous Proton (GE-Proton ou Proton Experimental) depuis dlss-nr-amd à côté de vodka.exe, avec des fichiers de modèle tirés de votre propre nvngx_dlssnr.dll. Réduit les FPS et consomme plus de VRAM.",
   "Experimental graphics": "Options graphiques expérimentales",
   "Experimental, game build 1.0.2.1 only. Off: no dark vignette when aiming or moving fast; the exposure then stays as it is too.": "Expérimental, uniquement pour la version 1.0.2.1 du jeu. Désactivé : l’image ne s’assombrit plus lorsque vous visez ou roulez vite ; son exposition reste inchangée.",
   "Experimental, partial: if square blocks show, turn it back on. Off: the top, bottom and sides are not darkened.": "Expérimental (partiel). Si des carrés ou des défauts d’image apparaissent, réactivez cet effet. Désactivé : les bords supérieur, inférieur et latéraux de l’écran ne sont plus assombris.",
@@ -1658,5 +1658,17 @@ export default {
   "You're up to date": "Vous avez la dernière version",
   "Your settings, saves and shader cache are kept.": "Vos paramètres, vos sauvegardes et le cache de shaders seront conservés.",
   "{0} {1} + {0} FG 2×": "{0} {1} + génération d’images {0} 2×",
-  "{0} · {1} video memory": "{0} · {1} de mémoire vidéo"
+  "{0} · {1} video memory": "{0} · {1} de mémoire vidéo",
+  "Amd": "AMD",
+  "AMD": "AMD",
+  "Half": "Moitié",
+  "Small": "Petit",
+  "Large": "Grand",
+  "How much of the model's picture replaces the original. Lower keeps more of the game's own look. Applies at once.": "Part de l’image du modèle qui remplace l’originale. Plus bas conserve davantage l’aspect propre du jeu. S’applique immédiatement.",
+  "Lets the model also adjust local contrast and lighting. Off keeps the game's tone mapping. Applies at once.": "Permet aussi au modèle d’ajuster le contraste et l’éclairage locaux. Désactivé conserve le mappage des tons du jeu. S’applique immédiatement.",
+  "AMD only. Small is faster. Large needs CC_SILVER_AARDWOLD.bin in dlss-nr-amd and costs more GPU time. Restart to switch.": "AMD uniquement. Le petit est plus rapide. Le grand nécessite CC_SILVER_AARDWOLD.bin dans dlss-nr-amd et coûte plus de temps GPU. Redémarrez pour changer.",
+  "Only the AMD route has a choice of network.": "Seule la voie AMD propose un choix de réseau.",
+  "Neural Rendering strength": "Intensité du rendu neuronal",
+  "Neural Rendering local tone": "Ton local du rendu neuronal",
+  "Neural Rendering network (AMD)": "Réseau du rendu neuronal (AMD)"
 } satisfies Record<string, string>

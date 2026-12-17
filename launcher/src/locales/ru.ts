@@ -676,7 +676,7 @@ export default {
   "Experimental": "Экспериментально",
   "Experimental (build 1.0.2.1). Off removes extra dark vignette when aiming or driving fast.": "Экспериментально (версия игры 1.0.2.1). Выключите, чтобы убрать дополнительное затемнение при прицеливании или быстрой езде.",
   "Experimental (partial). Off removes dark top/bottom/side screen gradients; re-enable if blocky artifacts appear.": "Экспериментально (частично). Выключите, чтобы убрать затемнение краёв экрана. Включите снова, если появятся квадратные артефакты.",
-  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.": "Экспериментальное освещение и детализация DLSS 5 по умолчанию отключены. Нужны нативная Windows, актуальный драйвер и включённое масштабирование. Установка в разделе Система → Компоненты. RTX 50 использует dlss/nvngx_dlssnr.dll с подписью NVIDIA. RTX 20/30/40 используют неподписанный файл openNR dlss-nr-compat/nvngx_dlssnr.dll с проверкой SHA-256. Снижает FPS и увеличивает расход видеопамяти.",
+  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. AMD runs DLSSNR-AMD on a Radeon RX 9000 under Proton (GE-Proton or Proton Experimental) from dlss-nr-amd beside vodka.exe, with model files made from your own nvngx_dlssnr.dll. Reduces FPS and uses more VRAM.": "Экспериментальное освещение и детализация DLSS 5 по умолчанию отключены. Нужны нативная Windows, актуальный драйвер и включённое масштабирование. Установка в разделе Система → Компоненты. RTX 50 использует dlss/nvngx_dlssnr.dll с подписью NVIDIA. RTX 20/30/40 используют неподписанный файл openNR dlss-nr-compat/nvngx_dlssnr.dll с проверкой SHA-256. На AMD работает DLSSNR-AMD на Radeon RX 9000 под Proton (GE-Proton или Proton Experimental) из папки dlss-nr-amd рядом с vodka.exe, с файлами модели из вашей собственной nvngx_dlssnr.dll. Снижает FPS и увеличивает расход видеопамяти.",
   "Experimental graphics": "Экспериментальные настройки графики",
   "Experimental, game build 1.0.2.1 only. Off: no dark vignette when aiming or moving fast; the exposure then stays as it is too.": "Экспериментально, только для версии игры 1.0.2.1. При отключении исчезает тёмная виньетка при прицеливании и быстром движении, а экспозиция сохраняется.",
   "Experimental, partial: if square blocks show, turn it back on. Off: the top, bottom and sides are not darkened.": "Экспериментально (частично). При выключении края экрана остаются светлыми. Включите снова при появлении квадратных артефактов.",
@@ -1671,5 +1671,17 @@ export default {
   "You're up to date": "У вас последняя версия",
   "Your settings, saves and shader cache are kept.": "Настройки, сохранения и кэш шейдеров останутся на месте.",
   "{0} {1} + {0} FG 2×": "{0} «{1}» + генерация кадров {0} 2×",
-  "{0} · {1} video memory": "{0} · видеопамять: {1}"
+  "{0} · {1} video memory": "{0} · видеопамять: {1}",
+  "Amd": "AMD",
+  "AMD": "AMD",
+  "Half": "Половина",
+  "Small": "Малая",
+  "Large": "Большая",
+  "How much of the model's picture replaces the original. Lower keeps more of the game's own look. Applies at once.": "Насколько изображение модели заменяет исходное. Меньше — больше сохраняется собственный вид игры. Применяется сразу.",
+  "Lets the model also adjust local contrast and lighting. Off keeps the game's tone mapping. Applies at once.": "Позволяет модели также менять локальный контраст и освещение. Выкл. сохраняет тональную компрессию игры. Применяется сразу.",
+  "AMD only. Small is faster. Large needs CC_SILVER_AARDWOLD.bin in dlss-nr-amd and costs more GPU time. Restart to switch.": "Только AMD. Малая быстрее. Большой нужен CC_SILVER_AARDWOLD.bin в dlss-nr-amd, и она тратит больше времени GPU. Для смены нужен перезапуск.",
+  "Only the AMD route has a choice of network.": "Выбор сети есть только у маршрута AMD.",
+  "Neural Rendering strength": "Сила нейронного рендеринга",
+  "Neural Rendering local tone": "Локальный тон нейронного рендеринга",
+  "Neural Rendering network (AMD)": "Сеть нейронного рендеринга (AMD)"
 } satisfies Record<string, string>

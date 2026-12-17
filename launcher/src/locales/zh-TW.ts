@@ -670,7 +670,7 @@ export default {
   "Experimental": "實驗性",
   "Experimental (build 1.0.2.1). Off removes extra dark vignette when aiming or driving fast.": "實驗功能（遊戲版本 1.0.2.1）。關閉後移除瞄準或高速駕駛時的額外暗角。",
   "Experimental (partial). Off removes dark top/bottom/side screen gradients; re-enable if blocky artifacts appear.": "實驗功能（部分生效）。關閉後移除螢幕上下及兩側的暗色漸變；出現方塊偽影時請重新開啟。",
-  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.": "實驗性 DLSS 5 光照與細節增強，預設關閉。需要原生 Windows、最新驅動程式並開啟升頻功能。請在「系統 → 執行環境」安裝。RTX 50 使用由 NVIDIA 簽署的 dlss/nvngx_dlssnr.dll。RTX 20/30/40 使用未簽署且經 SHA-256 驗證的 openNR 檔案 dlss-nr-compat/nvngx_dlssnr.dll。會降低幀率並增加顯示記憶體用量。",
+  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. AMD runs DLSSNR-AMD on a Radeon RX 9000 under Proton (GE-Proton or Proton Experimental) from dlss-nr-amd beside vodka.exe, with model files made from your own nvngx_dlssnr.dll. Reduces FPS and uses more VRAM.": "實驗性 DLSS 5 光照與細節增強，預設關閉。需要原生 Windows、最新驅動程式並開啟升頻功能。請在「系統 → 執行環境」安裝。RTX 50 使用由 NVIDIA 簽署的 dlss/nvngx_dlssnr.dll。RTX 20/30/40 使用未簽署且經 SHA-256 驗證的 openNR 檔案 dlss-nr-compat/nvngx_dlssnr.dll。AMD 路線在 Proton（GE-Proton 或 Proton Experimental）下的 Radeon RX 9000 上執行 DLSSNR-AMD，從 vodka.exe 旁的 dlss-nr-amd 載入，模型檔案由你自己的 nvngx_dlssnr.dll 產生。會降低幀率並增加顯示記憶體用量。",
   "Experimental graphics": "實驗性圖形選項",
   "Experimental, game build 1.0.2.1 only. Off: no dark vignette when aiming or moving fast; the exposure then stays as it is too.": "實驗功能，僅支援遊戲版本 1.0.2.1。關閉後瞄準或快速移動時沒有額外暗角，曝光也不會隨之變化。",
   "Experimental, partial: if square blocks show, turn it back on. Off: the top, bottom and sides are not darkened.": "實驗功能，僅部分生效。關閉後不再暗化螢幕上下及兩側；若出現方塊偽影，請重新開啟。",
@@ -1656,5 +1656,17 @@ export default {
   "You're up to date": "已是最新版本",
   "Your settings, saves and shader cache are kept.": "設定、存檔和著色器快取都會保留。",
   "{0} {1} + {0} FG 2×": "{0} {1}模式 + {0} 2× 影格生成",
-  "{0} · {1} video memory": "{0} · {1} 顯示記憶體"
+  "{0} · {1} video memory": "{0} · {1} 顯示記憶體",
+  "Amd": "AMD",
+  "AMD": "AMD",
+  "Half": "一半",
+  "Small": "小",
+  "Large": "大",
+  "How much of the model's picture replaces the original. Lower keeps more of the game's own look. Applies at once.": "模型畫面取代原始畫面的程度。越低越保留遊戲原本的風格。立即生效。",
+  "Lets the model also adjust local contrast and lighting. Off keeps the game's tone mapping. Applies at once.": "讓模型同時調整局部對比與光照。關閉則保留遊戲的色調對應。立即生效。",
+  "AMD only. Small is faster. Large needs CC_SILVER_AARDWOLD.bin in dlss-nr-amd and costs more GPU time. Restart to switch.": "僅限 AMD。小型較快。大型需要 dlss-nr-amd 中的 CC_SILVER_AARDWOLD.bin，且耗用較多 GPU 時間。切換需重新啟動。",
+  "Only the AMD route has a choice of network.": "只有 AMD 路線可以選擇網路。",
+  "Neural Rendering strength": "神經渲染強度",
+  "Neural Rendering local tone": "神經渲染局部色調",
+  "Neural Rendering network (AMD)": "神經渲染網路（AMD）"
 } satisfies Record<string, string>

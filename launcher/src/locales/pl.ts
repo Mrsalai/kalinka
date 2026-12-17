@@ -652,7 +652,7 @@ export default {
   "Error": "Błąd",
   "Exit": "Wyjdź",
   "Experimental": "Eksperymentalne",
-  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.": "Eksperymentalne oświetlenie i detale DLSS 5, domyślnie wyłączone. Wymaga natywnego systemu Windows, aktualnego sterownika i włączonego skalowania. Instalacja w System → Komponenty. RTX 50 korzysta z pliku dlss/nvngx_dlssnr.dll podpisanego przez NVIDIA. RTX 20/30/40 korzysta z niepodpisanego pliku openNR dlss-nr-compat/nvngx_dlssnr.dll weryfikowanego sumą SHA-256. Obniża FPS i zwiększa zużycie VRAM.",
+  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. AMD runs DLSSNR-AMD on a Radeon RX 9000 under Proton (GE-Proton or Proton Experimental) from dlss-nr-amd beside vodka.exe, with model files made from your own nvngx_dlssnr.dll. Reduces FPS and uses more VRAM.": "Eksperymentalne oświetlenie i detale DLSS 5, domyślnie wyłączone. Wymaga natywnego systemu Windows, aktualnego sterownika i włączonego skalowania. Instalacja w System → Komponenty. RTX 50 korzysta z pliku dlss/nvngx_dlssnr.dll podpisanego przez NVIDIA. RTX 20/30/40 korzysta z niepodpisanego pliku openNR dlss-nr-compat/nvngx_dlssnr.dll weryfikowanego sumą SHA-256. Na AMD działa DLSSNR-AMD na karcie Radeon RX 9000 w Proton (GE-Proton lub Proton Experimental) z folderu dlss-nr-amd obok vodka.exe, z plikami modelu utworzonymi z Twojego własnego nvngx_dlssnr.dll. Obniża FPS i zwiększa zużycie VRAM.",
   "Experimental graphics": "Eksperymentalne opcje grafiki",
   "FPS cap": "Limit FPS",
   "FSR Frame Generation supports 2× only.": "FSR Frame Generation obsługuje tylko tryb 2×.",
@@ -1421,5 +1421,17 @@ export default {
   "You're up to date": "Masz najnowszą wersję",
   "Your settings, saves and shader cache are kept.": "Ustawienia, zapisy gry i pamięć podręczna shaderów zostaną zachowane.",
   "{0} {1} + {0} FG 2×": "{0} {1} + generowanie klatek {0} 2×",
-  "{0} · {1} video memory": "{0} · pamięć wideo: {1}"
+  "{0} · {1} video memory": "{0} · pamięć wideo: {1}",
+  "Amd": "AMD",
+  "AMD": "AMD",
+  "Half": "Połowa",
+  "Small": "Mała",
+  "Large": "Duża",
+  "How much of the model's picture replaces the original. Lower keeps more of the game's own look. Applies at once.": "Jak bardzo obraz modelu zastępuje oryginał. Niżej zachowuje więcej oryginalnego wyglądu gry. Działa od razu.",
+  "Lets the model also adjust local contrast and lighting. Off keeps the game's tone mapping. Applies at once.": "Pozwala modelowi dostosować też lokalny kontrast i oświetlenie. Wyłączone zachowuje mapowanie tonów gry. Działa od razu.",
+  "AMD only. Small is faster. Large needs CC_SILVER_AARDWOLD.bin in dlss-nr-amd and costs more GPU time. Restart to switch.": "Tylko AMD. Mała jest szybsza. Duża wymaga CC_SILVER_AARDWOLD.bin w dlss-nr-amd i zużywa więcej czasu GPU. Uruchom ponownie, aby zmienić.",
+  "Only the AMD route has a choice of network.": "Tylko ścieżka AMD pozwala wybrać sieć.",
+  "Neural Rendering strength": "Siła renderowania neuronowego",
+  "Neural Rendering local tone": "Lokalny ton renderowania neuronowego",
+  "Neural Rendering network (AMD)": "Sieć renderowania neuronowego (AMD)"
 } satisfies Record<string, string>

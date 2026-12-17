@@ -627,7 +627,7 @@ export default {
   "Error": "خطأ",
   "Exit": "خروج",
   "Experimental": "تجريبي",
-  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.": "إضاءة وتفاصيل DLSS 5 تجريبية ومعطّلة افتراضيًا. تتطلب Windows أصليًا وبرنامج تشغيل حديثًا ورفع دقة مفعّلًا. ثبّت الملفات من النظام ← مكونات التشغيل. تستخدم بطاقات RTX 50 الملف dlss/nvngx_dlssnr.dll الموقّع من NVIDIA. تستخدم بطاقات RTX 20/30/40 ملف openNR غير الموقّع dlss-nr-compat/nvngx_dlssnr.dll بعد التحقق من بصمة SHA-256. ينخفض معدل الإطارات ويزداد استهلاك ذاكرة الفيديو.",
+  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. AMD runs DLSSNR-AMD on a Radeon RX 9000 under Proton (GE-Proton or Proton Experimental) from dlss-nr-amd beside vodka.exe, with model files made from your own nvngx_dlssnr.dll. Reduces FPS and uses more VRAM.": "إضاءة وتفاصيل DLSS 5 تجريبية ومعطّلة افتراضيًا. تتطلب Windows أصليًا وبرنامج تشغيل حديثًا ورفع دقة مفعّلًا. ثبّت الملفات من النظام ← مكونات التشغيل. تستخدم بطاقات RTX 50 الملف dlss/nvngx_dlssnr.dll الموقّع من NVIDIA. تستخدم بطاقات RTX 20/30/40 ملف openNR غير الموقّع dlss-nr-compat/nvngx_dlssnr.dll بعد التحقق من بصمة SHA-256. مع AMD يعمل DLSSNR-AMD على بطاقة Radeon RX 9000 عبر Proton (GE-Proton أو Proton Experimental) من المجلد dlss-nr-amd بجوار vodka.exe، مع ملفات نموذج مستخرجة من ملف nvngx_dlssnr.dll الخاص بك. ينخفض معدل الإطارات ويزداد استهلاك ذاكرة الفيديو.",
   "Experimental graphics": "خيارات الرسومات التجريبية",
   "Extra mods folder": "مجلد إضافي للتعديلات",
   "FPS cap": "الحد الأقصى لمعدل الإطارات",
@@ -1421,5 +1421,17 @@ export default {
   "You're up to date": "لديك أحدث إصدار",
   "Your settings, saves and shader cache are kept.": "سيُحتفظ بإعداداتك وملفات الحفظ وذاكرة التخزين المؤقت للمظللات.",
   "{0} {1} + {0} FG 2×": "{0} {1} + توليد الإطارات بتقنية {0} 2×",
-  "{0} · {1} video memory": "{0} · ذاكرة الفيديو: {1}"
+  "{0} · {1} video memory": "{0} · ذاكرة الفيديو: {1}",
+  "Amd": "AMD",
+  "AMD": "AMD",
+  "Half": "نصف",
+  "Small": "صغيرة",
+  "Large": "كبيرة",
+  "How much of the model's picture replaces the original. Lower keeps more of the game's own look. Applies at once.": "مقدار ما تستبدله صورة النموذج من الصورة الأصلية. القيمة الأقل تحافظ على مظهر اللعبة الأصلي أكثر. يُطبَّق فورًا.",
+  "Lets the model also adjust local contrast and lighting. Off keeps the game's tone mapping. Applies at once.": "يتيح للنموذج تعديل التباين والإضاءة المحليين أيضًا. الإيقاف يحافظ على تعيين الألوان في اللعبة. يُطبَّق فورًا.",
+  "AMD only. Small is faster. Large needs CC_SILVER_AARDWOLD.bin in dlss-nr-amd and costs more GPU time. Restart to switch.": "لـ AMD فقط. الشبكة الصغيرة أسرع. تحتاج الكبيرة إلى CC_SILVER_AARDWOLD.bin في dlss-nr-amd وتستهلك وقتًا أطول من المعالج الرسومي. أعد التشغيل للتبديل.",
+  "Only the AMD route has a choice of network.": "مسار AMD وحده يتيح اختيار الشبكة.",
+  "Neural Rendering strength": "قوة العرض العصبي",
+  "Neural Rendering local tone": "النغمة المحلية للعرض العصبي",
+  "Neural Rendering network (AMD)": "شبكة العرض العصبي (AMD)"
 } satisfies Record<string, string>

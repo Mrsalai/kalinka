@@ -664,7 +664,7 @@ export default {
   "Experimental": "실험적",
   "Experimental (build 1.0.2.1). Off removes extra dark vignette when aiming or driving fast.": "실험적 기능(빌드 1.0.2.1). 끄면 조준하거나 고속 주행 시 추가되는 어두운 비네팅을 제거합니다.",
   "Experimental (partial). Off removes dark top/bottom/side screen gradients; re-enable if blocky artifacts appear.": "실험적 기능(부분 지원). 끄면 화면 상하좌우의 어두운 그라데이션을 제거합니다. 블록 노이즈가 나타나면 다시 켜세요.",
-  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.": "DLSS 5 조명 및 디테일 실험 기능으로 기본값은 꺼짐입니다. 네이티브 Windows와 최신 드라이버가 필요하며 업스케일링을 켜야 합니다. 시스템 → 런타임에서 설치하세요. RTX 50은 NVIDIA가 서명한 dlss/nvngx_dlssnr.dll 파일을 사용합니다. RTX 20/30/40은 SHA-256으로 검증한 서명 없는 openNR 파일 dlss-nr-compat/nvngx_dlssnr.dll을 사용합니다. FPS가 낮아지고 VRAM 사용량이 늘어납니다.",
+  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. AMD runs DLSSNR-AMD on a Radeon RX 9000 under Proton (GE-Proton or Proton Experimental) from dlss-nr-amd beside vodka.exe, with model files made from your own nvngx_dlssnr.dll. Reduces FPS and uses more VRAM.": "DLSS 5 조명 및 디테일 실험 기능으로 기본값은 꺼짐입니다. 네이티브 Windows와 최신 드라이버가 필요하며 업스케일링을 켜야 합니다. 시스템 → 런타임에서 설치하세요. RTX 50은 NVIDIA가 서명한 dlss/nvngx_dlssnr.dll 파일을 사용합니다. RTX 20/30/40은 SHA-256으로 검증한 서명 없는 openNR 파일 dlss-nr-compat/nvngx_dlssnr.dll을 사용합니다. AMD는 Proton(GE-Proton 또는 Proton Experimental)에서 Radeon RX 9000으로 vodka.exe 옆의 dlss-nr-amd에 있는 DLSSNR-AMD를 실행하며, 모델 파일은 보유한 nvngx_dlssnr.dll에서 만듭니다. FPS가 낮아지고 VRAM 사용량이 늘어납니다.",
   "Experimental graphics": "실험적 그래픽 설정",
   "Experimental, game build 1.0.2.1 only. Off: no dark vignette when aiming or moving fast; the exposure then stays as it is too.": "실험적 기능(빌드 1.0.2.1 전용). 끄기: 조준하거나 빠르게 이동할 때 어두운 비네팅과 노출 변화를 적용하지 않습니다.",
   "Experimental, partial: if square blocks show, turn it back on. Off: the top, bottom and sides are not darkened.": "실험적 기능(부분 지원): 사각형 블록이 보이면 다시 켜세요. 끄기: 화면 상하좌우 가장자리를 어둡게 처리하지 않습니다.",
@@ -1632,5 +1632,17 @@ export default {
   "You're up to date": "최신 버전입니다",
   "Your settings, saves and shader cache are kept.": "설정, 저장 데이터, 셰이더 캐시는 유지됩니다.",
   "{0} {1} + {0} FG 2×": "{0} {1} + {0} 2× 프레임 생성",
-  "{0} · {1} video memory": "{0} · 비디오 메모리 {1}"
+  "{0} · {1} video memory": "{0} · 비디오 메모리 {1}",
+  "Amd": "AMD",
+  "AMD": "AMD",
+  "Half": "절반",
+  "Small": "작게",
+  "Large": "크게",
+  "How much of the model's picture replaces the original. Lower keeps more of the game's own look. Applies at once.": "모델의 이미지가 원본을 얼마나 대체할지 정합니다. 낮을수록 게임 고유의 모습이 더 남습니다. 즉시 적용됩니다.",
+  "Lets the model also adjust local contrast and lighting. Off keeps the game's tone mapping. Applies at once.": "모델이 국소 대비와 조명도 조정하게 합니다. 끄면 게임의 톤 매핑을 유지합니다. 즉시 적용됩니다.",
+  "AMD only. Small is faster. Large needs CC_SILVER_AARDWOLD.bin in dlss-nr-amd and costs more GPU time. Restart to switch.": "AMD 전용입니다. 작게가 더 빠릅니다. 크게는 dlss-nr-amd에 CC_SILVER_AARDWOLD.bin이 필요하며 GPU 시간이 더 듭니다. 전환하려면 다시 시작하세요.",
+  "Only the AMD route has a choice of network.": "네트워크는 AMD 경로에서만 선택할 수 있습니다.",
+  "Neural Rendering strength": "뉴럴 렌더링 강도",
+  "Neural Rendering local tone": "뉴럴 렌더링 로컬 톤",
+  "Neural Rendering network (AMD)": "뉴럴 렌더링 네트워크(AMD)"
 } satisfies Record<string, string>

@@ -627,7 +627,7 @@ export default {
   "Error": "Hata",
   "Exit": "Çıkış",
   "Experimental": "Deneysel",
-  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.": "Deneysel DLSS 5 aydınlatması ve ayrıntıları varsayılan olarak kapalıdır. Yerel Windows, güncel sürücü ve etkin çözünürlük yükseltme gerekir. Sistem → Bileşenler bölümünden yükleyin. RTX 50, NVIDIA imzalı dlss/nvngx_dlssnr.dll dosyasını kullanır. RTX 20/30/40, SHA-256 ile doğrulanan imzasız openNR dosyası dlss-nr-compat/nvngx_dlssnr.dll kullanır. FPS düşer ve VRAM kullanımı artar.",
+  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. AMD runs DLSSNR-AMD on a Radeon RX 9000 under Proton (GE-Proton or Proton Experimental) from dlss-nr-amd beside vodka.exe, with model files made from your own nvngx_dlssnr.dll. Reduces FPS and uses more VRAM.": "Deneysel DLSS 5 aydınlatması ve ayrıntıları varsayılan olarak kapalıdır. Yerel Windows, güncel sürücü ve etkin çözünürlük yükseltme gerekir. Sistem → Bileşenler bölümünden yükleyin. RTX 50, NVIDIA imzalı dlss/nvngx_dlssnr.dll dosyasını kullanır. RTX 20/30/40, SHA-256 ile doğrulanan imzasız openNR dosyası dlss-nr-compat/nvngx_dlssnr.dll kullanır. AMD'de DLSSNR-AMD, Proton (GE-Proton veya Proton Experimental) altında bir Radeon RX 9000 üzerinde vodka.exe'nin yanındaki dlss-nr-amd klasöründen çalışır; model dosyaları kendi nvngx_dlssnr.dll dosyanızdan oluşturulur. FPS düşer ve VRAM kullanımı artar.",
   "Experimental graphics": "Deneysel grafik ayarları",
   "Extra mods folder": "Ek mod klasörü",
   "FPS cap": "FPS sınırı",
@@ -1421,5 +1421,17 @@ export default {
   "You're up to date": "En son sürümü kullanıyorsunuz",
   "Your settings, saves and shader cache are kept.": "Ayarlarınız, oyun kayıtlarınız ve shader önbelleği korunur.",
   "{0} {1} + {0} FG 2×": "{0} {1} + {0} 2× kare oluşturma",
-  "{0} · {1} video memory": "{0} · Ekran kartı belleği: {1}"
+  "{0} · {1} video memory": "{0} · Ekran kartı belleği: {1}",
+  "Amd": "AMD",
+  "AMD": "AMD",
+  "Half": "Yarım",
+  "Small": "Küçük",
+  "Large": "Büyük",
+  "How much of the model's picture replaces the original. Lower keeps more of the game's own look. Applies at once.": "Model görüntüsünün orijinalin ne kadarının yerini aldığı. Düşük değer oyunun kendi görünümünü daha çok korur. Hemen uygulanır.",
+  "Lets the model also adjust local contrast and lighting. Off keeps the game's tone mapping. Applies at once.": "Modelin yerel kontrastı ve aydınlatmayı da ayarlamasına izin verir. Kapalı, oyunun ton eşlemesini korur. Hemen uygulanır.",
+  "AMD only. Small is faster. Large needs CC_SILVER_AARDWOLD.bin in dlss-nr-amd and costs more GPU time. Restart to switch.": "Yalnızca AMD. Küçük daha hızlıdır. Büyük, dlss-nr-amd içinde CC_SILVER_AARDWOLD.bin gerektirir ve daha fazla GPU süresi harcar. Değiştirmek için yeniden başlatın.",
+  "Only the AMD route has a choice of network.": "Ağ seçimi yalnızca AMD yolunda vardır.",
+  "Neural Rendering strength": "Nöral işleme gücü",
+  "Neural Rendering local tone": "Nöral işleme yerel tonu",
+  "Neural Rendering network (AMD)": "Nöral işleme ağı (AMD)"
 } satisfies Record<string, string>

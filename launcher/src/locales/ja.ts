@@ -574,7 +574,7 @@ export default {
   "Error": "エラー",
   "Exit": "終了",
   "Experimental": "試験的",
-  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.": "DLSS 5 でライティングと細部の描写を強化する試験的な機能です。初期設定ではオフです。ネイティブの Windows 環境と最新のドライバーが必要です。アップスケーラーを有効にし、「システム」→「ランタイム」から必要なファイルを取得してください。RTX 50 では NVIDIA 署名付きの dlss/nvngx_dlssnr.dll を使用します。RTX 20/30/40 では openNR の署名なしの dlss-nr-compat/nvngx_dlssnr.dll を SHA-256 で検証して使用します。FPS が低下し、VRAM 使用量が増えます。",
+  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. AMD runs DLSSNR-AMD on a Radeon RX 9000 under Proton (GE-Proton or Proton Experimental) from dlss-nr-amd beside vodka.exe, with model files made from your own nvngx_dlssnr.dll. Reduces FPS and uses more VRAM.": "DLSS 5 でライティングと細部の描写を強化する試験的な機能です。初期設定ではオフです。ネイティブの Windows 環境と最新のドライバーが必要です。アップスケーラーを有効にし、「システム」→「ランタイム」から必要なファイルを取得してください。RTX 50 では NVIDIA 署名付きの dlss/nvngx_dlssnr.dll を使用します。RTX 20/30/40 では openNR の署名なしの dlss-nr-compat/nvngx_dlssnr.dll を SHA-256 で検証して使用します。AMD では、Proton（GE-Proton または Proton Experimental）上の Radeon RX 9000 で、vodka.exe と同じ場所の dlss-nr-amd から DLSSNR-AMD を実行します。モデルファイルはお手持ちの nvngx_dlssnr.dll から作成します。FPS が低下し、VRAM 使用量が増えます。",
   "Experimental, game build 1.0.2.1 only. Off: no dark vignette when aiming or moving fast; the exposure then stays as it is too.": "試験的、ゲームビルド 1.0.2.1 のみ。オフ: エイム時や高速移動時に暗いビネットが表示されず、露出もそのままになります。",
   "Experimental, partial: if square blocks show, turn it back on. Off: the top, bottom and sides are not darkened.": "試験的、部分的な対応です。四角いブロックが表示される場合はオンに戻してください。オフ: 上下左右の端が暗くなりません。",
   "Experimental. Off: no depth-of-field blur, everything stays in focus.": "試験的。オフ: 被写界深度のぼかしがなくなり、すべてにピントが合います。",
@@ -1583,5 +1583,17 @@ export default {
   "{0}. VODKA is tuned and tested on NVIDIA only.": "{0}。VODKA は NVIDIA でのみ調整とテストを行っています。",
   "{0}. VODKA is tuned and tested on NVIDIA only; AMD cards often crash in the shader compiler. LarpCity has a separate AMD build.": "{0}。VODKA は NVIDIA でのみ調整とテストを行っています。AMD のカードはシェーダーコンパイラーでクラッシュすることがよくあります。LarpCity には AMD 向けの別ビルドがあります。",
   "{0}/{1} runtimes verified": "{0}/{1} ランタイム検証済み",
-  "Press F9 in game for the performance overlay.": "ゲーム中に F9 を押すとパフォーマンスオーバーレイを表示します。"
+  "Press F9 in game for the performance overlay.": "ゲーム中に F9 を押すとパフォーマンスオーバーレイを表示します。",
+  "Amd": "AMD",
+  "AMD": "AMD",
+  "Half": "半分",
+  "Small": "小",
+  "Large": "大",
+  "How much of the model's picture replaces the original. Lower keeps more of the game's own look. Applies at once.": "モデルの画像が元の画像をどれだけ置き換えるかを設定します。低いほどゲーム本来の見た目が残ります。すぐに反映されます。",
+  "Lets the model also adjust local contrast and lighting. Off keeps the game's tone mapping. Applies at once.": "モデルが局所的なコントラストとライティングも調整します。オフにするとゲームのトーンマッピングを維持します。すぐに反映されます。",
+  "AMD only. Small is faster. Large needs CC_SILVER_AARDWOLD.bin in dlss-nr-amd and costs more GPU time. Restart to switch.": "AMD のみ。小のほうが高速です。大には dlss-nr-amd 内の CC_SILVER_AARDWOLD.bin が必要で、GPU 時間も多くかかります。切り替えには再起動が必要です。",
+  "Only the AMD route has a choice of network.": "ネットワークを選べるのは AMD ルートのみです。",
+  "Neural Rendering strength": "ニューラルレンダリングの強さ",
+  "Neural Rendering local tone": "ニューラルレンダリングのローカルトーン",
+  "Neural Rendering network (AMD)": "ニューラルレンダリングのネットワーク（AMD）"
 } satisfies Record<string, string>
