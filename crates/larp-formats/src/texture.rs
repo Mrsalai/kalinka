@@ -2059,6 +2059,56 @@ mod tests {
     }
 
     #[test]
+    fn linear_3d_depth_slices_do_not_overlap() {
+        let layout = Layout::new(&desc(
+            Dimension::Tex3d,
+            [4, 3, 4],
+            1,
+            4,
+            1,
+            Swizzle::LINEAR,
+        ))
+        .unwrap();
+        let m = &layout.mips[0];
+        let row_pitch = m.width as usize * 4;
+        // walk spaces depth slices by the caller's depth_pitch; Mip.depth_pitch
+        // stays the padded slice count that xg.rs reports as padded depth.
+        let depth_pitch = m.pitch as usize * m.rows as usize * 4;
+        assert_eq!(m.depth_pitch, m.depth);
+
+        let mut tiled = vec![0u8; layout.size as usize];
+        let mut linear = vec![0u8; depth_pitch * m.depth as usize];
+        for z in 0..m.depth {
+            for y in 0..m.height {
+                for x in 0..m.width {
+                    let lin = z as usize * depth_pitch + y as usize * row_pitch + x as usize * 4;
+                    linear[lin..lin + 4].copy_from_slice(&[z as u8, y as u8, x as u8, 0xff]);
+                }
+            }
+        }
+        layout
+            .tile(&mut tiled, 0, 0, &linear, row_pitch, depth_pitch)
+            .unwrap();
+        // Slice z starts at z * (pitch * rows * element_bytes) in the linear
+        // buffer, never overlapping the previous slice.
+        layout
+            .detile(&tiled, 0, 0, &mut linear, row_pitch, depth_pitch)
+            .unwrap();
+        for z in 0..m.depth {
+            for y in 0..m.height {
+                for x in 0..m.width {
+                    let lin = z as usize * depth_pitch + y as usize * row_pitch + x as usize * 4;
+                    assert_eq!(
+                        &linear[lin..lin + 4],
+                        &[z as u8, y as u8, x as u8, 0xff],
+                        "slice {z} row {y} col {x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn detile_and_tile_match_offset_for_3d_thick_and_1d() {
         for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_S] {
             for &bpe in &[1u32, 2, 4, 8, 16] {
