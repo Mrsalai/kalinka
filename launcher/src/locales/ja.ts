@@ -1398,6 +1398,7 @@ export default {
   "Classic": "クラシック",
   "FSR Quality": "FSR 品質",
   "Missing shader-replace folder. Extract the complete Linux archive or select a shader folder.": "shader-replace フォルダーがありません。Linux アーカイブ全体を展開するか、シェーダーフォルダーを選択してください。",
+  "No VODKA shaders found in the selected folder. Clear Shader Replacements Folder in Advanced to use the bundled shaders, or select a matching shader pack.": "選択したフォルダーに VODKA のシェーダーがありません。詳細設定でシェーダー置換フォルダーのパスを空にして同梱のシェーダーを使うか、対応するシェーダーパックを選択してください。",
   "The shader-replace folder has no VODKA shader files. Extract shader-replace again from the complete release archive.": "shader-replace フォルダーに VODKA のシェーダーファイルがありません。完全なリリースアーカイブから shader-replace をもう一度展開してください。",
   "Next launch": "次回起動時",
   "AMD FSR inserts 1 generated frame (2×) on any GPU.": "AMD FSR はどの GPU でも 1 枚の生成フレームを挿入します (2×)。",

@@ -113,6 +113,7 @@ export default {
   "The core is bundled with the launcher.": "النواة مرفقة بالمشغّل.",
   "The game ran out of memory. Close heavy apps and check available RAM and swap in System.": "نفدت الذاكرة المتاحة للعبة. أغلق التطبيقات التي تستهلك ذاكرة كبيرة وتحقق من ذاكرة RAM ومساحة التبديل المتاحتين في «النظام».",
   "The game ran out of virtual memory (os error 1455). Close heavy apps and check RAM and swap in System.": "نفدت الذاكرة الظاهرية المتاحة للعبة (خطأ النظام 1455). أغلق التطبيقات التي تستهلك ذاكرة كبيرة وتحقق من ذاكرة RAM ومساحة التبديل في «النظام».",
+  "No VODKA shaders found in the selected folder. Clear Shader Replacements Folder in Advanced to use the bundled shaders, or select a matching shader pack.": "لم يُعثر على مظللات VODKA في المجلد المحدد. امسح مسار مجلد بدائل المظللات في الإعدادات المتقدمة لاستخدام المظللات المرفقة، أو اختر حزمة متوافقة.",
   "The shader-replace folder has no VODKA shader files. Extract shader-replace again from the complete release archive.": "لا يحتوي مجلد shader-replace على ملفات مظللات VODKA. استخرج مجلد shader-replace مجددًا من أرشيف الإصدار الكامل.",
   "Turn on HDR in your display settings first.": "فعّل HDR أولًا في إعدادات العرض.",
   "Use bundled core": "استخدام النواة المرفقة",

@@ -113,6 +113,7 @@ export default {
   "The core is bundled with the launcher.": "Çekirdek başlatıcıyla birlikte gelir.",
   "The game ran out of memory. Close heavy apps and check available RAM and swap in System.": "Oyun için yeterli bellek kalmadı. Çok bellek kullanan uygulamaları kapatın ve Sistem bölümünde kullanılabilir RAM miktarını ve takas alanını kontrol edin.",
   "The game ran out of virtual memory (os error 1455). Close heavy apps and check RAM and swap in System.": "Oyun için yeterli sanal bellek kalmadı (işletim sistemi hatası 1455). Çok bellek kullanan uygulamaları kapatın ve Sistem bölümünde RAM'i ve takas alanını kontrol edin.",
+  "No VODKA shaders found in the selected folder. Clear Shader Replacements Folder in Advanced to use the bundled shaders, or select a matching shader pack.": "Seçilen klasörde VODKA gölgelendiricisi bulunamadı. Dahili gölgelendiricileri kullanmak için Gelişmiş ayarlarda gölgelendirici değiştirme klasörü yolunu temizleyin veya uyumlu bir paket seçin.",
   "The shader-replace folder has no VODKA shader files. Extract shader-replace again from the complete release archive.": "shader-replace klasöründe VODKA shader dosyası yok. Tam sürüm arşivinden shader-replace klasörünü yeniden çıkarın.",
   "Turn on HDR in your display settings first.": "Önce ekran ayarlarında HDR'yi açın.",
   "Use bundled core": "Paketle gelen çekirdeği kullan",

@@ -114,6 +114,7 @@ export default {
   "The core is bundled with the launcher.": "启动器安装包已包含核心。",
   "The game ran out of memory. Close heavy apps and check available RAM and swap in System.": "游戏内存不足。请关闭占用大量内存的应用，并在“系统”中检查可用内存和交换空间。",
   "The game ran out of virtual memory (os error 1455). Close heavy apps and check RAM and swap in System.": "游戏虚拟内存不足（系统错误 1455）。请关闭占用大量内存的应用，并在“系统”中检查内存和交换空间。",
+  "No VODKA shaders found in the selected folder. Clear Shader Replacements Folder in Advanced to use the bundled shaders, or select a matching shader pack.": "在所选文件夹中找不到 VODKA 着色器。请在高级设置中清空着色器替换文件夹的路径以使用自带的着色器，或选择匹配的着色器包。",
   "The shader-replace folder has no VODKA shader files. Extract shader-replace again from the complete release archive.": "shader-replace 文件夹中没有 VODKA 着色器文件。请从完整的发行包中重新解压 shader-replace 文件夹。",
   "Turn on HDR in your display settings first.": "请先在显示设置中开启 HDR。",
   "Use bundled core": "使用随附的核心",

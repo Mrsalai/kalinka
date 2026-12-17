@@ -115,6 +115,7 @@ export default {
   "The core is bundled with the launcher.": "런처에 코어가 포함되어 있습니다.",
   "The game ran out of memory. Close heavy apps and check available RAM and swap in System.": "게임에 필요한 메모리가 부족합니다. 메모리를 많이 사용하는 앱을 닫고 시스템에서 사용 가능한 RAM과 스왑 공간을 확인하세요.",
   "The game ran out of virtual memory (os error 1455). Close heavy apps and check RAM and swap in System.": "게임에 필요한 가상 메모리가 부족합니다(운영 체제 오류 1455). 메모리를 많이 사용하는 앱을 닫고 시스템에서 RAM과 스왑 공간을 확인하세요.",
+  "No VODKA shaders found in the selected folder. Clear Shader Replacements Folder in Advanced to use the bundled shaders, or select a matching shader pack.": "선택한 폴더에 VODKA 셰이더가 없습니다. 고급 설정에서 교체 셰이더 폴더 경로를 비워 기본 제공 셰이더를 사용하거나 호환되는 셰이더 팩을 선택하세요.",
   "The shader-replace folder has no VODKA shader files. Extract shader-replace again from the complete release archive.": "shader-replace 폴더에 VODKA 셰이더 파일이 없습니다. 전체 릴리스 압축 파일에서 shader-replace 폴더를 다시 풀어 주세요.",
   "Turn on HDR in your display settings first.": "먼저 디스플레이 설정에서 HDR을 켜세요.",
   "Use bundled core": "포함된 코어 사용",

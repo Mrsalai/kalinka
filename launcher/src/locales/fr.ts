@@ -112,6 +112,7 @@ export default {
   "The core is bundled with the launcher.": "Le cœur est fourni avec le lanceur.",
   "The game ran out of memory. Close heavy apps and check available RAM and swap in System.": "Le jeu a manqué de mémoire. Fermez les applications gourmandes et vérifiez la RAM et l’espace d’échange disponibles dans Système.",
   "The game ran out of virtual memory (os error 1455). Close heavy apps and check RAM and swap in System.": "Le jeu a épuisé la mémoire virtuelle (erreur système 1455). Fermez les applications gourmandes et vérifiez la RAM et l’espace d’échange dans Système.",
+  "No VODKA shaders found in the selected folder. Clear Shader Replacements Folder in Advanced to use the bundled shaders, or select a matching shader pack.": "Aucun shader VODKA trouvé dans le dossier sélectionné. Dans les paramètres avancés, effacez le chemin du dossier de remplacement des shaders pour utiliser les shaders fournis ou choisissez un pack compatible.",
   "The shader-replace folder has no VODKA shader files. Extract shader-replace again from the complete release archive.": "Le dossier shader-replace ne contient aucun shader VODKA. Extrayez à nouveau shader-replace de l’archive complète de la version.",
   "Turn on HDR in your display settings first.": "Activez d’abord le HDR dans les paramètres d’affichage.",
   "Use bundled core": "Utiliser le cœur fourni",
