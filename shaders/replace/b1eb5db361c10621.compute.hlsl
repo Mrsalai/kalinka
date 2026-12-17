@@ -19,7 +19,7 @@
 // weighted means of value and class the same way (0x2464). The lanes whose cell value at +0xa0 is above 10 and
 // whose class is 0 (0x21ec, 0x221c, 0x2240) store instead the square root of the sum of their value and the values
 // of eight lanes of the wave at dx, dy = +-2 (below, "The eight reads"). The constants' names are not read; the
-// arithmetic and the addresses are the console's.
+// reference arithmetic above is the console's. The byte-atlas adjustment is described below.
 //
 // Made from the translation, decompiled, its bindings restored as shaders/replace/README.md states them: heap views
 // through ResourceDescriptorHeap typed as the translation's handles (Texture2D<float4>, RWTexture2D<float4>,
@@ -51,8 +51,8 @@
 // each, six barriers a pass inside a loop whose back edge is taken per thread) are taken out with them.
 //
 // Lanes. The console lane is the thread's SV_GroupIndex (the group is one console wave of 64; v0 = lane % 8, v1 =
-// (lane / 8) % 8, the translation's numbering of the console's ids). One barrier, the one above; nothing in the
-// file depends on which threads form a host wave.
+// (lane / 8) % 8, the translation's numbering of the console's ids). For the original lane exchange, one barrier; nothing in the
+// file depends on which threads form a host wave. The additional host filter below uses three group barriers.
 //
 // Wave devices taken out, each with its reason:
 // - the translation's count of host waves at the start (a group-shared add and a barrier): the group is one
@@ -99,6 +99,8 @@
 // store and read of it here; the tiled lighting reads the byte as a plain visibility (byte / 255), which the
 // console's layout breaks into blocks. The other replacements of the same atlas and its two translated writers
 // (e6ac855a4cddb16d and eb9a057a81d18c42, crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
+// The byte atlas also needs visibility in [0, 1] before the square root. A sum of nine
+// samples can exceed 1 and saturate the stored byte. Average only the wide class-zero result.
 
 static uint _167;
 
@@ -118,6 +120,128 @@ struct SPIRV_Cross_Input
     uint3 gl_WorkGroupID : SV_GroupID;
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
+
+// One 8x8 group plus an 8-pixel border on all sides. Neighbors are
+// looked up in the light's tile map, never by walking adjacent atlas slots.
+groupshared uint2 maskCells[9];
+groupshared float cellRadii[9];
+groupshared float2 maskSamples[24 * 24]; // linear visibility, reciprocal depth
+groupshared float filteredRows[24 * 8];
+
+float planeStep(float center, float before, float after)
+{
+    float a = center - before;
+    float b = after - center;
+    float best = abs(a) < abs(b) ? a : b;
+    return abs(best) < 0.025f * center ? best : 0.0f;
+}
+
+// Reciprocal depth is affine over a plane. Reject samples far from that
+// plane to avoid spreading the foreground silhouette onto its receiver.
+float maskPass(int center, int pitch, float radius, bool vertical)
+{
+    float2 self = maskSamples[center];
+    if (self.y <= 0.0f) return self.x;
+    float gradient = planeStep(self.y, maskSamples[center - pitch].y, maskSamples[center + pitch].y);
+    float scale = rcp(max(self.y * 0.0035f, 1e-10f));
+    float accum = 0.0f, weights = 0.0f;
+    [unroll] for (int offset = -8; offset <= 8; ++offset)
+    {
+        int pos = center + pitch * offset;
+        float2 sampleData = maskSamples[pos];
+        float error = abs(sampleData.y - mad(gradient, float(offset), self.y));
+        float w = max(0.0f, radius - abs(float(offset))) * saturate(1.0f - error * scale);
+        float value = sampleData.x;
+        if (vertical) value = filteredRows[(pos / 24) * 8 + (pos % 24) - 8];
+        accum = mad(w, value, accum);
+        weights += w;
+    }
+    return weights > 0.0f ? saturate(accum / weights) : self.x;
+}
+
+// Interpolate the footprint across the 8-pixel tile boundary.
+float radiusAt(uint lane)
+{
+    float2 p = (float2(lane & 7u, lane >> 3u) + 4.5f) * 0.125f;
+    uint2 i = uint2(p);
+    float2 f = frac(p);
+    uint j = i.y * 3u + i.x;
+    float lo = lerp(cellRadii[j], cellRadii[j + 1u], f.x);
+    float hi = lerp(cellRadii[j + 3u], cellRadii[j + 4u], f.x);
+    return clamp(lerp(lo, hi, f.y), 1.8f, 9.0f);
+}
+
+float filterVisibility(uint lane, int2 cell, int2 screenBase, uint columns, uint inputMap,
+    uint otherMap, uint flags, uint inputAtlas, uint radii, uint depth, float pivot, float original)
+{
+    if (lane < 9u)
+    {
+        uint cellWidth, cellHeight;
+        heap_Texture2D_float4(min(inputMap, 999999u)).GetDimensions(cellWidth, cellHeight);
+        int2 tile = cell + int2(lane % 3u, lane / 3u) - 1;
+        uint entry = asuint(heap_Texture2D_float4(min(inputMap, 999999u)).Load(int3(tile, 0)).x);
+        uint tag = asuint(heap_Texture2D_float4(min(flags, 999999u)).Load(int3(tile, 0)).x);
+        uint other = asuint(heap_Texture2D_float4(min(otherMap, 999999u)).Load(int3(tile, 0)).x);
+        if (entry != 0xffffffffu && (tag & 4u) != 0u && other < 256u) entry = other;
+        if (any(uint2(tile) >= uint2(cellWidth, cellHeight))) entry = 0xffffffffu;
+        // A constant cell contains its byte directly. Never turn a missing
+        // cell into a valid constant via an override from the second map.
+        uint2 addr = uint2(0xffffffffu, entry);
+        if (entry >= 256u && entry != 0xffffffffu)
+        {
+            uint slot = entry - 256u;
+            addr = uint2(slot % columns, slot / columns) * 8u;
+        }
+        maskCells[lane] = addr;
+        uint spread = asuint(heap_Texture2D_float4(min(radii, 999999u)).Load(int3(tile, 0)).x);
+        cellRadii[lane] = entry == 0xffffffffu ? 0.0f : clamp(1.0f + 0.75f * float(min(spread, 64u)), 1.8f, 9.0f);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint2 within = uint2(lane & 7u, lane >> 3u);
+    float radius = clamp(radiusAt(lane), 3.5f, 8.0f);
+    uint atlasW, atlasH, screenW, screenH;
+    heap_Texture2D_float4(min(inputAtlas, 999999u)).GetDimensions(atlasW, atlasH);
+    heap_Texture2D_float4(min(depth, 999999u)).GetDimensions(screenW, screenH);
+    [unroll] for (uint n = 0u; n < 9u; ++n)
+    {
+        uint2 local = uint2(n % 3u, n / 3u) * 8u + within;
+        int2 px = screenBase + int2(local) - 8;
+        uint2 addr = maskCells[n];
+        bool valid = addr.y != 0xffffffffu && all(uint2(px) < uint2(screenW, screenH));
+        float visibility;
+        if (addr.x == 0xffffffffu)
+        {
+            visibility = float(min(addr.y, 255u)) * (1.0f / 255.0f);
+        }
+        else
+        {
+            uint2 uv = addr + within;
+            valid = valid && all(uv < uint2(atlasW, atlasH));
+            uint code = asuint(heap_Texture2D_float4(min(inputAtlas, 999999u)).Load(int3(uv, 0)).x);
+            float value = float((code >> 2u) & 63u) * (1.0f / 63.0f);
+            visibility = value * value;
+        }
+        float z = heap_Texture2D_float4(min(depth, 999999u)).Load(int3(px, 0)).x;
+        float invZ = abs(pivot - z);
+        maskSamples[local.y * 24u + local.x] = float2(saturate(visibility), valid && isfinite(invZ) ? invZ : -1.0f);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Each lane filters three rows, then one column in the central tile.
+    [unroll] for (uint k = 0u; k < 3u; ++k)
+    {
+        int start = int(8u + within.x + 24u * (within.y + 8u * k));
+        filteredRows[lane + 64u * k] = maskPass(start, 1, radius, false);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    int center = int(200u + within.x + 24u * within.y);
+    float outMask = maskPass(center, 24, radius, true);
+    // Suppress residual near-black visibility before square-root encoding.
+    outMask *= smoothstep(0.0f, 0.055f, outMask);
+    return maskSamples[center].y > 0.0f && isfinite(outMask) ? outMask : original;
+}
 
 groupshared uint xch[64];
 
@@ -1552,7 +1676,19 @@ void comp_main()
         _5309 = xch[_5305];
     }
     float _5347 = asfloat(_5309) + asfloat(_5303);
+    // Only _4913 selects this sum. Keep the half-width atlas and _4852 unchanged.
+    if ((_175 & 1u) == 0u) _5347 = saturate(_5347 * (1.0f / 9.0f));
     uint _5349 = _4913 ? asuint(_5347) : _4852;
+    // The record, map entry and spread are uniform over the 8x8 group.
+    // All 64 lanes must reach the filter barriers, including masked lanes.
+    if ((_175 & 1u) == 0u && _162 > 0u && _201 >= 256u && _201 != 0xffffffffu && _544 > 2.0f)
+    {
+        float original = saturate(asfloat(_5349));
+        float filtered = filterVisibility(_335, int2(_177, _181), int2(_323 & ~7u, _326 & ~7u), _162,
+            tl_1_192, tl_1_96, tl_1_64, tl_1_128, tl_1_160, tl_0_3520, _914, original);
+        float blend = _4913 ? 1.0f : smoothstep(2.0f, 7.0f, radiusAt(_335));
+        _5349 = asuint(saturate(lerp(original, filtered, blend)));
+    }
     float _5355 = 0.5f + asfloat(_1102 ? (_4850 ? _1074 : (_1102 ? asuint((_4837 || (_4843 == 0.0f)) ? 0.0f : _4844) : _4805)) : _4805);
     uint _5369 = _1102 ? ((_925 ? false : (0.0f == asfloat(_4824))) ? 0u : (_1102 ? uint(asfloat(_1102 ? asuint(_5355) : _5349)) : _5349)) : _5349;
     uint _5377 = ((_1102 ? uint(asfloat(_1102 ? asuint(mad(63.0f, asfloat(_1102 ? asuint(sqrt(asfloat(_5349))) : _5303), 0.5f)) : _5303)) : _5303) << 2u) | (_1102 ? ((3u < _5369) ? 3u : _5369) : _5349);

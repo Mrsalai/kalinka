@@ -186,3 +186,38 @@ fn shadow_candidates_keep_shifted_vector_loads_and_validate_rays_before_tracing(
     assert!(guard.contains("RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES"));
     assert!(guard.contains("RayDesc ray = { origin, t0, direction, tmax };"));
 }
+
+/// The extra local-light taps can change visibility only. A second atlas
+/// reservation, a partial-wave barrier, or a return on a probe ray would
+/// change which lanes reach the original tile classifier.
+#[test]
+fn local_shadow_taps_leave_one_publication_per_path() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    if !dir.is_dir() {
+        return;
+    }
+    for (hash, paths, blends) in [
+        ("002e93a6cc2aa355", 1, 2),
+        ("07c93bfb77fecebb", 1, 1),
+        ("0e64f14fae060d04", 1, 4),
+        ("96ccb14ef981fd85", 1, 8),
+        ("dbdbf36298727135", 2, 2),
+    ] {
+        let text = std::fs::read_to_string(dir.join(format!("{hash}.compute.hlsl"))).unwrap();
+        let loops = text.split("[loop] for (uint tap = 0u; tap < 4u; ++tap)").skip(1);
+        assert_eq!(loops.clone().count(), paths, "{hash}");
+        assert_eq!(text.matches("local_shadow_weight(").count(), blends, "{hash}");
+        for path in loops {
+            let (ray, _) = path.split_once("if (lightCount == 4u)").expect("complete taps only");
+            for marker in ["local_shadow_seed(", "local_shadow_limit(", "local_shadow_add("] {
+                assert_eq!(ray.matches(marker).count(), 1, "{hash}: {marker}");
+            }
+            for op in ["Interlocked", "MemoryBarrier", ".Store(", "WaveActive"] {
+                assert!(!ray.contains(op), "{hash}: {op} inside a ray loop");
+            }
+            for line in ray.lines().filter(|line| line.contains("return;")) {
+                assert_eq!(line.trim(), "if (tap == 3u) return;", "{hash}");
+            }
+        }
+    }
+}
