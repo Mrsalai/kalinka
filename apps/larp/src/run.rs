@@ -4,6 +4,8 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[path = "full_reflections.rs"]
+mod full_reflections;
 #[path = "gi_ultra.rs"]
 mod gi_ultra;
 
@@ -51,11 +53,13 @@ pub fn run(
 
     // Patch only the loader's private copy. The original hash selects the
     // supported image, and both ends of the table must be file-backed.
+    let mut repaired = false;
     if hash.as_str() == gi_ultra::BUILD {
         let start = prepared.info.rva_to_file_offset(gi_ultra::TABLE);
         let end = prepared.info.rva_to_file_offset(gi_ultra::TABLE + gi_ultra::SIZE as u32 - 1);
         let table = start.zip(end).and_then(|(lo, hi)| prepared.bytes.get_mut(lo as usize..=hi as usize));
-        if table.is_some_and(gi_ultra::repair) {
+        repaired = table.is_some_and(gi_ultra::repair);
+        if repaired {
             tracing::info!("reflections: restored finite Ultra GI ranges in the prepared image");
         } else {
             tracing::warn!("reflections: unrecognized GI table, leaving ranges unchanged");
@@ -281,6 +285,11 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    if larp_hle::settings::full_reflections() {
+        // SAFETY: the hash and image came from the same preparation above.
+        // No title code is running yet.
+        unsafe { full_reflections::install(&image, hash.as_str(), repaired) };
+    }
     larp_loader::report_crashes();
     if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
         if larp_loader::enable_parachute_guard(&hash, image.base()) {
