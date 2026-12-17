@@ -377,7 +377,9 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     *allocated = Some(arrays.map(|p| p as usize));
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     *xma = Xma::new(arrays[4] as usize, counts[4]);
-    *lock(&BUFFERS) = (0..counts[4]).map(|_| new_buffers(tuning().lead_ms)).collect();
+    let tuning = tuning();
+    tuning.reset_lead();
+    *lock(&BUFFERS) = (0..counts[4]).map(|_| new_buffers(tuning.lead_ms())).collect();
     S_OK
 }
 
@@ -448,12 +450,72 @@ const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
 const SAMPLE_RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+/// Default look-ahead between the decoder and the title's mixer.
+const DEFAULT_LEAD_MS: u32 = 60;
+/// Upper bound for `LARP_AUDIO_BUFFER_MS` and for the adaptive lead.
+const MAX_LEAD_MS: u32 = 500;
+/// Minimum time between adaptive lead increases.
+const RAISE_COOLDOWN_MS: u64 = 1000;
+/// Drained-read score at which the adaptive lead grows.
+const DRAIN_SCORE_RAISE: u32 = 8;
 
 struct Tuning {
     priority: bool,
+    /// Configured look-ahead in milliseconds (0 disables it).
     lead_ms: u32,
+    /// Grow the look-ahead when the title drains a ring before the decoder refills it.
+    adaptive: bool,
+    /// Current look-ahead; starts at `lead_ms` and grows up to `MAX_LEAD_MS`.
+    current_lead_ms: AtomicU32,
+    /// Milliseconds since `started` of the last adaptive increase (0 = none yet).
+    last_raise_ms: AtomicU64,
+    started: Instant,
     hold: Duration,
     refill: bool,
+}
+
+impl Tuning {
+    fn lead_ms(&self) -> u32 {
+        self.current_lead_ms.load(Ordering::Relaxed)
+    }
+
+    /// Restores the configured look-ahead for a new set of shape contexts.
+    fn reset_lead(&self) {
+        self.current_lead_ms.store(self.lead_ms, Ordering::Relaxed);
+        self.last_raise_ms.store(0, Ordering::Relaxed);
+    }
+
+    /// Raises the look-ahead after the title drained a ring with no refill.
+    /// Returns whether the lead changed.
+    fn note_drained(&self) -> bool {
+        if !self.adaptive {
+            return false;
+        }
+        let now = self.started.elapsed().as_millis() as u64;
+        let last = self.last_raise_ms.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_add(1).saturating_sub(last) < RAISE_COOLDOWN_MS {
+            return false;
+        }
+        let current = self.lead_ms();
+        if current == 0 || current >= MAX_LEAD_MS {
+            return false;
+        }
+        let next = (current * 3 / 2).min(MAX_LEAD_MS);
+        if self
+            .current_lead_ms
+            .compare_exchange(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        self.last_raise_ms.store(now + 1, Ordering::Relaxed);
+        tracing::info!(
+            from_ms = current,
+            to_ms = next,
+            "XMA: audio lead raised after the ring drained"
+        );
+        true
+    }
 }
 
 fn tuning() -> &'static Tuning {
@@ -477,12 +539,25 @@ fn tuning() -> &'static Tuning {
                 },
             }
         };
-        Tuning {
+        let lead_set = std::env::var("LARP_AUDIO_BUFFER_MS")
+            .map_or(false, |value| lead_explicitly_set(Some(value.as_str())));
+        let lead_ms = millis("LARP_AUDIO_BUFFER_MS", DEFAULT_LEAD_MS, MAX_LEAD_MS);
+        let tuning = Tuning {
             priority: enabled("LARP_AUDIO_PRIORITY"),
-            lead_ms: millis("LARP_AUDIO_BUFFER_MS", 60, 500),
+            lead_ms,
+            adaptive: !lead_set && enabled("LARP_AUDIO_ADAPTIVE"),
+            current_lead_ms: AtomicU32::new(lead_ms),
+            last_raise_ms: AtomicU64::new(0),
+            started: Instant::now(),
             hold: Duration::from_millis(u64::from(millis("LARP_XMA_HOLD_MS", 50, 1000))),
             refill: enabled("LARP_XMA_REFILL"),
-        }
+        };
+        tracing::info!(
+            lead_ms = tuning.lead_ms,
+            adaptive = tuning.adaptive,
+            "XMA: audio look-ahead"
+        );
+        tuning
     })
 }
 
@@ -584,6 +659,9 @@ struct Taken {
     blocks: usize,
     takes: u32,
     partial_takes: u32,
+    /// Score of positive advances that left the ring empty with no refill;
+    /// healthy reads count it back down.
+    drained_streak: u32,
 }
 
 /// A context's state on our side, under its two locks (the text above).
@@ -827,7 +905,7 @@ impl Xma {
             "XMA voice: enabled"
         );
         let buffers = voice.take().map_or_else(
-            || take_buffers(&BUFFERS, tuning().lead_ms),
+            || take_buffers(&BUFFERS, tuning().lead_ms()),
             Voice::into_buffers,
         );
         let skip = context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES;
@@ -905,16 +983,38 @@ impl Xma {
         let size = context.field(0, 22, 5).max(1);
         let read = advance_block(context.field(9, 0, 5), blocks, size);
         context.set_field(9, 0, 5, read);
+        // The context is enabled while its active bit is set; a successful
+        // try_lock that finds a voice confirms it even if the bit raced.
+        let mut voice_known = self.active_mask[index as usize / 64].load(Ordering::Relaxed)
+            >> (index % 64)
+            & 1
+            != 0;
         if blocks > 0 {
             context.set_field(1, 31, 1, 1);
-            if tuning().lead_ms != 0
+            if tuning().lead_ms() != 0
                 && let Ok(mut voice) = slot.voice.try_lock()
                 && let Some(voice) = &mut *voice
             {
+                voice_known = true;
                 while let Some(write) = fill_block(context, voice, Writer::Mixer) {
                     publish(context, write);
                 }
             }
+        }
+        // A positive advance that leaves the ring empty with no refill means
+        // the title took blocks the decoder had not produced: the look-ahead
+        // is too short for this host. Let refills count the score back
+        // down, so one late decoder pass after a hitch does not raise the
+        // lead on its own but a sustained underrun does.
+        let counted = drained_counts(
+            voice_known,
+            context.field(2, 31, 1) != 0,
+            ring_drained(context, blocks, read),
+        );
+        taken.drained_streak =
+            next_drained_score(taken.drained_streak, counted, blocks > 0);
+        if counted && taken.drained_streak >= DRAIN_SCORE_RAISE && tuning().note_drained() {
+            taken.drained_streak = 0;
         }
         taken.blocks += blocks as usize;
         taken.takes += 1;
@@ -951,7 +1051,7 @@ impl Xma {
         // Keep a voice in the next round if it wrote a block or decoded ahead.
         // Bound the pass when decoding ahead so one voice cannot monopolize it.
         let mut rounds = 0;
-        while !busy.is_empty() && (tuning.lead_ms == 0 || rounds < 64) {
+        while !busy.is_empty() && (tuning.lead_ms() == 0 || rounds < 64) {
             rounds += 1;
             busy.retain(|&index| {
                 let Some(context) = self.context(index) else {
@@ -1011,8 +1111,9 @@ fn step_tuned(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Take
     // The mixer can only try_lock this voice. Give it the next block before
     // spending time on future frames under that same lock. Once the ring is
     // full, subsequent passes build the configured lead as before.
-    if tuning.lead_ms != 0 && context.field(1, 31, 1) == 0 {
-        let want = context.sample_rate() as usize * tuning.lead_ms as usize / 1000 * context.channels();
+    let lead_ms = tuning.lead_ms();
+    if lead_ms != 0 && context.field(1, 31, 1) == 0 {
+        let want = context.sample_rate() as usize * lead_ms as usize / 1000 * context.channels();
         for _ in 0..2 {
             if voice.pcm.len() >= want || !decode(context, voice, tuning) {
                 break;
@@ -1053,6 +1154,43 @@ fn step_tuned(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Take
 /// Wraps the block index without overflowing on a large read count.
 fn advance_block(block: u32, count: u32, size: u32) -> u32 {
     (block + count % size) % size
+}
+
+/// Whether an explicitly configured look-ahead was requested. Mirrors the
+/// `millis` parsing below: unset, empty, `1` and `on` all mean the default,
+/// so they do not count as an explicit choice (and keep adaptation on).
+fn lead_explicitly_set(value: Option<&str>) -> bool {
+    matches!(value, Some(value) if !matches!(value.trim(), "" | "1" | "on"))
+}
+
+/// Whether a read counts toward the adaptive lead's drained score: the
+/// voice is known enabled, the ring was left empty with no refill, and the
+/// input is not invalid (an ended voice is not a lead problem).
+fn drained_counts(voice_known: bool, invalid: bool, drained: bool) -> bool {
+    voice_known && drained && !invalid
+}
+
+/// Next drained score: counted reads add one, healthy positive reads count
+/// it back down, zero-length reads leave it unchanged.
+fn next_drained_score(score: u32, counted: bool, positive: bool) -> u32 {
+    if counted {
+        score + 1
+    } else if positive {
+        score.saturating_sub(1)
+    } else {
+        score
+    }
+}
+
+/// Whether a positive read advance left the ring empty with no refill.
+fn ring_drained(context: Context, blocks: u32, read: u32) -> bool {
+    if blocks == 0 {
+        return false;
+    }
+    let size = context.field(0, 22, 5);
+    size != 0
+        && context.field(1, 31, 1) != 0
+        && context.field(0, 27, 5) % size == read
 }
 
 enum Writer {
@@ -1655,6 +1793,10 @@ mod tests {
         let tuning = Tuning {
             priority: false,
             lead_ms: 60,
+            adaptive: false,
+            current_lead_ms: AtomicU32::new(60),
+            last_raise_ms: AtomicU64::new(0),
+            started: Instant::now(),
             hold: Duration::from_secs(1),
             refill: true,
         };
@@ -1890,6 +2032,10 @@ mod tests {
         let mut tuning = Tuning {
             priority: false,
             lead_ms: 60,
+            adaptive: false,
+            current_lead_ms: AtomicU32::new(60),
+            last_raise_ms: AtomicU64::new(0),
+            started: Instant::now(),
             hold: Duration::from_secs(60),
             refill: true,
         };
@@ -1925,5 +2071,96 @@ mod tests {
         assert!(heap_range_fits(16, 16, 0));
         assert!(!heap_range_fits(16, 8, 9));
         assert!(!heap_range_fits(16, usize::MAX - 7, 16));
+    }
+
+    #[test]
+    fn ring_drained_requires_empty_ring_and_space() {
+        let mut words = [0; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set_field(0, 22, 5, 2);
+        context.set_field(1, 31, 1, 1);
+        context.set_field(0, 27, 5, 0);
+        assert!(ring_drained(context, 1, 0));
+        assert!(!ring_drained(context, 0, 0));
+        context.set_field(1, 31, 1, 0);
+        assert!(!ring_drained(context, 1, 0));
+        context.set_field(1, 31, 1, 1);
+        context.set_field(0, 27, 5, 1);
+        assert!(!ring_drained(context, 1, 0));
+        context.set_field(0, 22, 5, 0);
+        assert!(!ring_drained(context, 1, 0));
+    }
+
+    #[test]
+    fn adaptive_lead_grows_on_drained_reads_and_caps() {
+        let tuning = Tuning {
+            priority: false,
+            lead_ms: 60,
+            adaptive: true,
+            current_lead_ms: AtomicU32::new(60),
+            last_raise_ms: AtomicU64::new(0),
+            started: Instant::now(),
+            hold: Duration::from_secs(1),
+            refill: true,
+        };
+        assert_eq!(tuning.lead_ms(), 60);
+        assert!(tuning.note_drained());
+        assert_eq!(tuning.lead_ms(), 90);
+        // A second drain inside the cooldown does not raise it again.
+        assert!(!tuning.note_drained());
+        assert_eq!(tuning.lead_ms(), 90);
+        // Simulate the cooldown having passed and walk up to the cap.
+        for want in [135, 202, 303, 454, 500] {
+            tuning.last_raise_ms.store(0, Ordering::Relaxed);
+            assert!(tuning.note_drained());
+            assert_eq!(tuning.lead_ms(), want);
+        }
+        tuning.last_raise_ms.store(0, Ordering::Relaxed);
+        assert!(!tuning.note_drained());
+        assert_eq!(tuning.lead_ms(), 500);
+        tuning.reset_lead();
+        assert_eq!(tuning.lead_ms(), 60);
+    }
+
+    #[test]
+    fn explicit_lead_matches_millis_default_semantics() {
+        for unset_or_default in [None, Some(""), Some("1"), Some("on"), Some(" 1 ")] {
+            assert!(!lead_explicitly_set(unset_or_default), "{unset_or_default:?}");
+        }
+        for explicit in ["0", "off", "200", "500"] {
+            assert!(lead_explicitly_set(Some(explicit)), "{explicit}");
+        }
+    }
+
+    #[test]
+    fn drained_score_counts_only_known_valid_drains_and_decays() {
+        assert!(drained_counts(true, false, true));
+        assert!(!drained_counts(false, false, true));
+        assert!(!drained_counts(true, true, true));
+        assert!(!drained_counts(true, false, false));
+        let mut score = 0;
+        for _ in 0..DRAIN_SCORE_RAISE {
+            score = next_drained_score(score, true, true);
+        }
+        assert_eq!(score, DRAIN_SCORE_RAISE);
+        assert_eq!(next_drained_score(score, false, true), DRAIN_SCORE_RAISE - 1);
+        assert_eq!(next_drained_score(score, false, false), score);
+        assert_eq!(next_drained_score(0, false, true), 0);
+    }
+
+    #[test]
+    fn fixed_lead_does_not_adapt() {
+        let tuning = Tuning {
+            priority: false,
+            lead_ms: 200,
+            adaptive: false,
+            current_lead_ms: AtomicU32::new(200),
+            last_raise_ms: AtomicU64::new(0),
+            started: Instant::now(),
+            hold: Duration::from_secs(1),
+            refill: true,
+        };
+        assert!(!tuning.note_drained());
+        assert_eq!(tuning.lead_ms(), 200);
     }
 }

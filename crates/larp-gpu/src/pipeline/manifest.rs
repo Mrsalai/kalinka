@@ -229,6 +229,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DLSS_KEEP_SR",
     "LARP_DLSS_BIAS_MASK",
     "LARP_MMCSS_RELAY",
+    // Audio look-ahead switches: runtime state only, no shader translation.
+    "LARP_AUDIO_BUFFER_MS",
+    "LARP_AUDIO_ADAPTIVE",
     "LARP_ALIAS_TILED",
     "LARP_ALIAS_SHARE",
     "LARP_ALIAS_OWN",
