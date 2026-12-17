@@ -52,6 +52,17 @@
 //!   a core of its own gets no placement.
 //! - `free`: nothing is bound and no mask is passed on.
 //!
+//! `LARP_TITLE_FILL=1` (off by default; with `fast` or `primary`): where
+//! the better cores give the title fewer processors than the console's
+//! fourteen, the title's threads may also run on the host's next cores, by
+//! class and then in the host's order, until they have fourteen
+//! ([`filled`]). The host's scheduler still prefers the better ones; the
+//! others take the threads it has no room for, which a title whose
+//! workers all queue on one lock of its own otherwise preempt each other
+//! for. The layer's frame threads, the audio threads and the count of
+//! either stay with the better cores; background work keeps the cores the
+//! fill leaves, where there are four or more.
+//!
 //! `LARP_AUDIO_CORES` defaults to `fast` (follow the frame pool). `primary`
 //! avoids SMT siblings for audio alone and `all` leaves layer audio workers unbound.
 //! With `LARP_CORES=title`, title audio threads keep their translated masks
@@ -354,6 +365,9 @@ struct Placement {
     bound: Option<usize>,
     primary: Option<usize>,
     physical: usize,
+    /// The title's threads' processors where `LARP_TITLE_FILL` widens
+    /// [`Placement::bound`] ([`filled`]); `None`: those of `bound`.
+    title: Option<usize>,
 }
 
 fn placement() -> Placement {
@@ -397,7 +411,44 @@ fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mo
         bound,
         primary: restrict(primary),
         physical: primary.count_ones() as usize,
+        title: None,
     }
+}
+
+/// Whether `LARP_TITLE_FILL` is on (the module's text). Read once.
+fn fill_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_TITLE_FILL"))
+}
+
+/// `bound` and, where it has fewer than [`CONSOLE_PROCESSORS`] processors,
+/// the processors of the next cores of `cores` inside `allowed`: by class,
+/// faster first, then in the host's order, whole cores, until there are
+/// that many or no core is left.
+fn filled(cores: &[(u8, u64)], allowed: u64, bound: u64) -> u64 {
+    let mut title = bound;
+    let mut rest: Vec<(u8, u64)> = cores
+        .iter()
+        .map(|&(class, processors)| (class, processors & allowed))
+        .filter(|&(_, processors)| processors != 0 && processors & bound == 0)
+        .collect();
+    rest.sort_by_key(|&(class, processors)| {
+        (std::cmp::Reverse(class), processors.trailing_zeros())
+    });
+    for (_, processors) in rest {
+        if title.count_ones() as usize >= CONSOLE_PROCESSORS {
+            break;
+        }
+        title |= processors;
+    }
+    title
+}
+
+/// The cores [`spare_cores`] gives background work, less those the title
+/// fills into where four or more are left; otherwise all of them.
+fn spare_after_fill(spare: u64, title: u64) -> u64 {
+    let left = spare & !title;
+    if left.count_ones() >= 4 { left } else { spare }
 }
 
 fn chosen() -> Placement {
@@ -429,7 +480,22 @@ fn chosen() -> Placement {
         );
         return selected;
     };
-    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
+    let mut selected = selected;
+    let mut spare = spare_cores(allowed as u64, fast);
+    if fill_enabled() {
+        let title = filled(&cores, allowed as u64, wanted as u64);
+        if title != wanted as u64 {
+            selected.title = Some(title as usize);
+            spare = spare_after_fill(spare, title);
+            tracing::info!(
+                title = listed(title),
+                frame = listed(wanted as u64),
+                "thread placement: the title's threads may also use the next cores up to the console's \
+                 {CONSOLE_PROCESSORS} processors (LARP_TITLE_FILL)"
+            );
+        }
+    }
+    BACKGROUND_MASK.store(spare, Relaxed);
     larp_gpu::list::set_stream_topology(physical, background_ecores_count());
     tracing::info!(
         bound = listed(wanted as u64),
@@ -453,7 +519,11 @@ static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Binds `thread` to [`bound_to`]'s processors, if any.
 fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
+    let mask = match side {
+        Side::Title => placement().title.or(bound_to()),
+        Side::Layer => bound_to(),
+    };
+    let Some(mask) = mask else { return };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -1416,5 +1486,81 @@ pub(crate) mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    /// Cores of one class at the given processor numbers, one processor each
+    /// (`width` 1) or two siblings each (`width` 2).
+    fn at(class: u8, first: &[u32], width: u32) -> Vec<(u8, u64)> {
+        first
+            .iter()
+            .map(|&p| (class, ((1u64 << width) - 1) << p))
+            .collect()
+    }
+
+    fn mask(processors: impl IntoIterator<Item = u32>) -> u64 {
+        processors.into_iter().fold(0, |all, p| all | 1 << p)
+    }
+
+    fn fill_of(cores: &[(u8, u64)], allowed: u64) -> (u64, u64) {
+        let fast = fastest_mask(cores).unwrap();
+        let bound = select_cores(cores, allowed, fast, fast, Mode::Fast)
+            .bound
+            .unwrap() as u64;
+        (bound, super::filled(cores, allowed, bound))
+    }
+
+    #[test]
+    fn fill_widens_eight_unthreaded_fast_cores_with_six_efficient_ones_in_host_order() {
+        // Core Ultra 9 285K: P-cores 0-1, 10-13, 22-23; E-cores 2-9, 14-21.
+        let mut cores = at(1, &[0, 1, 10, 11, 12, 13, 22, 23], 1);
+        cores.extend(at(
+            0,
+            &[2, 3, 4, 5, 6, 7, 8, 9, 14, 15, 16, 17, 18, 19, 20, 21],
+            1,
+        ));
+        let (bound, title) = fill_of(&cores, (1 << 24) - 1);
+        assert_eq!(bound, mask([0, 1, 10, 11, 12, 13, 22, 23]));
+        assert_eq!(title, bound | mask(2..=7));
+        assert_eq!(title.count_ones() as usize, CONSOLE_PROCESSORS);
+        let spare = ((1 << 24) - 1) & !bound;
+        assert_eq!(
+            super::spare_after_fill(spare, title),
+            mask((8..=9).chain(14..=21))
+        );
+    }
+
+    #[test]
+    fn fill_takes_whole_cores_and_prefers_the_faster_of_three_classes() {
+        // Six two-thread fast cores (12), two middle ones, then slow ones.
+        let mut cores = at(2, &[0, 2, 4, 6, 8, 10], 2);
+        cores.extend(at(0, &[16, 17, 18, 19], 1));
+        cores.extend(at(1, &[12, 14], 2));
+        let (bound, title) = fill_of(&cores, (1 << 20) - 1);
+        assert_eq!(bound, mask(0..12));
+        // One middle core (both siblings) reaches fourteen; no slow core.
+        assert_eq!(title, mask(0..14));
+    }
+
+    #[test]
+    fn fill_leaves_a_pool_of_fourteen_or_more_alone() {
+        // Eight two-thread fast cores and eight efficient ones (i9-13900K).
+        let mut cores = at(1, &[0, 2, 4, 6, 8, 10, 12, 14], 2);
+        cores.extend(at(0, &(16..24).collect::<Vec<_>>(), 1));
+        let (bound, title) = fill_of(&cores, (1 << 24) - 1);
+        assert_eq!(bound, mask(0..16));
+        assert_eq!(title, bound);
+    }
+
+    #[test]
+    fn fill_stays_inside_the_process_and_stops_when_no_core_is_left() {
+        // Six fast cores and eight efficient ones, the process kept off two of them.
+        let mut cores = at(1, &[0, 1, 2, 3, 4, 5], 1);
+        cores.extend(at(0, &(6..14).collect::<Vec<_>>(), 1));
+        let allowed = mask(0..12);
+        let (bound, title) = fill_of(&cores, allowed);
+        assert_eq!(bound, mask(0..6));
+        assert_eq!(title, allowed);
+        // Fewer than four cores would be left for background work: it keeps them all.
+        assert_eq!(super::spare_after_fill(mask(6..12), title), mask(6..12));
     }
 }
