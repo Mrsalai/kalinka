@@ -497,8 +497,10 @@ pub struct RecordRoom {
     /// are the last thing the title puts in it.
     pub region: usize,
     pub region_size: usize,
-    /// A record's size, and the most bytes the title makes the pool for:
-    /// an index has 17 bits, all of them set is the end of the free list.
+    /// A record's size, and the most records the title's code is safe with:
+    /// the list of those given back in a frame (image+0x8F71F50, filled by
+    /// title+0xB4480) has this many places and no check. The pool itself
+    /// could have 131,071.
     pub record: usize,
     pub most: usize,
 }
@@ -2027,7 +2029,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         region: 0x77A_EB08,
         region_size: 0x77A_EB18,
         record: 48,
-        most: 0x5F_FFFF,
+        most: 40_000,
     }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
@@ -2421,8 +2423,10 @@ mod tests {
         let [op, rel @ ..] = room.laid_out.bytes;
         assert_eq!(op, 0xE8);
         assert_eq!((room.laid_out.rva + 5).checked_add_signed(i32::from_le_bytes(rel) as isize), Some(0xCC_8170));
-        // The title's own limit: one record short of the index that ends its free list.
-        assert_eq!(room.most / room.record, 0x1_FFFF);
+        // All records given back in one frame fit their list: a count and 40,000 places (0x27108 bytes a frame).
+        assert_eq!(8 + room.most * 4, 0x2_7108);
+        // And an index has 17 bits, all of them set is the end of the free list.
+        assert!(room.most < 0x1_FFFF);
     }
 
     #[test]

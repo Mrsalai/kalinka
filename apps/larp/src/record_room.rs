@@ -7,14 +7,14 @@
 //!
 //! The pool lies behind the frame heaps in a memory region the title reserves and commits whole, and the rest of
 //! that region stays unused. Right after the title lays the region out, the pool's size is raised into that rest.
-//! The title makes the pool, its free list and the cards' view of it from this size, and has room for 131,071
-//! records in its own code. No memory is added.
+//! The title makes the pool, its free list and the cards' view of it from this size. No memory is added. Twice the
+//! title's records is the most: those given back in a frame go into a list of 40,000 places that nothing checks.
 
 use larp_game::hooks::RecordRoom;
 use std::sync::OnceLock;
 
-/// Records the pool is made for: three times the title's.
-const RECORDS: usize = 60_000;
+/// Records the pool is made for: twice the title's, and the most ([`RecordRoom::most`]).
+const RECORDS: usize = 40_000;
 
 struct Room {
     base: usize,
@@ -47,7 +47,7 @@ fn bytes(room: &RecordRoom, records: usize, pool: (usize, usize), region: (usize
     if pool.0 < region.0 || pool.1 == 0 || !pool.1.is_multiple_of(room.record) || pool.0.checked_add(pool.1)? > end {
         return None;
     }
-    let wanted = records.saturating_mul(room.record).min(room.most).min(end - pool.0);
+    let wanted = (records.min(room.most) * room.record).min(end - pool.0);
     let wanted = wanted - wanted % room.record;
     (wanted > pool.1).then_some(wanted)
 }
@@ -106,9 +106,12 @@ mod tests {
     #[test]
     fn the_pool_grows_into_the_rest_of_its_region_only() {
         let r = room();
-        assert_eq!(bytes(&r, RECORDS, POOL, REGION), Some(60_000 * 48));
-        // Not past the title's own limit, nor the region.
-        assert_eq!(bytes(&r, usize::MAX, POOL, REGION), Some(131_071 * 48));
+        assert_eq!(bytes(&r, RECORDS, POOL, REGION), Some(40_000 * 48));
+        assert_eq!(bytes(&r, 25_000, POOL, REGION), Some(25_000 * 48));
+        // Not past what the title's code is safe with, nor the region.
+        for records in [40_001, 60_000, usize::MAX] {
+            assert_eq!(bytes(&r, records, POOL, REGION), Some(40_000 * 48));
+        }
         assert_eq!(bytes(&r, RECORDS, POOL, (REGION.0, POOL.0 - REGION.0 + 30_000 * 48 + 7)), Some(30_000 * 48));
         // Never smaller, and nothing to do without room.
         assert_eq!(bytes(&r, 20_000, POOL, REGION), None);
@@ -131,7 +134,7 @@ mod tests {
         assert_eq!(asked(None), Some(RECORDS));
         assert_eq!(asked(Some(" ")), Some(RECORDS));
         assert_eq!(asked(Some("0")), None);
-        assert_eq!(asked(Some(" 40000 ")), Some(40_000));
+        assert_eq!(asked(Some(" 30000 ")), Some(30_000));
         assert_eq!(asked(Some("many")), Some(RECORDS));
     }
 }
