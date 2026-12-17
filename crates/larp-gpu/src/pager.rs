@@ -103,6 +103,8 @@ const MAX_ORDER: usize = 20;
 // kept-page bitmap, so warm and buddy ownership never overlap.
 /// Maximum committed bytes retained in the per-order warm LIFO pool under healthy commit headroom.
 const WARM_CAP_NORMAL: u64 = 512 << 20;
+/// Bounded slice evicted on the first buddy-miss reclaim pass before falling back to a full flush.
+const WARM_RECLAIM_SLICE: u64 = 64 << 20;
 /// Reduced warm pool cap when system commit headroom drops below [`HEADROOM_LOW`].
 const WARM_CAP_LOW: u64 = 128 << 20;
 /// Warm pool cap when system commit headroom drops below [`HEADROOM_CRITICAL`].
@@ -242,6 +244,33 @@ impl WarmPool {
         let block = self.by_order[order].pop_back()?;
         self.bytes -= u64::from(block.committed) * PAGE as u64;
         Some(block)
+    }
+
+    /// Reuses an exact-order warm block, or splits the smallest larger warm
+    /// block down to `order`. Committed upper halves remain warm at their new
+    /// order; uncommitted upper halves return directly to `buddy` with zero
+    /// `VirtualFree` / `VirtualAlloc` syscalls.
+    fn pop_split_for(&mut self, order: usize, buddy: &mut Buddy) -> Option<WarmBlock> {
+        if let Some(exact) = self.pop_for(order) {
+            return Some(exact);
+        }
+        let hi = ((order + 1)..=MAX_ORDER).find(|&o| !self.by_order[o].is_empty())?;
+        let block = self.pop_for(hi)?;
+        let page = block.page;
+        let mut committed = block.committed;
+        for cur in (order..hi).rev() {
+            let half = 1u32 << cur;
+            let upper_page = page + half;
+            let upper_committed = committed.saturating_sub(half);
+            let lower_committed = committed.min(half);
+            if upper_committed > 0 {
+                self.push(upper_page, cur, upper_committed);
+            } else {
+                buddy.give(upper_page, cur);
+            }
+            committed = lower_committed;
+        }
+        Some(WarmBlock { page, committed, age: block.age })
     }
 
     fn evict_oldest(&mut self, pending: &mut Vec<PendingDecommit>) -> bool {
@@ -1017,9 +1046,9 @@ impl State {
     }
 
     fn take_pages(&mut self, order: usize, needed: u32, attempt: &mut Attempt) -> Result<u32, TakeError> {
-        // A matching block can be reused immediately even on a cap step-down.
+        // A matching (or split larger) block can be reused immediately even on a cap step-down.
         self.settle_for_take();
-        let hit = self.warm.pop_for(order);
+        let hit = self.warm.pop_split_for(order, &mut self.buddy);
         self.warm.evict_over(self.warm_cap, &mut self.pending_decommits);
         if let Some(WarmBlock { page, committed, .. }) = hit {
             add(WARM_HITS, 1);
@@ -1552,6 +1581,14 @@ enum Handed {
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
 /// the map gets its memory (the destination of each written in the map,
 /// the map's base the first chunk's), or none does. True if they did.
+fn reclaim_evict_limit(attempt: usize, warm_bytes: u64, cap: u64) -> u64 {
+    if attempt == 0 {
+        warm_bytes.saturating_sub(WARM_RECLAIM_SLICE).min(cap)
+    } else {
+        0
+    }
+}
+
 ///
 /// # Safety
 /// `map` is the title's resource map (`virtual_count` at +0,
@@ -1569,7 +1606,11 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         st.warm_cap = cap;
         // SAFETY: the caller's map, with the title's lock held.
         let result = unsafe { alloc_map_locked_inner(&t, st, map, attempt < MAX_RECLAIM_RETRIES) };
-        let limit = if matches!(result, Handed::ReclaimAndRetry) { 0 } else { cap };
+        let limit = if matches!(result, Handed::ReclaimAndRetry) {
+            reclaim_evict_limit(attempt, st.warm.bytes, cap)
+        } else {
+            cap
+        };
         st.warm.evict_over(limit, &mut st.pending_decommits);
         let pending = st.take_pending();
         drop(g);
@@ -3452,5 +3493,38 @@ mod tests {
         assert_eq!(TEST_USED.load(Relaxed), 0);
         assert_all_waiters_zero();
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
+    }
+
+    #[test]
+    fn warm_pool_splits_larger_block_into_warm_and_uncommitted_buddy_halves() {
+        let mut buddy = Buddy::new(8, std::iter::empty());
+        assert_eq!(buddy.take(3), Some(0)); // 8 pages at page 0 (order 3)
+        let mut pool = WarmPool::default();
+        // Partially committed order-3 block: first 3 pages committed, upper 5 uncommitted.
+        pool.push(0, 3, 3);
+        assert_eq!(pool.bytes, 3 * PAGE as u64);
+
+        // Request order 0 (1 page): splits order 3 -> order 2 (page 4, 0 committed -> buddy),
+        // order 1 (page 2, 1 committed -> warm), order 0 (page 1, 1 committed -> warm),
+        // returning page 0 with 1 committed page.
+        let got = pool.pop_split_for(0, &mut buddy).expect("should split order-3 warm block");
+        assert_eq!((got.page, got.committed), (0, 1));
+        assert_eq!(pool.bytes, 2 * PAGE as u64);
+        // Uncommitted upper order-2 half went directly to buddy with zero VirtualFree.
+        assert_eq!(buddy.take(2), Some(4));
+        // Committed remainders are reusable from WarmPool at orders 0 and 1.
+        let r0 = pool.pop_for(0).expect("order-0 warm remainder");
+        assert_eq!((r0.page, r0.committed), (1, 1));
+        let r1 = pool.pop_for(1).expect("order-1 warm remainder");
+        assert_eq!((r1.page, r1.committed), (2, 1));
+        assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn reclaim_limit_evicts_incrementally_before_full_drain() {
+        let cap = WARM_CAP_NORMAL;
+        assert_eq!(reclaim_evict_limit(0, 512 << 20, cap), 448 << 20);
+        assert_eq!(reclaim_evict_limit(0, 32 << 20, cap), 0);
+        assert_eq!(reclaim_evict_limit(1, 448 << 20, cap), 0);
     }
 }
