@@ -239,18 +239,24 @@ pub(crate) fn held(class: Class) -> u64 {
     HELD[class as usize].load(Ordering::Relaxed)
 }
 
+/// The tiled resources tier the device reports, before the layer's own choices (0 where the
+/// query fails).
+fn device_tier(device: &ID3D12Device) -> i32 {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32)
+    };
+    if asked.is_ok() { options.TiledResourcesTier.0 } else { 0 }
+}
+
 /// The device's tiled resources tier (0 where it is not known).
 fn tier(device: &ID3D12Device) -> i32 {
     let known = TIER.load(Ordering::Relaxed);
     if known >= 0 {
         return known;
     }
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-    // SAFETY: a plain query into a struct of its size.
-    let asked = unsafe {
-        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32)
-    };
-    let mut tier = if asked.is_ok() { options.TiledResourcesTier.0 } else { 0 };
+    let mut tier = device_tier(device);
     // NVIDIA's driver can exhaust GPU address mappings under vkd3d
     // (PR #204). Leave Radeon and native Windows on their existing path.
     let whole = crate::vendor::policy().whole_buffers;
@@ -288,6 +294,46 @@ fn tier(device: &ID3D12Device) -> i32 {
         );
     }
     tier
+}
+
+/// Whether [`unmapped`] makes a reserved buffer: at tiled resources tier 1 or more on the
+/// device itself, unless `LARP_RT_WHOLE` asks for whole buffers (a capture). The whole-buffer
+/// policy (`LARP_WINE_NO_SPARSE`) is not asked: it is about mapping card memory into reserved
+/// buffers, and nothing is ever mapped into this one.
+fn reserves_unmapped(device_tier: i32, rt_whole: bool) -> bool {
+    device_tier >= D3D12_TILED_RESOURCES_TIER_1.0 && !rt_whole
+}
+
+/// A reserved buffer of `size` bytes (whole tiles) in `state` into which nothing is ever
+/// mapped: an address range that holds no card memory, for bytes that nothing on the card reads
+/// or writes (`crate::rt::block` under `LARP_RT=off`). Not counted as a [`Sparse`]. `None`
+/// where [`reserves_unmapped`] says no or it cannot be made: the caller makes it as before.
+pub(crate) fn unmapped(size: u64, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
+    let host = crate::host::host()?;
+    if !reserves_unmapped(device_tier(&host.device), std::env::var_os("LARP_RT_WHOLE").is_some()) {
+        return None;
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1).next_multiple_of(TILE),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a buffer.
+    if let Err(error) = unsafe { host.device.CreateReservedResource(&desc, state, None, &mut made) } {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(?error, size, "an unmapped reserved buffer could not be made (said once)");
+        });
+        return None;
+    }
+    made
 }
 
 /// A buffer of `class` was made whole where a reserved one was asked for (counted).
@@ -747,7 +793,15 @@ pub(crate) mod idle_test {
 
 #[cfg(test)]
 mod tests {
-    use super::{TileRun, coalesce_runs, idle_cutoff, idle_timeout_for};
+    use super::{TileRun, coalesce_runs, idle_cutoff, idle_timeout_for, reserves_unmapped};
+
+    #[test]
+    fn unmapped_buffers_follow_the_device_tier_not_the_whole_buffer_policy() {
+        assert!(reserves_unmapped(1, false));
+        assert!(reserves_unmapped(3, false));
+        assert!(!reserves_unmapped(0, false));
+        assert!(!reserves_unmapped(1, true));
+    }
 
     #[test]
     fn sparse_idle_timeout_shortens_under_over_budget_pressure() {
