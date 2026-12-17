@@ -1737,7 +1737,10 @@ fn cut_limit<'a>(
 ) -> usize {
     match (stages.next(), stages.next(), stages.next()) {
         (Some(("mesh", "308fb94acd6bff45")), None, None) if zero_targets() => CUT_LIMIT,
-        (Some(("mesh", "87558b78c7580ac2")), None, None) if zero_targets() => CUT_LIMIT - 8,
+        // Mesh-only draws observed during street traversal and vehicle entry.
+        // Share the material budget so the primary transition retains its slots.
+        (Some(("mesh", "87558b78c7580ac2" | "882382f3a14c64b0" | "492f1b2f4b5795c4" | "1daf842cfe3ef918")), None, None)
+            if zero_targets() => CUT_LIMIT - 8,
         (Some(a), Some(b), None) if cut_pair(a, b) => CUT_LIMIT - 8,
         _ => 0,
     }
@@ -4474,6 +4477,25 @@ mod tests {
         assert!(!matches(&[("mesh", vertex.1), pixel]));
         assert!(!matches(&[vertex, ("pixel", "84115dd138edbac6")]));
         assert!(!matches(&[vertex, pixel, mesh]));
+    }
+
+    #[test]
+    fn street_mesh_predictions_require_one_zero_target_mesh_and_respect_reserved_slots() {
+        for hash in ["882382f3a14c64b0", "492f1b2f4b5795c4", "1daf842cfe3ef918"] {
+            let mesh = ("mesh", hash);
+            assert_eq!(cut_limit([mesh].into_iter(), || true), CUT_LIMIT - 8);
+            assert_eq!(cut_limit([mesh].into_iter(), || false), 0);
+            assert_eq!(cut_limit([("vertex", hash)].into_iter(), || true), 0);
+            assert_eq!(cut_limit([mesh, ("pixel", hash)].into_iter(), || true), 0);
+            let p = Pending::new(
+                vec![test_shader("mesh", hash)],
+                Some(Arc::new(GraphicsState::default())),
+            );
+            let count = AtomicUsize::new(CUT_LIMIT - 8);
+            mark_prediction(&p, true, true, false, &count);
+            assert_eq!(p.preload_tier(), TIER_NO_DEPTH_SHADOW);
+            assert_eq!(count.load(Ordering::Relaxed), CUT_LIMIT - 8);
+        }
     }
 
     #[test]
