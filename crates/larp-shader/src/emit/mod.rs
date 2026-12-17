@@ -130,7 +130,30 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+#[cfg(windows)]
 pub mod validator;
+// The validator is a Win32 COM client for `dxil.dll`. Off Windows, keep the
+// type so the translator's tests compile and skip validation.
+#[cfg(not(windows))]
+pub mod validator {
+    use std::path::PathBuf;
+
+    pub struct Validator;
+
+    impl Validator {
+        pub fn default_path() -> Option<PathBuf> {
+            None
+        }
+
+        pub fn load(_path: Option<&std::path::Path>) -> Result<Self, String> {
+            Err("DXIL validation requires Windows".into())
+        }
+
+        pub fn validate(&mut self, _container: &mut [u8]) -> Result<(), String> {
+            Err("DXIL validation requires Windows".into())
+        }
+    }
+}
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
