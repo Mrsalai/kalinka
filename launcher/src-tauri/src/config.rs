@@ -94,6 +94,10 @@ pub struct LaunchOptions {
     /// Zero lets the runtime choose based on the available CPU threads.
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
+    pub ntc_mode: String,
+    pub ntc_startup_seconds: u16,
+    pub ntc_startup_workers: u8,
+    pub ntc_gpu_threshold: u8,
     pub prepare_mode: String,
     pub perf_overlay: bool,
     pub hide_pipeline_banner: bool,
@@ -171,6 +175,10 @@ impl Default for LaunchOptions {
             mip_bias: None,
             subrender_workers: 0,
             lazy_pipelines: false,
+            ntc_mode: "auto".into(),
+            ntc_startup_seconds: 360,
+            ntc_startup_workers: 24,
+            ntc_gpu_threshold: 75,
             prepare_mode: "full".into(),
             perf_overlay: false,
             hide_pipeline_banner: false,
@@ -416,6 +424,10 @@ impl Config {
             matches!(options.prepare_mode.as_str(), "full" | "balanced" | "fast"),
             "Choose a supported shader preparation mode"
         );
+        ensure!(matches!(options.ntc_mode.as_str(), "auto" | "on" | "off"), "Choose a supported NTC mode");
+        ensure!(options.ntc_startup_seconds <= 900, "NTC loading time must be between 0 and 900 seconds");
+        ensure!((1..=32).contains(&options.ntc_startup_workers), "NTC loading workers must be between 1 and 32");
+        ensure!((1..=100).contains(&options.ntc_gpu_threshold), "NTC GPU threshold must be between 1 and 100 percent");
         ensure!(
             matches!(options.subrender_workers, 0 | 5..=8),
             "Choose Auto to match your CPU or select 5 to 8 rendering threads."

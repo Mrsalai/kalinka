@@ -249,6 +249,26 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'ntcMode', label: 'Neural texture compression (experimental)',
+    description: 'Auto uses NTC when its runtime files are installed. Requires an NVIDIA GPU and the NTC-enabled core.',
+    control: 'select', choices: [['auto', 'Auto'], ['on', 'On'], ['off', 'Off']],
+  },
+  {
+    key: 'ntcStartupSeconds', label: 'NTC loading time limit',
+    description: 'Maximum time spent building the texture cache while loading. Zero skips the loading pass.',
+    control: 'integer', min: 0, max: 900, unit: 's',
+  },
+  {
+    key: 'ntcStartupWorkers', label: 'NTC loading workers',
+    description: 'Maximum concurrent texture conversions during loading.',
+    control: 'integer', min: 1, max: 32,
+  },
+  {
+    key: 'ntcGpuThreshold', label: 'NTC in-game GPU threshold',
+    description: 'Pause background conversion at or above this GPU utilization.',
+    control: 'integer', min: 1, max: 100, unit: '%',
+  },
+  {
     key: 'subrenderWorkers',
     label: 'Rendering threads',
     description: 'Choose Auto to match your CPU or select 5 to 8 rendering threads.',
@@ -544,6 +564,10 @@ export const advancedEngineFields: string[] = [
   'asyncCompute',
   'prepareMode',
   'lazyPipelines',
+  'ntcMode',
+  'ntcStartupSeconds',
+  'ntcStartupWorkers',
+  'ntcGpuThreshold',
   'gpuCrashDiagnostics',
   'subrenderWorkers',
   'mipBias',

@@ -2,6 +2,22 @@
 
 ## Deferred NTC cache preparation
 
+The launcher can configure an NTC-enabled core under Settings → Advanced →
+Neural texture compression. Auto detects the NTC runtime, shader binaries, DXC
+and helper scripts next to the core or in its parent folder. On reports missing
+files; Off keeps native textures. The launcher also exposes the startup time
+limit, startup worker count and in-game GPU threshold. Python with Pillow must
+be available in `python/` beside the NTC bundle or on PATH; alternatively,
+`VODKA_NTC_PYTHON` can name the Python executable.
+The NTC cache remains separate from the shader cache and saved games.
+
+Resident admission checks the actual D3D12 allocation sizes before allocating:
+unknown or insufficient VRAM savings keep the native texture. An unpromoted
+resident is retired after a short trial and retried later; a published proxy
+keeps its resident data until the proxy and in-flight work release it. A
+replacement temporarily holds both allocations, and retirement depends on
+GPU and descriptor lifetime, so peak VRAM can still rise during the handoff.
+
 The experimental capture and resident paths accept BC1, BC2, BC3, unsigned
 BC4/BC5 and BC7 2D textures. Source formats are included in cache identities;
 old BC1 entries remain compatible. Restoration reconstructs matching BC blocks

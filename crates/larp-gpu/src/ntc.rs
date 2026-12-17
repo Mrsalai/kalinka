@@ -66,10 +66,8 @@ pub(crate) fn minimum_vram_savings() -> u64 {
     *MINIMUM.get_or_init(|| std::env::var("VODKA_NTC_MIN_VRAM_SAVINGS_KIB").ok()
         .and_then(|v| v.parse::<u64>().ok()).unwrap_or(64).saturating_mul(1024))
 }
-fn minimum_transfer_savings() -> u64 {
-    static MINIMUM: OnceLock<u64> = OnceLock::new();
-    *MINIMUM.get_or_init(|| std::env::var("VODKA_NTC_MIN_SAVINGS_KIB").ok()
-        .and_then(|v| v.parse::<u64>().ok()).unwrap_or(8).saturating_mul(1024))
+fn worthwhile_vram_replacement(native: Option<u64>, ntc: u64, minimum: u64) -> bool {
+    native.is_some_and(|native| native > ntc && native - ntc >= minimum)
 }
 pub(crate) fn proxy_created() { PROXY_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release); }
 pub(crate) fn proxy_retired() { PROXY_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release); }
@@ -240,7 +238,6 @@ struct Candidate {
 #[derive(Clone)]
 pub(crate) struct VerifiedChain {
     pub(crate) bytes: Arc<[u8]>,
-    fingerprinted: bool,
     pub(crate) digest: blake3::Hash,
     pub(crate) first_game_mip: u32,
 }
@@ -332,7 +329,7 @@ impl Catalog {
             });
             let (bytes, digest) = candidate.payload.as_ref()?;
             verified.then(|| VerifiedChain { bytes: bytes.clone(), digest: *digest,
-                first_game_mip: candidate.index.first, fingerprinted: candidate.index.raw_hashes.is_some() })
+                first_game_mip: candidate.index.first })
         })
     }
 
@@ -342,8 +339,7 @@ impl Catalog {
             if !candidate.index.matches_identity(build, identity, identity.held_first..identity.full_mips) ||
                 !candidate.index.matches_raw_mip(mip, fingerprint) { return None; }
             let (bytes, digest) = candidate.payload.as_ref()?;
-            Some(VerifiedChain { bytes: bytes.clone(), digest: *digest, first_game_mip: candidate.index.first,
-                fingerprinted: candidate.index.raw_hashes.is_some() })
+            Some(VerifiedChain { bytes: bytes.clone(), digest: *digest, first_game_mip: candidate.index.first })
         }).collect()
     }
 
@@ -391,7 +387,6 @@ pub(crate) fn has_raw_candidate(identity: &crate::mips::NtcIdentity, mip: u32) -
 struct PayloadRequest {
     identity: crate::mips::NtcIdentity,
     native_allocation: Option<u64>,
-    native_desc: Option<D3D12_RESOURCE_DESC>,
 }
 
 fn raw_payload_worker() -> Option<&'static std::sync::mpsc::SyncSender<AssetKey>> {
@@ -429,7 +424,7 @@ fn raw_payload_worker() -> Option<&'static std::sync::mpsc::SyncSender<AssetKey>
                 let request = raw_payload_pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&asset);
                 if loaded { invalidate_bindings(); }
                 if let Some(request) = request {
-                    enqueue_verified(request.identity, request.native_allocation, request.native_desc);
+                    enqueue_verified(request.identity, request.native_allocation);
                 }
             }
         }).ok()?;
@@ -445,7 +440,7 @@ fn raw_payload_pending() -> &'static Mutex<std::collections::HashMap<AssetKey, P
 /// Verify a cached mip against the actual streamed tiled bytes. Loading the
 /// NTC file remains on a worker; the streaming thread never waits for disk.
 pub(crate) fn note_raw(identity: &crate::mips::NtcIdentity, mip: u32, fingerprint: &[u8; 32],
-    native_allocation: Option<u64>, native_desc: D3D12_RESOURCE_DESC) {
+    native_allocation: Option<u64>) {
     let (Some(build), Some(catalog)) = (GAME_BUILD.get(), CATALOG.get()) else { return };
     let Ok(mut catalog) = catalog.try_lock() else { return };
     let asset = AssetKey::of(identity);
@@ -476,11 +471,11 @@ pub(crate) fn note_raw(identity: &crate::mips::NtcIdentity, mip: u32, fingerprin
     }
     // Queue completed chains from streaming itself: descriptor fast paths
     // need not revisit a texture just to start its resident upload.
-    enqueue_verified(*identity, native_allocation, Some(native_desc));
+    enqueue_verified(*identity, native_allocation);
     if needs_payload {
         if let Some(worker) = raw_payload_worker() {
             if let Ok(mut pending) = raw_payload_pending().try_lock() {
-                let request = PayloadRequest { identity: *identity, native_allocation, native_desc: Some(native_desc) };
+                let request = PayloadRequest { identity: *identity, native_allocation };
                 let is_new = pending.insert(asset, request).is_none();
                 if is_new && worker.try_send(asset).is_err() { pending.remove(&asset); }
             }
@@ -588,6 +583,24 @@ pub(crate) fn ready_chain(identity: &crate::mips::NtcIdentity, requested: std::o
     ready
 }
 impl Prepared {
+    /// Predict the committed GPU allocation before creating a duplicate.
+    fn resident_allocation_bytes(&self, device: &ID3D12Device) -> Result<u64, String> {
+        let latent = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: self.info.latent_width.into(), Height: self.info.latent_height,
+            DepthOrArraySize: self.info.layers.try_into().map_err(|_| "too many latent layers")?,
+            MipLevels: self.info.latent_mips.try_into().map_err(|_| "too many latent mips")?,
+            Format: DXGI_FORMAT_B4G4R4A4_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default() };
+        let constants_offset = align(self.weights.len() as u64, 256).ok_or("weights size overflow")?;
+        let parameters_bytes = align(constants_offset.checked_add(self.constants.len() as u64).ok_or("parameters overflow")?, 256)
+            .ok_or("parameters alignment overflow")?;
+        let parameters = buffer_desc(parameters_bytes);
+        let texture_bytes = unsafe { device.GetResourceAllocationInfo(0, &[latent]) }.SizeInBytes;
+        let parameter_bytes = unsafe { device.GetResourceAllocationInfo(0, &[parameters]) }.SizeInBytes;
+        if texture_bytes == u64::MAX || parameter_bytes == u64::MAX { return Err("D3D12 rejected NTC allocation".into()); }
+        texture_bytes.checked_add(parameter_bytes).ok_or_else(|| "allocation size overflow".into())
+    }
+
     pub(crate) fn digest(&self) -> blake3::Hash { self.source_digest }
     pub(crate) fn load(device: &ID3D12Device, dll: &Path, bytes: &[u8]) -> Result<Self, String> {
         let wide: Vec<u16> = dll.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -1134,6 +1147,7 @@ pub(crate) struct Resident {
     pub(crate) upload: ResidentUpload,
     digest: [u8; 32],
     first_game_mip: u32,
+    created: std::time::Instant,
 }
 
 /// Request one fallback mip from a pinned resident chain without holding a
@@ -1152,7 +1166,10 @@ fn schedule_deferred(until: std::time::Instant) {
         std::sync::atomic::Ordering::Relaxed, |current| Some(if current == 0 { wake } else { current.min(wake) }));
 }
 fn defer_resident() -> ResidentState {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    defer_resident_for(std::time::Duration::from_secs(15))
+}
+fn defer_resident_for(delay: std::time::Duration) -> ResidentState {
+    let until = std::time::Instant::now() + delay;
     schedule_deferred(until);
     ResidentState::Deferred(until)
 }
@@ -1161,8 +1178,7 @@ struct ResidentCache {
     entries: std::collections::HashMap<blake3::Hash, ResidentState>,
     bytes: u64,
 }
-struct ResidentJob { chain: VerifiedChain, identity: crate::mips::NtcIdentity, native_allocation: Option<u64>,
-    native_desc: Option<D3D12_RESOURCE_DESC> }
+struct ResidentJob { chain: VerifiedChain, identity: crate::mips::NtcIdentity, native_allocation: Option<u64> }
 struct ResidentWorker {
     cache: Arc<Mutex<ResidentCache>>,
     sender: std::sync::mpsc::SyncSender<ResidentJob>,
@@ -1209,6 +1225,25 @@ fn resident_worker() -> Option<&'static ResidentWorker> {
         start_gpu_monitor();
         let cache = Arc::new(Mutex::new(ResidentCache::default()));
         let shared = cache.clone();
+        let retired = cache.clone();
+        std::thread::Builder::new().name("vodka-ntc-retire".into()).spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let mut cache = retired.lock().unwrap_or_else(|e| e.into_inner());
+            let expired: Vec<_> = cache.entries.iter().filter_map(|(key, state)| match state {
+                ResidentState::Ready(resident) if resident.created.elapsed() >= std::time::Duration::from_secs(20)
+                    && Arc::strong_count(resident) == 1 => Some(*key),
+                _ => None,
+            }).collect();
+            for key in expired {
+                if let Some(ResidentState::Ready(old)) = cache.entries.remove(&key) {
+                    cache.bytes = cache.bytes.saturating_sub(old.upload.allocation_bytes);
+                    RESIDENT_CACHE_BYTES.store(cache.bytes, std::sync::atomic::Ordering::Relaxed);
+                    RESIDENT_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                    cache.entries.insert(key, defer_resident_for(std::time::Duration::from_secs(300)));
+                    invalidate_bindings();
+                }
+            }
+        }).ok()?;
         let (sender, receiver) = std::sync::mpsc::sync_channel::<ResidentJob>(8);
         std::thread::Builder::new().name("vodka-ntc-upload".into()).spawn(move || {
             for job in receiver {
@@ -1225,19 +1260,18 @@ fn resident_worker() -> Option<&'static ResidentWorker> {
                     if !prepared.matches_chain(&job.chain, &job.identity, range) {
                         return Err("NTC mip chain no longer matches the requested texture".into());
                     }
+                    let native = job.native_allocation.ok_or("NTC native allocation unavailable")?;
+                    let predicted = prepared.resident_allocation_bytes(&host.device)?;
+                    if !worthwhile_vram_replacement(Some(native), predicted, minimum_vram_savings()) {
+                        return Err("NTC replacement would not save enough VRAM".into());
+                    }
+                    if predicted > 128 * 1024 * 1024 { return Err("NTC texture exceeds resident budget".into()); }
+                    if crate::cardmem::figures().is_none_or(|f| f.budget == 0 || f.used.saturating_add(predicted) > f.target()) {
+                        return Err("NTC handoff lacks VRAM headroom".into());
+                    }
                     let mut upload = prepared.stage(&host.device)?;
-                    let native_bytes: u64 = (job.identity.held_first..job.identity.full_mips).map(|level| {
-                        let width = job.identity.width.checked_shr(level).unwrap_or(0).max(1);
-                        let height = job.identity.height.checked_shr(level).unwrap_or(0).max(1);
-                        u64::from(width.div_ceil(4)) * u64::from(height.div_ceil(4)) * if matches!(job.identity.format, 1 | 4) { 8 } else { 16 }
-                    }).sum();
-                    let staged = upload.copied_texel_bytes.saturating_add(upload.copied_parameter_bytes);
-                    let transfer_saving = native_bytes.saturating_sub(staged);
-                    let vram_saving = job.native_allocation.map(|native| native.saturating_sub(upload.allocation_bytes));
-                    let transfer_worthwhile = staged < native_bytes && transfer_saving >= minimum_transfer_savings();
-                    let vram_worthwhile = vram_saving.is_some_and(|saving| saving > 0 && saving >= minimum_vram_savings());
-                    if !transfer_worthwhile && !vram_worthwhile {
-                        return Err("NTC payload is below both transfer and VRAM savings thresholds".into());
+                    if !worthwhile_vram_replacement(job.native_allocation, upload.allocation_bytes, minimum_vram_savings()) {
+                        return Err("NTC replacement would not save enough VRAM".into());
                     }
                     // Each texture owns committed resources today; reject
                     // payloads that alone would exceed the cache budget.
@@ -1268,7 +1302,8 @@ fn resident_worker() -> Option<&'static ResidentWorker> {
                     upload.upload = None;
                     if transcode_pass().is_some() { start_gpu_monitor(); let _ = transcode_pool(); }
                     prepared.latent.clear();
-                    Ok(Resident { prepared, upload, digest: *job.chain.digest.as_bytes(), first_game_mip: job.chain.first_game_mip })
+                    Ok(Resident { prepared, upload, digest: *job.chain.digest.as_bytes(), first_game_mip: job.chain.first_game_mip,
+                        created: std::time::Instant::now() })
                 })();
                 let mut cache = shared.lock().unwrap_or_else(|e| e.into_inner());
                 let state = match result {
@@ -1295,30 +1330,14 @@ fn resident_worker() -> Option<&'static ResidentWorker> {
                     // A pinned resident can become evictable later. Capacity
                     // pressure is not a permanent failure of this texture.
                     Ok(_) => defer_resident(),
-                    Err(error) if error == "NTC resident budget pinned" => defer_resident(),
+                    Err(error) if matches!(error.as_str(), "NTC resident budget pinned" | "NTC native allocation unavailable" | "NTC replacement would not save enough VRAM" | "NTC handoff lacks VRAM headroom") => defer_resident(),
                     Err(error) => { tracing::warn!(%error, "NTC resident upload failed; using native texture"); ResidentState::Failed }
-                };
-                let prewarm = match &state {
-                    ResidentState::Ready(resident) if job.chain.fingerprinted => Some(resident.clone()),
-                    _ => None,
                 };
                 let became_ready = matches!(&state, ResidentState::Ready(_));
                 cache.entries.insert(job.chain.digest, state);
                 if became_ready { RESIDENT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release); }
                 drop(cache);
                 if became_ready { RESIDENT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release); }
-                if let (Some(resident), Some(desc), Some(host)) = (prewarm, job.native_desc, crate::host::host()) {
-                    for mip in job.identity.held_first..job.identity.full_mips {
-                        let Some(subresource) = mip.checked_sub(job.identity.host_base) else { continue };
-                        if subresource >= u32::from(desc.MipLevels) { continue; }
-                        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-                        unsafe { host.device.GetCopyableFootprints(&desc, subresource, 1, 0,
-                            Some(&mut footprint), None, None, None); }
-                        let width = job.identity.width.checked_shr(mip).unwrap_or(0).max(1);
-                        let height = job.identity.height.checked_shr(mip).unwrap_or(0).max(1);
-                        let _ = request_transcode(resident.clone(), mip, width, height, footprint, false);
-                    }
-                }
             }
         }).ok()?;
         Some(ResidentWorker { cache, sender })
@@ -1332,19 +1351,16 @@ pub(crate) fn request_resident(view: &crate::descriptor::View) -> Option<Arc<Res
     let identity = crate::mips::ntc_identity(view)?;
     let chain = ready_chain(&identity, identity.held_first..identity.full_mips)?;
     let native_allocation = crate::mips::ntc_native_allocation(view);
-    let native_desc = crate::mips::ntc_native_description(view);
-    enqueue_chain(identity, chain, native_allocation, native_desc)
+    enqueue_chain(identity, chain, native_allocation)
 }
 
-fn enqueue_verified(identity: crate::mips::NtcIdentity, native_allocation: Option<u64>,
-    native_desc: Option<D3D12_RESOURCE_DESC>) {
+fn enqueue_verified(identity: crate::mips::NtcIdentity, native_allocation: Option<u64>) {
     if let Some(chain) = ready_chain(&identity, identity.held_first..identity.full_mips) {
-        let _ = enqueue_chain(identity, chain, native_allocation, native_desc);
+        let _ = enqueue_chain(identity, chain, native_allocation);
     }
 }
 
-fn enqueue_chain(identity: crate::mips::NtcIdentity, chain: VerifiedChain, native_allocation: Option<u64>,
-    native_desc: Option<D3D12_RESOURCE_DESC>) -> Option<Arc<Resident>> {
+fn enqueue_chain(identity: crate::mips::NtcIdentity, chain: VerifiedChain, native_allocation: Option<u64>) -> Option<Arc<Resident>> {
     let worker = resident_worker()?;
     let mut cache = worker.cache.try_lock().ok()?;
     if let Some(state) = cache.entries.get(&chain.digest) {
@@ -1374,7 +1390,7 @@ fn enqueue_chain(identity: crate::mips::NtcIdentity, chain: VerifiedChain, nativ
     }
     let digest = chain.digest;
     cache.entries.insert(digest, ResidentState::Queued);
-    if worker.sender.try_send(ResidentJob { chain, identity, native_allocation, native_desc }).is_err() { cache.entries.remove(&digest); }
+    if worker.sender.try_send(ResidentJob { chain, identity, native_allocation }).is_err() { cache.entries.remove(&digest); }
     None
 }
 
@@ -1575,6 +1591,15 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::D3D12CreateDevice;
 
     #[test]
+    fn resident_admission_requires_a_real_vram_saving() {
+        assert!(!worthwhile_vram_replacement(None, 64, 1));
+        assert!(!worthwhile_vram_replacement(Some(64), 64, 0));
+        assert!(!worthwhile_vram_replacement(Some(64), 128, 1));
+        assert!(!worthwhile_vram_replacement(Some(128), 64, 65));
+        assert!(worthwhile_vram_replacement(Some(128), 64, 64));
+    }
+
+    #[test]
     fn cache_index_matches_build_asset_chain_and_each_source_mip() {
         let build = [0x42; 32];
         let ntc = b"compressed texture set";
@@ -1709,8 +1734,9 @@ mod tests {
         upload_and_wait(&device, &staged).unwrap();
         let reference_dxil = std::fs::read(std::env::var_os("VODKA_NTC_TEST_SHADER").unwrap()).unwrap();
         let reference = SamplerPass::new(&device, &staged, &prepared, &reference_dxil).unwrap();
-        let chain = VerifiedChain { digest: blake3::hash(&data), bytes: data.into(), first_game_mip: 0, fingerprinted: false };
-        let resident = Arc::new(Resident { prepared, upload: staged, digest: *chain.digest.as_bytes(), first_game_mip: 0 });
+        let chain = VerifiedChain { digest: blake3::hash(&data), bytes: data.into(), first_game_mip: 0 };
+        let resident = Arc::new(Resident { prepared, upload: staged, digest: *chain.digest.as_bytes(), first_game_mip: 0,
+            created: std::time::Instant::now() });
         let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: u64::from(width), Height: height, DepthOrArraySize: 1, MipLevels: mip_count as u16,
             Format: DXGI_FORMAT_BC1_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
@@ -1787,7 +1813,7 @@ mod tests {
         assert!(!prepared.matches_game_mips(1024, 512, 1, 1..5));
         let identity = crate::mips::NtcIdentity { content: crate::mips::Content { path: 1, index: 2 },
             width: 512, height: 512, format: 1, full_mips: 10, shown_first: 0, host_base: 0, held_first: 0 };
-        let mut chain = VerifiedChain { digest: blake3::hash(&data), bytes: data.clone().into(), first_game_mip: 0, fingerprinted: false };
+        let mut chain = VerifiedChain { digest: blake3::hash(&data), bytes: data.clone().into(), first_game_mip: 0 };
         assert!(prepared.matches_chain(&chain, &identity, 0..4));
         chain.digest = blake3::hash(b"different chain");
         assert!(!prepared.matches_chain(&chain, &identity, 0..4));

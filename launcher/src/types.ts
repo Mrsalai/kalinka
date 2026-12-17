@@ -50,6 +50,10 @@ export interface LaunchOptions {
   mipBias: number | null
   subrenderWorkers: number
   lazyPipelines: boolean
+  ntcMode: 'auto' | 'on' | 'off'
+  ntcStartupSeconds: number
+  ntcStartupWorkers: number
+  ntcGpuThreshold: number
   prepareMode: 'full' | 'balanced' | 'fast'
   perfOverlay: boolean
   hidePipelineBanner: boolean

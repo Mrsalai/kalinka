@@ -636,16 +636,6 @@ pub(crate) fn ntc_native_allocation(view: &crate::descriptor::View) -> Option<u6
         .and_then(|(_, _, hosted)| hosted.bytes()))
 }
 
-/// Description of the native texture used to prepare GPU fallback outputs.
-#[cfg(feature = "ntc")]
-pub(crate) fn ntc_native_description(view: &crate::descriptor::View) -> Option<D3D12_RESOURCE_DESC> {
-    let crate::descriptor::View::Placed(false, _, desc) = view else { return None };
-    let handle = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
-    with_mips_read(|m| m.and_then(|m| mip_record_ref(m, handle).ok())
-        .and_then(|record| record.shown.as_ref())
-        .map(|(_, _, hosted)| *hosted.desc()))
-}
-
 /// What names a mip handle's texture: its content and the first title level
 /// it holds (module comment, "Kept textures").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2427,7 +2417,7 @@ fn detile(
                     })();
                     if let Some((relative, raw)) = raw {
                         let fingerprint = experiment::raw_fingerprint(layout, relative, raw);
-                        crate::ntc::note_raw(&identity, level, &fingerprint, hosted.bytes(), *hosted.desc());
+                        crate::ntc::note_raw(&identity, level, &fingerprint, hosted.bytes());
                         observed_fingerprint = Some(fingerprint);
                     }
                 }
