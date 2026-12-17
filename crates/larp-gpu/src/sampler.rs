@@ -73,27 +73,18 @@ impl Fields {
 }
 
 /// `LARP_SECONDARY_MIP_BIAS`: include the console's secondary sampler LOD bias
-/// (word 12) when building host samplers. Off unless set to `1` / `on`: added
+/// (word 12) when building host samplers. Off unless set to `1`, `on`,
+/// `true` or `yes`: added
 /// to the title's own (already negative) bias it made fine repeating textures
 /// alias into moire in motion (#3849), and what the console does with the
 /// field is not confirmed yet.
 fn secondary_bias_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = opted_in(std::env::var_os("LARP_SECONDARY_MIP_BIAS").as_deref());
-        tracing::info!(on, "perf: secondary sampler mip bias (LARP_SECONDARY_MIP_BIAS, off unless 1)");
-        on
-    })
+    crate::perf_flags::env_opt_in(&ON, SECONDARY_MIP_BIAS, "secondary sampler mip bias")
 }
 
-/// Whether an opt-in switch is set: `1` or `on`, trimmed (a `.cmd` keeps
-/// the space in `set NAME=1 `).
-fn opted_in(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
-}
+/// The switch [`secondary_bias_enabled`] reads.
+const SECONDARY_MIP_BIAS: &str = "LARP_SECONDARY_MIP_BIAS";
 
 /// The distinct secondary biases the title has asked for, each logged once
 /// with the primary bias it came with, so a log shows how far word 12 moves
@@ -140,6 +131,12 @@ fn level_bias(primary: f32, secondary: f32, use_secondary: bool) -> f32 {
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+    console_with(words, secondary_bias_enabled())
+}
+
+/// [`console`] with the secondary bias switch given, so tests don't depend
+/// on the environment they run in.
+fn console_with(words: &[u32; 27], use_secondary: bool) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
         mag: words[1],
@@ -150,9 +147,8 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         min_lod: f(9),
         max_lod: f(10),
         bias: {
-            let applied = secondary_bias_enabled();
-            note_secondary(f(11), f(12), applied);
-            level_bias(f(11), f(12), applied)
+            note_secondary(f(11), f(12), use_secondary);
+            level_bias(f(11), f(12), use_secondary)
         },
         anisotropy: words[13],
         compare: words[16],
@@ -186,26 +182,15 @@ mod tests {
         ] {
             words[11] = primary.to_bits();
             words[12] = secondary.to_bits();
-            assert_eq!(level_bias(primary, secondary, true).to_bits(), expected.to_bits());
-            assert_eq!(console(&words).MipLODBias.to_bits(), level_bias(primary, secondary, false).to_bits());
+            assert_eq!(console_with(&words, true).MipLODBias.to_bits(), expected.to_bits());
+            assert_eq!(console_with(&words, false).MipLODBias.to_bits(), level_bias(primary, secondary, false).to_bits());
         }
     }
 
     #[test]
-    fn the_secondary_bias_is_opt_in() {
-        use std::ffi::OsStr;
-        for (value, on) in [
-            (None, false),
-            (Some(""), false),
-            (Some("0"), false),
-            (Some("off"), false),
-            (Some("yes"), false),
-            (Some("1"), true),
-            (Some(" 1 "), true),
-            (Some("ON"), true),
-        ] {
-            assert_eq!(opted_in(value.map(OsStr::new)), on, "{value:?}");
-        }
+    fn the_secondary_bias_reads_its_documented_switch() {
+        // The name the manifest's runtime-only list and the docs use.
+        assert_eq!(SECONDARY_MIP_BIAS, "LARP_SECONDARY_MIP_BIAS");
     }
 
     #[test]
@@ -224,7 +209,9 @@ mod tests {
             words[1..=3].copy_from_slice(&filters);
             for bias in [-1.5f32, -0.0, 0.5] {
                 words[11] = bias.to_bits();
-                assert_eq!(console(&words).MipLODBias.to_bits(), words[11]);
+                for secondary in [false, true] {
+                    assert_eq!(console_with(&words, secondary).MipLODBias.to_bits(), words[11]);
+                }
             }
         }
     }
