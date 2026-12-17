@@ -220,7 +220,19 @@ fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = std::env::var(var).ok()?;
-    let value = match s.target {
+    match env_value(s, &text) {
+        Some(v) => Some((text.trim().to_owned(), v)),
+        None => {
+            tracing::warn!("settings: {var}={text} is not a value this option takes, not used");
+            None
+        }
+    }
+}
+
+/// The number `text`, the value of `s`'s variable, stands for, if it is one
+/// the option takes.
+fn env_value(s: &Setting, text: &str) -> Option<f64> {
+    match s.target {
         Target::UpscalerScale => text
             .trim()
             .parse::<f64>()
@@ -234,12 +246,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .map(f64::from),
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
-        // (`larp_gpu::dlss::wanted`).
+        // (`larp_gpu::dlss::wanted`). Both number XeSS 3 (the generator's
+        // `ask_generator`: 1 DLSS, 2 FSR, 3 XeSS); only the upscaler has 0.
         Target::Upscaler | Target::FrameGenerator => match text.trim() {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
-            "3" if s.target == Target::Upscaler => Some(3.0),
+            "3" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -258,7 +271,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // `frame_warp` is intentionally settings-only (`env: None`).
         Target::FrameWarp => None,
         // Degrees, using the exact same parse + clamp policy as `larp_gpu::framewarp`.
-        Target::FrameWarpReach => larp_gpu::framewarp::parse_reach_env(&text).map(f64::from),
+        Target::FrameWarpReach => larp_gpu::framewarp::parse_reach_env(text).map(f64::from),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
         Target::FrameGeneration => match text.trim() {
@@ -301,17 +314,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::StickSensitivity(_)
         | Target::StickCurve(_)
         | Target::PerfAlerts => None,
-        Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
-        Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
-        Target::PanelScale => parse_panel_scale_env(&text),
-        Target::HdrPaperWhite => larp_gpu::hdr::parse_paper_white(&text).map(f64::from),
-    };
-    match value {
-        Some(v) => Some((text.trim().to_owned(), v)),
-        None => {
-            tracing::warn!("settings: {var}={text} is not a value this option takes, not used");
-            None
-        }
+        Target::DrawScale => parse_scale_env(text, 0.20, 1.50),
+        Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(text, 0.0, 1.50),
+        Target::PanelScale => parse_panel_scale_env(text),
+        Target::HdrPaperWhite => larp_gpu::hdr::parse_paper_white(text).map(f64::from),
     }
 }
 
@@ -1712,6 +1718,22 @@ mod tests {
         let opt = opts.iter_mut().find(|o| o.def.target == Target::FrameWarpReach).unwrap();
         opt.env = None;
         assert_eq!(opt.written(), Some(3.0));
+    }
+
+    #[test]
+    fn generator_and_upscaler_env_take_every_choice_by_text_and_number() {
+        for target in [Target::Upscaler, Target::FrameGenerator] {
+            let def = SETTINGS.iter().find(|d| d.target == target).unwrap();
+            for c in def.choices {
+                assert_eq!(env_value(def, c.text), Some(c.value), "{} {}", def.key, c.text);
+                let number = format!("{}", c.value as u32);
+                assert_eq!(env_value(def, &number), Some(c.value), "{} {number}", def.key);
+            }
+            assert_eq!(env_value(def, "4"), None, "{}", def.key);
+        }
+        let generator = SETTINGS.iter().find(|d| d.target == Target::FrameGenerator).unwrap();
+        assert_eq!(env_value(generator, "0"), None);
+        assert_eq!(env_value(generator, " 3 "), Some(3.0));
     }
 
     #[test]
