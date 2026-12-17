@@ -12606,7 +12606,15 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
-        drop(self.execute_late_group(lists, order, queue, after, None));
+        let count = order.len();
+        let submitted = self.execute_late_group(lists, order, queue, after, None);
+        let sent = submitted.is_some();
+        // Presenting a picture can itself submit work. Release the submission
+        // guard before taking the FSR presenter lock.
+        drop(submitted);
+        if sent && queue == crate::queues::GRAPHICS {
+            crate::dlssfg::graphics_submitted(self, count);
+        }
     }
 
     /// Split title submissions keep the submission lock across the groups
