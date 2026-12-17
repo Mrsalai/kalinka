@@ -3094,8 +3094,12 @@ mod tests {
     #[test]
     fn dlss_support_status_fits_f10_and_preserves_other_failures() {
         // settings/menu.rs reserves one column at each edge of its 76-column panel.
-        for code in [2, 3, 4, 6, 7, 42, i32::MIN, i32::MAX] {
-            let why = format!("DLSS: {}", crate::streamline::support_error(code));
+        let reasons = [2, 3, 4, 6, 7, 42, i32::MIN, i32::MAX]
+            .map(|code| (code, crate::streamline::support_error(code)))
+            .into_iter()
+            .chain([(4, crate::streamline::support_error_for(4, Some(2)))]);
+        for (code, reason) in reasons {
+            let why = format!("DLSS: {reason}");
             let text = super::unavailable_status(&why);
             assert!(text.starts_with(&format!("DLSS error {code} - ")));
             assert!(text.chars().count() <= 74, "{text}");

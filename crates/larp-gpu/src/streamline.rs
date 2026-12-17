@@ -585,17 +585,48 @@ fn check_ngx_path(
 pub(crate) const SUPPORT_RESULT: &str = "slIsFeatureSupported result ";
 
 pub(crate) fn support_error(result: i32) -> String {
+    support_error_for(result, if result == 4 { hw_sch_mode() } else { None })
+}
+
+/// [`support_error`] with Windows' scheduling setting (`HwSchMode`) given.
+pub(crate) fn support_error_for(result: i32, hw_sch_mode: Option<u32>) -> String {
     // Streamline v2.14.16, sl_result.h. This check runs before the driver
     // reports a maximum multiplier. A failure here says nothing about 4x.
     let advice = match result {
         2 => "Update the NVIDIA driver and relaunch the game",
         3 => "Update Windows and restart the PC",
+        // Windows' setting already says On (2), so turning it on is no
+        // remedy: the scheduler is not running on this GPU yet (#3096).
+        4 if hw_sch_mode == Some(2) => "GPU scheduling is on but not active: restart Windows",
         4 => "Enable hardware-accelerated GPU scheduling and reboot",
         6 => "No supported GPU found. Check the selected GPU and driver",
         7 => "Selected GPU unsupported. Verify the GPU in launcher.log",
         _ => "Check the Streamline details in launcher.log",
     };
     format!("{SUPPORT_RESULT}{result} - {advice}")
+}
+
+/// Windows' hardware-accelerated GPU scheduling setting: 2 on, 1 off; `None`
+/// when it is not set or cannot be read (the PC Setup check reads the same).
+fn hw_sch_mode() -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+    let key = wide(std::ffi::OsStr::new(r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers"));
+    let value = wide(std::ffi::OsStr::new("HwSchMode"));
+    let mut data = 0u32;
+    let mut size = size_of_val(&data) as u32;
+    // SAFETY: terminated strings; the requested type and the buffer are one DWORD.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut data).cast(),
+            &mut size,
+        )
+    };
+    (status == 0 && size == 4).then_some(data)
 }
 
 fn load(device: &ID3D12Device) -> Result<Api, String> {
@@ -1268,10 +1299,24 @@ mod tests {
             (7, "Selected GPU unsupported"),
             (123, "launcher.log"),
         ] {
-            let reason = super::support_error(code);
-            assert!(reason.starts_with(&format!("slIsFeatureSupported result {code} - ")));
-            assert!(reason.contains(hint));
-            assert_eq!(reason.contains("GPU scheduling"), code == 4);
+            for mode in [None, Some(0), Some(1)] {
+                let reason = super::support_error_for(code, mode);
+                assert!(reason.starts_with(&format!("slIsFeatureSupported result {code} - ")));
+                assert!(reason.contains(hint));
+                assert_eq!(reason.contains("GPU scheduling"), code == 4);
+            }
+        }
+    }
+
+    #[test]
+    fn scheduling_already_on_in_windows_asks_for_a_restart_not_the_setting() {
+        // #3096: Windows says On (HwSchMode 2) while Streamline reports it off.
+        let reason = super::support_error_for(4, Some(2));
+        assert_eq!(reason, "slIsFeatureSupported result 4 - GPU scheduling is on but not active: restart Windows");
+        assert!(!reason.contains("Enable"));
+        // Only result 4 depends on the setting.
+        for code in [2, 3, 6, 7, 123] {
+            assert_eq!(super::support_error_for(code, Some(2)), super::support_error_for(code, None));
         }
     }
 
