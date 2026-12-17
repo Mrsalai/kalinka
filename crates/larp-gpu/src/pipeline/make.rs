@@ -1739,8 +1739,52 @@ fn cut_limit<'a>(
         (Some(("mesh", "308fb94acd6bff45")), None, None) if zero_targets() => CUT_LIMIT,
         (Some(("mesh", "87558b78c7580ac2")), None, None) if zero_targets() => CUT_LIMIT - 8,
         (Some(a), Some(b), None) if cut_pair(a, b) => CUT_LIMIT - 8,
+        (Some(a), Some(b), None) if street_pair(a, b) && zero_targets() => CUT_LIMIT - 8,
         _ => 0,
     }
+}
+
+// A stage pair can describe many states. Give the first occurrence of
+// each measured stall a head start before the bounded list is filtered.
+// These keys affect ordering only. Normal validation and quotas still apply.
+const STREET_KEYS: [&str; 4] = [
+    "3d87cd48a815f4789d647754e874326b",
+    "df3964934dfb6ec93a972100db8cb1c1",
+    "10199eec0965590cb71d34fc058c4b13",
+    "e02b1c9de39a66598c2654b335039ca2",
+];
+
+fn prioritize_street<T>(list: &mut [T], mut identify: impl FnMut(&T) -> Option<String>) {
+    let mut seen = [false; STREET_KEYS.len()];
+    let mut front = 0;
+    for i in 0..list.len() {
+        let Some(key) = identify(&list[i]) else { continue };
+        let Some(slot) = STREET_KEYS.iter().position(|k| *k == key) else { continue };
+        if !seen[slot] {
+            seen[slot] = true;
+            list[front..=i].rotate_right(1);
+            front += 1;
+            if front == STREET_KEYS.len() {
+                break;
+            }
+        }
+    }
+}
+
+fn street_pair(a: (&str, &str), b: (&str, &str)) -> bool {
+    let (first, pixel) = match (a, b) {
+        (stage, ("pixel", ps)) | (("pixel", ps), stage) => (stage, ps),
+        _ => return false,
+    };
+    // Recorded first-use stalls in gameplay. Restrict these to the observed
+    // zero-target pass, including when a material has other render states.
+    matches!((first, pixel),
+        (("mesh", "31613f728a8d1b31"), "0f48a5ffcdc36d9a") |
+        (("mesh", "b72347041b006e92"), "f6fb5d0c99ca49c2") |
+        (("mesh", "2cbda451a35c5306"), "6cd8843e64e7e16f") |
+        // 3.4 s first-use wait on RTX 5080, VODKA #2994.
+        (("mesh", "70d588acad8f62c4"), "c47edcfd483669bc")
+    )
 }
 
 // Keep the two experiments independent and opt-in. The old drawn-only,
@@ -1881,6 +1925,12 @@ fn select_lazy(
     siblings: &HashSet<String>,
     predict_cuts: bool,
 ) {
+    if predict_cuts {
+        prioritize_street(list, |record| match record.shaders.as_slice() {
+            [(a, x), (b, y)] if street_pair((*a, x), (*b, y)) => Some(record.key()),
+            _ => None,
+        });
+    }
     let mut cuts = 0;
     list.retain(|record| {
         if record.shaders.is_empty() || matches!(record.shaders.as_slice(), [only] if only.0 == "compute") {
@@ -4457,6 +4507,37 @@ mod tests {
         let drawn = HashSet::from([list[0].key()]);
         select_lazy(&mut list, Some((&drawn, &empty)), &empty, true);
         assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn street_priority_is_stable_and_only_promotes_one_copy_per_key() {
+        let reported = "e02b1c9de39a66598c2654b335039ca2";
+        let mut list = vec!["other"; CUT_LIMIT];
+        list.extend([STREET_KEYS[2], "middle", STREET_KEYS[2], STREET_KEYS[1], STREET_KEYS[0], reported]);
+        prioritize_street(&mut list, |s| Some(s.to_string()));
+        assert_eq!(&list[..4], &[STREET_KEYS[2], STREET_KEYS[1], STREET_KEYS[0], reported]);
+        assert!(list[4..4 + CUT_LIMIT].iter().all(|s| *s == "other"));
+        assert_eq!(&list[4 + CUT_LIMIT..], &["middle", STREET_KEYS[2]]);
+    }
+
+    #[test]
+    fn street_pairs_only_predict_the_recorded_zero_target_pass() {
+        for (ms, ps) in [
+            ("31613f728a8d1b31", "0f48a5ffcdc36d9a"),
+            ("b72347041b006e92", "f6fb5d0c99ca49c2"),
+            ("2cbda451a35c5306", "6cd8843e64e7e16f"),
+            ("70d588acad8f62c4", "c47edcfd483669bc"),
+        ] {
+            let mesh = ("mesh", ms);
+            let pixel = ("pixel", ps);
+            for pair in [[mesh, pixel], [pixel, mesh]] {
+                assert_eq!(cut_limit(pair.into_iter(), || true), CUT_LIMIT - 8);
+                assert_eq!(cut_limit(pair.into_iter(), || false), 0);
+            }
+            assert_eq!(cut_limit([("vertex", ms), pixel].into_iter(), || true), 0);
+            assert_eq!(cut_limit([mesh, ("pixel", ms)].into_iter(), || true), 0);
+            assert_eq!(cut_limit([mesh, pixel, pixel].into_iter(), || true), 0);
+        }
     }
 
     #[test]
