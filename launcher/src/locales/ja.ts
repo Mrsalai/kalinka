@@ -184,6 +184,7 @@ export default {
   "Include your CPU model in the report.": "レポートに CPU のモデル名を記載してください。",
   "Open Logs and check the last error before the game closed.": "「ログ」を開き、ゲームが終了する直前の最後のエラーを確認してください。",
   "Review the PC checks in System.": "「システム」で PC チェックを確認してください。",
+  "LLVM aborted after an invalid cast (0xC0000409). Include launcher.log in your report.": "無効な型変換により LLVM が異常終了しました (0xC0000409)。報告には launcher.log を添付してください。",
   "The compiler ran out of memory.": "コンパイラーのメモリが不足しました。",
   "The crash occurred in a graphics driver or frame generation component.": "グラフィックスドライバーまたはフレーム生成コンポーネントでクラッシュが発生しました。",
   "The crash occurred in the AMD shader compiler.": "AMD シェーダーコンパイラーでクラッシュが発生しました。",
