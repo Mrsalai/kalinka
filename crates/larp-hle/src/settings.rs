@@ -1064,7 +1064,10 @@ pub unsafe fn applying(block: *mut u8) {
 }
 
 /// The output this run's first settings apply made current.
+#[derive(Default)]
 struct RunOutput {
+    /// Use the title's single-plane UI path on a confirmed ultrawide output.
+    scene_ui: bool,
     /// The size the title makes its targets at, once (`(0, 0)` before it).
     size: (u32, u32),
     /// Whether that is the listed size put in place of one the title does
@@ -1073,6 +1076,7 @@ struct RunOutput {
 }
 
 static RUN_OUTPUT: std::sync::Mutex<RunOutput> = std::sync::Mutex::new(RunOutput {
+    scene_ui: false,
     size: (0, 0),
     fell_back: false,
 });
@@ -1122,14 +1126,16 @@ unsafe fn settle_output(
 
 /// Called once with the run's output size at the first settings apply,
 /// before the title makes its back buffers ([`on_output`]).
-static ON_OUTPUT: std::sync::OnceLock<Box<dyn Fn(u32, u32) + Send + Sync>> = std::sync::OnceLock::new();
+type OutputBudget = dyn Fn(u32, u32) -> Option<(u32, u32)> + Send + Sync;
+static ON_OUTPUT: std::sync::OnceLock<Box<OutputBudget>> = std::sync::OnceLock::new();
 
 /// `f` is called once with the run's output size, at the title's first
 /// settings apply: the size whichever way it was chosen (the environment,
 /// or the title's own saved one), for what must be sized from it
 /// before the title makes its back buffers (`apps/larp` hooks'
-/// `backbuffer_budget`).
-pub fn on_output(f: impl Fn(u32, u32) + Send + Sync + 'static) {
+/// `backbuffer_budget`). Returns the actual VI-Ultrawide output only when
+/// both its patches and the corresponding back-buffer budget are in place.
+pub fn on_output(f: impl Fn(u32, u32) -> Option<(u32, u32)> + Send + Sync + 'static) {
     let _ = ON_OUTPUT.set(Box::new(f));
 }
 
@@ -1162,18 +1168,21 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
         .unwrap_or((1280, 720))
 }
 
+// A separate 3840x2160 plane stretches the pause map's overlay movies on Series S.
+// With the UI in the scene the map camera, blips and picking all use output
+// pixels, including on zoom changes. Keep the normal plane on failed patches.
+fn use_scene_ui(wide: Option<(u32, u32)>, console: crate::console::Console) -> bool {
+    console == crate::console::Console::SeriesS
+        && wide.is_some_and(|(w, h)| h > 0 && u64::from(w) * 9 > u64::from(h) * 16)
+}
+
 /// Retail b99f876b: the UI plane (the video settings' `uiOverlay` +0x638 and
 /// `uiResolution` +0x63C, +0x640). With it on, the title makes a second set
 /// of back buffers at that size, draws its interface into it and hands both
-/// planes over (`larp_gpu` planes stretches each over the window). With an
-/// output other than 4K it is on at 4K, as the back-buffer budget sized for
-/// that output expects (`apps/larp` hooks' `backbuffer_budget`), also for a
-/// size the title does not list (16:10): `larp-ultrawide` reads this layer's
-/// detour of the settings apply as a fork that forces 3840x2160 here, and
-/// maps its UI from that size; at 4K it is
-/// off, as the stock budget expects (a flag the title saved from a run at
-/// another size would otherwise stay on). The size is the run's, from its
-/// first apply: the title makes its back buffers once.
+/// planes over (`larp_gpu` stretches each over the window). Use the native
+/// single-plane path at 4K and for Series S ultrawide with a confirmed output.
+/// Other modes keep the separate 4K plane expected by the back-buffer budget.
+/// Preserve this decision across settings applies: buffers are created once.
 ///
 /// # Safety
 /// `block` must be the title's settings block, writable.
@@ -1188,7 +1197,7 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
     // SAFETY: inside the block (the table), by the caller.
     unsafe {
         settle_output(block, (width_at, height_at), first, &mut guard, any_size);
-        let run = &guard.size;
+        let run = guard.size;
         if first {
             println!(
                 "ui layout      output {}x{}; the title's UI plane as it came: on {}, {}x{}",
@@ -1199,12 +1208,17 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
                 read(block, 0x640, Kind::U32)
             );
             if let Some(f) = ON_OUTPUT.get() {
-                f(run.0, run.1);
+                let wide = f(run.0, run.1);
+                guard.scene_ui = use_scene_ui(wide, crate::console::current());
+                if let Some((w, h)) = wide.filter(|_| guard.scene_ui) {
+                    println!("ui layout      Series S map and UI in the {w}x{h} scene");
+                }
             }
         }
-        match *run {
-            (0, _) | (_, 0) => {}
+        match run {
             (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            _ if guard.scene_ui => write(block, 0x638, Kind::Bool, 0.0),
+            (0, _) | (_, 0) => {}
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);
@@ -1935,10 +1949,7 @@ mod tests {
 
         // 16:10 asked for, the patches declined: 2560x1440, and still at a
         // later apply that puts the environment's 2560x1600 back.
-        let mut run = RunOutput {
-            size: (0, 0),
-            fell_back: false,
-        };
+        let mut run = RunOutput::default();
         put(b, (2560, 1600));
         unsafe { settle_output(b, (width_at, height_at), true, &mut run, || false) };
         assert_eq!(
@@ -1954,10 +1965,7 @@ mod tests {
         assert_eq!((run.size, size(b)), ((2560, 1440), (2560, 1440)));
 
         // The patches in: 16:10 stays.
-        let mut run = RunOutput {
-            size: (0, 0),
-            fell_back: false,
-        };
+        let mut run = RunOutput::default();
         put(b, (2560, 1600));
         unsafe { settle_output(b, (width_at, height_at), true, &mut run, || true) };
         assert_eq!(
@@ -1966,10 +1974,7 @@ mod tests {
         );
 
         // A listed size: the patches are not asked about.
-        let mut run = RunOutput {
-            size: (0, 0),
-            fell_back: false,
-        };
+        let mut run = RunOutput::default();
         put(b, (1920, 1080));
         unsafe {
             settle_output(b, (width_at, height_at), true, &mut run, || {
@@ -1980,6 +1985,17 @@ mod tests {
             (run.size, run.fell_back, size(b)),
             ((1920, 1080), false, (1920, 1080))
         );
+    }
+
+    #[test]
+    fn only_confirmed_wide_series_s_outputs_switch_the_map_to_scene_pixels() {
+        use crate::console::Console::{SeriesS, SeriesX};
+        assert!(use_scene_ui(Some((5120, 2160)), SeriesS));
+        assert!(use_scene_ui(Some((3440, 1440)), SeriesS));
+        assert!(!use_scene_ui(Some((5120, 2160)), SeriesX));
+        assert!(!use_scene_ui(None, SeriesS));
+        assert!(!use_scene_ui(Some((1920, 1080)), SeriesS));
+        assert!(!use_scene_ui(Some((2560, 1600)), SeriesS));
     }
 
     #[test]

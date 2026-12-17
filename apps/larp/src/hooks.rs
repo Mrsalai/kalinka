@@ -591,6 +591,8 @@ fn backbuffer_budget(
         if enlarged && ready {
             larp_hle::dlss::render_pools_ready(w, h);
         }
+        // The saved mode can still be 1080p when auto_res selected a wide output.
+        (ready && ui.is_some()).then_some((w, h))
     });
 }
 
