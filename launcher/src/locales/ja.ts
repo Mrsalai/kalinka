@@ -75,8 +75,6 @@ export default {
   "Component folder is outside the installation": "コンポーネントのフォルダーがインストール先の外にあります",
   "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker and check crashes.log in Logs.": "クラッシュ (0xC0000005 アクセス違反): 内蔵 MFG-Unlocker をオフにしてみて、「ログ」で crashes.log を確認してください。",
   "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.": "クラッシュ (0xC0000005 アクセス違反): 「設定 → アップスケーリング」で内蔵 MFG-Unlocker をオフにし、Windows のページング ファイルが「システム管理サイズ」になっていることを確認してから、「ログフォルダーを開く」で crashes.log を確認してください。",
-  "Crash (0xC0000005 inside game code): Check free memory and verify the game files.": "クラッシュ (ゲームコード内で 0xC0000005): 空きメモリを確認し、ゲームファイルを検証してください。",
-  "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted.": "クラッシュ (ゲームコード内で 0xC0000005): Windows のページング ファイルが「システム管理サイズ」(RAM の 2 倍以上) になっていることを確認し、ゲームの .rpf ファイルが破損していないか検証してください。",
   "Direct3D 12 could not start. Check the runner and vkd3d-proton in System.": "Direct3D 12 を開始できませんでした。「システム」で互換レイヤーと vkd3d-proton を確認してください。",
   "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the Agility SDK under Components in System.": "Direct3D 12 が無効な SDK 構成を報告しました (0x887E0003)。「システム」の「コンポーネント」で Agility SDK を確認してください。",
   "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the runner and vkd3d-proton in System.": "Direct3D 12 が無効な SDK 構成を報告しました (0x887E0003)。「システム」で互換レイヤーと vkd3d-proton を確認してください。",

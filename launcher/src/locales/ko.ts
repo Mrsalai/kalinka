@@ -75,8 +75,6 @@ export default {
   "Component folder is outside the installation": "구성 요소 폴더가 설치 폴더 밖에 있습니다",
   "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker and check crashes.log in Logs.": "접근 위반으로 게임이 종료되었습니다(0xC0000005). 내장 MFG-Unlocker를 꺼 보고 로그에서 crashes.log를 확인하세요.",
   "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.": "접근 위반으로 게임이 종료되었습니다(0xC0000005). 설정 → 업스케일링 및 프레임 생성에서 내장 MFG-Unlocker를 꺼 보세요. Windows 페이징 파일이 시스템 관리로 설정되어 있는지 확인하고 ‘로그 폴더 열기’를 눌러 crashes.log를 확인하세요.",
-  "Crash (0xC0000005 inside game code): Check free memory and verify the game files.": "게임 코드 오류로 게임이 종료되었습니다(0xC0000005). 사용 가능한 메모리를 확인하고 게임 파일의 무결성을 검사하세요.",
-  "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted.": "게임 코드 오류로 게임이 종료되었습니다(0xC0000005). Windows 페이징 파일이 시스템 관리로 설정되어 있는지(RAM의 2배 이상), 게임의 .rpf 파일이 손상되지 않았는지 확인하세요.",
   "Direct3D 12 could not start. Check the runner and vkd3d-proton in System.": "Direct3D 12를 시작할 수 없습니다. 시스템에서 호환성 계층과 vkd3d-proton을 확인하세요.",
   "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the Agility SDK under Components in System.": "Direct3D 12에서 잘못된 SDK 구성을 감지했습니다(0x887E0003). 시스템 → 런타임에서 Agility SDK를 확인하세요.",
   "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the runner and vkd3d-proton in System.": "Direct3D 12에서 잘못된 SDK 구성을 감지했습니다(0x887E0003). 시스템에서 호환성 계층과 vkd3d-proton을 확인하세요.",

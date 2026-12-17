@@ -75,8 +75,6 @@ export default {
   "Component folder is outside the installation": "元件資料夾不在安裝目錄內",
   "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker and check crashes.log in Logs.": "遊戲當機（0xC0000005，存取違規）。請嘗試關閉內建 MFG-Unlocker，並在「記錄」中查看 crashes.log。",
   "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.": "遊戲當機（0xC0000005，存取違規）。請嘗試在「設定 → 超解析與影格生成」中關閉內建 MFG-Unlocker，確認 Windows 分頁檔已設為「由系統管理」，再按一下「開啟記錄檔資料夾」查看 crashes.log。",
-  "Crash (0xC0000005 inside game code): Check free memory and verify the game files.": "遊戲程式碼執行時當機（0xC0000005）。請檢查可用記憶體，並驗證遊戲檔案的完整性。",
-  "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted.": "遊戲程式碼執行時當機（0xC0000005）。請確認 Windows 分頁檔已設為「由系統管理」（至少為記憶體容量的 2 倍），並檢查遊戲的 .rpf 檔案是否損毀。",
   "Direct3D 12 could not start. Check the runner and vkd3d-proton in System.": "無法啟動 Direct3D 12。請在「系統」中檢查相容層和 vkd3d-proton。",
   "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the Agility SDK under Components in System.": "Direct3D 12 回報 SDK 設定無效（0x887E0003）。請在「系統 → 執行環境」中檢查 Agility SDK。",
   "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the runner and vkd3d-proton in System.": "Direct3D 12 回報 SDK 設定無效（0x887E0003）。請在「系統」中檢查相容層和 vkd3d-proton。",
