@@ -354,6 +354,7 @@ mod sampler {
     use std::time::{Duration, Instant};
 
     use super::super::{Band, CornerOutput, Panel, Place as OverlayPlace, Prepared, Row, Span, Tone, mark_shown, prepare_corner};
+    use super::super::{columns, zh_cn};
     use crate::hostmem::{Place, Pool};
     use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, toggles};
 
@@ -595,6 +596,32 @@ mod sampler {
         }
     }
 
+    fn tr(en: &'static str, zh: &'static str) -> &'static str {
+        if zh_cn() { zh } else { en }
+    }
+
+    fn pool_name(pool: Pool) -> &'static str {
+        if !zh_cn() {
+            return pool.name();
+        }
+        match pool {
+            Pool::Streamed => "流式纹理",
+            Pool::Textures => "纹理对象",
+            Pool::Copies => "游戏内存副本",
+            Pool::FedHeap => "图形堆",
+            Pool::Geometry => "几何数据",
+            Pool::RayTracing => "光线追踪",
+            Pool::Bind => "绑定缓冲区与表",
+            Pool::FrameGen => "帧生成",
+            Pool::Sharpen => "锐化",
+            Pool::RayReconstruction => "光线重建",
+            Pool::Upload => "上传与暂存",
+            Pool::ReadBack => "回读",
+            Pool::Diagnostics => "诊断",
+            Pool::AliasPool => "共享别名池",
+        }
+    }
+
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
         Span {
             column,
@@ -606,7 +633,7 @@ mod sampler {
     /// A span that ends at the panel's right edge.
     fn right(text: impl Into<String>, tone: Tone) -> Span {
         let text = text.into();
-        span(COLUMNS.saturating_sub(text.chars().count() as u16), text, tone)
+        span(COLUMNS.saturating_sub(columns(&text) as u16), text, tone)
     }
 
     /// A row of a label at the left and its value at the right.
@@ -636,11 +663,18 @@ mod sampler {
             Some(target) => {
                 // Keep both figures within four columns, even on cards over 99 GB.
                 let precision = usize::from(used.max(target) < 99.95);
-                format!("used {used:.precision$}  target {target:.precision$} GB")
+                if zh_cn() {
+                    format!("已用 {used:.precision$}  目标 {target:.precision$} GB")
+                } else {
+                    format!("used {used:.precision$}  target {target:.precision$} GB")
+                }
             }
-            None => format!("used {used:.1} GB"),
+            None => format!("{} {used:.1} GB", tr("used", "已用")),
         };
-        [line("VRAM", usage, tone), line("DXGI budget", format!("{:.1} GB", gb(budget)), Tone::Value)]
+        [
+            line(tr("VRAM", "显存"), usage, tone),
+            line(tr("DXGI budget", "DXGI 预算"), format!("{:.1} GB", gb(budget)), Tone::Value),
+        ]
     }
 
     /// A size as the pools' rows give it: GB with a decimal from 1 GB on,
@@ -686,9 +720,9 @@ mod sampler {
         let unnamed_c = super::super::unnamed_rgb();
         let a = crate::hostmem::now();
         let mut parts: Vec<(&str, u64, [u8; 3])> =
-            a.largest(Place::Card).into_iter().map(|(p, bytes)| (p.name(), bytes, colour(p))).collect();
+            a.largest(Place::Card).into_iter().map(|(p, bytes)| (pool_name(p), bytes, colour(p))).collect();
         if a.free[Place::Card as usize] > 0 {
-            parts.push(("heaps' free space", a.free[Place::Card as usize], free));
+            parts.push((tr("heaps' free space", "堆空闲空间"), a.free[Place::Card as usize], free));
         }
         parts.sort_by_key(|&(_, bytes, _)| std::cmp::Reverse(bytes));
         let named = a.total(Place::Card);
@@ -703,12 +737,12 @@ mod sampler {
         rows.push(meter(stacked, Some(share(budget)), 4));
         if unnamed > 0 {
             let at = parts.iter().position(|p| p.1 < unnamed).unwrap_or(parts.len());
-            parts.insert(at, ("named by no pool", unnamed, unnamed_c));
+            parts.insert(at, (tr("named by no pool", "未归类"), unnamed, unnamed_c));
         }
         let small: u64 = parts.iter().filter(|p| p.1 < ROW_LEAST).map(|p| p.1).sum();
         parts.retain(|p| p.1 >= ROW_LEAST);
         if small > 0 {
-            parts.push(("the smaller ones", small, other));
+            parts.push((tr("the smaller ones", "其他小型内存池"), small, other));
         }
         for (name, bytes, c) in parts {
             // The remainder's name in the panel's dim tone: its colour is
@@ -765,14 +799,14 @@ mod sampler {
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
             if let Some([rw, rh, ow, oh]) = crate::dlss::dispatch_sizes() {
-                rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
+                rows.push(line(tr("Render", "渲染"), format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
             }
             let limiter = super::super::advisor::latest();
             if Size::of(self.toggles) == Size::Simple {
                 if let Some([one, _, _]) = super::frame_lows(self.minute.iter().copied()) {
-                    rows.push(line("1% low", rate_and_time(one), Tone::Value));
+                    rows.push(line(tr("1% low", "最低 1%"), rate_and_time(one), Tone::Value));
                 } else {
-                    rows.push(line("1% low", "-", Tone::Dim));
+                    rows.push(line(tr("1% low", "最低 1%"), "-", Tone::Dim));
                 }
                 // The simple panel stays small: only a memory problem.
                 if let Some(d) = limiter.filter(|d| d.is_memory()) {
@@ -803,11 +837,11 @@ mod sampler {
             // slowest thousandth of them, each as the mean of those
             // frames' times (at least one frame), and the longest.
             if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
-                rows.push(line("1% low", rate_and_time(one), Tone::Value));
-                rows.push(line("0.1% low", rate_and_time(tenth), Tone::Value));
-                rows.push(line("longest", rate_and_time(longest), Tone::Dim));
+                rows.push(line(tr("1% low", "最低 1%"), rate_and_time(one), Tone::Value));
+                rows.push(line(tr("0.1% low", "最低 0.1%"), rate_and_time(tenth), Tone::Value));
+                rows.push(line(tr("longest", "最长帧"), rate_and_time(longest), Tone::Dim));
             } else {
-                for label in ["1% low", "0.1% low", "longest"] {
+                for label in [tr("1% low", "最低 1%"), tr("0.1% low", "最低 0.1%"), tr("longest", "最长帧")] {
                     rows.push(line(label, "-", Tone::Dim));
                 }
             }
@@ -817,18 +851,28 @@ mod sampler {
             // The card's last second, from the frame line.
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             if !busy.is_nan() {
-                rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
+                let value = if zh_cn() {
+                    format!("{busy:.0}%  {copied:.0} MB/帧")
+                } else {
+                    format!("{busy:.0}%  {copied:.0} MB/frame")
+                };
+                rows.push(line("GPU", value, Tone::Value));
             }
             // The processors: this process's share of all of them, and the
             // whole PC's (near 100% the PC is the limit, not the card).
             if let Some((own, pc, busiest)) = super::cpu_percent() {
                 let tone = if pc >= 90.0 { Tone::Fixed } else { Tone::Value };
-                rows.push(line("CPU", format!("{own:.0}%  PC {pc:.0}%"), tone));
+                let value = if zh_cn() {
+                    format!("{own:.0}%  系统 {pc:.0}%")
+                } else {
+                    format!("{own:.0}%  PC {pc:.0}%")
+                };
+                rows.push(line("CPU", value, tone));
                 if let Some(busiest) = busiest {
                     let tone = if busiest >= 90.0 { Tone::Fixed } else { Tone::Value };
-                    rows.push(line("busiest thread", format!("{busiest:.0}%"), tone));
+                    rows.push(line(tr("busiest thread", "最繁忙线程"), format!("{busiest:.0}%"), tone));
                 } else {
-                    rows.push(line("busiest thread", "-", Tone::Dim));
+                    rows.push(line(tr("busiest thread", "最繁忙线程"), "-", Tone::Dim));
                 }
             }
             // Memory: the process's private memory in the PC's physical
@@ -837,14 +881,14 @@ mod sampler {
             // (`crate::cardmem`) and the budget, then that memory by the
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            rows.push(line(tr("RAM", "内存"), format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let target = crate::cardmem::figures().map(|f| f.target());
                 rows.extend(vram_rows(g[0][1], target, g[0][0]));
                 memory(&mut rows, g[0][0], g[0][1]);
                 if g[1][1] >= 1 << 29 {
                     let tone = if g[1][1] > g[1][0] { Tone::Fixed } else { Tone::Value };
-                    rows.push(line("shared", format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])), tone));
+                    rows.push(line(tr("shared", "共享显存"), format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])), tone));
                 }
             }
             // Reflex 2 Frame Warp metrics (only shown in the expanded panel when enabled).
@@ -857,7 +901,7 @@ mod sampler {
             // made, those being made now and those queued behind them (the
             // queue's count holds both).
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
-            rows.push(line("pipelines", format!("{}", made + loaded), Tone::Value));
+            rows.push(line(tr("pipelines", "管线"), format!("{}", made + loaded), Tone::Value));
             if waiting > 0 {
                 rows.push(pipeline_progress(making, waiting));
             }
@@ -867,14 +911,28 @@ mod sampler {
 
     fn pipeline_progress(making: u64, waiting: u64) -> Row {
         let queued = waiting.saturating_sub(making);
-        let label = "in progress";
-        let room = usize::from(COLUMNS) - label.len() - 1;
-        let mut value = format!("{making} now, {queued} queued");
-        if value.len() > room {
-            value = format!("{making} + {queued} queued");
+        let label = tr("in progress", "编译进度");
+        let room = usize::from(COLUMNS) - columns(label) - 1;
+        let mut value = if zh_cn() {
+            format!("编译中 {making} 排队中 {queued}")
+        } else {
+            format!("{making} now, {queued} queued")
+        };
+        if columns(&value) > room {
+            value = if zh_cn() {
+                format!("{making} + {queued} 排队")
+            } else {
+                format!("{making} + {queued} queued")
+            };
         }
-        if value.len() > room {
-            value = if waiting > 999_999_999 { "999M+ left".into() } else { format!("{waiting} left") };
+        if columns(&value) > room {
+            value = if waiting > 999_999_999 {
+                tr("999M+ left", "剩余 999M+").into()
+            } else if zh_cn() {
+                format!("剩余 {waiting}")
+            } else {
+                format!("{waiting} left")
+            };
         }
         line(label, value, Tone::Fixed)
     }
@@ -882,7 +940,7 @@ mod sampler {
     /// What limits the frame rate (`super::super::advisor`): the figure,
     /// and under it what helps.
     fn limiter_rows(rows: &mut Vec<Row>, d: &super::super::advisor::Diagnosis) {
-        rows.push(line("Limiter", d.short(), d.tone()));
+        rows.push(line(tr("Limiter", "瓶颈"), d.short(), d.tone()));
         if let Some(tip) = d.tip() {
             rows.push(Row { band: Band::Plain, spans: vec![right(tip, Tone::Dim)] });
         }
@@ -894,27 +952,27 @@ mod sampler {
         use crate::framewarp::WarpState;
         let mut out = Vec::with_capacity(3);
         let blocked = match fw.state {
-            WarpState::MissingDll => Some(("no latewarp DLL", Tone::Fixed)),
-            WarpState::NgxFailed => Some(("NGX failed", Tone::Fixed)),
-            WarpState::BlockedByFg if !fw.with_fg => Some(("off with FG (env)", Tone::Dim)),
-            WarpState::BlockedByFg => Some(("FG unsupported", Tone::Fixed)),
-            WarpState::FieldRefused => Some(("field refused", Tone::Fixed)),
-            WarpState::Stretched => Some(("off: stretched", Tone::Dim)),
-            WarpState::CalibratingMouse => Some(("calibrating mouse", Tone::Dim)),
+            WarpState::MissingDll => Some((tr("no latewarp DLL", "缺少 latewarp DLL"), Tone::Fixed)),
+            WarpState::NgxFailed => Some((tr("NGX failed", "NGX 失败"), Tone::Fixed)),
+            WarpState::BlockedByFg if !fw.with_fg => Some((tr("off with FG (env)", "帧生成时禁用"), Tone::Dim)),
+            WarpState::BlockedByFg => Some((tr("FG unsupported", "不支持帧生成"), Tone::Fixed)),
+            WarpState::FieldRefused => Some((tr("field refused", "偏移场被拒绝"), Tone::Fixed)),
+            WarpState::Stretched => Some((tr("off: stretched", "画面拉伸时禁用"), Tone::Dim)),
+            WarpState::CalibratingMouse => Some((tr("calibrating mouse", "正在校准鼠标"), Tone::Dim)),
             WarpState::Ready | WarpState::Active => None,
         };
         if let Some((text, tone)) = blocked {
-            out.push(("frame warp", text.into(), tone));
+            out.push((tr("frame warp", "帧扭曲"), text.into(), tone));
             return out;
         }
         if fw.state == WarpState::Ready {
-            out.push(("frame warp", "Reflex 2 ready".into(), Tone::Dim));
+            out.push((tr("frame warp", "帧扭曲"), tr("Reflex 2 ready", "Reflex 2 就绪").into(), Tone::Dim));
             return out;
         }
-        out.push(("frame warp", "Reflex 2".into(), Tone::Rgb(super::super::ok_rgb())));
-        out.push(("input age", format!("{:.1} ms", fw.age_ms), Tone::Value));
+        out.push((tr("frame warp", "帧扭曲"), "Reflex 2".into(), Tone::Rgb(super::super::ok_rgb())));
+        out.push((tr("input age", "输入延迟"), format!("{:.1} ms", fw.age_ms), Tone::Value));
         let gpu_ms = fw.gpu_us as f64 / 1000.0;
-        out.push(("warp gpu", format!("{gpu_ms:.2} ms  {:.1} deg", fw.warp_deg), Tone::Value));
+        out.push((tr("warp gpu", "扭曲 GPU"), format!("{gpu_ms:.2} ms  {:.1} deg", fw.warp_deg), Tone::Value));
         out
     }
 
@@ -922,6 +980,25 @@ mod sampler {
     mod tests {
         use super::*;
         use crate::framewarp::{OverlayStats, WarpState};
+
+        #[test]
+        fn chinese_rows_use_display_columns() {
+            super::super::super::with_zh_cn(|| {
+                let mut sampler = Sampler::new(Size::Simple as u32, Instant::now());
+                sampler.minute.extend([10.0; 100]);
+                let panel = sampler.panel();
+                assert!(panel.rows.iter().any(|r| r.spans.iter().any(|s| s.text == "最低 1%")));
+                let rows = vram_rows(96 << 30, Some(90 << 30), 95 << 30);
+                assert_eq!(rows[0].spans[0].text, "显存");
+                assert_eq!(rows[0].spans[1].text, "已用 96.0  目标 90.0 GB");
+                let queue = [42, 123_456, u64::MAX].map(|waiting| pipeline_progress(2, waiting));
+                for row in rows.iter().chain(&queue) {
+                    let value = &row.spans[1];
+                    assert!(columns(&row.spans[0].text) < value.column as usize);
+                    assert_eq!(value.column as usize + columns(&value.text), COLUMNS as usize);
+                }
+            });
+        }
 
         #[test]
         fn vram_rows_distinguish_target_from_dxgi_budget() {
@@ -939,8 +1016,8 @@ mod sampler {
             for capacity in [96u64, 128, 192] {
                 for row in vram_rows(capacity << 30, Some((capacity - 6) << 30), (capacity - 1) << 30) {
                     let value = &row.spans[1];
-                    assert!(row.spans[0].text.len() < value.column as usize);
-                    assert_eq!(value.column as usize + value.text.len(), COLUMNS as usize);
+                    assert!(columns(&row.spans[0].text) < value.column as usize);
+                    assert_eq!(value.column as usize + columns(&value.text), COLUMNS as usize);
                 }
             }
         }
@@ -990,10 +1067,10 @@ mod sampler {
                 limiter_rows(&mut rows, &d);
                 assert_eq!(rows.len(), 1 + usize::from(d.tip().is_some()));
                 let figure = &rows[0].spans[1];
-                assert!(rows[0].spans[0].text.len() < figure.column as usize, "{d:?}");
+                assert!(columns(&rows[0].spans[0].text) < figure.column as usize, "{d:?}");
                 for row in &rows {
                     for span in &row.spans {
-                        assert!(span.column as usize + span.text.chars().count() <= COLUMNS as usize, "{d:?}");
+                        assert!(span.column as usize + columns(&span.text) <= COLUMNS as usize, "{d:?}");
                     }
                 }
             }
@@ -1005,8 +1082,8 @@ mod sampler {
                 let row = pipeline_progress(2, waiting);
                 let [label, value] = row.spans.as_slice() else { panic!("expected label and value") };
                 assert_eq!(label.text, "in progress");
-                assert!(label.text.len() < usize::from(value.column));
-                assert_eq!(usize::from(value.column) + value.text.len(), usize::from(COLUMNS));
+                assert!(columns(&label.text) < usize::from(value.column));
+                assert_eq!(usize::from(value.column) + columns(&value.text), usize::from(COLUMNS));
                 if waiting == 42 {
                     assert_eq!(value.text, "2 now, 40 queued");
                 } else if waiting == 123_456 {
@@ -1036,7 +1113,7 @@ mod sampler {
                 assert!(!rows.is_empty());
                 for (label, value, _) in &rows {
                     assert!(
-                        label.len() + 1 + value.len() <= COLUMNS as usize,
+                        columns(label) + 1 + columns(value) <= COLUMNS as usize,
                         "row too wide: '{label}' + '{value}' > {COLUMNS}"
                     );
                 }

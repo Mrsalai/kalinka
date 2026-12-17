@@ -23,6 +23,44 @@ pub mod perf;
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+/// The runtime has one language for the lifetime of a session. Keep English
+/// if Windows cannot supply Chinese glyphs (e.g. a minimal Wine prefix).
+#[cfg(not(test))]
+pub fn zh_cn() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_OVERLAY_LANGUAGE").as_deref() == Ok("zh-CN")
+            && font::chinese('中').is_some()
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static CHINESE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub fn zh_cn() -> bool {
+    CHINESE.get()
+}
+
+#[cfg(test)]
+fn with_zh_cn(test: impl FnOnce()) {
+    let previous = CHINESE.replace(true);
+    test();
+    CHINESE.set(previous);
+}
+
+/// Chinese characters and full-width punctuation occupy two grid cells.
+pub fn char_columns(c: char) -> usize {
+    if c.is_ascii() { 1 } else { 2 }
+}
+
+/// Width of a span on the overlay grid.
+pub fn columns(text: &str) -> usize {
+    text.chars().map(char_columns).sum()
+}
+
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -682,16 +720,26 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         fill(one, one, width.saturating_sub(one), (one + stripe).min(height), p.accent);
     }
     for (column, top, big, text, colour) in texts {
-        for (i, c) in text.chars().enumerate() {
-            let column = column + i as u32 * big;
-            if column + big > u32::from(panel.columns) {
+        let mut next = column;
+        for c in text.chars() {
+            let column = next;
+            next += char_columns(c) as u32 * big;
+            if next > u32::from(panel.columns) {
                 break;
             }
             if c == ' ' {
                 continue;
             }
-            let glyph = font::glyph(c);
-            let left = look.margin + column * CELL_W + big;
+            let wide = if c.is_ascii() { None } else { font::chinese(c) };
+            let ascii;
+            let inset = if wide.is_some() { 3 } else { 1 };
+            let glyph: [&[bool]; 18] = if let Some(ref rows) = wide {
+                rows.each_ref().map(|row| row.as_slice())
+            } else {
+                ascii = font::glyph(c);
+                ascii.each_ref().map(|row| row.as_slice())
+            };
+            let left = look.margin + column * CELL_W + inset * big;
             // The picture's pixels for one of the glyph's.
             let k = look.scale * big as f32;
             let (x0, y0) = (px(left), px(top));

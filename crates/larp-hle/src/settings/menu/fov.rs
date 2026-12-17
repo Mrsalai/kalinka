@@ -29,10 +29,10 @@ pub(super) fn row(opt: &Opt, selected: bool, edit: Option<usize>) -> Row {
         spans: vec![
             span(
                 LABEL_AT,
-                opt.def.label,
+                super::localized(opt.def.key, opt.def.label, opt.def.about).0,
                 if selected { Tone::Heading } else { Tone::Text },
             ),
-            span(21, opt.text(value), Tone::Value),
+            span(21, super::value_text(&opt.text(value)), Tone::Value),
             span(
                 WHEN_AT,
                 RESET,
@@ -160,7 +160,7 @@ fn drag(s: &mut State, column: f32, down: bool) -> bool {
     };
     let o = slider.option;
     let (start, end) = (f32::from(START), f32::from(END));
-    let reset = (f32::from(WHEN_AT)..f32::from(WHEN_AT) + RESET.len() as f32).contains(&column);
+    let reset = (f32::from(WHEN_AT)..f32::from(WHEN_AT) + overlay::columns(super::tr(RESET)) as f32).contains(&column);
     if !slider.dragging && !reset && !(start..=end).contains(&column) {
         return false;
     }

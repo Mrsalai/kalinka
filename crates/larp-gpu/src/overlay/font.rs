@@ -173,3 +173,104 @@ pub(crate) fn glyph(c: char) -> [[bool; 2 * WIDTH]; 2 * HEIGHT] {
     }
     out
 }
+
+type WideGlyph = [[bool; 18]; 18];
+
+#[cfg(not(windows))]
+pub(super) fn chinese(_: char) -> Option<WideGlyph> {
+    None
+}
+
+/// Cache only the characters actually used. No device context or font
+/// handle crosses threads or survives the first draw of a character.
+#[cfg(windows)]
+pub(super) fn chinese(c: char) -> Option<WideGlyph> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    static CACHE: LazyLock<Mutex<HashMap<char, Option<WideGlyph>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *cache.entry(c).or_insert_with(|| raster_chinese(c))
+}
+
+#[cfg(windows)]
+fn raster_chinese(c: char) -> Option<WideGlyph> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Graphics::Gdi::*;
+
+    let code = u16::try_from(c as u32).ok()?;
+    let face = windows_sys::w!("Microsoft YaHei UI");
+    let one = FIXED { value: 1, fract: 0 };
+    let transform = MAT2 {
+        eM11: one,
+        eM22: one,
+        ..Default::default()
+    };
+    let mut metrics = GLYPHMETRICS::default();
+    let mut bits = [0u32; 18];
+    let mut index = 0;
+    // SAFETY: the DC is private to this call. Restore the previous font
+    // before freeing ours. GDI receives the byte size of the aligned buffer.
+    let size = unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return None;
+        }
+        let font = CreateFontW(
+            -17,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            GB2312_CHARSET.into(),
+            0,
+            0,
+            0,
+            0,
+            face,
+        );
+        if font.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        let old = SelectObject(dc, font);
+        let mut size = 0;
+        if !old.is_null() {
+            if GetGlyphIndicesW(dc, &code, 1, &mut index, GGI_MARK_NONEXISTING_GLYPHS) == 1
+                && index != u16::MAX
+            {
+                size = GetGlyphOutlineW(
+                    dc,
+                    code.into(),
+                    GGO_BITMAP,
+                    &mut metrics,
+                    std::mem::size_of_val(&bits) as u32,
+                    bits.as_mut_ptr().cast(),
+                    &transform,
+                );
+            }
+            SelectObject(dc, old);
+        }
+        DeleteObject(font);
+        DeleteDC(dc);
+        size
+    };
+    let (w, h) = (metrics.gmBlackBoxX as usize, metrics.gmBlackBoxY as usize);
+    if size == 0 || size == u32::MAX || w > 18 || h > 18 {
+        return None;
+    }
+    // GGO_BITMAP pads each scanline to a DWORD, most significant bit first.
+    // Preserve punctuation bearings relative to the baseline.
+    let x = metrics.gmptGlyphOrigin.x.clamp(0, (18 - w) as i32) as usize;
+    let y = (15 - metrics.gmptGlyphOrigin.y).clamp(0, (18 - h) as i32) as usize;
+    let mut glyph = [[false; 18]; 18];
+    for row in 0..h {
+        for col in 0..w {
+            glyph[y + row][x + col] = bits[row].to_be() & (1 << (31 - col)) != 0;
+        }
+    }
+    Some(glyph)
+}
