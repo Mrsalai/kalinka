@@ -4097,27 +4097,57 @@ fn record_twin_copy(
     true
 }
 
-/// Whether device-removed data is on (`LARP_D3D12_DRED`, in every
-/// build): the runtime keeps each list's commands by kind and how far the
-/// card came in it, and names what a faulting address lies in. A diagnostics
-/// build notes every command for it ([`HostList::note_op`]); a build
-/// without, the program of each of the title's draws and dispatches
-/// ([`HostList::note_program`]), so the report of either names the programs
-/// the card stood in.
-pub(crate) fn dred_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("LARP_D3D12_DRED")
-            .is_some_and(|v| !v.to_string_lossy().trim().eq_ignore_ascii_case("hw"))
-    })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DredMode {
+    Off,
+    Hardware,
+    Full,
 }
 
-/// Hardware DRED (auto-breadcrumbs + page-fault allocation data + resource
-/// names) without disabling `fold_barriers` / `can_park` or emitting markers:
-/// enabled by either `LARP_D3D12_DRED=1` or `LARP_D3D12_DRED=hw`.
+fn parse_dred(value: Option<&std::ffi::OsStr>) -> DredMode {
+    let Some(value) = value else { return DredMode::Off };
+    let value = value.to_string_lossy();
+    let value = value.trim();
+    if ["0", "off", "false", "no"].iter().any(|v| value.eq_ignore_ascii_case(v)) {
+        DredMode::Off
+    } else if value.eq_ignore_ascii_case("hw") {
+        DredMode::Hardware
+    } else {
+        // Preserve the original presence switch for other values.
+        DredMode::Full
+    }
+}
+
+fn dred_mode() -> DredMode {
+    static MODE: OnceLock<DredMode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_dred(std::env::var_os("LARP_D3D12_DRED").as_deref()))
+}
+
+/// Full command markers. A diagnostics build notes every command
+/// ([`HostList::note_op`]), other builds note the program of each draw
+/// and dispatch ([`HostList::note_program`]).
+pub(crate) fn dred_on() -> bool {
+    dred_mode() == DredMode::Full
+}
+
+/// Both full and hardware-only DRED enable breadcrumbs and page fault data.
+/// Use LARP_D3D12_DRED=hw to keep barrier folding and parking, 1 for full
+/// markers, or unset it or use 0/off/false/no to leave DRED alone.
 pub(crate) fn dred_hw_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+    dred_mode() != DredMode::Off
+}
+
+#[test]
+fn dred_respects_explicit_off_and_preserves_hardware_only() {
+    let mode = |v: &str| parse_dred(Some(std::ffi::OsStr::new(v)));
+    assert_eq!(parse_dred(None), DredMode::Off);
+    for v in ["0", " Off ", "FALSE", "no"] {
+        assert_eq!(mode(v), DredMode::Off);
+    }
+    assert_eq!(mode(" HW "), DredMode::Hardware);
+    for v in ["1", "on", "", "full"] {
+        assert_eq!(mode(v), DredMode::Full);
+    }
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
