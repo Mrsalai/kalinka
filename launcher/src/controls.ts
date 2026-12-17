@@ -200,6 +200,12 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'disableGameIme',
+    label: 'Disable IME in game',
+    description: 'Prevent Shift followed by WASD from opening the IME candidate list. Disables text composition only in the game window starting next launch.',
+    control: 'toggle',
+  },
+  {
     key: 'autoMinimize',
     label: 'Minimize Launcher While Playing',
     description: 'Restores the launcher when you quit the game.',
@@ -533,7 +539,7 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix']
+export const gameTabLaunchFields: string[] = ['gameLanguage', 'disableGameIme', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */

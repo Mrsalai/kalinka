@@ -85,6 +85,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_PERF_OVERLAY",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
+    "LARP_DISABLE_GAME_IME",
     "LARP_ULTRAWIDE",
     "LARP_MODS_DIR",
     "LARP_NO_TEARING",
@@ -427,6 +428,11 @@ pub(super) fn build(
     }
     if !launch.game_language.is_empty() && launch.game_language != "auto" {
         child.env("LARP_GAME_LANGUAGE", &launch.game_language);
+    }
+    if kind == Kind::Play && launch.disable_game_ime {
+        child.env("LARP_DISABLE_GAME_IME", "1");
+    } else {
+        child.env_remove("LARP_DISABLE_GAME_IME");
     }
     if !launch.allow_tearing {
         child.env("LARP_NO_TEARING", "1");

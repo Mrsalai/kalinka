@@ -25,6 +25,7 @@ use crate::heapfeed::heap_scatter_enabled as heap_scatter_on;
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod game_ime;
 mod sweepfree;
 pub(crate) mod sendprep;
 
@@ -18226,6 +18227,12 @@ impl Host {
                 Ordering::Release,
             );
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            // IMM associations are owned by the window thread, not the renderer.
+            if game_ime::enabled()
+                && let Err(e) = PostMessageW(Some(hwnd), WM_APP_GAME_IME, WPARAM(0), LPARAM(0))
+            {
+                tracing::warn!(error = %e, "game IME: initial message failed");
+            }
             // Apply startup window mode asynchronously via PostMessageW to the
             // window thread so we never deadlock the Win32 message loop from
             // the render thread. Defaults to borderless fullscreen unless
@@ -19477,6 +19484,14 @@ pub fn on_window_input(f: WindowInput) {
 /// For the procedure of a window (the title's, through `larp-hle`, or
 /// ours), after [`alt_enter`]: what the input side made of `message`.
 pub fn window_input(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    if matches!(
+        message,
+        WM_APP_GAME_IME | WM_SETFOCUS | WM_INPUTLANGCHANGE | WM_IME_STARTCOMPOSITION
+    ) && game_ime::enabled()
+        && let Some(result) = game_ime::on_message(hwnd, message, SHOWN_IN.load(Ordering::Acquire))
+    {
+        return Some(result);
+    }
     WINDOW_INPUT.get().and_then(|f| f(hwnd, message, wparam, lparam))
 }
 
@@ -19525,6 +19540,7 @@ extern "system" fn window_proc(
 /// Private window message posted to the shown window to switch display mode
 /// safely on its own Win32 message-loop thread.
 const WM_APP_BORDERLESS: u32 = WM_APP + 0x4C;
+const WM_APP_GAME_IME: u32 = WM_APP + 0x4D;
 
 /// Display mode requested by settings (`ask_display_mode`): 0 none yet,
 /// 1 windowed, 2 borderless fullscreen.

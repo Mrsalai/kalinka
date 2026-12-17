@@ -744,6 +744,8 @@ export default {
   "Game Assertion (0x80000003): Missing or corrupted appdata0.rpf. Ensure game_scarlett_master.exe is in the same folder as your .rpf files.": "Внутренняя ошибка игры (0x80000003). Файл appdata0.rpf отсутствует или повреждён. Убедитесь, что game_scarlett_master.exe находится в папке с файлами .rpf.",
   "Game Folder": "Папка игры",
   "Game Language": "Язык игры",
+  "Disable IME in game": "Отключить IME в игре",
+  "Prevent Shift followed by WASD from opening the IME candidate list. Disables text composition only in the game window starting next launch.": "Список подсказок IME не появится при нажатии Shift, а затем WASD. Со следующего запуска ввод текста через IME будет отключён только в окне игры.",
   "Game and folders": "Игра и папки",
   "Game controls": "Управление в игре",
   "Game files": "Файлы игры",

@@ -702,6 +702,8 @@ export default {
   "Game": "Gra",
   "Game Folder": "Folder gry",
   "Game Language": "Język gry",
+  "Disable IME in game": "Wyłącz edytor IME w grze",
+  "Prevent Shift followed by WASD from opening the IME candidate list. Disables text composition only in the game window starting next launch.": "Zapobiega wyświetlaniu podpowiedzi IME po naciśnięciu Shift, a następnie WASD. Od następnego uruchomienia składanie tekstu będzie wyłączone tylko w oknie gry.",
   "Game and folders": "Gra i foldery",
   "Game controls": "Sterowanie w grze",
   "Game files": "Pliki gry",

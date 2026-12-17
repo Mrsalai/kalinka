@@ -99,6 +99,7 @@ pub struct LaunchOptions {
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
     pub game_language: String,
+    pub disable_game_ime: bool,
     pub ultrawide: bool,
     pub disable_native_mods: bool,
     pub allow_tearing: bool,
@@ -176,6 +177,7 @@ impl Default for LaunchOptions {
             hide_pipeline_banner: false,
             auto_minimize: true,
             game_language: "auto".into(),
+            disable_game_ime: false,
             ultrawide: false,
             disable_native_mods: false,
             allow_tearing: true,
@@ -650,6 +652,21 @@ mod tests {
             assert_eq!(saved["launch"]["dsInput"], value);
             assert!(saved["launch"].get("dsPreferNative").is_none());
             assert_eq!(serde_json::from_value::<Config>(saved).unwrap(), config);
+        }
+    }
+
+    #[test]
+    fn game_ime_is_opt_in_and_survives_a_config_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config: Config =
+            serde_json::from_str(r#"{"launch":{"gameLanguage":"zh-CN"}}"#).unwrap();
+        assert!(!config.launch.disable_game_ime);
+        for enabled in [true, false] {
+            config.launch.disable_game_ime = enabled;
+            config.save(dir.path()).unwrap();
+            let loaded = Config::read_saved(dir.path()).unwrap().unwrap();
+            assert_eq!(loaded.launch.disable_game_ime, enabled);
+            assert_eq!(loaded.launch.game_language, "zh-CN");
         }
     }
 

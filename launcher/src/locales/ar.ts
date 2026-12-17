@@ -679,6 +679,8 @@ export default {
   "Game": "اللعبة",
   "Game Folder": "مجلد اللعبة",
   "Game Language": "لغة اللعبة",
+  "Disable IME in game": "تعطيل محرر أسلوب الإدخال (IME) داخل اللعبة",
+  "Prevent Shift followed by WASD from opening the IME candidate list. Disables text composition only in the game window starting next launch.": "يمنع ظهور قائمة اقتراحات الإدخال عند الضغط على Shift ثم WASD. يُعطّل تركيب النص في نافذة اللعبة فقط بدءًا من التشغيل التالي.",
   "Game and folders": "اللعبة والمجلدات",
   "Game controls": "عناصر التحكم في اللعبة",
   "Game files": "ملفات اللعبة",

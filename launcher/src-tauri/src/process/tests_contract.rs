@@ -149,6 +149,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         perf_overlay: true,
         hide_pipeline_banner: true,
         game_language: "pt-BR".into(),
+        disable_game_ime: true,
         ultrawide: true,
         disable_native_mods: true,
         allow_tearing: false,
@@ -218,6 +219,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
 
     expected.extend([
         ("LARP_ASYNC_COMPUTE", "0"),
+        ("LARP_DISABLE_GAME_IME", "1"),
         ("LARP_DLSS_PRESET", "K"),
         ("LARP_DSTORAGE_CACHE_GB", "0"),
         ("LARP_DS_HAPTICS", "0"),
@@ -460,7 +462,7 @@ const MANAGED: &str = "
     LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
     DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
-    HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
+    HIDE_PIPELINE_BANNER GAME_LANGUAGE DISABLE_GAME_IME ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
     WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
     KEPT_MIPS_MB DSTORAGE_CACHE_GB RESOLUTION DISPLAY_MODE HDR HDR_PAPER_WHITE FRAME_RATE UPSCALER
     UPSCALER_SCALE SHARPENING SHARPENER RR FRAME_GENERATION FRAME_GENERATOR REFLEX

@@ -729,6 +729,8 @@ export default {
   "Game": "게임",
   "Game Folder": "게임 폴더",
   "Game Language": "게임 언어",
+  "Disable IME in game": "게임 내 입력기(IME) 비활성화",
+  "Prevent Shift followed by WASD from opening the IME candidate list. Disables text composition only in the game window starting next launch.": "Shift를 누른 뒤 WASD를 눌러도 입력기 후보 창이 뜨지 않습니다. 다음 실행부터 게임 창에서만 입력기의 문자 조합 기능이 꺼집니다.",
   "Game and folders": "게임 및 폴더",
   "Game controls": "게임 조작",
   "Game files": "게임 파일",

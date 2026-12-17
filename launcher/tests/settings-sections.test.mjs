@@ -54,6 +54,14 @@ test('each editable launcher, title, path and binding setting has exactly one se
   ].sort())
 })
 
+test('the game IME toggle is searchable next to Game Language', () => {
+  const game = settingsSections(definitions).find(s => s.id === 'game')
+  const field = launchFields.find(f => f.key === 'disableGameIme')
+  assert.equal(field.control, 'toggle')
+  assert.equal(game.keys[game.keys.indexOf('gameLanguage') + 1], field.key)
+  assert.ok(matchesTerms(searchAliases(field.key), searchTerms('IME WASD')))
+})
+
 test('Game pairs the experimental rain toggle with its live F10 override', () => {
   const game = settingsSections(definitions).find(s => s.id === 'game')
   const toggle = launchFields.find(f => f.key === 'rainFix')

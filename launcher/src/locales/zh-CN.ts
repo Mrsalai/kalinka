@@ -724,6 +724,8 @@ export default {
   "Game": "游戏",
   "Game Folder": "游戏文件夹",
   "Game Language": "游戏语言",
+  "Disable IME in game": "固定游戏输入法",
+  "Prevent Shift followed by WASD from opening the IME candidate list. Disables text composition only in the game window starting next launch.": "避免按 Shift 后使用 WASD 时弹出输入法候选框。下次启动游戏起，仅在游戏窗口内禁用输入法组字，不影响其他应用。",
   "Game and folders": "游戏与文件夹",
   "Game controls": "游戏操作",
   "Game files": "游戏文件",

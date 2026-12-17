@@ -679,6 +679,8 @@ export default {
   "Game": "Oyun",
   "Game Folder": "Oyun klasörü",
   "Game Language": "Oyun dili",
+  "Disable IME in game": "Oyunda IME’yi devre dışı bırak",
+  "Prevent Shift followed by WASD from opening the IME candidate list. Disables text composition only in the game window starting next launch.": "Shift tuşundan sonra WASD tuşlarına bastığınızda IME öneri listesinin açılmasını önler. Bir sonraki başlatmadan itibaren yalnızca oyun penceresinde metin oluşturmayı devre dışı bırakır.",
   "Game and folders": "Oyun ve klasörler",
   "Game controls": "Oyun kontrolleri",
   "Game files": "Oyun dosyaları",

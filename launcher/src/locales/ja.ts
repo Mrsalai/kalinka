@@ -620,6 +620,8 @@ export default {
   "Game": "ゲーム",
   "Game Folder": "ゲームフォルダー",
   "Game Language": "ゲームの言語",
+  "Disable IME in game": "ゲーム内で IME を無効にする",
+  "Prevent Shift followed by WASD from opening the IME candidate list. Disables text composition only in the game window starting next launch.": "Shift の後に WASD を押しても変換候補が表示されなくなります。次回起動時から、ゲームウィンドウ内でのみ IME の変換入力を無効にします。",
   "Game files": "ゲームファイル",
   "Game folder": "ゲームフォルダー",
   "Game running": "ゲーム実行中",

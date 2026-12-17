@@ -764,6 +764,8 @@ export default {
   "Game Assertion / Breakpoint (0x80000003): Check data\\7952987A\\crashes.log for the +0x offset, or verify your game files.": "Assertion / point d’arrêt du jeu (0x80000003) : consultez data\\7952987A\\crashes.log pour connaître le décalage +0x, ou vérifiez les fichiers du jeu.",
   "Game Folder": "Dossier du jeu",
   "Game Language": "Langue du jeu",
+  "Disable IME in game": "Désactiver l’IME en jeu",
+  "Prevent Shift followed by WASD from opening the IME candidate list. Disables text composition only in the game window starting next launch.": "Empêche l’affichage des suggestions de l’IME en appuyant sur Maj puis sur WASD. Dès le prochain lancement, la composition de texte sera désactivée uniquement dans la fenêtre du jeu.",
   "Game and folders": "Jeu et dossiers",
   "Game controls": "Commandes du jeu",
   "Game files": "Fichiers du jeu",
