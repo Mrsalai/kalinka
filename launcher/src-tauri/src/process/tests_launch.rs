@@ -676,11 +676,18 @@ fn optional_overrides_preserve_auto_and_route_playstation_independently_of_effec
     };
     let child = prepare_command(&config, &root, Kind::Play).unwrap();
     assert_eq!(launch_env(&child, "LARP_D3D12_DRED"), None);
+    assert_eq!(launch_env(&child, "LARP_DS_GENTLE_RUMBLE"), None);
+    assert!(is_managed_larp_env("LARP_DS_GENTLE_RUMBLE"));
     assert_eq!(config.launch.ds_input, PlayStationInput::Auto);
     for key in ["LARP_DUALSENSE", "LARP_DS_SDL", "LARP_SDL_PATH"] {
         // No explicit assignment or removal, even when inherited.
         assert!(!child.get_envs().any(|(k, _)| k.eq_ignore_ascii_case(key)));
     }
+    // The curve belongs to the native motor path, independent of USB haptics.
+    config.launch.ds_gentle_rumble = true;
+    config.launch.ds_haptics = false;
+    let child = prepare_command(&config, &root, Kind::Play).unwrap();
+    assert_eq!(launch_env(&child, "LARP_DS_GENTLE_RUMBLE"), Some("1".into()));
     config.launch.gpu_crash_diagnostics = true;
     for (mode, hid, sdl) in [
         (PlayStationInput::Native, "native", "0"),
@@ -696,6 +703,10 @@ fn optional_overrides_preserve_auto_and_route_playstation_independently_of_effec
             assert_eq!(launch_env(&child, "LARP_D3D12_DRED"), Some("1".into()));
             assert_eq!(launch_env(&child, "LARP_DUALSENSE"), Some(hid.into()));
             assert_eq!(launch_env(&child, "LARP_DS_SDL"), Some(sdl.into()));
+            assert_eq!(
+                launch_env(&child, "LARP_DS_GENTLE_RUMBLE"),
+                (enabled && mode == PlayStationInput::Native).then(|| "1".into())
+            );
             assert_eq!(
                 launch_env(&child, "LARP_DS_TRIGGER_STRENGTH"),
                 Some("weak".into())

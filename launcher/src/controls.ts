@@ -154,6 +154,12 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'dsGentleRumble',
+    label: 'Gentle Rumble',
+    description: 'Reduces very light vibrations such as map selections. Stronger effects and USB haptics are unchanged.',
+    control: 'toggle',
+  },
+  {
     key: 'dsHaptics',
     label: 'DualSense Haptics (USB)',
     description: 'Connect by USB for detailed vibration effects.',
@@ -491,7 +497,7 @@ export const graphicsTabFields: string[] = [
 export const hdrSliderFields: string[] = ['hdr_peak_brightness', 'hdr_black_level', 'hdr_brightness', 'hdr_paper_white']
 
 /** Controller settings. */
-export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
+export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsGentleRumble', 'dsLightbar', 'dsHaptics']
 
 /** Response of each controller stick (applied live). */
 export const stickFields: string[] = [

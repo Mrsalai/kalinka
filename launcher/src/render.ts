@@ -225,8 +225,11 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)) {
     return { disabled: true, offHint: t('Pinned in Settings → Game & Launcher') }
   }
-  if (state.config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
+  if (state.config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsGentleRumble', 'dsLightbar'].includes(key)) {
     return { disabled: true }
+  }
+  if (key === 'dsGentleRumble' && !state.config.launch.dsTriggers) {
+    return { disabled: true, offHint: t('Enable DualSense Adaptive Triggers to use the PS5 rumble curve.') }
   }
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')

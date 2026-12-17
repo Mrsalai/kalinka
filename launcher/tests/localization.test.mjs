@@ -233,14 +233,14 @@ test('rendering thread choices save numeric overrides and return to Auto', async
 test('PlayStation input uses one localized select and preserves effects while SDL is selected', async () => {
   const [input, ...effects] = dualsenseFields
   assert.equal(input, 'dsInput')
-  assert.deepEqual(effects, ['dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics'])
+  assert.deepEqual(effects, ['dsTriggers', 'dsTriggerStrength', 'dsGentleRumble', 'dsLightbar', 'dsHaptics'])
   const field = key => launchFields.find(f => f.key === key)
   assert.equal(field(input).control, 'select')
   assert.deepEqual(field(input).choices.map(([id]) => id), ['auto', 'native', 'sdl'])
   const names = ['renderLaunchFieldRow', 'getFieldDimState', 'launchChoiceLabel', 'isLaunchModified',
     'handleLaunchInput', 'setLaunchOptionValue']
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
-  const prefs = { dsTriggers: true, dsTriggerStrength: 'weak', dsLightbar: 'amber', dsHaptics: false }
+  const prefs = { dsTriggers: true, dsTriggerStrength: 'weak', dsGentleRumble: true, dsLightbar: 'amber', dsHaptics: false }
   const config = { launch: { dsInput: 'auto', ...prefs } }
   const sdl = { id: 'sdl', missing: [], mismatched: [] }
   let notice
@@ -269,7 +269,14 @@ test('PlayStation input uses one localized select and preserves effects while SD
         assert.equal(/<(?:select|input)\b[^>]* disabled>/.test(row), value === 'sdl' && key !== 'dsHaptics', code + ' ' + key)
         assert.equal(/<button\b[^>]* disabled>/.test(row), value === 'sdl' && key !== 'dsHaptics', code + ' ' + key)
       }
-      if (value !== 'sdl') continue
+      if (value !== 'sdl') {
+        config.launch.dsTriggers = false
+        assert.match(render('dsGentleRumble'), /<input\b[^>]* disabled>/, code)
+        assert.ok(render('dsGentleRumble').includes(esc(t('Enable DualSense Adaptive Triggers to use the PS5 rumble curve.'))))
+        assert.equal(config.launch.dsGentleRumble, true)
+        config.launch.dsTriggers = true
+        continue
+      }
       assert.ok(html.includes('SDL3.dll') && html.includes('USB'), code)
       for (const checked of [true, false]) {
         const target = Object.assign(new state.HTMLInputElement(), { type: 'checkbox', checked, reportValidity: () => true })

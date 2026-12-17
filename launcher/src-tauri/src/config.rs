@@ -114,6 +114,7 @@ pub struct LaunchOptions {
     pub ds_trigger_strength: String,
     pub ds_lightbar: String,
     pub ds_haptics: bool,
+    pub ds_gentle_rumble: bool,
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
@@ -189,6 +190,7 @@ impl Default for LaunchOptions {
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
+            ds_gentle_rumble: false,
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
@@ -792,11 +794,20 @@ mod tests {
     }
 
     #[test]
+    fn existing_profiles_keep_the_original_rumble_curve() {
+        let config: Config = serde_json::from_str(r#"{"launch":{"dsHaptics":false}}"#).unwrap();
+        assert!(!config.launch.ds_haptics);
+        assert!(!config.launch.ds_gentle_rumble);
+    }
+
+    #[test]
     fn config_round_trips_paths_launch_and_palette() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::initial(dir.path());
         config.active_profile = "Profile 1".into();
         config.launch.resolution = "2560x1440".into();
+        assert!(!config.launch.ds_gentle_rumble);
+        config.launch.ds_gentle_rumble = true;
         config.launch.card_budget = Some(6144);
         config.theme.preset = "paper".into();
         config
