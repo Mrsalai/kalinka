@@ -7848,6 +7848,8 @@ struct RefreshSpan {
 
 #[derive(Default)]
 struct SubmitCopies {
+    // Scratch only. Never keep a flight alive beyond prepare_copies.
+    owner_storage: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
     items: Vec<CardStep>,
     has_run: bool,
     // (list, from, to) for each shadow. Keep disjoint shader writes separate.
@@ -7927,7 +7929,7 @@ fn prepare_copies(runs: &[&HostList], late: bool, copies: &mut SubmitCopies) {
     use std::sync::Arc;
     PLANNED.with(|p| p.borrow_mut().reuse());
     let planning = late && (copy_late() || refresh_late() || fill_late());
-    let mut owners = FastMap::default();
+    let mut owners = std::mem::take(&mut copies.owner_storage);
     if late {
         let line = line();
         copies.snapshot(&line);
@@ -7948,6 +7950,10 @@ fn prepare_copies(runs: &[&HostList], late: bool, copies: &mut SubmitCopies) {
     if planning && !copies.has_run && !copies.items.is_empty() {
         plan_card_order(runs, copies, &owners);
     }
+    // Drop every Arc outside the line lock, at the same point that the
+    // local map used to drop. Reuse applies the usual KEEP_BYTES limit.
+    owners.reuse();
+    copies.owner_storage = owners;
 }
 
 /// Repeated lists share one step address and one upload destination. If
@@ -20925,6 +20931,30 @@ mod lazy_touch_and_submit_tests {
         assert!(!has_plans);
         assert_eq!(waits[&1], [(12, 20)]);
         assert!(!waits.contains_key(&3));
+    }
+
+    #[test]
+    fn copy_planner_recycles_only_bounded_owner_storage() {
+        let mut copies = SubmitCopies::default();
+        copies.owner_storage.reserve(8);
+        let capacity = copies.owner_storage.capacity();
+        prepare_copies(&[], false, &mut copies);
+        assert!(copies.owner_storage.is_empty());
+        assert_eq!(copies.owner_storage.capacity(), capacity);
+
+        // A late submission snapshots the line even without new lists.
+        // The previous submission's ranges must not survive that snapshot.
+        copies.written.push((17, 29));
+        copies.by_copy.push((3, 17, 29));
+        prepare_copies(&[], true, &mut copies);
+        assert!(copies.written.is_empty());
+        assert!(copies.by_copy.is_empty());
+        assert!(copies.owner_storage.is_empty());
+        assert_eq!(copies.owner_storage.capacity(), capacity);
+
+        copies.owner_storage.reserve(KEEP_BYTES / std::mem::size_of::<usize>() + 1);
+        prepare_copies(&[], false, &mut copies);
+        assert_eq!(copies.owner_storage.capacity(), 0);
     }
 
     #[test]
