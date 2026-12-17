@@ -110,6 +110,34 @@ impl Opt {
         }
     }
 
+    /// Display text for the F10 menu (localised, unlike [`Self::text`]).
+    fn display_text(&self, pick: Pick) -> String {
+        match pick {
+            Some(i) if self.def.target == Target::FirstPersonFov => format!(
+                "{} {}",
+                self.def.choices[i].text,
+                larp_core::i18n::text("vmenu.fov.deg")
+            ),
+            Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
+                larp_core::i18n::text("vmenu.choice.upscaler_off").to_owned()
+            }
+            Some(i) => display_choice(self.def.target, self.def.choices[i].text),
+            None if self.def.target == Target::FirstPersonFov => display_choice(Target::FirstPersonFov, "Game default"),
+            None if let Some(ours) = self.def.target.layer_default() => {
+                let default_word = larp_core::i18n::text("menu.value.default");
+                let ours_label = display_choice(self.def.target, ours);
+                format!("{default_word} ({ours_label})")
+            }
+            None => {
+                let title_word = larp_core::i18n::text("menu.value.title");
+                match self.title {
+                    Some(v) => format!("{title_word} ({})", display_choice(self.def.target, &self.number(v))),
+                    None => title_word.to_owned(),
+                }
+            }
+        }
+    }
+
     /// A number as its choice's text if one has it.
     fn number(&self, v: f64) -> String {
         if let Some(c) = self.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
@@ -122,6 +150,76 @@ impl Opt {
         let t = format!("{v:.3}");
         t.trim_end_matches('0').trim_end_matches('.').to_owned()
     }
+}
+
+/// The catalogue's word for a common choice value (on, off, presets),
+/// else the value as it stands.
+pub(super) fn choice_word(text: &str) -> String {
+    let key = match text.to_ascii_lowercase().as_str() {
+        "off" => Some("menu.choice.off"),
+        "on" => Some("menu.choice.on"),
+        "low" => Some("menu.choice.low"),
+        "medium" => Some("menu.choice.medium"),
+        "high" => Some("menu.choice.high"),
+        "ultra" => Some("menu.choice.ultra"),
+        "custom" => Some("menu.choice.custom"),
+        "special" => Some("menu.choice.special"),
+        "native" => Some("menu.choice.native"),
+        "ultra quality" => Some("menu.choice.ultra_quality"),
+        "quality" => Some("menu.choice.quality"),
+        "balanced" => Some("menu.choice.balanced"),
+        "performance" => Some("menu.choice.performance"),
+        "ultra performance" => Some("menu.choice.ultra_performance"),
+        "boost" => Some("menu.choice.boost"),
+        "full" => Some("menu.choice.full"),
+        "auto" => Some("menu.choice.auto"),
+        "centered" => Some("menu.choice.centered"),
+        "screen edges" => Some("menu.choice.screen_edges"),
+        "1 level down" => Some("menu.choice.1_level_down"),
+        "2 levels down" => Some("menu.choice.2_levels_down"),
+        "borderless" => Some("vmenu.choice.borderless"),
+        "windowed" => Some("vmenu.choice.windowed"),
+        "rcas" => Some("vmenu.choice.rcas"),
+        "cas" => Some("vmenu.choice.cas"),
+        "linear" => Some("vmenu.choice.linear"),
+        "quadratic" => Some("vmenu.choice.quadratic"),
+        "always" => Some("vmenu.choice.always"),
+        "launcher" => Some("vmenu.choice.launcher"),
+        "auto (1.5s)" => Some("vmenu.choice.auto_1500ms"),
+        "keys" => Some("vmenu.choice.keys"),
+        "xbox" => Some("vmenu.choice.xbox"),
+        "playstation" => Some("vmenu.choice.playstation"),
+        "tap" => Some("vmenu.choice.tap"),
+        "hold" => Some("vmenu.choice.hold"),
+        "holda" => Some("vmenu.choice.holda"),
+        "click" => Some("vmenu.choice.click"),
+        "dlss" => Some("vmenu.choice.dlss"),
+        "fsr" => Some("vmenu.choice.fsr"),
+        "xess" => Some("vmenu.choice.xess"),
+        "game" => Some("vmenu.choice.game"),
+        "game default" => Some("vmenu.choice.game_default"),
+        "press enter" => Some("vmenu.choice.press_enter"),
+        _ => None,
+    };
+    key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
+}
+
+/// Text of a choice value for the menu: the catalogue's word for the common
+/// values, a language's own name for `language`, else the value as it stands.
+fn display_choice(target: Target, text: &str) -> String {
+    if target == Target::Language {
+        if text.eq_ignore_ascii_case("auto") || text.eq_ignore_ascii_case("system") {
+            return larp_core::i18n::text("menu.choice.auto").to_owned();
+        }
+        return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
+    }
+    if text == "DLSS where the card has it, else FSR" {
+        return larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned();
+    }
+    if target == Target::FirstPersonFov && text == "Game default" {
+        return larp_core::i18n::text("vmenu.choice.game_default").to_owned();
+    }
+    choice_word(text)
 }
 
 struct State {
@@ -292,6 +390,18 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             }
             _ => None,
         },
+        // A language tag or its number; `auto`/`system` asks for the
+        // system's own language.
+        Target::Language => {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
+                Some(-1.0)
+            } else {
+                larp_core::i18n::language_tag(trimmed)
+                    .and_then(|tag| s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(tag)))
+                    .map(|c| c.value)
+            }
+        }
         // `perf_alerts` is settings.ini only, like `frame_warp`: no
         // launch variable, nothing in the shader cache's key.
         Target::FirstPersonFov
@@ -376,6 +486,20 @@ fn ours(target: Target, value: Option<f64>) {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
         }
+        Target::Language => {
+            // Tests read the English strings and run in parallel in one
+            // process; the display language is switched in the app only.
+            #[cfg(not(test))]
+            {
+                let tag = match value {
+                    Some(v) if v >= 0.0 => larp_game::settings::LANGUAGE_TAGS.get(v as usize).copied(),
+                    _ => None,
+                };
+                larp_core::i18n::set_language(tag);
+            }
+            #[cfg(test)]
+            let _ = value;
+        }
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -421,6 +545,7 @@ fn ours_status(def: &Setting) -> String {
         }
         Target::FirstPerson
         | Target::FirstPersonFov
+        | Target::Language
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
@@ -844,7 +969,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RainFix
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
-            | Target::PerfAlerts => None,
+            | Target::PerfAlerts
+            | Target::Language => None,
         }
     }
 }
@@ -890,7 +1016,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RainFix
             | Target::StickSensitivity(_)
             | Target::StickCurve(_)
-            | Target::PerfAlerts => {}
+            | Target::PerfAlerts
+            | Target::Language => {}
         }
     }
 }

@@ -6,7 +6,10 @@
 //! * [`logging`]: one tracing setup for all binaries.
 
 pub mod config;
+pub mod i18n;
 pub mod logging;
+#[cfg(test)]
+mod placeholders;
 pub mod pad;
 pub mod policy;
 pub mod switch;
