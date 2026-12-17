@@ -118,8 +118,39 @@ fn shed_dxil_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| shed_dxil_enabled_from(std::env::var("LARP_SHED_DXIL").ok().as_deref()))
 }
+// Coordinate same-variant requests outside shader_cache.rs. That file is part
+// of the on-disk fingerprint. Each caller still performs its own cache lookup.
+mod flight {
+    use std::collections::HashSet;
+    use std::sync::{Condvar, LazyLock, Mutex};
+    type CacheKey = (blake3::Hash, bool, bool);
+
+    static ACTIVE: LazyLock<Mutex<HashSet<CacheKey>>> = LazyLock::new(Mutex::default);
+    static DONE: Condvar = Condvar::new();
+    pub(super) struct Flight(CacheKey);
+
+    pub(super) fn claim(container: &[u8], quad: bool, unpromoted: bool) -> Option<Flight> {
+        if !larp_formats::runtime::enabled() { return None; }
+        let key = (blake3::hash(container), quad, unpromoted);
+        let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ready = DONE
+            .wait_while(active, |set| set.contains(&key))
+            .unwrap_or_else(|e| e.into_inner());
+        ready.insert(key);
+        Some(Flight(key))
+    }
+
+    impl Drop for Flight {
+        fn drop(&mut self) {
+            ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+            DONE.notify_all();
+        }
+    }
+}
+
 /// Late pipelines can translate again if the entry disappeared after shedding.
 fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
+    let _flight = flight::claim(container, quad, false);
     let reloaded = if quad {
         crate::shader_cache::host_shader_quad_masked(container)
     } else {
@@ -800,6 +831,7 @@ fn translate(
     if let Some(cell) = builder_spilled {
         let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
     }
+    let _flight = flight::claim(container, quad_masked, unpromoted);
     let host = if quad_masked && unpromoted {
         crate::shader_cache::host_shader_quad_unpromoted(container)?
     } else if quad_masked {
@@ -809,6 +841,7 @@ fn translate(
     } else {
         crate::shader_cache::host_shader(container)?
     };
+    drop(_flight);
     Ok(native_half(host, programs))
 }
 

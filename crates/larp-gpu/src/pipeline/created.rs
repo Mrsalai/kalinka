@@ -553,15 +553,11 @@ fn index_shader_batch(
     let chunk_size = (batch.len() / (threads * 4)).clamp(16, 256);
     let mut hashes: Vec<Vec<blake3::Hash>> = vec![Vec::new(); batch.len().div_ceil(chunk_size)];
     let work = Mutex::new(batch.chunks(chunk_size).zip(&mut hashes));
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| loop {
-                let Some((chunk, output)) = work.lock().unwrap_or_else(|e| e.into_inner()).next() else {
-                    break;
-                };
-                output.extend(chunk.iter().map(|container| blake3::hash(container)));
-            });
-        }
+    larp_formats::runtime::drain(threads, || loop {
+        let Some((chunk, output)) = work.lock().unwrap_or_else(|e| e.into_inner()).next() else {
+            break;
+        };
+        output.extend(chunk.iter().map(|container| blake3::hash(container)));
     });
     for (container, hash) in batch.drain(..).zip(hashes.into_iter().flatten()) {
         insert(hash, container);

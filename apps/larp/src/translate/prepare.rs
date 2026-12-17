@@ -480,6 +480,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     // an excessive --jobs value by the number of containers in advance.
     let amd = emit::host_is_amd();
     let threads = worker_threads(jobs, logical, pipelines, amd, |n| n).min(logical.max(24));
+    let threads = larp_formats::runtime::background(threads);
     let slots = || larp_gpu::pipeline::compile_budget(threads);
     let queue = Queue::default();
     let stats = Mutex::new(Stats::default());

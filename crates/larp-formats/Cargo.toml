@@ -12,3 +12,9 @@ fast-bcpack.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+spm = ["dep:cc"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }

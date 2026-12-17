@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 larp-core.workspace = true
+larp-formats.workspace = true
 larp-pe.workspace = true
 larp-loader.workspace = true
 larp-hle.workspace = true
@@ -31,6 +32,7 @@ larp-ultrawide.workspace = true
 tracing.workspace = true
 
 [features]
+spm = ["larp-formats/spm"]
 replay = ["larp-gpu/replay"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.

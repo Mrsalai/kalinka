@@ -1454,12 +1454,16 @@ fn workers() -> &'static Workers {
                         let mut batches = workers.batches.lock().unwrap_or_else(|e| e.into_inner());
                         let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                         loop {
-                            if let Some(batch) = peek_batch(&mut batches) {
-                                break batch;
+                            if !batches.is_empty() {
+                                let permit = larp_formats::runtime::helpers(1);
+                                if permit.count() != 0 && let Some(batch) = peek_batch(&mut batches) {
+                                    break (batch, permit);
+                                }
                             }
                             batches = workers.more.wait(batches).unwrap_or_else(|e| e.into_inner());
                         }
                     };
+                    let (batch, _permit) = batch;
                     batch.run(None);
                 }
             });

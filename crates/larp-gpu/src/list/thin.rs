@@ -1964,6 +1964,21 @@ fn promote_pending(
     (first, wake)
 }
 
+// Reuse one submission's temporary storage per thread. Taking ownership
+// avoids holding a TLS borrow across reentrant driver calls.
+type Scratch = (Vec<Option<Arc<Recording>>>, Vec<Arc<Recording>>);
+thread_local! {
+    static SUBMISSION_SCRATCH: std::cell::Cell<Scratch> =
+        const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+}
+
+fn recycle_submission((slots, mut pending): Scratch) {
+    pending.clear();
+    if slots.capacity() <= CHUNK && pending.capacity() <= CHUNK {
+        let _ = SUBMISSION_SCRATCH.try_with(|cell| cell.set((slots, pending)));
+    }
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
@@ -1984,8 +1999,13 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
     let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let recycle = larp_formats::runtime::enabled();
+    let (mut slots, mut pending) = if recycle {
+        SUBMISSION_SCRATCH.try_with(std::cell::Cell::take).unwrap_or_default()
+    } else {
+        Scratch::default()
+    };
+    slots.reserve(lists.len());
     // Pre-mark every incomplete recording in this batch before closing any list
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
@@ -2107,7 +2127,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     // Resolve placeholders in submission order in the original output buffer.
     // Only a missing translated list removes a slot, so written never passes i.
     let mut written = 0;
-    for (i, slot) in slots.into_iter().enumerate() {
+    for (i, slot) in slots.drain(..).enumerate() {
         let list = match slot {
             None => out[i],
             Some(recording) => {
@@ -2122,6 +2142,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         written += 1;
     }
     out.truncate(written);
+    if recycle { recycle_submission((slots, pending)); }
     let total_us = thin_t0.elapsed().as_micros() as u64;
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     if threshold != 0 && total_us >= threshold {

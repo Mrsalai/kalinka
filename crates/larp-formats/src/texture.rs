@@ -943,7 +943,8 @@ impl Layout {
             1
         };
         let helpers = Helpers::take(&DETILE_HELPERS_BUSY, wanted.saturating_sub(1));
-        let workers = 1 + helpers.0;
+        let permits = crate::runtime::helpers(helpers.0);
+        let workers = 1 + permits.count();
         if workers <= 1 {
             for u in 0..units {
                 tile_row(src, dst, 0, (u / tile_rows) as u32, u % tile_rows);
@@ -953,6 +954,27 @@ impl Layout {
         let per_band = units.div_ceil(workers);
         let end = need;
         let tile_row = &tile_row;
+        #[cfg(spm_native)]
+        if crate::runtime::enabled() {
+            // Keep the original bounds and global helper budget, without per-band OS threads.
+            let mut rest = &mut dst[..end];
+            let mut at = 0;
+            let jobs = (0..units).step_by(per_band).map(|start| {
+                let stop = (start + per_band).min(units);
+                let limit = if stop < units { unit_at(stop) } else { end };
+                let (band, tail) = std::mem::take(&mut rest).split_at_mut(limit - at);
+                rest = tail;
+                let offset = at;
+                at = limit;
+                move || {
+                    for u in start..stop {
+                        tile_row(src, band, offset, (u / tile_rows) as u32, u % tile_rows);
+                    }
+                }
+            });
+            crate::spm::texture(jobs);
+            return Ok(());
+        }
         std::thread::scope(|scope| {
             let mut rest = &mut dst[..end];
             let mut at = 0usize;
