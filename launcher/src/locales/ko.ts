@@ -1408,6 +1408,8 @@ export default {
   "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).": "vodka.exe의 드라이버 셰이더 힙이 상향되어 있습니다 (0x887A0005 장치 재설정 감소).",
   "The files the game checks at start are there.": "게임 시작 시 확인하는 필수 파일이 모두 존재합니다.",
   "The game could not read packs.rpf. Verify your game files and try again.": "게임에서 packs.rpf 파일을 읽지 못했습니다. 게임 파일의 무결성을 확인한 후 다시 시도하세요.",
+  "A levels.rpf entry failed its checksum. Verify levels.rpf against a known-good copy of the same game version.": "levels.rpf 항목의 체크섬이 일치하지 않습니다. 동일한 게임 버전의 정상 복사본과 levels.rpf를 비교하세요.",
+  "An anim.rpf entry exceeded its expected size. Verify your game files and check that they match the same release.": "anim.rpf 항목이 예상 크기를 초과했습니다. 게임 파일을 검증하고 모두 같은 버전인지 확인하세요.",
   "The game read only zeros from a compressed archive entry twice. Verify your game files and check the storage drive.": "게임에서 아카이브의 압축된 항목을 두 번 읽었지만 두 번 모두 0만 반환되었습니다. 게임 파일의 무결성을 확인하고 저장 장치를 점검하세요.",
   "The picture's gamma, 2.4 at the title's default of 15 (gamma x 0.0533 + 1.6).": "화면 감마 밝기입니다 (게임 기본값 15 = 감마 2.4, 공식: 값 × 0.0533 + 1.6).",
   "The title's graphics preset number; no reader of it was found.": "게임 내부 그래픽 프리셋 번호입니다 (현재 읽는 코드는 미확인).",

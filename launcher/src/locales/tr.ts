@@ -1224,6 +1224,8 @@ export default {
   "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.": "Sürücünün shader bellek alanı varsayılan 512 MB değerinde. 8 GB kartlarda 0x887A0005 hatasıyla aygıt sıfırlanabilir.",
   "The files the game checks at start are there.": "Oyunun açılışta denetlediği dosyalar mevcut.",
   "The game could not read packs.rpf. Verify your game files and try again.": "Oyun packs.rpf dosyasını okuyamadı. Oyun dosyalarını doğrulayıp tekrar deneyin.",
+  "A levels.rpf entry failed its checksum. Verify levels.rpf against a known-good copy of the same game version.": "levels.rpf içindeki bir kaydın sağlama toplamı eşleşmedi. levels.rpf dosyasını aynı oyun sürümünün sağlam bir kopyasıyla karşılaştırın.",
+  "An anim.rpf entry exceeded its expected size. Verify your game files and check that they match the same release.": "anim.rpf içindeki bir kayıt beklenen boyutu aştı. Oyun dosyalarını doğrulayın ve aynı sürüme ait olduklarını kontrol edin.",
   "The game read only zeros from a compressed archive entry twice. Verify your game files and check the storage drive.": "Oyun, arşivdeki sıkıştırılmış bir kaydı iki kez okudu ve her iki seferde de yalnızca sıfırlar aldı. Oyun dosyalarını doğrulayın ve depolama sürücüsünü kontrol edin.",
   "This PC has more than one GPU. Windows may run the game on the integrated one (very slow, or 0xC0000409 crashes).": "Bu bilgisayarda birden fazla GPU var. Windows oyunu entegre GPU'da çalıştırabilir. Bu durumda oyun çok yavaş çalışabilir veya 0xC0000409 hatasıyla çökebilir.",
   "Throws equipped throwable while aiming and detonates explosives (G by default).": "Nişan alırken seçili nesneyi fırlatır ve patlayıcıları tetikler (varsayılan: G).",

@@ -1224,6 +1224,8 @@ export default {
   "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.": "Il driver riserva agli shader i 512 MB predefiniti. Sulle schede da 8 GB possono verificarsi reset della GPU con errore 0x887A0005.",
   "The files the game checks at start are there.": "Sono presenti tutti i file che il gioco controlla all’avvio.",
   "The game could not read packs.rpf. Verify your game files and try again.": "Il gioco non è riuscito a leggere packs.rpf. Verifica i file di gioco e riprova.",
+  "A levels.rpf entry failed its checksum. Verify levels.rpf against a known-good copy of the same game version.": "Il checksum di una voce di levels.rpf non corrisponde. Confronta levels.rpf con una copia integra della stessa versione del gioco.",
+  "An anim.rpf entry exceeded its expected size. Verify your game files and check that they match the same release.": "Una voce di anim.rpf supera le dimensioni previste. Verifica i file di gioco e controlla che siano della stessa versione.",
   "The game read only zeros from a compressed archive entry twice. Verify your game files and check the storage drive.": "Il gioco ha letto due volte una voce compressa di un archivio e ha ottenuto solo zeri entrambe le volte. Verifica i file di gioco e controlla l’unità di archiviazione.",
   "This PC has more than one GPU. Windows may run the game on the integrated one (very slow, or 0xC0000409 crashes).": "Questo PC ha più GPU. Windows potrebbe avviare il gioco con quella integrata, causando forti rallentamenti o crash con errore 0xC0000409.",
   "Throws equipped throwable while aiming and detonates explosives (G by default).": "Lancia l’oggetto equipaggiato mentre prendi la mira e fa detonare gli esplosivi (G di default).",

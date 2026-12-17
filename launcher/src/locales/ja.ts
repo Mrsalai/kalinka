@@ -1162,6 +1162,8 @@ export default {
   "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).": "vodka.exe 用にドライバーのシェーダーヒープを拡張済みです (0x887A0005 のデバイスリセットが減ります)。",
   "The files the game checks at start are there.": "ゲームが起動時に確認するファイルはそろっています。",
   "The game could not read packs.rpf. Verify your game files and try again.": "ゲームが packs.rpf を読み込めませんでした。ゲームファイルを検証して、もう一度お試しください。",
+  "A levels.rpf entry failed its checksum. Verify levels.rpf against a known-good copy of the same game version.": "levels.rpf 内の項目のチェックサムが一致しません。同じゲームバージョンの正常なコピーと levels.rpf を比較してください。",
+  "An anim.rpf entry exceeded its expected size. Verify your game files and check that they match the same release.": "anim.rpf 内のデータが想定サイズを超えました。ゲームファイルを検証し、すべて同じバージョンであることを確認してください。",
   "The game read only zeros from a compressed archive entry twice. Verify your game files and check the storage drive.": "ゲームが圧縮アーカイブのエントリーから 2 回続けてゼロだけを読み込みました。ゲームファイルを検証し、ストレージドライブを確認してください。",
   "The picture's gamma, 2.4 at the title's default of 15 (gamma x 0.0533 + 1.6).": "画像のガンマです。タイトルのデフォルト値 15 で 2.4 になります (gamma x 0.0533 + 1.6)。",
   "The title's graphics preset number; no reader of it was found.": "タイトルのグラフィックスプリセット番号です。読み取る処理は見つかっていません。",

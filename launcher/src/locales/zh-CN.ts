@@ -1395,6 +1395,8 @@ export default {
   "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).": "已提高 vodka.exe 的驱动着色器堆上限，可减少 0x887A0005 设备重置。",
   "The files the game checks at start are there.": "游戏启动时所需检查的文件均已找到。",
   "The game could not read packs.rpf. Verify your game files and try again.": "游戏无法读取 packs.rpf。请验证游戏文件的完整性后重试。",
+  "A levels.rpf entry failed its checksum. Verify levels.rpf against a known-good copy of the same game version.": "levels.rpf 中一项数据的校验和不匹配。请将 levels.rpf 与相同游戏版本的完好副本进行比较。",
+  "An anim.rpf entry exceeded its expected size. Verify your game files and check that they match the same release.": "anim.rpf 中的条目超出预期大小。请验证游戏文件并确保它们来自同一版本。",
   "The game read only zeros from a compressed archive entry twice. Verify your game files and check the storage drive.": "游戏两次读取归档文件中的同一压缩条目时，读到的数据均为零。请验证游戏文件的完整性并检查存储驱动器。",
   "The picture's gamma, 2.4 at the title's default of 15 (gamma x 0.0533 + 1.6).": "调整画面的伽马。游戏默认设置为 15，对应伽马 2.4（设置值 × 0.0533 + 1.6）。",
   "The title's graphics preset number; no reader of it was found.": "游戏的图形预设编号，尚未发现读取此值的代码。",

@@ -60,6 +60,7 @@ pub(super) struct ArchiveFailure {
     pub(super) offset: u64,
     pub(super) file: String,
     pub(super) zeros: bool,
+    single_hint: Option<&'static str>,
 }
 
 impl ArchiveFailure {
@@ -84,8 +85,21 @@ impl ArchiveFailure {
                     size.parse::<u32>().is_ok_and(|n| n != 0)
                         && s.split_once(' ').is_some_and(|(read, _)| read == size)
                 });
+        // #2878 and #2990 each have one terminal failure. A short read,
+        // zero destination or free-form request name cannot identify it.
+        let single_hint = match (file, cause) {
+            ("anim.rpf", "output exceeds destination") => Some("An anim.rpf entry exceeded its expected size. Verify your game files and check that they match the same release."),
+            ("levels.rpf", "incorrect data check") => Some("A levels.rpf entry failed its checksum. Verify levels.rpf against a known-good copy of the same game version."),
+            _ => None,
+        };
         if !packs && !zeros {
-            return None;
+            single_hint?;
+            let (size, rest) = fields.strip_prefix("source_size=")?.split_once(" read=")?;
+            let (read, tail) = rest.split_once(" destination_size=")?;
+            let (dest, _) = tail.split_once(' ')?;
+            if size != read || size.parse::<u32>().ok()? == 0 || dest.parse::<u32>().ok()? == 0 {
+                return None;
+            }
         }
         Some(Self {
             at: Instant::now(),
@@ -93,6 +107,7 @@ impl ArchiveFailure {
             offset: offset.parse().ok()?,
             file: file.to_owned(),
             zeros,
+            single_hint,
         })
     }
 }
@@ -143,6 +158,14 @@ impl Diagnostics {
             // first-chance stack (up to 40 frames plus registers and TLS).
             let pair = std::mem::take(&mut self.archive_failures);
             self.archive_fault = match pair {
+                [_, Some(b)]
+                    if b.single_hint.is_some()
+                        && b.at.elapsed() <= Duration::from_secs(2)
+                        && self.stderr_lines - b.line < 64
+                        && archive_breakpoint(trimmed) =>
+                {
+                    b.single_hint.map(|hint| (Instant::now(), hint))
+                }
                 [Some(a), Some(b)]
                     if a.at.elapsed() <= Duration::from_secs(2)
                         && self.stderr_lines - a.line < 64

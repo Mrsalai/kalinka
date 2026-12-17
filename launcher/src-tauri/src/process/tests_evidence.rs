@@ -36,6 +36,54 @@ const BREAK: &str =
 const BREAK_EXIT: Option<i32> = Some(0x8000_0003_u32 as i32);
 
 #[test]
+fn levels_checksum_requires_a_terminal_full_read_and_matching_breakpoint() {
+    let bad = PACKS_FAILURE
+        .replace("packs.rpf", "levels.rpf")
+        .replace("invalid stored block lengths", "incorrect data check")
+        .replace("4166680592", "15365693456")
+        .replace("426", "410991")
+        .replace("672", "589824");
+    let retry = RETRY.replace("packs.rpf", "levels.rpf").replace("4166680592", "15365693456")
+        .replace("426", "410991");
+    let hint = |lines: &[&str]| diagnostics(lines).archive_hint(Kind::Play, BREAK_EXIT);
+    assert!(hint(&[&bad, BREAK]).unwrap().contains("levels.rpf"));
+    assert_eq!(hint(&[&bad, &retry, BREAK]), None);
+    assert_eq!(hint(&[&retry, BREAK]), None);
+    assert_eq!(hint(&[&bad, &BREAK.replace("4da6315", "22106e0")]), None);
+    for other in [
+        bad.replace("read=410991", "read=410990"),
+        bad.replace("589824", "0"),
+        bad.replace("levels.rpf", "other.rpf"),
+        bad.replace("incorrect data check", "output exceeds destination"),
+        bad.replace("8007000d", "8007000e"),
+    ] {
+        assert_eq!(hint(&[&other, BREAK]), None);
+    }
+    assert_eq!(diagnostics(&[&bad, BREAK]).archive_hint(Kind::Play, Some(1)), None);
+}
+
+#[test]
+fn animation_overflow_needs_a_full_read_and_matching_breakpoint() {
+    let bad = PACKS_FAILURE
+        .replace("packs.rpf", "anim.rpf")
+        .replace("invalid stored block lengths", "output exceeds destination");
+    let retry = RETRY.replace("packs.rpf", "anim.rpf");
+    let hint = |lines: &[&str]| diagnostics(lines).archive_hint(Kind::Play, BREAK_EXIT);
+    assert!(hint(&[&bad, BREAK]).unwrap().contains("anim.rpf"));
+    assert_eq!(hint(&[&bad, &retry, BREAK]), None);
+    assert_eq!(hint(&[&bad, &BREAK.replace("4da6315", "4da6316")]), None);
+    for other in [
+        bad.replace("read=426", "read=425"),
+        bad.replace("destination_size=672", "destination_size=0"),
+        bad.replace("anim.rpf", "other.rpf"),
+        bad.replace("output exceeds destination", "invalid stored block lengths"),
+    ] {
+        assert_eq!(hint(&[&other, BREAK]), None);
+    }
+    assert_eq!(diagnostics(&[&bad, BREAK]).archive_hint(Kind::Shaders, BREAK_EXIT), None);
+}
+
+#[test]
 fn repeated_zero_reads_require_matching_terminal_archive_failures() {
     let zero = PACKS_FAILURE
         .replace(
