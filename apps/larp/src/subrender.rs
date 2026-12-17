@@ -1125,6 +1125,51 @@ mod tests {
             assert_eq!(gctx[0x1237C], 2);
         }
     }
+
+    #[test]
+    fn exec_hook_respects_disabled_boost_priority() {
+        // When LPT/splits/prof are off and boost_priority is None (`LARP_SUBRENDER_BOOST_PRIORITY=0`),
+        // SITE_EXEC must not be installed even if LARP_LIGHTING_BOOST / LARP_RT_PHASE_BOOST default true.
+        assert!(!exec_hook_needed(false, false, false, true, true, false, false));
+        // With boost priority enabled, either boost flag requires SITE_EXEC.
+        assert!(exec_hook_needed(false, false, false, true, false, true, false));
+        assert!(exec_hook_needed(false, false, false, false, true, true, false));
+        // LPT / splits / prof still require SITE_EXEC even when boost_priority is None.
+        assert!(exec_hook_needed(true, false, false, false, false, false, false));
+        assert!(exec_hook_needed(false, true, false, false, false, false, false));
+        assert!(exec_hook_needed(false, false, true, false, false, false, false));
+        assert!(exec_hook_needed(false, false, false, false, false, false, true));
+    }
+
+    #[test]
+    fn lpt_wave_requires_run_phases_detour() {
+        assert!(!lpt_wave_allowed(true, true, false));
+        assert!(!lpt_wave_allowed(true, false, true));
+        assert!(!lpt_wave_allowed(false, true, true));
+        assert!(lpt_wave_allowed(true, true, true));
+    }
+
+    #[test]
+    fn bounded_split_waits_unblock_on_timeout_when_producer_never_signals() {
+        let light_sync = (Mutex::new((7u64, false, false, false, false)), Condvar::new());
+        let start = std::time::Instant::now();
+        let timed_out = wait_light_on(&light_sync, 7, std::time::Duration::from_millis(20), |g| g.1);
+        assert!(timed_out);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+
+        // Signaled state returns immediately without timing out.
+        light_sync.0.lock().unwrap().1 = true;
+        assert!(!wait_light_on(&light_sync, 7, std::time::Duration::from_millis(20), |g| g.1));
+
+        let p11_sync = (Mutex::new((3u64, false)), Condvar::new());
+        let start = std::time::Instant::now();
+        let p11_timed_out = wait_p11_on(&p11_sync, 3, std::time::Duration::from_millis(20));
+        assert!(p11_timed_out);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+
+        p11_sync.0.lock().unwrap().1 = true;
+        assert!(!wait_p11_on(&p11_sync, 3, std::time::Duration::from_millis(20)));
+    }
 }
 
 unsafe extern "C" {
@@ -3018,6 +3063,40 @@ fn light_signal_part_b_done() {
     LIGHT_SYNC.1.notify_all();
 }
 
+/// Safety cap for split-phase condvar waits so a skipped or inline-executed
+/// producer phase can never hang a worker thread indefinitely until watchdog.
+const SPLIT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
+
+fn wait_light_on(
+    sync: &(Mutex<(u64, bool, bool, bool, bool)>, Condvar),
+    my_epoch: u64,
+    timeout: std::time::Duration,
+    ready: impl Fn(&(u64, bool, bool, bool, bool)) -> bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut g = sync.0.lock().unwrap_or_else(|e| e.into_inner());
+    while g.0 == my_epoch && !ready(&g) {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return true;
+        }
+        let (next, res) = sync.1.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+        g = next;
+        if res.timed_out() && g.0 == my_epoch && !ready(&g) {
+            return true;
+        }
+    }
+    false
+}
+
+fn wait_light_with_timeout(
+    my_epoch: u64,
+    timeout: std::time::Duration,
+    ready: impl Fn(&(u64, bool, bool, bool, bool)) -> bool,
+) -> bool {
+    wait_light_on(&LIGHT_SYNC, my_epoch, timeout, ready)
+}
+
 fn light_wait_past_46() {
     if PAST_46_FAST.load(Ordering::Acquire) {
         return;
@@ -3025,11 +3104,17 @@ fn light_wait_past_46() {
     let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
     let prof = lighting_prof_enabled();
     let start = light_prof_now_us();
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    while g.0 == my_epoch && !g.1 {
-        g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
+    let timed_out = wait_light_with_timeout(my_epoch, SPLIT_WAIT_TIMEOUT, |g| g.1);
+    if timed_out {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                epoch = my_epoch,
+                in_flight = LIGHT_IN_FLIGHT.load(Ordering::Acquire),
+                "lighting split: timed out waiting for past_46; releasing waiter to avoid deadlock"
+            );
+        }
     }
-    drop(g);
     let elapsed = light_prof_now_us().saturating_sub(start);
     TLS_B_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
     if prof {
@@ -3051,18 +3136,23 @@ fn light_wait_part_c() {
     if !ready_fast() {
         let start = light_prof_now_us();
         let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
-        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-        while g.0 == my_epoch
-            && !match mode {
-                ThreeWaySync::None => true,
-                ThreeWaySync::Past46 => g.1,
-                ThreeWaySync::Past47 => g.2,
-                ThreeWaySync::Full => g.3 && g.4,
+        let timed_out = wait_light_with_timeout(my_epoch, SPLIT_WAIT_TIMEOUT, |g| match mode {
+            ThreeWaySync::None => true,
+            ThreeWaySync::Past46 => g.1,
+            ThreeWaySync::Past47 => g.2,
+            ThreeWaySync::Full => g.3 && g.4,
+        });
+        if timed_out {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    epoch = my_epoch,
+                    ?mode,
+                    in_flight = LIGHT_IN_FLIGHT.load(Ordering::Acquire),
+                    "lighting split: timed out waiting for part_c sync; releasing waiter to avoid deadlock"
+                );
             }
-        {
-            g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
         }
-        drop(g);
         let elapsed = light_prof_now_us().saturating_sub(start);
         TLS_C_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
         if lighting_prof_enabled() {
@@ -3078,11 +3168,17 @@ fn light_wait_at_4e(role: u8) {
     if !PART_A_DONE_FAST.load(Ordering::Acquire) {
         let start = light_prof_now_us();
         let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
-        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-        while g.0 == my_epoch && !g.3 {
-            g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
+        let timed_out = wait_light_with_timeout(my_epoch, SPLIT_WAIT_TIMEOUT, |g| g.3);
+        if timed_out {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    epoch = my_epoch,
+                    in_flight = LIGHT_IN_FLIGHT.load(Ordering::Acquire),
+                    "lighting split: timed out waiting for part_a_done at 0x4e; releasing waiter to avoid deadlock"
+                );
+            }
         }
-        drop(g);
         let elapsed = light_prof_now_us().saturating_sub(start);
         TLS_B_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
         if lighting_prof_enabled() {
@@ -3287,14 +3383,45 @@ fn p11_signal_ready() {
     P11_SYNC.1.notify_all();
 }
 
+fn wait_p11_on(
+    sync: &(Mutex<(u64, bool)>, Condvar),
+    my_epoch: u64,
+    timeout: std::time::Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut g = sync.0.lock().unwrap_or_else(|e| e.into_inner());
+    while g.0 == my_epoch && !g.1 {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return true;
+        }
+        let (next, res) = sync.1.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+        g = next;
+        if res.timed_out() && g.0 == my_epoch && !g.1 {
+            return true;
+        }
+    }
+    false
+}
+
+fn wait_p11_with_timeout(my_epoch: u64, timeout: std::time::Duration) -> bool {
+    wait_p11_on(&P11_SYNC, my_epoch, timeout)
+}
+
 fn p11_wait_ready() {
     if P11_READY_FAST.load(Ordering::Acquire) {
         return;
     }
     let my_epoch = P11_EPOCH.load(Ordering::Acquire);
-    let mut g = P11_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    while g.0 == my_epoch && !g.1 {
-        g = P11_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
+    if wait_p11_with_timeout(my_epoch, SPLIT_WAIT_TIMEOUT) {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                epoch = my_epoch,
+                in_flight = P11_IN_FLIGHT.load(Ordering::Acquire),
+                "p11 split: timed out waiting for p11_ready; releasing waiter to avoid deadlock"
+            );
+        }
     }
 }
 
@@ -4002,7 +4129,7 @@ fn split_part_bits(kind: ExecKind) -> (u32, u32) {
 /// run at the boost priority (`THREAD_PRIORITY_ABOVE_NORMAL` by default), track
 /// split roles / profiling cleanly, release each split part's in-flight bit
 /// after its last signal, and feed the live dynamic EMA LPT table.
-extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> u64 {
+extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize, extra: usize) -> u64 {
     let base = LPT_BASE.load(Ordering::Relaxed);
     let mut kind = ExecKind::default();
     let mut ema_slot: Option<usize> = None;
@@ -4070,9 +4197,10 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         TLS_C_BLOCKED_US.with(|wait| wait.set(0));
     }
 
-    // SAFETY: `base + 0x43c4370` is `subrender_exec_task`.
-    let exec: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + 0x43C_4370) };
-    let res = exec(task, gctx, async_ctx);
+    // SAFETY: `base + 0x43c4370` is `subrender_exec_task`. Forward all four Win64
+    // integer register arguments (`rcx, rdx, r8, r9`) so `r9` is never clobbered.
+    let exec: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + 0x43C_4370) };
+    let res = exec(task, gctx, async_ctx, extra);
 
     let dt = if t0 != 0 { light_prof_now_us().saturating_sub(t0) } else { 0 };
     if track_ema
@@ -4157,6 +4285,26 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     res
 }
 
+fn exec_hook_needed(
+    want_lpt: bool,
+    want_light_split: bool,
+    want_p11_split: bool,
+    want_light_boost: bool,
+    want_rt_boost: bool,
+    has_boost_priority: bool,
+    prof: bool,
+) -> bool {
+    let want_boost = has_boost_priority && (want_light_boost || want_rt_boost);
+    want_lpt || want_light_split || want_p11_split || want_boost || prof
+}
+
+/// Wave-level wake deferral (`SITE_WAKE`/`SITE_LOCK`) requires `run_phases` to
+/// be detoured so `lpt_flush_pending_wakes()` always drains deferred worker
+/// `SetEvent` calls when a frame exits.
+fn lpt_wave_allowed(want_lpt: bool, exec_ok: bool, run_phases_hooked: bool) -> bool {
+    want_lpt && exec_ok && run_phases_hooked
+}
+
 /// Installs the Dynamic LPT scheduler, 4-way Lighting split, P11 split, and
 /// RT P78 / Lighting priority boost on retail `1.0.2.1`. Every feature group
 /// pre-verifies all its byte signatures before patching any site and fails
@@ -4172,7 +4320,16 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     let want_p11_split = p11_split_enabled();
     let want_light_boost = lighting_boost_enabled();
     let want_rt_boost = rt_phase_boost_enabled();
-    let want_exec = want_lpt || want_light_split || want_p11_split || want_light_boost || want_rt_boost || lighting_prof_enabled();
+    let has_boost_priority = boost_priority().is_some();
+    let want_exec = exec_hook_needed(
+        want_lpt,
+        want_light_split,
+        want_p11_split,
+        want_light_boost,
+        want_rt_boost,
+        has_boost_priority,
+        lighting_prof_enabled(),
+    );
     if !want_exec {
         tracing::info!("subrender LPT/splits: all features disabled by environment");
         return;
@@ -4217,7 +4374,8 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
         //    credits hoisted tasks take are released by the exec wrapper, so
         //    without it no wave hook goes in.
         let mut lpt_wave_ok = false;
-        if want_lpt && exec_ok {
+        let run_phases_hooked = RUN_PHASES.load(Ordering::Acquire) != 0;
+        if lpt_wave_allowed(want_lpt, exec_ok, run_phases_hooked) {
             match install_sites(
                 base,
                 &[
@@ -4229,7 +4387,11 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                 Err(e) => tracing::warn!("subrender LPT: wave hooks not placed, falling back to FIFO: {e}"),
             }
         } else if want_lpt {
-            tracing::warn!("subrender LPT: exec hook missing, wave hooks not placed (FIFO)");
+            tracing::warn!(
+                exec_ok,
+                run_phases_hooked,
+                "subrender LPT: wave hooks not placed (requires exec hook and run_phases detour; falling back to FIFO)"
+            );
         }
 
         if lpt_wave_ok {
