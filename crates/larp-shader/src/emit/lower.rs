@@ -14411,11 +14411,16 @@ impl<'a> Lower<'a> {
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
                         let ((lo_has, hi_has), (lo, hi)) = self.exchange_halves_2(c, has, mine);
                         let z = self.s.m.i32(0);
-                        let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
+                        let no_lo = self.s.m.cmp(c, pred::EQ, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
-                        // neither half has a lane in EXEC: the console reads lane 0
-                        let hi = self.s.m.select(c, in_hi, hi, lo);
-                        self.s.m.select(c, in_lo, lo, hi)
+                        // Neither half has a lane in EXEC: the console reads lane 0, the lower
+                        // half's. So the upper half's value only where it alone has one, as one
+                        // select: the nested form (`lo` if the lower has, else `hi` if the upper
+                        // has, else `lo`) came back as `hi` on an RTX 5070 Ti with a lane in the
+                        // lower half, and CS_Tiling_Generate_Opaque listed each tile at twice its
+                        // x (the reflections of the tiles lost stayed as they were).
+                        let only_hi = self.s.m.bin(c, Bin::And, no_lo, in_hi);
+                        self.s.m.select(c, only_hi, hi, lo)
                     }
                 } else {
                     mine
