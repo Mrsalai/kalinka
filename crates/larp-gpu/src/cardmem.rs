@@ -314,21 +314,24 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
 /// with refusals the elastic budget cannot absorb or below the card's
 /// [pressure floor](Figures::pressure_floor). Down one after a calm of
-/// [`LOWER_FRAMES`] frames (no refusals, the pool under nine tenths of its
+/// [`LOWER_US`] (no refusals, the pool under nine tenths of its
 /// budget, pressure above the card's floor), the calm
 /// asked for doubling each time a lowering is undone soon after
-/// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
+/// ([`BOUNCE_US`]), up to [`MOST_BOUNCES`] doublings. The calm is
+/// counted in time, not frames: at 20 fps a count of 450 frames kept far
+/// textures thin for 22 s, and with the doublings up to 3 minutes, after
+/// room had come back. A card with room
 /// stays at level 0: nothing changes there.
 /// (LarpCity PR #5691.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pressure {
     pub(crate) level: u32,
-    /// Frames in a row under pressure, and calm.
+    /// Frames in a row under pressure, and microseconds of calm.
     hot: u32,
     calm: u32,
     /// Lowerings undone soon after, which lengthen the calm asked for.
     bounces: u32,
-    /// Frames since the last lowering (saturating).
+    /// Microseconds since the last lowering (saturating).
     since_lower: u32,
 }
 
@@ -342,6 +345,8 @@ pub(crate) struct Sample {
     pub(crate) pool_milli: u64,
     /// The level the card alone asks for, or zero without a usable budget.
     pub(crate) card_floor: u32,
+    /// Microseconds since the last step, at most [`MOST_STEP_US`].
+    pub(crate) us: u32,
 }
 
 pub(crate) const MOST_PRESSURE: u32 = 4;
@@ -349,8 +354,15 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
-const LOWER_FRAMES: u32 = 450;
-const BOUNCE_FRAMES: u32 = 300;
+/// One frame at 60 fps, the rate the calm times were tuned at in frames.
+const FRAME_60_US: u32 = 16_667;
+/// 7.5 s: 450 frames at 60 fps.
+const LOWER_US: u32 = 7_500_000;
+/// 5 s: 300 frames at 60 fps.
+const BOUNCE_US: u32 = 5_000_000;
+/// A step counts for at most a tenth of a second, so a freeze (a load, a
+/// window dragged) does not count as calm the card never showed.
+pub(crate) const MOST_STEP_US: u32 = 100_000;
 const MOST_BOUNCES: u32 = 3;
 
 impl Default for Pressure {
@@ -365,7 +377,8 @@ impl Pressure {
 
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
-        self.since_lower = self.since_lower.saturating_add(1);
+        let us = s.us.min(MOST_STEP_US);
+        self.since_lower = self.since_lower.saturating_add(us);
         // Use the same floor for raising and recovery. A return to the
         // margin allows levels 4 and 3 to unwind while still holding 2.
         let floor = if s.refused > 0 { MOST_PRESSURE } else { s.card_floor };
@@ -374,7 +387,7 @@ impl Pressure {
             self.hot += 1;
             if self.hot >= RAISE_FRAMES {
                 self.hot = 0;
-                if self.since_lower <= BOUNCE_FRAMES {
+                if self.since_lower <= BOUNCE_US {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
                 }
                 self.level += 1;
@@ -387,8 +400,8 @@ impl Pressure {
             self.calm = 0;
             return None;
         }
-        self.calm += 1;
-        if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
+        self.calm = self.calm.saturating_add(us);
+        if self.level > 0 && self.calm >= LOWER_US << self.bounces {
             self.calm = 0;
             self.level -= 1;
             self.since_lower = 0;
@@ -406,8 +419,8 @@ static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
 /// The frame the pressure was last stepped in.
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The pressure, cumulative refusal counts and observations since the last summary.
-static PRESSURE: Mutex<(Pressure, Refusals, BudgetWindow)> =
-    Mutex::new((Pressure::NEW, Refusals { budget: 0, space: 0 }, BudgetWindow::EMPTY));
+static PRESSURE: Mutex<(Pressure, Refusals, BudgetWindow, Option<std::time::Instant>)> =
+    Mutex::new((Pressure::NEW, Refusals { budget: 0, space: 0 }, BudgetWindow::EMPTY, None));
 
 /// A brief spike or budget cut can be gone by the next summary (#1236, #1239).
 /// Adapted from hodenbaer's VODKA #1201 (1d8e69f1).
@@ -476,7 +489,11 @@ pub(crate) fn pressure_tick(frame: u64) {
     // the sample and elastic step so two ticks cannot consume the same event.
     let Ok(mut g) = PRESSURE.try_lock() else { return };
     let Some((budget_total, space_total, used, budget)) = crate::pager::pressure_sample() else { return };
-    let (p, seen, window) = &mut *g;
+    let (p, seen, window, last_step) = &mut *g;
+    let now = std::time::Instant::now();
+    let us = last_step.replace(now).map_or(FRAME_60_US, |t| {
+        u32::try_from(now.duration_since(t).as_micros()).unwrap_or(u32::MAX).min(MOST_STEP_US)
+    });
     let delta = seen.sample(budget_total, space_total);
     let refused = delta.budget.saturating_add(delta.space);
     // Without a usable budget, keep the pool size and count real refusals.
@@ -485,7 +502,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     let card_floor = card.as_ref().map_or(0, Figures::pressure_floor);
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let shortage = shortage(refused, delta.space, budget, next_budget);
-    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_floor }) {
+    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_floor, us }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -1086,8 +1103,10 @@ mod tests {
     }
 
     // LarpCity PR #5691: the streaming pressure.
-    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_floor: 0 };
-    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_floor: 0 };
+    /// The calm before a lowering, in frames at 60 fps.
+    const LOWER_AT_60: u32 = LOWER_US.div_ceil(FRAME_60_US);
+    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_floor: 0, us: FRAME_60_US };
+    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_floor: 0, us: FRAME_60_US };
     const OVER_TARGET: Sample = Sample { card_floor: CARD_OVER_MOST, ..CALM };
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
@@ -1169,6 +1188,22 @@ mod tests {
     }
 
     #[test]
+    fn the_calm_before_a_lowering_is_time_not_frames() {
+        assert_eq!(LOWER_AT_60, 450);
+        // At 20 fps the same 7.5 s is 150 frames, not 450 (22 s).
+        let at_20 = Sample { us: 50_000, ..CALM };
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
+        assert!(run(&mut p, at_20, 149).is_empty());
+        assert_eq!(run(&mut p, at_20, 1), [0]);
+        // A freeze counts for a tenth of a second, not its length.
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
+        assert!(run(&mut p, Sample { us: 10_000_000, ..CALM }, 74).is_empty());
+        assert_eq!(run(&mut p, Sample { us: 10_000_000, ..CALM }, 1), [0]);
+    }
+
+    #[test]
     fn refusals_raise_fast_and_calm_lowers_slowly() {
         let mut p = Pressure::default();
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
@@ -1176,7 +1211,7 @@ mod tests {
         assert!(run(&mut p, PRESSED, 1000).is_empty());
         // A full pool that takes what it asks for holds the level.
         assert!(run(&mut p, Sample { pool_milli: 990, ..CALM }, 10_000).is_empty());
-        assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
+        assert_eq!(run(&mut p, CALM, LOWER_AT_60 - 1), Vec::<u32>::new());
         assert_eq!(run(&mut p, CALM, 1), [3]);
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
@@ -1238,8 +1273,8 @@ mod tests {
             }
             assert!(run(&mut p, over, 10_000).is_empty());
             let margin = Sample { card_floor: Figures { used: f.budget, ..f }.pressure_floor(), ..CALM };
-            assert_eq!(run(&mut p, margin, LOWER_FRAMES * 3), [3, 2]);
-            assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 2), [1, 0]);
+            assert_eq!(run(&mut p, margin, LOWER_AT_60 * 3), [3, 2]);
+            assert_eq!(run(&mut p, CALM, LOWER_AT_60 * 2), [1, 0]);
         }
     }
 
@@ -1253,12 +1288,12 @@ mod tests {
             assert_eq!(p.step(OVER_TARGET), None);
         }
         assert_eq!(run(&mut p, over, RAISE_FRAMES * 2), [3, 4]);
-        assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES - 1).is_empty());
+        assert!(run(&mut p, OVER_TARGET, LOWER_AT_60 - 1).is_empty());
         assert_eq!(p.step(over), None);
-        assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES - 1).is_empty());
+        assert!(run(&mut p, OVER_TARGET, LOWER_AT_60 - 1).is_empty());
         assert_eq!(p.step(OVER_TARGET), Some(3));
         assert_eq!(run(&mut p, over, RAISE_FRAMES), [4]);
-        assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES * 2 - 1).is_empty());
+        assert!(run(&mut p, OVER_TARGET, LOWER_AT_60 * 2 - 1).is_empty());
         assert_eq!(p.step(OVER_TARGET), Some(3));
     }
 
@@ -1267,16 +1302,16 @@ mod tests {
         let mut p = Pressure::default();
         run(&mut p, PRESSED, RAISE_FRAMES * 2);
         assert_eq!(p.level, 2);
-        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [1]);
+        assert_eq!(run(&mut p, CALM, LOWER_AT_60), [1]);
         // Pressed again at once: a bounce.
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [2]);
         assert_eq!(p.bounces, 1);
-        assert!(run(&mut p, CALM, LOWER_FRAMES * 2 - 1).is_empty());
+        assert!(run(&mut p, CALM, LOWER_AT_60 * 2 - 1).is_empty());
         assert_eq!(run(&mut p, CALM, 1), [1]);
         // Bounces are bounded.
         for _ in 0..10 {
             run(&mut p, PRESSED, RAISE_FRAMES);
-            run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
+            run(&mut p, CALM, LOWER_AT_60 << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
     }
