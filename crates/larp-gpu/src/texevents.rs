@@ -3023,7 +3023,51 @@ pub(crate) fn due() -> Vec<u64> {
 /// Slots that show a texture whose memory the title released: the
 /// submission whose lists were the last sent when the drain heard of it,
 /// the frame then, the slot and the texture.
-static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
+static LINGER: Mutex<LingerQueue<Arc<Hosted>>> = Mutex::new(LingerQueue::new());
+
+struct LingerQueue<T> {
+    entries: Vec<(u64, u64, u64, T)>,
+    earliest_frame: u64,
+    earliest_submission: u64,
+}
+
+impl<T> LingerQueue<T> {
+    const fn new() -> Self {
+        Self { entries: Vec::new(), earliest_frame: u64::MAX, earliest_submission: u64::MAX }
+    }
+
+    fn push(&mut self, number: u64, since: u64, handle: u64, value: T) {
+        self.entries.push((number, since, handle, value));
+        self.earliest_frame = self.earliest_frame.min(since + LINGER_FRAMES);
+        self.earliest_submission = self.earliest_submission.min(number);
+    }
+
+    // The minima can belong to different entries. They can rule out a
+    // scan, never authorize a release. Holds may change within one frame.
+    fn ready(&self, finished: u64, frame: u64) -> bool {
+        finished >= self.earliest_submission && frame >= self.earliest_frame
+    }
+
+    fn drain_ready(&mut self, finished: u64, frame: u64, mut held: impl FnMut(&u64) -> bool) -> Vec<(u64, T)> {
+        let mut over = Vec::new();
+        self.earliest_submission = u64::MAX;
+        self.earliest_frame = u64::MAX;
+        let mut i = 0;
+        while i < self.entries.len() {
+            let (number, since, handle, _) = &self.entries[i];
+            let due = since + LINGER_FRAMES;
+            if *number <= finished && due <= frame && !held(handle) {
+                let (_, _, handle, value) = self.entries.swap_remove(i);
+                over.push((handle, value));
+            } else {
+                self.earliest_frame = self.earliest_frame.min(due);
+                self.earliest_submission = self.earliest_submission.min(*number);
+                i += 1;
+            }
+        }
+        over
+    }
+}
 static LINGERING: AtomicU64 = AtomicU64::new(0);
 
 /// Frames a slot keeps a released texture: the title's own wait between a
@@ -3042,7 +3086,7 @@ const LINGER_FRAMES: u64 = 2;
 /// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
 pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
     add(LINGER_BEGUN, 1);
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((number, crate::frame::current(), handle, hosted));
+    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push(number, crate::frame::current(), handle, hosted);
     LINGERING.fetch_add(1, Relaxed);
 }
 
@@ -3059,27 +3103,17 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     }
     let frame = crate::frame::current();
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
-    let mut over = Vec::new();
-    {
+    let mut over = {
         let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
-        // A freed slot held on it stays until its hold ends ([`freed_held`]).
-        let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
-        let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
-        let mut i = 0;
-        while i < all.len() {
-            let (number, since, handle, _) = &all[i];
-            if *number <= finished
-                && since + LINGER_FRAMES <= frame
-                && !holding.as_ref().is_some_and(|h| h.contains_key(handle))
-                && !freed_held(handle)
-            {
-                let (_, _, handle, hosted) = all.swap_remove(i);
-                over.push((handle, hosted));
-            } else {
-                i += 1;
-            }
+        if !all.ready(finished, frame) {
+            return Vec::new();
         }
-    }
+        let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
+        all.drain_ready(finished, frame, |handle| {
+            holding.as_ref().is_some_and(|h| h.contains_key(handle))
+                || freed_holding.as_ref().is_some_and(|f| f.contains_key(handle))
+        })
+    };
     drop(holding);
     if over.is_empty() {
         return over;
@@ -6233,6 +6267,25 @@ pub mod mips {
             }
         }
     }
+}
+
+#[test]
+fn linger_bounds_never_release_early_or_hide_a_changed_hold() {
+    let mut q = LingerQueue::new();
+    q.push(9, 2, 1, 'a');
+    q.push(4, 8, 2, 'b');
+    assert!(!q.ready(3, 10));
+    assert!(!q.ready(9, 3));
+    assert!(q.ready(4, 4));
+    assert!(q.drain_ready(4, 4, |_| panic!("neither entry is due")).is_empty());
+    assert!(q.drain_ready(9, 4, |h| *h == 1).is_empty());
+    assert!(q.ready(9, 4));
+    assert_eq!(q.drain_ready(9, 4, |_| false), [(1, 'a')]);
+    assert!(!q.ready(9, 9));
+    assert_eq!(q.drain_ready(9, 10, |_| false), [(2, 'b')]);
+    assert!(!q.ready(9, 10));
+    q.push(10, 10, 3, 'c');
+    assert!(q.ready(10, 12));
 }
 
 #[cfg(test)]
