@@ -1797,6 +1797,16 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings, in_world: bool
         wheel_pulse().clear();
         None
     };
+    if larp_tracy::ON {
+        static LAST_WHEEL: Mutex<Option<WheelDir>> = Mutex::new(None);
+        let mut last = LAST_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != wheel_dir {
+            if let Some(dir) = wheel_dir {
+                larp_tracy::message!("input: weapon wheel {:?} (radial={radial})", dir);
+            }
+            *last = wheel_dir;
+        }
+    }
 
     let vehicle_aim_allowed = in_world
         && vehicle_seated
