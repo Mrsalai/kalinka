@@ -162,6 +162,7 @@ pub(crate) struct HostPolicy {
     pub driver_version: Option<u64>,
     pub shadow_od: bool,
     pub journal_startup_psos: bool,
+    pub fsr_midframe: bool,
     pub static_sampler_order_nvidia: bool,
     pub adaptive_driver_cache: bool,
     pub skip_amd_glass_prepass: bool,
@@ -230,6 +231,9 @@ impl HostPolicy {
             driver_version,
             shadow_od: affected_shadow_driver(driver_version),
             journal_startup_psos: amd && wine,
+            fsr_midframe: wine && setting("LARP_FG_MIDFRAME").is_some_and(|v| {
+                ["1", "on", "true"].iter().any(|s| v.trim().eq_ignore_ascii_case(s))
+            }),
             static_sampler_order_nvidia: native_nvidia,
             adaptive_driver_cache: native_nvidia,
             skip_amd_glass_prepass: amd && !glass.unwrap_or(family == GpuFamily::Rdna3),
@@ -665,6 +669,24 @@ mod tests {
             let family = GpuFamily::detect(Vendor::Amd, id, "");
             assert_eq!(family == Rdna2, emit::rdna2_device(id), "{id:#06x}");
             assert_eq!(family == Rdna4, matches!(id, 0x7550 | 0x7590), "{id:#06x}");
+        }
+    }
+
+    #[test]
+    fn fsr_midframe_requires_an_explicit_opt_in_under_wine() {
+        for pci in [AMD, NVIDIA, 0x8086] {
+            for wine in [false, true] {
+                assert!(!defaults(pci, 0, wine).fsr_midframe);
+                for (value, opt_in) in [
+                    ("1", true), (" On ", true), ("TRUE", true), ("0", false),
+                    ("off", false), ("false", false), ("", false), ("unknown", false),
+                ] {
+                    let p = HostPolicy::detect(Vendor::from(pci), 0, "", wine, || None, |key| {
+                        (key == "LARP_FG_MIDFRAME").then(|| value.to_owned()).ok_or(VarError::NotPresent)
+                    });
+                    assert_eq!(p.fsr_midframe, wine && opt_in, "{pci:#x}, wine={wine}, {value:?}");
+                }
+            }
         }
     }
 
