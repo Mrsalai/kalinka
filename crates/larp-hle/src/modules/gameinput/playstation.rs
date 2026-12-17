@@ -1746,6 +1746,14 @@ mod host {
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
         let mut write_failed = false;
+        // DualSense voice-coil haptics over Bluetooth (report 0x32), paced
+        // here so this thread stays the only writer to the handle.
+        let mut bt_haptics = (kind == Sony::DualSense
+            && bluetooth
+            && super::super::haptics::bluetooth_enabled())
+        .then(super::super::haptics::bluetooth::BtHaptics::default);
+        let mut bt_report = [0u8; super::super::haptics::bluetooth::REPORT_SIZE];
+        let mut bt_failed = false;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
@@ -1786,6 +1794,20 @@ mod host {
                         "a PlayStation pad rumble report did not go out"
                     );
                 }
+            }
+            if let Some(bt) = bt_haptics.as_mut()
+                && !wrote.is_null()
+                && bt.poll(
+                    Instant::now(),
+                    &mut bt_report,
+                    super::super::haptics::take_for_bluetooth,
+                )
+                && !write(handle, wrote, &bt_report)
+                && !bt_failed
+                && !RELEASING.load(Ordering::Acquire)
+            {
+                bt_failed = true;
+                tracing::info!("a DualSense Bluetooth haptics report (0x32) did not go out");
             }
             if RELEASING.load(Ordering::Acquire) {
                 break 'pad "exiting";

@@ -36,6 +36,7 @@ use std::sync::Mutex;
 
 #[cfg(all(windows, feature = "diagnostics"))]
 mod cadence;
+pub(super) mod bluetooth;
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
 /// (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`, all
@@ -439,6 +440,40 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
     true
 }
 
+/// Set while the WASAPI player plays on a wired pad's audio endpoint; the
+/// Bluetooth path then leaves the ring to it.
+#[cfg(windows)]
+static USB_PLAYING: AtomicBool = AtomicBool::new(false);
+
+/// Whether a Bluetooth DualSense's reader should stream the `PadHaptics`
+/// submix in report `0x32` (`LARP_DS_BT_HAPTICS=1`, experimental, off by
+/// default; read once).
+#[cfg(windows)]
+pub(super) fn bluetooth_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| super::playstation::env_flag("LARP_DS_BT_HAPTICS"));
+    *ON
+}
+
+/// For a Bluetooth pad's reader: up to `out.len()` frames of the ring and
+/// the gain to apply, or `None` while haptics are not playing (off, muted by
+/// the title's strength slider, or going to a wired pad's audio endpoint).
+#[cfg(windows)]
+pub(super) fn take_for_bluetooth(out: &mut [[f32; 2]]) -> Option<(usize, f32)> {
+    if !ACTIVE.load(Ordering::Acquire)
+        || LIVE_DISABLED.load(Ordering::Acquire)
+        || USB_PLAYING.load(Ordering::Acquire)
+        || !super::Feedback::current().allows()
+    {
+        return None;
+    }
+    let mut guard = lock();
+    let ring = guard.as_mut()?;
+    ring.trim(BACKLOG);
+    let got = ring.pop_into(out);
+    Some((got, f32::from_bits(GAIN.load(Ordering::Relaxed))))
+}
+
 /// Drop mixed audio without tearing down the controller or overriding the
 /// user's choice of haptics backend.
 pub(super) fn clear_pending() {
@@ -663,9 +698,15 @@ mod player {
                     }
                 }
                 Ok(None) if !announced => {
-                    tracing::warn!(
-                        "haptics: no 4-channel DualSense audio endpoint (connect it by USB); looking again every few seconds"
-                    );
+                    if super::bluetooth_enabled() {
+                        tracing::info!(
+                            "haptics: no 4-channel DualSense audio endpoint; a DualSense on Bluetooth gets them in report 0x32 (LARP_DS_BT_HAPTICS)"
+                        );
+                    } else {
+                        tracing::warn!(
+                            "haptics: no 4-channel DualSense audio endpoint (connect it by USB, or try LARP_DS_BT_HAPTICS=1 on Bluetooth); looking again every few seconds"
+                        );
+                    }
                     announced = true;
                 }
                 Ok(None) => {}
@@ -798,6 +839,14 @@ mod player {
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
+            struct Playing;
+            impl Drop for Playing {
+                fn drop(&mut self) {
+                    super::USB_PLAYING.store(false, Ordering::Release);
+                }
+            }
+            super::USB_PLAYING.store(true, Ordering::Release);
+            let _playing = Playing;
             let mut applied = Feedback::default();
             tracing::info!(
                 name,
