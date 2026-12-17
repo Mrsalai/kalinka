@@ -7960,6 +7960,23 @@ fn plan_cpu_fill(plan: &mut FastMap<usize, Planned>, step: &CardStep) {
     }
 }
 
+/// A copy reads one buffer even when several shadows hold the destination.
+/// Validate the entire group before publishing any access. The caller passes
+/// the primary destination followed by the overlapping shadows.
+fn reserve_card_copy(
+    reads: &mut Vec<usize>,
+    writes: &mut Vec<usize>,
+    source: usize,
+    destinations: impl Iterator<Item = usize> + Clone,
+) -> bool {
+    if writes.contains(&source) || destinations.clone().any(|to| to == source || reads.contains(&to)) {
+        return false;
+    }
+    reads.push(source);
+    writes.extend(destinations);
+    true
+}
+
 /// Which steps the card can do in queue order instead of settling the flights.
 fn plan_card_order(
     runs: &[&HostList],
@@ -8096,12 +8113,9 @@ fn plan_card_order(
                     }
                     // One list does the card copies: the source is read
                     // there, each destination written, none both.
-                    let tos: Vec<usize> = std::iter::once(key(&dest)).chain(extra.iter().map(|e| key(&e.0))).collect();
-                    if tos.iter().any(|&to| to == key(&source) || reads.contains(&to)) || writes.contains(&key(&source)) {
+                    let destinations = std::iter::once(key(&dest)).chain(extra.iter().map(|e| key(&e.0)));
+                    if !reserve_card_copy(&mut reads, &mut writes, key(&source), destinations) {
                         return Err("its copies meet another card copy of the list");
-                    }
-                    for &to in &tos {
-                        take(&mut reads, &mut writes, &[key(&source)], to);
                     }
                     Ok(Planned::Copy(source, dest, src, len, extra))
                 })();
@@ -20871,6 +20885,21 @@ mod lazy_touch_and_submit_tests {
         assert!(completed_leases(pool.iter_mut().map(|(n, l)| (*n, l)), 2).is_empty());
         assert_eq!(pool[1].1, Some(33));
         assert_eq!(completed_leases(pool.iter_mut().map(|(n, l)| (*n, l)), 3), [33]);
+    }
+
+    #[test]
+    fn card_copy_checks_all_destinations_before_recording_one_read() {
+        let (mut reads, mut writes) = (vec![1], vec![2]);
+        for (src, targets) in [(2, [4, 5]), (3, [4, 1]), (3, [4, 3])] {
+            assert!(!reserve_card_copy(&mut reads, &mut writes, src, targets.into_iter()));
+            assert_eq!(reads, [1]);
+            assert_eq!(writes, [2]);
+        }
+        assert!(reserve_card_copy(&mut reads, &mut writes, 3, [2, 4, 5].into_iter()));
+        assert_eq!(reads, [1, 3]);
+        assert_eq!(writes, [2, 2, 4, 5]);
+        assert!(!reserve_card_copy(&mut reads, &mut writes, 5, std::iter::once(6)));
+        assert!(!reserve_card_copy(&mut reads, &mut writes, 6, std::iter::once(3)));
     }
 
     #[test]
