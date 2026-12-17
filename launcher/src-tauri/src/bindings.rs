@@ -1377,6 +1377,34 @@ mod tests {
     }
 
     #[test]
+    fn reloading_after_a_conflict_keeps_game_edits_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let initial = load(&path).unwrap();
+        let mut draft = initial.bindings.unwrap();
+        draft.sensitivity = 0.21;
+
+        let live = "Enabled = 0\nRB = Q, Mouse5\nAimSensitivity = 0.002\n[Extension]\nCustomValue = 7\n";
+        fs::write(&path, live).unwrap();
+        assert_eq!(edit(&path, &initial.source, Some(draft)).unwrap_err().to_string(), CHANGED);
+        assert_eq!(fs::read_to_string(&path).unwrap(), live);
+
+        let reloaded = load(&path).unwrap();
+        let mut retry = reloaded.bindings.unwrap();
+        retry.sensitivity = 0.21;
+        let saved = edit(&path, &reloaded.source, Some(retry)).unwrap();
+        let disk = load(&path).unwrap();
+        assert_eq!(saved.source.digest, disk.source.digest);
+        assert_eq!(saved.bindings, disk.bindings);
+        let bindings = disk.bindings.unwrap();
+        assert_eq!(bindings.keys["RB"], ["Q", "Mouse5"]);
+        assert_eq!(bindings.aim_sensitivity, 0.002);
+        assert_eq!(bindings.sensitivity, 0.21);
+        assert!(!bindings.enabled);
+        assert!(fs::read_to_string(&path).unwrap().contains("[Extension]\nCustomValue = 7"));
+    }
+
+    #[test]
     fn save_and_reset_reject_switched_targets_and_in_game_edits() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path();
