@@ -57,8 +57,6 @@
   font: 12px/1.6 var(--font-mono);
   user-select: text;
 }
-.save-confirm .save-warning {
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--warn) 10%, transparent);
-}
+.save-confirm li + li { margin-top: 8px; }
+.save-confirm .save-warning { font-family: var(--font-sans); }
+.save-confirm .save-dates { color: var(--fg-muted); font-family: var(--font-sans); }

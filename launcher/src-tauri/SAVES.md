@@ -32,8 +32,10 @@ before playing.
 
 ## UI integration
 
-Use the typed functions in `launcher/src/api/saves.ts`. Dates are Unix
-seconds. Treat labels, paths and reasons as plain text. Pass the preview
+Use the typed functions in `launcher/src/api/saves.ts`. Overview dates are Unix
+seconds. Each matching slot carries both modification times as seconds and
+nanoseconds since the epoch. Only a known, strictly older incoming time
+triggers the warning. Treat labels, paths and reasons as plain text. Pass the preview
 unchanged to `importSaves` after confirmation. It compares the current and
 staged inventories again before swapping. Slot identity includes the profile,
 title and container name, across both legacy and versioned formats. The

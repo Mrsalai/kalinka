@@ -158,7 +158,7 @@ function savesStep(): string {
   if (importing) {
     detail = `<small role="status" id="setup-import-status">${state.setupBusy === 'saves-preview' ? tx('Checking…') : tx('Importing saves…')}</small>`
   } else if (sources.length) {
-    const description = (src: typeof sources[number]) => tx('{0} · {1} · newest {2}', t(src.label), slotCount(src.slots), saveDate(src.newest))
+    const description = (src: typeof sources[number]) => tx('{0} · {1} · newest {2}', t(src.label), slotCount(src.slots), saveDate(src.newest || null))
     detail = sources.length === 1 ? `<small>${description(sources[0])}</small>` : `
       <div class="select-wrap">
         <select class="select-native" id="setup-source" aria-label="${tx('Save source')}"${disabled}>

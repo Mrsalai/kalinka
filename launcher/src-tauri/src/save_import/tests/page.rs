@@ -1,5 +1,4 @@
 use super::*;
-use std::time::Duration;
 
 fn set_date(path: &Path, seconds: u64) {
     fs::File::options()
@@ -78,14 +77,16 @@ fn confirmed_import_replaces_matching_slots_and_restore_can_be_undone() {
     let before = snapshot(temp.path());
     let plan = preview(&source, &data).unwrap();
     assert_eq!(snapshot(temp.path()), before);
-    assert_eq!((plan.slots, plan.newest, plan.older), (2, Some(200), true));
+    assert_eq!((plan.slots, plan.newest), (2, Some(200)));
+    assert_eq!(plan.replaced_slots.len(), 1);
+    assert!(plan.replaced_slots[0].older);
     assert_eq!(
-        plan.replaced_slots,
-        [Slot {
+        plan.replaced_slots[0].slot,
+        Slot {
             profile: "profile".into(),
             title: "game".into(),
             name: "SARC0001".into()
-        }]
+        }
     );
     let confirmed: ImportPreview =
         serde_json::from_value(serde_json::to_value(plan).unwrap()).unwrap();
@@ -106,12 +107,12 @@ fn confirmed_import_replaces_matching_slots_and_restore_can_be_undone() {
         b"other profile"
     );
     assert_eq!(
-        modified_seconds(
+        modified(
             &active
                 .join(version.strip_prefix(&incoming).unwrap())
                 .join("manifest")
         ),
-        Some(100)
+        Some(Duration::from_secs(100))
     );
     let merged = snapshot(&active);
     let undo = backup::restore(&title, &id).unwrap().unwrap();
@@ -127,13 +128,102 @@ fn confirmed_import_replaces_matching_slots_and_restore_can_be_undone() {
 }
 
 #[test]
+fn mixed_import_compares_only_matching_slots() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let source = temp.path().join("source");
+    let active = data.join(TITLE).join("saves/profile/game");
+    let incoming = source.join(TITLE).join("saves/profile/game");
+    for (slot, seconds) in [("SARC0001", 200), ("SARC0002", 100), ("SARC0003", 300)] {
+        let save = active.join(slot).join("save");
+        write(&save, b"current");
+        set_date(&save, seconds);
+    }
+    for (slot, seconds) in [("SARC0001", 100), ("SARC0002", 400), ("SARC0003", 300)] {
+        let version = write_version(&incoming, slot, "v1", &["import"]);
+        set_date(&version.join("manifest"), seconds);
+    }
+    let plan = preview(&source, &data).unwrap();
+    assert_eq!((plan.newest, plan.current_newest), (Some(400), Some(300)));
+    let slots = &plan.replaced_slots;
+    assert_eq!(slots.len(), 3);
+    assert_eq!(slots[0].slot.name, "SARC0001");
+    assert!(slots[0].older);
+    assert!(!slots[1].older);
+    assert!(!slots[2].older);
+    let json = serde_json::to_value(&plan).unwrap();
+    let first = &json["replacedSlots"][0];
+    assert_eq!(first["incoming"]["secs"], 100);
+    assert_eq!(first["current"]["secs"], 200);
+    assert_eq!(first["name"], "SARC0001");
+    assert_eq!(first["older"], true);
+}
+
+#[test]
+fn slot_dates_survive_rounding_and_missing_dates_do_not_imply_age() {
+    let temp = tempfile::tempdir().unwrap();
+    let from = temp.path().join("source");
+    let staged = temp.path().join("staged");
+    let slot = "profile/game/SARC0001/save";
+    write(&from.join(slot), b"save");
+    set_date(&from.join(slot), 100);
+    let mut dates = HashMap::new();
+    copy_tree_with_dates(&from, &staged, |path, time| {
+        dates.insert(path, time);
+    })
+    .unwrap();
+    set_date(&staged.join(slot), 99);
+    let copied = copied_inventory(&staged, &dates);
+    let current = inventory(&from);
+    let unknown = inventory_with_dates(&staged, |_| None);
+    assert_eq!(copied.newest, Some(100));
+    assert_eq!(copied_inventory(&staged, &HashMap::new()).newest, Some(99));
+    for (a, b) in [
+        (&copied, &current),
+        (&unknown, &current),
+        (&current, &unknown),
+    ] {
+        let plan = comparison(&from, &staged, a, b);
+        assert!(!plan.replaced_slots[0].older);
+    }
+}
+
+#[test]
+fn changing_either_side_of_a_non_newest_slot_requires_another_review() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let source = temp.path().join("source");
+    for root in [&data, &source] {
+        let slot = root.join(TITLE).join(LEGACY);
+        let latest = root.join(TITLE).join("saves/profile/game/SARC0002/save");
+        write(&slot, b"first");
+        write(&latest, b"second");
+        set_date(&slot, 100);
+        set_date(&latest, 300);
+    }
+    for root in [&data, &source] {
+        let plan = preview(&source, &data).unwrap();
+        let file = fs::File::options()
+            .write(true)
+            .open(root.join(TITLE).join(LEGACY))
+            .unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_millis(100_500))
+            .unwrap();
+        drop(file);
+        let before = snapshot(temp.path());
+        let error = import(&source, &data, Some(&plan), None).unwrap_err();
+        assert!(error.to_string().contains("Review the import"));
+        assert_eq!(snapshot(temp.path()), before);
+    }
+}
+
+#[test]
 fn stale_confirmation_rejects_new_collisions_before_installing() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");
     let data = temp.path().join("dest");
     write(&source.join(TITLE).join(LEGACY), b"import");
     let plan = preview(&source, &data).unwrap();
-    assert!(!plan.older);
     assert!(plan.replaced_slots.is_empty());
     write(&data.join(TITLE).join(LEGACY), b"new");
     let before = snapshot(temp.path());
