@@ -156,7 +156,7 @@ fn probe() -> (Hardware, usize) {
     let root = Path::new("/");
     let mut count = describe(&mut hardware, root, "");
     if hardware.vendor_id == Some(0x10de) {
-        let mut cmd = std::process::Command::new("/usr/bin/nvidia-smi");
+        let mut cmd = std::process::Command::new("nvidia-smi");
         cmd.args([
             "--query-gpu=pci.bus_id,name,memory.total",
             "--format=csv,noheader,nounits",

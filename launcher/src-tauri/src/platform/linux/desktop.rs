@@ -27,7 +27,7 @@ pub(crate) fn check_desktop() -> Result<()> {
 }
 
 pub(crate) fn open(target: &OsStr) -> Result<()> {
-    let mut child = super::command("/usr/bin/xdg-open")
+    let mut child = super::command("xdg-open")
         .arg(target)
         .stdin(Stdio::null())
         .env_remove("BASH_ENV")
