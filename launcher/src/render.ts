@@ -20,7 +20,7 @@ import {
   type SegmentedOption,
 } from './controls'
 import { getLanguage, t } from './i18n'
-import { runtimePlan, vendor } from './runtimePlan'
+import { runtimePlan, supportsLegacyMfg, vendor } from './runtimePlan'
 import { state } from './state'
 import { type Definition, type LaunchOptions, type Paths, type SetupCheck, type Values } from './types'
 import { esc, renderChoices, renderSwitch } from './ui'
@@ -102,6 +102,10 @@ function compactGpuName(gpu: string | null | undefined): string {
 
 function isNvidiaGpu(): boolean {
   return vendor(state.hardware) === 'nvidia'
+}
+
+function supportsLegacyMfgGpu(): boolean {
+  return supportsLegacyMfg(state.hardware)
 }
 
 // Keep workstation models and suffixes in sync with dlss/nr/runtime.rs.
@@ -194,11 +198,11 @@ function dlssFgStackState(): {
   }
   const dlssReady = ok('dlss')
   const streamlineReady = ok('streamline')
-  const mfgReady = ok('mfg')
+  const mfgReady = !supportsLegacyMfgGpu() || ok('mfg')
   const missingIds: string[] = []
   if (!dlssReady) missingIds.push('dlss')
   if (!streamlineReady) missingIds.push('streamline')
-  if (!mfgReady) missingIds.push('mfg')
+  if (supportsLegacyMfgGpu() && !mfgReady) missingIds.push('mfg')
   return { checked: true, dlssReady, streamlineReady, mfgReady, missingIds }
 }
 
@@ -215,7 +219,9 @@ function runtimeNote(id: 'dlss' | 'xess'): string {
   const stack = dlssFgStackState()
   if (!isNvidiaGpu() || !stack.checked || (stack.streamlineReady && stack.mfgReady)) return ''
   return `<div class="quick-runtime" role="note">
-    <span>${tx("RTX 20/30/40 needs Streamline and MFG-Unlocker for DLSS Frame Generation. Until they're installed, the game uses FSR.")}</span>
+    <span>${tx(supportsLegacyMfgGpu()
+      ? "RTX 20/30/40 needs Streamline and MFG-Unlocker for DLSS Frame Generation. Until they're installed, the game uses FSR."
+      : "Streamline is required for DLSS Frame Generation. Until it's installed, the game uses FSR.")}</span>
     <button class="btn sm" type="button" data-action="install-dlss-fg">${tx('Install')}</button>
   </div>`
 }
@@ -287,6 +293,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (state.hardwarePending) return { disabled: true, offHint: t('Detecting…') }
   }
   if (key === 'useMfgUnlocker') {
+    if (!supportsLegacyMfgGpu()) return { disabled: true }
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to use MFG-Unlocker.') }
     if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: t('Only used with DLSS Frame Generation.') }
   }
@@ -515,6 +522,7 @@ function launchChoiceLabel(label: string): string {
 }
 
 function renderLaunchFieldRow(field: LaunchFieldMeta): string {
+  if ((field.key === 'useMfgUnlocker' || field.key === 'mfgUnlocker') && !supportsLegacyMfgGpu()) return ''
   const id = field.control === 'dll' ? 'path-mfgUnlocker' : 'option-' + field.key
   const val = state.config.launch[field.key]
   const modified = isLaunchModified(field.key)

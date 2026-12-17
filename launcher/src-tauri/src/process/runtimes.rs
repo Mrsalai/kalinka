@@ -24,8 +24,13 @@ pub(super) fn resolve_mfg_unlocker(
     game_dir: &Path,
     launch: &config::LaunchOptions,
     streamline_present: bool,
+    architecture: &str,
+    gpu_name: Option<&str>,
 ) -> Result<Option<PathBuf>> {
-    if !launch.use_mfg_unlocker || !streamline_present {
+    if !launch.use_mfg_unlocker
+        || !streamline_present
+        || !crate::hardware::supports_legacy_mfg(architecture, gpu_name)
+    {
         return Ok(None);
     }
     if !launch.mfg_unlocker.as_os_str().is_empty() {

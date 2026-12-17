@@ -23,10 +23,16 @@ interface Selection {
   frameWarp?: string
 }
 
+export function supportsLegacyMfg(gpu?: Hardware): boolean {
+  return vendor(gpu) === 'nvidia' && /rtx/i.test(gpu?.gpu ?? '') &&
+    ['turing', 'ampere', 'ada'].includes(gpu?.arch ?? '')
+}
+
 export function runtimePlan(packages: Package[], gpu: Hardware | undefined, selected: Selection, agility = true) {
   if (!agility) packages = packages.filter(pkg => pkg.id !== 'agility')
   const target = vendor(gpu)
   const rtx = target === 'nvidia'
+  const legacyMfg = supportsLegacyMfg(gpu)
   const automatic = rtx ? 'dlss' : 'fsr'
   const provider = (value: string) =>
     value === 'default' || (!rtx && value === 'dlss') ? automatic : value
@@ -43,11 +49,13 @@ export function runtimePlan(packages: Package[], gpu: Hardware | undefined, sele
     wanted.add(fg)
     if (fg === 'dlss') {
       wanted.add('streamline')
-      if (selected.unlocker) wanted.add('mfg')
+      if (legacyMfg && selected.unlocker) wanted.add('mfg')
     }
   }
-  const recommended = packages.filter(pkg => wanted.has(pkg.id))
-  const optional = packages.filter(pkg => !wanted.has(pkg.id))
+  // Do not surface the legacy package at all on unsupported architectures.
+  const available = legacyMfg ? packages : packages.filter(pkg => pkg.id !== 'mfg')
+  const recommended = available.filter(pkg => wanted.has(pkg.id))
+  const optional = available.filter(pkg => !wanted.has(pkg.id))
   const pending = recommended.filter(pkg => pkg.status !== 'Verified')
   return { recommended, optional, pending, verified: recommended.length - pending.length }
 }

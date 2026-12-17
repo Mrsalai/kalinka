@@ -43,6 +43,8 @@ pub(super) fn configure_for_vendor(
     config: &mut Config,
     kind: Kind,
     vendor_id: Option<u32>,
+    architecture: &str,
+    gpu_name: Option<&str>,
 ) -> Result<bool> {
     let nvidia = vendor_id == Some(0x10de);
     ensure!(
@@ -53,6 +55,11 @@ pub(super) fn configure_for_vendor(
         config.launch.use_mfg_unlocker = false;
         config.launch.dlss_int8 = "off".into();
         config.launch.dlss_preset = DEFAULT.into();
+    } else if !crate::hardware::supports_legacy_mfg(architecture, gpu_name) {
+        // The legacy MFG Unlocker is only for supported RTX adapters. Blackwell
+        // keeps Streamline for native DLSS Frame Generation, but never injects MFG.
+        config.launch.use_mfg_unlocker = false;
+        config.launch.mfg_unlocker.clear();
     }
     Ok(nvidia)
 }
@@ -92,7 +99,13 @@ fn planned_with_writes(
 }
 
 #[cfg(windows)]
-pub(super) fn playtest_command(mut config: Config, kind: Kind, vendor: u32) -> Result<Command> {
+pub(super) fn playtest_command(
+    mut config: Config,
+    kind: Kind,
+    vendor: u32,
+    architecture: &str,
+    gpu_name: Option<&str>,
+) -> Result<Command> {
     // Match Config::load's Windows launch migrations without saving the preview.
     // Validation below rejects unsupported languages instead of guessing a fallback.
     let exe = std::env::current_exe()?;
@@ -108,7 +121,7 @@ pub(super) fn playtest_command(mut config: Config, kind: Kind, vendor: u32) -> R
     }
     let ctx = LaunchContext::new(&mut config, kind)?;
     let root = runtime_dir(&config.paths.larp_exe)?;
-    configure_for_vendor(&mut config, kind, Some(vendor))?;
+    configure_for_vendor(&mut config, kind, Some(vendor), architecture, gpu_name)?;
     planned_with_writes(&ctx, &config, &root, kind, false, false)
 }
 
@@ -123,7 +136,13 @@ pub(crate) fn export_playtest_plan() -> Result<()> {
     let vendor = hardware.vendor_id.context("Unknown graphics adapter")?;
     ensure!(matches!(vendor, 0x10de | 0x1002), "Unsupported vendor");
     let command = |kind| -> Result<_> {
-        let cmd = playtest_command(config.clone(), kind, vendor)?;
+        let cmd = playtest_command(
+            config.clone(),
+            kind,
+            vendor,
+            &hardware.arch,
+            hardware.gpu.as_deref(),
+        )?;
         let utf8 = |s: &std::ffi::OsStr| s.to_str().map(str::to_owned).context("Non-UTF8 plan");
         let mut env = std::collections::BTreeMap::new();
         for (key, value) in cmd.get_envs() {
@@ -137,7 +156,7 @@ pub(crate) fn export_playtest_plan() -> Result<()> {
         }))
     };
     let plan = serde_json::json!({
-        "adapter": hardware.gpu.context("Missing adapter name")?,
+        "adapter": hardware.gpu.as_deref().context("Missing adapter name")?,
         "prepare": command(Kind::Shaders)?,
         "localWarm": command(Kind::Play)?
     });

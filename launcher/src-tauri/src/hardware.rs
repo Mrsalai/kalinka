@@ -32,6 +32,13 @@ pub(crate) fn architecture(name: Option<&str>) -> String {
     adapter_family(name.unwrap_or_default()).into()
 }
 
+/// The legacy MFG unlocker targets RTX adapters, not every GPU sharing a
+/// microarchitecture (for example, GTX 16-series cards are also Turing).
+pub(crate) fn supports_legacy_mfg(architecture: &str, gpu: Option<&str>) -> bool {
+    matches!(architecture, "turing" | "ampere" | "ada")
+        && gpu.is_some_and(|name| name.to_ascii_lowercase().contains("rtx"))
+}
+
 // Keep this classifier in sync with larp-gpu's overlay/advisor.rs.
 fn adapter_family(adapter: &str) -> &'static str {
     let lower = adapter.trim_end_matches('\0').to_ascii_lowercase();
@@ -138,6 +145,21 @@ mod tests {
             assert_eq!(architecture(Some(name)), arch, "{name}");
         }
         assert_eq!(architecture(None), "unknown");
+    }
+
+    #[test]
+    fn legacy_mfg_requires_an_rtx_adapter_not_just_a_supported_architecture() {
+        for (architecture, gpu, expected) in [
+            ("turing", Some("NVIDIA GeForce RTX 2080 Ti"), true),
+            ("ampere", Some("NVIDIA GeForce RTX 3070"), true),
+            ("ada", Some("NVIDIA GeForce RTX 4070"), true),
+            ("turing", Some("NVIDIA GeForce GTX 1660 SUPER"), false),
+            ("blackwell", Some("NVIDIA GeForce RTX 5070 Ti"), false),
+            ("unknown", Some("NVIDIA GeForce RTX 2080 Ti"), false),
+            ("turing", None, false),
+        ] {
+            assert_eq!(supports_legacy_mfg(architecture, gpu), expected, "{gpu:?}");
+        }
     }
 
     #[test]

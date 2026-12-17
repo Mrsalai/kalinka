@@ -61,13 +61,22 @@ const packages = ['agility', 'sdl', 'dlss', 'dlss-int8', 'dlss-rr', 'dlss-latewa
   .map(id => ({ id, status: 'Verified' }))
 const settings = { upscaler: 'default', generator: 'default', generation: 'off', int8: false, rr: 'off', unlocker: false, frameWarp: 'off' }
 test('only recommend packages needed by the selected GPU and features', () => {
-  const plan = (vendorId, overrides) => runtimePlan(packages, { vendorId }, { ...settings, ...overrides }).recommended.map(p => p.id)
+  const plan = (vendorId, overrides, arch = 'ada') => runtimePlan(packages, { vendorId, arch, gpu: vendorId === 0x10de ? 'NVIDIA GeForce RTX 4070' : null }, { ...settings, ...overrides }).recommended.map(p => p.id)
   assert.deepEqual(plan(0x1002), ['agility', 'sdl', 'fsr'])
   assert.deepEqual(plan(0x1002, { upscaler: 'dlss', generator: 'dlss', generation: '2x', unlocker: true, frameWarp: 'on' }), ['agility', 'sdl', 'fsr'])
   assert.deepEqual(plan(0x8086, { upscaler: 'xess' }), ['agility', 'sdl', 'xess'])
   assert.deepEqual(plan(0x10de, { upscaler: 'off' }), ['agility', 'sdl'])
   assert.deepEqual(plan(0x10de, { rr: 'on', int8: true, frameWarp: 'on', generation: '3x', unlocker: true }),
     ['agility', 'sdl', 'dlss', 'dlss-int8', 'dlss-rr', 'dlss-latewarp', 'streamline', 'mfg'])
+  assert.deepEqual(plan(0x10de, { generation: '2x', unlocker: true }, 'blackwell'),
+    ['agility', 'sdl', 'dlss', 'streamline'])
+  const blackwell = runtimePlan(packages, { vendorId: 0x10de, arch: 'blackwell' },
+    { ...settings, generation: '2x', unlocker: true })
+  assert.ok(blackwell.optional.every(pkg => pkg.id !== 'mfg'))
+  const gtx16 = runtimePlan(packages, { vendorId: 0x10de, arch: 'turing', gpu: 'NVIDIA GeForce GTX 1660 SUPER' },
+    { ...settings, generation: '2x', unlocker: true })
+  assert.ok(gtx16.recommended.every(pkg => pkg.id !== 'mfg'))
+  assert.ok(gtx16.optional.every(pkg => pkg.id !== 'mfg'))
   assert.equal(vendor({ vendorId: 0x1002, gpu: 'NVIDIA' }), 'amd')
   assert.equal(vendor({ gpu: 'Intel Arc' }), 'intel')
   assert.equal(vendor(), 'unknown')

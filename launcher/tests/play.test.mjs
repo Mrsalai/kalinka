@@ -11,7 +11,7 @@ const names = ['getFieldDimState', 'runAction', 'upscalingPresetLabel', 'applyGr
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'matchesPreset', 'graphicsSnapshot', 'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
-  'playHeading', 'statusText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
+  'supportsLegacyMfgGpu', 'supportsLegacyMfg', 'vendor', 'playHeading', 'statusText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
   'requestPlayAfterFocus', 'renderFactsBarInner']
 const variables = ['TITLE_CASE', 'profiles', 'snapshotKey', 'snapshot', 'activeInputs', 'preparedInputs', 'launchAfter', 'focusAfterStart']
 const parts = statements.filter(node =>
@@ -25,7 +25,7 @@ function fixture(nvidia = true) {
   const writes = []
   const state = {
     advancedEngineFields, graphicsTabFields, hdrSliderFields, postfxFields, upscalingTabFields, worldFields, elements, writes,
-    ready: true, hardwarePending: false, values: { frame_rate: '40' }, pendingSettingWrites: {},
+    ready: true, hardwarePending: false, hardware: { vendorId: nvidia ? 0x10de : 0x1002, arch: nvidia ? 'ada' : 'rdna3', gpu: nvidia ? 'NVIDIA GeForce RTX 4070' : 'AMD Radeon RX 7900 XT' }, values: { frame_rate: '40' }, pendingSettingWrites: {},
     config: { launch: { console: 'series-s', resolution: '1920x1080' }, paths: { cacheDir: 'cache' } },
     shaderStats: new ShaderStats(), telemetry: { startedAt: 1000 }, Date: { now: () => 11000 },
     setupChecks: [], selectedRuntimes: () => ({ pending: [], recommended: [] }),
@@ -256,6 +256,36 @@ test('inline downloads require a known missing runtime and never offer DLSS on a
   s.isNvidiaGpu = () => false
   s.packages = [{ id: 'mfg', status: 'Missing' }]
   assert.equal(s.runtimeNote('dlss'), '')
+})
+
+test('Blackwell keeps Streamline for DLSS FG but excludes the legacy MFG unlocker', () => {
+  const s = fixture()
+  s.hardware = { vendorId: 0x10de, arch: 'blackwell' }
+  s.runtimesChecked = true
+  s.values.frame_generator = 'dlss'
+  s.values.frame_generation = '2x'
+  s.packages = [{ id: 'dlss', status: 'Verified' }, { id: 'streamline', status: 'Missing' }, { id: 'mfg', status: 'Missing' }]
+  const note = s.runtimeNote('dlss')
+  assert.match(note, /Streamline is required/)
+  assert.doesNotMatch(note, /MFG-Unlocker/)
+  assert.deepEqual([...s.dlssFgStackState().missingIds], ['streamline'])
+  assert.equal(s.supportsLegacyMfgGpu(), false)
+})
+
+test('GTX 16 Turing adapters do not receive the RTX legacy MFG unlocker', () => {
+  const s = fixture()
+  s.hardware = { vendorId: 0x10de, arch: 'turing', gpu: 'NVIDIA GeForce GTX 1660 SUPER' }
+  s.runtimesChecked = true
+  s.values.frame_generator = 'dlss'
+  s.values.frame_generation = '2x'
+  s.packages = [{ id: 'dlss', status: 'Verified' }, { id: 'streamline', status: 'Missing' }, { id: 'mfg', status: 'Missing' }]
+  const note = s.runtimeNote('dlss')
+  assert.match(note, /Streamline is required/)
+  assert.doesNotMatch(note, /MFG-Unlocker/)
+  assert.deepEqual([...s.dlssFgStackState().missingIds], ['streamline'])
+  assert.equal(s.supportsLegacyMfgGpu(), false)
+  assert.doesNotMatch(s.upscalingPresetLabel(true), /MFG-Unlocker/)
+  assert.ok(s.graphicsPresets().every(preset => !preset.description.includes('MFG-Unlocker')))
 })
 
 test('Play and Settings install only missing components and preserve a custom graphics mix', async () => {

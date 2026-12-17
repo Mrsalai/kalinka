@@ -122,7 +122,13 @@ impl Runner {
         let installation = crate::instance::lock_runner(&app, &root, &launcher)?;
         let hardware = crate::hardware::detect();
         let vendor = hardware.vendor_id;
-        let nvidia = configure_for_vendor(&mut config, kind, vendor)?;
+        let nvidia = configure_for_vendor(
+            &mut config,
+            kind,
+            vendor,
+            &hardware.arch,
+            hardware.gpu.as_deref(),
+        )?;
         self.check_cancelled()?;
         let first = planned(&ctx, &config, &root, kind, false)?;
         self.check_cancelled()?;

@@ -126,22 +126,43 @@ pub(super) fn prepare_command_for_adapter(
     kind: Kind,
     warp: Option<&std::ffi::OsStr>,
 ) -> Result<Command> {
-    build(&LaunchContext, config, root, kind, warp, true)
+    // Keep launch-plan fixtures deterministic on every developer machine. These
+    // tests exercise the legacy RTX 20/30/40 path; Blackwell exclusion is covered
+    // by the architecture-specific resolver and vendor-configuration tests.
+    build_for_architecture(
+        &LaunchContext,
+        config,
+        root,
+        kind,
+        warp,
+        true,
+        Some("ada"),
+        Some("NVIDIA GeForce RTX 4070"),
+    )
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn dry_check(mut config: Config) -> Result<String> {
     config.validate()?;
     let ctx = LaunchContext::new(&mut config, Kind::Play)?;
-    configure_for_vendor(&mut config, Kind::Play, crate::hardware::detect().vendor_id)?;
+    let hardware = crate::hardware::detect();
+    configure_for_vendor(
+        &mut config,
+        Kind::Play,
+        hardware.vendor_id,
+        &hardware.arch,
+        hardware.gpu.as_deref(),
+    )?;
     let root = config.paths.larp_exe.parent().unwrap();
-    let child = build(
+    let child = build_for_architecture(
         &ctx,
         &config,
         root,
         Kind::Play,
         ctx.inherited("LARP_WARP"),
         false,
+        Some(&hardware.arch),
+        hardware.gpu.as_deref(),
     )?;
     ctx.preflight(&child, true)
 }
@@ -153,6 +174,19 @@ pub(super) fn build(
     kind: Kind,
     warp: Option<&std::ffi::OsStr>,
     write: bool,
+) -> Result<Command> {
+    build_for_architecture(ctx, config, root, kind, warp, write, None, None)
+}
+
+fn build_for_architecture(
+    ctx: &LaunchContext,
+    config: &Config,
+    root: &Path,
+    kind: Kind,
+    warp: Option<&std::ffi::OsStr>,
+    write: bool,
+    architecture: Option<&str>,
+    gpu_name: Option<&str>,
 ) -> Result<Command> {
     let paths = &config.paths;
     config::validate_runner_target(&paths.larp_exe)?;
@@ -329,7 +363,27 @@ pub(super) fn build(
             child.env("LARP_XESS_FG", mult);
         }
     } else {
-        match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some()) {
+        let detected_hardware = if architecture.is_none() || gpu_name.is_none() {
+            Some(crate::hardware::detect())
+        } else {
+            None
+        };
+        let architecture = architecture
+            .or_else(|| detected_hardware.as_ref().map(|hardware| hardware.arch.as_str()))
+            .unwrap_or("unknown");
+        let gpu_name = gpu_name.or_else(|| {
+            detected_hardware
+                .as_ref()
+                .and_then(|hardware| hardware.gpu.as_deref())
+        });
+        match resolve_mfg_unlocker(
+            root,
+            &paths.game_dir,
+            launch,
+            streamline_dir.is_some(),
+            &architecture,
+            gpu_name,
+        ) {
             Ok(Some(mfg)) => {
                 child.env("LARP_MFG_UNLOCKER", mfg);
                 if write && kind == Kind::Play {

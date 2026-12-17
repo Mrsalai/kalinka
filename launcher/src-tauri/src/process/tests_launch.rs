@@ -8,13 +8,27 @@ fn playtest_export_matches_full_and_play_without_writing() {
     fs::write(&cfg.paths.larp_exe, b"fixture").unwrap();
     cfg.launch.prepare_mode = "fast".into();
     for kind in [Kind::Shaders, Kind::Play] {
-        let dry = playtest_command(cfg.clone(), kind, 0x10de).unwrap();
+        let dry = playtest_command(
+            cfg.clone(),
+            kind,
+            0x10de,
+            "ada",
+            Some("NVIDIA GeForce RTX 4070"),
+        )
+        .unwrap();
         assert!(!cfg.paths.cache_dir.exists());
         assert!(!cfg.paths.data_dir.exists());
         assert!(!cfg.paths.game_dir.join("bindings.ini").exists());
         let mut normal = cfg.clone();
         normal.launch.prepare_mode = "full".into();
-        configure_for_vendor(&mut normal, kind, Some(0x10de)).unwrap();
+        configure_for_vendor(
+            &mut normal,
+            kind,
+            Some(0x10de),
+            "ada",
+            Some("NVIDIA GeForce RTX 4070"),
+        )
+        .unwrap();
         let live = planned(&LaunchContext, &normal, root, kind, false).unwrap();
         assert_eq!(dry.get_program(), live.get_program());
         assert_eq!(dry.get_current_dir(), live.get_current_dir());
@@ -38,10 +52,24 @@ fn playtest_migrates_legacy_launch_settings_like_gui_without_saving() {
         let original = serde_json::to_vec(&cfg).unwrap();
         fs::write(&path, &original).unwrap();
         let saved = Config::read_saved(root).unwrap().unwrap();
-        let dry = playtest_command(saved, Kind::Play, 0x10de).unwrap();
+        let dry = playtest_command(
+            saved,
+            Kind::Play,
+            0x10de,
+            "ada",
+            Some("NVIDIA GeForce RTX 4070"),
+        )
+        .unwrap();
         assert_eq!(fs::read(&path).unwrap(), original);
         let mut gui = Config::load(root).unwrap();
-        configure_for_vendor(&mut gui, Kind::Play, Some(0x10de)).unwrap();
+        configure_for_vendor(
+            &mut gui,
+            Kind::Play,
+            Some(0x10de),
+            "ada",
+            Some("NVIDIA GeForce RTX 4070"),
+        )
+        .unwrap();
         let live = planned(&LaunchContext, &gui, root, Kind::Play, false).unwrap();
         assert_eq!(dry.get_program(), live.get_program());
         assert!(dry.get_args().eq(live.get_args()));
@@ -500,17 +528,67 @@ fn mfg_unlocker_auto_resolves_and_requires_streamline() {
     let mut launch = config::LaunchOptions::default();
     assert!(launch.use_mfg_unlocker);
     assert_eq!(
-        resolve_mfg_unlocker(&root, &game, &launch, false).unwrap(),
+        resolve_mfg_unlocker(
+            &root,
+            &game,
+            &launch,
+            false,
+            "ada",
+            Some("NVIDIA GeForce RTX 4070"),
+        )
+        .unwrap(),
         None
     );
     assert_eq!(
-        resolve_mfg_unlocker(&root, &game, &launch, true).unwrap(),
+        resolve_mfg_unlocker(
+            &root,
+            &game,
+            &launch,
+            true,
+            "ada",
+            Some("NVIDIA GeForce RTX 4070"),
+        )
+        .unwrap(),
         Some(mfg.clone())
+    );
+    launch.mfg_unlocker = PathBuf::from("missing-custom.dll");
+    assert_eq!(
+        resolve_mfg_unlocker(
+            &root,
+            &game,
+            &launch,
+            true,
+            "blackwell",
+            Some("NVIDIA GeForce RTX 5070 Ti"),
+        )
+        .unwrap(),
+        None
+    );
+    // GTX 16 shares Turing with RTX 20 but is not an RTX adapter supported by MFG.
+    assert_eq!(
+        resolve_mfg_unlocker(
+            &root,
+            &game,
+            &launch,
+            true,
+            "turing",
+            Some("NVIDIA GeForce GTX 1660 SUPER"),
+        )
+        .unwrap(),
+        None
     );
 
     launch.use_mfg_unlocker = false;
     assert_eq!(
-        resolve_mfg_unlocker(&root, &game, &launch, true).unwrap(),
+        resolve_mfg_unlocker(
+            &root,
+            &game,
+            &launch,
+            true,
+            "ada",
+            Some("NVIDIA GeForce RTX 4070"),
+        )
+        .unwrap(),
         None
     );
 }
@@ -523,7 +601,7 @@ const OPTIONAL_OVERRIDES: &[&str] = &["LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP
 fn prepare_command_literal_keys() -> Vec<String> {
     let source = include_str!("environment.rs");
     let start = source
-        .find("fn build(")
+        .find("fn build_for_architecture(")
         .expect("command builder in environment.rs");
     // (up to its closing brace, the first line that is only `}`, whatever the line endings)
     let mut keys = Vec::new();

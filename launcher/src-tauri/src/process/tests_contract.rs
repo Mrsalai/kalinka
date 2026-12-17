@@ -423,10 +423,24 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
     config.launch.dlss_preset = "K".into();
     config.launch.dlss_int8 = "m-int8".into();
     for vendor in [None, Some(0x1002), Some(0x8086)] {
-        assert!(configure_for_vendor(&mut config.clone(), Kind::Profile, vendor).is_err());
+        assert!(configure_for_vendor(
+            &mut config.clone(),
+            Kind::Profile,
+            vendor,
+            "ampere",
+            Some("NVIDIA GeForce RTX 3070"),
+        )
+        .is_err());
         for kind in [Kind::Play, Kind::Shaders] {
             let mut effective = config.clone();
-            assert!(!configure_for_vendor(&mut effective, kind, vendor).unwrap());
+            assert!(!configure_for_vendor(
+                &mut effective,
+                kind,
+                vendor,
+                "ampere",
+                Some("NVIDIA GeForce RTX 3070"),
+            )
+            .unwrap());
             assert!(!effective.launch.use_mfg_unlocker);
             assert_eq!(effective.launch.dlss_preset, "default");
             assert_eq!(effective.launch.dlss_int8, "off");
@@ -434,9 +448,57 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
     }
     for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
         let mut effective = config.clone();
-        assert!(configure_for_vendor(&mut effective, kind, Some(0x10de)).unwrap());
+        assert!(configure_for_vendor(
+                &mut effective,
+                kind,
+                Some(0x10de),
+                "ampere",
+                Some("NVIDIA GeForce RTX 3070"),
+            )
+            .unwrap());
         assert_eq!(effective, config);
     }
+    for (architecture, gpu_name) in [
+        ("turing", "NVIDIA GeForce RTX 2080 Ti"),
+        ("ampere", "NVIDIA GeForce RTX 3070"),
+        ("ada", "NVIDIA GeForce RTX 4070"),
+    ] {
+        let mut effective = config.clone();
+        assert!(configure_for_vendor(
+            &mut effective,
+            Kind::Play,
+            Some(0x10de),
+            architecture,
+            Some(gpu_name),
+        )
+        .unwrap());
+        assert!(effective.launch.use_mfg_unlocker);
+    }
+    let mut gtx_16 = config.clone();
+    gtx_16.launch.mfg_unlocker = PathBuf::from("custom/MFGUnlocker.dll");
+    assert!(configure_for_vendor(
+        &mut gtx_16,
+        Kind::Play,
+        Some(0x10de),
+        "turing",
+        Some("NVIDIA GeForce GTX 1660 SUPER"),
+    )
+    .unwrap());
+    assert!(!gtx_16.launch.use_mfg_unlocker);
+    assert!(gtx_16.launch.mfg_unlocker.as_os_str().is_empty());
+    let mut blackwell = config.clone();
+    blackwell.launch.mfg_unlocker = PathBuf::from("custom/MFGUnlocker.dll");
+    assert!(configure_for_vendor(
+        &mut blackwell,
+        Kind::Play,
+        Some(0x10de),
+        "blackwell",
+        Some("NVIDIA GeForce RTX 5070 Ti"),
+    )
+    .unwrap());
+    assert!(!blackwell.launch.use_mfg_unlocker);
+    assert!(blackwell.launch.mfg_unlocker.as_os_str().is_empty());
+    assert_eq!(blackwell.launch.dlss_int8, config.launch.dlss_int8);
     config.paths.game_dir.clear();
     assert_command(
         &action(&config, root, Kind::Profile, false),

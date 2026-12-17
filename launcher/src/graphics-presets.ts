@@ -2,6 +2,7 @@ import { advancedEngineFields, graphicsTabFields, postfxFields, upscalingTabFiel
 import { t } from './i18n'
 import { flushSettingWrites, saveConfig } from './persistence'
 import { formatChoiceLabel, isNvidiaGpu, settingValue } from './render'
+import { supportsLegacyMfg } from './runtimePlan'
 import { state } from './state'
 import { type LaunchOptions, type Values } from './types'
 import { views } from './views'
@@ -25,6 +26,7 @@ function presetOverrides(): [string, string][] {
 }
 
 function upscalingPreset(nvidia: boolean, mode: string): GraphicsPreset {
+  const legacyMfg = nvidia && supportsLegacyMfg(state.hardware)
   const provider = nvidia ? 'dlss' : 'fsr'
   const settings: Values = {
     upscaler: provider, upscaler_mode: mode, frame_generator: provider, frame_generation: '2x',
@@ -32,11 +34,12 @@ function upscalingPreset(nvidia: boolean, mode: string): GraphicsPreset {
   // Compute the writable subset once. Matching, preview and apply must agree.
   for (const [key] of presetOverrides()) delete settings[key]
   if (nvidia) settings.reflex = 'on'
-  return { launch: nvidia ? { useMfgUnlocker: true } : {}, settings }
+  return { launch: legacyMfg ? { useMfgUnlocker: true } : {}, settings }
 }
 
 function graphicsPresets() {
   const nvidia = isNvidiaGpu()
+  const legacyMfg = nvidia && supportsLegacyMfg(state.hardware)
   return profiles.map(profile => {
     const { launch, settings } = upscalingPreset(nvidia, profile.mode)
     launch.console = profile.console
@@ -49,7 +52,7 @@ function graphicsPresets() {
       profile.console === 'series-s' ? 'Series S' : 'Series X',
       ...(presetOverrides().length
         ? [upscalingPresetLabel(nvidia, profile.mode)]
-        : [t('{0} {1} + {0} FG 2×', nvidia ? 'DLSS' : 'FSR', mode), ...(nvidia ? [t('Reflex and MFG-Unlocker on')] : [])]),
+        : [t('{0} {1} + {0} FG 2×', nvidia ? 'DLSS' : 'FSR', mode), ...(nvidia ? [t(legacyMfg ? 'Reflex and MFG-Unlocker on' : 'Reflex on')] : [])]),
       t('Textures {0}', formatChoiceLabel(profile.texture)),
       t('Draw distance {0}', profile.draw), t('Crowds and traffic {0}', profile.density),
       t('Motion blur and depth of field {0}', formatChoiceLabel(profile.blur)),
@@ -100,18 +103,23 @@ function applyGraphicsPreset(id: string): void {
 }
 
 function upscalingPresetLabel(nvidia: boolean, mode = 'quality'): string {
+  const legacyMfg = nvidia && supportsLegacyMfg(state.hardware)
   const overrides = presetOverrides()
   if (overrides.length) {
     const { settings } = upscalingPreset(nvidia, mode)
     const applied = ['upscaler', 'upscaler_mode', 'frame_generator', 'frame_generation']
       .filter(key => key in settings)
       .map(key => t('{0}: {1}', t(state.definitions.get(key)?.label ?? key), formatChoiceLabel(settings[key])))
-    if (nvidia) applied.push(t('Reflex and MFG-Unlocker on'))
+    if (nvidia) applied.push(t(legacyMfg ? 'Reflex and MFG-Unlocker on' : 'Reflex on'))
     const excluded = overrides.map(([key, value]) =>
       t('{0}: {1}', t(state.definitions.get(key)?.label ?? key), formatChoiceLabel(value)))
     return [...applied, t('Unchanged by preset · {0}', excluded.join(', '))].join(' · ')
   }
-  return nvidia ? t('DLSS Quality + DLSS FG 2× + Reflex + MFG-Unlocker') : t('FSR Quality + FSR FG 2×')
+  return nvidia
+    ? t(legacyMfg
+      ? 'DLSS Quality + DLSS FG 2× + Reflex + MFG-Unlocker'
+      : 'DLSS Quality + DLSS FG 2× + Reflex')
+    : t('FSR Quality + FSR FG 2×')
 }
 
 // The Settings shortcut changes only upscaling and frame generation.
