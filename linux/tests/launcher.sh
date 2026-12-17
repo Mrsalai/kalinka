@@ -208,9 +208,9 @@ LARP_LOG_FILE='' bash "$run" --config 2> "$scratch/notice"
 grep -Fxq '' "$RECORD.log-path"
 grep -Fxq keep "$LARP_LINUX_CACHE/last-run.log"
 [[ $(< "$scratch/notice") != *last-run.log* ]]
-LARP_LOG_FILE='/run/media/deck/My Logs/session.log' bash "$run" --config
-grep -Fxq 'Z:\run\media\deck\My Logs\session.log' "$RECORD.log-path"
-grep -Fq '/run/media/deck/My Logs' "$RECORD.env"
+LARP_LOG_FILE='/run/media/deck/My Logs/日本 %1/session.log' bash "$run" --config
+grep -Fxq 'Z:\run\media\deck\My Logs\日本 %1\session.log' "$RECORD.log-path"
+grep -Fq '/run/media/deck/My Logs/日本 %1' "$RECORD.env"
 LARP_LOG_FILE='C:\logs\session.log' bash "$run" --config
 grep -Fxq 'C:\logs\session.log' "$RECORD.log-path"
 
