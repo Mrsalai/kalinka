@@ -8,6 +8,8 @@ use larp_shader::emit;
 pub(crate) const AMD: u32 = 0x1002;
 pub(crate) const NVIDIA: u32 = 0x10de;
 const INTEL: u32 = 0x8086;
+/// Apple's PCI vendor ID, for the adapter of Wine on macOS (D3DMetal).
+const APPLE: u32 = 0x106b;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Vendor {
@@ -414,6 +416,22 @@ pub(crate) fn policy() -> &'static HostPolicy {
     HOST.get().unwrap_or_else(|| &UNSELECTED)
 }
 
+/// Under Wine on macOS, D3D12 is Apple's D3DMetal on an Apple GPU, but its
+/// adapter reports a PC vendor ID (NVIDIA or AMD, depending on the version).
+/// PC vendor policy and NVIDIA/AMD-only paths must not follow that ID.
+fn host_vendor_for(macos: bool, vendor_id: u32) -> Vendor {
+    if macos {
+        Vendor::Other(APPLE)
+    } else {
+        Vendor::from(vendor_id)
+    }
+}
+
+/// The vendor of the host adapter whose DXGI description reports `vendor_id`.
+pub(crate) fn host_vendor(vendor_id: u32) -> Vendor {
+    host_vendor_for(crate::host::on_macos(), vendor_id)
+}
+
 /// Before any worker, heap probe or cache key (vodka-rdna 830c64b, 48f5910).
 pub(crate) fn init(
     vendor_id: u32,
@@ -425,7 +443,11 @@ pub(crate) fn init(
     let _guard = PUBLICATION.lock().unwrap();
     assert!(STAND_IN.get().is_none(), "measurement fixtures cannot select a device");
     HOST.get_or_init(|| {
-        let vendor = Vendor::from(vendor_id);
+        let vendor = host_vendor(vendor_id);
+        if vendor.id() != vendor_id {
+            tracing::info!(reported = format_args!("{vendor_id:#06x}"), used = format_args!("{:#06x}", vendor.id()),
+                "host policy: Wine on macOS (D3DMetal), the adapter's PC vendor ID is not used");
+        }
         let mut policy = HostPolicy::detect(vendor, device_id, name, crate::host::on_wine(), umd, |key| {
             std::env::var(key)
         });
@@ -640,6 +662,16 @@ mod tests {
 
     fn defaults(vendor: u32, id: u32, wine: bool) -> HostPolicy {
         HostPolicy::defaults(Vendor::from(vendor), id, "", wine, || None)
+    }
+
+    #[test]
+    fn macos_adapter_is_neither_amd_nor_nvidia() {
+        for id in [AMD, NVIDIA, INTEL, APPLE] {
+            let vendor = host_vendor_for(true, id);
+            assert_eq!(vendor, Vendor::Other(APPLE));
+            assert_eq!(GpuFamily::detect(vendor, 0x2684, "AMD Compatibility Mode"), GpuFamily::Other);
+            assert_eq!(host_vendor_for(false, id), Vendor::from(id));
+        }
     }
 
     #[test]
@@ -1358,7 +1390,7 @@ mod tests {
             ("dxgi.rs", "vendor: crate::vendor::AMD,"),
             (
                 "host.rs",
-                "if crate::vendor::Vendor::from(vendor) == crate::vendor::Vendor::Nvidia {",
+                "if crate::vendor::host_vendor(vendor) == crate::vendor::Vendor::Nvidia {",
             ),
             (
                 "host.rs",
