@@ -191,6 +191,12 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// Tests only: frames begun, as the frames of frame waits that ended.
+#[cfg(test)]
+pub(crate) fn advance_frames(by: u64) {
+    FRAME.fetch_add(by, Ordering::Relaxed);
+}
+
 /// Per event kind (origin, vblank, flip and later kinds): the last tick a
 /// wait for it ended on.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
