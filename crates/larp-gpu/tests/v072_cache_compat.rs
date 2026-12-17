@@ -220,7 +220,8 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "2bdc31ad610f1b1252d46d5e030d7621a26129037e6a9c9a7736866b106a529d",
+        // Includes the wide local shadow filter adjustment pinned below.
+        "739c694e8a3ffa7d06e1aa833aa58efec25d0795c1fa485cb633dd852bdd4fd7",
     );
 }
 
@@ -275,13 +276,16 @@ fn shipped_replacements() {
         "missing {}: build larp first or set VODKA_SHADER_REPLACE_DIR to a staged shader-replace folder",
         dir.display()
     );
-    let expected: BTreeMap<_, _> = SHA256SUMS
+    let mut expected: BTreeMap<_, _> = SHA256SUMS
         .lines()
         .map(|line| {
             let (digest, name) = line.split_once("  ").unwrap();
             (name, digest)
         })
         .collect();
+    // Preserve the published list. Only the wide local shadow filter was rebuilt.
+    let filter = expected.get_mut("b1eb5db361c10621.compute.dxil").unwrap();
+    *filter = "f86b5e84eeaf263166fc67732f7de4b4ca68b846b6c646ecb6a5dc44b37d53e3";
     assert_eq!(expected.len(), 183);
     let mut names = Vec::new();
     for path in files(&dir) {

@@ -19,7 +19,7 @@
 // weighted means of value and class the same way (0x2464). The lanes whose cell value at +0xa0 is above 10 and
 // whose class is 0 (0x21ec, 0x221c, 0x2240) store instead the square root of the sum of their value and the values
 // of eight lanes of the wave at dx, dy = +-2 (below, "The eight reads"). The constants' names are not read; the
-// arithmetic and the addresses are the console's.
+// reference arithmetic above is the console's. The byte-atlas adjustment is described below.
 //
 // Made from the translation, decompiled, its bindings restored as shaders/replace/README.md states them: heap views
 // through ResourceDescriptorHeap typed as the translation's handles (Texture2D<float4>, RWTexture2D<float4>,
@@ -99,6 +99,8 @@
 // store and read of it here; the tiled lighting reads the byte as a plain visibility (byte / 255), which the
 // console's layout breaks into blocks. The other replacements of the same atlas and its two translated writers
 // (e6ac855a4cddb16d and eb9a057a81d18c42, crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
+// The byte atlas also needs visibility in [0, 1] before the square root. A sum of nine
+// samples can exceed 1 and saturate the stored byte. Average only the wide class-zero result.
 
 static uint _167;
 
@@ -1552,6 +1554,8 @@ void comp_main()
         _5309 = xch[_5305];
     }
     float _5347 = asfloat(_5309) + asfloat(_5303);
+    // Only _4913 selects this sum. Keep the half-width atlas and _4852 unchanged.
+    if ((_175 & 1u) == 0u) _5347 = saturate(_5347 * (1.0f / 9.0f));
     uint _5349 = _4913 ? asuint(_5347) : _4852;
     float _5355 = 0.5f + asfloat(_1102 ? (_4850 ? _1074 : (_1102 ? asuint((_4837 || (_4843 == 0.0f)) ? 0.0f : _4844) : _4805)) : _4805);
     uint _5369 = _1102 ? ((_925 ? false : (0.0f == asfloat(_4824))) ? 0u : (_1102 ? uint(asfloat(_1102 ? asuint(_5355) : _5349)) : _5349)) : _5349;
