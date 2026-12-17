@@ -2158,7 +2158,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::sharpen::record_from(list, state, &src, out, hdr, strength, mode);
             }
             if let Some(ref out_tex) = out_res {
-                crate::capture::photo::maybe_capture_dlss_output(&list.list, out_tex, pre_exposure);
+                if let Some(guard) =
+                    crate::capture::photo::maybe_capture_dlss_output(&list.list, out_tex, pre_exposure)
+                {
+                    list.hold(Box::new(guard));
+                }
             }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.

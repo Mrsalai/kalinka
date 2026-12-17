@@ -10,8 +10,9 @@ use anyhow::{Result, bail, ensure};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
-    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_TRANSITION_BARRIER, ID3D12Device,
+    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_RESOURCE_UAV_BARRIER, ID3D12Device,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -47,26 +48,52 @@ pub(crate) struct RawSceneReadback {
 static RAW_REQUESTED: AtomicBool = AtomicBool::new(false);
 static RAW_SLOT: Mutex<Option<RawSceneReadback>> = Mutex::new(None);
 
+/// Held by `HostList::hold(...)` so the readback buffer is only published to
+/// `RAW_SLOT` once the GPU has completely finished executing the DLSS command
+/// list and `HostList` retires/resets it. Eliminates partial/black scanlines.
+pub(crate) struct RawSceneCompletion(Option<RawSceneReadback>);
+
+// SAFETY: `ID3D12Resource` is thread-safe (COM agile / free-threaded).
+unsafe impl Send for RawSceneCompletion {}
+
+impl Drop for RawSceneCompletion {
+    fn drop(&mut self) {
+        if let Some(rb) = self.0.take() {
+            let mut slot = RAW_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(rb);
+        }
+    }
+}
+
 /// Called right after DLSS writes its full-resolution linear HDR output buffer.
 /// Fast-path is a single relaxed atomic load (~0 ns when no photo is pending).
+/// Returns a completion guard that MUST be passed to `HostList::hold(...)` so
+/// the readback buffer is only exposed after the GPU finishes `CopyTextureRegion`.
 pub(crate) fn maybe_capture_dlss_output(
     list: &ID3D12GraphicsCommandList,
     out: &ID3D12Resource,
     pre_exposure: f32,
-) {
+) -> Option<RawSceneCompletion> {
     if !RAW_REQUESTED.load(Relaxed) {
-        return;
+        return None;
     }
     if !RAW_REQUESTED.swap(false, Relaxed) {
-        return;
+        return None;
     }
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: live D3D12 resource; queries owning ID3D12Device.
     if unsafe { out.GetDevice(&mut device) }.is_err() {
-        return;
+        return None;
     }
-    let Some(device) = device else {
-        return;
+    let device = device?;
+    let uav_flush = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: unsafe { std::mem::transmute_copy(out) },
+            }),
+        },
     };
     let to_copy = D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -94,19 +121,18 @@ pub(crate) fn maybe_capture_dlss_output(
     };
     // SAFETY: open graphics command list and valid resource in UNORDERED_ACCESS state.
     let readback = unsafe {
-        list.ResourceBarrier(&[to_copy]);
+        list.ResourceBarrier(&[uav_flush, to_copy]);
         let rb = super::read_back(&device, list, out);
         list.ResourceBarrier(&[to_uav]);
         rb
     };
-    if let Some((buffer, footprint)) = readback {
-        let mut slot = RAW_SLOT.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = Some(RawSceneReadback {
+    readback.map(|(buffer, footprint)| {
+        RawSceneCompletion(Some(RawSceneReadback {
             buffer,
             footprint,
             pre_exposure,
-        });
-    }
+        }))
+    })
 }
 
 pub(crate) fn has_raw_scene() -> bool {
@@ -208,10 +234,9 @@ impl PhotoRequests {
         }
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, pending)) = slot.as_mut() {
-            // If the request wants the pre-tonemap linear HDR buffer from DLSS
-            // and arrived mid-frame after this frame's DLSS dispatch already ran,
-            // wait up to 2 presents so the next DLSS dispatch populates RAW_SLOT.
-            if pending.want_raw && crate::dlss::on() && !has_raw_scene() && pending.skips < 2 {
+            // Wait up to 8 presents for the DLSS command list to finish executing
+            // on the GPU and publish its completed readback via RawSceneCompletion.
+            if pending.want_raw && crate::dlss::on() && !has_raw_scene() && pending.skips < 8 {
                 pending.skips += 1;
                 return None;
             }
