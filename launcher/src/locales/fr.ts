@@ -322,6 +322,8 @@ export default {
   "Network request failed.": "Échec de la requête réseau.",
   "GPU crash details": "Détails des plantages du GPU",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "Enregistre plus de détails dans launcher.log en cas de plantage du GPU. Peut réduire les performances.",
+  "Diagnostic Mode": "Mode diagnostic",
+  "Write detailed logs, GPU crash details and a crash dump next to crashes.log, to report a problem. May reduce performance.": "Écrit des journaux détaillés, les détails des plantages du GPU et un fichier de vidage à côté de crashes.log, pour signaler un problème. Peut réduire les performances.",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "Cette version nécessite un processeur x86-64-v3. Fonctions indisponibles : {0}.",
   "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.": "Le dossier shader-replace est introuvable à côté de vodka.exe. Extrayez toute l’archive vodka-win64.zip, y compris shader-replace, dans un seul dossier.",
   "Another launcher operation is in progress": "Une autre opération est en cours dans le lanceur",

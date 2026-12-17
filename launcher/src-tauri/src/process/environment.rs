@@ -370,8 +370,16 @@ pub(super) fn build(
     // GPU crash diagnostics: the engine's device-removed data (DRED) switch,
     // set only when on. Not managed: a `LARP_D3D12_DRED` a user set by hand
     // is a diagnostic override and still reaches the game with this off.
-    if launch.gpu_crash_diagnostics {
+    if launch.gpu_crash_diagnostics || launch.diagnostic_mode {
         child.env("LARP_D3D12_DRED", "1");
+    }
+    // Diagnostic Mode: the layer's own debug lines with thread, file and
+    // line, panic backtraces, and the loaded modules and a minidump next to
+    // crashes.log on a crash. Set only when on, like the switch above.
+    if launch.diagnostic_mode {
+        child
+            .env("LARP_DIAGNOSTIC", "1")
+            .env("LARP_LOG", "info,larp=debug");
     }
     // Auto inherits both overrides, including a disabled HID reader. Native
     // wins over SDL in the runtime, so reset that preference when requesting

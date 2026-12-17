@@ -325,6 +325,8 @@ export default {
   "Network request failed.": "網路要求失敗。",
   "GPU crash details": "GPU 當機詳情",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "GPU 當機時將更多資訊儲存至 launcher.log。可能會降低效能。",
+  "Diagnostic Mode": "診斷模式",
+  "Write detailed logs, GPU crash details and a crash dump next to crashes.log, to report a problem. May reduce performance.": "將詳細日誌、GPU 當機詳情和當機傾印檔寫到 crashes.log 旁邊，用於回報問題。可能會降低效能。",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "此版本需要支援 x86-64-v3 的處理器。無法使用的功能：{0}。",
   "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.": "vodka.exe 所在的目錄中缺少 shader-replace 資料夾。請將 vodka-win64.zip 的所有內容（包括 shader-replace）解壓縮到同一個資料夾。",
   "Another launcher operation is in progress": "啟動器正在執行其他操作",

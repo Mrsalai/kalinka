@@ -243,6 +243,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'diagnosticMode',
+    label: 'Diagnostic Mode',
+    description: 'Write detailed logs, GPU crash details and a crash dump next to crashes.log, to report a problem. May reduce performance.',
+    control: 'toggle',
+  },
+  {
     key: 'lazyPipelines',
     label: 'Lazy Pipeline Compilation',
     description: 'Loads faster but new areas may stutter the first time.',
@@ -545,6 +551,7 @@ export const advancedEngineFields: string[] = [
   'prepareMode',
   'lazyPipelines',
   'gpuCrashDiagnostics',
+  'diagnosticMode',
   'subrenderWorkers',
   'mipBias',
   'streamBudget',

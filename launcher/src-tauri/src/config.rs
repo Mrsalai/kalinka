@@ -108,6 +108,8 @@ pub struct LaunchOptions {
     /// Restore missing rainfall during free roam.
     pub rain_fix: bool,
     pub gpu_crash_diagnostics: bool,
+    /// Diagnostic Mode: verbose logs, GPU crash details and crash minidumps.
+    pub diagnostic_mode: bool,
     #[serde(flatten, with = "ds_input")]
     pub ds_input: PlayStationInput,
     pub ds_triggers: bool,
@@ -184,6 +186,7 @@ impl Default for LaunchOptions {
             weather_fix: false,
             rain_fix: false,
             gpu_crash_diagnostics: false,
+            diagnostic_mode: false,
             ds_input: PlayStationInput::Auto,
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
