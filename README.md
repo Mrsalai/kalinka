@@ -323,7 +323,7 @@ Every run of 4 minutes or more in the world. Each sample is the title's frame ra
 
 </details>
 
-Longest run: 68 minutes at 1080p output and 720p draw, median 22.9 fps, 5th percentile 20.4, no crash.
+Longest run: 68 minutes at 1080p output and 720p draw, median 22.9 fps, 5th percentile 20.4, no crash in that run (other runs had device removals; see "Still open" above).
 
 ### Offline shader prewarming
 
