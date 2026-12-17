@@ -73,7 +73,15 @@ pub(crate) fn car_name(model_hash: u32) -> Option<&'static str> {
     static MAP: OnceLock<HashMap<u32, String>> = OnceLock::new();
     MAP.get_or_init(|| {
         // The model name is the in-game name: "sultan" -> "Sultan".
-        CAR_NAMES.iter().map(|name| (joaat(name), name[..1].to_uppercase() + &name[1..])).collect()
+        let mut m: HashMap<u32, String> =
+            CAR_NAMES.iter().map(|name| (joaat(name), name[..1].to_uppercase() + &name[1..])).collect();
+        // The game's own "Make Model" names win over the capitalised guesses.
+        for full in GAME_NAMES {
+            if let Some((_, model)) = full.split_once(' ') {
+                m.insert(joaat(&model.replace(' ', "")), (*full).to_owned());
+            }
+        }
+        m
     })
     .get(&model_hash)
     .map(String::as_str)
@@ -92,6 +100,23 @@ pub(crate) fn joaat(name: &str) -> u32 {
     h ^= h >> 11;
     h.wrapping_add(h << 15)
 }
+
+/// Vehicle names as the game lists them in memory ("Make Model", read live on
+/// build 1.0.2.1); the model part hashes to the model's hash, which was
+/// checked for six of them. Mission and one-off variants are not in the list.
+const GAME_NAMES: &[&str] = &[
+    "Albany Manana", "Albany Hermes", "Vapid Slamvan", "Albany Emperor", "Albany Primo",
+    "Albany Vstr", "Annis Elegy", "Annis Hellion", "BF Arcturus", "BF Bandito", "BF Injection",
+    "BF Greta", "BF Allander", "Bravado Bison", "Bravado Bogan", "Bravado Dorado",
+    "Bravado Youga", "Canis Mesa", "Canis Crawler", "Canis Kamacho", "Declasse Akane",
+    "Declasse Tulip", "Declasse Vamos", "Dinka Blista", "Dinka Sugoi", "Emperor Vectre",
+    "Emperor Sultan", "Karin Futo", "Karin Rebel", "Karin Asterope", "Karin Feroci",
+    "Karin Intruder", "Karin Vivante", "Obey Animus", "Obey Drafter", "Obey Tailgater",
+    "Pfister Neon", "Pfister Comet", "Pfister Astron", "Vapid Hustler", "Vapid Marshall",
+    "Vapid Caracara", "Vapid Ganado", "Vapid Montagne", "Vapid Riata", "Vapid Lowline",
+    "Vapid Stanier", "Vapid Aleutian", "Vapid Rumpo", "Vapid Shifter", "Vapid Speedo",
+    "Willard Grouse", "Willard Lasso",
+];
 
 /// Model names (as the game stores them) of the vehicles we can name. Only
 /// "sultan" and "elegy" were read from the running game; the rest are model
@@ -392,11 +417,11 @@ mod tests {
     fn known_cars_are_named_by_their_game_name() {
         assert_eq!(joaat("sultan"), 0x39da_2754);
         assert_eq!(joaat("elegy"), 0x0bba_2261);
-        assert_eq!(details_line(Activity::Driving, Some(0x39da_2754)), "Driving a Sultan");
-        assert_eq!(details_line(Activity::Driving, Some(joaat("TAILGATER"))), "Driving a Tailgater");
+        assert_eq!(details_line(Activity::Driving, Some(0x39da_2754)), "Driving an Emperor Sultan");
+        assert_eq!(details_line(Activity::Driving, Some(joaat("TAILGATER"))), "Driving an Obey Tailgater");
         assert_eq!(details_line(Activity::Flying, Some(joaat("buzzard"))), "Flying a Buzzard");
         assert_eq!(details_line(Activity::Boating, Some(joaat("tropic"))), "Out on the water in a Tropic");
-        assert_eq!(details_line(Activity::Passenger, Some(0x0bba_2261)), "Riding in an Elegy");
+        assert_eq!(details_line(Activity::Passenger, Some(0x0bba_2261)), "Riding in an Annis Elegy");
         assert_eq!(details_line(Activity::Driving, Some(1)), "Driving an unknown vehicle");
         // No car, or not in a car: the plain activity line.
         assert_eq!(details_line(Activity::Driving, None), "Cruising Leonida");
