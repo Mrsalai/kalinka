@@ -272,16 +272,22 @@ fn submit_cut(this: This, lists: &[This]) {
     let late = first > 0 && crate::host::late();
     // A concurrent signal or wait on this title queue goes after every
     // group of the immediate submission.
-    let sent = late && crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
+    let to = crate::queues::for_kind(queue(this).kind);
+    let sent = if late { crate::host::sendprep::execute(host, &lists[..first], to) } else { None };
     drop(held);
-    if late && !sent {
+    if let Some(count) = sent {
+        // Count a split send once, after both ordering locks are released.
+        if to == crate::queues::GRAPHICS {
+            crate::dlssfg::graphics_submitted(host, count);
+        }
+    } else if late {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
         let (taken, order) = crate::list::detach(&lists[..first]);
         crate::list::mark_sent(&taken, &order);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
-    } else if first > 0 && !late {
+        host.execute_late(taken, order, to, [0; 2]);
+    } else if first > 0 {
         execute_borrowed(host, &lists[..first]);
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that

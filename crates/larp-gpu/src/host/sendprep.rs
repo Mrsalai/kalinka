@@ -546,19 +546,19 @@ impl Drop for Clear {
     }
 }
 
-/// From `crate::queue`'s `submit_cut`, for the lists of a call that run at
-/// once, sent ahead ([`super::late`]): `false` with the switch off (the
-/// caller sends them as before), else they are sent here.
-pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool {
+/// Return the number of submitted host lists across all groups, or None
+/// when the caller must send the lists itself. The caller still holds the
+/// title queue lock, so it handles any presentation after releasing it.
+pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> Option<usize> {
     let m = mode();
     if m == OFF {
-        return false;
+        return None;
     }
     line_due();
     add(CALLS, 1);
     if lists.len() < 2 {
         add(SMALL, 1);
-        return false;
+        return None;
     }
     let sent = host.signalled[queue].load(Acquire);
     if !should_split(sent, split_max_inflight(), || {
@@ -566,26 +566,27 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         unsafe { host.fences[queue].GetCompletedValue() }
     }) {
         add(BUSY, 1);
-        return false;
+        return None;
     }
     let threshold = min_weight();
     if quick_weight(lists, threshold) < threshold {
         add(SMALL, 1);
-        return false;
+        return None;
     }
     let planning = Instant::now();
     let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
     let plan = plan_with(lists, threshold);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     let bounds = match plan.cuts {
-        Cuts::Fallback => return false,
+        Cuts::Fallback => return None,
         Cuts::Whole => {
-            // Returning false here would release both ordering locks. A
+            // Returning None here would release both ordering locks. A
             // signal could pass us or another call could take the owed copy.
             let (taken, order) = crate::list::detach(lists);
             crate::list::mark_sent(&taken, &order);
+            let count = order.len();
             drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
-            return true;
+            return Some(count);
         }
         Cuts::Split(bounds) => bounds,
     };
@@ -619,8 +620,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             add(UNMATCHED, 1);
         }
         crate::list::mark_sent(&taken, &order);
+        let count = order.len();
         drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
-        return true;
+        return Some(count);
     }
     CALL.with(|c| {
         *c.borrow_mut() = Some(Call {
@@ -637,6 +639,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             prepared: Vec::new(),
         })
     });
+    let mut count = 0;
     for g in 0..groups {
         CALL.with(|c| {
             if let Some(call) = c.borrow_mut().as_mut() {
@@ -645,6 +648,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         });
         let (taken, order) = crate::list::detach(&lists[bounds[g]..bounds[g + 1]]);
         crate::list::mark_sent(&taken, &order);
+        count += order.len();
         submitted = host.execute_late_group(taken, order, queue, [0; 2], submitted);
     }
     drop(submitted);
@@ -657,7 +661,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         let advance: u64 = sends[..sends.len() - 1].iter().map(|&t| last.duration_since(t).as_micros() as u64).sum();
         add(ADVANCE_US, advance);
     }
-    true
+    Some(count)
 }
 
 /// `Host::submit`, on entry.
