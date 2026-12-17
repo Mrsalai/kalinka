@@ -972,7 +972,11 @@ test('catalogs cover launcher controls, messages and runtime descriptions', asyn
     assert.notEqual(backendText('The game could not read packs.rpf. Verify your game files and try again.'), 'The game could not read packs.rpf. Verify your game files and try again.')
     const pack = 'One or more files differ from the bundled shader pack. Restore the entire shader-replace folder from the matching release.'
     assert.notEqual(backendText(pack), pack, code)
-    assert.ok(!backendText(pack + ' Extra native hint.').startsWith('One or more'), code)
+    const hinted = backendText(pack + ' Extra native hint.')
+    assert.ok(!hinted.startsWith('One or more') && hinted.endsWith(' Extra native hint.'), code)
+    const error = 'Missing nvidia-od/191ecaed66eea3b1.compute.dxil (os error 2)'
+    const unverified = backendText('Cannot verify the bundled shader pack (' + error + '). Restore the entire shader-replace folder from the matching release. Extra native hint.')
+    assert.ok(unverified.includes(error) && !unverified.startsWith('Cannot') && unverified.endsWith(' Extra native hint.'), code)
     const retired = backendText('Retired shader file 64ea0f3428db6a24.pixel.dxil found. Restore shader-replace from the matching release.')
     assert.ok(retired.includes('64ea0f3428db6a24.pixel.dxil') && !retired.startsWith('Retired'), code)
     assert.equal(backendText('untouched diagnostic 0x1234'), 'untouched diagnostic 0x1234')

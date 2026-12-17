@@ -113,6 +113,7 @@ export default {
   "The game ran out of virtual memory (os error 1455). Close heavy apps and check RAM and swap in System.": "Игре не хватило виртуальной памяти (ошибка ОС 1455). Закройте приложения, расходующие много памяти, и проверьте ОЗУ и подкачку в разделе «Система».",
   "The shader-replace folder has no VODKA shader files. Extract shader-replace again from the complete release archive.": "В папке shader-replace нет шейдеров VODKA. Заново извлеките папку shader-replace из полного архива релиза.",
   "One or more files differ from the bundled shader pack. Restore the entire shader-replace folder from the matching release.": "Один или несколько файлов отличаются от входящего в комплект пакета шейдеров. Восстановите всю папку shader-replace из архива соответствующего релиза.",
+  "Cannot verify the bundled shader pack ({0}). Restore the entire shader-replace folder from the matching release.": "Не удалось проверить входящий в комплект пакет шейдеров ({0}). Восстановите всю папку shader-replace из архива соответствующего релиза.",
   "Retired shader file {0} found. Restore shader-replace from the matching release.": "Найден выведенный из использования файл шейдера {0}. Восстановите папку shader-replace из архива соответствующего релиза.",
   "Turn on HDR in your display settings first.": "Сначала включите HDR в настройках экрана.",
   "Use bundled core": "Использовать ядро из комплекта",
