@@ -397,6 +397,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+            // A mark of its own, as DLSS and XeSS take: else the runtime's
+            // passes are summed under the title's draw or dispatch ahead of
+            // it (`LARP_CARD_TIMES`, the profiler's zones).
+            crate::cardzones::own(list, "layer: upscaler (FSR)");
             result = Some(context.record(title.reset != 0, |handle, reset| {
                 d.reset = u8::from(reset);
                 // SAFETY: the runtime's context, an open host list and live host resources.
