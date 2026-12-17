@@ -436,6 +436,17 @@ impl Pending {
         }
     }
 
+    #[cfg(feature = "ntc")]
+    pub(crate) fn ntc_of(base: &Arc<Pending>) -> Pending {
+        let shaders = base.shaders.iter().map(|s| {
+            if s.stage != "pixel" { return s.clone(); }
+            super::ntc_shader(s)
+        }).collect();
+        let mut variant = Pending::new(shaders, base.graphics.clone());
+        variant.key = blake3::hash(format!("{} ntc resident v1", base.key).as_bytes()).to_hex()[..32].to_owned();
+        variant
+    }
+
     /// What the quad mask variant of `base`'s host pipeline is made from
     /// (`super::quad_pipeline`): the same shaders and graphics state, and a key
     /// of its own.
@@ -1648,6 +1659,26 @@ static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
     shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+}
+
+/// One bounded submission worker keeps variant translation off the draw thread.
+#[cfg(feature = "ntc")]
+pub(crate) fn request_ntc_background(p: Arc<Pending>) -> bool {
+    static SENDER: OnceLock<std::sync::mpsc::SyncSender<Arc<Pending>>> = OnceLock::new();
+    let sender = SENDER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<Pending>>(32);
+        std::thread::Builder::new().name("ntc-pipeline-submit".into()).spawn(move || {
+            for pending in rx {
+                let _ = pending.asked.compare_exchange(u64::MAX, crate::frame::current(), Ordering::Relaxed, Ordering::Relaxed);
+                start(&pending, REQUESTED);
+                while pending.made.get().is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }).expect("NTC pipeline submission worker");
+        tx
+    });
+    sender.try_send(p).is_ok()
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -4425,6 +4456,8 @@ mod tests {
             stage,
             hash: hash.to_owned(),
             cull: false,
+            #[cfg(feature = "ntc")]
+            ntc_variant: false,
             container: Vec::new(),
             builder_spilled: OnceLock::new(),
             compile_started: Default::default(),

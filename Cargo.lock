@@ -364,6 +364,7 @@ dependencies = [
  "blake3",
  "larp-tracy",
  "thiserror",
+ "tracing",
  "windows",
  "windows-sys",
  "zlib-rs",

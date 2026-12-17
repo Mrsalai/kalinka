@@ -332,6 +332,8 @@ fn build() -> Arc<BuildState> {
         }
         let settings = emit::effective_settings();
         let ready = warp || (selected && settings.view_heap != 0 && settings.view_title != 0);
+        // NTC variants use their own direct translation path and never
+        // change the native cache or pipeline manifest identity.
         let settings_hash = emit::settings_hash(&settings);
         let signature = settings_hash[..16].try_into().unwrap();
         let eligible = ready
@@ -420,6 +422,12 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
 }
 pub(crate) fn host_shader_quad_unpromoted(container: &[u8]) -> Result<HostShader, String> {
     translation(container, Variant::QuadUnpromoted)
+}
+
+/// NTC variants are deliberately separate from the native shader cache.
+#[cfg(feature = "ntc")]
+pub(crate) fn host_shader_ntc(container: &[u8]) -> Result<HostShader, String> {
+    translate_uncached(container, Variant::Base, postfx_strips(container))
 }
 
 fn translate_uncached(c: &[u8], variant: Variant, strips: Strips) -> Result<HostShader, String> {

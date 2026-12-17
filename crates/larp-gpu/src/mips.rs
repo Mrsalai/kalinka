@@ -248,6 +248,17 @@ use crate::descriptor::View;
 use crate::host::{FastHash, FastMap};
 use crate::texevents::{Hosted, Shape};
 
+mod experiment;
+
+/// A bounded pass over previously recorded NTC candidates before the world
+/// starts. The first streaming of a new texture still discovers it later.
+#[cfg(feature = "ntc")]
+pub fn startup_ntc_cache() { experiment::startup_cache_pass(); }
+#[cfg(feature = "ntc")]
+pub fn arm_ntc_startup() { experiment::arm_startup(); }
+#[cfg(feature = "ntc")]
+pub fn cancel_ntc_startup() { experiment::cancel_startup(); }
+
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
 
@@ -340,6 +351,297 @@ pub struct Range {
 pub struct Content {
     pub path: u32,
     pub index: u32,
+}
+
+/// Identity and title mip range of a currently shown streamed texture.
+/// Only published handles are eligible; the tuple never retains title memory.
+#[cfg(feature = "ntc")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NtcIdentity {
+    pub content: Content,
+    pub width: u32,
+    pub height: u32,
+    pub full_mips: u32,
+    pub shown_first: u32,
+    pub host_base: u32,
+    pub held_first: u32,
+}
+
+#[cfg(feature = "ntc")]
+fn ntc_identity_of(record: &Record) -> Option<NtcIdentity> {
+    let content = record.range.content?;
+    if record.range.cpu_read || record.loaded.is_some() { return None; }
+    let (shown_first, shape, _) = record.shown.as_ref()?;
+    let layout = shape.layout();
+    let d = &layout.desc;
+    if d.dimension != larp_formats::texture::Dimension::Tex2d || layout.slices != 1 || layout.thick || d.samples != 1 {
+        return None;
+    }
+    let (host_base, held_first) = shape.levels();
+    Some(NtcIdentity { content, width: d.width, height: d.height, full_mips: d.mips,
+        shown_first: *shown_first, host_base, held_first })
+}
+
+/// Resolve a descriptor's synthetic streamed handle to its current content.
+/// No identity is returned for stale, unpublished, CPU-readable or non-2D
+/// handles; callers must preserve the native view in those cases.
+#[cfg(feature = "ntc")]
+#[allow(dead_code)]
+pub(crate) fn ntc_identity(view: &crate::descriptor::View) -> Option<NtcIdentity> {
+    let crate::descriptor::View::Placed(false, _, desc) = view else { return None };
+    let handle = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+    with_mips_read(|m| m.and_then(|m| mip_record_ref(m, handle).ok()).and_then(ntc_identity_of))
+}
+
+/// A published proxy owns its resident data, even if the ordinary cache has
+/// evicted that entry. Look it up while the mip registry holds the texture.
+#[cfg(feature = "ntc")]
+pub(crate) fn ntc_proxy_resident(view: &crate::descriptor::View) -> Option<Arc<crate::ntc::Resident>> {
+    let crate::descriptor::View::Placed(false, _, desc) = view else { return None };
+    let handle = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+    with_mips_read(|m| m.and_then(|m| mip_record_ref(m, handle).ok())
+        .and_then(|record| record.shown.as_ref())
+        .and_then(|(_, _, hosted)| hosted.ntc_resident().cloned()))
+}
+
+/// Exchange a fully verified chain for a descriptor-compatible proxy. The
+/// caller must first establish that native consumers are guarded and can
+/// request restoration. Allocation is outside the registry lock; every
+/// identity and ownership check is repeated before publication.
+#[cfg(feature = "ntc")]
+pub(crate) fn promote_ntc(view: &crate::descriptor::View, resident: Arc<crate::ntc::Resident>) -> bool {
+    let crate::descriptor::View::Placed(false, resource, desc) = view else { return false };
+    let format = if desc[0] == 0 { resource[8] } else { desc[0] };
+    if !matches!(crate::resource::pc_format(format), 71 | 72) { return false; }
+    let handle = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+    if NTC_PROMOTION_BACKOFF.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+        .get(&handle).is_some_and(|until| *until > Instant::now()) { return false; }
+    if !crate::ntc::request_resident(view).is_some_and(|found| Arc::ptr_eq(&found, &resident)) { return false; }
+    let snapshot = with_mips_read(|m| {
+        let m = m?;
+        let r = mip_record_ref(m, handle).ok()?;
+        let identity = ntc_identity_of(r)?;
+        let (_, shape, native) = r.shown.as_ref()?;
+        let native_bytes = native.bytes()?;
+        let ntc_bytes = resident.upload.allocation_bytes;
+        if !r.shown_whole || !r.changes.is_empty() || native.ntc_resident().is_some() ||
+            native_bytes <= ntc_bytes || native_bytes - ntc_bytes < crate::ntc::minimum_vram_savings() { return None; }
+        if let Some(name) = r.shown_name {
+            let stored = m.store.by_name.get(&name)?;
+            if stored.users != 1 || !Arc::ptr_eq(&stored.hosted, native) { return None; }
+        }
+        Some((identity, shape.clone(), native.clone()))
+    });
+    let Some((identity, shape, native)) = snapshot else { return false };
+    let Some(proxy) = Hosted::for_ntc_proxy(&shape, resident.clone()) else { return false };
+    with_mips(|m| {
+        let Ok(r) = record_in(&mut m.slots, handle) else { return false };
+        let Some((first, current_shape, current)) = r.shown.as_ref() else { return false };
+        if !Arc::ptr_eq(current, &native) || ntc_identity_of(r) != Some(identity) ||
+            !r.shown_whole || !r.changes.is_empty() { return false; }
+        if let Some(name) = r.shown_name {
+            if !m.store.by_name.get(&name).is_some_and(|s| s.users == 1 && Arc::ptr_eq(&s.hosted, &native)) {
+                return false;
+            }
+        }
+        let (first, current_shape) = (*first, current_shape.clone());
+        exchange(handle, r, first, current_shape.clone(), proxy.clone(), Vec::new());
+        if let Some(name) = r.shown_name.take() {
+            m.store.release(name, &native);
+            // The store normally retains an unused texture. Drop that hold
+            // so retirement can reclaim it after old descriptors and GPU
+            // submissions finish.
+            if let Some(since) = m.store.by_name.get(&name).filter(|s| s.users == 0).map(|s| s.since) {
+                m.store.kept.remove(&since);
+                m.store.drop_named(crate::frame::current(), name);
+            }
+        }
+        r.shown = Some((first, current_shape, proxy));
+        crate::ntc::note_proxy_published(handle, native.bytes().unwrap_or(0));
+        crate::ntc::invalidate_bindings();
+        tracing::info!(handle, native_bytes = native.bytes().unwrap_or(0),
+            ntc_bytes = resident.upload.allocation_bytes,
+            "NTC proxy published; native allocation awaits descriptor and GPU retirement");
+        true
+    })
+}
+
+/// Promotion performs a driver allocation, so draw recording only submits a
+/// bounded, deduplicated request and keeps rendering with BC1 in the meantime.
+#[cfg(feature = "ntc")]
+static NTC_PROMOTION_BACKOFF: OnceLock<Mutex<HashMap<u64, Instant>>> = OnceLock::new();
+
+#[cfg(feature = "ntc")]
+pub(crate) fn request_ntc_promotion(view: &crate::descriptor::View, resident: Arc<crate::ntc::Resident>) {
+    type Promotion = (u64, crate::descriptor::View, Arc<crate::ntc::Resident>);
+    // None means queued; a deadline backs off failed attempts so an
+    // ineligible texture does not schedule an allocation on every draw.
+    static QUEUED: OnceLock<Mutex<HashMap<u64, Option<Instant>>>> = OnceLock::new();
+    static SENDER: OnceLock<Option<std::sync::mpsc::SyncSender<Promotion>>> = OnceLock::new();
+    let crate::descriptor::View::Placed(false, _, desc) = view else { return };
+    let handle = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+    if ntc_proxy_resident(view).is_some() { return; }
+    {
+        let mut backoff = NTC_PROMOTION_BACKOFF.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        backoff.retain(|_, until| *until > now);
+        if backoff.contains_key(&handle) { return; }
+    }
+    let sender = SENDER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Promotion>(8);
+        std::thread::Builder::new().name("vodka-ntc-promote".into()).spawn(move || {
+            for (handle, view, resident) in receiver {
+                let promoted = promote_ntc(&view, resident);
+                let mut queued = QUEUED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+                if promoted { queued.remove(&handle); }
+                else { queued.insert(handle, Some(Instant::now() + std::time::Duration::from_secs(5))); }
+            }
+        }).ok()?;
+        Some(sender)
+    });
+    let Some(sender) = sender else { return };
+    let mut queued = QUEUED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    queued.retain(|_, deadline| deadline.is_none_or(|until| until > now));
+    if queued.contains_key(&handle) || queued.len() >= 256 || queued.values().filter(|deadline| deadline.is_none()).count() >= 8 { return; }
+    if sender.try_send((handle, view.clone(), resident)).is_ok() { queued.insert(handle, None); }
+}
+
+/// Restore a proxy to a native BC1 texture without uploading the original
+/// CPU bytes. A request only queues work; callers must defer native reads
+/// until the record no longer points at the proxy.
+#[cfg(feature = "ntc")]
+pub(crate) fn request_ntc_restoration(view: &crate::descriptor::View) -> bool {
+    let crate::descriptor::View::Placed(false, _, desc) = view else { return false };
+    let handle = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+    request_ntc_restoration_for_handle(handle)
+}
+
+#[cfg(feature = "ntc")]
+struct NtcRestoreJob {
+    handle: u64,
+    identity: NtcIdentity,
+    shape: Arc<Shape>,
+    proxy: Arc<Hosted>,
+    resident: Arc<crate::ntc::Resident>,
+}
+
+#[cfg(feature = "ntc")]
+fn ntc_restore_jobs() -> &'static Mutex<std::collections::HashSet<u64>> {
+    static JOBS: OnceLock<Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
+    JOBS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+#[cfg(feature = "ntc")]
+fn ntc_restore_sender() -> Option<&'static std::sync::mpsc::SyncSender<NtcRestoreJob>> {
+    static SENDER: OnceLock<Option<std::sync::mpsc::SyncSender<NtcRestoreJob>>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<NtcRestoreJob>(32);
+        std::thread::Builder::new().name("vodka-ntc-restore".into()).spawn(move || {
+            for job in receiver {
+                restore_ntc_job(&job);
+                ntc_restore_jobs().lock().unwrap_or_else(|e| e.into_inner()).remove(&job.handle);
+            }
+        }).ok()?;
+        Some(sender)
+    }).as_ref()
+}
+
+#[cfg(feature = "ntc")]
+fn request_ntc_restoration_for_handle(handle: u64) -> bool {
+    let job = with_mips_read(|m| {
+        let r = mip_record_ref(m?, handle).ok()?;
+        let identity = ntc_identity_of(r)?;
+        let (_, shape, proxy) = r.shown.as_ref()?;
+        Some(NtcRestoreJob { handle, identity, shape: shape.clone(), proxy: proxy.clone(),
+            resident: proxy.ntc_resident()?.clone() })
+    });
+    let Some(job) = job else { return false };
+    let Some(sender) = ntc_restore_sender() else { return false };
+    let mut jobs = ntc_restore_jobs().lock().unwrap_or_else(|e| e.into_inner());
+    if jobs.contains(&handle) { return true; }
+    if jobs.len() >= 32 || sender.try_send(job).is_err() { return false; }
+    jobs.insert(handle);
+    true
+}
+
+/// Unknown heap access can name any texture; request native copies for all
+/// proxies before running such a shader. Requests are bounded and retried on
+/// subsequent draws when the worker queue is full.
+#[cfg(feature = "ntc")]
+pub(crate) fn restore_all_ntc_proxies() -> bool {
+    let handles = with_mips_read(|m| m.map(|m| m.slots.iter().enumerate().filter_map(|(index, slot)| {
+        let r = slot.record.as_ref()?;
+        let (_, _, hosted) = r.shown.as_ref()?;
+        hosted.ntc_resident()?;
+        Some(handle_of(u32::try_from(index).ok()?, slot.generation))
+    }).collect::<Vec<_>>()).unwrap_or_default());
+    for &handle in &handles { let _ = request_ntc_restoration_for_handle(handle); }
+    !handles.is_empty()
+}
+
+#[cfg(feature = "ntc")]
+fn restore_ntc_job(job: &NtcRestoreJob) {
+    let Some(host) = crate::host::host() else { return };
+    let Some(native) = Hosted::for_handle(&job.shape) else { return };
+    if native.texture(crate::texevents::Maker::Thread).is_none() { return; }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    for mip in job.identity.held_first..job.identity.full_mips {
+        let Some(sub) = mip.checked_sub(job.identity.host_base) else { return };
+        if sub >= u32::from(native.desc().MipLevels) { return; }
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        unsafe { host.device.GetCopyableFootprints(native.desc(), sub, 1, 0, Some(&mut footprint), None, None, None); }
+        let width = job.identity.width.checked_shr(mip).unwrap_or(0).max(1);
+        let height = job.identity.height.checked_shr(mip).unwrap_or(0).max(1);
+        let prepared = loop {
+            let current = with_mips_read(|m| m.and_then(|m| mip_record_ref(m, job.handle).ok())
+                .and_then(|r| r.shown.as_ref())
+                .is_some_and(|(_, _, shown)| Arc::ptr_eq(shown, &job.proxy)));
+            if !current || std::time::Instant::now() >= deadline { return; }
+            if let Some(prepared) = crate::ntc::prepare_restoration_mip(job.resident.clone(), mip, width, height, footprint) {
+                break prepared;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        queue([Op::NtcUpload { into: native.clone(), subresource: sub, prepared, raw_bytes: 0, native_footprint: 0 }]);
+    }
+    let pending = with_mips(|m| {
+        let Ok(r) = record_in(&mut m.slots, job.handle) else { return None };
+        let Some((first, shape, shown)) = r.shown.as_ref() else { return None };
+        if !Arc::ptr_eq(shown, &job.proxy) { return None; }
+        let (first, shape) = (*first, shape.clone());
+        exchange(job.handle, r, first, shape.clone(), native.clone(), Vec::new());
+        r.shown = Some((first, shape, native));
+        crate::ntc::note_proxy_removed(job.handle);
+        NTC_PROMOTION_BACKOFF.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+            .insert(job.handle, Instant::now() + std::time::Duration::from_secs(30));
+        crate::ntc::invalidate_bindings();
+        tracing::info!(handle = job.handle, first_mip = job.identity.held_first,
+            end_mip = job.identity.full_mips,
+            "queued GPU reconstruction of native BC1 mip chain");
+        advance_ready(&mut m.store, job.handle, r)
+    });
+    confirm_allocations(pending);
+}
+
+/// Actual host allocation accounted for the native texture currently shown.
+#[cfg(feature = "ntc")]
+pub(crate) fn ntc_native_allocation(view: &crate::descriptor::View) -> Option<u64> {
+    let crate::descriptor::View::Placed(false, _, desc) = view else { return None };
+    let handle = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+    with_mips_read(|m| m.and_then(|m| mip_record_ref(m, handle).ok())
+        .and_then(|record| record.shown.as_ref())
+        .and_then(|(_, _, hosted)| hosted.bytes()))
+}
+
+/// Description of the native texture used to prepare GPU fallback outputs.
+#[cfg(feature = "ntc")]
+pub(crate) fn ntc_native_description(view: &crate::descriptor::View) -> Option<D3D12_RESOURCE_DESC> {
+    let crate::descriptor::View::Placed(false, _, desc) = view else { return None };
+    let handle = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+    with_mips_read(|m| m.and_then(|m| mip_record_ref(m, handle).ok())
+        .and_then(|record| record.shown.as_ref())
+        .map(|(_, _, hosted)| *hosted.desc()))
 }
 
 /// What names a mip handle's texture: its content and the first title level
@@ -680,6 +982,9 @@ pub(crate) enum Op {
     Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
     /// Raw tiled bytes detiled by compute into a copy-ready footprint.
     GpuUpload { into: Arc<Hosted>, subresource: u32, prepared: crate::detile_gpu::Prepared },
+    /// A verified cached NTC mip, reconstructed to BC1 entirely on the GPU.
+    #[cfg(feature = "ntc")]
+    NtcUpload { into: Arc<Hosted>, subresource: u32, prepared: Arc<crate::ntc::Transcode>, raw_bytes: u64, native_footprint: u64 },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -894,6 +1199,8 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 fn free(m: &mut Mips, handle: u64) {
     let Some((index, _)) = parts(handle) else { return };
     let Some(slot) = m.slots.get_mut(index as usize) else { return };
+    #[cfg(feature = "ntc")]
+    if slot.record.is_some() { crate::ntc::note_proxy_removed(handle); }
     if let Some(r) = &slot.record
         && let Some(l) = &r.loaded
         && let Some((_, _, shown)) = &r.shown
@@ -983,6 +1290,11 @@ pub fn set_levels(handle: u64, first: u32) {
         let new = level_delta(r, first);
         open_change(&mut m.store, r, first, new);
     });
+    // Retained levels cannot be copied from an unbacked proxy. Start its
+    // reconstruction outside the mip registry lock; advance_until keeps the
+    // change queued until the replacement has been published.
+    #[cfg(feature = "ntc")]
+    let _ = request_ntc_restoration_for_handle(handle);
 }
 
 /// Whether the front end makes the storage reads of the handle's open
@@ -1112,6 +1424,17 @@ pub fn issued(handle: u64) {
 /// before it releases or drops: `tex_mip_release_ready_q`,
 /// `tex_mip_drop_ready_q` are true when this is false).
 pub fn reads_pending(handle: u64) -> bool {
+    #[cfg(feature = "ntc")]
+    {
+        let restoring = with_mips_read(|m| m.and_then(|m| mip_record_ref(m, handle).ok())
+            .is_some_and(|r| !r.changes.is_empty() && r.shown.as_ref()
+                .is_some_and(|(_, _, hosted)| hosted.ntc_resident().is_some())));
+        if restoring {
+            // A full queue or a prior timeout must not strand a mip change.
+            let _ = request_ntc_restoration_for_handle(handle);
+            return true;
+        }
+    }
     with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
         Ok(r) => r.changes.iter().any(|c| c.open > 0),
         Err(kind) => {
@@ -1288,7 +1611,7 @@ pub fn landed(into: Destination, ok: bool) {
     // The buffer, once all its bytes have landed, with what its change
     // needs for the detiling (or, a read for the check, the found texture).
     enum Work {
-        Change { id: u64, shape: Arc<Shape>, hosted: Arc<Hosted>, new: (u32, u32), cpu: bool, image: Image, origin: (Kind, bool) },
+        Change { id: u64, shape: Arc<Shape>, hosted: Arc<Hosted>, new: (u32, u32), cpu: bool, image: Image, origin: (Kind, bool), content: Option<Content> },
         Check(Box<Check>, Image),
     }
     type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
@@ -1354,7 +1677,7 @@ pub fn landed(into: Destination, ok: bool) {
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
             let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
             let new = read_levels(r, c, &shape, b.offset, b.memory.len);
-            return Some((b, Work::Change { id, shape, hosted, new, cpu, image, origin }));
+            return Some((b, Work::Change { id, shape, hosted, new, cpu, image, origin, content: r.range.content }));
         }
         // (Nothing to detile: the change goes on without it.)
         r.changes[pos].open -= 1;
@@ -1382,14 +1705,15 @@ pub fn landed(into: Destination, ok: bool) {
     let (id, d, shape, new, origin) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
-            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false);
+            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false, experiment::Mode::default());
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
             return;
         }
-        Work::Change { id, shape, hosted, new, cpu, image, origin } => {
+        Work::Change { id, shape, hosted, new, cpu, image, origin, content } => {
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true);
+            let mode = experiment::selected(content, &shape, &hosted, cpu, kept_check());
+            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), !mode.active(), mode);
             if d.upload.is_some() || !d.gpu.is_empty() {
                 made_ahead(&hosted);
             }
@@ -1465,6 +1789,8 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
                 note(from);
             }
             Op::GpuUpload { into, .. } | Op::Upload { into, .. } => note(into),
+            #[cfg(feature = "ntc")]
+            Op::NtcUpload { into, .. } => note(into),
             Op::Shows { hosted, .. } => note(hosted),
         }
     }
@@ -2009,6 +2335,7 @@ fn detile(
     count: usize,
     hashes: bool,
     gpu: bool,
+    experiment: experiment::Mode,
 ) -> Detiled {
     let _zone = larp_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
@@ -2072,6 +2399,9 @@ fn detile(
     if parts.is_empty() {
         return d;
     }
+    // Keep only native misses for deferred capture. A fingerprinted NTC hit
+    // neither uploads nor snapshots the original mip again.
+    let mut ntc_misses = Vec::new();
     // Loaded textures retain CPU pointers into their upload buffer. Streamed
     // changes need those pointers only for CPU reads or kept-texture hashes.
     // Every other eligible piece is detiled by compute instead; a piece whose
@@ -2079,6 +2409,55 @@ fn detile(
     // and is detiled by the CPU as before.
     let mut cpu_parts = Vec::new();
     for (level, slice, sub, f, rows, row_bytes, n) in parts {
+        #[cfg(feature = "ntc")]
+        let mut observed_fingerprint = None;
+        #[cfg(feature = "ntc")]
+        if let Some(key) = experiment.ntc {
+            if !cpu && !hashes && slice == 0 {
+                let identity = experiment::identity(key, shape);
+                if crate::ntc::has_raw_candidate(&identity, level) {
+                    let raw = (|| {
+                        let relative = level.checked_sub(shift)?;
+                        let (start, end) = place(layout, relative, slice);
+                        let start = usize::try_from(start.checked_sub(offset)?).ok()?;
+                        let end = usize::try_from(end.checked_sub(offset)?).ok()?;
+                        Some((relative, bytes.get(start..end)?))
+                    })();
+                    if let Some((relative, raw)) = raw {
+                        let fingerprint = experiment::raw_fingerprint(layout, relative, raw);
+                        crate::ntc::note_raw(&identity, level, &fingerprint, hosted.bytes(), *hosted.desc());
+                        observed_fingerprint = Some(fingerprint);
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "ntc")]
+        if let Some(key) = experiment.ntc {
+            let replacement = (|| {
+                if cpu || hashes || slice != 0 || !crate::ntc::has_resident() { return None; }
+                let relative = level.checked_sub(shift)?;
+                let (start, end) = place(layout, relative, slice);
+                let start = usize::try_from(start.checked_sub(offset)?).ok()?;
+                let end = usize::try_from(end.checked_sub(offset)?).ok()?;
+                let raw = bytes.get(start..end)?;
+                let identity = experiment::identity(key, shape);
+                if !crate::ntc::can_transcode(&identity, level) { return None; }
+                let fingerprint = observed_fingerprint.unwrap_or_else(|| experiment::raw_fingerprint(layout, relative, raw));
+                let prepared = crate::ntc::transcode_for_raw(&identity, level, &fingerprint, f)?;
+                Some((prepared, raw.len() as u64))
+            })();
+            if let Some((prepared, raw_bytes)) = replacement {
+                d.done.push((level, slice));
+                let native_copy = u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth);
+                add(count, native_copy);
+                d.gpu.push(Op::NtcUpload { into: hosted.clone(), subresource: sub, prepared,
+                    raw_bytes, native_footprint: native_copy });
+                continue;
+            }
+        }
+        if experiment.ntc.is_some() {
+            ntc_misses.push((level, slice, sub, f, rows, row_bytes, n));
+        }
         let source = (|| {
             if !gpu || cpu || hashes { return None; }
             let m = &layout.mips[(level - shift) as usize];
@@ -2091,7 +2470,12 @@ fn detile(
             let start = usize::try_from(start.checked_sub(offset)?).ok()?;
             let end = usize::try_from(end.checked_sub(offset)?).ok()?;
             let source = bytes.get(start..end)?;
-            crate::detile_gpu::prepare(layout, level - shift, source, f, n)
+            let prepared = crate::detile_gpu::prepare(layout, level - shift, source, f, n);
+            #[cfg(feature = "ntc")]
+            if prepared.is_some() && experiment.ntc.is_some() {
+                crate::ntc::note_native_staged(source.len() as u64);
+            }
+            prepared
         })();
         if let Some(prepared) = source {
             d.done.push((level, slice));
@@ -2099,6 +2483,12 @@ fn detile(
             d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
         } else {
             cpu_parts.push((level, slice, sub, f, rows, row_bytes, n));
+        }
+    }
+    if let Some(key) = experiment.ntc {
+        if !ntc_misses.is_empty() {
+            let missing_pieces: Vec<_> = ntc_misses.iter().map(|p| (p.0, p.1)).collect();
+            experiment::defer_read(key, layout, shift, offset, bytes, &missing_pieces, &ntc_misses, total);
         }
     }
     if cpu_parts.is_empty() {
@@ -2131,6 +2521,19 @@ fn detile(
             continue;
         }
         for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
+            if let Some(key) = experiment.scan {
+                // SAFETY: this footprint was just filled in the mapped upload allocation.
+                unsafe { experiment::scan_bc1(data, &f, rows, row_bytes, level, key) };
+            }
+            if experiment.capture {
+                // SAFETY: this footprint was just filled in the mapped upload allocation.
+                unsafe { experiment::capture_bc1(data, &f, rows, row_bytes, level) };
+            }
+            if experiment.replace {
+                // SAFETY: the footprint is contained in the mapped upload allocation;
+                // the experiment checks the row geometry before writing BC1 blocks.
+                unsafe { experiment::fill_bc1(data, &f, rows, row_bytes) };
+            }
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
@@ -2138,6 +2541,10 @@ fn detile(
                 d.hashes.push(((level, slice), unsafe { piece_hash(data, &f, rows, row_bytes) }));
             }
             add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+            #[cfg(feature = "ntc")]
+            if experiment.ntc.is_some() {
+                crate::ntc::note_native_staged(u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+            }
             let mut f = f;
             f.Offset += at;
             copies.push((sub, f));
@@ -2262,6 +2669,10 @@ fn advance_until(
     mut show: impl FnMut(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Vec<Op>),
     confirm: bool,
 ) -> Option<Allocation> {
+    #[cfg(feature = "ntc")]
+    if r.shown.as_ref().is_some_and(|(_, _, hosted)| hosted.ntc_resident().is_some()) {
+        return None;
+    }
     while let Some(c) = r.changes.front_mut().filter(|c| c.issued && c.open == 0) {
         let drop_only = c.new.0 == c.new.1;
         if !c.found {
@@ -3497,7 +3908,7 @@ fn failed_loaded(handle: u64, r: &mut Record) {
 fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Option<Op>, Readback<Hosted, Unsent>) {
     let layout = shape.layout();
     let mips = layout.desc.mips;
-    let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false);
+    let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false, experiment::Mode::default());
     let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
     let missing = ((mips * slices) as usize).saturating_sub(d.done.len());
     if d.misplaced || missing > 0 {

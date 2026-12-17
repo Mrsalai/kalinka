@@ -13,6 +13,7 @@ zlib-rs.workspace = true
 # Keys of the rules for single programs (`emit::by_hash`).
 blake3.workspace = true
 larp-tracy.workspace = true
+tracing = { workspace = true, optional = true }
 windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
 windows = { workspace = true, optional = true, features = [
     "Win32_Foundation",
@@ -28,6 +29,8 @@ blake3.workspace = true
 [features]
 # Host D3D12 pipeline checks (`emit::host`).
 host = ["dep:windows"]
+# Experimental in-process DXC linker for resident NTC shaders.
+ntc = ["host", "dep:tracing", "windows/Win32_Graphics_Direct3D_Dxc", "windows-sys/Win32_System_ProcessStatus", "windows-sys/Win32_System_Threading"]
 # Debugging switches (emitted-module dumps and the like).
 diagnostics = []
 

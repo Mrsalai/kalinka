@@ -34,6 +34,10 @@ pub(crate) struct HostHeap {
     /// title's ([`HostHeap::title_null`]).
     dynamic_base: u32,
     sampler: bool,
+    /// Experimental NTC latent sampler in a spare title sampler heap slot.
+    /// The heap is initialized before it becomes visible to recording lists.
+    #[cfg(feature = "ntc")]
+    ntc_sampler: Option<u32>,
     /// Fixed at adapter selection, just like the shader translation policy.
     pub(super) radeon_descriptor_holds: bool,
     cbv_stride_word: bool,
@@ -53,6 +57,10 @@ pub(crate) struct HostHeap {
     mirror: Option<Box<crate::renderopt::Mirror>>,
     /// Sampler keys published only after the corresponding host slot is made.
     sampler_made: Box<[std::sync::atomic::AtomicU64]>,
+    #[cfg(feature = "ntc")]
+    ntc_sampler_revision: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "ntc")]
+    ntc_sampler_check: std::sync::atomic::AtomicU64,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -529,6 +537,11 @@ pub(crate) fn near_heaps(va: u64) -> String {
 /// tiers 1 and 2; tier 3 hardware may take more.
 const PORTABLE_VIEWS: u32 = 1_000_000;
 
+#[cfg(feature = "ntc")]
+fn ntc_spare_sampler(sampler: bool, title_count: u32, heap_size: u32, enabled: bool) -> Option<u32> {
+    (enabled && sampler && title_count < heap_size).then_some(title_count)
+}
+
 /// The size of every host view heap on a host that takes more than
 /// [`PORTABLE_VIEWS`] (AMD): the title's heap (a little over 1,000,000
 /// views in the retail game) plus the lists' slots ([`SINGLES`],
@@ -860,6 +873,8 @@ impl HostHeap {
             sampler,
             radeon_descriptor_holds: crate::vendor::policy().radeon_descriptor_holds,
             cbv_stride_word: crate::vendor::policy().cbv_stride_word,
+            #[cfg(feature = "ntc")]
+            ntc_sampler: ntc_spare_sampler(sampler, count, size, std::env::var("VODKA_NTC_RESIDENT").as_deref() == Ok("1")),
             heap_view: Default::default(),
             made: crate::renderopt::Made::new(count as usize),
             made_ready: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
@@ -874,6 +889,10 @@ impl HostHeap {
             sampler_made: (0..if sampler { count } else { 0 })
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
+            #[cfg(feature = "ntc")]
+            ntc_sampler_revision: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "ntc")]
+            ntc_sampler_check: std::sync::atomic::AtomicU64::new(u64::MAX),
             kept: (0..kept_len).map(|_| Mutex::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
@@ -898,6 +917,12 @@ impl HostHeap {
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
+        }
+        #[cfg(feature = "ntc")]
+        if let Some(index) = h.ntc_sampler {
+            // SAFETY: the slot lies outside the title's range, and the heap
+            // has not yet been returned to any recording or executing list.
+            unsafe { crate::ntc::ResidentUpload::write_sampler(&host.device, h.cpu(index)) };
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if let Some(shadow) = &h.shadow {
@@ -1567,7 +1592,73 @@ impl DynamicSlots {
     }
 }
 
+#[cfg(feature = "ntc")]
+fn ntc_sampler_mode(desc: &D3D12_SAMPLER_DESC) -> u32 {
+    if !matches!(desc.Filter, D3D12_FILTER_MIN_MAG_MIP_LINEAR | D3D12_FILTER_MIN_MAG_MIP_POINT) || desc.MipLODBias != 0.0 ||
+        !(desc.MinLOD <= 0.0 && desc.MaxLOD >= 16.0) { return 0; }
+    let address = |mode| {
+        if mode == D3D12_TEXTURE_ADDRESS_MODE_WRAP { Some(1) }
+        else if mode == D3D12_TEXTURE_ADDRESS_MODE_CLAMP { Some(0) }
+        else { None }
+    };
+    match (address(desc.AddressU), address(desc.AddressV)) {
+        (Some(u), Some(v)) => 16 | u | (v << 1) |
+            if desc.Filter == D3D12_FILTER_MIN_MAG_MIP_POINT { 32 } else { 0 },
+        _ => 0,
+    }
+}
+
 impl HostHeap {
+    /// The experimental latent sampler, if this sampler heap has a spare slot.
+    #[cfg(feature = "ntc")]
+    #[allow(dead_code)]
+    pub(crate) fn ntc_sampler_slot(&self) -> Option<u32> { self.ntc_sampler }
+
+    #[cfg(feature = "ntc")]
+    pub(crate) fn ntc_sampler_revision(&self) -> u64 {
+        self.ntc_sampler_revision.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Return supported sampler modes. Unknown filters, LOD bias/clamp or
+    /// addressing remain native; empty slots use the host's null sampler.
+    #[cfg(feature = "ntc")]
+    pub(crate) fn ntc_sampler_modes(&self) -> Vec<u32> {
+        self.sampler_made.iter().map(|slot| {
+            let key = slot.load(std::sync::atomic::Ordering::Acquire);
+            // An empty title slot uses null_sampler: point, clamp, LOD 0.
+            if key == 0 { return 16 | 32 | 64; }
+            let desc = match view_at(key as u32, (key >> 32) as u32) {
+                Some(View::Sampler(words)) => crate::mip_bias::adjust(unsafe {
+                    std::ptr::from_ref(&words).cast::<D3D12_SAMPLER_DESC>().read_unaligned()
+                }),
+                Some(View::ConsoleSampler(words)) => crate::mip_bias::adjust_console(&words),
+                _ => return 0,
+            };
+            ntc_sampler_mode(&desc)
+        }).collect()
+    }
+
+    /// Conservative check for a proxy draw: every currently materialized
+    /// sampler must be supported, and no sampler may change while checking.
+    #[cfg(feature = "ntc")]
+    pub(crate) fn ntc_samplers_compatible(&self) -> bool {
+        let revision = self.ntc_sampler_revision();
+        let cached = self.ntc_sampler_check.load(std::sync::atomic::Ordering::Acquire);
+        if revision < (u64::MAX >> 1) && cached >> 1 == revision {
+            return cached & 1 != 0 && revision == self.ntc_sampler_revision();
+        }
+        let modes = self.ntc_sampler_modes();
+        let compatible = self.sampler_made.iter().zip(modes).all(|(slot, mode)| {
+            slot.load(std::sync::atomic::Ordering::Acquire) == 0 || mode != 0
+        });
+        if revision != self.ntc_sampler_revision() { return false; }
+        if revision < (u64::MAX >> 1) {
+            self.ntc_sampler_check.store((revision << 1) | u64::from(compatible), std::sync::atomic::Ordering::Release);
+        }
+        compatible
+    }
+
+
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
@@ -1889,6 +1980,8 @@ impl HostHeap {
         }
         if let Some(slot) = self.sampler_made.get(index as usize) {
             slot.store(0, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(feature = "ntc")]
+            self.ntc_sampler_revision.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         let at = self.write_cpu(index);
         let (stand_in, shape) = match view_at(key as u32, (key >> 32) as u32) {
@@ -2050,6 +2143,8 @@ impl HostHeap {
         if self.sampler {
             if let Some(slot) = self.sampler_made.get(index as usize) {
                 slot.store(0, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(feature = "ntc")]
+                self.ntc_sampler_revision.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
             self.null_sampler(index);
             self.set_slot_shape(index, 0);
@@ -2207,6 +2302,51 @@ impl HostHeap {
                 crate::host::retire(old);
             }
         }
+    }
+
+    /// Allocate and publish the latent SRV, weights SRV, and constants CBV
+    /// in this title view heap. The caller owns the returned three slots and
+    /// must call `release(first, 3)` only after every GPU use has completed.
+    #[cfg(feature = "ntc")]
+    #[allow(dead_code)]
+    pub(crate) fn ntc_views(&self, resident: &crate::ntc::ResidentUpload, prepared: &crate::ntc::Prepared) -> Option<u32> {
+        if self.sampler { return None; }
+        let host = host()?;
+        let first = self.dynamic(3)?;
+        let at = [self.write_cpu(first), self.write_cpu(first + 1), self.write_cpu(first + 2)];
+        // SAFETY: these three dynamic slots are exclusively reserved above;
+        // the caller keeps them reserved through the GPU's use of them.
+        if let Err(error) = unsafe { resident.write_views(&host.device, prepared, at) } {
+            tracing::warn!(%error, "NTC descriptors could not be created");
+            self.release(first, 3);
+            return None;
+        }
+        self.keep_shown(first, &resident.latents);
+        self.keep_shown(first + 1, &resident.parameters);
+        self.keep_shown(first + 2, &resident.parameters);
+        for index in first..first + 3 {
+            self.publish_slot(index);
+            self.set_shift(index, 0);
+        }
+        self.set_slot_shape(first, 7);
+        self.set_slot_shape(first + 1, 11);
+        self.set_slot_shape(first + 2, 13);
+        Some(first)
+    }
+
+    /// Match a title descriptor to a verified cached chain before reserving
+    /// resident views. The caller must first complete the resident upload,
+    /// retain the original view for unsupported operations, and keep these
+    /// slots reserved until the last GPU submission that can read them ends.
+    #[cfg(feature = "ntc")]
+    #[allow(dead_code)]
+    pub(crate) fn ntc_views_for_view(&self, view: &View, resident: &crate::ntc::ResidentUpload,
+        prepared: &crate::ntc::Prepared) -> Option<(u32, u32, crate::mips::NtcIdentity)> {
+        let identity = crate::mips::ntc_identity(view)?;
+        let requested = identity.held_first..identity.full_mips;
+        let chain = crate::ntc::ready_chain(&identity, requested.clone())?;
+        if !resident.matches_prepared(prepared) || !prepared.matches_chain(&chain, &identity, requested) { return None; }
+        Some((self.ntc_views(resident, prepared)?, chain.first_game_mip, identity))
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -2830,6 +2970,8 @@ impl HostHeap {
                             self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
                             if let Some(slot) = self.sampler_made.get(index as usize) {
                                 slot.store(0, std::sync::atomic::Ordering::Relaxed);
+                                #[cfg(feature = "ntc")]
+                                self.ntc_sampler_revision.fetch_add(1, std::sync::atomic::Ordering::Release);
                             }
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2989,6 +3131,8 @@ impl HostHeap {
                 && matches!(view, View::Sampler(_) | View::ConsoleSampler(_))
             {
                 slot.store(made.get(), std::sync::atomic::Ordering::Release);
+                #[cfg(feature = "ntc")]
+                self.ntc_sampler_revision.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
             // The descriptor, its hold and both fast paths are now published.
             // Keep the old reference locally until after unlocking, so neither
@@ -5537,6 +5681,35 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "ntc")]
+    #[test]
+    fn ntc_sampler_modes_reject_unsupported_settings() {
+        let mut d = D3D12_SAMPLER_DESC { Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP, AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MinLOD: 0.0, MaxLOD: 32.0, ..Default::default() };
+        assert_eq!(ntc_sampler_mode(&d), 17);
+        d.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+        assert_eq!(ntc_sampler_mode(&d), 49);
+        d.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        d.MipLODBias = -1.0;
+        assert_eq!(ntc_sampler_mode(&d), 0);
+        d.MipLODBias = 0.0;
+        d.AddressU = D3D12_TEXTURE_ADDRESS_MODE_MIRROR;
+        assert_eq!(ntc_sampler_mode(&d), 0);
+        d.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        d.MaxLOD = 2.0;
+        assert_eq!(ntc_sampler_mode(&d), 0);
+    }
+
+    #[cfg(feature = "ntc")]
+    #[test]
+    fn ntc_sampler_never_overwrites_a_title_sampler_or_uses_a_full_heap() {
+        assert_eq!(ntc_spare_sampler(true, 128, 2048, true), Some(128));
+        assert_eq!(ntc_spare_sampler(true, 2048, 2048, true), None);
+        assert_eq!(ntc_spare_sampler(false, 128, 2048, true), None);
+        assert_eq!(ntc_spare_sampler(true, 128, 2048, false), None);
+    }
 
     #[test]
     fn raw_srv_writes_visible_directly_or_publishes_from_shadow() {

@@ -6,6 +6,25 @@ const BASE: Name = Name {
     first: 2,
 };
 
+#[cfg(feature = "ntc")]
+#[test]
+fn ntc_identity_tracks_published_content_and_mip_base() {
+    let key = [3, 0, 0, 0, 64, 0, 64, 0x70001, 28, 1, 0, 1, 0, 0];
+    let shape = crate::texevents::handle_shape(&key, BASE.first).unwrap();
+    let mut r = volume();
+    r.range.desc = key;
+    r.key = key;
+    assert!(ntc_identity_of(&r).is_none(), "an unpublished handle must not match");
+    r.shown = Some((BASE.first, shape.clone(), Hosted::for_compaction_test(0)));
+    let got = ntc_identity_of(&r).unwrap();
+    assert_eq!(got.content, Content { path: BASE.path, index: BASE.index });
+    assert_eq!((got.width, got.height), (64, 64));
+    assert_eq!((got.host_base, got.held_first), shape.levels());
+    assert_eq!(got.shown_first, BASE.first);
+    r.range.cpu_read = true;
+    assert!(ntc_identity_of(&r).is_none(), "CPU-readable textures must stay native");
+}
+
 fn volume() -> Record {
     // RGBA8, SW_64KB_S. The shape is real, but no host device is needed.
     let key = [4, 0, 0, 0, 64, 0, 64, 32, 28, 1, 0, 0x109, 0, 0];
@@ -98,6 +117,7 @@ fn refuse_partial(c: &mut Change) {
         DETILED_BYTES,
         false,
         false,
+        experiment::Mode::default(),
     );
     assert!(d.misplaced && d.done.is_empty() && d.upload.is_none() && d.gpu.is_empty());
     c.done.extend(d.done);

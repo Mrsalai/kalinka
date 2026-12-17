@@ -122,6 +122,8 @@ struct Global {
     init: Option<u32>,
     /// Internal and written: a per-invocation variable (`init` is undef).
     private: bool,
+    #[cfg(any(test, feature = "ntc"))]
+    external_constant: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -130,6 +132,8 @@ enum Const {
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
+    #[cfg(any(test, feature = "ntc"))]
+    BitcastGlobal(u32, Ty),
 }
 
 /// LLVM binary opcodes (the same codes serve the float forms).
@@ -1240,8 +1244,24 @@ impl Module {
             space,
             init: None,
             private: false,
+            #[cfg(any(test, feature = "ntc"))]
+            external_constant: false,
         });
         V::Global(self.globals.len() as u32 - 1)
+    }
+
+    #[cfg(any(test, feature = "ntc"))]
+    pub fn library_global(&mut self, name: &str, ty: Ty) -> V {
+        let value = self.global(name, ty, 0);
+        if let V::Global(n) = value { self.globals[n as usize].external_constant = true; }
+        value
+    }
+
+    #[cfg(any(test, feature = "ntc"))]
+    pub fn library_resource_pointer(&mut self, global: V, target: Ty) -> V {
+        let V::Global(n) = global else { panic!("resource is not a global") };
+        let source = self.type_of(global);
+        self.constant(target, Const::BitcastGlobal(n, source))
     }
 
     /// A per-invocation variable (an internal, written global, `static` in
@@ -2058,7 +2078,12 @@ impl Module {
             // section]
             let (constant, init, linkage) = match g.init {
                 Some(i) => (u64::from(!g.private), first_const + u64::from(i) + 1, 3),
-                None => (0, 0, 0),
+                None => {
+                    #[cfg(any(test, feature = "ntc"))]
+                    { (u64::from(g.external_constant), 0, 0) }
+                    #[cfg(not(any(test, feature = "ntc")))]
+                    { (0, 0, 0) }
+                },
             };
             w.record(
                 7,
@@ -2117,6 +2142,8 @@ impl Module {
                     r.extend(ids.iter().map(|&i| const_id(i)));
                     w.record(7, &r);
                 }
+                #[cfg(any(test, feature = "ntc"))]
+                Const::BitcastGlobal(global, source) => w.record(11, &[Cast::Bitcast as u64, u64::from(source.0), u64::from(*global)]),
             }
         }
         w.exit();

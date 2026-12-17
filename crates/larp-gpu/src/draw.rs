@@ -70,6 +70,16 @@ const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
 
 thread_local! {
+    #[cfg(feature = "ntc")]
+    static NTC_READY_IN_DRAW: std::cell::RefCell<Option<std::sync::Weak<crate::ntc::Resident>>> = const { std::cell::RefCell::new(None) };
+    #[cfg(feature = "ntc")]
+    static NTC_TRACK_PIXEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(feature = "ntc")]
+    static NTC_STAGE_EXCLUSIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(feature = "ntc")]
+    static NTC_PROXY_USES: std::cell::RefCell<Vec<(View, bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    #[cfg(feature = "ntc")]
+    static NTC_PROMOTION_CANDIDATES: std::cell::RefCell<Vec<(View, std::sync::Arc<crate::ntc::Resident>)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// While a stage's tables are walked (`State::bind`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
@@ -92,6 +102,30 @@ thread_local! {
             both: false,
         })
     };
+}
+
+#[cfg(feature = "ntc")]
+fn note_ntc_proxy_use(view: &View, mapped: bool) {
+    if !crate::ntc::has_proxy() || crate::mips::ntc_proxy_resident(view).is_none() { return; }
+    let exclusive = NTC_TRACK_PIXEL.get() && NTC_STAGE_EXCLUSIVE.get();
+    NTC_PROXY_USES.with_borrow_mut(|uses| {
+        if let Some((_, safe, has_map)) = uses.iter_mut().find(|entry| &entry.0 == view) {
+            *safe &= exclusive;
+            *has_map |= mapped;
+        } else {
+            uses.push((view.clone(), exclusive, mapped));
+        }
+    });
+}
+
+#[cfg(feature = "ntc")]
+fn note_ntc_candidate(view: &View, resident: &std::sync::Arc<crate::ntc::Resident>) {
+    if !NTC_TRACK_PIXEL.get() || !NTC_STAGE_EXCLUSIVE.get() { return; }
+    NTC_PROMOTION_CANDIDATES.with_borrow_mut(|entries| {
+        if entries.len() < 32 && !entries.iter().any(|(seen, _)| seen == view) {
+            entries.push((view.clone(), resident.clone()));
+        }
+    });
 }
 
 /// The pixel shaders of the title's decoration bake (the title:
@@ -568,6 +602,46 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+/// Shader-visible slots and the two distinct mip origins: a sample's LOD is
+/// relative to its view, whereas the NTC set starts at `first_game_mip`.
+#[cfg(feature = "ntc")]
+#[allow(dead_code)]
+struct NtcBinding {
+    digest: blake3::Hash,
+    latent: u32,
+    weights: u32,
+    constants: u32,
+    sampler: u32,
+    first_game_mip: u32,
+    view_first_game_mip: u32,
+    view_mip_count: u32,
+    sample_flags: u32,
+}
+
+#[cfg(feature = "ntc")]
+fn ntc_view_mips(desc: &[u32; 16], identity: &crate::mips::NtcIdentity) -> Option<(u32, u32)> {
+    if desc[1] != 4 || desc[5] == 0 { return None; }
+    let first = crate::resource::first_mip(desc);
+    if first < identity.shown_first.max(identity.held_first) || first >= identity.full_mips { return None; }
+    Some((first, desc[5].min(identity.full_mips - first)))
+}
+
+/// Header followed by eight dwords per binding. Take the latest binding for
+/// each native slot; earlier per-draw snapshots keep their own bytes.
+#[cfg(feature = "ntc")]
+fn ntc_map_words(bindings: &[(usize, u32, NtcBinding)], heap: usize) -> Vec<u32> {
+    let mut words = vec![0u32; 4];
+    let mut seen = std::collections::HashSet::new();
+    for (entry_heap, slot, binding) in bindings.iter().rev() {
+        if *entry_heap != heap || !seen.insert(*slot) { continue; }
+        words.extend([*slot, binding.latent, binding.weights, binding.constants,
+            binding.sampler, binding.first_game_mip, binding.view_first_game_mip,
+            binding.view_mip_count | (binding.sample_flags << 8)]);
+    }
+    words[0] = ((words.len() - 4) / 8) as u32;
+    words
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -658,6 +732,14 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
+    /// Resident descriptors observed while building this list, by the host
+    /// slot a translated shader uses for the native view.
+    #[cfg(feature = "ntc")]
+    ntc_bindings: Vec<(usize, u32, NtcBinding)>,
+    #[cfg(feature = "ntc")]
+    ntc_map_cache: Option<(usize, usize, u64, u32)>,
+    #[cfg(feature = "ntc")]
+    ntc_generation: u64,
     /// The host resources of the views made at single slots of the list's
     /// own that its tables' lists name (views not staged, unsigned twins):
     /// held until the list has run.
@@ -2461,6 +2543,131 @@ impl Drop for State {
 }
 
 impl State {
+    /// Defer a native consumer while the referenced proxy is reconstructed.
+    /// An NTC-only draw also needs a mapping and supported sampler state.
+    #[cfg(feature = "ntc")]
+    fn ntc_proxy_uses_ready(&self) -> bool {
+        NTC_PROXY_USES.with_borrow(|uses| {
+            if uses.is_empty() { return true; }
+            let samplers = if self.heaps[1] == 0 { None } else {
+                crate::descriptor::heap(self.heaps[1] as This).host()
+            };
+            let supported = samplers.is_some_and(|heap| heap.ntc_samplers_compatible());
+            let ready = supported && uses.iter().all(|(_, exclusive, mapped)| *exclusive && *mapped);
+            if !ready {
+                for (view, _, _) in uses { let _ = crate::mips::request_ntc_restoration(view); }
+            }
+            ready
+        })
+    }
+
+    /// Make resident NTC descriptors part of this command list's descriptor
+    /// lifetime, alongside its other dynamic views. Native sampling remains
+    /// available; callers must choose only operations the NTC path supports.
+    #[cfg(feature = "ntc")]
+    #[allow(dead_code)]
+    fn ntc_binding(&mut self, heap_key: usize, views: &crate::descriptor::host::HostHeap,
+        samplers: &crate::descriptor::host::HostHeap, view: &View,
+        resident: &crate::ntc::ResidentUpload, prepared: &crate::ntc::Prepared) -> Option<NtcBinding> {
+        let sampler = samplers.ntc_sampler_slot()?;
+        let View::Placed(false, resource, desc) = view else { return None };
+        let format = if desc[0] == 0 { resource[8] } else { desc[0] };
+        let format = crate::resource::pc_format(format);
+        if !matches!(format, 71 | 72) { return None; }
+        let sample_flags = if format == 72 { 4 } else { 0 };
+        let (first, first_game_mip, identity) = views.ntc_views_for_view(view, resident, prepared)?;
+        // The view can expose a narrower range than the published handle.
+        let Some((view_first, view_count)) = ntc_view_mips(desc, &identity) else {
+            views.release(first, 3);
+            return None;
+        };
+        self.dynamic.push((heap_key, first, 3));
+        Some(NtcBinding { digest: prepared.digest(), latent: first, weights: first + 1, constants: first + 2,
+            sampler, first_game_mip, view_first_game_mip: view_first, view_mip_count: view_count, sample_flags })
+    }
+
+    #[cfg(feature = "ntc")]
+    fn track_ntc_view(&mut self, heap_key: usize, views: &crate::descriptor::host::HostHeap,
+        native_slot: u32, view: &View) {
+        note_ntc_proxy_use(view, false);
+        // A descriptor slot may be rewritten to an unrelated view. Remove
+        // its old mapping on every miss so subsequent draw snapshots cannot
+        // sample the texture formerly at that slot.
+        let candidate = (|| {
+            let resident = crate::ntc::request_resident(view)?;
+            if NTC_TRACK_PIXEL.get() { NTC_READY_IN_DRAW.with_borrow_mut(|seen| *seen = Some(std::sync::Arc::downgrade(&resident))); }
+            let View::Placed(false, resource, desc) = view else { return None };
+            let identity = crate::mips::ntc_identity(view)?;
+            let (first, count) = ntc_view_mips(desc, &identity)?;
+            if self.heaps[1] == 0 { return None; }
+            let samplers = crate::descriptor::heap(self.heaps[1] as This).host()?;
+            let sampler = samplers.ntc_sampler_slot()?;
+            let format = if desc[0] == 0 { resource[8] } else { desc[0] };
+            let format = crate::resource::pc_format(format);
+            if !matches!(format, 71 | 72) { return None; }
+            Some((resident, first, count, samplers, sampler, if format == 72 { 4 } else { 0 }, identity))
+        })();
+        let Some((resident, first, count, samplers, sampler, sample_flags, identity)) = candidate else {
+            let before = self.ntc_bindings.len();
+            self.ntc_bindings.retain(|(heap, slot, _)| *heap != heap_key || *slot != native_slot);
+            if self.ntc_bindings.len() != before { self.ntc_map_cache = None; }
+            return;
+        };
+        if self.ntc_bindings.iter().rev().find(|(heap, slot, _)| *heap == heap_key && *slot == native_slot)
+            .is_some_and(|(_, _, old)| old.digest == resident.prepared.digest() &&
+                old.view_first_game_mip == first && old.view_mip_count == count && old.sampler == sampler && old.sample_flags == sample_flags) {
+            note_ntc_proxy_use(view, true);
+            note_ntc_candidate(view, &resident);
+            return;
+        }
+        self.ntc_bindings.retain(|(heap, slot, _)| *heap != heap_key || *slot != native_slot);
+        self.ntc_map_cache = None;
+        if self.ntc_bindings.len() >= 128 { return; }
+        if let Some(binding) = self.ntc_binding(heap_key, views, samplers, view, &resident.upload, &resident.prepared) {
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 32 {
+                tracing::info!(native_slot, path = format_args!("{:08x}", identity.content.path),
+                    index = identity.content.index, first_mip = binding.view_first_game_mip,
+                    mips = binding.view_mip_count, "NTC resident descriptor mapped for draw");
+            }
+            self.ntc_bindings.push((heap_key, native_slot, binding));
+            note_ntc_proxy_use(view, true);
+            note_ntc_candidate(view, &resident);
+        }
+    }
+
+    /// Snapshot the current mapping into list scratch; the SRV and its
+    /// contents remain unchanged until this list's GPU work has finished.
+    #[cfg(feature = "ntc")]
+    fn ntc_map_slot(&mut self, list: &HostList) -> Option<u32> {
+        let heap_key = self.heaps[0];
+        if heap_key == 0 { return None; }
+        let sampler_key = self.heaps[1];
+        if sampler_key == 0 { return None; }
+        let samplers = crate::descriptor::heap(sampler_key as This).host()?;
+        let revision = samplers.ntc_sampler_revision();
+        if let Some((heap, sampler, seen, slot)) = self.ntc_map_cache {
+            if heap == heap_key && sampler == sampler_key && seen == revision { return Some(slot); }
+        }
+        let host = crate::descriptor::heap(heap_key as This).host()?;
+        let mut words = ntc_map_words(&self.ntc_bindings, heap_key);
+        if words[0] == 0 {
+            let slot = self.null_constants(heap_key, host)?;
+            self.ntc_map_cache = Some((heap_key, sampler_key, revision, slot));
+            return Some(slot);
+        }
+        let modes = samplers.ntc_sampler_modes();
+        if samplers.ntc_sampler_revision() != revision { return None; }
+        words[1] = (words.len() * 4) as u32;
+        words[2] = modes.len() as u32;
+        words.extend(modes);
+        let (buffer, offset, _, ptr) = list.scratch_words(words.len())?;
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), ptr.cast::<u32>(), words.len()) };
+        let slot = self.single(heap_key, host)?;
+        host.raw_at(slot, &buffer, offset, (words.len() * 4) as u64);
+        self.ntc_map_cache = Some((heap_key, sampler_key, revision, slot));
+        Some(slot)
+    }
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its lists and root views took, and what those slots
     /// show, are given back, not kept until the title resets the list.
@@ -2485,6 +2692,10 @@ impl State {
         for (heap, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        #[cfg(feature = "ntc")]
+        self.ntc_bindings.clear();
+        #[cfg(feature = "ntc")]
+        { self.ntc_map_cache = None; }
         self.held.clear();
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
@@ -3181,6 +3392,12 @@ impl Default for StagedMemo {
 }
 
 impl StagedMemo {
+    #[cfg(feature = "ntc")]
+    fn invalidate(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 { self.entries.fill(StagedMemoEntry::default()); self.epoch = 1; }
+    }
+
     #[inline]
     fn sync(&mut self, scope: StagedScope) {
         if self.scope != scope {
@@ -5241,6 +5458,12 @@ impl State {
             host_heaps,
             heap_tables,
             dynamic,
+            #[cfg(feature = "ntc")]
+            ntc_bindings,
+            #[cfg(feature = "ntc")]
+            ntc_map_cache,
+            #[cfg(feature = "ntc")]
+            ntc_generation,
             held,
             held_raw_bufs,
             raw_list,
@@ -5345,6 +5568,10 @@ impl State {
         *host_heaps = [0; 2];
         *heap_tables = [(0, 0); 2];
         dynamic.reuse();
+        #[cfg(feature = "ntc")]
+        ntc_bindings.clear();
+        #[cfg(feature = "ntc")]
+        { *ntc_map_cache = None; *ntc_generation = 0; }
         held.reuse();
         *held_raw_bufs = HeldRawBufs::default();
         *raw_list = 0;
@@ -6250,16 +6477,52 @@ impl State {
             // Its geometry stage or zero-GS expansion assumes rectangle lists.
             once!("rectangle pipeline: drawn with another topology");
         }
-        let p = self.quad_pipeline(p);
+        let native = p;
+        let mut p = self.quad_pipeline(native);
+        #[cfg(feature = "ntc")]
+        let mut ntc_pending = None;
+        #[cfg(feature = "ntc")]
+        NTC_READY_IN_DRAW.with_borrow_mut(|seen| *seen = None);
         if !self.bind(list, p, false) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Bind);
             return false;
         }
+        #[cfg(feature = "ntc")]
+        if std::ptr::eq(p, native) {
+            let seen = NTC_READY_IN_DRAW.with_borrow(|seen| seen.clone());
+            ntc_pending = crate::pipeline::ntc_pipeline(self.pipeline as This, seen);
+            if let Some(variant) = ntc_pending.as_ref().and_then(crate::pipeline::ntc_host) {
+                if self.bind(list, variant, false) { p = variant; }
+                else if !self.bind(list, native, false) { return false; }
+            }
+        }
+        #[cfg(feature = "ntc")]
+        if !self.ntc_proxy_uses_ready() { return false; }
         if !self.input_buffers(list, p.slots, indexed) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Geometry);
             return false;
+        }
+        #[cfg(feature = "ntc")]
+        if !std::ptr::eq(p, native) && p.stages.iter().all(|stage| {
+            let translated = stage.translated();
+            !translated.replaced && !translated.stores_images && !stage.plan.memory && !stage.heap_structures && if stage.shader.stage == "pixel" {
+                translated.ntc_exclusive
+            } else {
+                !translated.used.iter().any(|resource| resource.kind == ResourceType::Srv)
+            }
+        }) {
+            let samplers = if self.heaps[1] == 0 { None } else {
+                crate::descriptor::heap(self.heaps[1] as This).host()
+            };
+            if samplers.is_some_and(|heap| heap.ntc_samplers_compatible()) {
+                NTC_PROMOTION_CANDIDATES.with_borrow(|entries| {
+                    for (view, resident) in entries {
+                        crate::mips::request_ntc_promotion(view, resident.clone());
+                    }
+                });
+            }
         }
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
@@ -6431,6 +6694,29 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        #[cfg(feature = "ntc")]
+        if crate::ntc::has_proxy() && p.stages.iter().any(|stage| {
+            stage.plan.memory || stage.heap_structures || stage.translated().replaced || stage.translated().stores_images
+        }) && crate::mips::restore_all_ntc_proxies() {
+            return false;
+        }
+        #[cfg(feature = "ntc")]
+        {
+            let generation = crate::ntc::resident_generation();
+            if generation != self.ntc_generation || crate::ntc::has_proxy() {
+                self.ntc_generation = generation;
+                self.promoted_stage_cache.invalidate();
+                self.fed_table_srv_cache.clear();
+                self.table_srv_slot_cache.clear();
+                self.table_srv_cache_key = Default::default();
+                self.staged_memo.invalidate();
+                self.seen.clear();
+            }
+            NTC_TRACK_PIXEL.set(false);
+            NTC_STAGE_EXCLUSIVE.set(false);
+            NTC_PROXY_USES.with_borrow_mut(Vec::clear);
+            NTC_PROMOTION_CANDIDATES.with_borrow_mut(Vec::clear);
+        }
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -6602,14 +6888,22 @@ impl State {
         } else {
             None
         };
+        #[cfg(feature = "ntc")]
+        let ntc_proxy_guard = crate::ntc::has_proxy();
+        #[cfg(not(feature = "ntc"))]
+        let ntc_proxy_guard = false;
         #[cfg(feature = "diagnostics")]
-        let promoted_cache_on = promoted_stage_cache_enabled() && !crate::shows::stale_any();
+        let promoted_cache_on = promoted_stage_cache_enabled() && !crate::shows::stale_any() && !ntc_proxy_guard;
         #[cfg(not(feature = "diagnostics"))]
-        let promoted_cache_on = promoted_stage_cache_enabled();
+        let promoted_cache_on = promoted_stage_cache_enabled() && !ntc_proxy_guard;
         let pso_raw = p.pso.as_raw() as usize;
         let mut writes_buffers = false;
         for stage in &p.stages {
+            #[cfg(feature = "ntc")]
+            NTC_TRACK_PIXEL.set(!compute && stage.shader.stage == "pixel");
             let t = stage.translated();
+            #[cfg(feature = "ntc")]
+            NTC_STAGE_EXCLUSIVE.set(!compute && stage.shader.stage == "pixel" && t.ntc_exclusive);
             let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
             // and tables ask of the fed heap is this program's.
@@ -6908,6 +7202,16 @@ impl State {
                     None => &mut stack_values[..dwords],
                 };
                 for u in &t.host.user_data {
+                    #[cfg(feature = "ntc")]
+                    if u.root == RootType::Other(larp_shader::emit::USER_NTC_MAP) {
+                        let Some(slot) = self.ntc_map_slot(list) else {
+                            if let Some(v) = heap_values { self.scratch.values = v; }
+                            self.scratch.made = made;
+                            return false;
+                        };
+                        values[u.index as usize] = slot;
+                        continue;
+                    }
                     if u.root == RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS) {
                         values[u.index as usize] = promoted_srv_shifts;
                         continue;
@@ -7134,6 +7438,8 @@ impl State {
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
         }
+        #[cfg(feature = "ntc")]
+        if compute && !self.ntc_proxy_uses_ready() { return false; }
         self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
         self.sent.finish(list, compute);
         // Every stage binds snapshots from before this draw's writes. Only
@@ -11359,7 +11665,11 @@ impl State {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
-        if let Some(entry) = Entry::keep_deferred(read, kept) {
+        #[cfg(feature = "ntc")]
+        let proxy_guard = crate::ntc::has_proxy();
+        #[cfg(not(feature = "ntc"))]
+        let proxy_guard = false;
+        if !proxy_guard && let Some(entry) = Entry::keep_deferred(read, kept) {
             return Some(entry);
         }
         let record = match decoded {
@@ -11368,7 +11678,7 @@ impl State {
         };
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
-        if let Some(region) = staged_here
+        if !proxy_guard && let Some(region) = staged_here
             && let Some(r) = &record
             && let Some((e, ready)) = self.staged_memo.repeat(
                 StagedMemo::key(r), region, &mut self.seen, read, None,
@@ -11383,7 +11693,7 @@ impl State {
             let lasts = ready.unwrap_or(if e.texture() { Lasts::Textures } else { Lasts::Buffers });
             return Some(Entry { word: e.slot, owed: ready.is_none(), lasts, own: Own::None });
         }
-        if let Some((base, slots)) = staged_here
+        if !proxy_guard && let Some((base, slots)) = staged_here
             && let Some(r) = &record
             && let Some(q) = stage::quick(r)
             && let Some(n) = stage::numbered_in(base, slots, q.index)
@@ -11469,6 +11779,10 @@ impl State {
                     {
                         self.seen.made_ready(list, n, steady);
                         ready = self.seen.ready(list, n, kind, texture);
+                    }
+                    #[cfg(feature = "ntc")]
+                    if read && kind == ResourceType::Srv {
+                        self.track_ntc_view(heap_key, host, index, taken.view());
                     }
                     count(staged_kind);
                     as_constants();
@@ -11565,6 +11879,10 @@ impl State {
                 };
                 null_read(&view);
                 let steady = after(&view, None).ok()?;
+                #[cfg(feature = "ntc")]
+                if read && kind == ResourceType::Srv {
+                    self.track_ntc_view(heap_key, host, index, &view);
+                }
                 count(single_kind);
                 as_constants();
                 Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
@@ -11763,6 +12081,10 @@ impl State {
         self.table_const_raw_srv.retain(|&(heap, ..), index| keep(heap, *index));
         self.const_raw_srv.retain(|&(heap, ..), index| keep(heap, *index));
         self.table_srv_slot_cache.retain(|&(heap, ..), binding| keep(heap, binding.slot));
+        #[cfg(feature = "ntc")]
+        self.ntc_bindings.retain(|(heap, _, binding)| keep(*heap, binding.latent));
+        #[cfg(feature = "ntc")]
+        { self.ntc_map_cache = None; }
         self.last_list_view = (0, 0, 0);
         self.singles = singles;
         self.bundle_slots = bundle_slots;
@@ -12944,6 +13266,18 @@ fn readable(
     view: &View,
     staged: Option<&crate::descriptor::stage::Taken>,
 ) -> Lookup<Steady> {
+    #[cfg(feature = "ntc")]
+    if kind == ResourceType::Uav && crate::ntc::has_proxy() && crate::mips::ntc_proxy_resident(view).is_some() {
+        let _ = crate::mips::request_ntc_restoration(view);
+        return Err(UploadUnavailable);
+    }
+    #[cfg(feature = "ntc")]
+    if kind == ResourceType::Srv {
+        note_ntc_proxy_use(view, false);
+        if let Some(resident) = crate::ntc::request_resident(view) {
+            if NTC_TRACK_PIXEL.get() { NTC_READY_IN_DRAW.with_borrow_mut(|seen| *seen = Some(std::sync::Arc::downgrade(&resident))); }
+        }
+    }
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
     #[cfg(feature = "diagnostics")]
@@ -13375,6 +13709,44 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "ntc")]
+    #[test]
+    fn ntc_map_is_a_snapshot_of_the_latest_slot_bindings() {
+        fn binding(latent: u32, first: u32) -> super::NtcBinding {
+            super::NtcBinding { digest: blake3::hash(&[latent as u8]), latent, weights: latent + 1,
+                constants: latent + 2, sampler: 3, first_game_mip: 1, view_first_game_mip: first, view_mip_count: 4, sample_flags: 0 }
+        }
+        let mut srgb = binding(60, 3);
+        srgb.sample_flags = 4;
+        let entries = vec![(7, 4, binding(30, 1)), (9, 4, binding(40, 1)), (7, 4, binding(50, 2)), (7, 8, srgb)];
+        let words = super::ntc_map_words(&entries, 7);
+        assert_eq!(&words[..4], &[2, 0, 0, 0]);
+        assert_eq!(&words[4..12], &[8, 60, 61, 62, 3, 1, 3, 0x404]);
+        assert_eq!(&words[12..20], &[4, 50, 51, 52, 3, 1, 2, 4]);
+        assert_eq!(super::ntc_map_words(&entries, 99), [0, 0, 0, 0]);
+    }
+    #[cfg(feature = "ntc")]
+    #[test]
+    fn ntc_uses_view_mip_range_and_refuses_unpublished_levels() {
+        let identity = crate::mips::NtcIdentity {
+            content: crate::mips::Content { path: 1, index: 2 }, width: 512, height: 512,
+            full_mips: 10, shown_first: 2, host_base: 0, held_first: 2,
+        };
+        let mut desc = [0u32; 16];
+        desc[1] = 4;
+        desc[4] = 4;
+        desc[5] = u32::MAX;
+        assert_eq!(super::ntc_view_mips(&desc, &identity), Some((4, 6)));
+        desc[5] = 2;
+        assert_eq!(super::ntc_view_mips(&desc, &identity), Some((4, 2)));
+        desc[4] = 1;
+        assert_eq!(super::ntc_view_mips(&desc, &identity), None);
+        desc[4] = 10;
+        assert_eq!(super::ntc_view_mips(&desc, &identity), None);
+        desc[4] = 2;
+        desc[1] = 5;
+        assert_eq!(super::ntc_view_mips(&desc, &identity), None);
+    }
     use super::*;
 
     #[test]
