@@ -98,16 +98,18 @@ mod tests {
 
     #[test]
     fn only_a_missing_configuration_is_first_run() {
-        let temp = tempfile::tempdir().unwrap();
-        let state = Launcher::new(temp.path().to_owned());
-        let first = load_bootstrap(&state).unwrap();
-        assert!(first.first_run);
-        assert!(!first.config_path.exists());
-        Config::default().save(temp.path()).unwrap();
-        assert!(!load_bootstrap(&state).unwrap().first_run);
-        fs::write(first.config_path, b"{").unwrap();
-        let broken = load_bootstrap(&state).unwrap();
-        assert!(!broken.first_run && broken.notice.is_some());
+        crate::tests_contract::without_legacy_config(|| {
+            let temp = tempfile::tempdir().unwrap();
+            let state = Launcher::new(temp.path().to_owned());
+            let first = load_bootstrap(&state).unwrap();
+            assert!(first.first_run);
+            assert!(!first.config_path.exists());
+            Config::default().save(temp.path()).unwrap();
+            assert!(!load_bootstrap(&state).unwrap().first_run);
+            fs::write(first.config_path, b"{").unwrap();
+            let broken = load_bootstrap(&state).unwrap();
+            assert!(!broken.first_run && broken.notice.is_some());
+        });
     }
 
     #[cfg(target_os = "linux")]
