@@ -1774,7 +1774,10 @@ static PREDICTIONS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 fn prediction_room(memory: Option<(u64, u64)>, card: Option<crate::cardmem::Figures>) -> bool {
     memory.is_some_and(|(commit, ram)| commit.min(ram) >= PRELOAD_UNSEEN_FLOOR_BYTES)
-        && card.is_some_and(|f| f.target().saturating_sub(f.used) >= f.reserve())
+        && card.is_some_and(|f| {
+            f.target().saturating_sub(f.used) >= f.reserve()
+                && crate::vram8::tier(f.used, f.budget) == crate::vram8::Tier::Normal
+        })
 }
 
 fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &AtomicUsize) {
@@ -4506,6 +4509,18 @@ mod tests {
         p.mark_preload_drawn();
         mark_prediction(&p, true, true, true, &AtomicUsize::new(0));
         assert_eq!(p.preload_tier(), TIER_DRAWN);
+    }
+
+    #[test]
+    fn predictions_obey_the_effective_eight_gib_limit() {
+        let ram = Some((PRELOAD_UNSEEN_FLOOR_BYTES, PRELOAD_UNSEEN_FLOOR_BYTES));
+        let card = crate::cardmem::Figures { budget: 7000 << 20, system: 12 * GIB, used: 5600 << 20 };
+        crate::vram8::with_mode(false, || assert!(prediction_room(ram, Some(card))));
+        crate::vram8::with_mode(true, || {
+            assert!(!prediction_room(ram, Some(card)));
+            assert!(prediction_room(ram, Some(crate::cardmem::Figures { used: card.used - 1, ..card })));
+            assert!(prediction_room(ram, Some(crate::cardmem::Figures { budget: card.system, ..card })));
+        });
     }
 
     #[test]

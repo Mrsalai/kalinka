@@ -145,6 +145,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         mip_bias: Some(-0.5),
         subrender_workers: 5,
         lazy_pipelines: true,
+        vram_8gb: true,
         prepare_mode: "balanced".into(),
         perf_overlay: true,
         hide_pipeline_banner: true,
@@ -228,6 +229,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         ("LARP_HIDE_PIPELINE_BANNER", "1"),
         ("LARP_KEPT_MIPS_MB", "512"),
         ("LARP_LAZY_PIPELINES", "1"),
+        ("LARP_VRAM_8GB", "1"),
         ("LARP_MNK_BINDINGS", "@/custom.ini"),
         ("LARP_NO_TEARING", "1"),
         ("LARP_OVERLAY_THEME", "ember;accent=#abcdef"),
@@ -459,7 +461,7 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
 const MANAGED: &str = "
     LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
-    DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
+    DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES VRAM_8GB PERF_OVERLAY
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
     WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
     KEPT_MIPS_MB DSTORAGE_CACHE_GB RESOLUTION DISPLAY_MODE HDR HDR_PAPER_WHITE FRAME_RATE UPSCALER

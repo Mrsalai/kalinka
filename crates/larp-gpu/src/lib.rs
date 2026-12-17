@@ -146,6 +146,7 @@ pub mod wcheap;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
+mod vram8;
 
 pub use draw::world_drawn_for;
 pub use host::{

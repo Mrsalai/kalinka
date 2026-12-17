@@ -865,6 +865,8 @@ export default {
   "Launcher": "啟動器",
   "Launcher Language": "啟動器語言",
   "Launcher navigation": "啟動器導航",
+  "8 GB VRAM mode (experimental)": "8 GB 顯示記憶體模式（實驗性）",
+  "Limits temporary GPU buffers and speculative compilation as VRAM fills. CPU load may increase.": "顯示記憶體不足時限制暫時 GPU 緩衝區和推測性編譯。CPU 負載可能增加。",
   "Lazy Pipeline Compilation": "延遲編譯管線",
   "Leave blank to use bundled shader-replace/": "留空以使用自帶的 shader-replace/ 目錄",
   "Leave blank to use the built-in file.": "留空則使用內建檔案。",
