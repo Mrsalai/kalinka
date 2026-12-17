@@ -12136,21 +12136,21 @@ impl State {
     /// records `stride` bytes apart in the validated title range, and an
     /// optional count. The GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
-    /// written them. False if it cannot run on the host.
+    /// written them. Returns the drop reason if the host cannot run it.
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         records: crate::indirect::Records,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
+            return Err("pipeline skipped");
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
-            return false;
+            return Err("structure builder pipeline");
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
@@ -12158,16 +12158,17 @@ impl State {
         const MESH: u32 = 10;
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
-            return true;
+            return Ok(());
         }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let setup_failed = |what: &str| {
+        let setup_failed = |what: &'static str| {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Setup);
             why(what);
+            Err(what)
         };
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
@@ -12175,7 +12176,7 @@ impl State {
                 my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Pipeline);
                 crate::pipeline::note_drop(self.pipeline as This);
             }
-            return false;
+            return Err("host pipeline unavailable");
         };
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -12207,23 +12208,24 @@ impl State {
             _ => false,
         };
         if !matches_kind {
-            setup_failed(&format!(
+            #[cfg(feature = "diagnostics")]
+            my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Setup);
+            #[cfg(feature = "diagnostics")]
+            why(&format!(
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
-            return false;
+            return Err("pipeline mismatch");
         }
         let (arguments, len, count) = (records.address, records.bytes, records.counter);
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
-            setup_failed("arguments outside title buffers");
-            return false;
+            return setup_failed("arguments outside title buffers");
         };
         let counter = match count {
             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
                 Some(s) => Some((s, at)),
                 None => {
-                    setup_failed("count outside title buffers");
-                    return false;
+                    return setup_failed("count outside title buffers");
                 }
             },
             None => None,
@@ -12237,8 +12239,7 @@ impl State {
         let arguments = water.as_ref().map_or(arguments, |r| r.address);
         let offset = args.offset(arguments);
         if !crate::indirect::aligned_offsets(offset, counter.as_ref().map(|(s, at)| s.offset(*at))) {
-            setup_failed("unaligned host argument or count offset");
-            return false;
+            return setup_failed("unaligned host argument or count offset");
         }
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -12328,8 +12329,7 @@ impl State {
                 Some((None, offset, kind, stride))
             };
             let Some((clamped, at, exec_kind, exec_stride)) = resolved else {
-                setup_failed("not bounded (no clamp, or arguments not 4-byte aligned)");
-                return false;
+                return setup_failed("not bounded (no clamp, or arguments not 4-byte aligned)");
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
@@ -12352,15 +12352,13 @@ impl State {
         };
         let bounded = clamped.as_ref().unwrap_or(&args.buffer);
         if !matches!(exec_kind, DRAW | INDEXED | DISPATCH | MESH) {
-            setup_failed("no host signature");
-            return false;
+            return setup_failed("no host signature");
         }
         let sig_kind = if parts.is_some() { DISPATCH } else { exec_kind };
         let sig_stride = if parts.is_some() { crate::indirect::PART_BYTES as u32 } else { exec_stride };
         if self.last_sig.2.is_none() || self.last_sig.0 != sig_kind || self.last_sig.1 != sig_stride {
             let Some(sig) = host_signature_cloned(sig_kind, sig_stride) else {
-                setup_failed("no host signature");
-                return false;
+                return setup_failed("no host signature");
             };
             self.last_sig = (sig_kind, sig_stride, Some(CachedSig(sig)));
         }
@@ -12382,7 +12380,7 @@ impl State {
                 my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Bind);
             }
             why("prepare failed");
-            return false;
+            return Err("prepare failed");
         }
         if exec_kind == DISPATCH {
             self.observe_rr_dispatch(p);
@@ -12456,7 +12454,7 @@ impl State {
         } else {
             inc_drawn();
         }
-        true
+        Ok(())
     }
 }
 

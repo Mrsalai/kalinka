@@ -2803,7 +2803,7 @@ fn execute_indirect_with(
     };
     let source = buffer(arguments, offset);
     let counter = buffer(count, count_offset);
-    let mut ran = false;
+    let mut outcome = Err("unsupported command signature");
     if let [[kind, ..]] = args {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
@@ -2825,17 +2825,16 @@ fn execute_indirect_with(
                 counter.map(|b| b.width),
             ));
         }
+        outcome = Err("host list unavailable");
         let mut step = |list: &crate::host::HostList, s: &mut crate::draw::State| {
-            ran = records.take().is_some_and(|r| s.execute_indirect(list, spec, r));
+            outcome = records.take().ok_or("invalid indirect buffers").and_then(|r| s.execute_indirect(list, spec, r));
             if kind != DISPATCH {
-                s.queried(list, ran);
+                s.queried(list, outcome.is_ok());
             }
         };
         run_state(&mut step);
     }
-    if ran {
-        return;
-    }
+    let Err(reason) = outcome else { return };
     #[cfg(feature = "diagnostics")]
     if !matches!(args, [[_, ..]]) {
         crate::pipeline::note_why(format!("unsupported indirect signature {args:?}"));
@@ -2856,6 +2855,7 @@ fn execute_indirect_with(
     });
     if first {
         tracing::warn!(
+            reason,
             stride,
             ?args,
             max,

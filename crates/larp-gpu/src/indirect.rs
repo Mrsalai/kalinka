@@ -1029,6 +1029,16 @@ mod guarded_tests {
     }
 
     #[test]
+    fn single_mesh_record_accepts_the_captured_range_but_rejects_truncation() {
+        let args = Buffer { base: 0x1000_0000, width: 182_452_224, offset: 94_602_144 };
+        let spec = (10, 12, 1);
+        let r = records(spec, args, None).unwrap();
+        assert_eq!(r.address, args.base + args.offset);
+        assert_eq!(r.bytes, 12);
+        assert!(records(spec, Buffer { width: args.offset + 11, ..args }, None).is_none());
+    }
+
+    #[test]
     fn indirect_records_use_the_supplied_buffers_even_with_wider_aliases() {
         let args = Buffer { base: 0x10000, width: 76, offset: 64 };
         let count = Buffer { base: 0x20000, width: 8, offset: 4 };
