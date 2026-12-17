@@ -42,6 +42,7 @@ function Assert-PackageFailure([string]$Pattern) {
 try {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $packager))
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\build-release.ps1') -Destination $packager
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\..\recomplauncher.json') -Destination $fixture
     foreach ($file in @('LICENSE', 'README.md', 'scripts/get-runtimes.ps1', 'crates/larp-ultrawide/CREDITS.txt',
         'crates/larp-gpu/d3d12ma/LICENSE.txt', 'crates/larp-gpu/d3d12ma/NOTICES.txt')) {
         Set-FixtureFile $file 'fixture'
@@ -157,6 +158,25 @@ try {
     try {
         $scripts = @($archive.Entries.FullName -like 'linux/*')
         if (Compare-Object $linux $scripts) { throw "Unexpected Linux files: $scripts" }
+        $manifest = $archive.GetEntry('recomplauncher.json')
+        if (-not $manifest) { throw 'Missing RecompLauncher manifest at the ZIP root.' }
+        $reader = [IO.StreamReader]::new($manifest.Open())
+        try { $profile = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+        if ($profile.start.program.Count -ne 1 -or $profile.start.program[0] -ne 'vodka.exe' -or
+            -not $archive.GetEntry($profile.start.program[0]) -or
+            $profile.inputs[0].check.file -ne 'game_scarlett_master.exe' -or
+            ($profile.start.args -join '|') -ne 'run|{input:game}/game_scarlett_master.exe|--execute' -or
+            $profile.settings[0].id -ne 'console' -or $profile.settings[0].in -ne 'args' -or
+            $profile.settings[0].choices.Count -ne 2 -or
+            ($profile.settings[0].choices[0].args -join '|') -ne '--console|series-s' -or
+            ($profile.settings[0].choices[1].args -join '|') -ne '--console|series-x' -or
+            $profile.start.env.LARP_GAME_DIR -ne '{input:game}' -or
+            $profile.start.env.LARP_SHADER_REPLACE -ne '{install}/shader-replace' -or
+            $profile.start.env.LARP_DATA_DIR -ne '{data}' -or
+            $profile.start.env.LARP_CACHE_DIR -ne '{data}/cache' -or
+            $profile.saves.Count -ne 1 -or $profile.saves[0] -ne '{data}/7952987A/saves') {
+            throw 'Unexpected RecompLauncher launch or save paths.'
+        }
         $shaders = @($archive.Entries.FullName -like 'shader-replace/*')
         $expected = @('shader-replace/bbbbbbbbbbbbbbbb.compute.dxil', "shader-replace/$shadow.dxil", $odName) + $sidecars
         if (Compare-Object $expected $shaders) {

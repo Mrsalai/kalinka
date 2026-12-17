@@ -1,0 +1,35 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "repo": "skuza-oss/vodka",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Select your game folder containing game_scarlett_master.exe",
+      "formats": [{ "type": "folder" }],
+      "check": { "file": "game_scarlett_master.exe" }
+    }
+  ],
+  "start": {
+    "program": ["vodka.exe"],
+    "args": ["run", "{input:game}/game_scarlett_master.exe", "--execute"],
+    "env": {
+      "LARP_GAME_DIR": "{input:game}",
+      "LARP_DATA_DIR": "{data}",
+      "LARP_CACHE_DIR": "{data}/cache",
+      "LARP_SHADER_REPLACE": "{install}/shader-replace"
+    }
+  },
+  "settings": [
+    {
+      "id": "console",
+      "label": "Console profile",
+      "in": "args",
+      "choices": [
+        { "label": "Series S", "args": ["--console", "series-s"] },
+        { "label": "Series X", "args": ["--console", "series-x"] }
+      ]
+    }
+  ],
+  "saves": ["{data}/7952987A/saves"]
+}
