@@ -20,9 +20,9 @@ import {
   type SegmentedOption,
 } from './controls'
 import { getLanguage, t } from './i18n'
-import { runtimePlan, vendor } from './runtimePlan'
+import { automaticProvider, runtimePlan, vendor } from './runtimePlan'
 import { state } from './state'
-import { type Definition, type LaunchOptions, type Paths, type SetupCheck, type Values } from './types'
+import { type Definition, type Hardware, type LaunchOptions, type Paths, type SetupCheck, type Values } from './types'
 import { esc, renderChoices, renderSwitch } from './ui'
 
 const TITLE_CASE: Values = {
@@ -302,6 +302,38 @@ function formatChoiceLabel(value: string): string {
   return t(value.charAt(0).toUpperCase() + value.slice(1))
 }
 
+// What Auto picks for the upscaler or frame generator, only where the
+// launcher can tell (#3498). The runtime takes DLSS only where it is ready
+// on this card (dlss.rs asked_upscaler, dlssfg.rs chosen) and falls back to
+// FSR otherwise, so on NVIDIA the label needs an RTX card of the right
+// generation and the verified runtime; anything less keeps a plain Auto.
+function autoProviderDetail(key: 'upscaler' | 'frame_generator'): string | null {
+  const gpu = state.hardware
+  if (state.hardwarePending || !gpu) return null
+  if (automaticProvider(gpu) === 'fsr') return formatChoiceLabel('fsr')
+  const stack = dlssFgStackState()
+  if (!stack.checked || !/\brtx\b/i.test(gpu.gpu ?? '')) return null
+  const generation: Hardware['arch'][] = key === 'upscaler'
+    ? ['turing', 'ampere', 'ada', 'blackwell']
+    : ['ada', 'blackwell']
+  const ready = key === 'upscaler' ? stack.dlssReady : stack.dlssReady && stack.streamlineReady
+  return generation.includes(gpu.arch) && ready ? formatChoiceLabel('dlss') : null
+}
+
+// Show what an Auto button resolves to where the launcher knows it (#3498).
+// Title fields keep a plain Auto: their value comes from the game itself.
+function autoDetail(key: string): string | null {
+  if (key === 'upscaler' || key === 'frame_generator') return autoProviderDetail(key)
+  const detail = state.definitions.get(key)?.defaultDetail
+  return detail && TITLE_CASE[detail] && detail !== 'default' ? formatChoiceLabel(detail) : null
+}
+
+function withAutoDetail(key: string, options: SegmentedOption[]): SegmentedOption[] {
+  const detail = autoDetail(key)
+  if (!detail) return options
+  return options.map(opt => opt.value === 'default' && opt.label === 'Auto' ? { ...opt, label: t('Auto ({0})', detail) } : opt)
+}
+
 function renderSegmentedHtml(
   kind: 'setting' | 'option',
   key: string,
@@ -314,6 +346,7 @@ function renderSegmentedHtml(
     options = options.filter(option => option.value !== 'dlss')
     if (current === 'dlss') current = 'default'
   }
+  if (kind === 'setting') options = withAutoDetail(key, options)
   const pinned = !!state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)
   return renderChoices(kind, key, label ?? key, current, options, disabled || pinned)
 }
@@ -734,4 +767,5 @@ export {
   selectedRuntimes,
   settingValue,
   tx,
+  withAutoDetail,
 }

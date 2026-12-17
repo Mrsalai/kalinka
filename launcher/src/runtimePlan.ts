@@ -13,6 +13,11 @@ export function vendor(gpu?: Hardware): 'nvidia' | 'amd' | 'intel' | 'unknown' {
   return 'unknown'
 }
 
+/** What Auto picks for the upscaler and the frame generator on this GPU. */
+export function automaticProvider(gpu?: Hardware): 'dlss' | 'fsr' {
+  return vendor(gpu) === 'nvidia' ? 'dlss' : 'fsr'
+}
+
 interface Selection {
   upscaler: string
   generator: string
@@ -25,9 +30,8 @@ interface Selection {
 
 export function runtimePlan(packages: Package[], gpu: Hardware | undefined, selected: Selection, agility = true) {
   if (!agility) packages = packages.filter(pkg => pkg.id !== 'agility')
-  const target = vendor(gpu)
-  const rtx = target === 'nvidia'
-  const automatic = rtx ? 'dlss' : 'fsr'
+  const rtx = vendor(gpu) === 'nvidia'
+  const automatic = automaticProvider(gpu)
   const provider = (value: string) =>
     value === 'default' || (!rtx && value === 'dlss') ? automatic : value
   const up = provider(selected.upscaler)
