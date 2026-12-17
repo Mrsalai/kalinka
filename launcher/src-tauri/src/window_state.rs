@@ -535,6 +535,9 @@ mod tests {
         assert!(!Config::load(base).unwrap().remember_window_state);
         fs::write(base.join(FILE), "{invalid").unwrap();
         assert_eq!(read_saved(base), None);
+        // Loading can migrate the core path when vodka.exe is beside the
+        // test binary. Compare only the writes made by the window cache.
+        let before_flush = fs::read(&path).unwrap();
         let mut cache = Cache {
             enabled: false,
             last: Some(NORMAL),
@@ -545,7 +548,7 @@ mod tests {
         cache.enabled = true;
         cache.flush(base).unwrap();
         assert_eq!(read_saved(base), Some(NORMAL));
-        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read(&path).unwrap(), before_flush);
         // No duplicate write, even after the user deletes the sidecar.
         fs::remove_file(base.join(FILE)).unwrap();
         cache.flush(base).unwrap();
