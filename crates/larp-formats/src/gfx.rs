@@ -179,10 +179,16 @@ fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(*bytes.get(at..)?.first_chunk()?))
 }
 
-/// SymbolClass, ExportAssets and the two import tags share this table.
-fn character_names<'a>(body: &'a [u8], mut visit: impl FnMut(u16, &'a [u8])) -> Option<()> {
-    let mut rest = body.get(2..)?;
-    for _ in 0..u16_at(body, 0)? {
+/// SymbolClass, ExportAssets and the two import tags share this table: a
+/// `u16` count of entries at `count`, then that many (id, NUL-terminated
+/// name) pairs. `count` is where the table's own count lives in `body`.
+fn character_names<'a>(
+    body: &'a [u8],
+    count: usize,
+    mut visit: impl FnMut(u16, &'a [u8]),
+) -> Option<()> {
+    let mut rest = body.get(count.checked_add(2)?..)?;
+    for _ in 0..u16_at(body, count)? {
         let id = u16_at(rest, 0)?;
         let named = rest.get(2..)?;
         let end = named.iter().position(|&byte| byte == 0)?;
@@ -382,7 +388,7 @@ impl<'a> Movie<'a> {
     pub fn classes(&self) -> Option<Vec<(u16, &'a [u8])>> {
         let mut found = Vec::new();
         for body in self.bodies(SYMBOL_CLASS) {
-            character_names(body, |id, name| found.push((id, name)))?;
+            character_names(body, 0, |id, name| found.push((id, name)))?;
         }
         Some(found)
     }
@@ -433,14 +439,15 @@ impl<'a> Movie<'a> {
         let mut highest = 0;
         for tag in &self.tags {
             let body = self.bytes.get(tag.body.clone())?;
-            let table = match tag.code {
-                SYMBOL_CLASS | EXPORT_ASSETS => body,
+            // Where in `body` the entry count of the table lives.
+            let count = match tag.code {
+                SYMBOL_CLASS | EXPORT_ASSETS => 0,
+                // Both begin with a NUL-terminated URL, then the count.
+                // ImportAssets2 has two reserved bytes between the URL and
+                // the count (SWF spec, ImportAssets2 tag).
                 IMPORT_ASSETS | IMPORT_ASSETS_2 => {
-                    // Both begin with a NUL-terminated URL. ImportAssets2 has
-                    // two reserved bytes between the URL and the count.
                     let start = body.iter().position(|&byte| byte == 0)? + 1;
-                    let reserved = if tag.code == IMPORT_ASSETS_2 { 2 } else { 0 };
-                    body.get(start + reserved..)?
+                    start + if tag.code == IMPORT_ASSETS_2 { 2 } else { 0 }
                 }
                 code if DEFINES_CHARACTER.contains(&code) => {
                     highest = highest.max(u16_at(body, 0)?);
@@ -448,7 +455,7 @@ impl<'a> Movie<'a> {
                 }
                 _ => continue,
             };
-            character_names(table, |id, _| highest = highest.max(id))?;
+            character_names(body, count, |id, _| highest = highest.max(id))?;
         }
         Some(highest)
     }
@@ -1244,6 +1251,35 @@ mod tests {
             assert_eq!(copied.classes(), Some(vec![(8, &b"icons.Copy"[..])]));
             assert_eq!(copied.sprites().unwrap()[1].id, 8);
         }
+    }
+
+    #[test]
+    fn an_import_assets_2_count_is_read_after_the_url_and_two_reserved_bytes() {
+        // URL, two reserved bytes, then the count, then one entry: the count
+        // is at byte 12. The reserved bytes are 1 and 0, so reading the count
+        // from them would misparse the table.
+        let mut table = b"icons.gfx\0".to_vec();
+        table.extend([1, 0]);
+        table.extend([1, 0, 7, 0]);
+        table.extend(b"second\0");
+        let bytes = movie(&[
+            tag(DEFINE_SPRITE, &[3, 0, 1, 0, 0, 0]),
+            long_tag(IMPORT_ASSETS_2, &table),
+            tag(END, &[]),
+        ]);
+        let parsed = Movie::parse(&bytes).unwrap();
+        let copy = SpriteCopy {
+            from: &parsed,
+            sprite: 3,
+            class: b"icons.Copy".to_vec(),
+        };
+
+        let copied = parsed.with_sprite_copies(&[copy], &[]).unwrap();
+
+        // The imported id 7 is reserved, so the copy takes 8.
+        let copied = Movie::parse(&copied).unwrap();
+        assert_eq!(copied.classes(), Some(vec![(8, &b"icons.Copy"[..])]));
+        assert_eq!(copied.sprites().unwrap()[1].id, 8);
     }
 
     #[test]
