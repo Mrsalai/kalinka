@@ -49,26 +49,29 @@ const MAX_SCALARS: u32 = 1024;
 /// geometry stage when there is one.
 pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
     let sig = |c: &Container<'_>, fourcc| -> Result<Vec<SigElement>, ShaderError> {
-        match c.part(fourcc) {
-            Some(part) => super::signature(part.data),
-            None => Ok(Vec::new()),
+        let Some(part) = c.part(fourcc) else {
+            return Ok(Vec::new());
+        };
+        let mut elements = super::signature(part.data)?;
+        // OSG1 gives the register and component type, not the interpolation mode.
+        // A float can be flat, including when it shares a row with a primitive ID.
+        if let Some(modes) = c
+            .part(FourCC::PSV0)
+            .and_then(|p| super::psv_interps(p.data, fourcc == FourCC::ISG1))
+        {
+            for e in &mut elements {
+                if let Some(row) = e.row {
+                    e.interp = modes.get(&(true, row, e.col, 0)).copied().unwrap_or(0);
+                }
+            }
         }
+        Ok(elements)
     };
     let outputs = sig(&Container::parse(vs)?, FourCC::OSG1)?;
     let (wanted, vertex_order) = match ps {
         Some(ps) => {
             let ps = Container::parse(ps)?;
-            let mut wanted = sig(&ps, FourCC::ISG1)?;
-            if let Some(modes) = ps
-                .part(FourCC::PSV0)
-                .and_then(|p| super::psv_interps(p.data, true))
-            {
-                for e in &mut wanted {
-                    if let Some(row) = e.row {
-                        e.interp = modes.get(&(true, row, e.col, 0)).copied().unwrap_or(0);
-                    }
-                }
-            }
+            let wanted = sig(&ps, FourCC::ISG1)?;
             // D3D_SHADER_REQUIRES_BARYCENTRICS covers AttributeAtVertex
             // even when the shader has no SV_Barycentrics input.
             let vertex_order = wanted.iter().any(|e| e.kind == 28)
@@ -102,14 +105,15 @@ fn build(
         ));
     };
     for e in &mut outputs {
-        // Interpolation as `emit_program` declares a vertex shader's
-        // outputs; a geometry shader's inputs carry the same modes.
-        e.interp = match (e.kind, e.comp) {
-            (3, _) => 4,
-            (0 | 6 | 7, 9) => 2,
-            (0, _) => 1,
-            _ => 0,
-        };
+        // Use the translator's defaults only when the vertex shader has no mode.
+        if e.interp == 0 {
+            e.interp = match (e.kind, e.comp) {
+                (3, _) => 4,
+                (0 | 6 | 7, 9) => 2,
+                (0, _) => 1,
+                _ => 0,
+            };
+        }
         e.usage = (1 << e.cols) - 1;
     }
     let mut s = Shader::new(false);
@@ -438,5 +442,66 @@ mod tests {
                 validator.validate(&mut shader).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn flat_float_can_share_a_rectangle_row_with_primitive_id() {
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let uv = SigElement {
+            name: "TEXCOORD".into(),
+            kind: 0,
+            interp: 1,
+            row: Some(1),
+            cols: 2,
+            usage: 3,
+            ..position.clone()
+        };
+        let vs = |mode| {
+            let mut s = Shader::new(false);
+            s.outputs = vec![
+                position.clone(),
+                SigElement {
+                    interp: mode,
+                    ..uv.clone()
+                },
+            ];
+            s.m.terminate(s.entry, Term::Ret);
+            s.finish()
+        };
+        let ps = |col| {
+            let mut s = Shader::new(true);
+            s.inputs = vec![SigElement {
+                name: "SV_PrimitiveID".into(),
+                kind: 10,
+                comp: 5,
+                col,
+                cols: 1,
+                usage: 1,
+                ..uv.clone()
+            }];
+            s.m.terminate(s.entry, Term::Ret);
+            s.finish()
+        };
+        // UV occupies xy. A flat integer may share z, but never y or a linear row.
+        let gs = rect_list_gs(&vs(1), Some(&ps(2))).unwrap();
+        let parsed = Container::parse(&gs).unwrap();
+        let psv = parsed.part(FourCC::PSV0).unwrap().data;
+        for input in [true, false] {
+            let modes = super::super::psv_interps(psv, input).unwrap();
+            assert_eq!(modes[&(true, 1, 0, 0)], 1);
+        }
+        assert!(rect_list_gs(&vs(1), Some(&ps(1))).is_err());
+        assert!(rect_list_gs(&vs(2), Some(&ps(2))).is_err());
     }
 }
