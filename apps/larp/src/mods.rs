@@ -74,6 +74,7 @@ fn file_stem(path: &Path) -> String {
 fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
     let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
     let mut seen: HashSet<String> = HashSet::new();
+    let mut host_done = false;
     let mut load_one = |path: PathBuf, event: &mut dyn FnMut(ModEvent)| -> bool {
         match load(&path) {
             Ok(()) => {
@@ -90,19 +91,25 @@ fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Resul
         files.sort();
         let host = files
             .iter()
-            .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen.contains(&n)))
+            .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str())))
             .cloned();
         let mut waiting: Vec<PathBuf> = Vec::new();
         let mut host_loaded = false;
         for path in files {
             let Some(name) = lower(&path) else { continue };
-            if !seen.insert(name) {
-                continue;
-            }
-            if host.is_some() && has_ext(&path, "asi") {
-                waiting.push(path);
-            } else if host.as_ref() == Some(&path) {
+            if host.as_ref() == Some(&path) {
+                if host_done {
+                    // An earlier folder's host of this name already loaded:
+                    // loading this one would be a second copy of it.
+                    continue;
+                }
+                seen.insert(name);
                 host_loaded = load_one(path, &mut event);
+                host_done = host_loaded;
+            } else if !seen.insert(name) {
+                continue;
+            } else if host.is_some() && has_ext(&path, "asi") {
+                waiting.push(path);
             } else {
                 load_one(path, &mut event);
             }
@@ -280,6 +287,64 @@ mod tests {
         assert_eq!(
             events,
             vec![ModEvent::Failed("m/ViceHook.dll".into(), 126), ModEvent::Loaded("m/x.asi".into())]
+        );
+    }
+
+    #[test]
+    fn asis_in_a_folder_without_a_host_load_in_sort_order_with_its_dlls() {
+        let events = run(vec![vec!["a/a.asi", "a/b.dll"]], &[]);
+        assert_eq!(
+            events,
+            vec![
+                ModEvent::Loaded("a/a.asi".into()),
+                ModEvent::Loaded("a/b.dll".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_second_folder_host_is_skipped_when_an_earlier_one_loaded() {
+        let events = run(
+            vec![vec!["a/x.asi", "a/ViceHook.dll"], vec!["b/y.asi", "b/ViceHook.dll"]],
+            &[],
+        );
+        assert_eq!(
+            events,
+            vec![
+                ModEvent::Loaded("a/ViceHook.dll".into()),
+                ModEvent::LeftToHost { asi: "a/x.asi".into(), host: "a/ViceHook.dll".into() },
+                ModEvent::Loaded("b/y.asi".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_host_does_not_stop_a_later_folder_from_trying_its_own() {
+        let events = run(
+            vec![vec!["a/x.asi", "a/ViceHook.dll"], vec!["b/y.asi", "b/ViceHook.dll"]],
+            &["a/ViceHook.dll"],
+        );
+        assert_eq!(
+            events,
+            vec![
+                ModEvent::Failed("a/ViceHook.dll".into(), 126),
+                ModEvent::Loaded("a/x.asi".into()),
+                ModEvent::Loaded("b/ViceHook.dll".into()),
+                ModEvent::LeftToHost { asi: "b/y.asi".into(), host: "b/ViceHook.dll".into() },
+            ]
+        );
+        let events = run(
+            vec![vec!["a/x.asi", "a/ViceHook.dll"], vec!["b/y.asi", "b/ViceHook.dll"]],
+            &["ViceHook.dll"],
+        );
+        assert_eq!(
+            events,
+            vec![
+                ModEvent::Failed("a/ViceHook.dll".into(), 126),
+                ModEvent::Loaded("a/x.asi".into()),
+                ModEvent::Failed("b/ViceHook.dll".into(), 126),
+                ModEvent::Loaded("b/y.asi".into()),
+            ]
         );
     }
 }
