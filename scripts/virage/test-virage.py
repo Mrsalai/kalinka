@@ -447,7 +447,7 @@ class MediaTests(unittest.TestCase):
             run = cmp.Run(paths[3], "visual")
             manifest = run.root / "visuals/manifest.json"
             original = proof.read(manifest)
-            for kind in ("clock", "missing", "blank"):
+            for kind in ("clock", "missing", "blank", "16-bit"):
                 modified = copy.deepcopy(original)
                 first = modified["captures"][0]
                 if kind == "clock":
@@ -456,7 +456,13 @@ class MediaTests(unittest.TestCase):
                     modified["captures"].pop(0)
                 else:
                     png = manifest.parent / first["file"]
-                    Image.new("RGB", (1280, 720)).save(png)
+                    if kind == "16-bit":
+                        # Nonblank, so only the sample depth should reject this capture.
+                        image = Image.new("I;16", (1280, 720), 128)
+                        image.putpixel((0, 0), 0)
+                        image.save(png)
+                    else:
+                        Image.new("RGB", (1280, 720)).save(png)
                     first.update(sha256=proof.sha(png), bytes=png.stat().st_size)
                 proof.atomic(manifest, modified)
                 with self.subTest(kind=kind), self.assertRaises(ValueError):

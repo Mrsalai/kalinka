@@ -37,7 +37,7 @@ def decode(path, size, count, fps):
 
 
 def media(run):
-    from PIL import Image
+    from visual_compare import read_png
     folder = run.root / "visuals"
     manifest = proof.read(folder / "manifest.json")
     p = run.p
@@ -71,10 +71,11 @@ def media(run):
                 decode(path, size, 50, 10)
             else:
                 stamps, times = [asset["qpc_ns"]], [asset["actual_elapsed_s"]]
-                with Image.open(path) as image:
+                # Replay checks the original captures without running prepare_diff again.
+                with read_png(path) as image:
                     gray = image.convert("L")
                     lo, hi = gray.getextrema()
-                    require(image.format == "PNG" and image.size == size and hi > lo and
+                    require(image.size == size and hi > lo and
                             gray.resize((1, 1)).getpixel((0, 0)) > 2, "blank or invalid PNG")
             for n, (stamp, elapsed) in enumerate(zip(stamps, times)):
                 require(type(stamp) is int and abs((stamp - start) / 1e9 - elapsed) <= 0.0001
@@ -90,11 +91,12 @@ def tile_report(folder, report, assets):
     """Add native 16x16 tiles, preserving the adapter's own SSIM and local results."""
     import numpy as np
     from PIL import Image
+    from visual_compare import read_png
     for i, item in enumerate(report["frames"]):
         images = []
         for files in assets:
-            with Image.open(files[item["name"]][0]) as image:
-                images.append(np.asarray(image.convert("RGB"), dtype=np.float32))
+            with read_png(files[item["name"]][0]) as image:
+                images.append(np.asarray(image, dtype=np.float32))
         height, width = images[0].shape[:2]
         ys, xs = np.arange(0, height, 16), np.arange(0, width, 16)
         area = np.outer(np.minimum(16, height - ys), np.minimum(16, width - xs))
