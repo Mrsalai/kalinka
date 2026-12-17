@@ -154,7 +154,9 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             title,
             Status::Warn,
             format!(
-                "Incomplete bundled shader pack ({missing} missing). Restore shader-replace from the matching VODKA release. Missing files: {names}"
+                "Incomplete bundled shader pack ({missing} missing) in {}. This is the shader-replace folder next to the selected vodka.exe: \
+                 restore it from the matching VODKA release, or select the vodka.exe of the new release in Game & Paths. Missing files: {names}",
+                dir.display()
             ),
         );
     }
@@ -216,6 +218,8 @@ mod tests {
             assert_eq!(check.status, Status::Warn);
             assert!(check.detail.contains("1 missing") && check.fix.is_none());
             assert!(check.detail.contains(name.as_str()));
+            // #3799: name the scanned folder, which follows the selected vodka.exe.
+            assert!(check.detail.contains(&dir.display().to_string()), "{}", check.detail);
             fs::write(dir.join(name), b"fixture").unwrap();
         }
     }
