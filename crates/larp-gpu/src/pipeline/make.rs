@@ -2504,10 +2504,13 @@ fn progress(baseline: ProgressCounts) {
             } else {
                 None
             };
-            let state = (text, made, of, pressure);
+            // A disk entry can avoid warm-up without a driver compile. The
+            // manifest count is a subset, so never add the two counters.
+            let skipped = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
+            let state = (text, made, of, pressure, skipped);
             if visible && shown != Some(state) {
                 shown = Some(state);
-                crate::overlay::show_at_top(progress_panel(text, made, of, pressure));
+                crate::overlay::show_at_top(progress_panel(text, made, of, pressure, skipped));
             } else if !visible && shown.take().is_some() {
                 crate::overlay::hide_top();
             }
@@ -2519,7 +2522,7 @@ fn progress(baseline: ProgressCounts) {
     }
 }
 
-fn progress_panel(text: ProgressText, made: u64, of: u64, pressure: Option<Pressure>) -> crate::overlay::Panel {
+fn progress_panel(text: ProgressText, made: u64, of: u64, pressure: Option<Pressure>, skipped: u64) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;
     let mut panel = Panel { columns: COLUMNS, rows: Vec::with_capacity(5) };
@@ -2560,6 +2563,16 @@ fn progress_panel(text: ProgressText, made: u64, of: u64, pressure: Option<Press
             spans: vec![Span {
                 column: 0,
                 text: format!("Low {resource} - up to {slots} {workers}"),
+                tone: Tone::Value,
+            }],
+        });
+    }
+    if skipped != 0 {
+        panel.rows.push(Row {
+            band: Band::Plain,
+            spans: vec![Span {
+                column: 0,
+                text: format!("Skipped with cache: {skipped}"),
                 tone: Tone::Value,
             }],
         });
@@ -4078,7 +4091,7 @@ mod tests {
         let checking = ProgressText { headline: "Checking shader cache...", detail: None, meter: false };
         for (of, listing) in [(0, true), (0, false), (10, true)] {
             assert_eq!(window.tick(empty, 0, of, listing), checking);
-            assert_eq!(progress_panel(checking, of, of, None).rows.len(), 1);
+            assert_eq!(progress_panel(checking, of, of, None, 0).rows.len(), 1);
         }
         assert_eq!(
             window.tick(ProgressCounts { misses: 1, ..empty }, 0, 10, false),
@@ -4151,7 +4164,7 @@ mod tests {
             meter: true,
         };
         for (made, of) in [(123_456, 654_321), (u64::MAX, u64::MAX)] {
-            let panel = progress_panel(text, made, of, None);
+            let panel = progress_panel(text, made, of, None, 0);
             assert_eq!(panel.columns, 40);
             assert_eq!(panel.rows.len(), 4);
             assert_eq!(panel.rows[0].spans[0].text, text.headline);
@@ -4877,7 +4890,7 @@ mod tests {
             (6527, 2500, "Low available RAM - up to 2 workers"),
         ] {
             assert!(queue.pause_for_memory(2, || Some((commit << 20, phys << 20))));
-            let panel = progress_panel(text, 17, 42, queue.pressure(8));
+            let panel = progress_panel(text, 17, 42, queue.pressure(8), 0);
             let low = panel.rows.iter().flat_map(|r| &r.spans).find(|s| s.text.starts_with("Low ")).unwrap();
             assert_eq!(low.text, message);
             assert!(message.len() <= usize::from(panel.columns));
@@ -4885,8 +4898,15 @@ mod tests {
         }
         assert_eq!(queue.pressure(2), None);
         assert!(!queue.pause_for_memory(2, || Some((3 * GIB, 3 * GIB))));
-        let panel = progress_panel(text, 17, 42, queue.pressure(8));
+        let panel = progress_panel(text, 17, 42, queue.pressure(8), 0);
         assert!(!panel.rows.iter().flat_map(|r| &r.spans).any(|s| s.text.starts_with("Low ")));
+        let cached = progress_panel(text, 17, 42, None, 94_651);
+        let spans = || cached.rows.iter().flat_map(|r| &r.spans);
+        assert!(spans().any(|s| s.text == "17 / 42"));
+        assert!(spans().any(|s| s.text == "Skipped with cache: 94651"));
+        let largest = progress_panel(text, 17, 42, None, u64::MAX);
+        let line = largest.rows.iter().flat_map(|r| &r.spans).find(|s| s.text.starts_with("Skipped")).unwrap();
+        assert!(line.text.len() <= usize::from(largest.columns));
         assert!(queue.pause_for_memory(2, || Some((GIB, GIB))));
         assert!(queue.pop(0).is_some());
         assert_eq!(queue.pressure(8), None);
