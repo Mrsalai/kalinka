@@ -99,7 +99,8 @@ pub enum Target {
     PerfAlerts,
     /// How strong one of the pad's sticks is (`larp_hle` `gameinput::sticks`).
     StickSensitivity(Stick),
-    /// How one of the pad's sticks answers small moves: 0 linear, 1 quadratic.
+    /// How one of the pad's sticks answers small moves: the quadratic's share,
+    /// 0 linear, 0.5 blended (the average of the two) and 1 quadratic.
     StickCurve(Stick),
 }
 
@@ -411,7 +412,7 @@ const STICK_SCALES: &[Choice] = &[
     c("175%", 1.75),
     c("200%", 2.0),
 ];
-const STICK_CURVES: &[Choice] = &[c("linear", 0.0), c("quadratic", 1.0)];
+const STICK_CURVES: &[Choice] = &[c("linear", 0.0), c("blended", 0.5), c("quadratic", 1.0)];
 
 const DENSITY_SCALE: &[Choice] = &[
     c("0%", 0.0),
@@ -981,7 +982,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "left_stick_curve",
         page: Page::Picture,
         label: "Left stick curve",
-        about: "Controller only. Quadratic softens small moves and keeps the full push.",
+        about: "Controller only. Quadratic softens small moves, Blended half as much. Both keep the full push.",
         target: Target::StickCurve(Stick::Left),
         choices: STICK_CURVES,
         when: When::Now,
@@ -1001,7 +1002,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "right_stick_curve",
         page: Page::Picture,
         label: "Right stick curve",
-        about: "Controller only. Quadratic softens small moves and keeps the full push.",
+        about: "Controller only. Quadratic softens small moves, Blended half as much. Both keep the full push.",
         target: Target::StickCurve(Stick::Right),
         choices: STICK_CURVES,
         when: When::Now,

@@ -423,7 +423,7 @@ mod tests {
             ("left_stick_sensitivity".into(), "25%".into()),
             ("left_stick_curve".into(), "quadratic".into()),
             ("right_stick_sensitivity".into(), "175%".into()),
-            ("right_stick_curve".into(), "linear".into()),
+            ("right_stick_curve".into(), "blended".into()),
         ]);
         let mut expected = edits.clone();
         expected.insert("frame_rate".into(), "60".into());

@@ -371,7 +371,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::StickSensitivity(stick) => sticks::set_sensitivity(stick, value.unwrap_or(1.0)),
-        Target::StickCurve(stick) => sticks::set_quadratic(stick, value == Some(1.0)),
+        Target::StickCurve(stick) => sticks::set_curve(stick, sticks::Curve::from_setting(value)),
         Target::PerfAlerts => {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));

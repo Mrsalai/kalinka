@@ -78,11 +78,12 @@ test('Controller lists each live stick setting exactly once after DualSense', ()
 test('both curve controls select Linear for missing and explicit linear values', () => {
   for (const key of ['left_stick_curve', 'right_stick_curve']) {
     const options = segmentedTitleControls[key]
-    assert.deepEqual(options.map(o => [o.value, o.label]), [['default', 'Linear'], ['quadratic', 'Quadratic']])
-    for (const value of ['default', 'linear', 'quadratic']) {
+    assert.deepEqual(options.map(o => [o.value, o.label]), [['default', 'Linear'], ['blended', 'Blended'], ['quadratic', 'Quadratic']])
+    const labels = { default: 'Linear', linear: 'Linear', blended: 'Blended', quadratic: 'Quadratic' }
+    for (const value of Object.keys(labels)) {
       const html = renderChoices('setting', key, key, value, options)
       const selected = [...html.matchAll(/aria-checked="true"[^>]*>([^<]+)<\/button>/g)]
-      assert.deepEqual(selected.map(m => m[1]), [value === 'quadratic' ? 'Quadratic' : 'Linear'], key + ' ' + value)
+      assert.deepEqual(selected.map(m => m[1]), [labels[value]], key + ' ' + value)
     }
   }
 })
@@ -114,14 +115,14 @@ test('percentage sliders round-trip all runtime choices, including irregular ste
   }
 })
 
-test('all 13 catalogs and English fallback cover the eight stick messages', async () => {
+test('all 13 catalogs and English fallback cover the nine stick messages', async () => {
   globalThis.document = { documentElement: {} }
   const messages = new Set(stickKeys.flatMap(key => [
     regular.find(m => m[1] === key)[0].match(/label: "([^"]+)"/)[1],
     friendlyDescriptions[key],
     ...(segmentedTitleControls[key] ?? []).map(o => o.label),
   ]))
-  assert.equal(messages.size, 8)
+  assert.equal(messages.size, 9)
   const locales = LAUNCHER_LANGUAGES.map(([code]) => code).filter(code => code !== 'auto' && code !== 'en')
   assert.equal(new Set(locales).size, 13)
   try {

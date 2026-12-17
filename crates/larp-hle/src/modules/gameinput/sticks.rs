@@ -3,25 +3,68 @@
 //! Menus and wheels need full travel for selection. Keyboard and mouse
 //! emulation is merged after shaping.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
 
 use larp_game::settings::Stick;
 
 use super::PadState;
 
+/// How a stick answers a push of 0 to 1 before its sensitivity. Each one
+/// keeps rest at 0 and the full push at 1, and only rises in between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Curve {
+    /// The push as it comes.
+    Linear,
+    /// The average of the other two: half the linear gain at rest, so small
+    /// moves still answer, and softened half as much as quadratic throughout.
+    Blended,
+    /// The push squared.
+    Quadratic,
+}
+
+impl Curve {
+    /// The curve a `left_stick_curve` / `right_stick_curve` value names:
+    /// the quadratic's share, 0 linear, 0.5 blended and 1 quadratic.
+    /// Anything else, the default included, is linear.
+    pub(crate) fn from_setting(value: Option<f64>) -> Self {
+        match value {
+            Some(1.0) => Self::Quadratic,
+            Some(0.5) => Self::Blended,
+            _ => Self::Linear,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Blended,
+            2 => Self::Quadratic,
+            _ => Self::Linear,
+        }
+    }
+
+    fn ease(self, pushed: f32) -> f32 {
+        match self {
+            Self::Linear => pushed,
+            Self::Blended => (pushed + pushed * pushed) * 0.5,
+            Self::Quadratic => pushed * pushed,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Response {
     sensitivity: f32,
-    quadratic: bool,
+    curve: Curve,
 }
 
 impl Response {
     /// The stick as it comes.
-    const PLAIN: Self = Self { sensitivity: 1.0, quadratic: false };
+    const PLAIN: Self = Self { sensitivity: 1.0, curve: Curve::Linear };
 
     /// A stick at (`x`, `y`) through this response. Most pads reach past a
     /// distance of 1 on the diagonals: that distance is then the full push, so
-    /// the plain curve and the quadratic one agree there too.
+    /// every curve agrees with the plain one there too.
     fn shape(self, x: f32, y: f32) -> (f32, f32) {
         if self == Self::PLAIN {
             return (x, y);
@@ -31,8 +74,7 @@ impl Response {
             return (x, y);
         }
         let pushed = reach.min(1.0);
-        let eased = if self.quadratic { pushed * pushed } else { pushed };
-        let scale = (eased * self.sensitivity).min(1.0) / pushed;
+        let scale = (self.curve.ease(pushed) * self.sensitivity).min(1.0) / pushed;
         (x * scale, y * scale)
     }
 }
@@ -40,12 +82,12 @@ impl Response {
 /// One stick's settings as the menu leaves them.
 struct Setting {
     percent: AtomicU32,
-    quadratic: AtomicBool,
+    curve: AtomicU8,
 }
 
 impl Setting {
     const fn new() -> Self {
-        Self { percent: AtomicU32::new(100), quadratic: AtomicBool::new(false) }
+        Self { percent: AtomicU32::new(100), curve: AtomicU8::new(Curve::Linear as u8) }
     }
 
     fn set_sensitivity(&self, factor: f64) {
@@ -53,7 +95,10 @@ impl Setting {
     }
 
     fn response(&self) -> Response {
-        Response { sensitivity: self.percent.load(Relaxed) as f32 / 100.0, quadratic: self.quadratic.load(Relaxed) }
+        Response {
+            sensitivity: self.percent.load(Relaxed) as f32 / 100.0,
+            curve: Curve::from_u8(self.curve.load(Relaxed)),
+        }
     }
 }
 
@@ -72,9 +117,9 @@ pub(crate) fn set_sensitivity(stick: Stick, factor: f64) {
     setting(stick).set_sensitivity(factor);
 }
 
-/// Whether `stick` moves less near its rest.
-pub(crate) fn set_quadratic(stick: Stick, on: bool) {
-    setting(stick).quadratic.store(on, Relaxed);
+/// How `stick` answers moves near its rest.
+pub(crate) fn set_curve(stick: Stick, curve: Curve) {
+    setting(stick).curve.store(curve as u8, Relaxed);
 }
 
 /// Shape the selected physical sticks. A script can override either stick
@@ -118,7 +163,8 @@ fn with(mut pad: PadState, left: Response, right: Response, gameplay: impl FnOnc
 mod tests {
     use super::*;
 
-    const QUADRATIC: Response = Response { quadratic: true, ..Response::PLAIN };
+    const QUADRATIC: Response = Response { curve: Curve::Quadratic, ..Response::PLAIN };
+    const BLENDED: Response = Response { curve: Curve::Blended, ..Response::PLAIN };
 
     fn strong(sensitivity: f32) -> Response {
         Response { sensitivity, ..Response::PLAIN }
@@ -148,20 +194,57 @@ mod tests {
     }
 
     #[test]
+    fn the_blended_curve_sits_halfway_between_linear_and_quadratic() {
+        // At 10%, 25%, 50% and 75% of the push: linear gives the push,
+        // quadratic its square and blended their average.
+        for (push, blended) in [(0.1, 0.055), (0.25, 0.156_25), (0.5, 0.375), (0.75, 0.656_25)] {
+            near(BLENDED.shape(push, 0.0), (blended, 0.0));
+            assert!(QUADRATIC.shape(push, 0.0).0 < blended && blended < push, "{push}");
+        }
+        // Near rest it keeps half the linear gain, where quadratic has almost none.
+        near(BLENDED.shape(0.0, -0.02), (0.0, -0.0102));
+        near(BLENDED.shape(-1.0, 0.0), (-1.0, 0.0));
+        near(BLENDED.shape(0.9, 0.9), (0.9, 0.9));
+        assert_eq!(BLENDED.shape(0.0, 0.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn each_offered_curve_is_its_own_and_saved_names_keep_their_meaning() {
+        use Curve::{Blended, Linear, Quadratic};
+        let def = larp_game::settings::SETTINGS.iter().find(|d| d.key == "right_stick_curve").unwrap();
+        let offered: Vec<_> = def.choices.iter().map(|c| (c.text, Curve::from_setting(Some(c.value)))).collect();
+        assert_eq!(offered, [("linear", Linear), ("blended", Blended), ("quadratic", Quadratic)]);
+        assert_eq!(Curve::from_setting(None), Linear);
+        for (_, curve) in offered {
+            let s = Setting::new();
+            s.curve.store(curve as u8, Relaxed);
+            assert_eq!(s.response(), Response { curve, ..Response::PLAIN });
+        }
+        // Linear and quadratic answer to the bit as they did before blended.
+        for push in [0.013_f32, 0.1, 0.3, 0.5, 0.77, 1.0] {
+            assert_eq!(Linear.ease(push).to_bits(), push.to_bits());
+            assert_eq!(Quadratic.ease(push).to_bits(), (push * push).to_bits());
+        }
+    }
+
+    #[test]
     fn sensitivity_scales_the_push_and_stops_at_the_sticks_own_reach() {
         near(strong(0.5).shape(1.0, 0.0), (0.5, 0.0));
         near(strong(1.5).shape(0.4, 0.2), (0.6, 0.3));
         near(strong(2.0).shape(0.8, 0.0), (1.0, 0.0));
         near(strong(2.0).shape(0.9, -0.9), (0.9, -0.9));
-        near(Response { sensitivity: 2.0, quadratic: true }.shape(0.5, 0.0), (0.5, 0.0));
+        near(Response { sensitivity: 2.0, curve: Curve::Quadratic }.shape(0.5, 0.0), (0.5, 0.0));
+        near(Response { sensitivity: 2.0, curve: Curve::Blended }.shape(0.5, 0.0), (0.75, 0.0));
+        near(Response { sensitivity: 0.5, curve: Curve::Blended }.shape(0.0, -1.0), (0.0, -0.5));
     }
 
     #[test]
     fn every_response_keeps_direction_order_and_range() {
-        for quadratic in [false, true] {
+        let curves = larp_game::settings::SETTINGS.iter().find(|d| d.key == "left_stick_curve").unwrap();
+        for curve in curves.choices.iter().map(|c| Curve::from_setting(Some(c.value))) {
             let offered = larp_game::settings::SETTINGS.iter().find(|d| d.key == "left_stick_sensitivity").unwrap();
             for sensitivity in offered.choices.iter().map(|c| c.value as f32) {
-                let r = Response { sensitivity, quadratic };
+                let r = Response { sensitivity, curve };
                 for degrees in (0..360).step_by(15) {
                     let (sin, cos) = (degrees as f32).to_radians().sin_cos();
                     // As far as the square gate lets the stick go.
@@ -299,5 +382,11 @@ mod tests {
         let script = PadState { left_x: -0.75, ..PUSHED };
         assert_eq!(shaped(script, Some(PUSHED), Some(script), || true), PadState { right_y: -0.25, ..script });
         assert_eq!(shaped(PUSHED, None, Some(PUSHED), || unreachable!()), PUSHED);
+        // A file naming blended gets it; what the file leaves out is back at default.
+        let path = std::env::temp_dir().join(format!("larp-sticks-blended-{}.ini", std::process::id()));
+        std::fs::write(&path, "[picture]\nright_stick_curve = blended\n").unwrap();
+        crate::settings::load(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(read(|| true), PadState { right_y: -0.375, ..PUSHED });
     }
 }
