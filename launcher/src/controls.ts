@@ -84,11 +84,12 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'console',
     label: 'Console Profile',
-    description: 'Series S uses less video memory. Series X shows more detail.',
+    description: 'Series S uses less video memory. Series X and PS5 Pro show more detail.',
     control: 'segmented',
     choices: [
       ['series-s', 'Series S'],
       ['series-x', 'Series X'],
+      ['ps5-pro', 'PS5 Pro'],
     ],
   },
   {
@@ -572,7 +573,7 @@ export const friendlyDescriptions: Record<string, string> = {
   resolution: '',
   frame_rate: '',
   upscaler: '',
-  upscaler_mode: 'Auto selects Quality on Series S and Performance on Series X.',
+  upscaler_mode: 'Auto selects Quality on Series S and PS5 Pro, Performance on Series X.',
   ray_reconstruction: 'Uses DLSS to reduce noise in reflections and lighting.',
   neural_rendering: 'Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.',
   neural_rendering_scale: 'At 25%, the model processes fewer pixels, but lighting and fine detail may look softer. Display resolution stays the same.',
@@ -799,6 +800,39 @@ export function outputSize(profile: string, resolution: string): string {
   return profile === 'series-s' ? '1920x1080' : '3840x2160'
 }
 
+// The backend's resolution choices, largest first (crates/larp-game
+// settings.rs), used before definitions load and as the monitor fallback.
+export const resolutionChoices = [
+  '3840x2400', '3840x2160', '3440x1440', '2560x1600', '2560x1440',
+  '1920x1200', '1920x1080', '1680x1050', '1664x936', '1280x800', '1280x720',
+]
+
+// Pick the supported size closest to a physical monitor ("2560x1600"):
+// an exact match wins, then the largest fitting size at the monitor's
+// aspect, then the largest fitting size. Mirrors upstream presets, which
+// start at the monitor's native resolution instead of a fixed 4K default.
+export function monitorResolutionChoice(monitor: string | null | undefined, choices: string[] = []): string | null {
+  const match = /^(\d+)x(\d+)$/.exec(monitor ?? '')
+  if (!match) return null
+  const [mw, mh] = [Number(match[1]), Number(match[2])]
+  const sized = (choices.length ? choices : resolutionChoices)
+    .filter(c => /^\d+x\d+$/.test(c))
+    .map(c => {
+      const [w, h] = c.split('x').map(Number)
+      return { c, w, h, px: w * h, aspect: w / h }
+    })
+  if (!sized.length) return null
+  const exact = sized.find(s => s.w === mw && s.h === mh)
+  if (exact) return exact.c
+  const fits = sized.filter(s => s.w <= mw && s.h <= mh)
+  const pool = fits.length ? fits : sized
+  const aspect = mw / mh
+  const sameAspect = pool.filter(s => Math.abs(s.aspect - aspect) / aspect < 0.02)
+  const candidates = sameAspect.length ? sameAspect : pool
+  candidates.sort((a, b) => fits.length ? b.px - a.px : a.px - b.px)
+  return candidates[0].c
+}
+
 export function fitBadges(key: string, launch: LaunchOptions): string[] {
   switch (key) {
     case 'ray_reconstruction':
@@ -806,7 +840,7 @@ export function fitBadges(key: string, launch: LaunchOptions): string[] {
     case 'frame_warp': return ['Experimental']
     case 'dlssPreset': return ['M', 'L'].includes(launch.dlssPreset) ? ['Experimental'] : []
     case 'frame_generation': return ['Heavy VRAM']
-    case 'console': return launch.console === 'series-x' ? ['Heavy VRAM'] : []
+    case 'console': return launch.console !== 'series-s' ? ['Heavy VRAM'] : []
     case 'resolution': {
       const [w, h] = outputSize(launch.console, launch.resolution).split('x').map(Number)
       return h >= 1440 || w * h >= 2560 * 1440 ? ['Heavy VRAM'] : []
@@ -827,7 +861,9 @@ const renderScales = new Map([
 ])
 
 export function defaultUpscalerMode(profile: string): string {
-  return profile === 'series-s' ? 'quality' : 'performance'
+  // PS5 Pro defaults to Quality like Series S (its preset pairs Quality with
+  // Ray Reconstruction); Series X defaults to Performance at 4K.
+  return profile === 'series-x' ? 'performance' : 'quality'
 }
 
 // Preview the requested size. F9 reports the actual dispatch after any backend fallback.

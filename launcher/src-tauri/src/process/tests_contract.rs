@@ -127,6 +127,29 @@ fn default_play_command() {
 }
 
 #[test]
+fn ps5_pro_play_passes_its_console_profile_to_the_engine() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut config = fixture(root);
+    config.launch.console = "ps5-pro".into();
+    let child = action(&config, root, Kind::Play, false);
+    assert_command(
+        &child,
+        root,
+        &[
+            "run",
+            "@/game $ 雪/game_scarlett_master.exe",
+            "--execute",
+            "--console",
+            "ps5-pro",
+            "--",
+            "-skipToIIS",
+        ],
+        play(),
+    );
+}
+
+#[test]
 fn configured_play_and_balanced_have_distinct_environment_contracts() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

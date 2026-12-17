@@ -45,7 +45,8 @@ function outputCost(output: string): number {
 
 function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values, linux: boolean): ConfigFit {
   const arch = hw?.arch ?? 'unknown'
-  const x = launch.console === 'series-x'
+  // PS5 Pro runs the Series X title configuration, so it counts as X-class.
+  const x = launch.console !== 'series-s'
   const output = outputSize(launch.console, launch.resolution)
   const nvidia = hw?.vendorId === 0x10de || ['turing', 'ampere', 'ada', 'blackwell'].includes(arch)
   const up = values.upscaler ?? 'default'
@@ -62,7 +63,7 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
     estimate += cost
     segments.push({ id, labelKey, gb: cost / 100, kind })
   }
-  add('console', x ? 'Series X' : 'Series S', x ? 570 : 540, 'base')
+  add('console', launch.console === 'ps5-pro' ? 'PS5 Pro' : x ? 'Series X' : 'Series S', x ? 570 : 540, 'base')
   add('resolution', 'Resolution', outputCost(output), 'base')
   if (rr) add('ray_reconstruction', 'Ray Reconstruction', 90, 'experimental')
   if (nvidia && up !== 'off' && values.neural_rendering === 'on' && !linux) {

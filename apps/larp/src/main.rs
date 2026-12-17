@@ -266,10 +266,14 @@ enum Unimplemented {
     Zero,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Console {
     SeriesX,
     SeriesS,
+    /// PS5 Pro profile: runs on the Series X title configuration. The
+    /// profile's settings live in the launcher preset, not a third device
+    /// type (ported from larp-more-better's PS5 Pro preset, `_console = x`).
+    Ps5Pro,
 }
 
 fn main() -> Result<()> {
@@ -459,6 +463,20 @@ mod tests {
         assert!(matches!(cli.command, Command::Translate {
             digests: None, profile: None, list: true, pipelines: true, ..
         }));
+    }
+
+    #[test]
+    fn ps5_pro_console_parses_as_its_own_profile() {
+        let cli =
+            Cli::try_parse_from(["vodka", "run", "game.exe", "--execute", "--console", "ps5-pro"])
+                .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Run {
+                console: Console::Ps5Pro,
+                ..
+            }
+        ));
     }
 
     #[test]
