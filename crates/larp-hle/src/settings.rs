@@ -65,6 +65,9 @@ struct Opt {
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
+    /// The layer's default where the file leaves the option at `default`: on a card without
+    /// inline ray tracing, [`NO_RT_DEFAULTS`] (set at the title's first settings apply).
+    host: Option<f64>,
 }
 
 impl Opt {
@@ -74,6 +77,7 @@ impl Opt {
             .as_ref()
             .map(|e| e.1)
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
+            .or(self.host)
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -551,6 +555,7 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             queued: None,
             title: None,
             env: env(def),
+            host: None,
         })
         .collect();
     for line in file.strays() {
@@ -959,6 +964,30 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
 /// values into `block`, which the title is about to make current; the
 /// title's own values read from it first where ours are not in it.
 ///
+/// The title's settings put in on a card without inline ray tracing (DXR tier 1.1: GTX 10 and
+/// 16 series), for each the file leaves at `default`. There every ray of the title's own traces
+/// misses (`larp_gpu` `rt::inline_rt`): a shadow ray that misses lights a tile of the sun's or a
+/// lamp's shadow it should darken, and a global-illumination or reflection ray that misses sees
+/// the sky indoors. These keep the title's ray-traced passes to their least, and its shadow
+/// maps, which need no rays, at their best. (Ported from larp.)
+const NO_RT_DEFAULTS: &[(&str, f64)] = &[
+    ("rt_directional_shadows", 0.0),                  // low
+    ("rt_local_shadows", 0.0),                        // low
+    ("rt_lod_light_shadows", 0.0),                    // off
+    ("rt_dynamic_shadows", 0.0),                      // off
+    ("directional_screen_space_shadow_quality", 0.0), // 0
+    ("shadow_soft_shadows", 0.0),                     // low
+    ("directional_shadow_quality", 3.0),              // ultra
+    ("global_illumination_quality", 0.0),             // low
+    ("reflection_quality", 0.0),                      // low
+];
+
+/// Whether the card has no inline ray tracing, asked once.
+fn no_inline_rt() -> bool {
+    static NO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NO.get_or_init(|| !larp_gpu::has_inline_rt())
+}
+
 /// # Safety
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
@@ -969,10 +998,29 @@ pub unsafe fn applying(block: *mut u8) {
     // SAFETY: block is BLOCK_SIZE bytes and contains this field at +0x230.
     let strength = unsafe { block.add(0x230).cast::<u32>().read_unaligned() };
     crate::modules::gameinput::set_feedback_strength(strength);
+    // Asked before the lock: it may make the host device.
+    let no_rt = no_inline_rt();
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    if first && no_rt {
+        let mut given = Vec::new();
+        for o in s.opts.iter_mut().filter(|o| o.env.is_none() && o.running.is_none()) {
+            if let Some(&(_, v)) = NO_RT_DEFAULTS.iter().find(|(k, _)| *k == o.def.key) {
+                o.host = Some(v);
+                given.push(format!("{} {}", o.def.key, o.number(v)));
+            }
+        }
+        println!(
+            "settings       no inline ray tracing on this card: {}",
+            if given.is_empty() {
+                "every setting for it is set in the file".to_owned()
+            } else {
+                format!("put in where the file says default: {}", given.join(", "))
+            }
+        );
+    }
     let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
     for o in &mut s.opts {
@@ -1902,7 +1950,7 @@ mod tests {
         for (key, expected) in [("upscaler", "Game Default (TAAU)"), ("reflex", "off")] {
             let def = SETTINGS.iter().find(|d| d.key == key).unwrap();
             let i = def.choices.iter().position(|choice| choice.text == "off").unwrap();
-            let opt = Opt { def, wanted: Some(i), running: Some(i), queued: None, title: None, env: None };
+            let opt = Opt { def, wanted: Some(i), running: Some(i), queued: None, title: None, env: None, host: None };
             assert_eq!(opt.text(Some(i)), expected);
             assert_eq!(opt.def.choices[i].text, "off");
         }
@@ -2054,7 +2102,7 @@ mod tests {
         *state() = Some(State {
             path: path.clone(),
             file: file::File::parse(contents),
-            opts: vec![Opt { def, wanted: off, running: off, queued: None, title: None, env: None }],
+            opts: vec![Opt { def, wanted: off, running: off, queued: None, title: None, env: None, host: None }],
             menu: menu::Menu::default(),
             manager: None,
             live: false,

@@ -210,6 +210,121 @@ Measured on an **RTX 3070 8 GB** + **Ryzen 5 7600 (6C/12T)**, Xbox Series S pres
 
 In addition to Sprints 1–8 (which cut D3D12 command-list submissions from **152.5 to 78 lists/frame** and stripped >28,000 static DXIL instructions while keeping bit-exact unfused `SV_Position` invariance), `v0.3.0` adds Fat LTO + Prologue/City PGO (`x86-64-v3`), `RaytraceVBuffer` release-counter removal & `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` across 81 compute RT shaders, VRAM `LiveSlab` + `PREFER_FAST_TRACE` DXR acceleration, lock-free descriptor & region hot paths, 8 GB VRAM size-segregated heaps + `ownedslab` + `placeline`, split `sendprep` submissions, the complete **Gimzzy v3.0.0** audio-crackling and RAM/VRAM leak fix pack, and `larp-shader` exact mesh output counts & native f16/interp fixes. See the [changelog](CHANGELOG.md) for full details.
 
+### GTX 1660 SUPER 6 GB (DXR tier 1.0, no DLSS), 2560×1440 59 Hz monitor (2026-12-15)
+
+This card is outside upstream's supported hardware (RTX / RX 6000+, 8 GB). It has no inline ray queries (DXR tier 1.1), so this fork runs the title's ray-traced programs with their walks, which miss, plus an ambient stand-in (`LARP_AMBIENT`) and no-ray-query sun-shadow replacements. The figures below are from one test machine.
+
+| System | |
+|---|---|
+| GPU | NVIDIA GeForce GTX 1660 SUPER, 6 GB (5,966 MiB reported), driver 32.0.16.2124 |
+| CPU / RAM | AMD Ryzen 7 5800X, 64 GB |
+| OS | Windows 11 Pro (build 26300) |
+| Console profile | Series S |
+| Launcher | stream budget 2550 MB, card budget auto, hardware RT, 8 subrender workers, lazy pipelines off, async compute off, vsync on, tearing off |
+
+In-game F10 settings used:
+
+| Picture | Value | | Quality (untested tab) | Value |
+|---|---|---|---|---|
+| Texture detail | 2 levels down | | Directional shadow quality | ultra |
+| Display mode | windowed | | RT directional shadows | ultra |
+| Frame rate | 30 | | RT local shadows | low |
+| Draw scale | 70% | | Soft shadows | high |
+| Crowd / traffic density | 75% / 75% | | Local shadow quality | high |
+| Upscaler | default (FSR), quality, sharpening 0 | | GI / lighting / reflections | low / low / low |
+| Frame generation | FSR 2× | | Volumetrics / water / particles | low / low / low |
+| Ray reconstruction | on | | BVH / tree / imposter quality | low / low / low |
+| HDR | off | | Grass LOD / object detail distance | 0.5 / 0.75 |
+| Motion blur, depth of field, vignettes, dark edges, heat haze | off | | Water SSR, RT LOD-light and dynamic shadows, long shadows, VRS | off |
+| Gamma | 15 | | SSRO samples | 1 |
+
+Best settings found (environment overrides on top of the launcher):
+
+| Setting | Value |
+|---|---|
+| `LARP_RESOLUTION` | `1920x1080` |
+| `LARP_UPSCALER_SCALE` | `0.667` (FSR Quality, 720p draw) |
+| `LARP_FRAME_RATE` | `30` (FSR frame generation 2× on; `25` caps at 25) |
+| `LARP_ASYNC_COMPUTE` | `1` (stable through 2026-12-17) |
+| `--stream-budget` / `--card-budget` | `2000` / `4850` MB (about 250 MB under the card's budget) |
+| `LARP_PHONE_GLOW` | `10` (phone screen only, ×1024; see below) |
+
+Results in gameplay (more than 1,000 draws a frame):
+
+| Output / draw | Cap | Average fps | Notes |
+|---|---|---|---|
+| **1080p / 720p** | **25** | **about 23–25** | Steady 40 ms between presents; the player called frame times "way better". Best overall. |
+| 1440p / 720p | none | 18.9 (13.5–26.8) | GPU 23.8 ms; 44% of samples under 18 fps |
+| 1440p / 835p | none | 16.7 (11.4–22.6) | GPU 32.9 ms; 79% under 18 fps; 5.57 GB of card memory against a 5.16 GB budget, so streamed textures thinned (blurry keypads) |
+| 1080p / 830p | 25 | 11–16 | First 90 s only; card memory full, so textures still thinned |
+
+#### Tuning session (2026-12-17)
+
+Measured with `LARP_CARD_TIMES=1` (the card's time by pass) and the frame-interval log, standing in the same parking lot. Frame rates are the title's; FSR frame generation doubles what is presented.
+
+| Output / draw | Settings that changed | Median | 95th pct | Card memory |
+|---|---|---|---|---|
+| 1440p / 1080p (`LARP_UPSCALER_SCALE=0.75`) | – | 14 fps | – | 6,006 MB of 5,125: two lighting programs refused for memory, the picture went black |
+| 1440p / 960p (`0.6667`) | GI ultra | 15 fps | – | 5,840 MB: texture paging (`layer: mip handles' copies`) cost 6 ms a frame |
+| 1440p / 960p | GI **low**, `--stream-budget 2550` | 20 fps | – | 5,189 MB |
+| 1080p / 832p (`0.77`) | `--card-budget 4850`, `--stream-budget 2000`, async compute on | 21.5 fps | 20 fps | 4,832 MB |
+| **1080p / 720p** (`0.6667`) | as above, `LARP_FRAME_RATE=30`, no `LARP_CARD_TIMES` | **23.5 fps** | **22 fps** | 4,805 MB |
+
+What was learned:
+- Card memory is the first limit. Over the budget, textures page in and out every frame (6 ms a frame, single stalls of 67 ms) and pipelines are refused (black picture). Keep `--stream-budget` on (2000 to 2550) and give the layer a lower `--card-budget` (4850) for about 250 MB of headroom. `texture_detail` 2 levels down saved only about 100 MB: most of the memory is fixed (about 1.1 GB title textures, 0.75 GB geometry, 0.65 GB render targets, 0.64 GB title-memory copies).
+- Global illumination ultra to low was the largest single gain (about +4 fps, about 450 MB less). The screen-probe passes on ultra cost about 7 ms a frame.
+- At 1080p output the card is bound by geometry, not pixels: 832p to 720p (25% fewer pixels) gained only 8%. About 5,700 draws a frame, mostly foliage and the shadow passes.
+- Async compute (`LARP_ASYNC_COMPUTE=1`) ran for every session that day without the device-removed errors seen on 2026-12-15.
+- Kept for the picture: RT directional shadows **ultra** and soft shadows **high**. Lower, the no-ray-query sun-shadow fix no longer covers the beard and hair, and the shadow-map edges flicker. SSRO samples 2 (the title's default).
+- Dead ends: skipping `456f02b52910aabc` (`PS_CompositeIndirectDrawBlend`, 3 ms) leaves the indirect light unfiltered; `LARP_AMBIENT=0` and `LARP_AMBIENT_SHADE=0` did not reduce the speckles. The speckles came from a whole-screen FSR reactive mask tried for the phone's scroll blur; that change was withdrawn. The phone's scroll blur (the title passes FSR no reactive mask) is still open.
+- The 25 fps cap in the table above is valid (`LARP_FRAME_RATE=25` is applied as asked); raise it to 30 to see more than 25.
+
+Glow and the phone screen:
+- `LARP_GLOW=2` (×4, all glowing surfaces): fine. At ×8 hair glitters in direct sun.
+- The phone screen is too dim in daylight because its glow is not raised with the daylight exposure. `LARP_PHONE_GLOW=<n>` (1–16) raises the phone screen alone by 2^n. At ×16 it was still dark, at ×256 readable but dim, at ×1024 better; ×4096 (`12`) is "much better" in daylight. The colour cap is lowered with the boost so the brightest parts saturate instead of wrapping to black. In the evening ×4096 is too bright; `10` (×1024) is used for now. A boost that follows the title's exposure instead of a fixed one is still open.
+
+Hair and shadow-edge shimmer in direct sun is fixed (no-ray-query builds of the sun-shadow traces, 2026-12-17). Still open on this card: the GPU occasionally stops responding (device removed; seen 4 times on 2026-12-15).
+
+#### Run log (2026-12-11 to 2026-12-16)
+
+Every run of 4 minutes or more in the world. Each sample is the title's frame rate that `larp_gpu::host` logs every few seconds, counted only with 500 or more draws a frame (gameplay, not menus or loading). FSR frame generation (2×) adds one generated frame to each, so the presented rate is about double. Scenes, F10 settings and environment overrides changed between runs while settings were tuned, and they were not logged, so runs are not like-for-like. The drop to 13–15 fps after 2026-12-15 19:30 has not been explained yet. "Card memory" is the peak the card-memory summary reported (budget about 5,160 MB).
+
+<details><summary>27 runs</summary>
+
+| Start | Build | Output / draw | Minutes | Samples | Median fps | Mean | 5th pct | 95th pct | Card memory (MB) |
+|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-11 20:41 UTC | dev | 1920×1080 / 960×544 | 4 | 49 | 20.5 | 20.7 | 14.6 | 27.8 | – |
+| 2026-12-12 07:39 UTC | dev | 1920×1080 / 1280×720 | 5 | 60 | 19.0 | 18.9 | 16.6 | 20.7 | – |
+| 2026-12-12 07:47 UTC | dev | 1920×1080 / 1280×720 | 16 | 186 | 24.4 | 24.0 | 19.3 | 24.7 | – |
+| 2026-12-12 08:54 UTC | dev | 1920×1080 / 1120×624 | 5 | 58 | 16.8 | 16.6 | 14.6 | 18.1 | – |
+| 2026-12-12 09:15 UTC | dev | 1920×1080 / 1280×720 | 6 | 71 | 15.8 | 16.1 | 13.4 | 19.1 | – |
+| 2026-12-12 10:15 UTC | dev | 1920×1080 / 1280×720 | 4 | 44 | 12.4 | 13.1 | 10.3 | 17.8 | – |
+| 2026-12-12 13:07 UTC | dev | 1920×1080 / 1280×720 | 6 | 72 | 16.9 | 16.9 | 12.8 | 20.9 | – |
+| 2026-12-12 13:33 UTC | dev | 1920×1080 / 1280×720 | 20 | 237 | 17.8 | 17.1 | 14.1 | 20.0 | – |
+| 2026-12-15 08:35 UTC | dev | 1920×1080 / 1280×720 | 5 | 62 | 23.2 | 23.0 | 22.2 | 24.0 | 5140 |
+| 2026-12-15 09:09 UTC | dev | 1920×1080 / 1280×720 | 21 | 241 | 24.0 | 23.1 | 19.7 | 26.2 | 5238 |
+| 2026-12-15 09:36 UTC | dev | 1920×1080 / 1280×720 | 6 | 71 | 21.5 | 21.4 | 16.5 | 25.3 | 5060 |
+| 2026-12-15 09:51 UTC | dev | 1920×1080 / 1280×720 | 8 | 90 | 24.7 | 23.8 | 19.9 | 28.5 | 5138 |
+| 2026-12-15 10:10 UTC | dev | 1920×1080 / 1280×720 | 5 | 59 | 21.0 | 20.6 | 16.6 | 22.9 | 5113 |
+| 2026-12-15 11:21 UTC | dev | 1920×1080 / 1280×720 | 4 | 47 | 21.0 | 21.1 | 17.0 | 28.1 | 5339 |
+| 2026-12-15 15:39 UTC | dev | 2560×1440 / 1280×720 | 8 | 92 | 20.0 | 19.8 | 18.7 | 20.0 | 5544 |
+| 2026-12-15 15:58 UTC | dev | 1920×1080 / 1280×720 | 5 | 54 | 22.8 | 22.0 | 18.6 | 25.1 | 5394 |
+| 2026-12-15 16:16 UTC | dev | 1920×1080 / 1280×720 | 68 | 794 | 22.9 | 22.7 | 20.4 | 24.6 | 5595 |
+| 2026-12-15 17:28 UTC | dev | 1920×1080 / 1280×720 | 6 | 76 | 22.0 | 21.9 | 21.4 | 22.7 | 5091 |
+| 2026-12-15 18:20 UTC | dev | 1920×1080 / 1280×720 | 4 | 53 | 22.6 | 22.8 | 18.1 | 30.0 | 5452 |
+| 2026-12-15 18:27 UTC | dev | 2560×1440 / 1280×720 | 4 | 43 | 18.8 | 18.9 | 14.8 | 25.4 | 5428 |
+| 2026-12-15 18:32 UTC | dev | 2560×1440 / 1488×832 | 10 | 111 | 15.2 | 15.3 | 10.7 | 22.0 | 6887 |
+| 2026-12-15 18:44 UTC | dev | 2560×1440 / 1488×832 | 9 | 106 | 15.4 | 16.3 | 12.3 | 21.9 | 5791 |
+| 2026-12-15 19:46 UTC | dev | 1920×1080 / 1280×720 | 7 | 85 | 13.1 | 13.1 | 12.7 | 13.7 | 5171 |
+| 2026-12-15 20:30 UTC | dev | 1920×1080 / 1280×720 | 4 | 50 | 14.6 | 14.6 | 14.2 | 14.8 | 5030 |
+| 2026-12-15 21:23 UTC | dev | 1920×1080 / 1280×720 | 11 | 57 | 15.3 | 15.7 | 10.6 | 21.6 | 5333 |
+| 2026-12-15 21:58 UTC | dev | 1920×1080 / 1280×720 | 14 | 152 | 13.0 | 13.8 | 10.3 | 18.9 | 5607 |
+| 2026-12-16 07:14 UTC | 0.7.6 | 1920×1080 / 1280×720 | 10 | 54 | 14.7 | 14.7 | 11.9 | 19.4 | 5332 |
+
+</details>
+
+Longest run: 68 minutes at 1080p output and 720p draw, median 22.9 fps, 5th percentile 20.4, no crash in that run (other runs had device removals; see "Still open" above).
+
 ### Offline shader prewarming
 
 To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before launching (also integrated into the GUI launcher):

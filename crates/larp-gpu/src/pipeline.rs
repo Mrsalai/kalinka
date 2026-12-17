@@ -68,7 +68,7 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     /// Builds or consumes data in the title's culling chain.
     cull: bool,
-    container: Vec<u8>,
+    pub(crate) container: Vec<u8>,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
     /// First use by the pipeline workers, one bit each for the regular
@@ -80,6 +80,9 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// A compute program the stand-in for the indirect light follows
+    /// (`crate::ambient`).
+    pub(crate) ambient: Option<crate::ambient::Role>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -177,6 +180,7 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
         Entry::Vacant(entry) => {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let ambient = (stage == "compute").then(|| crate::ambient::role(&bytes)).flatten();
             let shader = Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
@@ -187,6 +191,7 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 compile_started: Default::default(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                ambient,
             });
             entry.insert(Arc::clone(&shader));
             shader
@@ -688,6 +693,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         compile_started: Default::default(),
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        ambient: None,
     }))
 }
 
@@ -1642,7 +1648,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock, ambient: None }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

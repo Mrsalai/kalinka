@@ -88,6 +88,8 @@ pub struct EffectiveSettings {
     pub rdna2: bool,
     pub rx9000: bool,
     pub nvidia: bool,
+    /// Inline ray queries (DXR tier 1.1): without them programs keep their walks ([`host_inline_rt`]).
+    pub inline_rt: bool,
     pub float_bits: u32,
     pub view_heap: u32,
     pub view_title: u32,
@@ -121,6 +123,7 @@ pub fn effective_settings() -> EffectiveSettings {
             rdna2: host_is_rdna2(),
             rx9000: host_rx_9000(),
             nvidia: host_nvidia(),
+            inline_rt: host_inline_rt(),
             float_bits: host_float_bits(),
             view_heap: view_heap_limit(),
             view_title: view_title_limit(),
@@ -173,6 +176,7 @@ impl EffectiveSettings {
             rdna2,
             rx9000,
             nvidia,
+            inline_rt,
             float_bits,
             view_heap,
             view_title,
@@ -205,6 +209,10 @@ impl EffectiveSettings {
         out.push(u8::from(*diagnostics));
         out.extend(max_wave.to_le_bytes());
         out.extend([wave32, amd, rdna2, rx9000, nvidia].map(|v| u8::from(*v)));
+        // (only without them: the translations a host with them cached stay its own)
+        if !inline_rt {
+            out.extend(b"no host inline ray queries");
+        }
         for n in [float_bits, view_heap, view_title] {
             out.extend(n.to_le_bytes())
         }

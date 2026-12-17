@@ -2750,6 +2750,9 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
         // moment they stopped (one run), but whether
         // the card is slower with the shaders it then keeps is not known.
+        // Inline ray queries (DXR tier 1.1), or every ray of the title's walks misses
+        // (`crate::rt::inline_rt`): known before any program is translated.
+        larp_shader::emit::set_host_inline_rt(crate::rt::inline_rt(&device));
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

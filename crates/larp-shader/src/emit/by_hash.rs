@@ -823,6 +823,21 @@ fn stripped_gone_of(h: u64) -> bool {
     STRIPPED_GONE.contains(&h)
 }
 
+/// The title's ray-traced sun-shadow traces (RTShadowTrace32*): on a host without inline ray
+/// queries their walks hit rather than miss (`intersect`). The title traces only the tiles its
+/// shadow map leaves uncertain (shadow edges); a miss lit them, crawling as that set moves, where a
+/// hit keeps them shadowed.
+pub(super) const SHADOW_WALKS_HIT: &[u64] = &[
+    0x1250dc0656b3c091, 0x221925bf9ed4e06e, 0x22f3f0f74693bff9, 0x534b3645dd344ab2,
+    0x693d1d787d4a22eb, 0x7ec122fc9eedf367, 0x813783478ebb80e6, 0x9701445db7a7e2f9,
+    0x9ad3577822ed8af2, 0xa41f0b553a07e79d, 0xa96bb7e19625fc8d, 0xc2d3fdeffa839418,
+    0xd50c03da6d935d87, 0xf656e96a62bb116b, 0xfb515ca95d694c18, 0xffd9788ba9fec033,
+    // The untiled HQ ones, and the distant traces (RTDistantShadowTrace*).
+    0x43ce3255529b200a, 0x881646f629ed5b13, 0xb1e1f8b58b12a8bb, 0xe9c39e7efe3c508d,
+    0x17829ac71aab4e8d, 0xa0544eac81df1fc8, 0xa1b20bc47e3c9597, 0xafeea48bbb9913ad,
+    0xba263b6ab4b6d619, 0xd4c32d1ea3b676be, 0xe8c962358d862e3f, 0xff6a098566877642,
+];
+
 /// The hash `c` is known by, as a number (its 16 hex digits).
 pub(super) fn hash(c: &Container) -> u64 {
     let h = blake3::hash(c.raw);

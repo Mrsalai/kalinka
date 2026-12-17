@@ -1,5 +1,62 @@
 # Changelog
 
+## Unreleased - GTX 16 series (no DXR tier 1.1): sun shadows, glow and the phone screen
+
+Tested on a GTX 1660 SUPER 6 GB; best settings and measured frame rates are in the README
+("GTX 1660 SUPER 6 GB").
+
+### Documentation
+- **README: 2026-12-17 tuning session on the GTX 1660 SUPER.** Pass-level GPU timings and card memory
+  for 1440p and 1080p output; best settings now 1080p / 720p draw, 30 fps cap, async compute on,
+  `--stream-budget 2000` with `--card-budget 4850`, GI low (23.5 fps median, 22 fps 95th percentile).
+
+### Phone screen in daylight (`LARP_PHONE_GLOW`)
+- **New `LARP_PHONE_GLOW=<n>` (1–16, off by default):** raises the in-game phone screen's glow alone
+  by 2^n. The screen was drawn but far too dim for daylight exposure. The phone's G-buffer program
+  (`909d7b7af414d9e0`) packs its glow as a shared-exponent colour. The patch raises that exponent's
+  bias (`v_lshl_add_u32 …, 4, 0x10000000`, once per branch) and lowers the colour's clamps (65000.0,
+  65408.0) by the same 2^n, so the brightest parts saturate instead of wrapping to black.
+  `12` (×4096) is readable in daylight. Only the phone's program gets a cache key of its own; no
+  other shader is rebuilt.
+- If the program's shape is not the one looked for, it is left as is, the log says so, and the
+  container is kept as `phone-909d.bin` next to the executable.
+
+### Emissive glow (`LARP_GLOW`)
+- **New `LARP_GLOW=<n>` (1–8, off by default):** raises the glow of every emissive surface by 2^n,
+  through the emissive exponent bias of the tiled lighting programs (`TL_PS_*EMISSIVE*`). `2` (×4)
+  is fine; `3` and above make hair glitter in direct sun. For the phone alone, use `LARP_PHONE_GLOW`.
+
+### Sun shadows without inline ray queries
+- **Shadow walks hit instead of miss:** on a host without inline ray queries, the title's
+  ray-traced sun-shadow traces (`RTShadowTrace32*`, the untiled HQ ones and the distant
+  `RTDistantShadowTrace*`) now count as a hit rather than a miss. They trace only the tiles the
+  shadow map leaves uncertain (shadow edges). A miss lit those tiles, so the edges crawled; a hit
+  keeps them shadowed.
+- **Sun-shadow tile list replacements ported from larp:** `eae3498e6553afa8` (counts each tile
+  class) and `b8f3f7979d6bbc50` (writes the tiles into the counted room) now match larp's,
+  including the `R32_UINT` tile list. `191ecaed66eea3b1` is vodka's own again. A new test
+  (`crates/larp-shader/tests/shadow_tile_count.rs`) checks that the three programs classify tiles
+  the same way.
+
+### Hair and shadow-edge shimmer in direct sun (no inline ray queries)
+- **The sun-shadow trace replacements (`RTShadowTrace32*`, 20 programs) get a build without ray queries**
+  (`shaders/replace/no_rt_sun_shadow.hlsli`): every ray is a stub that hits an opaque triangle halfway,
+  the answer the translated walks gave, but no alpha test runs. Before, these passes fell back to the
+  translation, whose fake hit ran each pixel's alpha test on a triangle nothing built, reading unfilled
+  title memory: an answer that changed every frame, so hair and shadow edges shimmered. Confirmed in game
+  on a GTX 1660 SUPER (balcony in direct sun): hair and shadow-edge shimmer gone.
+- **The `no-rt/` builds are now staged next to the executable** (`apps/larp/build.rs`). Before, only
+  `nvidia-od/` was, so no build without ray queries reached the game from a cargo build, including the
+  light-shadow ones. The release package now ships `shader-replace/no-rt/` too
+  (`scripts/build-release.ps1`, installer uninstall list, `linux/package.py`, and the package allowlist in
+  `scripts/lib/Proof.psm1`); each no-rt build must have its base file beside it.
+
+### Fixes
+- Test and struct fields brought up to date (`ambient`, `no_rt`, `rays`, settings `host`).
+- Merged upstream v0.7.7. The ambient stand-in now asks `crate::vendor` whether the card is NVIDIA, and the
+  inline-ray-query host setters are listed as vendor-policy exceptions.
+- Known: the `v072_cache_compat` pins fail, because this branch changes translation inputs on purpose.
+
 ## 0.7.7 - Shareable profiles, Photo Mode PNGs and GPU-specific shader caching
 
 **Upgrade from v0.7.6.** Keep the cache and allow one shader translation pass, pipeline preparation and a startup manifest refresh. VSH5 translations use new keys. Compatible driver PSO blobs remain reusable. With matching verified GPU profiles, future releases can keep unchanged shader outputs warm. Water replacements, pixel discard cleanup and Radeon translation changes can require new pipelines.

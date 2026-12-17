@@ -657,7 +657,19 @@ fn strips_of(depth_of_field: bool, vignette: bool, dark_edges: bool, heat_haze: 
         gradient: !dark_edges,
         dof: !depth_of_field,
         heat_haze: !heat_haze,
+        glow: 0,
+        phone: 0,
     }
+}
+
+/// `LARP_GLOW=<n>`: emissive surfaces 2^n as bright (1 to 8; anything else keeps them).
+fn glow_asked() -> u8 {
+    std::env::var("LARP_GLOW").ok().and_then(|v| v.trim().parse::<u8>().ok()).filter(|n| (1..=8).contains(n)).unwrap_or(0)
+}
+
+/// `LARP_PHONE_GLOW=<n>`: the phone screen alone 2^n as bright (1 to 16; anything else keeps it).
+fn phone_asked() -> u8 {
+    std::env::var("LARP_PHONE_GLOW").ok().and_then(|v| v.trim().parse::<u8>().ok()).filter(|n| (1..=16).contains(n)).unwrap_or(0)
 }
 
 /// The screen effects left out, read once at the first translation (the settings ask before
@@ -673,12 +685,15 @@ pub(crate) fn postfx_asked() -> Strips {
             KEEP_DARK_EDGES.load(Ordering::Relaxed),
             KEEP_HEAT_HAZE.load(Ordering::Relaxed),
         );
+        let asked = Strips { glow: glow_asked(), phone: phone_asked(), ..asked };
         if asked.any() {
             tracing::info!(
                 depth_of_field = !asked.dof,
                 vignette = !asked.vignette,
                 dark_edges = !asked.gradient,
                 heat_haze = !asked.heat_haze,
+                glow = asked.glow,
+                phone = asked.phone,
                 "screen effects left out (F10 depth_of_field / vignette / dark_edges / heat_haze, \
                  LARP_DEPTH_OF_FIELD / LARP_VIGNETTE / LARP_DARK_EDGES / LARP_HEAT_HAZE = 0): \
                  the programs they change are translated without them"
@@ -715,6 +730,8 @@ fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
         u8::from(strips.gradient),
         u8::from(strips.dof),
         u8::from(strips.heat_haze),
+        strips.glow,
+        strips.phone,
     ]);
     *hasher.finalize().as_bytes()
 }
@@ -1797,6 +1814,8 @@ mod tests {
                     gradient: true,
                     dof: true,
                     heat_haze: true,
+                    glow: 0,
+                    phone: 0,
                 },
             ),
         ];
@@ -1830,7 +1849,9 @@ mod tests {
                 vignette: true,
                 gradient: true,
                 dof: true,
-                heat_haze: true
+                heat_haze: true,
+                glow: 0,
+                phone: 0,
             }
         );
     }
@@ -1979,6 +2000,8 @@ mod tests {
                 gradient: mask & 2 != 0,
                 vignette: mask & 4 != 0,
                 heat_haze: mask & 8 != 0,
+                glow: 0,
+                phone: 0,
             };
             assert_eq!(
                 basis(&s, Some(&t), b"container", Variant::Base, strips),

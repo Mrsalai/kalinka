@@ -218,6 +218,12 @@ struct File {
     tuavs: Vec<(u8, u8, u32, u8)>,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// It needs ray-tracing tier 1.1 (its `SFI0` says so: it has ray queries); not used on a
+    /// host without inline ray queries ([`file`]), which takes [`File::no_rt`] instead.
+    rays: bool,
+    /// Sidecar build without ray queries (`no-rt/`: every ray a miss, no structure views), for
+    /// a host without inline ray queries.
+    no_rt: Option<Box<File>>,
 }
 
 impl File {
@@ -406,7 +412,50 @@ struct Interface {
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let key = (ReplacementHash::parse(hash)?, stage);
-    files().active(key, crate::host::shadow_od())
+    select(files().active(key, crate::host::shadow_od())?, larp_shader::emit::host_inline_rt(), hash, stage)
+}
+
+/// The build of `file` a host runs: `file` itself, or on a host without inline ray queries
+/// (`inline_rt` false) its build without them if it has ray queries, or none.
+fn select<'a>(file: &'a File, inline_rt: bool, hash: &str, stage: &str) -> Option<&'a File> {
+    if file.rays && !inline_rt {
+        // Its build without ray queries, where it has one: every ray a miss, as the
+        // translations' on this host. The light shadow passes need it: they do not translate,
+        // and without a replacement their dispatches are dropped, leaving their tiles of the
+        // shadow mask unwritten.
+        if let Some(no_rt) = file.no_rt.as_deref().filter(|f| !f.rays) {
+            static SAID: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !said.iter().any(|(h, s)| h == hash && s == stage) {
+                said.push((hash.to_owned(), stage.to_owned()));
+                tracing::info!(hash, stage, file = %no_rt.path.display(), "shader replacement: its build without ray queries");
+            }
+            return Some(no_rt);
+        }
+        // Its ray queries would not compile on this host, nor have structures to trace: the
+        // translation, whose rays miss (`crate::rt::inline_rt`), stays.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "shader replacements with ray queries: not used, the host has no inline ray queries (the translations stay)"
+            );
+        });
+        tracing::debug!(hash, stage, "shader replacement with ray queries: not used without inline ray queries");
+        return None;
+    }
+    Some(file)
+}
+
+/// `D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1` in a container's `SFI0` feature flags.
+const SFI0_RAYTRACING_TIER_1_1: u64 = 0x10_0000;
+
+/// Whether a container's `SFI0` part (its first 8 bytes: the feature flags) says it needs
+/// ray-tracing tier 1.1.
+fn needs_rays(c: &Container) -> bool {
+    let flags = c.part(FourCC::SFI0).and_then(|p| p.data.get(..8)).map(|b| {
+        u64::from_le_bytes(b.try_into().expect("8 bytes"))
+    });
+    flags.is_some_and(|f| f & SFI0_RAYTRACING_TIER_1_1 != 0)
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -514,6 +563,11 @@ impl Replacements {
             hash.update(key.1.as_bytes());
             hash.update(&(file.bytes.len() as u64).to_le_bytes());
             hash.update(&file.bytes);
+            // (its build without ray queries, `no-rt/`, when it has one)
+            if let Some(no_rt) = &file.no_rt {
+                hash.update(&(no_rt.bytes.len() as u64).to_le_bytes());
+                hash.update(&no_rt.bytes);
+            }
             hash.update(&[u8::from(file.heap)]);
             hash.update(&(file.views.len() as u64).to_le_bytes());
             for v in &file.views {
@@ -808,12 +862,31 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         );
         false
     });
+    // Builds without ray queries (`no-rt/`): the base file's interface, and nothing traced, so
+    // no structure view is bound for it. Only installed replacements qualify.
+    for file in files.values_mut() {
+        let path = dir.join("no-rt").join(file.path.file_name().expect("read from the folder"));
+        if !path.is_file() {
+            continue;
+        }
+        match load(&path) {
+            Ok((_, mut no_rt)) => {
+                no_rt.interface.clone_from(&file.interface);
+                file.no_rt = Some(Box::new(no_rt));
+            }
+            Err(why) => {
+                refused += 1;
+                tracing::warn!(file = %path.display(), "no-ray-query shader replacement refused: {why}");
+            }
+        }
+    }
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        without_ray_queries = files.values().filter(|f| f.no_rt.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -1175,6 +1248,7 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
     }
     let bindings = bindings(&c)?;
+    let rays = needs_rays(&c);
     let digest = larp_shader::emit::container_digest(&bytes);
     let digest_set = bytes[4..20] != digest;
     if digest_set {
@@ -1197,6 +1271,8 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
         tsrv_shift_dword: None,
         tuavs: Vec::new(),
         interface: None,
+        rays,
+        no_rt: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1836,6 +1912,8 @@ mod tests {
             tsrv_shift_dword: None,
             tuavs: Vec::new(),
             interface: None,
+            no_rt: None,
+            rays: false,
         }
     }
 
@@ -2078,6 +2156,8 @@ mod tests {
             tsrvs: Vec::new(),
             tsrv_shift_dword: None,
             tuavs,
+            no_rt: None,
+            rays: false,
         };
         let mut promoted_file = make_file("2dc364df5d3278b8.compute.dxil", vec![(128, 0, 0)], Vec::new());
         let plain_file = make_file("1111222233334444.compute.dxil", Vec::new(), Vec::new());

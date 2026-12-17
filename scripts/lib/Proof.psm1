@@ -87,6 +87,7 @@ licenses/D3D12MA-NOTICES.txt licenses/VI-Ultrawide-CREDITS.txt""".split())
 SHADER = re.compile(r"shader-replace/[0-9a-f]{16}\.(?:compute|pixel|vertex|mesh)"
                     r"\.(?:dxil|views|interface|cbvs|srvs|tsrvs|tuavs)")
 OD = "shader-replace/nvidia-od/191ecaed66eea3b1.compute.dxil"
+NO_RT = re.compile(r"shader-replace/no-rt/[0-9a-f]{16}\.compute\.dxil")
 ZIP = "vodka-win64.zip"
 SETUP = "VODKA-Setup.exe"
 OPTIONAL = "vodka-linux-x86_64.tar.gz"
@@ -134,8 +135,9 @@ def inspect_package(path, revision, version, release=False):
     require(marker.startswith(revision[:12] + "-"), "candidate commit mismatch")
     pkg = cli("inventory", path, "--revision", revision, "--build-id", marker, "--version", version)
     names = {item["path"] for item in pkg["files"]}
-    require({n for n in names if not SHADER.fullmatch(n)} == STATIC | TOOLS | {OD}
-            and OD.replace("nvidia-od/", "") in names, "package allowlist")
+    require({n for n in names if not SHADER.fullmatch(n) and not NO_RT.fullmatch(n)} == STATIC | TOOLS | {OD}
+            and OD.replace("nvidia-od/", "") in names
+            and all(n.replace("no-rt/", "") in names for n in names if NO_RT.fullmatch(n)), "package allowlist")
     if release:
         proof.verify_package(pkg, path.parent / "vodka-win64")
     return pkg

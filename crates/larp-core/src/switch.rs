@@ -30,6 +30,28 @@ fn value_on(name: &str, value: Option<&OsStr>) -> bool {
     }
 }
 
+/// Read the switch `name`, one that is on unless turned off, from the
+/// environment: whether it is set to an off word. Unset and an on word leave
+/// it on, as does any other value, with a warning. Each call reads the
+/// variable again and warns again, so a caller that needs a fixed answer
+/// caches it.
+pub fn off(name: &str) -> bool {
+    off_in(name, std::env::var_os(name).as_deref())
+}
+
+/// Read a switch that is on unless turned off from a value already read, as
+/// [`off`] does; `name` is only for the warning.
+pub fn off_in(name: &str, value: Option<&OsStr>) -> bool {
+    match said(value) {
+        Said::Off => true,
+        Said::Unset | Said::On => false,
+        Said::Unknown(value) => {
+            tracing::warn!("{name}: {value:?} is not a switch word, left on; use 0 to turn it off");
+            false
+        }
+    }
+}
+
 /// Read the word variable `name` from the environment: the one of `words`
 /// it is set to, `None` when unset or empty, and `None` with a warning for
 /// any other value (the caller decides what `None` means). Each call reads the variable again and warns again, so
@@ -78,7 +100,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, said, value_on, word_in};
+    use super::{Said, off_in, said, value_on, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
@@ -185,6 +207,20 @@ mod tests {
         // `free` with a lone surrogate in it.
         let value = std::ffi::OsString::from_wide(&[0x66, 0x72, 0xD800, 0x65, 0x65]);
         assert_eq!(word_in("LARP_TEST", Some(&value), WORDS), None);
+    }
+
+    /// A switch on unless turned off (`LARP_RT`): turned off by every off word, whatever its
+    /// case and the whitespace around it, and left on unset, by an on word and by anything else.
+    #[test]
+    fn off_reads_the_off_words_whatever_their_case_and_spaces() {
+        let off = |value: &str| off_in("LARP_TEST", Some(OsStr::new(value)));
+        for value in ["0", "off", "OFF", "Off", "false", "FALSE", "no", "No", "", " 0", "0 ", "0\r", " off ", "\tfalse\n"] {
+            assert!(off(value), "{value:?} should turn the switch off");
+        }
+        for value in ["1", "on", "ON", "true", "Yes", " 1 ", "2", "00", "offline", "disabled", "\"0\""] {
+            assert!(!off(value), "{value:?} should leave the switch on");
+        }
+        assert!(!off_in("LARP_TEST", None), "unset leaves the switch on");
     }
 
     #[test]

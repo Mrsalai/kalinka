@@ -1245,6 +1245,8 @@ mod tests {
             ("shader/emit/lower.rs", "amd_switch(\"LARP_COHERENT_VIEWS\")"),
             ("shader/emit/lower.rs", "amd_switch(\"LARP_BVH_FENCES\")"),
             ("shader/emit/lower.rs", "amd_switch(\"LARP_HEAP_FIRST_LANE\")"),
+            ("shader/emit/lower.rs", "pub fn set_host_inline_rt(on: bool) {"),
+            ("shader/emit/mod.rs", "pub use lower::{host_inline_rt, set_host_inline_rt};"),
             ("shader/emit/lower.rs", "pub fn set_host_nvidia(on: bool) {"),
             (
                 "shader/emit/lower.rs",
@@ -1370,6 +1372,11 @@ mod tests {
                 "dlss.rs",
                 "if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {",
             ),
+            (
+                "host.rs",
+                "larp_shader::emit::set_host_inline_rt(crate::rt::inline_rt(&device));",
+            ),
+            ("ambient.rs", "crate::vendor::policy().vendor == crate::vendor::Vendor::Nvidia,"),
             ("dlss/nr/runtime.rs", "if vendor != Vendor::Nvidia || wine {"),
             (
                 "reflex.rs",

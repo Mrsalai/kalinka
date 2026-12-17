@@ -232,7 +232,9 @@ fn ready() -> Option<&'static Ready> {
     READY
         .get_or_init(|| {
             let r = make_ready();
-            if r.is_none() {
+            // (off by the device's tier or `LARP_RT=0`: said at `inline_rt`, and no program was
+            // translated with host queries, so none is dropped)
+            if r.is_none() && larp_shader::emit::host_inline_rt() {
                 tracing::warn!(
                     "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
                      dispatches of the programs translated with host queries are dropped"
@@ -248,19 +250,98 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
-fn make_ready() -> Option<Ready> {
-    let _zone = larp_tracy::zone!("ray tracing: set-up");
-    let host = host()?;
+/// Whether the host runs the translated ray queries: the device has ray-tracing tier 1.1 and
+/// `LARP_RT=0` does not turn them off. Asked once, when the host device is made, before any
+/// program is translated (`larp_shader::emit::set_host_inline_rt`). Without them the programs
+/// keep their walks and every ray misses, so the passes that trace still run and write a
+/// defined result (no hit: unshadowed, unoccluded, the sky's light) instead of being dropped
+/// and leaving garbage (GTX 10 and 16 series, whose driver gives tier 1.0 at most). The
+/// title's structure builder stays hooked and builds nothing, as without the tier before.
+pub(crate) fn inline_rt(device: &ID3D12Device) -> bool {
+    let tier = device_tier(device);
+    let off = std::env::var("LARP_RT")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+    let on = tier >= D3D12_RAYTRACING_TIER_1_1.0 && !off;
+    if !on {
+        tracing::warn!(
+            tier = format_args!("{}.{}", tier / 10, tier % 10),
+            forced = off,
+            "host ray tracing: off (needs tier 1.1{}): programs keep their walks and every ray misses",
+            if off { "; LARP_RT=0" } else { "" }
+        );
+    }
+    on
+}
+
+/// The device's ray-tracing tier (`D3D12_RAYTRACING_TIER`: 10 is 1.0, 11 is 1.1), 0 when not asked.
+fn device_tier(device: &ID3D12Device) -> i32 {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.
     let asked = unsafe {
-        host.device.CheckFeatureSupport(
+        device.CheckFeatureSupport(
             D3D12_FEATURE_D3D12_OPTIONS5,
             (&raw mut options).cast(),
             size_of_val(&options) as u32,
         )
     };
-    let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
+    if asked.is_ok() { options.RaytracingTier.0 } else { 0 }
+}
+
+/// Whether the host runs the translated ray queries ([`inline_rt`]), the host device made
+/// first if it is not yet. True where no device could be made (nothing is said of the card).
+pub fn has_inline_rt() -> bool {
+    host().is_none() || larp_shader::emit::host_inline_rt()
+}
+
+/// Compute programs skipped on a host without inline ray queries, by hash (ported from larp
+/// 50fdc69, tested on a GTX 1660 SUPER). Every ray misses there, so:
+/// - `CS_Primary_RegisterAllocationRequests` / `CS_Primary_UpdateVirtualTable` would fill the
+///   per-frame primary probe table with unoccluded sky light: floors and glass indoors flood
+///   and shimmer. Skipped, the table stays empty.
+/// - the irradiance cache and RT distant shadow traces are dead all-miss work.
+///
+/// `GatherAlphaVBuffer_WithFar`, `RaytraceVBuffer` and `ScreenProbes_TraceRays` stay, so
+/// water, glass and outdoor shadows keep their output.
+pub(crate) fn skipped_without_inline_rt(hash: &str) -> bool {
+    !larp_shader::emit::host_inline_rt()
+        && matches!(
+            hash,
+            "14264103296aa43a" // CS_Primary_RegisterAllocationRequests
+                | "715da27a0501263f" // CS_Primary_UpdateVirtualTable
+                | "e07a678d3f79d4cd" // CS_IrradianceCache_RegisterAllocationRequests
+                | "5ff1c28eb25904c0" // CS_IrradianceCache_UpdateVirtualTable
+                | "b58eb3ca6ee46427" // CS_IrradianceCache_GatherVBuffer_WithFar
+                | "f607780aa8e502d0" // CS_IrradianceCache_ShadowTrace_WithFar
+                | "a53a7977fe762268" // CS_IrradianceCache_Shade
+                | "a1b20bc47e3c9597" // CS_RTDistantShadowTrace32_Tiled
+                | "17829ac71aab4e8d" // CS_RTDistantShadowTraceTemporalUpsample4X32_Tiled
+                | "e8c962358d862e3f" // CS_RTDistantShadowTraceLeakPlug32_Tiled
+                | "afeea48bbb9913ad" // CS_RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled
+        )
+}
+
+/// `tiled_lighting:CS_MaterialTilesInitial` builds the material tile lists the lighting passes
+/// after it read. On a host without inline ray queries its output was read before it was done
+/// and tiles flickered black at geometry edges (larp 50fdc69, A/B tested on a GTX 1660 SUPER):
+/// a global UAV barrier goes before and after each of its dispatches.
+pub(crate) fn barrier_without_inline_rt(hash: &str) -> bool {
+    !larp_shader::emit::host_inline_rt() && hash == "bad01f53f53248e5"
+}
+
+/// Records a global UAV barrier on `list`.
+pub(crate) fn global_uav_barrier(list: &crate::host::HostList) {
+    // SAFETY: an open list; a global UAV barrier.
+    unsafe { list.list.ResourceBarrier(&[uav_barrier()]) };
+}
+
+fn make_ready() -> Option<Ready> {
+    let _zone = larp_tracy::zone!("ray tracing: set-up");
+    let host = host()?;
+    if !larp_shader::emit::host_inline_rt() {
+        // (said when the host was made, `inline_rt`)
+        return None;
+    }
+    let tier = device_tier(&host.device);
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
@@ -3389,10 +3470,16 @@ pub(crate) fn walks_unbuilt(hash: &str) -> bool {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
             said.push(hash.to_owned());
-            tracing::warn!(
-                hash,
-                "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
-            );
+            if larp_shader::emit::host_inline_rt() {
+                tracing::warn!(
+                    hash,
+                    "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
+                );
+            } else {
+                // (as every program that traces, on a host without inline ray queries: its
+                // node tests miss without reading, `inline_rt`)
+                tracing::debug!(hash, "host ray tracing: off, a program runs with its walks, every ray a miss");
+            }
         }
     }
     #[cfg(feature = "diagnostics")]

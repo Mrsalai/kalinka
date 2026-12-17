@@ -211,6 +211,7 @@ mod tests {
                 queued: None,
                 title: None,
                 env: None,
+                host: None,
             }],
             menu: Menu {
                 open: true,

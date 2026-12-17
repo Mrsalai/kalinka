@@ -359,7 +359,14 @@ foreach ($source in $sources) {
         }
         $shaderFiles[$odName] = $od
     }
+    # Builds without ray queries for hosts without inline ray queries (apps/larp/build.rs `no-rt`).
+    if ($source.Extension -eq '.hlsl' -and (Get-Content -LiteralPath $source.FullName | Where-Object {
+            $_.Trim() -in '#include "trace_shadow_rays.hlsli"', '#include "no_rt_sun_shadow.hlsli"' })) {
+        $noRtName = "no-rt/$name"
+        $shaderFiles[$noRtName] = Get-ShaderOutput $source $noRtName
+    }
 }
+$noRt = @($shaderFiles.Keys | Where-Object { $_.StartsWith('no-rt/') })
 
 $package = 'vodka-win64'
 $zipName = "$package.zip"
@@ -415,6 +422,16 @@ if (Test-Path -LiteralPath $release) {
                     }
                     continue
                 }
+                if ($item.Name -eq 'shader-replace' -and $file.PSIsContainer -and $file.Name -eq 'no-rt' -and
+                    -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    foreach ($nr in Get-ChildItem -LiteralPath $file.FullName -Force) {
+                        if ($nr.PSIsContainer -or ($nr.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                            "no-rt/$($nr.Name)" -notin $noRt) {
+                            throw "Move '$($nr.FullName)' out of the release folder before rebuilding."
+                        }
+                    }
+                    continue
+                }
                 if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                     $file.Name -notmatch $subfolders[$item.Name]) {
                     throw "Move '$($file.FullName)' out of the release folder before rebuilding."
@@ -438,6 +455,9 @@ try {
     }
     if ($shaderFiles.Contains("nvidia-od/$shadowName")) {
         New-Item -ItemType Directory -Path (Join-Path $payload 'shader-replace\nvidia-od') | Out-Null
+    }
+    if ($noRt) {
+        New-Item -ItemType Directory -Path (Join-Path $payload 'shader-replace\no-rt') | Out-Null
     }
     foreach ($name in $shaderFiles.Keys) {
         Copy-Item -LiteralPath $shaderFiles[$name].FullName -Destination (Join-Path $payload "shader-replace/$name")
@@ -495,6 +515,9 @@ try {
         }
         if ($shaderFiles.Contains("nvidia-od/$shadowName")) {
             $deletes += 'RMDir "$INSTDIR\shader-replace\nvidia-od"'
+        }
+        if ($noRt) {
+            $deletes += 'RMDir "$INSTDIR\shader-replace\no-rt"'
         }
         Set-Content -LiteralPath $uninstallFiles -Value $deletes -Encoding ascii
         Invoke-Build $repo @{} {

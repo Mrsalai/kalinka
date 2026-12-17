@@ -32,6 +32,10 @@ pub struct Strips {
     pub gradient: bool,
     pub dof: bool,
     pub heat_haze: bool,
+    /// The glow of emissive surfaces raised by 2^`glow` (`LARP_GLOW`; 0 keeps it): [`glow_bias`].
+    pub glow: u8,
+    /// The phone screen's glow raised by 2^`phone` (`LARP_PHONE_GLOW`; 0 keeps it): [`phone_glow`].
+    pub phone: u8,
 }
 
 impl Strips {
@@ -48,6 +52,8 @@ thread_local! {
             gradient: false,
             dof: false,
             heat_haze: false,
+            glow: 0,
+            phone: 0,
         })
     };
 }
@@ -502,7 +508,93 @@ fn patches(native: &NativeProgram, strips: Strips) -> Vec<(usize, u32)> {
     if strips.heat_haze {
         out.extend(heat_haze_patch(native));
     }
+    if strips.glow > 0 {
+        out.extend(glow_bias(native, strips.glow));
+    }
+    if strips.phone > 0 {
+        out.extend(phone_glow(native, strips.phone));
+    }
     out
+}
+
+/// The emissive glow (`LARP_GLOW=<n>`, phone screens, signs and lamps 2^n as bright): the
+/// tiled lighting programs with an emissive term (`TL_PS_*EMISSIVE*`) unpack it from the
+/// G-buffer as a shared-exponent colour, `e = (w >> 27) - 24`, `scale = exp2(e)`:
+/// `v_lshrrev_b32 e, 27, w` ; `v_subrev_nc_u32 e, 24, e` (VOP2, inline 24) ;
+/// `v_cvt_f32_i32 e, e` ; `v_exp_f32 e, e`, each within a few instructions of the one before
+/// and nothing else writing `e`. The bias becomes `24 - n` (an inline constant still): the
+/// glow alone is scaled, the lighting around it is not.
+fn glow_bias(native: &NativeProgram, n: u8) -> Option<(usize, u32)> {
+    const BIAS: u32 = 0x80 + 24; // inline integer 24
+    if native.stage != HwStage::Ps || n == 0 || u32::from(n) > 24 {
+        return None;
+    }
+    let insns = gfx10::decode(&native.code).ok()?;
+    let reg_of = |w: u32| (w >> 17) & 0xff; // VOP1/VOP2 vdst
+    (0..insns.len()).find_map(|k| {
+        let sub = &insns[k];
+        let w = *sub.words.first()?;
+        if sub.name() != Some("v_subrev_nc_u32") || sub.words.len() != 1 || w & 0x1ff != BIAS {
+            return None;
+        }
+        let e = reg_of(w);
+        // src1 (VGPR) is the destination itself
+        if (w >> 9) & 0xff != e {
+            return None;
+        }
+        // the shift that made `e`, with no other write to `e` between
+        let before = insns[k.saturating_sub(8)..k].iter().rposition(|i| writes_vgpr(i, e))?;
+        let shift = &insns[k.saturating_sub(8) + before];
+        let sw = *shift.words.first()?;
+        if shift.name() != Some("v_lshrrev_b32") || shift.words.len() != 1 || sw & 0x1ff != 0x80 + 27 {
+            return None;
+        }
+        // then `v_cvt_f32_i32 e, e` and `v_exp_f32 e, e`, nothing else writing `e`
+        let after: Vec<&gfx10::Instruction> =
+            insns[k + 1..(k + 9).min(insns.len())].iter().filter(|i| writes_vgpr(i, e)).take(2).collect();
+        let one = |i: &gfx10::Instruction, name: &str| {
+            i.name() == Some(name) && i.words.len() == 1 && i.words[0] & 0x1ff == 0x100 + e
+        };
+        if after.len() != 2 || !one(after[0], "v_cvt_f32_i32") || !one(after[1], "v_exp_f32") {
+            return None;
+        }
+        Some((sub.offset, (w & !0x1ff) | (BIAS - u32::from(n))))
+    })
+}
+
+/// The in-game phone screen's G-buffer program (`by_hash::hash`): too dim for daylight exposure.
+const PHONE: u64 = 0x909d_7b7a_f414_d9e0;
+
+/// The phone screen's glow (`LARP_PHONE_GLOW=<n>`, 2^n as bright): its program packs the glow
+/// as a shared-exponent colour whose 5-bit exponent (bits 27..32) gets its bias from a
+/// literal, `v_lshl_add_u32 d, e, 4, 0x1000_0000` (once per branch that writes the glow);
+/// `n << 27` more raises the phone alone. The colour's clamps before it (`v_min_f32` 65000.0,
+/// `v_med3_f32` 65408.0) come down by 2^n with it, so the brightest glow saturates instead of
+/// wrapping the 5-bit exponent to dark.
+fn phone_glow(native: &NativeProgram, n: u8) -> Vec<(usize, u32)> {
+    const BIAS: u32 = 0x1000_0000;
+    if native.stage != HwStage::Ps || n == 0 || n > 16 {
+        return Vec::new();
+    }
+    let Ok(insns) = gfx10::decode(&native.code) else {
+        return Vec::new();
+    };
+    const CLAMPS: [u32; 2] = [0x477d_e800, 0x477f_8000]; // 65000.0, 65408.0
+    let biases: Vec<(usize, u32)> = insns
+        .iter()
+        .filter(|i| i.name() == Some("v_lshl_add_u32") && i.words.len() == 3 && i.words[2] == BIAS)
+        .map(|i| (i.offset + 8, BIAS + (u32::from(n) << 27)))
+        .collect();
+    if biases.is_empty() {
+        return biases;
+    }
+    let clamps = insns.iter().filter_map(|i| {
+        let last = *i.words.last()?;
+        let clamp = matches!(i.name(), Some("v_min_f32" | "v_med3_f32")) && i.words.len() > 1 && CLAMPS.contains(&last);
+        // (the float's exponent down by n: the clamp / 2^n)
+        clamp.then(|| (i.offset + 4 * (i.words.len() - 1), last - (u32::from(n) << 23)))
+    });
+    biases.into_iter().chain(clamps).collect()
 }
 
 /// Patches `native` with what [`with_postfx_strips`] asks.
@@ -540,7 +632,11 @@ pub fn postfx_strips_for(container: &[u8], asked: Strips) -> Strips {
     let heat_haze = asked.heat_haze
         && container.len() <= 16_384
         && container.windows(8).any(|w| w == b"HeatHaze");
-    if !asked.any() || !composite && !grid && !dof && !heat_haze {
+    let glow = asked.glow > 0
+        && container.windows(6).any(|w| w == b"TL_PS_")
+        && container.windows(8).any(|w| w == b"EMISSIVE");
+    let phone = asked.phone > 0 && blake3::hash(container).as_bytes()[..8] == PHONE.to_be_bytes();
+    if !asked.any() || !composite && !grid && !dof && !heat_haze && !glow && !phone {
         return none;
     }
     let Ok(c) = Container::parse(container) else {
@@ -564,6 +660,17 @@ pub fn postfx_strips_for(container: &[u8], asked: Strips) -> Strips {
             }),
         dof: dof && has(&|p| !dof_clamps(p).is_empty()),
         heat_haze: heat_haze && has(&|p| heat_haze_patch(p).is_some()),
+        glow: if glow && has(&|p| glow_bias(p, asked.glow).is_some()) { asked.glow } else { 0 },
+        phone: if phone && has(&|p| !phone_glow(p, asked.phone).is_empty()) {
+            asked.phone
+        } else {
+            if phone {
+                // (kept to look at, the program's shape not being the one looked for)
+                eprintln!("phone glow: the phone screen's program has no exponent bias, left as is; kept as phone-909d.bin");
+                let _ = std::fs::write("phone-909d.bin", container);
+            }
+            0
+        },
     }
 }
 
@@ -581,30 +688,40 @@ mod tests {
         gradient: false,
         dof: false,
         heat_haze: false,
+        glow: 0,
+        phone: 0,
     };
     const GRADIENT: Strips = Strips {
         vignette: false,
         gradient: true,
         dof: false,
         heat_haze: false,
+        glow: 0,
+        phone: 0,
     };
     const DOF: Strips = Strips {
         vignette: false,
         gradient: false,
         dof: true,
         heat_haze: false,
+        glow: 0,
+        phone: 0,
     };
     const HEAT_HAZE: Strips = Strips {
         vignette: false,
         gradient: false,
         dof: false,
         heat_haze: true,
+        glow: 0,
+        phone: 0,
     };
     const ALL: Strips = Strips {
         vignette: true,
         gradient: true,
         dof: true,
         heat_haze: true,
+        glow: 0,
+        phone: 0,
     };
 
     /// `s_mov_b32 s8, -23.0` ; `v_med3_f32 v1, v2, s8, 23.0` ;
@@ -639,6 +756,58 @@ mod tests {
         assert!(patches(&p, VIGNETTE).is_empty());
         with_postfx_strips(DOF, || apply(&mut p));
         assert_eq!(names(&p, &[found[0], found[3]]), ["v_mov_b32"; 2]);
+    }
+
+    /// The emissive unpack of `TL_PS_PBR_MATERIAL_EMISSIVE_42ad1e50` (its words at 0x590-0x5d8).
+    fn emissive() -> NativeProgram {
+        let words = [
+            0x2c20_1e9b, // v_lshrrev_b32 v16, 27, v15
+            0x2c22_1e89, // v_lshrrev_b32 v17, 9, v15
+            0x4e20_2098, // v_subrev_nc_u32 v16, 24, v16
+            0x7e20_0b10, // v_cvt_f32_i32 v16, v16
+            0x7e22_0d11, // v_cvt_f32_u32 v17, v17
+            0x7e20_4b10, // v_exp_f32 v16, v16
+            ENDPGM,
+        ];
+        program(HwStage::Ps, &words)
+    }
+
+    #[test]
+    fn phone_glow_raises_each_exponent_bias() {
+        // `v_lshl_add_u32 v19, v19, 4, 0x10000000` twice (the phone program's two branches)
+        let lshl_add = [0xd746_0013, 0x03fd_0913, 0x1000_0000];
+        // `v_min_f32 v16, 65000.0, v16` ; `v_med3_f32 v16, v16, 0, 65408.0`
+        let clamps = [0x1e20_20ff, 0x477d_e800, 0xd557_0010, 0x03fd_0110, 0x477f_8000];
+        let words: Vec<u32> = [&clamps[..], &lshl_add, &lshl_add, &[ENDPGM]].concat();
+        let ps = program(HwStage::Ps, &words);
+        let phone = |n| Strips { phone: n, ..Strips::default() };
+        // the biases up by 2, the clamps down by 4x (65000 / 4 = 0x467de800, 65408 / 4 = 0x467f8000)
+        assert_eq!(
+            patches(&ps, phone(2)),
+            [(28, 0x2000_0000), (40, 0x2000_0000), (4, 0x467d_e800), (16, 0x467f_8000)]
+        );
+        assert!(patches(&ps, Strips::default()).is_empty());
+        // another stage: nothing
+        let mut cs = ps.clone();
+        cs.stage = HwStage::Cs;
+        assert!(patches(&cs, phone(2)).is_empty());
+    }
+
+    #[test]
+    fn glow_lowers_the_emissive_exponent_bias() {
+        let glow = |n| Strips { glow: n, ..Strips::default() };
+        assert_eq!(patches(&emissive(), glow(2)), [(8, 0x4e20_2096)]);
+        assert_eq!(patches(&emissive(), glow(1)), [(8, 0x4e20_2097)]);
+        assert!(patches(&emissive(), Strips::default()).is_empty());
+        // another stage, or no exp after the subtract: nothing
+        let mut cs = emissive();
+        cs.stage = HwStage::Cs;
+        assert!(patches(&cs, glow(2)).is_empty());
+        let mut no_exp = emissive();
+        no_exp.code[20..24].copy_from_slice(&NOP.to_le_bytes());
+        assert!(patches(&no_exp, glow(2)).is_empty());
+        // the other strips do not touch it
+        assert!(patches(&emissive(), ALL).is_empty());
     }
 
     fn program(stage: HwStage, words: &[u32]) -> NativeProgram {
