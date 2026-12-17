@@ -9,6 +9,8 @@ use std::time::Duration;
 const PREFIX: &str = "saves-backup-v1-";
 const LEGACY: &str = "saves-backup-";
 const RECORD: &str = "backup.json";
+/// Beside the saves: SHA-256 of the VODKA core last started with them.
+const LAST_CORE: &str = "last-core.sha256";
 const KEEP: usize = 10;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -27,6 +29,12 @@ pub struct Backup {
     pub(super) created: u64,
     pub(super) slots: usize,
     pub(super) reason: String,
+}
+
+impl Backup {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 fn timestamp(id: &str) -> Option<u64> {
@@ -177,6 +185,34 @@ pub(crate) fn before_update(base: &Path, version: &str) -> Result<()> {
         snapshot(&title, Reason::Update(version.into()))?;
     }
     Ok(())
+}
+
+/// Back up the saves when `core` is not the one last played with this data
+/// directory, before it can write to them. Manual updates (the only kind on
+/// Linux), downgrades and custom builds never pass through [`before_update`].
+/// The file's hash decides: local builds can share or lack a release build ID.
+pub(crate) fn before_new_core(data_dir: &Path, core: &Path) -> Result<Option<Backup>> {
+    use sha2::{Digest, Sha256};
+    let title = crate::config::data_dir(data_dir)?.join(TITLE);
+    let mut file = fs::File::open(core).with_context(|| format!("Reading {}", core.display()))?;
+    let mut hash = Sha256::new();
+    io::copy(&mut file, &mut hash).with_context(|| format!("Reading {}", core.display()))?;
+    let hash = format!("{:x}", hash.finalize());
+    let seen = title.join(LAST_CORE);
+    // Missing or unreadable counts as changed: an extra backup is harmless.
+    if fs::read_to_string(&seen).is_ok_and(|last| last.trim() == hash) {
+        return Ok(None);
+    }
+    let backup = if regular_directory(&title.join("saves"))? {
+        let build = crate::updater::installed_build_id(core).unwrap_or_else(|| hash[..12].into());
+        Some(snapshot(&title, Reason::Core(build))?)
+    } else {
+        fs::create_dir_all(&title).with_context(|| format!("Creating {}", title.display()))?;
+        None
+    };
+    // Only after the backup, so a failed one is tried again at the next launch.
+    crate::settings::atomic_write(&seen, hash.as_bytes())?;
+    Ok(backup)
 }
 
 // Only remove the record if we know no displaced saves remain. Never entrust

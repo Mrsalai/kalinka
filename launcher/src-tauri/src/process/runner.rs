@@ -285,6 +285,21 @@ impl Runner {
                 if nvidia {
                     ensure_nvprofile(&config.paths.larp_exe, root, output);
                 }
+                // This operation is reserved, so no import or restore can run meanwhile.
+                // A full disk must not keep the player out of the game.
+                match crate::save_import::before_new_core(
+                    &config.paths.data_dir,
+                    &config.paths.larp_exe,
+                ) {
+                    Ok(Some(backup)) => output.note(format!(
+                        "VODKA core changed since the last launch. Saves backed up to {}",
+                        backup.path().display()
+                    )),
+                    Ok(None) => {}
+                    Err(error) => output.note(format!(
+                        "Warning: VODKA core changed, but the saves could not be backed up: {error:#}"
+                    )),
+                }
             }
             Kind::Shaders => {
                 crate::pcsetup::repair_bundled_promoted_sidecars(config, root);
