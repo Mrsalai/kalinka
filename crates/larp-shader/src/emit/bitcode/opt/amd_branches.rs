@@ -1,23 +1,27 @@
-//! Driver workarounds for two specific Radeon programs. Adapted from
-//! iceboerg00/larp-amd 5414ec2 and LeagueRaINi's larp-amd #1026, via
-//! VGLALALA/vodka-rdna 6b35050 and 1d86ea3. Keep other programs and WARP
-//! on their usual control flow, including divergent-loop handle lifetimes.
+//! Radeon driver branch workarounds. Adapted from iceboerg00/larp-amd 5414ec2
+//! and LeagueRaINi's larp-amd #1026, via VGLALALA/vodka-rdna 6b35050 and 1d86ea3.
+//! Plain-condition rewriting runs across AMD shaders generally; `Skinning` keeps
+//! its per-program scope and leaves NVIDIA and WARP on their usual control flow.
 
 use super::{Module, Op, Term, V, pred};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum AmdBranches {
     Off,
-    Classifier,
+    Plain,
     Skinning,
 }
 
 impl AmdBranches {
     pub(super) fn for_shader(amd: bool, hash: u64) -> Self {
         match (amd, hash) {
-            (true, 0x9991e29feaa26e3e) => Self::Classifier,
             (true, 0xdd24ff46af3ae6ee) => Self::Skinning,
-            _ => Self::Off,
+            // RX 7800 XT / RDNA 3 (`amdxc64.dll`) can miscompile `br i1 (xor i1 c, true)`
+            // across the shadow classifier and terrain tessellation chunk-eval compute
+            // permutations; rewrite plain negated branch conditions for all AMD shaders
+            // while keeping NVIDIA and WARP untouched.
+            (true, _) => Self::Plain,
+            (false, _) => Self::Off,
         }
     }
 }
@@ -252,12 +256,13 @@ mod tests {
 
     #[test]
     fn workarounds_are_scoped_to_the_vendor_and_program() {
-        use AmdBranches::{Classifier, Off, Skinning};
+        use AmdBranches::{Off, Plain, Skinning};
         for (hash, expected) in [
-            (0x9991e29feaa26e3e, Classifier),
             (0xdd24ff46af3ae6ee, Skinning),
-            (0x67353810417f6c19, Off),
-            (0, Off),
+            (0x9991e29feaa26e3e, Plain),
+            (0xd4138679ab986ea5, Plain),
+            (0x4a61ecb2d9d2b19e, Plain),
+            (0, Plain),
         ] {
             assert_eq!(AmdBranches::for_shader(true, hash), expected);
             assert_eq!(AmdBranches::for_shader(false, hash), Off);
