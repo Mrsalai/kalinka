@@ -23,8 +23,8 @@ use larp_formats::gfx;
 use larp_loader::{LoadedImage, SlotError};
 
 use super::{
-    Exported, HookOffsets, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Refusal, Style,
-    font::Fonts, icon_class, icon_number, with_alternates,
+    Exported, FLIGHT_ICON_LOOK, FLIGHT_PROBE, HookOffsets, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS,
+    LOOK_PROBE, Refusal, Style, font::Fonts, icon_class, icon_number, with_alternates,
 };
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
@@ -475,6 +475,7 @@ fn combined(
     base_movie: &'static [u8],
     looks: &[(Option<Style>, &[u8])],
     driving: &OnceCell<Option<Vec<u8>>>,
+    flight: &OnceCell<Option<Vec<u8>>>,
     fonts: &OnceCell<Fonts>,
 ) -> &'static [u8] {
     let made_before = |kept: &Kept| {
@@ -504,7 +505,19 @@ fn combined(
             super::labels_for(Some(bound), controls)
         }).ok()
     });
-    let (movie, exported) = match with_alternates(base_movie, looks, driving.as_deref()) {
+    // Likewise the flight caps, drawn only where a key differs in flight.
+    let flight = flight.get_or_init(|| {
+        let (bound, keys) = (super::BOUND_KEYS.get()?, super::FLIGHT_KEYS.get()?);
+        if keys.is_empty() || !looks.iter().any(|(style, _)| *style == Some(Style::KeyCaps)) {
+            return None;
+        }
+        let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
+        super::draw_key_caps(original, &glyph, &|controls| {
+            super::flight_labels(bound, keys, controls)
+        }).ok()
+    });
+    let made = with_alternates(base_movie, looks, driving.as_deref(), flight.as_deref());
+    let (movie, exported, flight_icons) = match made {
         Ok(made) => made,
         Err(_) => {
             warn_once(Warning::NoAlternates);
@@ -523,6 +536,7 @@ fn combined(
     });
     drop(kept);
     note_exported(&exported);
+    FLIGHT_ICONS.fetch_or(flight_icons, Ordering::Relaxed);
     tracing::info!(
         bytes = movie.len(),
         "prompts: the icon movie carries every look, for the prompts to follow the last device used"
@@ -556,9 +570,10 @@ unsafe fn keep(memory: &InMemory) {
             let own: &'static [u8] = own_movie(original);
             let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
             looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
-            let driving = OnceCell::new();
+            let (driving, flight) = (OnceCell::new(), OnceCell::new());
             for &(base, base_movie) in &looks {
-                served.push((base, combined(original, base, base_movie, &looks, &driving, &fonts)));
+                let movie = combined(original, base, base_movie, &looks, &driving, &flight, &fonts);
+                served.push((base, movie));
             }
         }
     }
@@ -671,6 +686,8 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 /// Which icon numbers each look ([`look_index`]) is exported under in every
 /// icon movie served, as bits; none until one is made.
 static EXPORTED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// The icon numbers with a flight cap in an icon movie served, as bits.
+static FLIGHT_ICONS: AtomicU64 = AtomicU64::new(0);
 
 fn look_index(style: Option<Style>) -> usize {
     match style {
@@ -704,9 +721,22 @@ fn redirected(name: &[u8]) -> Option<&'static [u8]> {
     if name == LOOK_PROBE {
         return Some(LOOK_MARKERS[look_index(pick())]);
     }
+    let flying = || super::FLIGHT_CAPS.load(Ordering::Relaxed);
+    if name == FLIGHT_PROBE {
+        let marker = match pick() {
+            Some(Style::KeyCaps) if flying() => FLIGHT_ICON_LOOK,
+            style => look_index(style),
+        };
+        return Some(LOOK_MARKERS[marker]);
+    }
     if let Some(number) = super::cap_number(name) {
         let marker = match pick() {
-            Some(Style::KeyCaps) => super::KeyCapLayout(super::KEY_CAPS.load(Ordering::Relaxed)).marker(number),
+            Some(Style::KeyCaps) => super::key_cap_marker(
+                super::KeyCapLayout(super::KEY_CAPS.load(Ordering::Relaxed)),
+                flying(),
+                FLIGHT_ICONS.load(Ordering::Relaxed),
+                number,
+            ),
             controller => look_index(controller),
         };
         return Some(LOOK_MARKERS[marker]);
