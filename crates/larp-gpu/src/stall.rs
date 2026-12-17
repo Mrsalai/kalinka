@@ -300,8 +300,8 @@ pub(crate) fn stacks_with(dump: fn()) {
 }
 
 /// Every thread's stack, once per run: where each thread waits during a
-/// stall (at a lock of ours, the title's, or in the system). At the second
-/// report of a stall, three times `LARP_STALL_S` without a frame: a
+/// stall (at a lock of ours, the title's, or in the system). At the first
+/// report of a stall, after `LARP_STALL_S` without a frame: a
 /// title that has stopped for good says nothing else, and no debugger
 /// attaches from outside under Proton. `LARP_STACKS` (diagnostics
 /// builds) prints them at set times instead.
@@ -311,7 +311,7 @@ fn stacks(why: &str) {
     if DONE.swap(true, Relaxed) {
         return;
     }
-    tracing::warn!("stall: {why}; every thread's stack follows (said once)");
+    tracing::warn!("stall: {why}; attempting thread stacks on stderr (once per run)");
     dump();
 }
 

@@ -71,6 +71,8 @@ pub fn dump_stacks() {
         )
     };
     if snapshot == INVALID_HANDLE_VALUE {
+        let error = std::io::Error::last_os_error();
+        let _ = snapshot_failure(&mut std::io::stderr(), error);
         return;
     }
     let mut ids = Vec::new();
@@ -78,18 +80,29 @@ pub fn dump_stacks() {
     let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
     entry.dwSize = size_of::<THREADENTRY32>() as u32;
     // SAFETY: `snapshot` is open; `entry` is sized.
-    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    let mut more = unsafe {
+        windows_sys::Win32::Foundation::SetLastError(0);
+        Thread32First(snapshot, &mut entry)
+    } != 0;
     while more {
         if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
             ids.push(entry.th32ThreadID);
         }
         // SAFETY: as above.
-        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+        more = unsafe {
+            windows_sys::Win32::Foundation::SetLastError(0);
+            Thread32Next(snapshot, &mut entry)
+        } != 0;
     }
+    // Thread32Next normally ends with ERROR_NO_MORE_FILES. Save the
+    // status before closing the snapshot can change last-error.
+    let error = std::io::Error::last_os_error();
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
+    let _ = enumeration_status(&mut std::io::stderr(), error);
     let mut stderr = std::io::stderr();
     let _ = writeln!(stderr, "larp: stacks of {} threads", ids.len());
+    let mut counts = StackCounts::default();
     for id in ids {
         // SAFETY: opens a thread of our own process.
         let thread = unsafe {
@@ -100,9 +113,11 @@ pub fn dump_stacks() {
             )
         };
         if thread.is_null() {
+            counts.unavailable += 1;
             continue;
         }
         let (frames, (priority, base)) = frames_of(thread);
+        counts.record(frames.len());
         let _ = writeln!(
             stderr,
             "  thread {id} \"{}\" start {} priority {priority} (base {base})",
@@ -115,6 +130,78 @@ pub fn dump_stacks() {
         // SAFETY: we opened it.
         unsafe { CloseHandle(thread) };
     }
+    let _ = counts.finish(&mut stderr);
+}
+
+fn snapshot_failure(out: &mut impl Write, error: std::io::Error) -> std::io::Result<()> {
+    writeln!(out, "larp: stack snapshot failed: {error}")
+}
+
+fn enumeration_status(out: &mut impl Write, error: std::io::Error) -> std::io::Result<()> {
+    // A compatibility layer might leave the cleared last-error untouched.
+    // Do not turn that into an assertion that enumeration failed.
+    match error.raw_os_error() {
+        Some(0) => Ok(()),
+        Some(code) if code == windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES as i32 => Ok(()),
+        _ => writeln!(out, "larp: stack enumeration returned: {error}"),
+    }
+}
+
+#[test]
+fn stack_walk_reports_only_explicit_enumeration_errors() {
+    use std::io::Error;
+    let mut log = Vec::new();
+    for code in [0, windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES as i32] {
+        enumeration_status(&mut log, Error::from_raw_os_error(code)).unwrap();
+    }
+    assert!(log.is_empty());
+    enumeration_status(&mut log, Error::from_raw_os_error(5)).unwrap();
+    assert!(log.starts_with(b"larp: stack enumeration returned: "));
+    log.clear();
+    snapshot_failure(&mut log, Error::from_raw_os_error(5)).unwrap();
+    assert!(log.starts_with(b"larp: stack snapshot failed: "));
+}
+
+// A header announces the attempt. Only the footer confirms the walk returned.
+// Count after frames_of, never while a thread is paused.
+#[derive(Default)]
+struct StackCounts {
+    captured: usize,
+    empty: usize,
+    unavailable: usize,
+}
+
+impl StackCounts {
+    fn record(&mut self, frames: usize) {
+        if frames == 0 {
+            self.empty += 1;
+        } else {
+            self.captured += 1;
+        }
+    }
+
+    fn finish(&self, out: &mut impl Write) -> std::io::Result<()> {
+        writeln!(
+            out,
+            "larp: stack walk finished: captured={} empty={} unavailable={}",
+            self.captured, self.empty, self.unavailable
+        )
+    }
+}
+
+#[test]
+fn stack_footer_separates_empty_walks_from_unavailable_threads() {
+    let mut counts = StackCounts::default();
+    let mut output = Vec::new();
+    counts.finish(&mut output).unwrap();
+    assert_eq!(output, b"larp: stack walk finished: captured=0 empty=0 unavailable=0\n");
+    output.clear();
+    counts.record(3);
+    counts.record(0);
+    counts.record(1);
+    counts.unavailable += 1;
+    counts.finish(&mut output).unwrap();
+    assert_eq!(output, b"larp: stack walk finished: captured=2 empty=1 unavailable=1\n");
 }
 
 /// The thread's frames and its current and base scheduling priority (0-31).
