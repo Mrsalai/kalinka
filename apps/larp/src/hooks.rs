@@ -569,8 +569,8 @@ fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {
 /// at title+0x247AF2D).
 ///
 /// Each set has two RGBA8 buffers in 128x128 tiles of 64 KiB. The title
-/// uses a 4K UI plane below 4K and none at 4K. With VI-Ultrawide applied
-/// the UI can have its own scale, and the leftover check is disabled.
+/// uses a 4K UI plane below 4K and normally none at 4K. With VI-Ultrawide
+/// applied the UI can have its own scale, and the leftover check is disabled.
 fn backbuffer_budget(
     c: &larp_game::hooks::Capacities,
     base: usize,
@@ -580,8 +580,8 @@ fn backbuffer_budget(
     let sites = c.backbuffer_budget;
     let early = budget_now(larp_hle::settings::output_size(), target.is_some())
         .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h, None)));
-    // The first settings apply settles any pending resolution. Patch each
-    // site once and only certify the actual output for Series S DLAA.
+    // The first settings apply settles any pending resolution. By then
+    // the frame generators have also been probed.
     larp_hle::settings::on_output(move |w, h| {
         let ((w, h), ui) = backbuffer_target((w, h), target, larp_ultrawide::settle);
         let ready = match early {
@@ -591,7 +591,46 @@ fn backbuffer_budget(
         if enlarged && ready {
             larp_hle::dlss::render_pools_ready(w, h);
         }
+        // Keep the HUD out of FSR's interpolation input. An applied
+        // Ultrawide layout owns its UI size and budget already.
+        if !ready || ui.is_some() || (w, h) != (3840, 2160) || !larp_hle::dlssfg::fsr_wanted() {
+            return false;
+        }
+        reserve_4k_ui(&sites, |rva, old, new| {
+            // SAFETY: both instructions belong to this mapped build.
+            // The title has not started back-buffer creation yet.
+            if let Err(e) = unsafe { larp_loader::patch(base + rva, old, new) } {
+                tracing::warn!("hook: keeping the single 4K plane for FSR frame generation: {e}");
+                return false;
+            }
+            tracing::info!("hook: reserved 128 MiB for separate 4K scene and UI buffers for FSR frame generation");
+            true
+        })
     });
+}
+
+/// Both console budgets must grow together. Check and replace the two
+/// adjacent moves in one patch so a mismatch leaves the ordinary 4K budget
+/// and the single-plane layout in agreement.
+fn reserve_4k_ui(
+    sites: &[(usize, u8, u32); 2],
+    patch: impl FnOnce(usize, &[u8], &[u8]) -> bool,
+) -> bool {
+    let &[(first, op_s, _), (second, op_x, _)] = sites;
+    if first.checked_add(5) != Some(second) {
+        return false;
+    }
+    let (Some(scene), Some(both)) = (
+        backbuffer_budget_for(3840, 2160, None),
+        backbuffer_budget_for(3840, 2160, Some((3840, 2160))),
+    ) else {
+        return false;
+    };
+    let pair = |size: u32| {
+        let [a, b, c, d] = size.to_le_bytes();
+        [op_s, a, b, c, d, op_x, a, b, c, d]
+    };
+    patch(first, &pair(scene), &pair(both))
 }
 
 /// Even a listed mode can be superseded by the Ultrawide toggle.
@@ -3516,7 +3555,7 @@ mod range_allocator_tests {
 
 #[cfg(test)]
 mod backbuffer_budget_tests {
-    use super::{backbuffer_budget_for, backbuffer_target, budget_now};
+    use super::{backbuffer_budget_for, backbuffer_target, budget_now, reserve_4k_ui};
     use crate::mods::UltrawideTarget;
 
     #[test]
@@ -3542,6 +3581,24 @@ mod backbuffer_budget_tests {
         assert_eq!(backbuffer_budget_for(1664, 936, None), Some(0x04E0_0000));
         assert_eq!(backbuffer_budget_for(1280, 720, None), Some(0x0480_0000));
         assert_eq!(backbuffer_budget_for(0, 0, None), None);
+    }
+
+    #[test]
+    fn the_extra_4k_plane_requires_both_ordinary_budgets() {
+        let mut sites = [(10, 0xB8, 0x0520_0000), (15, 0xB9, 0x0400_0000)];
+        let single = [0xB8, 0, 0, 0, 4, 0xB9, 0, 0, 0, 4];
+        let split = [0xB8, 0, 0, 0, 8, 0xB9, 0, 0, 0, 8];
+        assert!(reserve_4k_ui(&sites, |rva, old, new| {
+            assert_eq!(rva, 10);
+            assert_eq!(old, single);
+            assert_eq!(new, split);
+            true
+        }));
+        let mut changed = single;
+        changed[5] = 0x90;
+        assert!(!reserve_4k_ui(&sites, |_, old, _| old == changed));
+        sites[1].0 += 1;
+        assert!(!reserve_4k_ui(&sites, |_, _, _| panic!("not adjacent")));
     }
 
     #[test]

@@ -1064,17 +1064,21 @@ pub unsafe fn applying(block: *mut u8) {
 }
 
 /// The output this run's first settings apply made current.
+#[derive(Default)]
 struct RunOutput {
     /// The size the title makes its targets at, once (`(0, 0)` before it).
     size: (u32, u32),
     /// Whether that is the listed size put in place of one the title does
     /// not list ([`settle_output`]): kept so at every apply.
     fell_back: bool,
+    /// The budget reserved at the first apply cannot change on a menu toggle.
+    separate_4k_ui: bool,
 }
 
 static RUN_OUTPUT: std::sync::Mutex<RunOutput> = std::sync::Mutex::new(RunOutput {
     size: (0, 0),
     fell_back: false,
+    separate_4k_ui: false,
 });
 
 /// The run's output size in `block` (its width and height at `at`): read at
@@ -1122,14 +1126,16 @@ unsafe fn settle_output(
 
 /// Called once with the run's output size at the first settings apply,
 /// before the title makes its back buffers ([`on_output`]).
-static ON_OUTPUT: std::sync::OnceLock<Box<dyn Fn(u32, u32) + Send + Sync>> = std::sync::OnceLock::new();
+static ON_OUTPUT: std::sync::OnceLock<Box<dyn Fn(u32, u32) -> bool + Send + Sync>> =
+    std::sync::OnceLock::new();
 
 /// `f` is called once with the run's output size, at the title's first
 /// settings apply: the size whichever way it was chosen (the environment,
 /// or the title's own saved one), for what must be sized from it
 /// before the title makes its back buffers (`apps/larp` hooks'
-/// `backbuffer_budget`).
-pub fn on_output(f: impl Fn(u32, u32) + Send + Sync + 'static) {
+/// `backbuffer_budget`). Return true only if the extra UI buffers at 4K
+/// have been reserved for this run.
+pub fn on_output(f: impl Fn(u32, u32) -> bool + Send + Sync + 'static) {
     let _ = ON_OUTPUT.set(Box::new(f));
 }
 
@@ -1170,10 +1176,8 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
 /// that output expects (`apps/larp` hooks' `backbuffer_budget`), also for a
 /// size the title does not list (16:10): `larp-ultrawide` reads this layer's
 /// detour of the settings apply as a fork that forces 3840x2160 here, and
-/// maps its UI from that size; at 4K it is
-/// off, as the stock budget expects (a flag the title saved from a run at
-/// another size would otherwise stay on). The size is the run's, from its
-/// first apply: the title makes its back buffers once.
+/// maps its UI from that size. At 4K the stock budget only fits the scene.
+/// A separate UI there needs the extra space confirmed by [`on_output`].
 ///
 /// # Safety
 /// `block` must be the title's settings block, writable.
@@ -1198,13 +1202,29 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
                 read(block, 0x63C, Kind::U32),
                 read(block, 0x640, Kind::U32)
             );
-            if let Some(f) = ON_OUTPUT.get() {
-                f(run.0, run.1);
-            }
         }
-        match *run {
+        apply_ui_plane(block, &mut guard, first, |w, h| {
+            ON_OUTPUT.get().is_some_and(|reserve| reserve(w, h))
+        });
+    }
+}
+
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn apply_ui_plane(
+    block: *mut u8,
+    run: &mut RunOutput,
+    first: bool,
+    reserve: impl FnOnce(u32, u32) -> bool,
+) {
+    if first {
+        run.separate_4k_ui = reserve(run.size.0, run.size.1);
+    }
+    // SAFETY: all three fields are inside the caller's block.
+    unsafe {
+        match run.size {
             (0, _) | (_, 0) => {}
-            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            (3840, 2160) if !run.separate_4k_ui => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);
@@ -1935,10 +1955,7 @@ mod tests {
 
         // 16:10 asked for, the patches declined: 2560x1440, and still at a
         // later apply that puts the environment's 2560x1600 back.
-        let mut run = RunOutput {
-            size: (0, 0),
-            fell_back: false,
-        };
+        let mut run = RunOutput::default();
         put(b, (2560, 1600));
         unsafe { settle_output(b, (width_at, height_at), true, &mut run, || false) };
         assert_eq!(
@@ -1954,10 +1971,7 @@ mod tests {
         assert_eq!((run.size, size(b)), ((2560, 1440), (2560, 1440)));
 
         // The patches in: 16:10 stays.
-        let mut run = RunOutput {
-            size: (0, 0),
-            fell_back: false,
-        };
+        let mut run = RunOutput::default();
         put(b, (2560, 1600));
         unsafe { settle_output(b, (width_at, height_at), true, &mut run, || true) };
         assert_eq!(
@@ -1966,10 +1980,7 @@ mod tests {
         );
 
         // A listed size: the patches are not asked about.
-        let mut run = RunOutput {
-            size: (0, 0),
-            fell_back: false,
-        };
+        let mut run = RunOutput::default();
         put(b, (1920, 1080));
         unsafe {
             settle_output(b, (width_at, height_at), true, &mut run, || {
@@ -1980,6 +1991,36 @@ mod tests {
             (run.size, run.fell_back, size(b)),
             ((1920, 1080), false, (1920, 1080))
         );
+    }
+
+    #[test]
+    fn the_ui_plane_follows_the_first_allocation_even_after_settings_are_reapplied() {
+        for (size, reserved, enabled) in [
+            ((3840, 2160), true, true),
+            ((3840, 2160), false, false),
+            ((2560, 1440), false, true),
+        ] {
+            let mut run = RunOutput { size, ..Default::default() };
+            let mut block = vec![0u8; BLOCK_SIZE];
+            for first in [true, false] {
+                // Simulate a saved setting or a later apply restoring the opposite flag.
+                block[0x638] = u8::from(!enabled);
+                let b = block.as_mut_ptr();
+                // SAFETY: a full settings block, alive through the reads.
+                unsafe {
+                    apply_ui_plane(b, &mut run, first, |w, h| {
+                        assert!(first);
+                        assert_eq!((w, h), size);
+                        reserved
+                    });
+                    assert_eq!(read(b, 0x638, Kind::Bool), f64::from(enabled));
+                    if enabled {
+                        assert_eq!(read(b, 0x63C, Kind::U32), 3840.0);
+                        assert_eq!(read(b, 0x640, Kind::U32), 2160.0);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -366,6 +366,13 @@ fn wanted() -> (Generator, u32) {
     }
 }
 
+/// Whether FSR frame generation is requested and available after [`prepare`].
+/// The title sizes its back buffers before the first present, so the running
+/// generator cannot tell us yet.
+pub fn fsr_wanted() -> bool {
+    matches!(wanted(), (Generator::Fsr, 1..)) && !crate::xefg::on() && crate::dlss::on()
+}
+
 /// Whether DLSS Frame Generation through Streamline is currently requested.
 pub(crate) fn dlss_wanted() -> bool {
     !crate::xefg::on() && {
