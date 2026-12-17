@@ -13,8 +13,14 @@ const UI_SCALE_CHOICES: [string, string][] = [
 ]
 
 let appliedZoom = 0
+// The Interface size chosen this session. Storage can be unavailable
+// (restricted permissions, private browsing); the choice is kept here so it
+// still applies for the rest of the session. A fresh launch reads storage;
+// once a size is chosen, that choice wins until the launcher closes.
+let sessionUiScale: string | undefined
 
 function readUiScale(): string {
+  if (sessionUiScale !== undefined) return sessionUiScale
   try {
     const value = localStorage.getItem(UI_SCALE_KEY)
     return value && UI_SCALE_CHOICES.some(([v]) => v === value) ? value : 'auto'
@@ -24,6 +30,7 @@ function readUiScale(): string {
 }
 
 function writeUiScale(value: string): void {
+  sessionUiScale = value
   try {
     localStorage.setItem(UI_SCALE_KEY, value)
   } catch {
