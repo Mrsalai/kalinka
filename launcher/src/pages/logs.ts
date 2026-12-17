@@ -213,7 +213,7 @@ function renderLogs(): string {
 }
 
 function formatPlainLog(line: StoredLogLine): string {
-  return `[${line.timestamp}] [${line.source}] ${line.text}\n`
+  return `[${line.timestamp}] [${line.source}] [${line.level.toUpperCase()}] ${line.text}\n`
 }
 
 function createLogRowElement(line: StoredLogLine, highlights?: RegExp): HTMLDivElement {
@@ -247,7 +247,11 @@ function createLogRowElement(line: StoredLogLine, highlights?: RegExp): HTMLDivE
   msg.className = 'log-msg'
   let start = 0
   if (highlights) {
+    // A one-character search can otherwise create thousands of nodes
+    // per row. Keep the unmarked remainder visible and copy the full line.
+    let marksLeft = 16
     for (const match of line.text.matchAll(highlights)) {
+      if (marksLeft-- === 0) break
       const mark = document.createElement('mark')
       mark.textContent = match[0]
       msg.append(line.text.slice(start, match.index), mark)

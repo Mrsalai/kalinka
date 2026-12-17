@@ -614,7 +614,7 @@ test('startup recovery renders localized notices and opens only the relevant des
     app: { addEventListener(type, handler) { handlers[type] = handler } },
     document: {
       addEventListener(type, handler) { capture[type] = handler },
-      createElement() { return { dataset: {}, append(...children) { this.children = children } } },
+      createElement() { return { dataset: {}, setAttribute() {}, append(...children) { this.children = children } } },
     },
     window: { addEventListener() {}, setInterval() {} },
     mouseButtonToToken: () => 'Mouse1', domKeyToToken: event => event.key,
@@ -693,9 +693,9 @@ test('startup recovery renders localized notices and opens only the relevant des
       assert.deepEqual(calls.splice(0), ['open_logs'])
     }
   }
-  const line = { source: 'stderr', timestamp: '12:00', text: 'Error: VODKA could not initialize Direct3D 12 (0x8007000E).' }
+  const line = { source: 'stderr', level: 'error', timestamp: '12:00', text: 'Error: VODKA could not initialize Direct3D 12 (0x8007000E).' }
   assert.equal(state.createLogRowElement(line).children[2].textContent, line.text)
-  assert.equal(state.formatPlainLog(line), '[12:00] [stderr] ' + line.text + '\n')
+  assert.equal(state.formatPlainLog(line), '[12:00] [stderr] [ERROR] ' + line.text + '\n')
   state.wireEvents()
   for (const key of [null, 'Enter', ' ']) {
     for (const failure of ['agility', 'gameBuild']) {
