@@ -651,6 +651,8 @@ export default {
   "Linear": "Линейная",
   "Quadratic": "Квадратичная",
   "DualSense Haptics (USB)": "Тактильная отдача DualSense (USB)",
+  "Controller Speaker": "Динамик геймпада",
+  "Phone sounds (ringtones, dialing, message alerts) and the police radio play on the controller instead of your default sound output (USB).": "Звуки телефона (рингтоны, набор номера, уведомления о сообщениях) и полицейская рация звучат из геймпада вместо устройства вывода звука по умолчанию (USB).",
   "Duplicate name": "Повтор имени файла",
   "Dynamic (game)": "По игре",
   "Rain Fix (Experimental)": "Исправление дождя (экспериментальное)",

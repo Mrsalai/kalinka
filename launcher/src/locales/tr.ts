@@ -605,6 +605,8 @@ export default {
   "Linear": "Doğrusal",
   "Quadratic": "Karesel",
   "DualSense Haptics (USB)": "DualSense dokunsal geri bildirim (USB)",
+  "Controller Speaker": "Kontrolcü hoparlörü",
+  "Phone sounds (ringtones, dialing, message alerts) and the police radio play on the controller instead of your default sound output (USB).": "Telefon sesleri (zil sesleri, numara çevirme, mesaj bildirimleri) ve polis telsizi varsayılan ses çıkışı yerine kontrolcüden duyulur (USB).",
   "Duplicate name": "Aynı dosya adı",
   "Dynamic (game)": "Dinamik (oyun)",
   "Rain Fix (Experimental)": "Yağmur düzeltmesi (deneysel)",

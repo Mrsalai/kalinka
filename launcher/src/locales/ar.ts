@@ -605,6 +605,8 @@ export default {
   "Linear": "خطي",
   "Quadratic": "تربيعي",
   "DualSense Haptics (USB)": "التأثيرات اللمسية في DualSense ‏(USB)",
+  "Controller Speaker": "مكبّر صوت وحدة التحكم",
+  "Phone sounds (ringtones, dialing, message alerts) and the police radio play on the controller instead of your default sound output (USB).": "تُسمَع أصوات الهاتف (نغمات الرنين وطلب الأرقام وتنبيهات الرسائل) ولاسلكي الشرطة من وحدة التحكم بدلًا من مخرج الصوت الافتراضي (عبر USB).",
   "Duplicate name": "اسم مكرّر",
   "Dynamic (game)": "ديناميكي (حسب اللعبة)",
   "Rain Fix (Experimental)": "إصلاح المطر (تجريبي)",

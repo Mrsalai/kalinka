@@ -36,6 +36,7 @@ mod haptics;
 pub(crate) mod menumouse;
 pub mod mnk;
 pub mod playstation;
+mod dualsense;
 mod ps5_trigger;
 pub(crate) mod sticks;
 mod taps;
@@ -150,6 +151,16 @@ pub enum LastInput {
 /// [`LastInput`] encoded as a u8; 0 until any input is seen.
 static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// Left-stick magnitude (0..1) of the merged pad state the title reads
+/// (host pad, HID PlayStation pad and keyboard-to-pad keys): the footstep
+/// pulse generator uses it to know when the player is walking or running.
+static WALK_INPUT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The latest merged left-stick magnitude, 0..1.
+pub(crate) fn walk_magnitude() -> f32 {
+    f32::from_bits(WALK_INPUT.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 impl LastInput {
     const fn code(self) -> u8 {
         match self {
@@ -191,14 +202,44 @@ pub fn xinput_connected() -> bool {
     }
 }
 
-/// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
-/// dynamic light bar and USB PadHaptics hooks (ported from larpcity/larp
-/// #1525/#1380/#1672). Call once the title is mapped, before it runs.
-pub fn install_dualsense_triggers() {
+/// How heavy the rain falls on the player now (0 dry, or indoors, or in a
+/// mission; 1 a downpour), from the title's weather: the DualSense's
+/// actuators play it as taps (`dualsense` rain haptics).
+pub fn set_rain_haptics(level: f32) {
+    #[cfg(windows)]
+    dualsense::set_rain_haptics(level);
+    #[cfg(not(windows))]
+    let _ = level;
+}
+
+/// Whether DualSenses get the PS5 build's behaviour through SDL (`dualsense`,
+/// ported from DualSense PS5 Parity): with PlayStation input on Auto or SDL
+/// (`dualsense::reports`), whenever there is an `SDL3.dll` to carry it.
+/// Decided once, before the title runs.
+pub(crate) fn dualsense_through_sdl() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| dualsense::reports() && sdl::dll_present());
+    *ON
+}
+
+/// Installs the DualSense hooks in the title image at `base` (the build whose
+/// hash is `blake3_hex`). Call once the title is mapped, before it runs.
+///
+/// With [`dualsense_through_sdl`], those of `dualsense`: the PS5 build's
+/// trigger effects, light bar, R2 notch, Adaptive Speed Limiter, motor levels,
+/// haptics and engine haptics settings, for DualSenses on SDL. They sit where
+/// the HID reader's own sit (the pad apply slot, the notch call, the haptics
+/// output step), so only one set is placed. Otherwise the HID reader's:
+/// adaptive triggers, R2 notch, PS5 rumble curve, dynamic light bar and USB
+/// PadHaptics (ported from larpcity/larp #1525/#1380/#1672).
+pub fn install_dualsense_triggers(blake3_hex: &str, base: usize) {
     #[cfg(windows)]
     {
-        playstation::install_hook();
-        haptics::install();
+        if dualsense_through_sdl() {
+            dualsense::install(blake3_hex, base);
+        } else {
+            playstation::install_hook();
+            haptics::install();
+        }
     }
 }
 
@@ -220,6 +261,7 @@ pub fn stop_playstation_rumble() -> bool {
 pub fn shutdown() {
     #[cfg(windows)]
     {
+        dualsense::release();
         haptics::stop();
         playstation::stop_rumble();
     }
@@ -1579,11 +1621,12 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency, plus the trigger motors when the
-            // DualSense hooks are on (their levels drive the trigger rumble
-            // fallback; larpcity/larp#1525).
+            // Low and high frequency, plus the trigger motors when the HID
+            // reader's DualSense hooks are on (their levels drive the trigger
+            // rumble fallback; larpcity/larp#1525). Not with `dualsense`: the
+            // PS5 build gives a DualSense's triggers no motor levels.
             rumble_motors: if index == PAD {
-                if playstation::hooks_enabled() { 0xF } else { 0x3 }
+                if playstation::hooks_enabled() && !dualsense_through_sdl() { 0xF } else { 0x3 }
             } else {
                 0
             },
@@ -1980,7 +2023,13 @@ impl State {
             note_input(LastInput::KeyboardMouse);
         }
         let typed = self.taps.poll(typed, retain_taps, now);
-        self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
+        let merged_pad = with_keys(pad, &typed);
+        let mag = (merged_pad.left_x * merged_pad.left_x
+            + merged_pad.left_y * merged_pad.left_y)
+            .sqrt()
+            .clamp(0.0, 1.0);
+        WALK_INPUT.store(mag.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        self.update(devices, PAD, Some(Value::Pad(merged_pad)), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -2527,6 +2576,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if playstation::enabled() {
         playstation::set_levels(feedback, left_trigger, right_trigger);
     }
+    dualsense::note_rumble_levels(low, high);
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls

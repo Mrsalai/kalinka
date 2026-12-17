@@ -160,6 +160,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'dsSpeaker',
+    label: 'Controller Speaker',
+    description: 'Phone sounds (ringtones, dialing, message alerts) and the police radio play on the controller instead of your default sound output (USB).',
+    control: 'toggle',
+  },
+  {
     key: 'ultrawide',
     label: 'Ultrawide',
     description: '',
@@ -491,7 +497,7 @@ export const graphicsTabFields: string[] = [
 export const hdrSliderFields: string[] = ['hdr_peak_brightness', 'hdr_black_level', 'hdr_brightness', 'hdr_paper_white']
 
 /** Controller settings. */
-export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
+export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics', 'dsSpeaker']
 
 /** Response of each controller stick (applied live). */
 export const stickFields: string[] = [

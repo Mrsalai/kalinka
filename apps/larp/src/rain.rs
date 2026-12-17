@@ -559,6 +559,16 @@ static STATE: Mutex<State> = Mutex::new(State {
 });
 static ORIG_UPDATE_DYNAMIC: AtomicUsize = AtomicUsize::new(0);
 
+/// Haptics rain reading: its own root cache so it does not disturb the fix's.
+struct RainHapticsState {
+    last_roots: (usize, usize),
+    mapped_cache: MappedCache,
+}
+static RAIN_HAPTICS: Mutex<RainHapticsState> = Mutex::new(RainHapticsState {
+    last_roots: (0, 0),
+    mapped_cache: MappedCache::new(),
+});
+
 fn supported(hash: &str) -> Option<Weather> {
     if hash != IMAGE {
         return None;
@@ -595,6 +605,53 @@ fn valid_image(base: usize, size: usize, w: &Weather) -> bool {
 }
 
 impl Site {
+    /// How heavy the schedule's rain falls now (0 to 1): 0 while a mission or
+    /// script sets the weather or the table is not ready. Runs on the title's
+    /// weather thread, after its update.
+    unsafe fn rain_haptics_level(&self) -> f32 {
+        let g = &self.globals;
+        let base = self.base;
+        let mut state = RAIN_HAPTICS.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: valid_image checked each fixed global at installation; this
+        // runs on the title's weather thread after its update.
+        unsafe {
+            let mission = byte(base + g.on_mission_flag) != 0 || {
+                let mgr = pointer(base + g.atmos_preset_mgr_ptr);
+                mgr != 0
+                    && (!mgr.is_multiple_of(4)
+                        || !state.mapped_cache.check(mgr, 8, false)
+                        || word(mgr + 4) != 0)
+            };
+            if mission {
+                return 0.0;
+            }
+            let raw_table = pointer(base + WEATHER_TYPES_PTR);
+            let raw_mgr = pointer(base + g.atmos_preset_mgr_ptr);
+            if (raw_table, raw_mgr) != state.last_roots {
+                state.mapped_cache.clear();
+                state.last_roots = (raw_table, raw_mgr);
+            }
+            let Some(types) =
+                Types::checked_with(raw_table, word(base + WEATHER_TYPE_COUNT), &mut state.mapped_cache)
+            else {
+                return 0.0;
+            };
+            let blend = self.active_blend();
+            let rain_of = |idx: i32, cache: &mut MappedCache| -> f32 {
+                usize::try_from(idx)
+                    .ok()
+                    .and_then(|i| types.preset(i))
+                    .and_then(|p| preset_rain_with(p, cache))
+                    .unwrap_or(0.0)
+                    .max(0.0)
+            };
+            let prev = rain_of(blend.prev, &mut state.mapped_cache);
+            let next = rain_of(blend.next, &mut state.mapped_cache);
+            let wet = blend_rain(prev, blend.next, next, sanitize_interp(blend.interp));
+            if wet.is_finite() { wet.clamp(0.0, 1.0) } else { 0.0 }
+        }
+    }
+
     /// True only when a story mission or cutscene atmosphere manager owns weather.
     /// Free-roam weather locks (`force_type_idx`, `override_type_idx`, `over_type_idx`,
     /// `freeze_weather`) are intentionally allowed so player/trainer weather selection
@@ -655,6 +712,8 @@ impl Site {
 /// `STATE` serializes only Rust-side bookkeeping, not foreign game writers.
 pub(crate) unsafe fn tick() {
     let Some(site) = SITE.get() else { return };
+    let rain_level = unsafe { site.rain_haptics_level() };
+    larp_hle::modules::gameinput::set_rain_haptics(rain_level);
     let enabled = larp_hle::settings::rain_fix().unwrap_or(site.default_on);
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: SITE was validated at install and the caller keeps the records live.
