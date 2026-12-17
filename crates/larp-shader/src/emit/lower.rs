@@ -1477,6 +1477,9 @@ struct Lower<'a> {
     made_phis: Vec<(V, usize, usize)>,
     /// An instruction is being evaluated for every lane, whatever EXEC ([`Self::make`]).
     unguarded: bool,
+    /// `LARP_DEAD_OLD`: the guarded writes whose kept lanes nothing reads
+    /// ([`super::dead_old`]), found at the first guard.
+    dead_old: Option<HashSet<(usize, usize)>>,
     /// Index of the instruction being lowered in its IR block.
     cur_inst: usize,
     /// With `exchange` and [`with_made`]: the values made of scalars alone and the first-lane
@@ -4217,6 +4220,7 @@ impl<'a> Lower<'a> {
             made: HashMap::new(),
             made_phis: Vec::new(),
             unguarded: false,
+            dead_old: None,
             cur_inst: 0,
             scalars,
             free: HashMap::new(),
@@ -7450,9 +7454,48 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(at, pred::NE, t, z)
     }
 
+    /// `LARP_DEAD_OLD`: find, once, the guarded writes whose kept lanes nothing reads.
+    fn ensure_dead_old(&mut self) {
+        if self.dead_old.is_some() {
+            return;
+        }
+        let p = self.x.p;
+        let secs: Vec<HashMap<usize, super::wave::Section>> =
+            (0..p.blocks.len()).map(|b| super::wave::sections(p, b)).collect();
+        let in_sec = |b: usize, i: usize| secs[b].iter().any(|(&s, sec)| i >= s && i <= sec.end);
+        let evals = &self.made_of.evals;
+        let needed = &self.scalars.needed;
+        let candidate = |b: usize, i: usize| {
+            let inst = &p.blocks[b].insts[i];
+            let Fields::Valu(v) = &inst.fields else { return false };
+            let name = inst.name();
+            const CROSS: [&str; 12] = [
+                "lane", "mbcnt", "cmp", "dpp", "swizzle", "permute", "interp", "_co_", "_ci_", "bcnt", "ff1",
+                "mov_fed",
+            ];
+            v.dpp.is_none()
+                && !evals.contains(&(b, i))
+                && !in_sec(b, i)
+                && !CROSS.iter().any(|c| name.contains(c))
+                && !inst.writes.is_empty()
+                && inst.writes.iter().all(|&(r, w)| matches!(r, Reg::V(_)) && !needed.contains(&w))
+        };
+        let special = |b: usize, i: usize| evals.contains(&(b, i)) || in_sec(b, i);
+        let found = super::dead_old::find(p, self.x.st, &candidate, &special);
+        self.dead_old = Some(found);
+    }
+
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
         if self.unguarded {
             return Ok(None);
+        }
+        // `LARP_DEAD_OLD`: a guarded write whose kept (old) lanes nothing reads takes the new
+        // value in every lane, so the old value need not stay live.
+        if dead_old_on() && self.x.st.guards[b][i].is_some() {
+            self.ensure_dead_old();
+            if self.dead_old.as_ref().is_some_and(|d| d.contains(&(b, i))) {
+                return Ok(None);
+            }
         }
         let g = match self.x.st.guards[b][i] {
             None => None,
@@ -20472,4 +20515,9 @@ mod s_buffer_load_tests {
             "wrapping address must not emit a single mask=15 load: {loads:?}"
         );
     }
+}
+
+/// `LARP_DEAD_OLD` for the program being lowered (`by_hash::dead_old_of`).
+fn dead_old_on() -> bool {
+    super::by_hash::dead_old_of(super::by_hash::current_hash())
 }

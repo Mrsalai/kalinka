@@ -111,6 +111,7 @@ pub use by_hash::{classifier_uint, code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
+mod dead_old;
 mod f16native;
 #[cfg(feature = "host")]
 pub mod host;

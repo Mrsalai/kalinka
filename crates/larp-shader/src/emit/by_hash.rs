@@ -1000,7 +1000,47 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(prof.tag());
         any = true;
     }
+    // (tag 13) `LARP_DEAD_OLD`: guarded writes whose kept lanes nothing reads are dropped
+    if dead_old_of(h) {
+        f.u64(13);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+/// Programs whose dead old values (`super::dead_old`) are dropped by default on RDNA 2: each
+/// compared byte for byte in the game against the guarded translation (shadow test, 202 of 202
+/// dispatches the same). The irradiance-cache shade pass: 256 -> 162 VGPRs on an RX 6800 with
+/// the rest of `rdna2_tuning`.
+const DEAD_OLD_RDNA2: [u64; 1] = [0xa53a_7977_fe76_2268];
+
+/// `LARP_DEAD_OLD`: `1` for every program, `0` for none, or a comma list of program hashes
+/// (hex); unset: [`DEAD_OLD_RDNA2`] where `rdna2_tuning` is on.
+pub(crate) fn dead_old_of(h: u64) -> bool {
+    static SET: std::sync::OnceLock<Option<Option<std::collections::HashSet<u64>>>> = std::sync::OnceLock::new();
+    let set = SET.get_or_init(|| {
+        let v = std::env::var("LARP_DEAD_OLD").ok()?;
+        let v = v.trim();
+        if v == "1" {
+            return Some(None);
+        }
+        if v == "0" {
+            return Some(Some(std::collections::HashSet::new()));
+        }
+        let hs: std::collections::HashSet<u64> = v
+            .split(',')
+            .filter_map(|x| {
+                let x = x.trim();
+                u64::from_str_radix(x.strip_prefix("0x").unwrap_or(x), 16).ok()
+            })
+            .collect();
+        (!hs.is_empty()).then_some(Some(hs))
+    });
+    match set {
+        None => super::translator_facts().rdna2_tuning && DEAD_OLD_RDNA2.contains(&h),
+        Some(None) => h != 0,
+        Some(Some(hs)) => hs.contains(&h),
+    }
 }
 
 fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
