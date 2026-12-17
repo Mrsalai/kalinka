@@ -213,6 +213,11 @@ fn replacement_inputs() {
             ]
         });
     let build = include_str!("../../../apps/larp/build.rs");
+    // Fork divergence: the wide-tile port edits 16 replacement sources under
+    // shaders/replace to decode the widened tile word (x on bits 0-8, y on
+    // 9-16). Re-pinned so this guard keeps catching future drift instead of
+    // pinning the v0.7.2 bytes forever; the edit is tracked in the wide-tiles
+    // commit on fix/wide-tiles-native-5120x2160.
     pin(
         "replacement sources and compiler options",
         sources.chain([
@@ -220,7 +225,7 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "2bdc31ad610f1b1252d46d5e030d7621a26129037e6a9c9a7736866b106a529d",
+        "bdfe166a7a684802e4595cba80b09fe1ceff547dd428d6724b55a100665b3d36",
     );
 }
 
