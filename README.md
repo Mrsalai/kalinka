@@ -167,6 +167,12 @@ In **Settings → Graphics → Post-Processing & Screen Effects** (also in `sett
 
 All five shader/hook toggles default to **On** (leaving the title's look and full shader cache untouched until toggled off).
 
+### Reversed headphone or speaker channels
+
+If a sound on the right consistently plays on the left, try setting `LARP_AUDIO_SWAP_LR=1` before starting VODKA. Compare the same stationary sound while turning the camera. Set it to `0` or leave it unset and restart to restore the original routing.
+
+This swaps the game's left and right pairs on stereo and 7.1.4 output, including music and UI cues. It leaves center, bass, front/back placement and other layouts alone. Windows spatial sound is optional.
+
 ## Performance
 
 Measured on an **RTX 3070 8 GB** + **Ryzen 5 7600 (6C/12T)**, Xbox Series S preset, **1920×1080**, **DLSS Quality (Preset K)**, **Hardware Ray Tracing ON**, **Native / Frame Generation OFF**, 8 subrender workers, warm caches:
