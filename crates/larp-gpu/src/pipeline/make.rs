@@ -1467,12 +1467,8 @@ fn bump(p: &Arc<Pending>) {
 /// it did.
 fn claim(p: &Pending) -> bool {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    let state = p.queue_state.load(Ordering::Relaxed);
-    if state != QUEUED && state != REQUESTED {
-        return false;
-    }
-    p.queue_state.store(MAKING, Ordering::Relaxed);
-    true
+    let mut queue = _queue;
+    queue.claim(p)
 }
 
 // Several title threads can compile concurrently. Track their starts
@@ -2678,6 +2674,19 @@ impl Queue {
             tighter: super::MemoryLimit::Ram,
             preload_deadline: None,
         }
+    }
+
+    fn claim(&mut self, p: &Pending) -> bool {
+        let state = p.queue_state.load(Ordering::Relaxed);
+        if state != QUEUED && state != REQUESTED {
+            return false;
+        }
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        // Only the tail can be removed without scanning the worker queue.
+        if self.requested.back().is_some_and(|last| std::ptr::eq(last.as_ref(), p)) {
+            self.requested.pop_back();
+        }
+        true
     }
 
     /// Worker `worker` made what it popped last.
@@ -3915,6 +3924,26 @@ mod tests {
         assert_eq!(worker_limits(32, Some(128), None, None), (24, 24));
         assert_eq!(worker_limits(32, Some(16), None, Some(8)), (4, 4));
         assert_eq!(worker_limits(32, Some(128), Some(12), Some(8)), (12, 12));
+    }
+
+    #[test]
+    fn claiming_the_requested_tail_preserves_other_workers_jobs() {
+        let mut queue = Queue::new();
+        let first = Arc::new(Pending::new(Vec::new(), None));
+        let next = Arc::new(Pending::new(Vec::new(), None));
+        let other = Arc::new(Pending::new(Vec::new(), None));
+        queue.push(&first, REQUESTED);
+        queue.push(&other, REQUESTED);
+        queue.push(&next, REQUESTED);
+        assert!(queue.claim(&first));
+        assert!(!queue.claim(&first));
+        assert_eq!(queue.requested.len(), 3);
+        assert!(queue.claim(&next));
+        assert_eq!(next.queue_state.load(Ordering::Relaxed), MAKING);
+        assert_eq!(queue.requested.len(), 2);
+        // The earlier claimed job is skipped when the worker reaches it.
+        assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &other));
+        assert!(queue.pop_requested(0).is_none());
     }
 
     const GIB: u64 = 1 << 30;
