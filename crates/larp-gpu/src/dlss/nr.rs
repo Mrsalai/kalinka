@@ -479,6 +479,9 @@ pub(crate) fn overlay() -> Option<(String, bool)> {
     if GIVEN_UP.get().is_some() {
         return Some(("off, see F10".into(), false));
     }
+    if let Some(why) = paused_row(PAUSE.load(Relaxed)) {
+        return Some((why.into(), false));
+    }
     if !crate::dlss::on() {
         return Some(("needs an upscaler".into(), false));
     }
@@ -499,6 +502,15 @@ pub(crate) fn overlay() -> Option<(String, bool)> {
     } else {
         (format!("on at {:.0}%", applied.min(1.0) * 100.0), true)
     })
+}
+
+/// The F9 NR row while NR is paused, as F10's `status()` reports it.
+fn paused_row(reason: u32) -> Option<&'static str> {
+    match reason {
+        MEMORY => Some("paused, low VRAM"),
+        DIRECT => Some("paused, see F10"),
+        _ => None,
+    }
 }
 
 fn scale_name(scale: f32) -> String {
@@ -2180,6 +2192,17 @@ mod tests {
         )
         .unwrap_or_else(|e| panic!("neural rendering's shader failed to compile: {e}"));
         assert!(code.len() > 64, "bytecode unexpectedly tiny");
+    }
+
+    #[test]
+    fn the_f9_row_names_each_pause() {
+        assert_eq!(paused_row(0), None);
+        for reason in [MEMORY, DIRECT] {
+            let row = paused_row(reason).expect("a pause has a row");
+            // The 30-column panel leaves room for "NR" and a gap.
+            assert!(row.starts_with("paused") && row.len() <= 26, "{row}");
+        }
+        assert_ne!(paused_row(MEMORY), paused_row(DIRECT));
     }
 
     #[test]
