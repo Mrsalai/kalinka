@@ -35,6 +35,10 @@ Tested on a GTX 1660 SUPER 6 GB; best settings and measured frame rates are in t
 
 ### Fixes
 - Test and struct fields brought up to date (`ambient`, `no_rt`, `rays`, settings `host`).
+- Merged upstream v0.7.7. The ambient stand-in now asks `crate::vendor` whether the card is NVIDIA, and the
+  inline-ray-query host setters are listed as vendor-policy exceptions.
+- Known: the `v072_cache_compat` pins fail, because this branch changes translation inputs on purpose.
+
 ## 0.7.7 - Shareable profiles, Photo Mode PNGs and GPU-specific shader caching
 
 **Upgrade from v0.7.6.** Keep the cache and allow one shader translation pass, pipeline preparation and a startup manifest refresh. VSH5 translations use new keys. Compatible driver PSO blobs remain reusable. With matching verified GPU profiles, future releases can keep unchanged shader outputs warm. Water replacements, pixel discard cleanup and Radeon translation changes can require new pipelines.

@@ -212,7 +212,33 @@ In addition to Sprints 1–8 (which cut D3D12 command-list submissions from **15
 
 ### GTX 1660 SUPER 6 GB (DXR tier 1.0, no DLSS), 2560×1440 59 Hz monitor (2026-12-15)
 
-Best settings found, launched through `run-vodka.ps1`:
+This card is outside upstream's supported hardware (RTX / RX 6000+, 8 GB). It has no inline ray queries (DXR tier 1.1), so this fork runs the title's ray-traced programs with their walks, which miss, plus an ambient stand-in (`LARP_AMBIENT`) and no-ray-query sun-shadow replacements. The figures below are from one test machine.
+
+| System | |
+|---|---|
+| GPU | NVIDIA GeForce GTX 1660 SUPER, 6 GB (5,966 MiB reported), driver 32.0.16.2124 |
+| CPU / RAM | AMD Ryzen 7 5800X, 64 GB |
+| OS | Windows 11 Pro (build 26300) |
+| Console profile | Series S |
+| Launcher | stream budget 2550 MB, card budget auto, hardware RT, 8 subrender workers, lazy pipelines off, async compute off, vsync on, tearing off |
+
+In-game F10 settings used:
+
+| Picture | Value | | Quality (untested tab) | Value |
+|---|---|---|---|---|
+| Texture detail | 2 levels down | | Directional shadow quality | ultra |
+| Display mode | windowed | | RT directional shadows | ultra |
+| Frame rate | 30 | | RT local shadows | low |
+| Draw scale | 70% | | Soft shadows | high |
+| Crowd / traffic density | 75% / 75% | | Local shadow quality | high |
+| Upscaler | default (FSR), quality, sharpening 0 | | GI / lighting / reflections | low / low / low |
+| Frame generation | FSR 2× | | Volumetrics / water / particles | low / low / low |
+| Ray reconstruction | on | | BVH / tree / imposter quality | low / low / low |
+| HDR | off | | Grass LOD / object detail distance | 0.5 / 0.75 |
+| Motion blur, depth of field, vignettes, dark edges, heat haze | off | | Water SSR, RT LOD-light and dynamic shadows, long shadows, VRS | off |
+| Gamma | 15 | | SSRO samples | 1 |
+
+Best settings found (environment overrides on top of the launcher):
 
 | Setting | Value |
 |---|---|
@@ -237,6 +263,46 @@ Glow and the phone screen:
 - The phone screen is too dim in daylight because its glow is not raised with the daylight exposure. `LARP_PHONE_GLOW=<n>` (1–16) raises the phone screen alone by 2^n. At ×16 it was still dark, at ×256 readable but dim, at ×1024 better; ×4096 (`12`) is "much better" in daylight. The colour cap is lowered with the boost so the brightest parts saturate instead of wrapping to black. Not yet checked at night, where it may be too bright.
 
 Still open on this card: hair shimmers in direct sun (ray-traced sun shadows), and the GPU occasionally stops responding (device removed; seen 4 times on 2026-12-15).
+
+#### Run log (2026-12-11 to 2026-12-16)
+
+Every run of 4 minutes or more in the world. Each sample is the title's frame rate that `larp_gpu::host` logs every few seconds, counted only with 500 or more draws a frame (gameplay, not menus or loading). FSR frame generation (2×) adds one generated frame to each, so the presented rate is about double. Scenes, F10 settings and environment overrides changed between runs while settings were tuned, and they were not logged, so runs are not like-for-like. The drop to 13–15 fps after 2026-12-15 19:30 has not been explained yet. "Card memory" is the peak the card-memory summary reported (budget about 5,160 MB).
+
+<details><summary>27 runs</summary>
+
+| Start | Build | Output / draw | Minutes | Samples | Median fps | Mean | 5th pct | 95th pct | Card memory (MB) |
+|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-11 20:41 UTC | dev | 1920×1080 / 960×544 | 4 | 49 | 20.5 | 20.7 | 14.6 | 27.8 | – |
+| 2026-12-12 07:39 UTC | dev | 1920×1080 / 1280×720 | 5 | 60 | 19.0 | 18.9 | 16.6 | 20.7 | – |
+| 2026-12-12 07:47 UTC | dev | 1920×1080 / 1280×720 | 16 | 186 | 24.4 | 24.0 | 19.3 | 24.7 | – |
+| 2026-12-12 08:54 UTC | dev | 1920×1080 / 1120×624 | 5 | 58 | 16.8 | 16.6 | 14.6 | 18.1 | – |
+| 2026-12-12 09:15 UTC | dev | 1920×1080 / 1280×720 | 6 | 71 | 15.8 | 16.1 | 13.4 | 19.1 | – |
+| 2026-12-12 10:15 UTC | dev | 1920×1080 / 1280×720 | 4 | 44 | 12.4 | 13.1 | 10.3 | 17.8 | – |
+| 2026-12-12 13:07 UTC | dev | 1920×1080 / 1280×720 | 6 | 72 | 16.9 | 16.9 | 12.8 | 20.9 | – |
+| 2026-12-12 13:33 UTC | dev | 1920×1080 / 1280×720 | 20 | 237 | 17.8 | 17.1 | 14.1 | 20.0 | – |
+| 2026-12-15 08:35 UTC | dev | 1920×1080 / 1280×720 | 5 | 62 | 23.2 | 23.0 | 22.2 | 24.0 | 5140 |
+| 2026-12-15 09:09 UTC | dev | 1920×1080 / 1280×720 | 21 | 241 | 24.0 | 23.1 | 19.7 | 26.2 | 5238 |
+| 2026-12-15 09:36 UTC | dev | 1920×1080 / 1280×720 | 6 | 71 | 21.5 | 21.4 | 16.5 | 25.3 | 5060 |
+| 2026-12-15 09:51 UTC | dev | 1920×1080 / 1280×720 | 8 | 90 | 24.7 | 23.8 | 19.9 | 28.5 | 5138 |
+| 2026-12-15 10:10 UTC | dev | 1920×1080 / 1280×720 | 5 | 59 | 21.0 | 20.6 | 16.6 | 22.9 | 5113 |
+| 2026-12-15 11:21 UTC | dev | 1920×1080 / 1280×720 | 4 | 47 | 21.0 | 21.1 | 17.0 | 28.1 | 5339 |
+| 2026-12-15 15:39 UTC | dev | 2560×1440 / 1280×720 | 8 | 92 | 20.0 | 19.8 | 18.7 | 20.0 | 5544 |
+| 2026-12-15 15:58 UTC | dev | 1920×1080 / 1280×720 | 5 | 54 | 22.8 | 22.0 | 18.6 | 25.1 | 5394 |
+| 2026-12-15 16:16 UTC | dev | 1920×1080 / 1280×720 | 68 | 794 | 22.9 | 22.7 | 20.4 | 24.6 | 5595 |
+| 2026-12-15 17:28 UTC | dev | 1920×1080 / 1280×720 | 6 | 76 | 22.0 | 21.9 | 21.4 | 22.7 | 5091 |
+| 2026-12-15 18:20 UTC | dev | 1920×1080 / 1280×720 | 4 | 53 | 22.6 | 22.8 | 18.1 | 30.0 | 5452 |
+| 2026-12-15 18:27 UTC | dev | 2560×1440 / 1280×720 | 4 | 43 | 18.8 | 18.9 | 14.8 | 25.4 | 5428 |
+| 2026-12-15 18:32 UTC | dev | 2560×1440 / 1488×832 | 10 | 111 | 15.2 | 15.3 | 10.7 | 22.0 | 6887 |
+| 2026-12-15 18:44 UTC | dev | 2560×1440 / 1488×832 | 9 | 106 | 15.4 | 16.3 | 12.3 | 21.9 | 5791 |
+| 2026-12-15 19:46 UTC | dev | 1920×1080 / 1280×720 | 7 | 85 | 13.1 | 13.1 | 12.7 | 13.7 | 5171 |
+| 2026-12-15 20:30 UTC | dev | 1920×1080 / 1280×720 | 4 | 50 | 14.6 | 14.6 | 14.2 | 14.8 | 5030 |
+| 2026-12-15 21:23 UTC | dev | 1920×1080 / 1280×720 | 11 | 57 | 15.3 | 15.7 | 10.6 | 21.6 | 5333 |
+| 2026-12-15 21:58 UTC | dev | 1920×1080 / 1280×720 | 14 | 152 | 13.0 | 13.8 | 10.3 | 18.9 | 5607 |
+| 2026-12-16 07:14 UTC | 0.7.6 | 1920×1080 / 1280×720 | 10 | 54 | 14.7 | 14.7 | 11.9 | 19.4 | 5332 |
+
+</details>
+
+Longest run: 68 minutes at 1080p output and 720p draw, median 22.9 fps, 5th percentile 20.4, no crash.
 
 ### Offline shader prewarming
 
