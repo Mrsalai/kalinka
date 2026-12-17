@@ -6,6 +6,8 @@ mod desktop;
 pub(crate) use desktop::check_desktop;
 pub(crate) use desktop::{open, startup_error};
 pub(crate) mod checks;
+mod awake;
+pub(crate) use awake::keep_awake;
 mod hardware;
 mod launch;
 pub(crate) use launch::RunningChild;

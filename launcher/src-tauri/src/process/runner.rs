@@ -292,6 +292,19 @@ impl Runner {
             }
             Kind::Profile => {}
         };
+        // Held until this operation ends. Without it the game still runs.
+        #[cfg(target_os = "linux")]
+        let _awake = (kind == Kind::Play)
+            .then(crate::platform::keep_awake)
+            .and_then(|request| {
+                request
+                    .inspect_err(|error| {
+                        output.note(format!(
+                            "Warning: the screen may lock while playing: {error:#}"
+                        ))
+                    })
+                    .ok()
+            });
         let report = self.execute(
             first,
             output,
