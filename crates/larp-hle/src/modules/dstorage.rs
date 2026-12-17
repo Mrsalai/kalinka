@@ -664,7 +664,7 @@ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
     if ecores >= 4 {
         base.min(ecores)
     } else if parallelism <= 12 {
-        base.min(2)
+        base.min(3)
     } else {
         base
     }
@@ -766,7 +766,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         {
             let mut lanes = scheduler.lock();
             lanes.primary_workers = started;
-            lanes.burst_threshold = (burst_started > 0).then_some((started * 2).max(4));
+            lanes.burst_threshold = (burst_started > 0).then_some(started.max(2));
         }
         tracing::info!(
             workers = started,
