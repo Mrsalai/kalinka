@@ -15,7 +15,17 @@ The launcher is built into <TargetDir>\launcher.
 Packages existing builds. Both must carry a build ID of the current commit, from the same run
 of this script.
 .PARAMETER SkipInstaller
-Builds only the portable package and removes any previous installer from dist.
+Builds only portable packages and removes any previous installer from dist.
+.PARAMETER WithLinux
+Also package vodka-linux-x86_64.tar.gz for Wine or Proton using Python 3.10+ on PATH.
+Omitting this switch removes any previous Linux archive from dist.
+.PARAMETER LinuxLauncher
+Path to the native x86-64 Tauri launcher from a trusted Linux build of this commit.
+.PARAMETER LinuxLauncherSha256
+SHA-256 supplied by that build, verified before and after packing.
+.PARAMETER BuildId
+Shared <commit12>-<yyyyMMddHHmmss> identity. Required for a fresh -WithLinux build.
+With -SkipBuild the staged Windows executables provide the identity.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes, including untracked files (test builds only).
 .EXAMPLE
@@ -26,6 +36,10 @@ param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
+    [switch]$WithLinux,
+    [string]$LinuxLauncher,
+    [string]$LinuxLauncherSha256,
+    [string]$BuildId,
     [switch]$AllowDirty,
     [switch]$Help
 )
@@ -161,22 +175,55 @@ if (-not $AllowDirty) {
 }
 
 # One version everywhere: the launcher reads its own to offer updates.
+# Supports stable X.Y.Z and SemVer prereleases X.Y.Z-beta.N / X.Y.Z-rc.N (where
+# CHANGELOG.md may already carry the base X.Y.Z section header).
 $version = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.toml')
+$baseVersion = ($version -split '-', 2)[0]
+$changelogVersion = ([regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $repo 'CHANGELOG.md')), '(?m)^## (\d\S*)')).Groups[1].Value
 $versions = [ordered]@{
     'launcher/src-tauri/Cargo.toml' = $version
     'launcher/src-tauri/Cargo.lock' = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.lock')
     'launcher/src-tauri/tauri.conf.json' = (Get-Content -Raw -LiteralPath (Join-Path $launcherDir 'src-tauri\tauri.conf.json') | ConvertFrom-Json).version
     'launcher/package.json' = (Get-Content -Raw -LiteralPath (Join-Path $launcherDir 'package.json') | ConvertFrom-Json).version
-    'CHANGELOG.md' = ([regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $repo 'CHANGELOG.md')), '(?m)^## (\d\S*)')).Groups[1].Value
 }
 $mismatches = @($versions.Values | Where-Object { $_ -isnot [string] -or $_ -cne $version })
-if ($version -notmatch '^\d+\.\d+\.\d+$' -or $mismatches.Count) {
+$changelogOk = ($changelogVersion -ceq $version) -or ($version -cmatch '-(?:beta|rc)\.\d+$' -and $changelogVersion -ceq $baseVersion)
+if ($version -cnotmatch '^\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?$' -or $mismatches.Count -or -not $changelogOk) {
+    $versions['CHANGELOG.md'] = $changelogVersion
     throw "Versions disagree: $(($versions.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')."
 }
 
 # Resolve the installer tool before the long build: a missing NSIS should fail now,
 # not after the fat-LTO link and shader pass (the pnpm check below does the same).
 $makensis = if (-not $SkipInstaller) { Find-Makensis } else { $null }
+if ($BuildId -and $BuildId -cnotmatch ('^' + $commit.Substring(0, 12) + '-[0-9]{14}$')) {
+    throw 'BuildId must match the current commit and a 14-digit UTC timestamp.'
+}
+if ($WithLinux) {
+    if (-not $LinuxLauncher -or $LinuxLauncherSha256 -notmatch '^[a-f0-9]{64}$') {
+        throw 'Pass -LinuxLauncher and -LinuxLauncherSha256 from the trusted native build.'
+    }
+    if (-not $SkipBuild -and -not $BuildId) { throw 'Pass the matching Linux -BuildId.' }
+    $LinuxLauncher = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LinuxLauncher)
+    if (-not (Test-Path -LiteralPath $LinuxLauncher -PathType Leaf)) {
+        throw "Missing Linux Tauri launcher '$LinuxLauncher'. Build it with bash linux/build-native.sh."
+    }
+    $nativeFile = Get-Item -LiteralPath $LinuxLauncher -Force
+    if ($nativeFile.PSIsContainer -or ($nativeFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Linux launcher must be a regular file.'
+    }
+    if ((Get-FileHash -LiteralPath $LinuxLauncher -Algorithm SHA256).Hash -ne $LinuxLauncherSha256) {
+        throw 'Linux launcher SHA-256 mismatch.'
+    }
+    $python = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $python) { throw 'Packaging with -WithLinux requires Python 3.10+ on PATH.' }
+    & $python.Source -B -c 'import sys; sys.exit(sys.version_info < (3, 10))'
+    if ($LASTEXITCODE -ne 0) { throw 'Packaging with -WithLinux requires Python 3.10+ on PATH.' }
+    $linuxPackager = Join-Path $repo 'linux\package.py'
+    if (-not (Test-Path -LiteralPath $linuxPackager -PathType Leaf)) {
+        throw "Missing Linux packaging input '$linuxPackager'."
+    }
+}
 
 $exe = Join-Path $TargetDir "$targetTriple\release\vodka.exe"
 $launcherExe = Join-Path $launcherTargetDir 'release\larp-launcher.exe'
@@ -191,9 +238,12 @@ if ($SkipBuild) {
     if ($ids.Count -ne 1 -or -not $ids[0].StartsWith($commit.Substring(0, 12) + '-')) {
         throw "'$exe' was not built by this script from commit $($commit.Substring(0, 12)). Run without -SkipBuild."
     }
+    if ($BuildId -and $BuildId -cne $ids[0]) { throw 'BuildId differs from the staged Windows build.' }
     $buildId = $ids[0]
 } else {
-    $buildId = $commit.Substring(0, 12) + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
+    if (-not $BuildId) {
+        $buildId = $commit.Substring(0, 12) + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
+    }
     $dxc = Find-Dxc
     & $dxc -help | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
@@ -268,7 +318,7 @@ $latestInclude = Get-ChildItem -LiteralPath (Join-Path $repo 'shaders') -File -R
     Sort-Object LastWriteTimeUtc -Descending |
     Select-Object -First 1
 $sources = @(Get-ChildItem -LiteralPath $shaderSource -File |
-    Where-Object Extension -In '.hlsl', '.views', '.interface' |
+    Where-Object Extension -In '.hlsl', '.views', '.interface', '.cbvs', '.srvs', '.tsrvs', '.tuavs' |
     Where-Object {
         $stem = [IO.Path]::GetFileNameWithoutExtension($_.Name).ToLowerInvariant()
         $retiredShaders -notcontains $stem
@@ -314,6 +364,7 @@ foreach ($source in $sources) {
 $package = 'vodka-win64'
 $zipName = "$package.zip"
 $setupName = 'VODKA-Setup.exe'
+$linuxName = 'vodka-linux-x86_64.tar.gz'
 $dist = Join-Path $repo 'dist'
 $release = Join-Path $dist $package
 $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part')
@@ -325,7 +376,7 @@ $subfolders = @{
     'linux' = '^((setup|run|common)\.sh|README\.md)$'
     'scripts' = '^get-runtimes\.ps1$'
     'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|NVIDIA-NIS-LICENSE)\.txt$'
-    'shader-replace' = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)$'
+    'shader-replace' = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)$'
 }
 $copies = [ordered]@{
     'linux/run.sh' = 'linux\run.sh'
@@ -457,6 +508,17 @@ try {
         $sumLines.Add("$setupHash  $setupName")
     }
 
+    if ($WithLinux) {
+        $linuxArchive = Join-Path $stage $linuxName
+        Invoke-Build $repo @{} {
+            & $python.Source -B $linuxPackager $payload $linuxArchive --native $LinuxLauncher --sha256 $LinuxLauncherSha256 --commit $commit --version $version --build-id $buildId
+        }
+        if (-not (Test-Path -LiteralPath $linuxArchive -PathType Leaf) -or (Get-Item -LiteralPath $linuxArchive).Length -eq 0) {
+            throw "Linux archive '$linuxArchive' is missing or empty."
+        }
+        $linuxHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $linuxArchive).Hash.ToLowerInvariant()
+        $sumLines.Add("$linuxHash  $linuxName")
+    }
     $sums = Join-Path $stage 'SHA256SUMS.txt'
     Set-Content -LiteralPath $sums -Value $sumLines -Encoding ascii
 
@@ -465,6 +527,7 @@ try {
         # A locked old installer must stop a portable-only release before the new
         # folder or zip appears. File.Delete is a no-op when no installer exists.
         if ($SkipInstaller) { [IO.File]::Delete((Join-Path $dist $setupName)) }
+        if (-not $WithLinux) { [IO.File]::Delete((Join-Path $dist $linuxName)) }
         [IO.Directory]::Move($payload, $release)
     } catch {
         if (Test-Path -LiteralPath $backup) { [IO.Directory]::Move($backup, $release) }
@@ -473,6 +536,9 @@ try {
     Move-Item -LiteralPath $zip -Destination (Join-Path $dist $zipName) -Force
     if ($setup) {
         Move-Item -LiteralPath $setup -Destination (Join-Path $dist $setupName) -Force
+    }
+    if ($WithLinux) {
+        Move-Item -LiteralPath $linuxArchive -Destination (Join-Path $dist $linuxName) -Force
     }
     Move-Item -LiteralPath $sums -Destination (Join-Path $dist 'SHA256SUMS.txt') -Force
 } finally {
@@ -488,4 +554,5 @@ try {
 }
 
 $installerNote = if ($makensis) { ", $(Join-Path $dist $setupName)" } else { '' }
-Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files)."
+$linuxNote = if ($WithLinux) { ", $(Join-Path $dist $linuxName)" } else { '' }
+Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote$linuxNote and SHA256SUMS.txt: v$version, build $buildId ($($shaderFiles.Count) shader files)."
