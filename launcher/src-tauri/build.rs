@@ -1,4 +1,5 @@
 use std::{env, fs, path::PathBuf};
+use sha2::{Digest, Sha256};
 
 include!("../../crates/larp-gpu/src/retired_shaders.rs");
 
@@ -45,6 +46,33 @@ fn emit_shipped_shaders() {
     }
     code.push_str("];\n");
     fs::write(out_dir.join("shipped_shaders.rs"), code).unwrap();
+
+    let mut release_names: Vec<String> = names
+        .iter()
+        .filter_map(|name| {
+            let stem = name.rsplit_once('.')?.0;
+            (!RETIRED.contains(&stem)).then(|| name.clone())
+        })
+        .collect();
+    release_names.push("nvidia-od/191ecaed66eea3b1.compute.dxil".into());
+    release_names.sort_unstable();
+
+    let repo = manifest_dir.join("../..");
+    let shader_dir = repo.join("target/shader-replace");
+    println!("cargo:rerun-if-changed={}", shader_dir.display());
+    let mut pack = Sha256::new();
+    for name in release_names {
+        let path = shader_dir.join(&name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = fs::read(&path).unwrap_or_else(|error| {
+            panic!("Missing compiled shader pack member {}: {error}. Run linux/build.sh first.", path.display())
+        });
+        assert!(!bytes.is_empty() && bytes.len() <= 16 * 1024 * 1024, "Invalid shader pack member: {}", path.display());
+        pack.update(name.as_bytes());
+        pack.update([0]);
+        pack.update(Sha256::digest(&bytes));
+    }
+    println!("cargo:rustc-env=VODKA_SHADER_PACK_SHA256={:x}", pack.finalize());
 }
 
 fn main() {

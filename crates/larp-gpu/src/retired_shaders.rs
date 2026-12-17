@@ -2,7 +2,7 @@
 /// update only adds and overwrites files, so their `.dxil` can still be in
 /// an installed folder; skipping them by name keeps the translation in use.
 /// Take a name out of this list when a fixed replacement comes back.
-const RETIRED: &[&str] = &[
+pub const RETIRED: &[&str] = &[
     // Issue #16: vertex explosions on palms, plants and ground cover (v0.4.6–v0.4.8).
     "adc5c689b0552cc2.mesh",
     "89a622617919c92a.mesh",
