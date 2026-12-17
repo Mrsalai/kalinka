@@ -18,28 +18,13 @@
 //! resolution, not only the wide ones ([`fields`] of [`word`] equals
 //! [`old_fields`] of [`old_word`], tested below).
 //!
-//! `LARP_WIDE_TILES=0` holds the patches off; they are on by default, as in
-//! the layer they come from. The switch and the table are per-program: a kept
-//! translation is keyed on the rules that apply to it
-//! ([`emit::rules_for`]), so neither changes the key of a program the patches
+//! The patches hold at every width and there is no switch: below column 256
+//! the widened word decodes as the title's own ([`fields`] of [`word`] equals
+//! [`old_fields`] of [`old_word`], tested below), so a render the title
+//! shipped at is unchanged and the revert path is the stock build. The table
+//! is per-program: a kept translation is keyed on the rules that apply to it
+//! ([`emit::rules_for`]), so nothing changes the key of a program the patches
 //! do not name.
-
-/// Whether the patches hold when `LARP_WIDE_TILES` says nothing: on, as in
-/// the layer they come from.
-pub const ON_BY_DEFAULT: bool = true;
-
-pub fn enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| chosen(std::env::var("LARP_WIDE_TILES").ok().as_deref()))
-}
-
-fn chosen(value: Option<&str>) -> bool {
-    match value.map(str::trim) {
-        Some("0") => false,
-        Some("1") => true,
-        _ => ON_BY_DEFAULT,
-    }
-}
 
 /// The title's word: the column in the low 8 bits, the row in the next 8, the
 /// flags above.
@@ -69,17 +54,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_setting_reads_zero_as_off_and_anything_else_as_on() {
-        assert_eq!(chosen(None), ON_BY_DEFAULT);
-        assert_eq!(chosen(Some("")), ON_BY_DEFAULT);
-        assert!(!chosen(Some("0")) && !chosen(Some(" 0 ")));
-        assert!(chosen(Some("1")));
-    }
-
-    #[test]
     fn the_widened_word_decodes_as_the_titles_below_256_and_whole_up_to_511() {
+        // The flag set kelvaroq's wide-tiles checker proves the patches over:
+        // every value the title's flags carry at the sites the table names,
+        // every one carrying bit 0, the bit the readers put back.
         let flags = [
-            0x0001, 0x0003, 0x2005, 0x4001, 0x8001, 0xFFFF, 0x7FFF, 0x0A41,
+            0x0001, 0x0003, 0x0005, 0x0009, 0x0011, 0x0021, 0x0041, 0x0081, 0x0101, 0x0201,
+            0x0401, 0x0801, 0x1001, 0x2001, 0x4001, 0x8001, 0xFFFF, 0x2005, 0x7FFF, 0xAAAB,
+            0x5555, 0x0A41, 0x8E2D, 0x4C07,
         ];
         for y in 0..256 {
             for x in 0..512 {

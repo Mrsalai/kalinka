@@ -95,11 +95,18 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn translation_inputs() {
+    // Fork divergence: the wide-tile port edits larp-shader sources (the
+    // WIDE_TILES table, the wide_tiles word helpers, the key later-switch
+    // list) and adds a per-program rule file under emit/by_hash/, so both
+    // translation pins move off v0.7.2. Re-pinned so this guard keeps
+    // catching future drift instead of pinning the v0.7.2 bytes forever;
+    // the edits are tracked in the wide-tiles commits on
+    // fix/wide-tiles-native-5120x2160.
     // build() hashes both the translator and shader_cache.rs itself.
     pin(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]),
-        "3b090fcc630f618bc146b00d99f3f181eec9c7a71e0414b7508c86402e187ee2",
+        "6931aba25a8c0bffdca3740fd71aed2176aad976c22209201632ff8ff9bfbbea",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");

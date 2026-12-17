@@ -38,7 +38,6 @@ pub const LATER_SWITCHES: &[&str] = &[
     "LARP_SHADER_PROFILES",
     "LARP_SUN_TILE_PACK",
     "LARP_WATER_TAPS",
-    "LARP_WIDE_TILES",
 ];
 pub const EMULATION: &[&str] = &[
     "LARP_VIEW_LIMIT",

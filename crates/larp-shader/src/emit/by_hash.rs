@@ -141,7 +141,9 @@ fn water_tap_rules(
 // programs to the widened word (9 column bits, whole to 511, decoding as the
 // title's below 256, [`crate::wide_tiles`]). They are the title's own stored
 // code, keyed as the tables above are; every entry holds on every host.
-// `LARP_WIDE_TILES=0` holds them off.
+// The patches hold at every width and there is no switch: below column 256
+// the widened word decodes as the title's own (crate::wide_tiles), and the
+// revert path is the stock build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TileRole {
     Writer,
@@ -163,7 +165,7 @@ fn wide_tile_rules(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> 
     WIDE_TILES
         .iter()
         .map(|t| &t.code)
-        .filter(move |r| crate::wide_tiles::enabled() && r.len == len && r.fnv == fnv)
+        .filter(move |r| r.len == len && r.fnv == fnv)
 }
 
 const S_NOP: u32 = 0xBF80_0000;
@@ -1309,5 +1311,67 @@ mod tiled_shadow_tests {
             Some(&OptProfile::Aggressive)
         );
         assert_eq!(parsed.wildcard, Some(OptProfile::Standard));
+    }
+}
+
+#[cfg(test)]
+mod wide_tiles_audit {
+    use super::*;
+
+    /// The table as maintained: 36 programs (2 writers, 34 readers), every
+    /// stretch a whole-word run inside its program, and no stretch of a
+    /// program colliding with another table's stretch of the same program -
+    /// a collision would apply one rule over the other in table order.
+    #[test]
+    fn the_wide_tiles_table_is_well_formed_and_clear_of_the_other_tables() {
+        let writers = WIDE_TILES
+            .iter()
+            .filter(|t| t.role == TileRole::Writer)
+            .count();
+        let readers = WIDE_TILES
+            .iter()
+            .filter(|t| t.role == TileRole::Reader)
+            .count();
+        assert_eq!((WIDE_TILES.len(), writers, readers), (36, 2, 34));
+        for t in WIDE_TILES {
+            let c = &t.code;
+            assert!(
+                c.from <= c.to && c.to <= c.len,
+                "program {:#x}:{:#x} stretch {:#x}..{:#x} is outside its code",
+                c.len,
+                c.fnv,
+                c.from,
+                c.to
+            );
+            assert!(
+                (c.to - c.from) % 4 == 0,
+                "program {:#x}:{:#x} stretch {:#x}..{:#x} is not whole words",
+                c.len,
+                c.fnv,
+                c.from,
+                c.to
+            );
+        }
+        for other in CODE
+            .iter()
+            .chain(SUN_TILE_PACK.iter())
+            .chain(WATER_TAPS.iter())
+        {
+            for t in WIDE_TILES {
+                if t.code.len == other.len && t.code.fnv == other.fnv {
+                    let (a, b) = (&t.code, other);
+                    assert!(
+                        a.to <= b.from || b.to <= a.from,
+                        "program {:#x}:{:#x}: wide stretch {:#x}..{:#x} collides with another table's {:#x}..{:#x}",
+                        a.len,
+                        a.fnv,
+                        a.from,
+                        a.to,
+                        b.from,
+                        b.to
+                    );
+                }
+            }
+        }
     }
 }
