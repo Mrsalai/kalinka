@@ -171,6 +171,12 @@ static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Objects that took no private data, so are not counted (said once).
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 
+/// Sample the two card allocations that grew most in #3315. Unlike now(),
+/// this runs under the pressure lock, so never query the texture allocator.
+pub(crate) fn alias_and_texture_bytes() -> [u64; 2] {
+    [Pool::AliasPool, Pool::Textures].map(|p| BYTES[p as usize][Place::Card as usize].load(Ordering::Relaxed))
+}
+
 fn add(pool: Pool, place: Place, bytes: u64) {
     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
 }

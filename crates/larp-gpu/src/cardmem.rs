@@ -108,7 +108,7 @@ pub fn ask(budget: Option<u64>) {
 }
 
 /// The card's memory as the layer goes by it, in bytes.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Figures {
     /// The budget: the system's, or the launch's where that is lower.
     pub(crate) budget: u64,
@@ -416,14 +416,34 @@ struct BudgetWindow {
     samples: u64,
     over_target: u64,
     at_budget: u64,
-    min_headroom_mb: Option<i64>,
+    tightest: Option<Figures>,
+    tightest_pools: [u64; 2],
     refused: u64,
 }
 
 impl BudgetWindow {
-    const EMPTY: Self = Self { samples: 0, over_target: 0, at_budget: 0, min_headroom_mb: None, refused: 0 };
+    const EMPTY: Self = Self { samples: 0, over_target: 0, at_budget: 0, tightest: None, tightest_pools: [0; 2], refused: 0 };
+
+    fn room(f: Figures) -> i128 {
+        i128::from(f.budget) - i128::from(f.used)
+    }
+
+    fn min_headroom_mb(&self) -> Option<i64> {
+        // Even a one-byte overrun stays negative.
+        self.tightest.map(|f| (Self::room(f) >> 20) as i64)
+    }
 
     fn observe(&mut self, frame: u64, card: Option<Figures>, refused: u64) -> Option<(Figures, Self)> {
+        self.observe_with_pools(frame, card, refused, crate::hostmem::alias_and_texture_bytes)
+    }
+
+    fn observe_with_pools(
+        &mut self,
+        frame: u64,
+        card: Option<Figures>,
+        refused: u64,
+        pools: impl FnOnce() -> [u64; 2],
+    ) -> Option<(Figures, Self)> {
         // Count all pool refusals, including ones the elastic budget can absorb.
         // Keep the interval if DXGI has no usable budget on the summary frame.
         self.refused = self.refused.saturating_add(refused);
@@ -431,10 +451,12 @@ impl BudgetWindow {
         self.samples += 1;
         self.over_target += u64::from(f.used > f.target());
         self.at_budget += u64::from(f.used >= f.budget);
-        // Pair usage with this sample's effective budget. Subtract before
-        // rounding down to MiB so even a one-byte overrun stays negative.
-        let room = ((i128::from(f.budget) - i128::from(f.used)) >> 20) as i64;
-        self.min_headroom_mb = Some(self.min_headroom_mb.map_or(room, |min| min.min(room)));
+        // A later summary may see a recovered DXGI budget. Keep all three
+        // counters from the same observation, comparing before MiB rounding.
+        if self.tightest.is_none_or(|old| Self::room(f) < Self::room(old)) {
+            self.tightest = Some(f);
+            self.tightest_pools = pools();
+        }
         frame.is_multiple_of(SUMMARY_FRAMES).then(|| (f, std::mem::replace(self, Self::EMPTY)))
     }
 }
@@ -583,7 +605,12 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         budget_samples = interval.samples,
         over_target_samples = interval.over_target,
         at_budget_samples = interval.at_budget,
-        min_headroom_mb = interval.min_headroom_mb,
+        min_headroom_mb = interval.min_headroom_mb(),
+        tightest_card_mb = interval.tightest.map(|x| mb(x.used)),
+        tightest_budget_mb = interval.tightest.map(|x| mb(x.budget)),
+        tightest_dxgi_budget_mb = interval.tightest.map(|x| mb(x.system)),
+        tightest_alias_mb = mb(interval.tightest_pools[0]),
+        tightest_textures_mb = mb(interval.tightest_pools[1]),
         window_refused = interval.refused,
         heaps_mb = mb(heaps),
         taken_mb = mb(taken),
@@ -973,19 +1000,51 @@ mod tests {
         let mut window = BudgetWindow::EMPTY;
         let f = Figures { budget: 7 * GIB, system: 8 * GIB, used: 7 * GIB - (16 << 20) };
         assert!(window.observe(1, Some(f), 2).is_none());
-        assert_eq!(window.min_headroom_mb, Some(16));
+        assert_eq!(window.min_headroom_mb(), Some(16));
         let capped = Figures { budget: 5 * GIB, used: 5 * GIB, ..f };
         assert!(window.observe(2, Some(capped), 0).is_none());
-        assert_eq!(window.min_headroom_mb, Some(0));
+        assert_eq!(window.min_headroom_mb(), Some(0));
         assert!(window.observe(3, Some(Figures { used: capped.used + 1, ..capped }), 4).is_none());
         let recovered = Figures { used: f.target(), ..f };
         let (last, report) = window.observe(SUMMARY_FRAMES, Some(recovered), 1).unwrap();
         assert_eq!(last.used, f.target());
-        assert_eq!(report.min_headroom_mb, Some(-1));
+        assert_eq!(report.min_headroom_mb(), Some(-1));
         assert_eq!((report.samples, report.over_target, report.at_budget, report.refused), (4, 3, 2, 7));
         assert_eq!(window, BudgetWindow::EMPTY);
         let (_, next) = window.observe(2 * SUMMARY_FRAMES, Some(f), 0).unwrap();
-        assert_eq!((next.samples, next.min_headroom_mb, next.refused), (1, Some(16), 0));
+        assert_eq!((next.samples, next.min_headroom_mb(), next.refused), (1, Some(16), 0));
+    }
+
+    #[test]
+    fn memory_summary_pairs_pool_bytes_with_the_low_point_only() {
+        let mut window = BudgetWindow::EMPTY;
+        let f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 7 * GIB };
+        let hot = Figures { used: 9 * GIB, ..f };
+        let skip = || panic!("no pool query without a new low");
+        assert!(window.observe_with_pools(1, None, 0, skip).is_none());
+        assert!(window.observe_with_pools(2, Some(f), 0, || [1, 2]).is_none());
+        assert!(window.observe_with_pools(3, Some(hot), 0, || [3, 4]).is_none());
+        assert!(window.observe_with_pools(4, Some(hot), 0, skip).is_none());
+        let (_, report) = window.observe_with_pools(SUMMARY_FRAMES, Some(f), 0, skip).unwrap();
+        assert_eq!(report.tightest, Some(hot));
+        assert_eq!(report.tightest_pools, [3, 4]);
+        assert_eq!(window, BudgetWindow::EMPTY);
+    }
+
+    #[test]
+    fn tightest_sample_keeps_usage_and_both_limits_across_recovery() {
+        let mut window = BudgetWindow::EMPTY;
+        let capped = Figures { budget: 6 * GIB, system: 8 * GIB, used: 6 * GIB + 1 };
+        let cut = Figures { budget: 5 * GIB, system: 5 * GIB, used: 5 * GIB + 2 };
+        assert!(window.observe(1, Some(capped), 0).is_none());
+        assert!(window.observe(2, Some(cut), 0).is_none());
+        assert!(window.observe(3, None, 0).is_none());
+        let recovered = Figures { used: 7 * GIB, budget: 8 * GIB, ..capped };
+        let (_, report) = window.observe(SUMMARY_FRAMES, Some(recovered), 0).unwrap();
+        assert_eq!(report.tightest, Some(cut));
+        assert_eq!(report.min_headroom_mb(), Some(-1));
+        let (_, next) = window.observe(2 * SUMMARY_FRAMES, Some(capped), 0).unwrap();
+        assert_eq!(next.tightest, Some(capped));
     }
 
     #[test]
@@ -997,7 +1056,7 @@ mod tests {
         assert!(window.observe(2 * SUMMARY_FRAMES, Some(Figures { budget: 0, ..f }), 3).is_none());
         let (_, report) = window.observe(3 * SUMMARY_FRAMES, Some(Figures { used: 0, ..f }), 0).unwrap();
         assert_eq!((report.samples, report.over_target, report.at_budget, report.refused), (2, 1, 1, 15));
-        assert_eq!(report.min_headroom_mb, Some(-1));
+        assert_eq!(report.min_headroom_mb(), Some(-1));
     }
 
     #[test]
