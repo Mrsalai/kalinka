@@ -13,10 +13,11 @@ const UI_SCALE_CHOICES: [string, string][] = [
 ]
 
 let appliedZoom = 0
+let unsavedUiScale: string | undefined
 
 function readUiScale(): string {
   try {
-    const value = localStorage.getItem(UI_SCALE_KEY)
+    const value = unsavedUiScale ?? localStorage.getItem(UI_SCALE_KEY)
     return value && UI_SCALE_CHOICES.some(([v]) => v === value) ? value : 'auto'
   } catch {
     return 'auto'
@@ -26,8 +27,10 @@ function readUiScale(): string {
 function writeUiScale(value: string): void {
   try {
     localStorage.setItem(UI_SCALE_KEY, value)
+    unsavedUiScale = undefined
   } catch {
-    // storage unavailable: the choice lasts for this session only
+    // A failed write can leave an older preference readable.
+    unsavedUiScale = value
   }
 }
 
