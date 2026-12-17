@@ -326,7 +326,9 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
     };
     check.status = Status::Bad;
     check.fix = None;
-    check.detail = format!("{issue} Restore the entire shader-replace folder from the matching release.");
+    check.detail = format!(
+        "{issue} Restore the entire shader-replace folder from the matching release. If you built VODKA from source, create an empty .vodka-build folder inside shader-replace to skip this comparison."
+    );
     check
 }
 
@@ -1109,6 +1111,7 @@ mod shared_tests {
         let check = check_shader_replace(&config, temp.path());
         assert_eq!(check.status, Status::Bad);
         assert!(check.fix.is_none() && check.detail.contains("differ"));
+        assert!(check.detail.contains(".vodka-build"));
         fs::remove_file(dir.join(SHADOW_OD)).unwrap();
         assert!(check_shader_replace(&config, temp.path()).detail.contains(SHADOW_OD));
         fs::remove_file(dir.join("2dc364df5d3278b8.compute.dxil")).unwrap();
