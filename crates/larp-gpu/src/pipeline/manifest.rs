@@ -138,6 +138,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LOG",
     "LARP_LOG_FILE",
     "LARP_CARD_TIMES",
+    // Translation audits only add log lines: they never change what a blob's
+    // name follows from, so toggling them must not invalidate the manifest.
+    "LARP_SAMPLER_AUDIT",
+    "LARP_WAVE64_AUDIT",
     // Private recording paths, sample position and pacing have no effect
     // on translated title shaders or the pipeline descriptions they use.
     "LARP_CAPTURE",
@@ -1031,6 +1035,7 @@ mod tests {
             "LARP_LIGHTING_SPLIT", "LARP_LIGHTING_SPLIT_3WAY", "LARP_LIGHTING_SPLIT_4WAY",
             "LARP_LIGHTING_3WAY_SYNC", "LARP_LIGHTING_BOOST", "LARP_LIGHTING_PROF",
             "LARP_P11_SPLIT", "LARP_RT_PHASE_BOOST",
+            "LARP_SAMPLER_AUDIT", "LARP_WAVE64_AUDIT",
             "LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_PARTS", "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
             "LARP_SEND_AS_PREPARED_MAX_INFLIGHT",
         ] {
