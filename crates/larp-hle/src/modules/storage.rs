@@ -283,6 +283,7 @@ mod photo_export {
         out_dir: &Path,
         exported: &mut HashSet<String>,
         retries: usize,
+        capture_live_raw: bool,
     ) {
         if name.is_empty() || is_thumbnail_name(name) {
             return;
@@ -293,6 +294,25 @@ mod photo_export {
         }
         let src = storage_dir.join(name);
 
+        // If this is a newly taken live Phone/Handheld Camera photo (e.g. GA411_*,
+        // GA412_*) and RAW capture is enabled, grab the full-resolution UI-free
+        // pre-tonemap linear HDR scene immediately while the camera is still framed.
+        let live_raw = if capture_live_raw
+            && clean.to_ascii_uppercase().starts_with("GA4")
+            && (larp_gpu::capture::photo::raw_enabled()
+                || larp_gpu::capture::photo::photo_scale() > 1.001)
+        {
+            match larp_gpu::capture::photo::capture_raw_scene() {
+                Ok(cap) => Some(cap),
+                Err(err) => {
+                    tracing::debug!(source = %name, %err, "gallery photo: live RAW capture skipped");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         for attempt in 0..=retries {
             match std::fs::read(&src) {
                 Ok(bytes) => {
@@ -301,16 +321,38 @@ mod photo_export {
                             tracing::warn!(dir = %out_dir.display(), %err, "gallery photo: could not create output dir");
                             return;
                         }
-                        let dest = out_dir.join(format!("{}_{clean}.jpg", display::screenshot_stem()));
+                        let stem = format!("{}_{clean}", display::screenshot_stem());
+                        let dest = out_dir.join(format!("{stem}.jpg"));
                         match std::fs::write(&dest, jpeg) {
                             Ok(()) => {
-                                exported.insert(clean);
+                                exported.insert(clean.clone());
                                 tracing::info!(
                                     source = %name,
                                     path = %dest.display(),
                                     bytes = jpeg.len(),
                                     "gallery photo: exported locally"
                                 );
+                                if let Some(cap) = live_raw {
+                                    let hq_png = out_dir.join(format!("{stem}_HQ.png"));
+                                    if let Err(err) = std::fs::write(&hq_png, &cap.png) {
+                                        tracing::warn!(path = %hq_png.display(), %err, "gallery photo: failed to write HQ PNG");
+                                    }
+                                    if let Some(exr) = cap.exr {
+                                        let raw_exr = out_dir.join(format!("{stem}_RAW.exr"));
+                                        match std::fs::write(&raw_exr, &exr) {
+                                            Ok(()) => tracing::info!(
+                                                source = %name,
+                                                exr = %raw_exr.display(),
+                                                png = %hq_png.display(),
+                                                width = cap.width,
+                                                height = cap.height,
+                                                pre_tonemap_hdr = cap.pre_tonemap_hdr,
+                                                "gallery photo: exported full-res RAW OpenEXR + HQ PNG"
+                                            ),
+                                            Err(err) => tracing::warn!(path = %raw_exr.display(), %err, "gallery photo: failed to write RAW EXR"),
+                                        }
+                                    }
+                                }
                                 return;
                             }
                             Err(err) => {
@@ -341,7 +383,7 @@ mod photo_export {
             for entry in entries.flatten() {
                 if entry.file_type().is_ok_and(|t| t.is_file()) {
                     if let Some(name) = entry.file_name().to_str() {
-                        export_one(&storage_dir, name, &out_dir, &mut exported, 0);
+                        export_one(&storage_dir, name, &out_dir, &mut exported, 0, false);
                     }
                 }
             }
@@ -423,7 +465,7 @@ mod photo_export {
                     info.Action,
                     FILE_ACTION_ADDED | FILE_ACTION_MODIFIED | FILE_ACTION_RENAMED_NEW_NAME
                 ) {
-                    export_one(storage_dir, &name, out_dir, exported, 10);
+                    export_one(storage_dir, &name, out_dir, exported, 10, true);
                 }
 
                 if info.NextEntryOffset == 0 {

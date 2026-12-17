@@ -7,21 +7,140 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
-use windows::Win32::Graphics::Direct3D12::{D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_TRANSITION_BARRIER, ID3D12Device,
+    ID3D12GraphicsCommandList, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 const PRESENT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether photographer-grade linear float OpenEXR (`.exr`) capture is enabled
+/// (`LARP_PHOTO_RAW=1`).
+pub fn raw_enabled() -> bool {
+    std::env::var_os("LARP_PHOTO_RAW")
+        .is_some_and(|v| v != "0" && !v.is_empty() && !v.eq_ignore_ascii_case("false"))
+}
+
+/// Optional photo resolution multiplier (`LARP_PHOTO_SCALE`, clamped to `1.0..=4.0`).
+/// Values > 1.0 apply high-precision linear-light Lanczos-3 upscaling to both
+/// the `.exr` RAW and `.png` output (e.g. `2` produces 3840x2160 from 1080p).
+pub fn photo_scale() -> f32 {
+    std::env::var("LARP_PHOTO_SCALE")
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 1.0)
+        .map_or(1.0, |v| v.clamp(1.0, 4.0))
+}
+
+/// Pre-tonemap linear HDR scene buffer captured directly from the DLSS output
+/// before tonemapping and before any UI/HUD/phone overlays.
+pub(crate) struct RawSceneReadback {
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    pub(crate) pre_exposure: f32,
+}
+
+static RAW_REQUESTED: AtomicBool = AtomicBool::new(false);
+static RAW_SLOT: Mutex<Option<RawSceneReadback>> = Mutex::new(None);
+
+/// Called right after DLSS writes its full-resolution linear HDR output buffer.
+/// Fast-path is a single relaxed atomic load (~0 ns when no photo is pending).
+pub(crate) fn maybe_capture_dlss_output(
+    list: &ID3D12GraphicsCommandList,
+    out: &ID3D12Resource,
+    pre_exposure: f32,
+) {
+    if !RAW_REQUESTED.load(Relaxed) {
+        return;
+    }
+    if !RAW_REQUESTED.swap(false, Relaxed) {
+        return;
+    }
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: live D3D12 resource; queries owning ID3D12Device.
+    if unsafe { out.GetDevice(&mut device) }.is_err() {
+        return;
+    }
+    let Some(device) = device else {
+        return;
+    };
+    let to_copy = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: unsafe { std::mem::transmute_copy(out) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+            }),
+        },
+    };
+    let to_uav = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: unsafe { std::mem::transmute_copy(out) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            }),
+        },
+    };
+    // SAFETY: open graphics command list and valid resource in UNORDERED_ACCESS state.
+    let readback = unsafe {
+        list.ResourceBarrier(&[to_copy]);
+        let rb = super::read_back(&device, list, out);
+        list.ResourceBarrier(&[to_uav]);
+        rb
+    };
+    if let Some((buffer, footprint)) = readback {
+        let mut slot = RAW_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(RawSceneReadback {
+            buffer,
+            footprint,
+            pre_exposure,
+        });
+    }
+}
+
+pub(crate) fn take_raw_scene() -> Option<RawSceneReadback> {
+    let mut slot = RAW_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    slot.take()
+}
 
 pub(crate) struct PhotoFrame {
     pub(crate) buffer: ID3D12Resource,
     pub(crate) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     pub(crate) hdr_paper_white: Option<f32>,
+    pub(crate) raw_scene: Option<RawSceneReadback>,
+}
+
+/// Captured full-resolution photo bundle: always includes a `.png`, and when
+/// `LARP_PHOTO_RAW=1` also includes a 32-bit float linear OpenEXR (`.exr`).
+pub struct CapturedPhoto {
+    pub id: u64,
+    pub png: Vec<u8>,
+    pub exr: Option<Vec<u8>>,
+    pub width: u32,
+    pub height: u32,
+    pub pre_tonemap_hdr: bool,
+}
+
+pub(crate) struct PendingPhoto {
+    pub(crate) sender: Sender<PhotoFrame>,
+    pub(crate) scene_only: bool,
 }
 
 struct PhotoRequests {
     pending: AtomicBool,
     next: AtomicU64,
-    slot: Mutex<Option<(u64, Sender<PhotoFrame>)>>,
+    slot: Mutex<Option<(u64, PendingPhoto)>>,
 }
 
 impl PhotoRequests {
@@ -33,12 +152,15 @@ impl PhotoRequests {
         }
     }
 
-    fn request(&self) -> Result<(u64, Receiver<PhotoFrame>)> {
+    fn request(&self, scene_only: bool, want_raw: bool) -> Result<(u64, Receiver<PhotoFrame>)> {
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(slot.is_none(), "a photo is already waiting for a frame");
         let id = self.next.fetch_add(1, Relaxed);
         let (send, receive) = mpsc::channel();
-        *slot = Some((id, send));
+        *slot = Some((id, PendingPhoto { sender: send, scene_only }));
+        if want_raw {
+            RAW_REQUESTED.store(true, Relaxed);
+        }
         self.pending.store(true, Relaxed);
         Ok((id, receive))
     }
@@ -55,6 +177,7 @@ impl PhotoRequests {
             Err(RecvTimeoutError::Timeout) => {
                 // The presenter may already own our sender and a retry may be queued.
                 drop(self.clear_if(|pending_id| pending_id == id));
+                RAW_REQUESTED.store(false, Relaxed);
                 bail!(
                     "no photo frame read back within {} seconds",
                     timeout.as_secs()
@@ -63,18 +186,18 @@ impl PhotoRequests {
         }
     }
 
-    fn take(&self) -> Option<Sender<PhotoFrame>> {
+    fn take(&self) -> Option<PendingPhoto> {
         if !self.pending.load(Relaxed) {
             return None;
         }
         self.clear_if(|_| true)
     }
 
-    fn clear_if(&self, matches: impl FnOnce(u64) -> bool) -> Option<Sender<PhotoFrame>> {
+    fn clear_if(&self, matches: impl FnOnce(u64) -> bool) -> Option<PendingPhoto> {
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|(id, _)| matches(*id)) {
             self.pending.store(false, Relaxed);
-            return slot.take().map(|(_, sender)| sender);
+            return slot.take().map(|(_, pending)| pending);
         }
         None
     }
@@ -82,16 +205,37 @@ impl PhotoRequests {
 
 static PHOTOS: PhotoRequests = PhotoRequests::new();
 
-pub(crate) fn claim_pending() -> Option<Sender<PhotoFrame>> {
+pub(crate) fn claim_pending() -> Option<PendingPhoto> {
     PHOTOS.take()
 }
 
 /// Wait up to two seconds for a presented frame, then encode it at full
 /// resolution as an SDR PNG. Returns the request number and file bytes.
 pub fn capture_png() -> Result<(u64, Vec<u8>)> {
-    let (id, receive) = PHOTOS.request()?;
+    let captured = capture_photo()?;
+    Ok((captured.id, captured.png))
+}
+
+/// Captures a Photo Mode frame: returns `.png` (and 32-bit float linear `.exr`
+/// when `LARP_PHOTO_RAW=1`), applying `LARP_PHOTO_SCALE` if > 1.0.
+pub fn capture_photo() -> Result<CapturedPhoto> {
+    let want_raw = raw_enabled();
+    let scale = photo_scale();
+    let (id, receive) = PHOTOS.request(false, want_raw)?;
     let photo = PHOTOS.wait(id, receive, PRESENT_TIMEOUT)?;
-    Ok((id, photo.rows()?.encode()?))
+    photo.encode_bundle(id, want_raw, scale, false)
+}
+
+/// Captures a UI-free scene frame (for in-game Phone Camera and Handheld Camera):
+/// prefers the pre-tonemap linear HDR DLSS output, falling back to the UI-free
+/// scene plane. Returns `.png` + `.exr` (when `LARP_PHOTO_RAW=1`), scaled by
+/// `LARP_PHOTO_SCALE`.
+pub fn capture_raw_scene() -> Result<CapturedPhoto> {
+    let want_raw = raw_enabled();
+    let scale = photo_scale();
+    let (id, receive) = PHOTOS.request(true, true)?;
+    let photo = PHOTOS.wait(id, receive, PRESENT_TIMEOUT)?;
+    photo.encode_bundle(id, want_raw, scale, true)
 }
 
 fn pixel_size(format: DXGI_FORMAT) -> Result<usize> {
@@ -121,6 +265,153 @@ impl PhotoFrame {
                 })
             },
         )
+    }
+
+    fn decode_backbuffer_linear(&self) -> Result<(u32, u32, Vec<[f32; 3]>)> {
+        let format = self.footprint.Footprint.Format;
+        let pixel_size = super::exr::float_pixel_size(format)?;
+        let pq = self.hdr_paper_white.map(pq_table);
+        super::with_read_back(
+            &self.buffer,
+            &self.footprint,
+            pixel_size,
+            |width, height, pitch, rows| {
+                let rgb = super::exr::decode_linear_rgb(
+                    format,
+                    width,
+                    height,
+                    pitch,
+                    rows,
+                    pq.as_ref(),
+                    1.0,
+                )?;
+                Ok((width, height, rgb))
+            },
+        )
+    }
+
+    fn decode_raw_scene_linear(&self) -> Option<Result<(u32, u32, Vec<[f32; 3]>)>> {
+        let raw = self.raw_scene.as_ref()?;
+        let format = raw.footprint.Footprint.Format;
+        let pixel_size = match super::exr::float_pixel_size(format) {
+            Ok(n) => n,
+            Err(e) => return Some(Err(e)),
+        };
+        let inv_exp = if raw.pre_exposure.is_finite() && raw.pre_exposure > 0.0 {
+            1.0 / raw.pre_exposure
+        } else {
+            1.0
+        };
+        Some(super::with_read_back(
+            &raw.buffer,
+            &raw.footprint,
+            pixel_size,
+            |width, height, pitch, rows| {
+                let rgb = super::exr::decode_linear_rgb(
+                    format, width, height, pitch, rows, None, inv_exp,
+                )?;
+                Ok((width, height, rgb))
+            },
+        ))
+    }
+
+    fn encode_bundle(
+        &self,
+        id: u64,
+        want_raw: bool,
+        scale: f32,
+        prefer_raw_for_png: bool,
+    ) -> Result<CapturedPhoto> {
+        let target_dims = |w: u32, h: u32| -> (u32, u32) {
+            if scale > 1.001 {
+                (
+                    ((w as f32 * scale).round() as u32).max(1),
+                    ((h as f32 * scale).round() as u32).max(1),
+                )
+            } else {
+                (w, h)
+            }
+        };
+
+        let raw_decoded = self.decode_raw_scene_linear().and_then(|r| r.ok());
+        let pre_tonemap_hdr = raw_decoded.is_some();
+
+        let (exr, raw_scaled) = if want_raw {
+            let (rw, rh, rrgb) = match raw_decoded {
+                Some(v) => v,
+                None => self.decode_backbuffer_linear()?,
+            };
+            let (dw, dh) = target_dims(rw, rh);
+            let scaled = if dw != rw || dh != rh {
+                super::exr::scale_linear_rgb(&rrgb, rw, rh, dw, dh)
+            } else {
+                rrgb
+            };
+            let exr_bytes = super::exr::encode_exr_f32(dw, dh, &scaled)?;
+            (Some(exr_bytes), Some((dw, dh, scaled)))
+        } else {
+            (None, raw_decoded)
+        };
+
+        let (png, width, height) = if prefer_raw_for_png {
+            if let Some((dw, dh, ref rgb)) = raw_scaled {
+                let (fw, fh, final_rgb) = {
+                    let (tw, th) = target_dims(dw, dh);
+                    if tw != dw || th != dh {
+                        (tw, th, super::exr::scale_linear_rgb(rgb, dw, dh, tw, th))
+                    } else {
+                        (dw, dh, rgb.clone())
+                    }
+                };
+                let mut raw = Vec::with_capacity((fw as usize * 3 + 1) * fh as usize);
+                for y in 0..fh as usize {
+                    raw.push(0);
+                    for p in &final_rgb[y * fw as usize..(y + 1) * fw as usize] {
+                        raw.extend(super::exr::preview_tonemap_u8(*p));
+                    }
+                }
+                let bytes = super::PngRows { width: fw, height: fh, raw }.encode()?;
+                (bytes, fw, fh)
+            } else {
+                let rows = self.rows()?;
+                let (w, h) = (rows.width, rows.height);
+                (rows.encode()?, w, h)
+            }
+        } else if scale > 1.001 {
+            let (bw, bh, brgb) = self.decode_backbuffer_linear()?;
+            let (dw, dh) = target_dims(bw, bh);
+            let scaled = super::exr::scale_linear_rgb(&brgb, bw, bh, dw, dh);
+            let mut raw = Vec::with_capacity((dw as usize * 3 + 1) * dh as usize);
+            for y in 0..dh as usize {
+                raw.push(0);
+                for p in &scaled[y * dw as usize..(y + 1) * dw as usize] {
+                    raw.extend(p.map(|c| {
+                        let c = c.clamp(0.0, 1.0);
+                        let s = if c <= 0.003_130_8 {
+                            12.92 * c
+                        } else {
+                            1.055 * c.powf(1.0 / 2.4) - 0.055
+                        };
+                        quantize(s)
+                    }));
+                }
+            }
+            let bytes = super::PngRows { width: dw, height: dh, raw }.encode()?;
+            (bytes, dw, dh)
+        } else {
+            let rows = self.rows()?;
+            let (w, h) = (rows.width, rows.height);
+            (rows.encode()?, w, h)
+        };
+
+        Ok(CapturedPhoto {
+            id,
+            png,
+            exr,
+            width,
+            height,
+            pre_tonemap_hdr,
+        })
     }
 }
 
@@ -321,17 +612,18 @@ mod tests {
             buffer: buffer.clone(),
             footprint,
             hdr_paper_white: None,
+            raw_scene: None,
         };
         let requests = PhotoRequests::new();
-        let (old, receive) = requests.request().unwrap();
+        let (old, receive) = requests.request(false, false).unwrap();
         let late = requests.take().unwrap();
         assert!(requests.wait(old, receive, Duration::ZERO).is_err());
-        let (id, next) = requests.request().unwrap();
-        assert!(late.send(frame()).is_err());
+        let (id, next) = requests.request(false, false).unwrap();
+        assert!(late.sender.send(frame()).is_err());
         let sender = requests.take().unwrap();
         std::thread::scope(|scope| {
             let photo = frame();
-            scope.spawn(move || assert!(sender.send(photo).is_ok()));
+            scope.spawn(move || assert!(sender.sender.send(photo).is_ok()));
             let mut received = requests.wait(id, next, PRESENT_TIMEOUT).unwrap();
             assert_eq!(received.rows().unwrap().raw, [0, 1, 2, 3, 0, 4, 5, 6]);
             received.footprint.Offset = 1024;
@@ -344,11 +636,11 @@ mod tests {
     #[test]
     fn timeout_before_claim_frees_the_slot_and_disconnect_reports_failure() {
         let requests = PhotoRequests::new();
-        let (id, receive) = requests.request().unwrap();
-        assert!(requests.request().is_err());
+        let (id, receive) = requests.request(false, false).unwrap();
+        assert!(requests.request(false, false).is_err());
         assert!(requests.wait(id, receive, Duration::ZERO).is_err());
         assert!(requests.take().is_none());
-        let (retry, receive) = requests.request().unwrap();
+        let (retry, receive) = requests.request(false, false).unwrap();
         assert_ne!(id, retry);
         drop(requests.take().unwrap());
         let error = requests.wait(retry, receive, Duration::ZERO).err().unwrap();
@@ -358,10 +650,10 @@ mod tests {
     #[test]
     fn timeout_after_claim_cannot_cancel_or_complete_a_retry() {
         let requests = PhotoRequests::new();
-        let (old, receive) = requests.request().unwrap();
+        let (old, receive) = requests.request(false, false).unwrap();
         let late = requests.take().unwrap();
         assert!(requests.take().is_none());
-        let (retry, next) = requests.request().unwrap();
+        let (retry, next) = requests.request(false, false).unwrap();
         assert_ne!(old, retry);
         assert!(requests.wait(old, receive, Duration::ZERO).is_err());
         drop(late);

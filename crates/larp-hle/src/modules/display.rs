@@ -317,13 +317,34 @@ pub(crate) fn screenshot_stem() -> String {
 fn save_screenshot() -> Screenshot {
     let folder = screenshot_dir();
     std::fs::create_dir_all(&folder)?;
-    let (_id, png) = larp_gpu::capture::photo::capture_png()?;
+    let captured = larp_gpu::capture::photo::capture_photo()?;
     let local_id = screenshot_stem();
     let result = XAppCaptureTakeScreenshotResult::sdr(&local_id).ok_or("screenshot ID too long")?;
     let path = folder.join(format!("{local_id}.png"));
     larp_core::policy::ensure_outside_repo(&path)?;
-    write_new(&path, |file| file.write_all(&png))?;
-    tracing::info!(path = %path.display(), %local_id, "screenshot: saved PNG");
+    write_new(&path, |file| file.write_all(&captured.png))?;
+    if let Some(exr) = captured.exr {
+        let exr_path = folder.join(format!("{local_id}.exr"));
+        larp_core::policy::ensure_outside_repo(&exr_path)?;
+        write_new(&exr_path, |file| file.write_all(&exr))?;
+        tracing::info!(
+            path = %path.display(),
+            exr = %exr_path.display(),
+            width = captured.width,
+            height = captured.height,
+            pre_tonemap_hdr = captured.pre_tonemap_hdr,
+            %local_id,
+            "screenshot: saved PNG + RAW OpenEXR"
+        );
+    } else {
+        tracing::info!(
+            path = %path.display(),
+            width = captured.width,
+            height = captured.height,
+            %local_id,
+            "screenshot: saved PNG"
+        );
+    }
     Ok(result)
 }
 
