@@ -96,10 +96,12 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn translation_inputs() {
     // build() hashes both the translator and shader_cache.rs itself.
+    // The ray-activation pass changes the source identity. Keep the old
+    // output manifest unmodified so it cannot certify new translations.
     pin(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]),
-        "84489667448adc8f620585c604c8ce3a124e623e561048bea47cee5e75f8ed4b",
+        "0f820f2cac65520c8f3fa06b1d2c27f9df4613dd2882248ed1e28cbdf3075924",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
