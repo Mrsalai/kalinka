@@ -9,6 +9,7 @@
 //! that region stays unused. Right after the title lays the region out, the pool's size is raised into that rest.
 //! The title makes the pool, its free list and the cards' view of it from this size. No memory is added. Twice the
 //! title's records is the most: those given back in a frame go into a list of 40,000 places that nothing checks.
+//! Only a region whose rest was seen unused in play is taken ([`RecordRoom::seen`]).
 //!
 //! When even that is full, the allocator gives the title's own record for none: what each set is created with, and
 //! what the title never gives back. The caller's writes go into memory of ours. What asked is drawn without its
@@ -30,12 +31,15 @@ struct Room {
 
 static ROOM: OnceLock<Room> = OnceLock::new();
 
-/// Where a record goes that has no place in the pool. Nothing reads it; several threads may write it at once.
+/// Where a record goes that has no place in the pool. Nothing reads it.
 #[repr(align(64))]
 struct Nowhere(UnsafeCell<[u8; 64]>);
-// SAFETY: only ever written, by the title's code, through a raw pointer.
-unsafe impl Sync for Nowhere {}
-static NOWHERE: Nowhere = Nowhere(UnsafeCell::new([0; 64]));
+
+thread_local! {
+    /// One for each thread: the title writes the record before the function that asked for it returns, so no two
+    /// writers share one, and it outlives the last write.
+    static NOWHERE: Nowhere = const { Nowhere(UnsafeCell::new([0; 64])) };
+}
 
 /// Records asked for with none left.
 static REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -46,7 +50,7 @@ extern "system" fn full() -> *mut u8 {
     if n.is_power_of_two() {
         tracing::warn!(count = n, "record pool: full; drawn without its textures, where the title would have ended");
     }
-    NOWHERE.0.get().cast()
+    NOWHERE.with(|nowhere| nowhere.0.get().cast())
 }
 
 /// In place of [`RecordRoom::taken`]: the same, after a null record is turned into [`full`]'s memory and the index of
@@ -79,9 +83,12 @@ fn asked(value: Option<&str>) -> Option<usize> {
 }
 
 /// The pool's size in bytes for `records`, from its extent as the title laid it out (address, bytes) and the region
-/// it lies in (address, bytes): as much of the region's rest as that takes, and none where the extent is not what
-/// the title's code makes of it. Never under what the title gave it.
+/// it lies in (address, bytes): as much of the region's rest as that takes, and none where the region is not one of
+/// [`RecordRoom::seen`] or the extent is not what the title's code makes of it. Never under what the title gave it.
 fn bytes(room: &RecordRoom, records: usize, pool: (usize, usize), region: (usize, usize)) -> Option<usize> {
+    if !room.seen.contains(&region.1) {
+        return None;
+    }
     let end = region.0.checked_add(region.1)?;
     if pool.0 < region.0 || pool.1 == 0 || !pool.1.is_multiple_of(room.record) || pool.0.checked_add(pool.1)? > end {
         return None;
@@ -146,7 +153,7 @@ mod tests {
         larp_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").unwrap().record_room.unwrap()
     }
 
-    // As the title lays it out on the Series X profile.
+    // As the title lays it out, the same on the Series S and Series X profiles.
     const REGION: (usize, usize) = (0x4EBD_0000, 49_283_072);
     const POOL: (usize, usize) = (0x50FD_0000, 20_000 * 48);
 
@@ -159,11 +166,16 @@ mod tests {
         for records in [40_001, 60_000, usize::MAX] {
             assert_eq!(bytes(&r, records, POOL, REGION), Some(40_000 * 48));
         }
-        assert_eq!(bytes(&r, RECORDS, POOL, (REGION.0, POOL.0 - REGION.0 + 30_000 * 48 + 7)), Some(30_000 * 48));
+        let near_the_end = |records: usize, more: usize| (REGION.0 + REGION.1 - records * 48 - more, POOL.1);
+        assert_eq!(bytes(&r, RECORDS, near_the_end(30_000, 7), REGION), Some(30_000 * 48));
         // Never smaller, and nothing to do without room.
         assert_eq!(bytes(&r, 20_000, POOL, REGION), None);
         assert_eq!(bytes(&r, 5_000, POOL, REGION), None);
-        assert_eq!(bytes(&r, RECORDS, POOL, (REGION.0, POOL.0 - REGION.0 + POOL.1)), None);
+        assert_eq!(bytes(&r, RECORDS, near_the_end(20_000, 0), REGION), None);
+        // Nor in a region whose rest nobody has looked at.
+        for size in [REGION.1 - 65_536, REGION.1 + 1, 2 * REGION.1] {
+            assert_eq!(bytes(&r, RECORDS, POOL, (REGION.0, size)), None);
+        }
     }
 
     #[test]
@@ -173,7 +185,7 @@ mod tests {
             assert_eq!(bytes(&r, RECORDS, pool, REGION), None, "{pool:x?}");
         }
         assert_eq!(bytes(&r, RECORDS, POOL, (0, 0)), None);
-        assert_eq!(bytes(&r, RECORDS, POOL, (usize::MAX - 5, 10)), None);
+        assert_eq!(bytes(&r, RECORDS, POOL, (usize::MAX - 5, REGION.1)), None);
     }
 
     /// The stub run as the title runs it: rsi points at the caller's index, rdi is the record or null, eax its index.
@@ -200,8 +212,34 @@ mod tests {
         let mut index = 0;
         assert_eq!(run(&mut index, 0x1234_5678_9ABC, 5), 0x1234_5678_9ABC);
         assert_eq!((index, REFUSED.load(Ordering::Relaxed)), (5, 0));
-        assert_eq!(run(&mut index, 0, 0xDEAD), NOWHERE.0.get() as usize);
+        let here = NOWHERE.with(|nowhere| nowhere.0.get() as usize);
+        assert_eq!(run(&mut index, 0, 0xDEAD), here);
         assert_eq!((index, REFUSED.load(Ordering::Relaxed)), (77, 1));
+
+        // Threads at it together: each has a place of its own, aligned, while all of them are there.
+        const THREADS: usize = 8;
+        let together = std::sync::Barrier::new(THREADS);
+        let mut places: Vec<usize> = std::thread::scope(|s| {
+            let each: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut index = 0;
+                        together.wait();
+                        let place = run(&mut index, 0, 0xDEAD);
+                        // SAFETY: what the title does with it: 48 bytes, from this thread.
+                        unsafe { std::ptr::write_bytes(place as *mut u8, 0xA5, 48) };
+                        together.wait();
+                        assert_eq!((index, place % 64), (77, 0));
+                        place
+                    })
+                })
+                .collect();
+            each.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        places.push(here);
+        places.sort_unstable();
+        assert!(places.windows(2).all(|p| p[1] - p[0] >= 64), "{places:x?}");
+        assert_eq!(REFUSED.load(Ordering::Relaxed), 1 + THREADS as u64);
         // The title writes 48 bytes there.
         assert!(size_of::<Nowhere>() >= room().record);
         assert_eq!(room().taken.entry, &stub[stub.len() - 6..stub.len() - 1]);
