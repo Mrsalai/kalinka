@@ -100,7 +100,88 @@ struct Region {
     counts: [AtomicU64; COUNTS],
 }
 
-static REGIONS: RwLock<Vec<Region>> = RwLock::new(Vec::new());
+struct Reservations {
+    entries: Vec<Region>,
+    // No entry touches this half-open interval. Successive reservations
+    // often advance through the same gap, even below an older reservation.
+    gap: std::ops::Range<usize>,
+}
+
+impl std::ops::Deref for Reservations {
+    type Target = [Region];
+
+    fn deref(&self) -> &[Region] {
+        &self.entries
+    }
+}
+
+impl Reservations {
+    /// Record a non-empty reservation. Return which summaries (execute-read,
+    /// graphics heap) need rebuilding. Relabels may remove either label.
+    fn record(
+        &mut self,
+        base: usize,
+        len: usize,
+        kind: u32,
+        flags: u64,
+        protect: u32,
+    ) -> (bool, bool) {
+        let end = base.checked_add(len);
+        let mut lo = self.gap.start;
+        let mut hi = self.gap.end;
+        if base < lo || end.is_none_or(|e| e > hi) {
+            // On a graphics heap miss keep the original lookup and discard
+            // the hint on insertion. These placements can be deeply nested.
+            lo = 0;
+            hi = 0;
+            let existing = if flags == GRAPHICS_HEAP {
+                self.entries
+                    .iter_mut()
+                    .find(|r| r.base == base && r.len == len)
+            } else {
+                // Recover a gap during the exact-key search. Even an earlier
+                // start may reach past us, and reservations can be nested.
+                hi = usize::MAX;
+                self.entries.iter_mut().find(|r| {
+                    if r.base <= base {
+                        lo = lo.max(r.base.saturating_add(r.len));
+                    } else {
+                        hi = hi.min(r.base);
+                    }
+                    r.base == base && r.len == len
+                })
+            };
+            if let Some(r) = existing {
+                // Geometry is unchanged. Only membership in each summary matters.
+                let exec = (r.protect ^ protect) & GPU_EXECUTE_READ != 0;
+                let graphics = (r.flags == GRAPHICS_HEAP) != (flags == GRAPHICS_HEAP);
+                (r.kind, r.flags, r.protect) = (kind, flags, protect);
+                return (exec, graphics);
+            }
+        }
+        let disjoint = lo <= base && end.is_some_and(|e| e <= hi);
+        self.entries.push(Region {
+            base,
+            len,
+            kind,
+            flags,
+            protect,
+            counts: [const { AtomicU64::new(0) }; COUNTS],
+        });
+        self.gap = lo.max(end.unwrap_or(usize::MAX)).min(hi)..hi;
+        // A disjoint append cannot shadow execute-read or undo a fallback.
+        (
+            !disjoint || protect & GPU_EXECUTE_READ != 0,
+            flags == GRAPHICS_HEAP,
+        )
+    }
+}
+
+static REGIONS: RwLock<Reservations> = RwLock::new(Reservations {
+    entries: Vec::new(),
+    gap: 0..0,
+});
+
 /// The same counts for memory in no reservation.
 static OUTSIDE: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -612,7 +693,7 @@ const HEAP_INLINE: usize = 8;
 /// Inline capacity for [`WC_HEAPS`], [`COHERENT`], [`COMMITTED`],
 /// [`EXEC_READ_FAST`] and [`GRAPHICS_HEAP_FAST`].
 /// Lock-free seqlock snapshot of up to `INLINE` `[start, end)` ranges,
-/// published under `REGIONS.write()` whenever [`reserved`] mutates the table.
+/// published under `REGIONS.write()` when [`reserved`] can change the summary.
 ///
 /// A stable snapshot lets all three readers skip the region lock.
 /// `in_execute_read` and `in_graphics_heap` also avoid allocations.
@@ -1417,20 +1498,13 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
-        (r.kind, r.flags, r.protect) = (kind, flags, protect);
-    } else {
-        regions.push(Region {
-            base,
-            len,
-            kind,
-            flags,
-            protect,
-            counts: [const { AtomicU64::new(0) }; COUNTS],
-        });
+    let (exec, graphics) = regions.record(base, len, kind, flags, protect);
+    if exec {
+        publish_exec_read(&EXEC_READ_FAST, &regions);
     }
-    publish_exec_read(&EXEC_READ_FAST, &regions);
-    publish_graphics_heap(&GRAPHICS_HEAP_FAST, &regions);
+    if graphics {
+        publish_graphics_heap(&GRAPHICS_HEAP_FAST, &regions);
+    }
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
@@ -2472,6 +2546,155 @@ mod tests {
                 done_ref.store(true, Release);
             });
         });
+    }
+
+    #[test]
+    fn reservation_gap_respects_both_edges_and_relabels() {
+        let mut table = Reservations {
+            entries: Vec::new(),
+            gap: 0..0,
+        };
+        assert_eq!(
+            table.record(100, 8, 0, GRAPHICS_HEAP, GPU_EXECUTE_READ),
+            (true, true)
+        );
+        assert!(table.gap.is_empty());
+        assert_eq!(table.record(10, 4, 0, 0, 4), (false, false));
+        assert_eq!(table.gap, 14..100);
+        table[1].counts[0].store(7, Relaxed);
+        assert_eq!(
+            table.record(10, 4, 1, GRAPHICS_HEAP, GPU_EXECUTE_READ),
+            (true, true)
+        );
+        assert_eq!(table.len(), 2);
+        assert_eq!(table[1].counts[0].load(Relaxed), 7);
+        assert_eq!(
+            (table[1].kind, table[1].flags, table[1].protect),
+            (1, GRAPHICS_HEAP, GPU_EXECUTE_READ)
+        );
+        assert_eq!(table.gap, 14..100);
+        assert_eq!(table.record(10, 4, 2, GRAPHICS_HEAP, 4), (true, false));
+        assert_eq!(table.record(10, 4, 3, 0, 4), (false, true));
+        assert_eq!(table.record(10, 4, 4, 1, 0x2004), (false, false));
+        assert_eq!(table.record(10, 4, 5, 1, GPU_EXECUTE_READ), (true, false));
+        assert_eq!(
+            table.record(10, 4, 6, GRAPHICS_HEAP, GPU_EXECUTE_READ),
+            (false, true)
+        );
+        assert_eq!(table.record(10, 4, 7, 0, 4), (true, true));
+        assert_eq!(table[1].counts[0].load(Relaxed), 7);
+        assert_eq!((table[1].kind, table[1].flags, table[1].protect), (7, 0, 4));
+        assert_eq!(table.record(14, 86, 0, 0, 4), (false, false));
+        assert!(table.gap.is_empty());
+        assert_eq!(table.record(99, 2, 0, 0, 4), (true, false));
+        assert_eq!(table.record(102, 2, 0, 0, 4), (true, false));
+        assert_eq!(table.gap.start, 108);
+        assert_eq!(table.record(108, 8, 0, GRAPHICS_HEAP, 4), (false, true));
+        assert_eq!(table.record(116, 8, 0, 0, GPU_EXECUTE_READ), (true, false));
+        assert_eq!(table.record(117, 1, 0, 0, 4), (true, false));
+        let snap: RangeSnapshot<HEAP_INLINE> = RangeSnapshot::new();
+        publish_exec_read(&snap, &table);
+        assert_eq!(snap.copy_u64(), None);
+    }
+
+    #[test]
+    fn reservation_gap_rejects_overflow_and_crossing_the_next_start() {
+        let mut table = Reservations {
+            entries: Vec::new(),
+            gap: 0..0,
+        };
+        assert_eq!(table.record(100, 10, 0, 0, 4), (false, false));
+        assert_eq!(table.record(40, 10, 0, 0, 4), (false, false));
+        assert_eq!(table.record(50, 51, 0, 0, 4), (true, false));
+        assert!(table.gap.is_empty());
+        assert_eq!(table.record(usize::MAX - 4, 8, 0, 0, 4), (true, false));
+        assert!(table.gap.is_empty());
+        assert_eq!(table.record(usize::MAX, 1, 0, 0, 4), (true, false));
+        assert_eq!(
+            table.record(usize::MAX, 1, 0, GRAPHICS_HEAP, 4),
+            (false, true)
+        );
+        assert_eq!(table.len(), 5);
+        assert_eq!(table.record(110, usize::MAX - 114, 0, 0, 4), (false, false));
+        assert_eq!(table.record(usize::MAX - 3, 1, 0, 0, 4), (true, false));
+    }
+
+    #[test]
+    fn reserved_keeps_snapshots_current() {
+        // Only the child running this test alone may populate the global tables.
+        let args = [
+            "--exact",
+            "regions::tests::reserved_keeps_snapshots_current",
+            "--nocapture",
+        ];
+        if !std::env::args_os()
+            .skip(1)
+            .eq(args.map(std::ffi::OsString::from))
+        {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(args)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let exec = RangeSnapshot::<HEAP_INLINE>::new();
+        let heap = RangeSnapshot::<HEAP_INLINE>::new();
+        let versions = || {
+            (
+                EXEC_READ_FAST.seq.load(Relaxed),
+                GRAPHICS_HEAP_FAST.seq.load(Relaxed),
+            )
+        };
+        for (base, len, flags, protect) in [
+            (18, 2, GRAPHICS_HEAP, 4),
+            (2, 4, 0, GPU_EXECUTE_READ), // miss below the first reservation
+            (6, 2, 0, 4),                // disjoint hit, neither summary changes
+            (8, 4, GRAPHICS_HEAP, 4),
+            (12, 2, GRAPHICS_HEAP, 4), // adjacent
+            (14, 4, GRAPHICS_HEAP, 4), // bridge both runs
+            (14, 4, 0, 4),
+            (14, 4, GRAPHICS_HEAP, 4),
+            (2, 4, 0, 4),
+            (2, 4, 0, GPU_EXECUTE_READ),
+            (3, 1, 0, 4), // shadow execute-read, forcing fallback
+            (2, 4, 0, 4), // leave fallback
+            (2, 4, 0, GPU_EXECUTE_READ),
+        ] {
+            let before = versions();
+            reserved(base, len, 0, flags, protect, false);
+            {
+                let table = REGIONS.read().unwrap();
+                if base == 6 {
+                    assert_eq!(table.gap, 8..18);
+                    assert_eq!(versions(), before);
+                }
+                publish_exec_read(&exec, &table);
+                publish_graphics_heap(&heap, &table);
+            }
+            // Compare the actual snapshots too: a permanent fallback could
+            // otherwise return the right answers through the slow path.
+            assert_eq!(EXEC_READ_FAST.copy_u64(), exec.copy_u64());
+            assert_eq!(GRAPHICS_HEAP_FAST.copy_u64(), heap.copy_u64());
+            assert_eq!(graphics_heap(), heap.copy_u64().unwrap());
+            let ranges = with_flags(GRAPHICS_HEAP);
+            for at in 0..=20 {
+                for end in at..=21 {
+                    let slow = in_execute_read_slow(&REGIONS.read().unwrap(), at, end.max(at + 1));
+                    assert_eq!(in_execute_read(at, end - at), slow);
+                    let covered =
+                        (at..end).all(|p| ranges.iter().any(|&(b, n)| b <= p && p < b + n));
+                    assert_eq!(in_graphics_heap(at, end), covered);
+                }
+            }
+        }
+        assert!(EXEC_READ_FAST.copy_u64().is_none());
     }
 
     #[test]
