@@ -1,7 +1,7 @@
 //! Run in a fresh process. The title feed and its shadow live until exit.
 use super::{
     CopyBatch, FINISHED, HEAP_SCATTER, HeapScatter, PreludeSends, STARTED, bury, heap_scatter_on,
-    host, keep_small, small_scatter,
+    host, keep_small, prepend_batch, scatter_alias_barrier, small_scatter,
 };
 use crate::heapfeed::{self, Event};
 use crate::hostmem::Pool;
@@ -66,23 +66,24 @@ fn mixed_heap_scatter_d3d12() {
     let back = host.read_back_buffer(Pool::ReadBack, SIZE as u64).unwrap();
     let alias_back = host.read_back_buffer(Pool::ReadBack, length).unwrap();
 
-    // Isolate the initial whole-heap fill, then test direct and deferred
-    // submissions both with and without a later overlapping copy.
+    // Isolate the initial whole-heap fill, then test copy-only drains and
+    // graphics preludes both with and without a later overlapping copy.
     for pass in 0..=4usize {
         let mut prelude = (pass >= 3).then(PreludeSends::default);
         let mut batch = CopyBatch::new();
         let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let number = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
-        let before = scatter.sent.load(Ordering::Relaxed);
+        let before = scatter.sent_graphics_fence.load(Ordering::Acquire);
+        let graphics_before = submitted[GRAPHICS];
         let mut alias_expected = Vec::new();
         if pass == 0 {
-            host.heap_send(number, None, &mut batch);
+            host.heap_send(&mut submitted, number, None, &mut batch);
         } else {
             let salt = (pass * 43) as u8;
             write(title, LINE, 48 << 10, salt);
-            host.heap_send(number, prelude.as_mut(), &mut batch);
+            host.heap_send(&mut submitted, number, prelude.as_mut(), &mut batch);
             batch.flush(host, number);
-            assert_eq!(scatter.sent.load(Ordering::Relaxed), before);
+            assert_eq!(scatter.sent_graphics_fence.load(Ordering::Acquire), before);
             assert_eq!(scatter.waited.load(Ordering::Relaxed), before);
 
             // These clusters require chronological resolution around each
@@ -102,10 +103,11 @@ fn mixed_heap_scatter_d3d12() {
                     (salt + 19).wrapping_add(row as u8),
                 );
             }
-            host.heap_send(number, prelude.as_mut(), &mut batch);
+            host.heap_send(&mut submitted, number, prelude.as_mut(), &mut batch);
+            assert_eq!(scatter.sent_graphics_fence.load(Ordering::Acquire), before);
+            assert_eq!(submitted[GRAPHICS], graphics_before);
             if let Some(p) = prelude.as_mut() {
                 assert!(p.heap_scatter.is_some() && !p.is_empty());
-                assert_eq!(scatter.sent.load(Ordering::Relaxed), before);
                 // Read the alias in the same ExecuteCommandLists as the
                 // scatter, after its aliasing barrier and before later copies.
                 alias_expected.extend_from_slice(&title[LINE..]);
@@ -113,29 +115,36 @@ fn mixed_heap_scatter_d3d12() {
                 // SAFETY: distinct buffers of length bytes, held through the fence.
                 unsafe {
                     list.CopyBufferRegion(&alias_back, 0, &alias, 0, length);
+                    list.ResourceBarrier(&[scatter_alias_barrier(&alias)]);
                     list.Close().unwrap();
                 }
                 p.push(list.cast().unwrap());
                 keep_small(number, (lease, list), Vec::new());
-            } else {
-                assert_eq!(scatter.sent.load(Ordering::Relaxed), before + 1);
             }
             if pass % 2 == 0 {
                 write(title, LINE + 32, 24 << 10, salt.wrapping_add(101));
-                host.heap_send(number, prelude.as_mut(), &mut batch);
+                host.heap_send(&mut submitted, number, prelude.as_mut(), &mut batch);
                 assert!(
                     prelude
                         .as_ref()
                         .is_none_or(|p| p.is_empty() && p.heap_scatter.is_none())
                 );
-                assert_eq!(scatter.sent.load(Ordering::Relaxed), before + 1);
-                assert_eq!(scatter.waited.load(Ordering::Relaxed), before + 1);
+                let expected = if prelude.is_some() {
+                    submitted[GRAPHICS]
+                } else {
+                    before
+                };
+                assert_eq!(
+                    scatter.sent_graphics_fence.load(Ordering::Acquire),
+                    expected
+                );
+                assert_eq!(scatter.waited.load(Ordering::Relaxed), expected);
             }
             if pass == 4 {
                 batch.flush(host, number);
                 // One slot belongs to the scatter above. Fill all remaining
                 // slots before another eligible drain forces the copy fallback.
-                for _ in 1..8 {
+                for _ in 1..small_scatter::MAX_SLOTS {
                     scatter
                         .acquire(host, number, 16, true)
                         .expect("reserve scatter slot");
@@ -149,7 +158,7 @@ fn mixed_heap_scatter_d3d12() {
                         (row as u8).wrapping_add(53),
                     );
                 }
-                host.heap_send(number, prelude.as_mut(), &mut batch);
+                host.heap_send(&mut submitted, number, prelude.as_mut(), &mut batch);
             }
         }
         batch.flush(host, number);
@@ -158,16 +167,28 @@ fn mixed_heap_scatter_d3d12() {
             // flushed its prelude before the overlapping copy above.
             if pass == 3 {
                 let mut lists = Vec::new();
-                p.prepend_into(&mut lists, &mut []);
+                let mut ends = Vec::new();
+                prepend_batch(&mut p.lists, &mut lists, &mut ends, false);
                 assert!(!lists.is_empty());
                 host.behind_copies(GRAPHICS);
-                host.send_groups(&mut submitted, GRAPHICS, &lists, &[])
+                let (_, mark) = host
+                    .send_groups(&mut submitted, GRAPHICS, &lists, &ends)
                     .unwrap();
-                p.finish(host);
+                host.card_sent_at(GRAPHICS, mark);
+                p.finish(mark);
             } else {
-                assert!(p.is_empty());
+                assert!(p.is_empty() && p.heap_scatter.is_none());
             }
         }
+        // Graphics fence values also count the readbacks. Compare against
+        // this submission's real mark, not a count of scatter dispatches.
+        let expected = if pass >= 3 {
+            assert!(submitted[GRAPHICS] > graphics_before);
+            submitted[GRAPHICS]
+        } else {
+            assert_eq!(submitted[GRAPHICS], graphics_before);
+            before
+        };
         host.behind_copies(GRAPHICS);
         let (lease, list) = host.small_list().unwrap();
         // SAFETY: both resources cover SIZE bytes. A separate execute follows
@@ -189,8 +210,8 @@ fn mixed_heap_scatter_d3d12() {
             assert_eq!(fence.GetCompletedValue(), value, "graphics device removed");
         }
         assert_eq!(
-            scatter.sent.load(Ordering::Relaxed),
-            before + u64::from(pass != 0)
+            scatter.sent_graphics_fence.load(Ordering::Acquire),
+            expected
         );
         assert!(!heapfeed::queued());
         FINISHED.store(number, Ordering::Release);

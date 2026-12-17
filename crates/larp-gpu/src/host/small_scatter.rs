@@ -1,7 +1,7 @@
 //! Opt-in GPU packing for the disjoint, zero-gap tail of a heap drain.
 //! Normal scatter uses the original 16-byte layout and its own upload sources.
 
-use super::{HEAP_SCATTER, HeapScatter, ScatterEntry, host, transition};
+use super::{CopyUp, HEAP_SCATTER, HeapScatter, ScatterEntry, ScatterGroup, host, transition};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -148,7 +148,8 @@ impl Layout {
     pub(super) unsafe fn record(
         &self,
         list: &ID3D12GraphicsCommandList,
-        groups: &[(&ID3D12Resource, Vec<ScatterEntry>)],
+        groups: &[ScatterGroup],
+        copies: &[CopyUp<&ID3D12Resource>],
         table: &ID3D12Resource,
         data: *mut u8,
         packed: &ID3D12Resource,
@@ -163,9 +164,10 @@ impl Layout {
             )]);
             list.CopyBufferRegion(packed, 0, table, 0, self.table_bytes);
             let mut index = 0;
-            for ((upload, entries), span) in groups.iter().zip(&self.spans) {
-                list.CopyBufferRegion(packed, span.to, *upload, span.from, span.len);
-                for &e in entries {
+            for (group, span) in groups.iter().zip(&self.spans) {
+                let upload = copies[group.source_index].from;
+                list.CopyBufferRegion(packed, span.to, upload, span.from, span.len);
+                for &e in &group.entries {
                     let src = span.to + (u64::from(e.src_off) - span.from);
                     data.cast::<Entry>().add(index).write(encode(src as u32, e));
                     index += 1;
