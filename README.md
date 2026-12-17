@@ -36,6 +36,8 @@ If a PlayStation controller does not respond, install **SDL3** under **Runtimes*
 
 If the mouse pointer stays visible while you use a controller, try setting `LARP_HIDE_PAD_CURSOR=1`. You can also edit `bindings.ini` during play. The game reloads saved changes automatically.
 
+Gym workouts press and release the mouse-button triggers instantly by default. To get the earlier gradual feel, where a held click raises the weight smoothly and a release lowers it slowly, set `WorkoutTriggers = soft` in `bindings.ini`. `WorkoutTriggers = instant` restores the default.
+
 ### GUI launcher
 
 Keep `vodka-launcher.exe` beside `vodka.exe`. Start on **Play**, choose your game folder and install the recommended files under **Runtimes**. Use **Repair** for files that fail verification. Set graphics options on **Play** and remap keys in **Settings → Controls**. Changes save automatically. If the launcher reports a missing Microsoft Edge WebView2 Runtime, install or repair the Evergreen Runtime and reopen the launcher. The `vodka.exe` command line works without WebView2.

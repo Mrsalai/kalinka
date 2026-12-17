@@ -504,6 +504,8 @@ MoveLeft = A
 MoveRight = D
 Sprint = none
 SprintMode = tap
+# Gym workouts: instant = clicks press and release at once, soft = held clicks ramp up and down.
+WorkoutTriggers = instant
 RT = Mouse1
 LT = Mouse2
 A = Shift, Enter
@@ -601,6 +603,9 @@ struct Bindings {
     /// LT/RT holds and their top-row decrease/increase keys. Zero means unavailable.
     light_triggers: [u8; 2],
     trigger_trim: [[u8; 2]; 2],
+    /// `WorkoutTriggers = soft`: gym clicks use the gradual drill ramp instead of
+    /// instant presses (the earlier feel; #3694).
+    soft_workout_triggers: bool,
 }
 
 /// Resolve collisions once per bindings revision. Keep the original lists for
@@ -985,6 +990,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         right_stick_mouse: 0x12,
         light_triggers: [0; 2],
         trigger_trim: [[0; 2]; 2],
+        soft_workout_triggers: false,
     };
     let mut focus_explicit = false;
     let mut horn_explicit = false;
@@ -1018,6 +1024,14 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         }
         if out.eq_ignore_ascii_case("MenuMouse") {
             b.aim.menus = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("WorkoutTriggers") || out.eq_ignore_ascii_case("workout_triggers") {
+            b.soft_workout_triggers = match input.trim().to_ascii_lowercase().as_str() {
+                "instant" => false,
+                "soft" => true,
+                _ => return Err(err()),
+            };
             continue;
         }
         if out.eq_ignore_ascii_case("SprintMode") {
@@ -1847,13 +1861,13 @@ enum TriggerMode {
 }
 
 impl TriggerMode {
-    fn select(available: bool, seat: Seat, context: TriggerContext, manual: bool) -> Self {
+    fn select(available: bool, seat: Seat, context: TriggerContext, manual: bool, soft_workouts: bool) -> Self {
         if !available {
             Self::Off
         } else if seat == Seat::None && context == TriggerContext::Drill {
             Self::Scripted
         } else if seat == Seat::None && context == TriggerContext::Digital {
-            Self::Digital
+            if soft_workouts { Self::Scripted } else { Self::Digital }
         } else if manual {
             Self::Manual(seat)
         } else {
@@ -2584,6 +2598,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         actual_seat,
         triggers,
         rs_mouse_held,
+        b.soft_workout_triggers,
     );
     m.triggers.step(now, mode, [aiming, b.axes[1].iter().copied().any(&held)], mode.trim(b, held));
     // Both workouts and drills expect literal LT/RT even on a remapped layout.
@@ -3285,7 +3300,7 @@ mod tests {
         let held = |vk| key_held(&keys, vk);
         let manual = manual_stick_held(b, false, held);
         let seat = control_seat(actual_seat, true, manual, StickContext::Idle);
-        let mode = TriggerMode::select(available, actual_seat, context, manual);
+        let mode = TriggerMode::select(available, actual_seat, context, manual, b.soft_workout_triggers);
         let down = [0, 1].map(|i| b.axes[i].iter().copied().any(&held));
         mouse.triggers.step(now, mode, down, mode.trim(b, held));
         let mut controls = GameplayControls::default();
@@ -3327,6 +3342,37 @@ mod tests {
         assert_eq!(world(108, &[1, 2]), [1.0, 0.0]);
         assert_eq!(world(109, &[]), [0.0; 2]);
         assert_eq!(world(110, &[1]), [0.0, 1.0]);
+    }
+
+    #[test]
+    fn soft_workout_triggers_ramp_held_clicks_and_release_gradually() {
+        assert!(!parse(DEFAULT_BINDINGS_INI).unwrap().soft_workout_triggers);
+        assert!(parse("WorkoutTriggers = Soft").unwrap().soft_workout_triggers);
+        assert!(!parse("workout_triggers = instant").unwrap().soft_workout_triggers);
+        assert!(parse("WorkoutTriggers = 1").is_err());
+        let b = parse(&format!("{DEFAULT_BINDINGS_INI}\nWorkoutTriggers = soft")).unwrap();
+        let mut mouse = Mouse::default();
+        let at = Instant::now();
+        let mut press = |ms, keys: &[u8]| {
+            let sample = sample_triggers(
+                &mut mouse, &b, at + Duration::from_millis(ms), Seat::None, TriggerContext::Digital, true, keys,
+            );
+            assert!(!sample.retain_taps);
+            [sample.pad.left_trigger, sample.pad.right_trigger]
+        };
+        let close = |got: [f32; 2], want: [f32; 2]| {
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-4), "{got:?} != {want:?}");
+        };
+        // Holding RT (Mouse1) raises it 0.8 per second instead of jumping to 1.0.
+        close(press(0, &[1]), [0.0, 0.0]);
+        close(press(100, &[1]), [0.0, 0.08]);
+        close(press(200, &[1]), [0.0, 0.16]);
+        // Releasing lowers it 0.6 per second instead of dropping to 0.0.
+        close(press(300, &[]), [0.0, 0.1]);
+        close(press(400, &[]), [0.0, 0.04]);
+        close(press(500, &[]), [0.0, 0.0]);
+        // The light-hold keys still pin an exact pressure.
+        close(press(600, b"UO"), [0.5; 2]);
     }
 
     #[test]
