@@ -12,6 +12,7 @@ export type Language =
   | 'ru'
   | 'it'
   | 'pl'
+  | 'hu'
   | 'tr'
   | 'ja'
   | 'ko'

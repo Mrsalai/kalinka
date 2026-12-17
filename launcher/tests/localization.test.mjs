@@ -34,6 +34,7 @@ test('Windows display language, regional aliases and manual overrides', async ()
   ]) assert.equal(systemLocale([tag]), expected)
   assert.equal(systemLocale(['?', 'ko-KR']), 'ko')
   assert.equal(systemLocale(['ja-JP']), 'ja')
+  assert.equal(systemLocale(['hu-HU']), 'hu')
   assert.equal(await setLanguage('auto', 'ar-EG'), 'auto')
   assert.deepEqual(document.documentElement, { lang: 'ar', dir: 'rtl' })
   assert.match(t('Play'), /\p{Script=Arabic}/u)
@@ -119,7 +120,7 @@ test('localized Auto selection follows profile changes without overwriting the s
     refreshSettingsViewPreservingFocus() { html = state.renderUpscalerModeSelectHtml('quick-upscaler-mode') },
   }
   runInNewContext(launcherScript([cases, ...functions].map(node => node.getText()).join('\n')), state)
-  assert.equal(languages.length, 13)
+  assert.equal(languages.length, 14)
   for (const code of ['en', ...languages]) {
     await setLanguage(code, null)
     const hint = t(friendlyDescriptions.upscaler_mode)
