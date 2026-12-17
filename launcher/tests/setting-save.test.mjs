@@ -10,7 +10,7 @@ import { automaticProvider, vendor } from '../src/runtimePlan.ts'
 const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
   'generatorSelect', 'detectHardware', 'compactGpuName', 'getFieldDimState', 'presetOverrides', 'renderQuickGraphicsInner', 'renderTitleSettingRow', 'refreshSettings',
-  'formatSliderReadout', 'autoDetail', 'withAutoDetail',
+  'formatSliderReadout', 'autoDetail', 'autoProviderDetail', 'withAutoDetail', 'dlssFgStackState',
 ]
 const variables = ['TITLE_CASE']
 const launcherState = statements.find(node => ts.isClassDeclaration(node) && node.name.text === 'LauncherState')
@@ -381,8 +381,12 @@ test('Frame Warp is an NVIDIA switch that can always be turned off', () => {
 
 test('Auto buttons name the value the launcher knows it resolves to (#3498)', () => {
   const autoLabel = (app, key, options) => app.withAutoDetail(key, options).find(opt => opt.value === 'default').label
-  const app = launcher(nvidia, {})
+  const verified = ids => ids.map(id => ({ id, status: 'Verified' }))
+  const rtx = (arch, gpu = 'NVIDIA GeForce RTX 4070') => ({ vendorId: 0x10de, arch, gpu })
+  const app = launcher(rtx('ada'), {})
   app.t = (text, ...args) => text.replace(/\{(\d+)\}/g, (_, i) => args[i])
+  app.runtimesChecked = true
+  app.packages = verified(['dlss', 'streamline', 'mfg'])
   app.definitions.set('reflex', { defaultDetail: 'on' })
   app.definitions.set('vignette', { defaultDetail: 'on' })
   app.definitions.set('upscaler', { defaultDetail: 'DLSS where the card has it, else FSR' })
@@ -393,6 +397,23 @@ test('Auto buttons name the value the launcher knows it resolves to (#3498)', ()
   app.hardwarePending = false
   assert.equal(autoLabel(app, 'upscaler', segmentedTitleControls.upscaler), 'Auto (DLSS)')
   assert.equal(autoLabel(app, 'frame_generator', segmentedTitleControls.frame_generator), 'Auto (DLSS)')
+  // RTX 30: DLSS upscaling, but no DLSS frame generation, so no claim.
+  app.hardware = rtx('ampere', 'NVIDIA GeForce RTX 3070')
+  assert.equal(autoLabel(app, 'upscaler', segmentedTitleControls.upscaler), 'Auto (DLSS)')
+  assert.equal(autoLabel(app, 'frame_generator', segmentedTitleControls.frame_generator), 'Auto')
+  // GTX 16 is Turing without DLSS: the runtime uses FSR, the label claims nothing.
+  app.hardware = rtx('turing', 'NVIDIA GeForce GTX 1660 SUPER')
+  assert.equal(autoLabel(app, 'upscaler', segmentedTitleControls.upscaler), 'Auto')
+  // DLSS runtime missing or not checked yet: the runtime cannot take DLSS.
+  app.hardware = rtx('ada')
+  app.packages = verified(['streamline', 'mfg'])
+  assert.equal(autoLabel(app, 'upscaler', segmentedTitleControls.upscaler), 'Auto')
+  assert.equal(autoLabel(app, 'frame_generator', segmentedTitleControls.frame_generator), 'Auto')
+  app.packages = verified(['dlss'])
+  assert.equal(autoLabel(app, 'upscaler', segmentedTitleControls.upscaler), 'Auto (DLSS)')
+  assert.equal(autoLabel(app, 'frame_generator', segmentedTitleControls.frame_generator), 'Auto')
+  app.runtimesChecked = false
+  assert.equal(autoLabel(app, 'upscaler', segmentedTitleControls.upscaler), 'Auto')
   app.hardware = amd
   assert.equal(autoLabel(app, 'upscaler', segmentedTitleControls.upscaler), 'Auto (FSR)')
   app.hardware = intel
