@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use larp_shader::emit::host::{self, Host};
 use larp_shader::emit::{self, validator::Validator};
 use larp_shader::structure::{self, Atom, LaneExit};
@@ -222,6 +222,13 @@ pub fn run(
     let paths = crate::default_paths(paths)?;
     // As the layer does, with our replacements (`shader_replace`).
     shader_replace::open().map_err(anyhow::Error::msg)?;
+    // `LARP_TRANSLATE_PROFILE=<nvidia|amd|amd-rdna2|amd-rdna4|amd-wine>`: translate as the layer
+    // does on that GPU family (the digests' stand-in), so offline register checks
+    // (`scripts/shader-census`) see the DXIL the game would send that driver.
+    if let Ok(profile) = std::env::var("LARP_TRANSLATE_PROFILE") {
+        let selected = larp_gpu::TranslationProfile::parse(profile.trim()).context("unknown LARP_TRANSLATE_PROFILE")?;
+        larp_gpu::stand_in_for(selected).map_err(anyhow::Error::msg)?;
+    }
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
@@ -379,6 +386,13 @@ fn translate(
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    // `LARP_TRANSLATE_ONLY=<hash>[,<hash>...]`: only these programs (prefixes of the logged
+    // hash), for offline register checks of a few (`scripts/shader-census`).
+    if let Ok(only) = std::env::var("LARP_TRANSLATE_ONLY")
+        && !only.split(',').map(str::trim).any(|h| !h.is_empty() && hash.starts_with(h))
+    {
+        return;
+    }
     let _zone = larp_tracy::zone!("translate (offline)", "{hash}");
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;
