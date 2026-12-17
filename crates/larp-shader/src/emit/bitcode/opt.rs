@@ -2286,6 +2286,9 @@ impl Module {
                 self.drop_dead();
             }
             self.narrow_raw_loads();
+            if passes & REUSE != 0 {
+                self.reuse_local_buffer_loads();
+            }
         }
         if passes & DEAD != 0 {
             self.dedup_discards();
@@ -4324,6 +4327,60 @@ impl Module {
                 }
                 self.blocks[block].body.push(i);
             }
+        }
+    }
+
+    /// Narrowing masks can make two reads identical after the last merge.
+    /// Key on the entire call, including overload, mask, alignment and the
+    /// actual row SSA value (which can include the NVIDIA host zero).
+    fn reuse_local_buffer_loads(&mut self) {
+        let effects = self.effects();
+        let mut seen = FxHashMap::default();
+        let mut repl = Vec::new();
+        let mut uses = None;
+        for blk in &self.blocks {
+            seen.clear();
+            for (pos, &id) in blk.body.iter().enumerate() {
+                if self.class(&effects, id) == Effect::Writes {
+                    seen.clear();
+                    continue;
+                }
+                let Op::Call(f, args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                let name = &self.funcs[*f as usize].name;
+                if !name.starts_with("dx.op.cbufferLoadLegacy.")
+                    && !name.starts_with("dx.op.rawBufferLoad.")
+                    && !name.starts_with("dx.op.bufferLoad.")
+                {
+                    continue;
+                }
+                let first = seen.entry((*f, args.as_slice())).or_insert((pos, id));
+                if pos - first.0 > 16 {
+                    *first = (pos, id);
+                } else if first.1 != id {
+                    // Require all uses to be local extracts within the same
+                    // window. In particular, never extend a value over an edge.
+                    let end = (first.0 + 17).min(blk.body.len());
+                    let extracts = blk.body[pos + 1..end]
+                        .iter()
+                        .filter(|&&i| {
+                            matches!(self.insts[i as usize].op, Op::Extract(V::Inst(x), _) if x == id)
+                        })
+                        .count();
+                    let counts = uses.get_or_insert_with(|| self.instruction_uses());
+                    if extracts == counts[id as usize] as usize {
+                        repl.push((id, first.1));
+                    }
+                }
+            }
+        }
+        if !repl.is_empty() {
+            let mut values = vec![None; self.insts.len()];
+            for (id, first) in repl {
+                values[id as usize] = Some(V::Inst(first));
+            }
+            self.rewrite_values(&values);
         }
     }
 
@@ -14139,6 +14196,84 @@ mod tests {
                 assert_eq!(input, f);
             }
         }
+    }
+
+    #[test]
+    fn late_buffer_reuse_stays_local_and_stops_at_writes() {
+        for hazard in 0..7 {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let four = s.m.i32(4);
+            let handle = s.heap_handle(b, zero, false, false, (11 | 0x1000, 0));
+            let ptr = s.m.global("out", s.t.i32, 3);
+            let first = raw(&mut s, b, handle, zero, true);
+            let mut at = b;
+            match hazard {
+                1 => s.m.store(b, ptr, four),
+                2 => {
+                    s.m.atomic(b, super::super::Rmw::Add, ptr, four);
+                }
+                3 => {
+                    s.op(b, "barrier", Attr::NoDuplicate, s.t.void, 80, &[four]);
+                }
+                4 => {
+                    at = s.m.new_block();
+                    s.m.terminate(b, Term::Br(at));
+                }
+                5 => {
+                    for _ in 0..16 {
+                        s.m.load(b, ptr);
+                    }
+                }
+                _ => {}
+            }
+            // Reuse the exact guarded address emitted by Shader::op.
+            let Op::Call(f, args) = instruction(&s.m, first).clone() else { unreachable!() };
+            let second = s.m.call(at, V::Func(f), args);
+            if hazard == 6 {
+                // Both loads fit, but the only user falls outside the window.
+                for _ in 0..16 {
+                    s.m.load(at, ptr);
+                }
+            }
+            let x = s.m.extract(at, second, 0);
+            s.m.terminate(at, Term::Ret);
+            s.m.reuse_local_buffer_loads();
+            let expected = if hazard == 0 { first } else { second };
+            assert!(
+                matches!(instruction(&s.m, x), Op::Extract(v, 0) if *v == expected),
+                "hazard {hazard}"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_buffer_reuse_requires_the_same_element_offset() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let four = s.m.i32(4);
+        let handle = s.heap_handle(b, zero, false, false, (12, 16));
+        let first = s.op(
+            b,
+            "bufferLoad.f32",
+            Attr::ReadOnly,
+            s.t.res_ret,
+            68,
+            &[handle, zero, zero],
+        );
+        let Op::Call(f, args) = instruction(&s.m, first).clone() else { unreachable!() };
+        let mut shifted = args.clone();
+        shifted[3] = four;
+        let other = s.m.call(b, V::Func(f), shifted);
+        let same = s.m.call(b, V::Func(f), args);
+        let x = s.m.extract(b, same, 0);
+        let y = s.m.extract(b, other, 0);
+        s.m.terminate(b, Term::Ret);
+        s.m.reuse_local_buffer_loads();
+        assert!(matches!(instruction(&s.m, x), Op::Extract(v, 0) if *v == first));
+        assert!(matches!(instruction(&s.m, y), Op::Extract(v, 0) if *v == other));
     }
 
     #[test]
