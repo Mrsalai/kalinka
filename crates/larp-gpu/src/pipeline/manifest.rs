@@ -265,7 +265,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RT_SLAB_HEAPS",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
+const RUNTIME_ONLY_PREFIXES: [&str; 4] =
+    ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP", "LARP_PADSPEAKER"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1119,6 +1120,9 @@ mod tests {
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
         }
         for knob in RUNTIME_ONLY {
+            assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+        }
+        for knob in ["LARP_PADSPEAKER", "LARP_PADSPEAKER_GAIN_DB", "LARP_PADSPEAKER_SCANNER_EQ_DB"] {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
     }
