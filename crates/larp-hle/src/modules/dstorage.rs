@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -183,7 +183,7 @@ extern "system" fn create_status_array(
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries },
+        StatusArray::new(entries, packet_order()),
     );
     put(out, array)
 }
@@ -380,6 +380,30 @@ static FILE_VTABLE: Methods<8> = Methods([
 
 struct StatusArray {
     entries: Box<[AtomicI32]>,
+    // Scheduling hints only. Leave the status result and its ordering untouched.
+    first_poll: Box<[AtomicU64]>,
+}
+
+impl StatusArray {
+    fn new(entries: Box<[AtomicI32]>, order: PacketOrder) -> Self {
+        let count = if order == PacketOrder::Off { 0 } else { entries.len() };
+        Self { entries, first_poll: (0..count).map(|_| AtomicU64::new(0)).collect() }
+    }
+
+    fn begin(&self, index: usize) {
+        if let Some(first) = self.first_poll.get(index) {
+            // Odd tokens identify an unpolled generation. A delayed poll
+            // must not stamp a reused array slot with the previous wait.
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            first.store(NEXT.fetch_add(2, Ordering::Relaxed), Ordering::Relaxed);
+        }
+        self.entries[index].store(E_PENDING, Ordering::Release);
+    }
+}
+
+fn poll_clock_us() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    1 + START.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -388,10 +412,15 @@ type Array = *mut Instance<StatusArray>;
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
-    let entries = &unsafe { &*this }.state.entries;
-    entries
-        .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+    let array = &unsafe { &*this }.state;
+    let Some(entry) = array.entries.get(index as usize) else { return E_INVALIDARG };
+    let Some(first) = array.first_poll.get(index as usize) else { return entry.load(Ordering::Acquire) };
+    let token = first.load(Ordering::Relaxed);
+    let result = entry.load(Ordering::Acquire);
+    if result == E_PENDING && token & 1 != 0 {
+        let _ = first.compare_exchange(token, poll_clock_us() << 1, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    result
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -544,7 +573,25 @@ const STAGING: u64 = 32 << 20;
 /// winner before `Lanes::start_read` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PacketOrder {
+    Off,
+    Tail,
+    Oldest,
+}
+
+fn packet_order() -> PacketOrder {
+    static ORDER: OnceLock<PacketOrder> = OnceLock::new();
+    *ORDER.get_or_init(|| match std::env::var("LARP_PACKET_ORDER").as_deref() {
+        Ok("tail") => PacketOrder::Tail,
+        Ok("oldest") => PacketOrder::Oldest,
+        _ => PacketOrder::Off,
+    })
+}
+
 struct Lanes {
+    packet_order: PacketOrder,
+    packet_overrides: u8,
     lanes: HashMap<u64, Lane>,
     next_id: u64,
     /// Submission order over all queues.
@@ -718,6 +765,8 @@ fn scheduler() -> Option<&'static Scheduler> {
     *STARTED.get_or_init(|| {
         let scheduler = SCHEDULER.get_or_init(|| Scheduler {
             lanes: Mutex::new(Lanes {
+                packet_order: packet_order(),
+                packet_overrides: 0,
                 lanes: HashMap::new(),
                 next_id: 0,
                 next_seq: 0,
@@ -1001,6 +1050,10 @@ impl Lanes {
     /// until in-flight staging drains enough for the blocked winner (or
     /// `staged == 0` for oversized requests).
     fn start_read(&mut self, burst: bool) -> Option<Job> {
+        self.start_read_with_clock(burst, poll_clock_us)
+    }
+
+    fn start_read_with_clock(&mut self, burst: bool, now_us: impl FnOnce() -> u64) -> Option<Job> {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
@@ -1022,7 +1075,7 @@ impl Lanes {
             })
             .min_by_key(|&(k, ..)| k)?;
 
-        let id = if fits(bytes) {
+        let ordinary = if fits(bytes) {
             winner
         } else {
             let next = if can_bypass {
@@ -1058,6 +1111,33 @@ impl Lanes {
             }
             id
         };
+        // Only replace an unconstrained realtime winner. Preserve staging
+        // bypass accounting and give every fourth pick back to weighted order.
+        let mut id = ordinary;
+        if self.packet_order != PacketOrder::Off && can_bypass && ordinary == winner
+            && self.packet_overrides < 3 && self.lanes[&ordinary].class == 3
+        {
+            let now = now_us();
+            if let Some((_, _, candidate)) = self.lanes.iter().filter_map(|(&candidate, lane)| {
+                let (seq, req, ..) = lane.reads.front()?;
+                let (barrier, status) = lane.statuses.front()?;
+                if lane.class != 3 || seq >= barrier || !fits(staging_bytes(req)) {
+                    return None;
+                }
+                // Reads after this status don't count towards its remaining work.
+                if self.packet_order == PacketOrder::Tail && lane.reads.get(32).is_some_and(|r| r.0 < *barrier) {
+                    return None;
+                }
+                let first = status.first_poll()?;
+                (now.saturating_sub(first) >= 50_000).then_some((first, *seq, candidate))
+            }).min() {
+                id = candidate;
+            }
+        }
+        self.packet_overrides = if id == ordinary { 0 } else { self.packet_overrides + 1 };
+        // Charge the selected lane, but do not start new arrivals at the
+        // virtual time of a lane that jumped ahead of its peers.
+        let arrival_floor = (id != ordinary).then(|| self.lanes[&ordinary].clock);
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, request, submitted, into) = lane.reads.pop_front()?;
@@ -1072,7 +1152,7 @@ impl Lanes {
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
-        self.lane_now[class] = lane.clock;
+        self.lane_now[class] = arrival_floor.unwrap_or(lane.clock);
         lane.clock += size;
         let (_, stream_yield) = self.publish_pressure();
         Some(Job {
@@ -1464,6 +1544,13 @@ impl Drop for Status {
 }
 
 impl Status {
+    fn first_poll(&self) -> Option<u64> {
+        // SAFETY: the queued status retains its array until drop.
+        let array = &unsafe { &*self.array }.state;
+        let first = array.first_poll.get(self.index as usize)?.load(Ordering::Relaxed);
+        (first != 0 && first & 1 == 0).then_some(first >> 1)
+    }
+
     fn entry(&self) -> &AtomicI32 {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
@@ -1483,14 +1570,14 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     // SAFETY: the title passes an array we created (null tolerated).
-    let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
+    let Some(state) = (unsafe { array.as_ref() }).map(|a| &a.state) else {
         return;
     };
-    let Some(entry) = entries.get(index as usize) else {
+    if index as usize >= state.entries.len() {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
-    };
-    entry.store(E_PENDING, Ordering::Release);
+    }
+    state.begin(index as usize);
     add_ref_instance(array);
     queue(
         this,
@@ -2212,6 +2299,8 @@ mod queue_tests {
 
     fn test_lanes(staging: u64) -> Lanes {
         Lanes {
+            packet_order: PacketOrder::Off,
+            packet_overrides: 0,
             lanes: HashMap::new(),
             next_id: 0,
             next_seq: 0,
@@ -2374,6 +2463,89 @@ mod queue_tests {
             .unsubmitted.lock().unwrap()
             .push(Command::Read(QueuedRequest::new(test_req(source_size, ZLIB)), None));
         lanes.submit(id);
+    }
+
+    fn packet_fixture(reads: usize, order: PacketOrder) -> (Lanes, Status) {
+        let mut lanes = test_lanes(STAGING);
+        lanes.packet_order = order;
+        for id in [1, 2] {
+            lanes.lanes.insert(id, Lane::new(2, 128));
+        }
+        push_read(&mut lanes, 1, 32);
+        for _ in 0..reads {
+            push_read(&mut lanes, 2, 32);
+        }
+        let state = StatusArray::new(Box::new([AtomicI32::new(S_OK)]), order);
+        state.begin(0);
+        let array = Instance::create(Object::new("dstorage status array", &STATUS_VTABLE), state).cast();
+        let status = || Status { array, index: 0, submitted: Stamp::now() };
+        let observer = status();
+        add_ref_instance(array);
+        lanes.lanes[&2].unsubmitted.lock().unwrap().push(Command::Status(status()));
+        lanes.submit(2);
+        (lanes, observer)
+    }
+
+    #[test]
+    fn delayed_poll_cannot_stamp_a_reused_entry() {
+        let state = StatusArray::new(Box::new([AtomicI32::new(S_OK)]), PacketOrder::Tail);
+        state.begin(0);
+        let first = &state.first_poll[0];
+        let old = first.load(Ordering::Relaxed);
+        state.entries[0].store(S_OK, Ordering::Release);
+        state.begin(0);
+        assert!(first.compare_exchange(old, 42, Ordering::Relaxed, Ordering::Relaxed).is_err());
+        assert_eq!(first.load(Ordering::Relaxed) & 1, 1);
+    }
+
+    #[test]
+    fn packet_order_respects_poll_age_and_counts_only_reads_before_the_barrier() {
+        for (mode, reads, age, expected) in [
+            (PacketOrder::Off, 1, 50_000, 1),
+            (PacketOrder::Tail, 32, 49_999, 1),
+            (PacketOrder::Tail, 32, 50_000, 2),
+            (PacketOrder::Tail, 33, 50_000, 1),
+            (PacketOrder::Oldest, 33, 50_000, 2),
+        ] {
+            let (mut lanes, status) = packet_fixture(reads, mode);
+            push_read(&mut lanes, 2, 32);
+            assert_eq!(status.first_poll(), None);
+            assert!(!is_complete(status.array, 0));
+            let now = status.first_poll().unwrap_or(0) + age;
+            let job = lanes.start_read_with_clock(false, || now).unwrap();
+            assert_eq!(job.lane, expected);
+        }
+    }
+
+    #[test]
+    fn packet_priority_preserves_fair_turns_and_capped_fronts() {
+        let (mut lanes, status) = packet_fixture(8, PacketOrder::Tail);
+        assert!(!is_complete(status.array, 0));
+        let now = status.first_poll().unwrap() + 50_000;
+        for expected in [2, 2, 2, 1] {
+            let job = lanes.start_read_with_clock(false, || now).unwrap();
+            assert_eq!(job.lane, expected);
+            assert_eq!(lanes.lane_now[3], 0);
+        }
+        push_read(&mut lanes, 1, 32);
+        lanes.lanes.get_mut(&1).unwrap().bypasses = MAX_HOL_BYPASS;
+        assert_eq!(lanes.start_read_with_clock(false, || now).unwrap().lane, 1);
+    }
+
+    #[test]
+    fn packet_priority_stops_at_the_status_and_preserves_errors() {
+        let (mut lanes, status) = packet_fixture(2, PacketOrder::Tail);
+        push_read(&mut lanes, 2, 32);
+        assert!(!is_complete(status.array, 0));
+        let now = status.first_poll().unwrap() + 50_000;
+        let a = lanes.start_read_with_clock(true, || now).unwrap();
+        let b = lanes.start_read_with_clock(true, || now).unwrap();
+        assert_eq!((a.lane, b.lane), (2, 2));
+        assert_eq!(lanes.start_read_with_clock(true, || now).unwrap().lane, 1);
+        lanes.finish(&b, Ok(()));
+        assert!(!is_complete(status.array, 0));
+        lanes.finish(&a, Err(END_OF_FILE));
+        assert_eq!(status_result(status.array, 0), END_OF_FILE);
     }
 
     #[test]
@@ -2588,7 +2760,7 @@ mod queue_tests {
         // The leading status frees a slot when enqueue auto-submits the full batch.
         let array = Instance::create(
             Object::new("dstorage status array", &STATUS_VTABLE),
-            StatusArray { entries: Box::new([AtomicI32::new(E_PENDING)]) },
+            StatusArray::new(Box::new([AtomicI32::new(E_PENDING)]), PacketOrder::Off),
         ).cast();
         scheduler.enqueue(1, &pending, Command::Status(Status { array, index: 0, submitted: Stamp::now() }));
         compare_destination_scans(&scheduler.lock());
@@ -2679,9 +2851,7 @@ mod queue_tests {
         };
         let array: Array = Instance::create(
             Object::new("dstorage status array", &STATUS_VTABLE),
-            StatusArray {
-                entries: Box::new([AtomicI32::new(E_PENDING)]),
-            },
+            StatusArray::new(Box::new([AtomicI32::new(E_PENDING)]), PacketOrder::Off),
         )
         .cast();
         let status = || Status {
@@ -2919,7 +3089,7 @@ mod queue_tests {
         push_read(&mut lanes, HIGH_A, 6 << 20);
         let array: Array = Instance::create(
             Object::new("dstorage status array", &STATUS_VTABLE),
-            StatusArray { entries: Box::new([AtomicI32::new(E_PENDING)]) },
+            StatusArray::new(Box::new([AtomicI32::new(E_PENDING)]), PacketOrder::Off),
         )
         .cast();
         let status = || Status { array, index: 0, submitted: Stamp::now() };
