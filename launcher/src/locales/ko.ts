@@ -925,7 +925,7 @@ export default {
   "Missing": "미설치",
   "Missing runtimes: {0}": "누락된 런타임: {0}",
   "Missing: {0}": "누락됨: {0}",
-  "Missing: {0}. Re-copy your game dump.": "누락됨: {0}. 게임 덤프 파일을 다시 복사하세요.",
+  "Missing or empty: {0}. Re-copy your game dump.": "누락되었거나 비어 있는 파일: {0}. 게임 덤프 파일을 다시 복사하세요.",
   "Modified from default": "기본값에서 변경됨",
   "Mods": "모드",
   "Mods folder": "모드 폴더",

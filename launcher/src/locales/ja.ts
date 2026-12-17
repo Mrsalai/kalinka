@@ -768,7 +768,7 @@ export default {
   "Mirror quality": "鏡の品質",
   "Missing": "不足",
   "Missing: {0}": "不足: {0}",
-  "Missing: {0}. Re-copy your game dump.": "不足: {0}。ゲームのダンプをもう一度コピーしてください。",
+  "Missing or empty: {0}. Re-copy your game dump.": "見つからないか空のファイル: {0}。ゲームのダンプをもう一度コピーしてください。",
   "Modified from default": "デフォルトから変更済み",
   "Mods": "MOD",
   "Mods folder": "MOD フォルダー",

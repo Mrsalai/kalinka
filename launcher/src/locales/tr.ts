@@ -846,7 +846,7 @@ export default {
   "Missing": "Eksik",
   "Missing runtimes: {0}": "Eksik çalışma zamanı bileşenleri: {0}",
   "Missing: {0}": "Eksik: {0}",
-  "Missing: {0}. Re-copy your game dump.": "Eksik: {0}. Oyun dosyalarınızı yeniden kopyalayın.",
+  "Missing or empty: {0}. Re-copy your game dump.": "Eksik veya boş: {0}. Oyun dosyalarınızı yeniden kopyalayın.",
   "Modified from default": "Varsayılandan farklı",
   "Mods": "Modlar",
   "Mods folder": "Mod klasörü",

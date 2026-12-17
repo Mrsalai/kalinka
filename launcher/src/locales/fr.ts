@@ -959,7 +959,7 @@ export default {
   "Missing": "Manquant",
   "Missing runtimes: {0}": "Composants d’exécution manquants : {0}",
   "Missing: {0}": "Manquant : {0}",
-  "Missing: {0}. Re-copy your game dump.": "Manquant : {0}. Recopiez votre dump du jeu.",
+  "Missing or empty: {0}. Re-copy your game dump.": "Fichiers manquants ou vides : {0}. Recopiez votre dump du jeu.",
   "Modified from default": "Différent de la valeur par défaut",
   "More options": "Plus d’options",
   "Motion blur": "Flou de mouvement",

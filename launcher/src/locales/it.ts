@@ -865,7 +865,7 @@ export default {
   "Missing": "Mancante",
   "Missing runtimes: {0}": "Runtime mancanti: {0}",
   "Missing: {0}": "Manca: {0}",
-  "Missing: {0}. Re-copy your game dump.": "Manca: {0}. Copia di nuovo i file estratti dal gioco.",
+  "Missing or empty: {0}. Re-copy your game dump.": "File mancanti o vuoti: {0}. Copia di nuovo i file estratti dal gioco.",
   "Modified from default": "Diverso dal valore predefinito",
   "More options": "Altre opzioni",
   "Motion blur": "Sfocatura in movimento",

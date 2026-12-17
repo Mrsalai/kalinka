@@ -865,7 +865,7 @@ export default {
   "Missing": "Fehlt",
   "Missing runtimes: {0}": "Fehlende Laufzeitumgebungen: {0}",
   "Missing: {0}": "Fehlt: {0}",
-  "Missing: {0}. Re-copy your game dump.": "Fehlt: {0}. Kopiere deine Spieldateien erneut.",
+  "Missing or empty: {0}. Re-copy your game dump.": "Fehlend oder leer: {0}. Kopiere deine Spieldateien erneut.",
   "Modified from default": "Vom Standard abweichend",
   "More options": "Weitere Optionen",
   "Motion blur": "Bewegungsunschärfe",

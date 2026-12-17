@@ -865,7 +865,7 @@ export default {
   "Missing": "Brak",
   "Missing runtimes: {0}": "Brakujące środowiska uruchomieniowe: {0}",
   "Missing: {0}": "Brak: {0}",
-  "Missing: {0}. Re-copy your game dump.": "Brak: {0}. Ponownie skopiuj pliki gry.",
+  "Missing or empty: {0}. Re-copy your game dump.": "Brakujące lub puste pliki: {0}. Ponownie skopiuj pliki gry.",
   "Modified from default": "Zmieniono względem ustawień domyślnych",
   "More options": "Więcej opcji",
   "Motion blur": "Rozmycie ruchu",

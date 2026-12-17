@@ -916,7 +916,7 @@ export default {
   "Missing": "缺失",
   "Missing runtimes: {0}": "缺少运行库：{0}",
   "Missing: {0}": "缺失：{0}",
-  "Missing: {0}. Re-copy your game dump.": "缺少：{0}。请重新复制你的游戏文件。",
+  "Missing or empty: {0}. Re-copy your game dump.": "缺失或为空的文件：{0}。请重新复制你的游戏文件。",
   "Modified from default": "已修改默认值",
   "Mods": "模组",
   "Mods folder": "模组文件夹",

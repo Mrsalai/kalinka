@@ -943,7 +943,7 @@ export default {
   "Missing runtimes: {0}": "Отсутствуют среды выполнения: {0}",
   "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.": "Рядом с vodka.exe отсутствует папка shader-replace. Распакуйте весь архив vodka-win64.zip, включая эту папку, в один каталог.",
   "Missing: {0}": "Отсутствует: {0}",
-  "Missing: {0}. Re-copy your game dump.": "Отсутствуют файлы: {0}. Скопируйте файлы игры заново.",
+  "Missing or empty: {0}. Re-copy your game dump.": "Отсутствующие или пустые файлы: {0}. Скопируйте файлы игры заново.",
   "Modified from default": "Изменено относительно значения по умолчанию",
   "Mods": "Моды",
   "Mods folder": "Папка модов",

@@ -846,7 +846,7 @@ export default {
   "Missing": "غير موجود",
   "Missing runtimes: {0}": "بيئات التشغيل المفقودة: {0}",
   "Missing: {0}": "غير موجود: {0}",
-  "Missing: {0}. Re-copy your game dump.": "غير موجود: {0}. أعد نسخ ملفات اللعبة المستخرجة.",
+  "Missing or empty: {0}. Re-copy your game dump.": "ملفات مفقودة أو فارغة: {0}. أعد نسخ ملفات اللعبة المستخرجة.",
   "Modified from default": "معدّل عن الإعداد الافتراضي",
   "Mods": "التعديلات",
   "Mods folder": "مجلد التعديلات",
