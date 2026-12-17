@@ -155,6 +155,9 @@ impl Runner {
                 output.note(line);
             }
             let result = runner.run(&ctx, first, &config, &root, nvidia, &mut output);
+            if kind == Kind::Play {
+                output.app.state::<crate::discord_presence::Presence>().set_game_running(false);
+            }
             if kind == Kind::Play
                 && config.launch.auto_minimize
                 && let Some(window) = output.app.get_webview_window("main")
@@ -361,6 +364,9 @@ impl Runner {
         let stdout = running.child.stdout.take().unwrap();
         let stderr = running.child.stderr.take().unwrap();
 
+        if output.status.kind == Kind::Play && !crate::platform::WRAPPED {
+            output.app.state::<crate::discord_presence::Presence>().set_game_running(true);
+        }
         if output.status.kind == Kind::Play {
             output.message(if !crate::platform::WRAPPED {
                 "Game running"
@@ -414,6 +420,7 @@ impl Runner {
                     && (lower.contains("larp_gpu::") || lower.contains("larp_loader::"))
                 {
                     guest_started = true;
+                    output.app.state::<crate::discord_presence::Presence>().set_game_running(true);
                     output.message("Game running");
                     if minimize_window && let Some(window) = output.app.get_webview_window("main") {
                         let _ = window.minimize();

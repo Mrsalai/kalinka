@@ -5,6 +5,7 @@ mod budget;
 mod config;
 mod cpu;
 mod diagnostics;
+mod discord_presence;
 mod first_run;
 mod hardware;
 mod instance;
@@ -673,6 +674,7 @@ fn startup_failure(app: &AppHandle, error: anyhow::Error) {
 
 fn setup_launcher(app: &AppHandle) -> Result<()> {
     let base = platform::base_dir(&shortcut::launcher_path(app)?, || Ok(app.path().app_config_dir()?))?;
+    app.manage(discord_presence::Presence::start());
     app.manage(Launcher::new(base));
     instance::enter(app)?;
     if platform::UPDATES { updater::cleanup_old_launcher(); }
