@@ -156,7 +156,12 @@ fn parse(set: Option<&str>, nvidia: bool) -> Set {
 
 fn set() -> Set {
     static SET: OnceLock<Set> = OnceLock::new();
-    *SET.get_or_init(|| parse(std::env::var("LARP_AMBIENT").ok().as_deref(), larp_shader::emit::host_nvidia()))
+    *SET.get_or_init(|| {
+        parse(
+            std::env::var("LARP_AMBIENT").ok().as_deref(),
+            crate::vendor::policy().vendor == crate::vendor::Vendor::Nvidia,
+        )
+    })
 }
 
 /// Whether the stand-in runs with `set` and host ray queries `queries`: only
