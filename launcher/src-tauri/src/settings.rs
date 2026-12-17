@@ -55,7 +55,7 @@ fn entry(line: &str) -> Option<(&str, &str)> {
 }
 
 fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
-    if value.eq_ignore_ascii_case(DEFAULT) {
+    if def.is_default_value(value) {
         return Some(DEFAULT);
     }
     def.choices
@@ -70,7 +70,7 @@ fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
         .map(|choice| choice.text)
 }
 
-fn parse(text: &str) -> Values {
+pub(crate) fn parse(text: &str) -> Values {
     let mut values = Values::new();
     for (key, value) in text
         .trim_start_matches('\u{feff}')
@@ -235,7 +235,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             }
         } else if def.at_launch()
             || explicit_defaults.contains(key)
-            || value.eq_ignore_ascii_case(DEFAULT)
+            || def.is_default_value(value)
         {
             if let Some(comment) = comment_only(line) {
                 out.push(comment);
@@ -283,6 +283,15 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         return Ok(bom.to_owned());
     }
     Ok(format!("{bom}{}{newline}", out.join(newline)))
+}
+
+pub(crate) fn apply_profile(text: &str, values: &Values) -> Result<String> {
+    let mut changes: Values = launcher_settings()
+        .filter(|def| !def.at_launch())
+        .map(|def| (def.key.to_owned(), DEFAULT.to_owned()))
+        .collect();
+    changes.extend(values.clone());
+    rewrite(text, &changes)
 }
 
 pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
@@ -397,6 +406,79 @@ mod tests {
         for (key, invalid) in [(warp, "boost"), (scale, "20%")] {
             assert!(rewrite("", &Values::from([(key.into(), invalid.into())])).is_err());
         }
+    }
+
+    #[test]
+    fn stick_response_round_trips_in_picture_and_resets_without_losing_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(dir.path());
+        assert!(load(dir.path()).unwrap().is_empty());
+        let original = concat!(
+            "; keep this profile\r\n[picture]\r\n",
+            "frame_rate = 60 # cap\r\n",
+            "[other]\r\ncustom = untouched ; note\r\n",
+        );
+        atomic_write(&file, original.as_bytes()).unwrap();
+        let edits = Values::from([
+            ("left_stick_sensitivity".into(), "25%".into()),
+            ("left_stick_curve".into(), "quadratic".into()),
+            ("right_stick_sensitivity".into(), "175%".into()),
+            ("right_stick_curve".into(), "linear".into()),
+        ]);
+        let mut expected = edits.clone();
+        expected.insert("frame_rate".into(), "60".into());
+        assert_eq!(save(dir.path(), &edits).unwrap(), expected);
+        assert_eq!(load(dir.path()).unwrap(), expected);
+        let saved = fs::read_to_string(&file).unwrap();
+        let (_, section) = saved.split_once("[picture]\r\n").unwrap();
+        let (picture, _) = section.split_once("[other]").unwrap();
+        for (key, value) in &edits {
+            let entry = format!("{key} = {value}");
+            assert!(picture.lines().any(|line| line == entry), "{entry}");
+        }
+
+        let reset = edits
+            .keys()
+            .map(|key| (key.clone(), DEFAULT.into()))
+            .collect();
+        assert_eq!(save(dir.path(), &reset).unwrap(), parse(original));
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    }
+
+    #[test]
+    fn stick_defaults_and_invalid_values_do_not_create_overrides() {
+        let defs = definitions();
+        for (key, default, invalid) in [
+            ("left_stick_sensitivity", "100%", "30%"),
+            ("left_stick_curve", "linear", "cubic"),
+            ("right_stick_sensitivity", "100%", "201%"),
+            ("right_stick_curve", "linear", "2"),
+        ] {
+            let def = defs.iter().find(|d| d.key == key).unwrap();
+            assert_eq!(def.default_detail, Some(default), "{key}");
+            assert!(!def.advanced && !def.launch_only, "{key}");
+            let change = |value: &str| Values::from([(key.into(), value.into())]);
+            let saved = rewrite("", &change(default)).unwrap();
+            assert_eq!(parse(&saved), change(default));
+            for value in [DEFAULT, invalid] {
+                let text = format!("[picture]\n{key} = {value}\n");
+                assert!(parse(&text).is_empty(), "{key} = {value}");
+            }
+            assert!(rewrite(&saved, &change(invalid)).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn upscaler_auto_is_unpinned_and_performance_remains_explicit() {
+        let key = "upscaler_mode";
+        assert!(definitions().iter().find(|d| d.key == key).unwrap().default_detail.is_none());
+        let text = "upscaler = off\nupscaler_mode = performance\nupscaler_mode = Auto\n";
+        assert!(!parse(text).contains_key(key));
+        let explicit = rewrite(text, &Values::from([(key.into(), "performance".into())])).unwrap();
+        assert_eq!(parse(&explicit)[key], "performance");
+        let reset = rewrite(&explicit, &Values::from([(key.into(), DEFAULT.into())])).unwrap();
+        assert!(!reset.contains(key));
+        assert_eq!(parse(&reset)["upscaler"], "off");
     }
 
     #[test]

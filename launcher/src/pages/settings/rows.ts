@@ -1,6 +1,6 @@
 import { renderPins } from '../../runner-settings'
 import {
-  advancedEngineFields, advancedGroup, advancedGroups, advancedOverrideFields, dualsenseFields, steamControllerFields,
+  advancedEngineFields, advancedGroup, advancedGroups, advancedOverrideFields, dualsenseFields, stickFields, steamControllerFields,
   gameTabLaunchFields, gameTabPathKeys, icons,
 } from '../../controls'
 import { LAUNCHER_LANGUAGES, t } from '../../i18n'
@@ -158,7 +158,7 @@ export function renderSection(section: Section, filtering: boolean): string {
     case 'game':
       return gameRows()
     case 'controller':
-      return `${group('PlayStation controllers', fields(section.keys.filter(key => dualsenseFields.includes(key))))}\n        ${group('Steam Controller (2026)', fields(section.keys.filter(key => steamControllerFields.includes(key))))}`
+      return `${group('PlayStation controllers', fields(section.keys.filter(key => dualsenseFields.includes(key))))}\n        ${group('Controller sticks', fields(section.keys.filter(key => stickFields.includes(key))))}\n        ${group('Steam Controller (2026)', fields(section.keys.filter(key => steamControllerFields.includes(key))))}`
     case 'folders':
       return folderRows()
     case 'advanced':
