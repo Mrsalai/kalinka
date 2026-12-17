@@ -327,7 +327,7 @@ impl HostPolicy {
             driver = driver.as_deref(), quirks = %active.join(","),
             worker_cap = self.pipeline_worker_cap, LARP_AMD_GLASS_PREPASS = self.glass_setting,
             kills_go_on = emit::kills_go_on_key().as_deref().unwrap_or("off"),
-            shader_opt = emit::shader_opt(), float_bits = emit::host_float_bits(),
+            shader_opt = emit::shader_opt_base(), float_bits = emit::host_float_bits(),
             "host device: vendor policy"
         );
     }

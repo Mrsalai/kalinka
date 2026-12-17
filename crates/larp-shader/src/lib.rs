@@ -131,6 +131,7 @@ pub fn sources() -> &'static [&'static str] {
 pub const SWITCHES: &[&str] = &[
     "LARP_ABI_WIDE_LOADS",
     "LARP_ADA_FEEDBACK",
+    "LARP_AMD_FAST_FP_LIST",
     "LARP_BINDLESS_WIDE",
     "LARP_BOUNDED_ROOT_BYTES",
     "LARP_BUNDLE_TABLE_SRVS",

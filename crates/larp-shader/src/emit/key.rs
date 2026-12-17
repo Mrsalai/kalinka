@@ -127,7 +127,7 @@ pub fn effective_settings() -> EffectiveSettings {
             facts: *FACTS.read().unwrap(),
             loop_limit: loop_limit(),
             loop_report: loop_report(),
-            shader_opt: shader_opt(),
+            shader_opt: shader_opt_base(),
             plain_ints: lower::plain_ints_enabled(),
             classifier_uint: classifier_uint(),
             coherent_views: coherent_views_enabled(),
