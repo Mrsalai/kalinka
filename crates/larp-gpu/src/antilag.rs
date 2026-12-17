@@ -252,7 +252,7 @@ pub fn status() -> String {
 /// Whether this card and system can have it at all (false until the host's
 /// device is made).
 pub fn here() -> bool {
-    larp_shader::emit::host_is_amd() && !crate::host::on_wine()
+    crate::vendor::native_radeon_host()
 }
 
 /// Whether it stands aside: not asked for, another generator's, or the
