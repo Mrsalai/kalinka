@@ -175,14 +175,10 @@ impl Adapt {
     /// A frame presented at `now`, with `drawn` draws counted so far. A
     /// verdict when a trial ends.
     pub(super) fn frame(&mut self, now: Instant, drawn: u64) -> Option<Verdict> {
-        let ms = self.last.map(|l| now.saturating_duration_since(l).as_secs_f64() * 1000.0);
+        let previous = self.last;
+        let ms = previous.map(|l| now.saturating_duration_since(l).as_secs_f64() * 1000.0);
         let draws = self.drawn.map(|d| drawn.saturating_sub(d) as f64);
-        let step = match (ms, self.last_ms) {
-            (Some(a), Some(b)) => Some((a - b).abs()),
-            _ => None,
-        };
         self.last = Some(now);
-        self.last_ms = ms;
         self.drawn = Some(drawn);
         match &mut self.phase {
             Phase::Keeping { until } => {
@@ -200,14 +196,19 @@ impl Adapt {
             }
             Phase::Trying { since, defer, window, waiting, pairs } => {
                 let into = now.saturating_duration_since(*since);
-                if let (Some(ms), Some(draws)) = (ms, draws)
-                    && into >= SETTLE
+                // Both ends of the interval must be past settling. Compare
+                // frame times only within this window's accepted samples.
+                if let (Some(start), Some(ms), Some(draws)) = (previous, ms, draws)
+                    && start.saturating_duration_since(*since) >= SETTLE
                 {
+                    let step = self.last_ms.map(|last| (ms - last).abs());
                     window.add(ms, step, draws);
+                    self.last_ms = Some(ms);
                 }
                 if into < WINDOW {
                     return None;
                 }
+                self.last_ms = None;
                 let done = std::mem::take(window);
                 if *defer {
                     *waiting = Some(done);
@@ -248,6 +249,21 @@ mod tests {
             out.extend(a.frame(*at, *drawn));
         }
         out
+    }
+
+    #[test]
+    fn settling_frame_and_its_step_do_not_score_against_the_new_mode() {
+        let start = Instant::now();
+        let mut a = Adapt::new(start);
+        // Cross the settle boundary with a 180 ms stall. Only the three
+        // subsequent frames belong entirely to the measured period.
+        for (i, ms) in [0, 40, 220, 240, 260, 280].into_iter().enumerate() {
+            a.frame(start + Duration::from_millis(ms), i as u64 * 6000);
+        }
+        let Phase::Trying { window, .. } = &a.phase else { panic!() };
+        assert_eq!(window.frames, 3);
+        assert_eq!(window.steps_n, 2);
+        assert_eq!(window.score(), Some(20.0));
     }
 
     #[test]
