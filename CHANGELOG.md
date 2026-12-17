@@ -42,7 +42,9 @@ Tested on a GTX 1660 SUPER 6 GB; best settings and measured frame rates are in t
   on a GTX 1660 SUPER (balcony in direct sun): hair and shadow-edge shimmer gone.
 - **The `no-rt/` builds are now staged next to the executable** (`apps/larp/build.rs`). Before, only
   `nvidia-od/` was, so no build without ray queries reached the game from a cargo build, including the
-  light-shadow ones. `scripts/build-release.ps1` still packages no `no-rt/` folder.
+  light-shadow ones. The release package now ships `shader-replace/no-rt/` too
+  (`scripts/build-release.ps1`, installer uninstall list, `linux/package.py`, and the package allowlist in
+  `scripts/lib/Proof.psm1`); each no-rt build must have its base file beside it.
 
 ### Fixes
 - Test and struct fields brought up to date (`ambient`, `no_rt`, `rays`, settings `host`).
