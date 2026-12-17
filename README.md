@@ -262,7 +262,7 @@ Glow and the phone screen:
 - `LARP_GLOW=2` (×4, all glowing surfaces): fine. At ×8 hair glitters in direct sun.
 - The phone screen is too dim in daylight because its glow is not raised with the daylight exposure. `LARP_PHONE_GLOW=<n>` (1–16) raises the phone screen alone by 2^n. At ×16 it was still dark, at ×256 readable but dim, at ×1024 better; ×4096 (`12`) is "much better" in daylight. The colour cap is lowered with the boost so the brightest parts saturate instead of wrapping to black. Not yet checked at night, where it may be too bright.
 
-Still open on this card: hair shimmers in direct sun (ray-traced sun shadows), and the GPU occasionally stops responding (device removed; seen 4 times on 2026-12-15).
+Hair and shadow-edge shimmer in direct sun is fixed (no-ray-query builds of the sun-shadow traces, 2026-12-17). Still open on this card: the GPU occasionally stops responding (device removed; seen 4 times on 2026-12-15).
 
 #### Run log (2026-12-11 to 2026-12-16)
 

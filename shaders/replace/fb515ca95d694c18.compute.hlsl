@@ -111,6 +111,7 @@
 //   after a far site reads past the record R[contribution + geometry] (the readers' [I]).
 // The rest is the translation as it came: every name is a number of the decompile.
 
+#include "no_rt_sun_shadow.hlsli"
 static uint _1126;
 static bool _172426;
 

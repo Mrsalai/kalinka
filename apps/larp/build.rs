@@ -155,6 +155,17 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
         if sidecar.is_file() {
             stage(&dir.join("nvidia-od"), &[sidecar]);
         }
+        // The builds without ray queries (`no-rt/`), which hosts without inline ray queries take.
+        let no_rt: Vec<PathBuf> = std::fs::read_dir(out.join("no-rt"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "dxil"))
+            .collect();
+        if !no_rt.is_empty() {
+            stage(&dir.join("no-rt"), &no_rt);
+        }
     }
 }
 
@@ -252,10 +263,13 @@ fn replacements() {
                 jobs.push((path.as_path(), od, profile, "-Od"));
             }
         }
-        // The light shadow passes, which do not translate: a build without ray queries for hosts
+        // The light shadow passes, which do not translate, and the sun-shadow traces, whose
+        // translation's walks read structures nothing builds: a build without ray queries for hosts
         // without them (`larp_gpu::shader_replace`, `File::no_rt`).
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        if source.lines().any(|line| line.trim() == "#include \"trace_shadow_rays.hlsli\"") {
+        if source.lines().any(|line| {
+            matches!(line.trim(), "#include \"trace_shadow_rays.hlsli\"" | "#include \"no_rt_sun_shadow.hlsli\"")
+        }) {
             let dir = out.join("no-rt");
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let no_rt = dir.join(format!("{name}.dxil"));

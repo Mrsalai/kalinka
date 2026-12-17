@@ -33,6 +33,17 @@ Tested on a GTX 1660 SUPER 6 GB; best settings and measured frame rates are in t
   (`crates/larp-shader/tests/shadow_tile_count.rs`) checks that the three programs classify tiles
   the same way.
 
+### Hair and shadow-edge shimmer in direct sun (no inline ray queries)
+- **The sun-shadow trace replacements (`RTShadowTrace32*`, 20 programs) get a build without ray queries**
+  (`shaders/replace/no_rt_sun_shadow.hlsli`): every ray is a stub that hits an opaque triangle halfway,
+  the answer the translated walks gave, but no alpha test runs. Before, these passes fell back to the
+  translation, whose fake hit ran each pixel's alpha test on a triangle nothing built, reading unfilled
+  title memory: an answer that changed every frame, so hair and shadow edges shimmered. Confirmed in game
+  on a GTX 1660 SUPER (balcony in direct sun): hair and shadow-edge shimmer gone.
+- **The `no-rt/` builds are now staged next to the executable** (`apps/larp/build.rs`). Before, only
+  `nvidia-od/` was, so no build without ray queries reached the game from a cargo build, including the
+  light-shadow ones. `scripts/build-release.ps1` still packages no `no-rt/` folder.
+
 ### Fixes
 - Test and struct fields brought up to date (`ambient`, `no_rt`, `rays`, settings `host`).
 - Merged upstream v0.7.7. The ambient stand-in now asks `crate::vendor` whether the card is NVIDIA, and the
