@@ -2423,7 +2423,7 @@ fn checked_device(
     vendor: u32,
     usage: HostUse,
 ) -> Result<(ID3D12Device, bool), DeviceFailure> {
-    if crate::vendor::Vendor::from(vendor) == crate::vendor::Vendor::Nvidia {
+    if crate::vendor::host_vendor(vendor) == crate::vendor::Vendor::Nvidia {
         // NVIDIA's interposers and profile must be ready before its device.
         static PREPARE: std::sync::Once = std::sync::Once::new();
         PREPARE.call_once(|| {
@@ -16837,6 +16837,31 @@ pub(crate) fn on_wine() -> bool {
         unsafe {
             let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
             !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+/// Whether the process runs under Wine on macOS (Wine's host system is
+/// Darwin): D3D12 is then Apple's D3DMetal, whatever vendor its adapter names.
+pub(crate) fn on_macos() -> bool {
+    static MACOS: OnceLock<bool> = OnceLock::new();
+    *MACOS.get_or_init(|| {
+        use std::ffi::{CStr, c_char};
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, always loaded. Wine's export takes
+        // two out pointers and fills them with static strings of its own.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            if ntdll.is_null() {
+                return false;
+            }
+            let Some(host) = GetProcAddress(ntdll, c"wine_get_host_version".as_ptr().cast()) else {
+                return false;
+            };
+            let host: unsafe extern "C" fn(*mut *const c_char, *mut *const c_char) = std::mem::transmute(host);
+            let (mut system, mut release) = (std::ptr::null(), std::ptr::null());
+            host(&mut system, &mut release);
+            !system.is_null() && CStr::from_ptr(system).to_bytes() == b"Darwin"
         }
     })
 }
