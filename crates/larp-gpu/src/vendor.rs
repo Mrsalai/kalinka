@@ -1285,6 +1285,10 @@ mod tests {
             ("shader/emit/mod.rs", "pub use lower::{host_is_rdna2, set_host_rdna2};"),
             (
                 "shader/emit/mod.rs",
+                "if takes_fast_fp_list(passes.list_allowed, host_is_rdna2(), fast_fp_listed(hash)) {",
+            ),
+            (
+                "shader/emit/mod.rs",
                 "VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,",
             ),
             (
