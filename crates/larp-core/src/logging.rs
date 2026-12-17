@@ -572,6 +572,9 @@ mod tests {
         producer.join().unwrap();
         assert!(duration.unwrap() < Duration::from_millis(100));
         assert_eq!(count, 50);
+        // The worker has just been released with a deliberately full backlog.
+        // Check delivery separately from the normal flush acknowledgement.
+        assert!(queue.wait_drained(Duration::from_secs(5)));
         assert!(queue.flush(FLUSH_TIMEOUT));
         let log = fs::read_to_string(&path).unwrap();
         assert_eq!(log.matches("info\n").count(), QUEUE_CAP);
@@ -588,15 +591,18 @@ mod tests {
         let path = dir.0.join("log");
         let (writer, gate) = stalled(&path);
         let queue = writer.queue.clone().unwrap();
+        // The worker is already parked by stalled(). Fill the queue before
+        // locking stderr or starting the watchdog. Formatting 1024 tracing
+        // events under the lock can itself stall a busy test runner.
+        for _ in 0..QUEUE_CAP {
+            writer.make_writer().write_all(b"queued\n").unwrap();
+        }
         let sub = with_writer(EnvFilter::new("info"), writer);
         let (done, ready) = mpsc::channel();
         // A fallback that takes the real stderr lock cannot signal completion.
         let stderr = io::stderr().lock();
         let producer = thread::spawn(move || {
             tracing::subscriber::with_default(sub, || {
-                for _ in 0..QUEUE_CAP {
-                    tracing::info!("queued");
-                }
                 let start = Instant::now();
                 for _ in 0..4 {
                     tracing::error!("urgent failure");
@@ -611,6 +617,9 @@ mod tests {
         producer.join().unwrap();
         assert!(result.unwrap() < ERROR_TIMEOUT);
         assert_eq!(before_drain.unwrap().matches("urgent failure").count(), 4);
+        // The worker has just been released with a deliberately full backlog.
+        // Check delivery separately from the normal flush acknowledgement.
+        assert!(queue.wait_drained(Duration::from_secs(5)));
         assert!(queue.flush(FLUSH_TIMEOUT));
         assert!(queue.wait_drained(Duration::ZERO));
         let log = fs::read_to_string(path).unwrap();
