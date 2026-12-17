@@ -1408,9 +1408,17 @@ fn write_words_in_table(handle: u64, i: u32, generation: u32, carried: Option<[u
 /// A reader reads the stripe's word, the record, and the word again, and
 /// keeps what it read only if no write was under way and none finished
 /// meanwhile; else it reads again. The reader pays two loads and takes no
-/// lock; writers in a stripe count with no lock either, and the stripes
-/// are a line of memory each, so writers of slots apart do not share one
-/// (slots in a row lie in stripes in a row).
+/// lock; writers in a stripe count with no lock either, and writers of
+/// slots apart do not share a count (slots in a row lie in stripes in a
+/// row).
+///
+/// The counts are packed: eight stripes share a 64-byte cache line (the
+/// array is aligned to 128 bytes as a whole), so the slots of a table in a
+/// row count in a few lines. A draw reads a table's records in a row on a
+/// recording thread; with 128 bytes per stripe the 512 KiB of stripes did
+/// not stay in the core's cache and every record cost a second miss.
+/// Writers of slots side by side now share a cache line (not a count),
+/// which only moves the line between cores.
 ///
 /// The title's own stores into records are not counted: the pool's push
 /// of a freed slot (`crate::slotfree`) stores one word, the free list's
@@ -1420,13 +1428,15 @@ fn write_words_in_table(handle: u64, i: u32, generation: u32, carried: Option<[u
 /// generation, as one aligned 16-byte load ([`read_words`]), which the
 /// processors with AVX the title needs carry out whole; against those
 /// stores it reads the record before or after, never a mix.
-#[repr(align(128))]
+#[repr(transparent)]
 struct Stripe(std::sync::atomic::AtomicU64);
 // A 64-slot stride made unrelated descriptors 2 KiB apart contend on
 // the same writer. Mix in the page of slots too, so equal offsets in
 // different heaps do not systematically collide.
 const STRIPES: usize = 4096;
-static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
+#[repr(C, align(128))]
+struct Stripes([Stripe; STRIPES]);
+static STRIPE: Stripes = Stripes([const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES]);
 // Low 16 bits count writers. Bit 16 asks the last writer to wake all
 // parked readers. Higher bits advance on each completed write.
 const STRIPE_PARKED: u64 = 1 << 16;
@@ -1436,7 +1446,7 @@ const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 /// The stripe of the record at `handle`: by its 32-byte slot.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
     let slot = (handle >> 5) as usize;
-    &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
+    &STRIPE.0[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -2900,5 +2910,153 @@ mod placed_view_tests {
             }
             writer.join().unwrap();
         });
+    }
+}
+
+#[cfg(test)]
+mod stripe_line_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+
+    /// A slot of a heap: 32 bytes, as the title's are.
+    #[repr(C, align(32))]
+    struct Slot([AtomicU32; 8]);
+
+    fn heap(slots: usize) -> Vec<Slot> {
+        (0..slots).map(|_| Slot(std::array::from_fn(|i| AtomicU32::new(if i == 0 { VIEW_TAG } else { 0 })))).collect()
+    }
+
+    /// The 64-byte cache line of the count of the record at `handle`.
+    fn line_of(handle: u64) -> usize {
+        std::ptr::from_ref(stripe(handle)) as usize / 64
+    }
+
+    #[test]
+    fn a_table_of_records_in_a_row_reads_its_counts_from_few_lines() {
+        // A table a shader binds is slots in a row; a draw reads them in a
+        // row. Their counts lie in a few cache lines, not one each.
+        let base = 0x7a5a_0001_0000u64;
+        let lines: std::collections::HashSet<usize> = (0..32).map(|k| line_of(base + 32 * k)).collect();
+        // 32 counts of 8 bytes: 4 lines (5 if they do not start a line).
+        assert!(lines.len() <= 5, "32 slots in a row count in {} lines", lines.len());
+        // Every slot still has a count of its own within its line.
+        let counts: std::collections::HashSet<usize> =
+            (0..32).map(|k| std::ptr::from_ref(stripe(base + 32 * k)) as usize).collect();
+        assert_eq!(counts.len(), 32);
+    }
+
+    #[test]
+    fn writers_of_neighbouring_slots_never_let_a_torn_record_through() {
+        // Writers of slots side by side now count in one line of memory:
+        // each record a reader keeps is still all one write's.
+        const SLOTS: usize = 16;
+        let slots = heap(SLOTS);
+        let stop = AtomicBool::new(false);
+        let kept = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for w in 0..4 {
+                let (slots, stop) = (&slots, &stop);
+                scope.spawn(move || {
+                    let mut v = 1u32;
+                    while !stop.load(Relaxed) {
+                        for k in (w..SLOTS).step_by(4) {
+                            let _guard = writing(slots[k].0.as_ptr() as u64);
+                            for word in &slots[k].0[1..] {
+                                word.store(v, Relaxed);
+                            }
+                        }
+                        v = v.wrapping_add(1).max(1);
+                    }
+                });
+            }
+            for _ in 0..4 {
+                let (slots, stop, kept) = (&slots, &stop, &kept);
+                scope.spawn(move || {
+                    let mut n = 0;
+                    while !stop.load(Relaxed) {
+                        for k in 0..SLOTS {
+                            let handle = slots[k].0.as_ptr() as u64;
+                            let words = read_striped::<8>(handle, || std::array::from_fn(|i| slots[k].0[i].load(Relaxed)));
+                            assert_eq!(words[0], VIEW_TAG);
+                            assert!(words[1..].iter().all(|&x| x == words[1]), "torn record {words:?}");
+                            n += 1;
+                        }
+                    }
+                    kept.fetch_add(n, Relaxed);
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            stop.store(true, Relaxed);
+        });
+        assert!(kept.load(Relaxed) > 10_000);
+    }
+
+    /// cargo test bench_table_reads -- --ignored --nocapture: records read
+    /// in runs of 24 (`BENCH_RUN`) from tables spread over a 64 MiB heap,
+    /// as draws do, on 8 threads while one thread writes records elsewhere
+    /// as fast as it can (its writes are counted too).
+    #[test]
+    #[ignore]
+    fn bench_table_reads() {
+        // BENCH_SLOTS: heap size in slots (64 MiB by default; 65536 is 2 MiB, held in the L3 cache).
+        let slots_n: usize = std::env::var("BENCH_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(2 << 20);
+        let run: usize = std::env::var("BENCH_RUN").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
+        let slots = heap(slots_n);
+        let stop = AtomicBool::new(false);
+        let total = std::sync::atomic::AtomicU64::new(0);
+        let writes = std::sync::atomic::AtomicU64::new(0);
+        let secs = 3.0;
+        std::thread::scope(|scope| {
+            {
+                let (slots, stop, writes) = (&slots, &stop, &writes);
+                scope.spawn(move || {
+                    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+                    let mut n = 0u64;
+                    while !stop.load(Relaxed) {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let k = x as usize % slots_n;
+                        let _guard = writing(slots[k].0.as_ptr() as u64);
+                        slots[k].0[1].store(x as u32, Relaxed);
+                        n += 1;
+                    }
+                    writes.store(n, Relaxed);
+                });
+            }
+            for t in 0..8u64 {
+                let (slots, stop, total) = (&slots, &stop, &total);
+                scope.spawn(move || {
+                    let mut x = 0x2545_f491_4f6c_dd1du64 ^ (t + 1).wrapping_mul(0x9e37_79b9);
+                    let (mut n, mut sum) = (0u64, 0u64);
+                    while !stop.load(Relaxed) {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let first = x as usize % (slots_n - run);
+                        for k in first..first + run {
+                            let words = read_record::<8>(slots[k].0.as_ptr() as u64);
+                            sum = sum.wrapping_add(u64::from(words[1]));
+                        }
+                        n += run as u64;
+                    }
+                    std::hint::black_box(sum);
+                    total.fetch_add(n, Relaxed);
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+            stop.store(true, Relaxed);
+        });
+        let n = total.load(Relaxed) as f64;
+        let w = writes.load(Relaxed) as f64;
+        println!(
+            "table reads: {:.1} M records/s on 8 threads, writes {:.2} M/s, run {}, {} slots (stripe {} bytes, {} stripes)",
+            n / secs / 1e6,
+            w / secs / 1e6,
+            run,
+            slots_n,
+            std::mem::size_of::<Stripe>(),
+            STRIPES
+        );
     }
 }
