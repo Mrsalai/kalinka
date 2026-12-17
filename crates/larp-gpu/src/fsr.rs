@@ -6,7 +6,8 @@
 //! the backend description, the command list and the resources.
 //!
 //! The runtime picks the newest upscaler the card has (FSR 4 on the AMD
-//! cards that have it, else FSR 3.1); [`version`] says which.
+//! cards that have it, else FSR 3.1), unless `LARP_FSR_VERSION` pins one it
+//! offers (`3.1`, `4.0`); [`version`] says which.
 //!
 //! AMD's documents ask that every input be readable by a compute shader
 //! when the dispatch is recorded, and the output writable
@@ -233,6 +234,48 @@ fn title_version(desc: *const u8) -> Option<u32> {
     None
 }
 
+/// The switch that pins the upscaler's provider: a version the runtime
+/// offers, by its leading numbers (`3.1`, `4.0`, `3.1.4`); unset, empty or
+/// `default`: the newest, as the runtime picks.
+const PIN_SWITCH: &str = "LARP_FSR_VERSION";
+
+/// Whether the runtime's name of a version, `name`, is the version `asked`
+/// names: a word of it, less a leading `v`, equal to `asked` or starting
+/// with it and a dot (`3.1` names `3.1.4`, not `3.10.0`; `4` names
+/// `4.0.2`, not `3.1.4`).
+fn names_version(name: &str, asked: &str) -> bool {
+    name.split(|c: char| c.is_whitespace() || c == '-' || c == '_').any(|word| {
+        let word = word.strip_prefix(['v', 'V']).unwrap_or(word);
+        word == asked || word.strip_prefix(asked).is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
+/// The provider `LARP_FSR_VERSION` pins, if it names one the runtime
+/// offers on this device: (id, name). Asked once.
+fn pinned_version() -> Option<(u64, String)> {
+    static PINNED: OnceLock<Option<(u64, String)>> = OnceLock::new();
+    PINNED
+        .get_or_init(|| {
+            let asked = std::env::var(PIN_SWITCH).unwrap_or_default();
+            let asked = asked.trim();
+            if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
+                return None;
+            }
+            let offered = ffx::versions(ffx::CREATE_UPSCALE);
+            let found = offered.iter().find(|(_, name)| names_version(name, asked)).cloned();
+            match &found {
+                Some((_, name)) => tracing::info!(asked, version = %name, "FSR: the upscaler's version pinned by {PIN_SWITCH}"),
+                None => tracing::warn!(
+                    asked,
+                    offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+                    "FSR: {PIN_SWITCH} names no version the runtime offers on this device; the newest is made"
+                ),
+            }
+            found
+        })
+        .clone()
+}
+
 /// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
@@ -260,6 +303,15 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
     if version.is_some() {
         backend.header.next = &mut version_desc.header;
+    }
+    // A pinned provider goes first in the chain after the backend.
+    let pinned = pinned_version();
+    let mut override_desc = ffx::OverrideVersion {
+        header: Header { kind: ffx::OVERRIDE_VERSION, next: backend.header.next },
+        version_id: pinned.as_ref().map_or(0, |(id, _)| *id),
+    };
+    if pinned.is_some() {
+        backend.header.next = &mut override_desc.header;
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
@@ -481,3 +533,20 @@ pub(crate) fn report(frames: f64) -> String {
 
 #[cfg(test)]
 mod history_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::names_version;
+
+    #[test]
+    fn pinned_version_matches_whole_numbers() {
+        assert!(names_version("3.1.4", "3.1"));
+        assert!(names_version("3.1.4", "3"));
+        assert!(names_version("3.1.4", "3.1.4"));
+        assert!(names_version("FSR 4.0.2", "4.0"));
+        assert!(names_version("v4.0.2", "4"));
+        assert!(!names_version("3.1.4", "4"));
+        assert!(!names_version("3.10.0", "3.1"));
+        assert!(!names_version("4.0.2", "3.1"));
+    }
+}

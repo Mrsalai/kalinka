@@ -234,9 +234,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ALIAS_OWN",
     "LARP_ALIAS_WHOLE",
     "LARP_ALIAS_SHARE_MIN",
-    // SDK discovery paths do not change the title's pipeline descriptions.
+    // SDK discovery paths and the FSR provider pin do not change the
+    // title's pipeline descriptions.
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
+    "LARP_FSR_VERSION",
     "LARP_XESS_PATH",
     "LARP_LATEWARP_PATH",
     // CPU scheduling, audio, streaming and promoted-stage cache knobs.
@@ -1017,7 +1019,7 @@ mod tests {
             "LARP_RR_FRESH_FRAMES", "LARP_PSO_BIND_TRACE_US", "LARP_PSO_PREBIND",
             "LARP_FRAME_RATE", "LARP_MEM_LOG", "LARP_LOG_FILE",
             "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
-            "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH",
+            "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_FSR_VERSION", "LARP_XESS_PATH",
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
             "LARP_DISABLE_ECOQOS", "LARP_PROMOTED_STAGE_CACHE",
             "LARP_HEAP_PASS_DEFER_WAIT", "LARP_ENTRY_BUSY_DIRECT", "LARP_HEAP_SCATTER", "LARP_HEAP_GAP",
