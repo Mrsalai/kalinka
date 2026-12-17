@@ -1775,9 +1775,11 @@ mod tests {
         cases.push(diagnose(&s));
         for d in cases {
             use super::super::columns;
-            assert!(columns(&d.summary_zh_cn()) <= SUMMARY_MOST, "{}", d.summary_zh_cn());
-            assert!(columns(&d.short_zh_cn()) <= 21, "{}", d.short_zh_cn());
-            assert!(d.tip_zh_cn().is_none_or(|t| columns(t) <= 30), "{:?}", d.tip_zh_cn());
+            super::super::with_zh_cn(|| {
+                assert!(columns(&d.summary_zh_cn()) <= SUMMARY_MOST, "{}", d.summary_zh_cn());
+                assert!(columns(&d.short_zh_cn()) <= 21, "{}", d.short_zh_cn());
+                assert!(d.tip_zh_cn().is_none_or(|t| columns(t) <= 30), "{:?}", d.tip_zh_cn());
+            });
             let summary = d.summary();
             // F10 and the bar: "Limiter:" then the summary.
             assert!(summary.chars().count() <= SUMMARY_MOST, "{summary}");

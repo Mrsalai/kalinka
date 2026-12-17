@@ -92,7 +92,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_XESS_PATH",
     "LARP_STREAMLINE_DIR",
     "LARP_MNK_BINDINGS",
-    "LARP_OVERLAY_LANGUAGE",
+    "LARP_OVERLAY_LANG",
     "LARP_OVERLAY_THEME",
     "LARP_XESS_FG",
     "LARP_MFG_UNLOCKER",
@@ -288,7 +288,7 @@ pub(super) fn build(
             Some(config.language.clone())
         };
         if language.as_deref().is_some_and(simplified_chinese) {
-            child.env("LARP_OVERLAY_LANGUAGE", "zh-CN");
+            child.env("LARP_OVERLAY_LANG", "zh-CN");
         }
         child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
     }

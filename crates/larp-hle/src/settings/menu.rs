@@ -8,19 +8,39 @@
 mod fov;
 mod zh_cn;
 
+#[cfg(not(test))]
+use larp_gpu::overlay::zh_cn as chinese;
+
+// The GPU crate is a normal dependency in this crate's tests. Select
+// the menu language without changing the process environment.
+#[cfg(test)]
+thread_local! {
+    static CHINESE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn chinese() -> bool {
+    CHINESE.get()
+}
+
+fn columns(text: &str) -> usize {
+    let zh = chinese();
+    text.chars().map(|c| overlay::char_columns(c, zh)).sum()
+}
+
 fn tr(s: &str) -> &str {
-    if overlay::zh_cn() { zh_cn::text(s) } else { s }
+    if chinese() { zh_cn::text(s) } else { s }
 }
 
 fn localized(key: &str, label: &'static str, about: &'static str) -> (&'static str, &'static str) {
-    if overlay::zh_cn() && let Some(pair) = zh_cn::entry(key) {
+    if chinese() && let Some(pair) = zh_cn::entry(key) {
         return pair;
     }
     (label, about)
 }
 
 fn value_text(s: &str) -> String {
-    if overlay::zh_cn() {
+    if chinese() {
         for prefix in ["title", "default"] {
             if let Some(inner) = s.strip_prefix(prefix).and_then(|t| t.strip_prefix(" (")).and_then(|t| t.strip_suffix(')')) {
                 return format!("{} ({})", tr(prefix), tr(inner));
@@ -351,8 +371,8 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
                 s.menu.note = Some("Rebind cancelled.".to_owned());
             } else if vk == 0x2E /* Delete */ {
                 s.menu.note = Some(match mnk::set_binding(meta.key, None) {
-                    Ok(_) if overlay::zh_cn() => format!("已清除{label}并保存到 bindings.ini。"),
-                    Err(e) if overlay::zh_cn() => format!("已清除{label}，保存失败 ({e})。"),
+                    Ok(_) if chinese() => format!("已清除{label}并保存到 bindings.ini。"),
+                    Err(e) if chinese() => format!("已清除{label}，保存失败 ({e})。"),
                     Ok(path) => format!(
                         "Cleared {} (saved {}).",
                         meta.label,
@@ -363,8 +383,8 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             } else {
                 let name = mnk::vk_name(vk);
                 s.menu.note = Some(match mnk::set_binding(meta.key, Some(vk)) {
-                    Ok(_) if overlay::zh_cn() => format!("已绑定{label} -> {name} (bindings.ini)。"),
-                    Err(e) if overlay::zh_cn() => format!("绑定失败 {label} -> {name} ({e})。"),
+                    Ok(_) if chinese() => format!("已绑定{label} -> {name} (bindings.ini)。"),
+                    Err(e) if chinese() => format!("绑定失败 {label} -> {name} ({e})。"),
                     Ok(path) => format!(
                         "Bound {} -> {name} ({}).",
                         meta.label,
@@ -599,11 +619,11 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
         ControlRow::PadSetting(_) | ControlRow::Bind(_) | ControlRow::ResetDefaults => return,
     };
     s.menu.note = Some(match res {
-        Ok(_) if overlay::zh_cn() => {
+        Ok(_) if chinese() => {
             let (label, value, when, _) = control_row_view(s, row);
             format!("{label} -> {} ({}, bindings.ini)", value_text(&value), tr(when))
         }
-        Err(e) if overlay::zh_cn() => format!("保存 bindings.ini 失败 ({e})。"),
+        Err(e) if chinese() => format!("保存 bindings.ini 失败 ({e})。"),
         Ok(msg) => msg,
         Err(e) => format!("Could not save bindings.ini ({e})."),
     });
@@ -679,8 +699,8 @@ fn act_on_controls(s: &mut State, act: u32) {
             }
             ControlRow::ResetDefaults => {
                 s.menu.note = Some(match mnk::reset_defaults() {
-                    Ok(_) if overlay::zh_cn() => "已恢复默认控制设置 (bindings.ini)。".to_owned(),
-                    Err(e) if overlay::zh_cn() => format!("无法重置 bindings.ini ({e})。"),
+                    Ok(_) if chinese() => "已恢复默认控制设置 (bindings.ini)。".to_owned(),
+                    Err(e) if chinese() => format!("无法重置 bindings.ini ({e})。"),
                     Ok(p) => format!(
                         "Reset controls to defaults ({}).",
                         p.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")
@@ -730,7 +750,7 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & CONFIRM != 0 {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
-                s.menu.note = Some(if overlay::zh_cn() {
+                s.menu.note = Some(if chinese() {
                     format!("环境变量 {var} 已锁定此项，无法在此修改。")
                 } else {
                     format!("Fixed by {var} in the environment: not changed here.")
@@ -808,10 +828,10 @@ fn change(s: &mut State, o: usize, to: Pick) {
 fn wrap(text: &str, width: usize) -> Vec<String> {
     let text = tr(text);
     let mut lines = vec![String::new()];
-    if !text.is_ascii() {
+    if chinese() && !text.is_ascii() {
         let mut used = 0;
         for ch in text.chars() {
-            let cells = overlay::char_columns(ch);
+            let cells = overlay::char_columns(ch, true);
             if used + cells > width {
                 lines.push(String::new());
                 used = 0;
@@ -835,9 +855,42 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+// Status rows have a fixed height. Keep the action and the end of a
+// path/error in Chinese, and the original path suffix in English.
+fn status_text(text: &str) -> String {
+    let text = tr(text);
+    let width = usize::from(COLUMNS - 2);
+    if columns(text) <= width {
+        return text.to_owned();
+    }
+    let zh = chinese();
+    let mut remaining = width - 3;
+    let mut head = 0;
+    if zh {
+        for (i, c) in text.char_indices() {
+            let cells = overlay::char_columns(c, true);
+            if remaining - cells < width / 2 {
+                break;
+            }
+            remaining -= cells;
+            head = i + c.len_utf8();
+        }
+    }
+    let mut tail = text.len();
+    for (i, c) in text.char_indices().rev() {
+        let cells = overlay::char_columns(c, zh);
+        if cells > remaining {
+            break;
+        }
+        remaining -= cells;
+        tail = i;
+    }
+    format!("{}...{}", &text[..head], &text[tail..])
+}
+
 fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
     let mut text = text.into();
-    if overlay::zh_cn() {
+    if chinese() {
         text = if column == VALUE_AT { value_text(&text) } else { tr(&text).to_owned() };
     }
     Span { column, text, tone }
@@ -862,7 +915,7 @@ fn when_text(when: When) -> (&'static str, Tone) {
 fn title_bar(page: usize) -> Row {
     let mut title = vec![span(1, "Settings", Tone::Heading)];
     // Reserve two bracket columns per tab and one space after each.
-    let mut column = COLUMNS - PAGE_NAMES.iter().map(|name| overlay::columns(tr(name)) as u16 + 3).sum::<u16>();
+    let mut column = COLUMNS - PAGE_NAMES.iter().map(|name| columns(tr(name)) as u16 + 3).sum::<u16>();
     for (i, name) in PAGE_NAMES.iter().enumerate() {
         let name = tr(name);
         let tone = if i == page { Tone::Value } else { Tone::Dim };
@@ -871,7 +924,7 @@ fn title_bar(page: usize) -> Row {
         } else {
             format!(" {name} ")
         };
-        let width = overlay::columns(&text) as u16 + 1;
+        let width = columns(&text) as u16 + 1;
         title.push(span(column, text, tone));
         column += width;
     }
@@ -1059,7 +1112,7 @@ fn show_controls(s: &State) {
         "Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears.".to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
         let default = mnk::CONTROLS[i].default_text;
-        if overlay::zh_cn() {
+        if chinese() {
             format!("默认按键为 {}。立即生效并保存到 bindings.ini。", tr(default))
         } else {
             format!("Default: {default}. Applies immediately and saves to bindings.ini.")
@@ -1081,29 +1134,12 @@ fn show_controls(s: &State) {
             return super::ours_status(o.def);
         }
         match mnk::bindings_path() {
-            Some(p) if overlay::zh_cn() => format!("文件: {}", p.display()),
+            Some(p) if chinese() => format!("文件: {}", p.display()),
             Some(p) => format!("File: {}", p.display()),
             None => "Inactive: Mouse & Keyboard disabled (LARP_MNK=0, Enabled=0, or invalid bindings.ini).".to_owned(),
         }
     });
-    let max_status = (COLUMNS - 2) as usize;
-    let status = tr(&status).to_owned();
-    let status = if overlay::columns(&status) > max_status {
-        let tail: String = status
-            .chars()
-            .rev()
-            .scan(3, |used, c| {
-                *used += overlay::char_columns(c);
-                (*used <= max_status).then_some(c)
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        format!("...{tail}")
-    } else {
-        status
-    };
+    let status = status_text(&status);
     rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
     rows.push(rule());
     let hints = if s.menu.rebind.is_some() {
@@ -1202,7 +1238,7 @@ fn show(s: &mut State) {
     let (effect, effect_tone, state_line) = match selected {
         Some(o) => match (&o.env, o.def.env) {
             (Some((text, _)), Some(var)) => (
-                if overlay::zh_cn() {
+                if chinese() {
                     format!("环境变量 {var}={text} 已锁定此项，配置文件中的值无效。")
                 } else {
                     format!("Fixed by {var}={text} in the environment; the file's value is not used.")
@@ -1222,11 +1258,11 @@ fn show(s: &mut State) {
                     Tone::Later
                 };
                 let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
-                    if overlay::zh_cn() { format!("当前生效: {}", value_text(&o.text(o.running))) } else { format!("This run: {}.", o.text(o.running)) }
+                    if chinese() { format!("当前生效: {}", value_text(&o.text(o.running))) } else { format!("This run: {}.", o.text(o.running)) }
                 } else {
                     super::ours_status(o.def)
                 };
-                let effect = if overlay::zh_cn() {
+                let effect = if chinese() {
                     match when {
                         When::Now => "立即生效。",
                         When::Reset => "立即生效，游戏将重建渲染资源。",
@@ -1246,6 +1282,7 @@ fn show(s: &mut State) {
         rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
     }
     let line = s.menu.note.clone().unwrap_or(state_line);
+    let line = if chinese() { status_text(&line) } else { line };
     rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
     if s.menu.note.is_none() && s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
         let last = rows.len() - 1;
@@ -1342,11 +1379,30 @@ mod tests {
 
     #[test]
     fn chinese_entries_fit_the_menu() {
+        CHINESE.set(true);
         for key in larp_game::settings::SETTINGS.iter().map(|s| s.key).chain(mnk::CONTROLS.iter().map(|m| m.key)) {
             let (label, about) = zh_cn::entry(key).unwrap_or_else(|| panic!("missing {key}"));
-            assert!(overlay::columns(label) < usize::from(VALUE_AT - LABEL_AT), "{key}");
+            assert!(columns(label) < usize::from(VALUE_AT - LABEL_AT), "{key}");
             assert!(wrap(about, usize::from(COLUMNS - 2)).len() <= ABOUT_ROWS, "{key}");
         }
+        CHINESE.set(false);
+    }
+
+    #[test]
+    fn translated_spans_and_long_status_use_display_cells() {
+        CHINESE.set(true);
+        assert_eq!(span(1, "Settings", Tone::Heading).text, "设置");
+        assert_eq!(span(VALUE_AT, "default (on)", Tone::Value).text, "默认 (开)");
+        assert_eq!(value_text("90 deg"), "90 度");
+        assert_eq!(wrap("AB中文C", 4), ["AB中", "文C"]);
+        let long = format!("保存失败: {}文件.ini", "路径/".repeat(32));
+        let status = status_text(&long);
+        assert!(status.starts_with("保存失败") && status.ends_with("文件.ini"));
+        assert!(status.contains("...") && columns(&status) <= usize::from(COLUMNS - 2));
+        CHINESE.set(false);
+        let path = "é".repeat(75);
+        assert_eq!(status_text(&path), format!("...{}", "é".repeat(71)));
+        assert_eq!(span(1, "Settings", Tone::Heading).text, "Settings");
     }
 
     #[test]
@@ -1359,7 +1415,7 @@ mod tests {
             let mut end = 0;
             for span in &title.spans {
                 assert!(span.column > end, "{span:?}");
-                end = span.column + overlay::columns(&span.text) as u16;
+                end = span.column + columns(&span.text) as u16;
                 assert!(end < COLUMNS, "{span:?}");
             }
             for (i, name) in names.iter().enumerate() {
@@ -1900,7 +1956,7 @@ mod tests {
         let r = limiter_row();
         assert_eq!(r.band, Band::Plain);
         assert_eq!(r.spans[0].text, tr("Limiter:"));
-        assert!(1 + overlay::columns(&r.spans[0].text) < usize::from(LIMITER_AT));
+        assert!(1 + columns(&r.spans[0].text) < usize::from(LIMITER_AT));
         assert_eq!(r.spans[1].column, LIMITER_AT);
         // Every summary the advisor makes fits the menu's width.
         assert!(usize::from(LIMITER_AT) + advisor::SUMMARY_MOST <= usize::from(COLUMNS));
