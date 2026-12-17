@@ -251,7 +251,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
     if (key === 'frame_warp_reach' && !enabled) return { disabled: true }
   }
-  if (key === 'neural_rendering' || key === 'neural_rendering_scale') {
+  if (key.startsWith('neural_rendering')) {
     // A stale preference must always be switchable off. The runtime checks
     // the selected adapter, model signature and driver before collecting guides.
     const enabled = ['on', 'amd'].includes(settingValue('neural_rendering'))
@@ -266,7 +266,10 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (!['default', 'dlss', 'fsr', 'xess'].includes(up)) {
       return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
     }
-    if (key === 'neural_rendering_scale' && !enabled) return { disabled: true }
+    if (key !== 'neural_rendering' && !enabled) return { disabled: true }
+    if (key === 'neural_rendering_network' && settingValue('neural_rendering') !== 'amd') {
+      return { disabled: true, offHint: t('Only the AMD route has a choice of network.') }
+    }
   }
   if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }

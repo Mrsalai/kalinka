@@ -1,5 +1,6 @@
 //! Local, opt-in model discovery and ownership for both Feature 18 backends.
 mod amd;
+pub(crate) use amd::status as amd_status;
 mod caller;
 mod digest;
 mod direct;
@@ -176,6 +177,7 @@ struct LocalCopy {
     model: File,
 }
 
+#[cfg(test)]
 fn check_component(
     attributes: u32,
     is_directory: bool,
