@@ -7,7 +7,7 @@ import ts from 'typescript'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
 import {
   upscalingTabFields, titleSwitchOff, decorationResolution,
-  launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, defaultUpscalerMode, renderDimensions, segmentedTitleControls,
+  launchFields, dualsenseFields, advancedEngineFields, graphicsTabFields, friendlyDescriptions, allowsNative, defaultUpscalerMode, monitorResolutionChoice, renderDimensions, segmentedTitleControls,
   advancedGroups, runtimeHighlights, keybindGroups, sprintModeOptions, promptStyleOptions, autoCenterOptions, hdrSliderFields, autoPadLayoutControl, pathsReady,
 } from '../src/controls.ts'
 import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '../src/i18n.ts'
@@ -64,6 +64,26 @@ test('Series S native mode matches supported DLSS output sizes', () => {
   for (const mode of ['fsr', 'xess', 'off']) assert.ok(!allowsNative('series-s', '1280x720', mode, true))
   assert.ok(!allowsNative('series-s', '1280x720', 'default', false))
   assert.ok(allowsNative('series-x', '3840x2160', 'dlss', true))
+})
+
+test('monitor-native choice matches the display or the largest fitting size at its aspect', () => {
+  assert.equal(monitorResolutionChoice('2560x1600'), '2560x1600')
+  assert.equal(monitorResolutionChoice('1920x1080'), '1920x1080')
+  assert.equal(monitorResolutionChoice('5120x2160'), '3440x1440')
+  assert.equal(monitorResolutionChoice('3840x2160'), '3840x2160')
+  assert.equal(monitorResolutionChoice('1366x768'), '1280x720')
+  assert.equal(monitorResolutionChoice(null), null)
+  assert.equal(monitorResolutionChoice(undefined), null)
+  assert.equal(monitorResolutionChoice('bogus'), null)
+})
+
+test('PS5 Pro profile uses the Series X output with a Quality auto mode', () => {
+  assert.equal(defaultUpscalerMode('ps5-pro'), 'quality')
+  assert.equal(defaultUpscalerMode('series-x'), 'performance')
+  assert.ok(allowsNative('ps5-pro', '3840x2160', 'dlss', true))
+  assert.equal(renderDimensions('ps5-pro', 'default', 'native', 'dlss', true), '3840×2160')
+  assert.equal(renderDimensions('ps5-pro', 'default', 'default', 'dlss', true), '2560×1440')
+  assert.equal(renderDimensions('ps5-pro', '1920x1080', 'default', 'dlss', true), '1280×720')
 })
 
 test('DLSS preview follows the output resolution on both profiles', () => {
@@ -138,6 +158,13 @@ test('localized Auto selection follows profile changes without overwriting the s
     assert.ok(html.includes(`value="performance" selected>${esc(t('Performance'))} · \u2066960×544\u2069`), code)
     assert.equal(values.upscaler_mode, 'performance')
     delete values.upscaler_mode
+    // The extracted helper has no preset module beside it: switching to
+    // and away from PS5 Pro must stay a plain console change there.
+    state.setLaunchOptionValue('console', 'ps5-pro')
+    assert.equal(launch.console, 'ps5-pro')
+    assert.equal(values.upscaler_mode, undefined)
+    state.setLaunchOptionValue('console', 'series-s')
+    assert.equal(values.upscaler_mode, undefined)
     values.upscaler = 'off'
     const disabled = state.renderUpscalerModeSelectHtml('setting-upscaler_mode', true)
     assert.ok(disabled.includes('disabled') && !disabled.includes('×'), code)

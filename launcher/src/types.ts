@@ -137,6 +137,7 @@ export interface Definition {
 export interface Bootstrap {
   platform: PlatformFacts
   startupStatus: import('./api/diagnostics').DiagnosticStatus | null
+  monitor: string | null
   firstRun: boolean
   appVersion: string
   systemLanguage: string | null

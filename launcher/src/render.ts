@@ -370,7 +370,7 @@ function formatSliderReadout(
 function defaultResolutionLabel(): string {
   return isSeriesS()
     ? t('Default ({0} · {1})', '1920×1080', 'Series S')
-    : t('Default ({0} · {1})', '3840×2160', 'Series X')
+    : t('Default ({0} · {1})', '3840×2160', state.config.launch.console === 'ps5-pro' ? 'PS5 Pro' : 'Series X')
 }
 
 function renderResolutionSelectHtml(id: string): string {

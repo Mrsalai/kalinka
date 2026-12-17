@@ -83,6 +83,8 @@ test('badges follow the selected profile, default output size and experimental p
   }
   launch.console = 'series-x'
   for (const key of ['resolution', 'console']) assert.deepEqual(fitBadges(key, launch), ['Heavy VRAM'])
+  launch.console = 'ps5-pro'
+  for (const key of ['resolution', 'console']) assert.deepEqual(fitBadges(key, launch), ['Heavy VRAM'])
   for (const dlssPreset of ['L', 'M']) assert.deepEqual(fitBadges('dlssPreset', { ...launch, dlssPreset }), ['Experimental'])
 })
 

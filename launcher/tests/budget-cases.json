@@ -48,6 +48,14 @@
     "flagged": [], "trim": []
   },
   {
+    "name": "RTX 5080 16 GB PS5 Pro default 4K DLSS RR Quality with FG 2x",
+    "gpu": "NVIDIA GeForce RTX 5080", "arch": "blackwell", "gb": 16,
+    "launch": {"console": "ps5-pro"},
+    "settings": {"upscaler": "dlss", "ray_reconstruction": "on", "frame_generation": "2x"},
+    "estimate": 8.3, "budget": 14.08, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
     "name": "RTX 3070 unknown VRAM with preset M stays quiet",
     "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 0,
     "launch": {"dlssPreset": "M"},

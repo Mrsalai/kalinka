@@ -30,7 +30,7 @@ fn parse_legacy_settings(bytes: &[u8], mut config: Config) -> Result<Config> {
             Runner::Proton
         };
     }
-    if let Some(c) = choice("console", &["Series S", "Series X"])? {
+    if let Some(c) = choice("console", &["Series S", "Series X", "PS5 Pro"])? {
         config.launch.console = c.replace(' ', "-");
     }
     if let Some(m) = choice("mode", &["Full", "Balanced", "Fast"])? {

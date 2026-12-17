@@ -362,7 +362,10 @@ impl Config {
         self.linux.overrides()?;
         let options = &self.launch;
         ensure!(
-            matches!(options.console.as_str(), "series-x" | "series-s"),
+            matches!(
+                options.console.as_str(),
+                "series-x" | "series-s" | "ps5-pro"
+            ),
             "Choose a console"
         );
         ensure!(
@@ -762,6 +765,19 @@ mod tests {
         let loaded = Config::load(dir.path()).unwrap();
         assert_eq!(loaded.language, "de");
         assert_eq!(loaded.launch.console, "series-x");
+    }
+
+    #[test]
+    fn loads_and_validates_the_ps5_pro_console_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            r#"{"launch": {"console": "ps5-pro"}}"#,
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.launch.console, "ps5-pro");
+        loaded.validate().unwrap();
     }
 
     #[test]

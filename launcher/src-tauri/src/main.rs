@@ -79,21 +79,37 @@ struct Bootstrap {
     definitions: Vec<settings::Definition>,
     notice: Option<String>,
     startup_status: Option<serde_json::Value>,
+    // Primary monitor's physical size ("2560x1600"), for monitor-native
+    // preset resolutions such as PS5 Pro.
+    monitor: Option<String>,
 }
 
 #[tauri::command]
-async fn bootstrap(state: State<'_, Launcher>) -> Reply<Bootstrap> {
+async fn bootstrap(app: AppHandle, state: State<'_, Launcher>) -> Reply<Bootstrap> {
+    let monitor = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            let size = m.size();
+            format!("{}x{}", size.width, size.height)
+        });
     let state = state.inner().clone();
-    async_runtime::spawn_blocking(move || load_bootstrap(&state))
+    async_runtime::spawn_blocking(move || load_when_available(&state, monitor, || {}))
         .await
         .map_err(|error| error.to_string())?
 }
 
+#[cfg(test)]
 fn load_bootstrap(state: &Launcher) -> Reply<Bootstrap> {
-    load_when_available(state, || {})
+    load_when_available(state, None, || {})
 }
 
-fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootstrap> {
+fn load_when_available(
+    state: &Launcher,
+    monitor: Option<String>,
+    waiting: impl FnOnce(),
+) -> Reply<Bootstrap> {
     // A reload during an update must not persist migrations. If the update
     // fails, resume bootstrap after rollback instead of leaving an unwired UI.
     let _settings = match settings_write(&state.settings_io) {
@@ -122,6 +138,7 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
         definitions: settings::definitions(),
         notice,
         startup_status: state.session.lock().unwrap().take_status(),
+        monitor,
     })
 }
 
@@ -198,7 +215,7 @@ fn updater_webview_reload_can_bootstrap_after_a_failed_install() {
     let failure = freeze_for_update(&state, || -> Result<()> {
         let (notify, pending) = std::sync::mpsc::channel();
         reloaded = Some(std::thread::spawn(move || {
-            load_when_available(&replacement, || notify.send(()).unwrap())
+            load_when_available(&replacement, None, || notify.send(()).unwrap())
         }));
         pending.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         anyhow::bail!("failed to restart")

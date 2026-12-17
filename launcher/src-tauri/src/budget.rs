@@ -67,7 +67,9 @@ fn output_cost(output: &str) -> u64 {
 fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
     let opt = &config.launch;
     let value = |key: &str| values.get(key).map_or("default", String::as_str);
-    let x = opt.console == "series-x";
+    // PS5 Pro runs the Series X title configuration, so it counts as an
+    // X-class profile for output size, native mode and the console segment.
+    let x = opt.console != "series-s";
     let output = match opt.resolution.as_str() {
         "default" if x => "3840x2160",
         "default" => "1920x1080",
@@ -79,6 +81,7 @@ fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
     let rr = dlss && value("ray_reconstruction") == "on";
     let mode = match value("upscaler_mode") {
         "default" | "auto" if !x => "quality",
+        "default" | "auto" if opt.console == "ps5-pro" => "quality",
         "native"
             if !x
                 && !matches!(
@@ -117,7 +120,13 @@ fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
     };
     add(
         "console",
-        if x { "Series X" } else { "Series S" },
+        if opt.console == "ps5-pro" {
+            "PS5 Pro"
+        } else if x {
+            "Series X"
+        } else {
+            "Series S"
+        },
         if x { 570 } else { 540 },
         "base",
     );

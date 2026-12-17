@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
@@ -7,13 +8,13 @@ import { ShaderStats } from '../src/shaderStats.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the actual page logic, mocking only the host, storage and queues.
-const names = ['getFieldDimState', 'runAction', 'upscalingPresetLabel', 'applyGraphicsPreset', 'applyBestPreset', 'applyPreset', 'presetOverrides', 'upscalingPreset', 'graphicsPresets',
+const names = ['getFieldDimState', 'runAction', 'upscalingPresetLabel', 'applyGraphicsPreset', 'applyBestPreset', 'applyPreset', 'applyPs5ProPreset', 'restorePs5ProPreset', 'capturePs5Snapshot', 'readPs5Snapshot', 'monitorResolutionChoice', 'presetOverrides', 'upscalingPreset', 'graphicsPresets',
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'matchesPreset', 'graphicsSnapshot', 'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
   'playHeading', 'statusText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
   'requestPlayAfterFocus', 'renderFactsBarInner']
-const variables = ['TITLE_CASE', 'profiles', 'snapshotKey', 'snapshot', 'activeInputs', 'preparedInputs', 'launchAfter', 'focusAfterStart']
+const variables = ['TITLE_CASE', 'profiles', 'ps5ProSettings', 'resolutionChoices', 'ps5SnapshotKey', 'ps5Snapshot', 'snapshotKey', 'snapshot', 'activeInputs', 'preparedInputs', 'launchAfter', 'focusAfterStart']
 const parts = statements.filter(node =>
   (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)) ||
   (ts.isVariableStatement(node) && variables.includes(node.declarationList.declarations[0].name.getText())))
@@ -70,6 +71,106 @@ test('presets use one batch, preserve resolution and cap, and describe actual GP
       assert.doesNotMatch(selected.description, /Gi?B/)
       if (!nvidia) assert.doesNotMatch(selected.description, /Reflex|DLAA|MFG/)
     }
+  }
+})
+
+test('the PS5 Pro preset applies its ported profile in one batch', () => {
+  const s = fixture(true)
+  s.values.texture_detail = '1 level down'
+  s.applyPs5ProPreset()
+  const [config, batch] = s.writes.splice(0)
+  assert.equal(config, 'config')
+  assert.equal(s.config.launch.console, 'ps5-pro')
+  assert.equal(s.config.launch.resolution, 'default')
+  assert.equal(s.config.launch.dlssPreset, 'K')
+  assert.equal(s.config.launch.weatherFix, true)
+  assert.equal(s.config.launch.useMfgUnlocker, true)
+  assert.equal(s.values.upscaler, 'dlss')
+  assert.equal(s.values.ray_reconstruction, 'on')
+  assert.equal(s.values.upscaler_mode, 'quality')
+  assert.equal(s.values.frame_generation, '2x')
+  assert.equal(s.values.frame_generator, 'dlss')
+  assert.equal(s.values.reflex, 'boost')
+  assert.equal(s.values.frame_rate, '60')
+  assert.equal(s.values.bvh_quality, 'ultra')
+  assert.equal(s.values.lighting_quality, 'high')
+  assert.equal(s.values.vehicle_max_texture_quality, 'ultra')
+  assert.equal(batch.texture_detail, 'default')
+  assert.ok(!('texture_detail' in s.values))
+  assert.equal(s.graphicsPresets().find(s.matchesPreset), undefined)
+})
+
+test('the PS5 Pro preset starts at the monitor resolution, not fixed 4K', () => {
+  for (const [monitor, resolution] of [
+    ['2560x1600', '2560x1600'], ['2560x1440', '2560x1440'], ['1920x1080', '1920x1080'],
+    ['5120x2160', '3440x1440'], ['3840x2160', '3840x2160'], [null, 'default'],
+  ]) {
+    const s = fixture(true)
+    s.boot = { monitor }
+    s.applyPs5ProPreset()
+    assert.equal(s.config.launch.resolution, resolution, String(monitor))
+  }
+})
+
+test('leaving PS5 Pro restores the settings saved before it was applied', () => {
+  const s = fixture(true)
+  s.boot = { monitor: '2560x1600' }
+  s.values.upscaler = 'fsr'
+  s.values.texture_detail = '1 level down'
+  s.applyPs5ProPreset()
+  assert.equal(s.values.upscaler, 'dlss')
+  assert.equal(s.config.launch.resolution, '2560x1600')
+  // Re-clicking PS5 Pro must not overwrite the saved snapshot.
+  s.applyPs5ProPreset()
+  s.writes.length = 0
+  s.restorePs5ProPreset()
+  const [config, batch] = s.writes.splice(0)
+  assert.equal(config, 'config')
+  assert.equal(s.values.upscaler, 'fsr')
+  assert.equal(s.values.texture_detail, '1 level down')
+  assert.equal(s.values.frame_rate, '40')
+  assert.ok(!('bvh_quality' in s.values))
+  assert.equal(s.config.launch.resolution, '1920x1080')
+  assert.equal(s.config.launch.dlssPreset, 'default')
+  assert.equal(s.config.launch.weatherFix, false)
+  assert.equal(batch.bvh_quality, 'default')
+  assert.equal(batch.upscaler, 'fsr')
+})
+
+test('leaving PS5 Pro without a saved snapshot puts the defaults back', () => {
+  const s = fixture(true)
+  s.values.bvh_quality = 'ultra'
+  s.restorePs5ProPreset()
+  assert.ok(!('bvh_quality' in s.values))
+  assert.equal(s.config.launch.resolution, 'default')
+  assert.equal(s.config.launch.dlssPreset, 'default')
+  assert.equal(s.config.launch.weatherFix, false)
+})
+
+test('every PS5 Pro preset key and value is defined by the backend settings', () => {
+  const source = readFileSync(new URL('../../crates/larp-game/src/settings.rs', import.meta.url), 'utf8')
+  const constChoices = new Map()
+  for (const match of source.matchAll(/const\s+([A-Z_]+):[^=]*=\s*&\[([\s\S]*?)\];/g)) {
+    constChoices.set(match[1], [...match[2].matchAll(/c\("([^"]+)"/g)].map(m => m[1]))
+  }
+  const starts = [...source.matchAll(/(?:key: "|untested\(")([^"]+)"/g)]
+  const choicesFor = key => {
+    const at = starts.findIndex(m => m[1] === key)
+    if (at < 0) return null
+    const chunk = source.slice(starts[at].index, starts[at + 1]?.index ?? source.length)
+    const named = chunk.match(/choices:\s*([A-Z_]+)\s*,/)?.[1] ?? chunk.match(/,\s*([A-Z_]+),\s*When::/)?.[1]
+    if (named) return constChoices.get(named) ?? []
+    const body = chunk.split(/when:|When::/)[0]
+    return [...body.matchAll(/c\("([^"]+)"/g)].map(m => m[1])
+  }
+  const s = fixture(true)
+  s.applyPs5ProPreset()
+  const batch = s.writes.find(w => typeof w === 'object')
+  assert.ok(Object.keys(batch).length > 80)
+  for (const [key, value] of Object.entries(batch)) {
+    const choices = choicesFor(key)
+    assert.ok(choices, key)
+    if (value !== 'default') assert.ok(choices.includes(value), `${key} = ${value}`)
   }
 })
 

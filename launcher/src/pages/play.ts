@@ -230,9 +230,10 @@ function renderQuickGraphicsInner(): string {
     </div>`
   return `${renderFitHint()}<div class="quick-grid">
     ${row(t('Preset'), preset.hint, preset.control, overrides)}
-    ${row(t('Console profile'), t('Series S uses less video memory. Series X shows more detail.'),
+    ${row(t('Console profile'), t('Series S uses less video memory. Series X and PS5 Pro show more detail.'),
       renderSegmentedHtml('option', 'console', state.config.launch.console, [
         { value: 'series-s', label: 'Series S' }, { value: 'series-x', label: 'Series X' },
+        { value: 'ps5-pro', label: 'PS5 Pro' },
       ]))}
     ${row(t('Resolution'), '', renderResolutionSelectHtml('quick-resolution'))}
     ${row(t('Upscaler'), pins?.upscaler || pins?.upscaler_mode ? pinned : displayChoice('upscaler_mode') !== settingValue('upscaler_mode') && up !== 'off'

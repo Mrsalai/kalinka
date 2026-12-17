@@ -127,7 +127,7 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
     if (settingValue('upscaler') !== 'off' && ['native', 'ultra quality', 'quality'].includes(mode)) {
       tips.push(t('lower Upscaler Mode to Balanced or Performance'))
     }
-    if (state.config.launch.console === 'series-x') {
+    if (state.config.launch.console !== 'series-s') {
       tips.push(t('try Series S profile to cut VRAM usage'))
     }
     if (warnings.length > 0) {

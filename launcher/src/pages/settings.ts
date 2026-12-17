@@ -1,5 +1,6 @@
 import { pinKeys } from '../runner-settings'
 import { presetAdvice } from '../budget'
+import { applyPs5ProPreset, restorePs5ProPreset } from '../graphics-presets'
 import { fitBadges, icons, launchFields, settingsTabs } from '../controls'
 import { currentFit, renderFitBar } from '../vram-fit'
 import { setNotice, updateSyncPill } from '../feedback'
@@ -69,6 +70,7 @@ function refreshSettingsViewPreservingFocus(): void {
 }
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
+  const previousConsole = state.config.launch.console
   Object.assign(state.config.launch, { [key]: value })
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? t('Resolution') : t(field?.label ?? key)
@@ -77,6 +79,18 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
     : typeof value === 'boolean' ? (value ? t('On') : t('Off'))
     : value == null ? t('Default') : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
+  // Switching to PS5 Pro applies its preset settings, saving the ones
+  // from before; switching away restores them. The typeof guards keep
+  // extracted-function test harnesses, which run this helper without the
+  // preset module, safe.
+  if (key === 'console' && value === 'ps5-pro' && typeof applyPs5ProPreset === 'function') {
+    applyPs5ProPreset()
+  } else if (
+    key === 'console' && previousConsole === 'ps5-pro' && value !== 'ps5-pro' &&
+    typeof restorePs5ProPreset === 'function'
+  ) {
+    restorePs5ProPreset()
+  }
   refreshSettingsViewPreservingFocus()
 }
 

@@ -113,7 +113,9 @@ pub fn run(
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
     larp_hle::console::set(match console {
-        Console::SeriesX => larp_hle::console::Console::SeriesX,
+        // PS5 Pro is a Series X title configuration plus a launcher preset,
+        // not a separate device type, as in larp-more-better's PS5 Pro profile.
+        Console::SeriesX | Console::Ps5Pro => larp_hle::console::Console::SeriesX,
         Console::SeriesS => larp_hle::console::Console::SeriesS,
     });
     println!("console        {}", larp_hle::console::current().name());
