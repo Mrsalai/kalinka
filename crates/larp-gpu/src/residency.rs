@@ -152,6 +152,7 @@ pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12C
     gate(queue);
     // SAFETY: the caller meets ExecuteCommandLists' requirements.
     unsafe { queue.ExecuteCommandLists(lists) };
+    crate::host::queue_metrics::native(lists.len());
 }
 
 fn gate(queue: &ID3D12CommandQueue) {

@@ -2968,6 +2968,51 @@ const GPU_TWIN_SYNCED: u8 = 3;
 const MOST_PENDING_CLOSES: usize = 64;
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+// Count guest calls separately from native batches. Samples straddling a
+// present can land on either side. No changes to queue ordering or fences.
+pub(crate) mod queue_metrics {
+    use std::sync::{OnceLock, atomic::{AtomicU64, Ordering::Relaxed}};
+    static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+    pub(super) const APPENDED: usize = 6;
+    pub(super) const SEPARATE: usize = 7;
+    pub(super) const PARKED: usize = 8;
+    pub(super) const EAGER: usize = 9;
+    pub(super) const LATE_NS: usize = 10;
+    pub(super) const EARLY_NS: usize = 11;
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_QUEUE_METRICS").as_deref() == Ok("1"))
+    }
+    pub(super) fn add(i: usize, n: u64) {
+        if on() { COUNTS[i].fetch_add(n, Relaxed); }
+    }
+    pub(crate) fn guest(kind: Option<u32>, lists: u32) {
+        if !on() { return; }
+        let i = match kind { Some(0) => 0, Some(2) => 1, _ => 2 };
+        add(i, 1);
+        add(3, lists as u64);
+    }
+    pub(crate) fn native(lists: usize) {
+        if on() {
+            add(4, 1);
+            add(5, lists as u64);
+        }
+    }
+    // send_groups splits a native batch at bottom-of-pipe writes.
+    // Count such prefixes separately from ordinary nonempty sends.
+    pub(super) fn sent(queue: usize, prefix: bool) {
+        let compute = usize::from(queue == crate::queues::COMPUTE);
+        add(12 + 2 * usize::from(prefix) + compute, 1);
+    }
+    pub(super) fn report(frames: usize) {
+        if !on() { return; }
+        let [direct, compute, other, guest_lists, batches, native_lists, appended, separate,
+            parked, eager, late_ns, early_ns, gfx, async_sends, gfx_prefix, async_prefix] = COUNTS.each_ref().map(|v| v.swap(0, Relaxed));
+        tracing::info!(frames, direct, compute, other, guest_lists, batches, native_lists,
+            appended, separate, parked, eager, late_ns, early_ns, gfx, async_sends, gfx_prefix, async_prefix, "queue window totals");
+    }
+}
+
 fn defer_close() -> bool {
     static DEFER: OnceLock<bool> = OnceLock::new();
     *DEFER.get_or_init(|| {
@@ -8420,9 +8465,11 @@ impl Host {
             };
             // One mark for the entire appended sequence.
             crate::cardzones::own(title, name);
+            queue_metrics::add(queue_metrics::APPENDED, 1);
             Self::record_prelude(&title.list, prelude, Some(&title.list7));
             return false;
         }
+        queue_metrics::add(queue_metrics::SEPARATE, 1);
         self.open_prelude(queue, prelude).close(number, lists);
         true
     }
@@ -10882,6 +10929,7 @@ impl Host {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { crate::residency::execute(&self.queues[queue], lists) };
+            queue_metrics::sent(queue, false);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -10920,6 +10968,7 @@ impl Host {
                     crate::cardzones::sending(self, queue);
                     // SAFETY: closed lists and our queue.
                     unsafe { crate::residency::execute(&self.queues[queue], &lists[a..b]) };
+                    queue_metrics::sent(queue, true);
                     marks.push(self.signal(submitted, queue)?);
                     crate::queues::marked(queue);
                     start = b;
@@ -12728,9 +12777,11 @@ impl HostList {
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MOST_PENDING_CLOSES).then_some(n + 1))
                 .is_ok()
         {
+            queue_metrics::add(queue_metrics::PARKED, 1);
             self.pending_close.store(true, Ordering::Release);
         } else {
-            self.close_native();
+            queue_metrics::add(queue_metrics::EAGER, 1);
+            self.timed_close(queue_metrics::EARLY_NS);
         }
     }
 
@@ -12738,9 +12789,16 @@ impl HostList {
         self.pending_close.load(Ordering::Acquire)
     }
 
+    fn timed_close(&self, counter: usize) {
+        if !queue_metrics::on() { return self.close_native(); }
+        let started = std::time::Instant::now();
+        self.close_native();
+        queue_metrics::add(counter, started.elapsed().as_nanos() as u64);
+    }
+
     fn finish_pending_close(&self) {
         if self.pending_close() {
-            self.close_native();
+            self.timed_close(queue_metrics::LATE_NS);
             self.pending_close.store(false, Ordering::Relaxed);
             PENDING_CLOSES.fetch_sub(1, Ordering::Relaxed);
         }
@@ -15819,6 +15877,7 @@ impl Meter {
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
+            queue_metrics::report(times.len());
             steps.sort_unstable();
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
