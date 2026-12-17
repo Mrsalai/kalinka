@@ -503,6 +503,13 @@ pub struct RecordRoom {
     /// could have 131,071.
     pub record: usize,
     pub most: usize,
+    /// In the pool's allocator, behind its lock: `mov [rsi],eax` (the
+    /// record's index, to the caller) and `mov rax,rdi` (its address). With
+    /// no record left rdi is null here, and the record is written next.
+    pub taken: Function,
+    /// The index (u32) of the record that stands for none: made first, what
+    /// a set is created with, never given back.
+    pub none: usize,
 }
 
 /// Title functions the copy-back replacements call, by offset in the image.
@@ -2030,6 +2037,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         region_size: 0x77A_EB18,
         record: 48,
         most: 40_000,
+        taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
+        none: 0x6BA_7C30,
     }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
