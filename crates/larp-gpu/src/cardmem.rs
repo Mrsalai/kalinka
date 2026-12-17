@@ -578,6 +578,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         pc_commit_free_mb,
         free_in_layer_heaps_mb = free,
         card_mb = mb(f.used),
+        unattributed_card_mb = a.unattributed_card_mb(f.used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
         budget_samples = interval.samples,
