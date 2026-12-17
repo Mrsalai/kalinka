@@ -1287,6 +1287,15 @@ impl Cadence {
         Some(step)
     }
 
+    // While PRESENTING is locked, elapsed time can only increase. A frame
+    // below the lower bound may still become eligible during recording.
+    fn already_rejected(&self, now: Instant, caught_up: bool) -> bool {
+        let Some(interval) = self.interval else { return false };
+        caught_up || (self.paired && self.kept.is_some_and(|kept| {
+            now.saturating_duration_since(kept) > interval - interval / 4
+        }))
+    }
+
     fn permit(&self, now: Instant, caught_up: bool) -> bool {
         let Some(interval) = self.interval else { return false };
         if caught_up { return false; }
@@ -2030,6 +2039,9 @@ pub(crate) fn present(
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
+    // Do not suppress first-use validation, context changes or error retries.
+    let skip = generator == Generator::Fsr && each == 1 && feature.is_some() && p.failures == 0
+        && p.cadence.already_rejected(Instant::now(), caught_up);
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
@@ -2065,7 +2077,7 @@ pub(crate) fn present(
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
-            if let Some(feature) = &feature {
+            if !skip && let Some(feature) = &feature {
                 let to_write: Vec<_> = pictures
                     .generated
                     .iter()
@@ -2142,6 +2154,11 @@ pub(crate) fn present(
         }
         // The title's picture is in ours: shown from there, once.
         return p.real_only(host, "generation failed");
+    }
+    if skip {
+        // The real picture and HUD are ready. Keep the normal recovery
+        // deadline and cut history so the next FSR dispatch resets.
+        return p.real_only(host, if caught_up { "catch-up" } else { "spacing" });
     }
     p.failures = 0;
     p.anew = false;
@@ -2948,6 +2965,35 @@ mod tests {
             assert_eq!(super::start_worker(&slot, || result.map_err(str::to_owned)), result);
             assert_eq!(super::start_worker(&slot, || panic!()), result);
         }
+    }
+
+    #[test]
+    fn pre_dispatch_rejection_only_culls_permanently_ineligible_pairs() {
+        use super::{Cadence, Duration, Instant};
+        let t = Instant::now();
+        let period = Duration::from_nanos(16_666_667);
+        let mut c = Cadence { interval: Some(period), kept: Some(t), paired: true, ..Default::default() };
+        let last = t + (period - period / 4);
+        assert!(!c.permit(t, false));
+        assert!(!c.already_rejected(t, false));
+        assert!(c.permit(last, false));
+        assert!(!c.already_rejected(last, false));
+        assert!(c.already_rejected(last + Duration::from_nanos(1), false));
+        assert!(c.already_rejected(t, true));
+        for i in 0..=48 {
+            let now = t + period * i / 16;
+            for caught in [false, true] {
+                if c.already_rejected(now, caught) {
+                    for delay in [Duration::ZERO, period / 2, period] {
+                        assert!(!c.permit(now + delay, caught));
+                    }
+                }
+            }
+        }
+        c.paired = false;
+        assert!(!c.already_rejected(t + period, false));
+        c.kept = None;
+        assert!(!c.already_rejected(t + period, false));
     }
 
     #[test]
