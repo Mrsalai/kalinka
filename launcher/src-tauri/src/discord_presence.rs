@@ -132,10 +132,18 @@ fn run(client_id: String, game_running: Arc<Mutex<bool>>, receive: mpsc::Receive
         _ => None,
     };
     let os = if hardware.os.starts_with("Windows ·") {
-        hardware.os.replacen("Windows ·", "Windows 10 ·", 1)
+    let version = if hardware.os.contains("Windows 11") {
+        "Windows 11"
     } else {
-        hardware.os
+        "Windows 10"
     };
+
+    hardware.os.replacen("Windows ·", &format!("{version} ·"), 1)
+    } else {
+        hardware.os.clone()
+    };
+
+let os = os.split('(').next().unwrap_or(&os).trim().to_string();
     let version = format!("v{}", crate::updater::CURRENT_VERSION);
     let mut ipc: Option<Ipc> = None;
     loop {
@@ -145,7 +153,7 @@ fn run(client_id: String, game_running: Arc<Mutex<bool>>, receive: mpsc::Receive
         if let Some(connection) = ipc.as_mut() {
             let playing = *game_running.lock().unwrap();
             let large_image = if playing { "vi" } else { "logo" };
-            let details = if playing { "In game" } else { "VODKA Launcher" };
+            let details = if playing { "In game" } else { "In launcher" };
             let mut assets = serde_json::json!({"large_image": large_image});
             if let Some(image) = gpu_image {
                 assets["small_image"] = image.into();
