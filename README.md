@@ -244,10 +244,10 @@ Best settings found (environment overrides on top of the launcher):
 |---|---|
 | `LARP_RESOLUTION` | `1920x1080` |
 | `LARP_UPSCALER_SCALE` | `0.667` (FSR Quality, 720p draw) |
-| `LARP_FRAME_RATE` | `25` (FSR frame generation 2× on) |
-| `LARP_ASYNC_COMPUTE` | `0` |
-| `VODKA_STREAM_BUDGET` | `0` |
-| `LARP_PHONE_GLOW` | `12` (phone screen only, ×4096; see below) |
+| `LARP_FRAME_RATE` | `30` (FSR frame generation 2× on; `25` caps at 25) |
+| `LARP_ASYNC_COMPUTE` | `1` (stable through 2026-12-17) |
+| `--stream-budget` / `--card-budget` | `2000` / `4850` MB (about 250 MB under the card's budget) |
+| `LARP_PHONE_GLOW` | `10` (phone screen only, ×1024; see below) |
 
 Results in gameplay (more than 1,000 draws a frame):
 
@@ -258,9 +258,30 @@ Results in gameplay (more than 1,000 draws a frame):
 | 1440p / 835p | none | 16.7 (11.4–22.6) | GPU 32.9 ms; 79% under 18 fps; 5.57 GB of card memory against a 5.16 GB budget, so streamed textures thinned (blurry keypads) |
 | 1080p / 830p | 25 | 11–16 | First 90 s only; card memory full, so textures still thinned |
 
+#### Tuning session (2026-12-17)
+
+Measured with `LARP_CARD_TIMES=1` (the card's time by pass) and the frame-interval log, standing in the same parking lot. Frame rates are the title's; FSR frame generation doubles what is presented.
+
+| Output / draw | Settings that changed | Median | 95th pct | Card memory |
+|---|---|---|---|---|
+| 1440p / 1080p (`LARP_UPSCALER_SCALE=0.75`) | – | 14 fps | – | 6,006 MB of 5,125: two lighting programs refused for memory, the picture went black |
+| 1440p / 960p (`0.6667`) | GI ultra | 15 fps | – | 5,840 MB: texture paging (`layer: mip handles' copies`) cost 6 ms a frame |
+| 1440p / 960p | GI **low**, `--stream-budget 2550` | 20 fps | – | 5,189 MB |
+| 1080p / 832p (`0.77`) | `--card-budget 4850`, `--stream-budget 2000`, async compute on | 21.5 fps | 20 fps | 4,832 MB |
+| **1080p / 720p** (`0.6667`) | as above, `LARP_FRAME_RATE=30`, no `LARP_CARD_TIMES` | **23.5 fps** | **22 fps** | 4,805 MB |
+
+What was learned:
+- Card memory is the first limit. Over the budget, textures page in and out every frame (6 ms a frame, single stalls of 67 ms) and pipelines are refused (black picture). Keep `--stream-budget` on (2000 to 2550) and give the layer a lower `--card-budget` (4850) for about 250 MB of headroom. `texture_detail` 2 levels down saved only about 100 MB: most of the memory is fixed (about 1.1 GB title textures, 0.75 GB geometry, 0.65 GB render targets, 0.64 GB title-memory copies).
+- Global illumination ultra to low was the largest single gain (about +4 fps, about 450 MB less). The screen-probe passes on ultra cost about 7 ms a frame.
+- At 1080p output the card is bound by geometry, not pixels: 832p to 720p (25% fewer pixels) gained only 8%. About 5,700 draws a frame, mostly foliage and the shadow passes.
+- Async compute (`LARP_ASYNC_COMPUTE=1`) ran for every session that day without the device-removed errors seen on 2026-12-15.
+- Kept for the picture: RT directional shadows **ultra** and soft shadows **high**. Lower, the no-ray-query sun-shadow fix no longer covers the beard and hair, and the shadow-map edges flicker. SSRO samples 2 (the title's default).
+- Dead ends: skipping `456f02b52910aabc` (`PS_CompositeIndirectDrawBlend`, 3 ms) leaves the indirect light unfiltered; `LARP_AMBIENT=0` and `LARP_AMBIENT_SHADE=0` did not reduce the speckles. The speckles came from a whole-screen FSR reactive mask tried for the phone's scroll blur; that change was withdrawn. The phone's scroll blur (the title passes FSR no reactive mask) is still open.
+- The 25 fps cap in the table above is valid (`LARP_FRAME_RATE=25` is applied as asked); raise it to 30 to see more than 25.
+
 Glow and the phone screen:
 - `LARP_GLOW=2` (×4, all glowing surfaces): fine. At ×8 hair glitters in direct sun.
-- The phone screen is too dim in daylight because its glow is not raised with the daylight exposure. `LARP_PHONE_GLOW=<n>` (1–16) raises the phone screen alone by 2^n. At ×16 it was still dark, at ×256 readable but dim, at ×1024 better; ×4096 (`12`) is "much better" in daylight. The colour cap is lowered with the boost so the brightest parts saturate instead of wrapping to black. Not yet checked at night, where it may be too bright.
+- The phone screen is too dim in daylight because its glow is not raised with the daylight exposure. `LARP_PHONE_GLOW=<n>` (1–16) raises the phone screen alone by 2^n. At ×16 it was still dark, at ×256 readable but dim, at ×1024 better; ×4096 (`12`) is "much better" in daylight. The colour cap is lowered with the boost so the brightest parts saturate instead of wrapping to black. In the evening ×4096 is too bright; `10` (×1024) is used for now. A boost that follows the title's exposure instead of a fixed one is still open.
 
 Hair and shadow-edge shimmer in direct sun is fixed (no-ray-query builds of the sun-shadow traces, 2026-12-17). Still open on this card: the GPU occasionally stops responding (device removed; seen 4 times on 2026-12-15).
 

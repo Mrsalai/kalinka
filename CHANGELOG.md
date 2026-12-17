@@ -5,6 +5,11 @@
 Tested on a GTX 1660 SUPER 6 GB; best settings and measured frame rates are in the README
 ("GTX 1660 SUPER 6 GB").
 
+### Documentation
+- **README: 2026-12-17 tuning session on the GTX 1660 SUPER.** Pass-level GPU timings and card memory
+  for 1440p and 1080p output; best settings now 1080p / 720p draw, 30 fps cap, async compute on,
+  `--stream-budget 2000` with `--card-budget 4850`, GI low (23.5 fps median, 22 fps 95th percentile).
+
 ### Phone screen in daylight (`LARP_PHONE_GLOW`)
 - **New `LARP_PHONE_GLOW=<n>` (1–16, off by default):** raises the in-game phone screen's glow alone
   by 2^n. The screen was drawn but far too dim for daylight exposure. The phone's G-buffer program
