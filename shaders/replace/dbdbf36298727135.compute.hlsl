@@ -86,6 +86,7 @@ groupshared uint _77[640];
 
 // view_shifts (t253 space1), table_cbv and spvTextureSize come with the include.
 #include "trace_shadow_rays.hlsli"
+#include "local_shadow_sampling.hlsli"
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -1947,6 +1948,11 @@ void comp_main()
                 }
                 else
                 {
+                    // Keep the translated ray body intact. Only visibility is reduced across taps.
+                    float lightSum = 0.0f;
+                    uint lightCount = 0u;
+                    [loop] for (uint tap = 0u; tap < 4u; ++tap)
+                    {
                     uint _2229 = asuint(asfloat(table_lists.Load<uint>((min((((_110 + 320u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                     uint _2230 = min(_2229, 999999u);
                     uint _2239 = asuint(asfloat(view_shifts.Load<uint>((min((min(_2229, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
@@ -1971,6 +1977,7 @@ void comp_main()
                     uint _2343 = _2325 + _2254;
                     uint _2351 = asuint(asfloat(heap_ByteAddressBuffer(_2245).Load<uint>((min(((_2343 < _2254) ? _2325 : _2343), 2147483584u) >> 2u) * 4 + 0)));
                     uint _2355 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_110 + 1312u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(min(((((_378 << 13u) & 114688u) | (16256u & (uint(_796) << 7u))) | (127u & uint(_553))), 134217727u)).x);
+                    _2355 = local_shadow_seed(_2355, tap);
                     uint _2356 = _2342 + _2239;
                     bool _2364 = 1u == (3u & _586);
                     uint _2365 = _2364 ? 0u : asuint(_2271);
@@ -2040,6 +2047,7 @@ void comp_main()
                     float2 _2544 = spvUnpackHalf2x16((_2283 >> 16u) & 65535u);
                     float _2545 = _2544.x;
                     float _2552 = (((1008981770u | _2522) & 2147483647u) == 0u) ? asfloat(1008981770u & _2522) : max(0.00999999977648258209228515625f, _2521);
+                    local_shadow_limit(_2480, _2552, abs(_219.x * _1139));
                     uint _2553 = _2216 >> 30u;
                     float _2563 = (((_2539 | _2455) & 2147483647u) == 0u) ? asfloat(_2539 & _2455) : max(_2538, asfloat(_2455));
                     uint _2564 = asuint(_2563);
@@ -4134,6 +4142,9 @@ void comp_main()
                     _35856 = _35855;
                     _36541 = _36540;
                     _36562 = _36561;
+                        local_shadow_add(asfloat(_35821), lightSum, lightCount);
+                    }
+                    if (lightCount == 4u) _35821 = asuint(saturate(0.25f * lightSum));
                 }
                 _17424 = _35786;
                 _17425 = _35793;
@@ -6051,6 +6062,11 @@ void comp_main()
                         }
                         else
                         {
+                            // Keep the translated ray body intact. Only visibility is reduced across taps.
+                            float lightSum = 0.0f;
+                            uint lightCount = 0u;
+                            [loop] for (uint tap = 0u; tap < 4u; ++tap)
+                            {
                             uint _19674 = asuint(asfloat(table_lists.Load<uint>((min((((_110 + 320u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                             uint _19675 = min(_19674, 999999u);
                             uint _19684 = asuint(asfloat(view_shifts.Load<uint>((min((min(_19674, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
@@ -6072,6 +6088,7 @@ void comp_main()
                             uint _19774 = (_264 << 3u) | 4u;
                             float _19775 = 0.5f * _18464;
                             uint _19779 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_110 + 1312u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(min((((127u & uint(_17835)) | ((_378 << 13u) & 114688u)) | (16256u & (uint(_17836) << 7u))), 134217727u)).x);
+                            _19779 = local_shadow_seed(_19779, tap);
                             uint _19780 = _17489 + _19699;
                             uint _19788 = asuint(asfloat(heap_ByteAddressBuffer(_19690).Load<uint>((min(((_19780 < _19699) ? _17489 : _19780), 2147483584u) >> 2u) * 4 + 0)));
                             uint _19789 = _19774 + _19684;
@@ -6194,6 +6211,7 @@ void comp_main()
                             uint _20073 = asuint(_20072);
                             float _20080 = (((1008981770u | _20014) & 2147483647u) == 0u) ? asfloat(1008981770u & _20014) : max(0.00999999977648258209228515625f, _20013);
                             float _20087 = (((1008981770u | _20055) & 2147483647u) == 0u) ? asfloat(1008981770u & _20055) : max(0.00999999977648258209228515625f, _20054);
+                            local_shadow_limit(_20080, _20087, abs(_219.x * _18464));
                             float _20088 = (-0.0f) - _20067;
                             float _20089 = _20041 * _20058;
                             float _20090 = _20089 + _20088;
@@ -7176,6 +7194,9 @@ void comp_main()
                             _35496 = _35495;
                             _36551 = _36550;
                             _36659 = _36658;
+                                local_shadow_add(asfloat(_35496), lightSum, lightCount);
+                            }
+                            if (lightCount == 4u) _35496 = asuint(saturate(0.25f * lightSum));
                         }
                         _35465 = _35464;
                         _35473 = _35472;
@@ -7812,7 +7833,7 @@ void comp_main()
                             float _31599 = asfloat(_30782) - _31598;
                             uint _31605 = 1077936128u | _31596;
                             uint _31612 = _31593 ? asuint(((_31605 & 2147483647u) == 0u) ? asfloat(_31605) : min(3.0f, asfloat(_31596))) : (_31586 ? 1065353216u : _31254);
-                            float _31614 = 1.0f / asfloat(_31612);
+                            float _31614 = local_shadow_weight(asfloat(_31612));
                             _31622 = _31593 ? 0u : _31285;
                             _31623 = _31583;
                             _31624 = _31612;
@@ -8139,7 +8160,7 @@ void comp_main()
                             float _32466 = asfloat(_31839) - _32465;
                             uint _32472 = 1077936128u | _32463;
                             uint _32478 = _32460 ? asuint(((_32472 & 2147483647u) == 0u) ? asfloat(_32472) : min(3.0f, asfloat(_32463))) : (_32453 ? 1065353216u : _32121);
-                            float _32480 = 1.0f / asfloat(_32478);
+                            float _32480 = local_shadow_weight(asfloat(_32478));
                             _32488 = asuint(_32427);
                             _32489 = _32460 ? asuint(mad(asfloat(_32460 ? asuint(_32480) : _32454), asfloat(_32460 ? asuint(_32466) : asuint(_32441)), _32465)) : _32454;
                             _32490 = _32460 ? 0u : _32149;
