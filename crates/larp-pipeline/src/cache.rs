@@ -68,8 +68,27 @@ impl Cache {
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        #[cfg(windows)]
+        self.publish_conversion(&key, &path, &output)?;
+        #[cfg(not(windows))]
         self.store(&key, &output)?;
         Ok(path)
+    }
+
+    // A racing Windows rename can leave even a newly returned path briefly
+    // inaccessible to readers. Serialize publication after conversion only.
+    // The first complete result wins, just as on the initial cache hit.
+    #[cfg(windows)]
+    fn publish_conversion(&self, key: &CacheKey, path: &Path, output: &[u8]) -> Result<()> {
+        use std::sync::Mutex;
+        static PUBLISH: [Mutex<()>; 256] = [const { Mutex::new(()) }; 256];
+        let _guard = PUBLISH[usize::from(key.as_bytes()[0])]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if path.is_file() {
+            return Ok(());
+        }
+        self.store(key, output)
     }
 
     /// Atomically publish a completed conversion. The caller retains its output
@@ -308,6 +327,22 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"");
         assert_eq!(cache.get_or_convert(&nothing, b"x").unwrap(), path);
         assert_eq!(nothing.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn late_conversion_leaves_a_published_path_in_place() {
+        let scratch = Scratch::new("late-publisher");
+        let cache = Cache::open(&scratch.0).unwrap();
+        let key = CacheKey::for_version("reverse", 1, b"abc");
+        let path = cache.path_for(&key);
+        cache.publish_conversion(&key, &path, b"cba").unwrap();
+        // Simulate a second miss that finished converting after publication.
+        cache.publish_conversion(&key, &path, b"late").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"cba");
+        // Explicit stores must still be able to repair an entry.
+        cache.store(&key, b"updated").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"updated");
     }
 
     #[test]
