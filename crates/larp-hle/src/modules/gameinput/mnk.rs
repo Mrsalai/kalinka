@@ -407,6 +407,37 @@ impl Default for VehicleSettings {
     }
 }
 
+/// Progressive throttle for keyboard driving (#3660), from `bindings.ini`:
+/// `ThrottleRamp` (seconds to full throttle, default 0 = off) and
+/// `ThrottleRampStart` (percent at the first press, default 15).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ThrottleSettings {
+    /// Seconds from the first press to full throttle; 0 is off.
+    pub ramp: f32,
+    /// The first press as a fraction of full throttle (0..=1).
+    pub start: f32,
+}
+
+impl Default for ThrottleSettings {
+    fn default() -> Self {
+        Self { ramp: 0.0, start: 0.15 }
+    }
+}
+
+impl ThrottleSettings {
+    fn on(self) -> bool {
+        self.ramp > 0.0
+    }
+
+    /// `start + (1 - start) * (held / ramp)^1.5`, full from `ramp` seconds on.
+    /// With the defaults and a 3 s ramp: 15% at once, 31% after 1 s, 61%
+    /// after 2 s and full after 3 s.
+    fn level(self, held: Duration) -> f32 {
+        let t = held.as_secs_f32() / self.ramp;
+        if t >= 1.0 { 1.0 } else { self.start + (1.0 - self.start) * t * t.sqrt() }
+    }
+}
+
 /// Surgical native RAGE action bridge settings (`crate::native_actions`), from `bindings.ini`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NativeActionSettings {
@@ -507,6 +538,9 @@ Prompts = auto
 AutoPadLayout = 1
 KeyboardDriving = 1
 VehicleAutoCenter = auto
+# Seconds for the gas key to reach full throttle in cars and boats (0 = off).
+# ThrottleRampStart = 15 sets the first press in percent.
+ThrottleRamp = 0
 NativeActions = 1
 WheelWeaponSwitch = 1
 Headlights = H
@@ -602,6 +636,7 @@ struct Bindings {
     sprint_mode: SprintMode,
     aim: AimSettings,
     vehicle: VehicleSettings,
+    throttle: ThrottleSettings,
     native_actions: NativeActionSettings,
     prompts: PromptMode,
     /// Follow the game's on-foot button layout unless the user mapped it directly.
@@ -995,6 +1030,7 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         sprint_mode: SprintMode::default(),
         aim: AimSettings::default(),
         vehicle: VehicleSettings::default(),
+        throttle: ThrottleSettings::default(),
         native_actions: NativeActionSettings::default(),
         prompts: PromptMode::default(),
         auto_pad_layout: true,
@@ -1068,6 +1104,16 @@ fn decode_bindings(file: &str) -> Result<(Bindings, bool, bool), String> {
         }
         if out.eq_ignore_ascii_case("VehicleAutoCenter") || out.eq_ignore_ascii_case("vehicle_auto_center") {
             b.vehicle.auto_center = AutoCenterMode::parse(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("ThrottleRamp") || out.eq_ignore_ascii_case("throttle_ramp") {
+            b.throttle.ramp =
+                input.trim().parse::<f32>().ok().filter(|s| s.is_finite() && *s >= 0.0).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("ThrottleRampStart") || out.eq_ignore_ascii_case("throttle_ramp_start") {
+            let percent = input.trim().parse::<f32>().ok().filter(|p| (0.0..=100.0).contains(p));
+            b.throttle.start = percent.ok_or_else(err)? / 100.0;
             continue;
         }
         if out.eq_ignore_ascii_case("NativeActions") || out.eq_ignore_ascii_case("native_actions") {
@@ -1750,6 +1796,16 @@ pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathB
     mutate_key("VehicleAutoCenter", &["vehicle_auto_center"], mode.as_str())
 }
 
+pub(crate) fn throttle_settings() -> ThrottleSettings {
+    load_bindings().map_or_else(ThrottleSettings::default, |b| b.throttle)
+}
+
+/// `ThrottleRamp` in seconds; 0 turns the progressive throttle off.
+pub(crate) fn set_throttle_ramp(seconds: f32) -> Result<PathBuf, String> {
+    let seconds = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
+    mutate_key("ThrottleRamp", &["throttle_ramp"], &seconds.to_string())
+}
+
 pub(crate) fn native_actions_enabled() -> bool {
     load_bindings().is_some_and(|b| b.native_actions.enabled)
 }
@@ -1970,6 +2026,30 @@ impl AnalogTriggers {
     }
 }
 
+/// How long the gas key (`MoveUp`) has been held while driving by keyboard,
+/// for `ThrottleRamp` (#3660). Letting go, leaving the seat, Alt
+/// (`RightStickMouse`), F5, a menu or focus loss restarts the ramp.
+#[derive(Default)]
+struct ThrottleRamp {
+    since: Option<Instant>,
+}
+
+impl ThrottleRamp {
+    /// The gas key's throttle this poll; `None` presses it fully as before.
+    fn step(
+        &mut self, b: &Bindings, seat: Seat, ui: UiMode, held: impl Fn(u8) -> bool, now: Instant,
+    ) -> Option<f32> {
+        let gas = ui == UiMode::None && matches!(seat, Seat::Driver | Seat::BoatDriver)
+            && b.axes[5].iter().copied().any(held);
+        if !gas || !b.throttle.on() {
+            self.since = None;
+            return None;
+        }
+        let since = *self.since.get_or_insert(now);
+        Some(b.throttle.level(now.saturating_duration_since(since)))
+    }
+}
+
 // Defer a rescan as a whole if it would move a continuous press. Mixing
 // individual old and new routes can collide and has no unique prompt inverse.
 #[derive(Default)]
@@ -2026,6 +2106,7 @@ struct Mouse {
     window: usize,
     routing: HeldLayout,
     triggers: AnalogTriggers,
+    throttle: ThrottleRamp,
     velocity: [f32; 2],
     stick: [f32; 2],
     /// Positional 360-degree virtual stick for Weapon Wheel (`Tab`), `Alt`
@@ -2156,6 +2237,8 @@ struct GameplayControls {
     shoulder_bound: bool,
     blocked_triggers: [bool; 2],
     sprint_tap_release: bool,
+    /// The gas key's throttle while driving (`ThrottleRamp`); `None` is full.
+    gas_level: Option<f32>,
 }
 
 // Read from the original mask, so swaps and cycles cannot cascade.
@@ -2342,7 +2425,8 @@ fn eval_pad(
     if driving {
         // W / S are gas / brake, Shift / Ctrl lean (left stick Y).
         // VehicleAim is handled separately from the brake. Cinematic cameras
-        // keep the original triggers for the speed prompts.
+        // keep the original triggers for the speed prompts (a full gas key
+        // even with `ThrottleRamp`; its timer keeps running).
         if cinematic {
             if vehicle_actions != 0 {
                 let (mapped, _, _) = gameplay_controls.route(vehicle_actions, 0.0, 0.0);
@@ -2366,14 +2450,26 @@ fn eval_pad(
                 vehicle_actions |= buttons & (Y | RIGHT_SHOULDER);
                 buttons &= !(Y | RIGHT_SHOULDER);
             }
-            let (mapped, lt, rt) = gameplay_controls.route(
-                vehicle_actions,
-                f32::from(u8::from(brake)).max(move_down),
-                f32::from(u8::from(gas)).max(move_up),
-            );
+            let brake_press = f32::from(u8::from(brake)).max(move_down);
+            let gas_press = f32::from(u8::from(gas)).max(move_up);
+            let (mapped, lt, rt) = gameplay_controls.route(vehicle_actions, brake_press, gas_press);
             buttons |= mapped;
             left_trigger = lt;
             right_trigger = rt;
+            // `ThrottleRamp`: lower only the trigger the gas key presses on its
+            // own. A held RT key, or brake or fire routed there, stays full.
+            if let Some(level) = gameplay_controls.gas_level
+                && move_up > 0.0
+                && !gas
+            {
+                let (_, lt_rest, rt_rest) = gameplay_controls.route(vehicle_actions, brake_press, 0.0);
+                if lt > lt_rest {
+                    left_trigger = level;
+                }
+                if rt > rt_rest {
+                    right_trigger = level;
+                }
+            }
         }
         // A side-specific horn or handbrake consumes just that side. A
         // generic Shift/Ctrl binding consumes both physical keys.
@@ -2581,7 +2677,13 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         m.update_positional_stick(delta, b.sensitivity);
     } else if unlocked || (crate::mouselook::installed() && !crate::mouselook::captured()) {
         // A menu or F6 unlock: the cursor is the title's and the player's, not the look's.
-        *m = Mouse { window: hwnd as usize, routing: std::mem::take(&mut m.routing), ..Default::default() };
+        // Keyboard driving continues under F6, so its throttle ramp does too.
+        *m = Mouse {
+            window: hwnd as usize,
+            routing: std::mem::take(&mut m.routing),
+            throttle: std::mem::take(&mut m.throttle),
+            ..Default::default()
+        };
     } else if elapsed >= Duration::from_millis(8) {
         m.pos_stick = [0.0; 2];
         m.pos_mode = 0;
@@ -2646,6 +2748,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     if gameplay && !mode.paired() {
         gameplay_controls.blocked_triggers = m.triggers.held_over;
     }
+    gameplay_controls.gas_level = m.throttle.step(b, seat, ui, held, now);
     let pad = eval_pad(
         b,
         held,
@@ -3356,6 +3459,7 @@ mod tests {
         if !mode.paired() {
             controls.blocked_triggers = mouse.triggers.held_over;
         }
+        controls.gas_level = mouse.throttle.step(b, seat, UiMode::None, held, now);
         let pad = eval_pad(
             b, held, &keys, seat, false, false, UiMode::None, PadState::default(), 0, [0.0; 2], controls,
         );
@@ -3491,6 +3595,187 @@ mod tests {
             assert_eq!(press(700, b"UO"), [0.0; 2]);
             assert_eq!(press(800, &[0xA4, b'U']), [0.5, 0.0]);
         }
+    }
+
+    fn ramped_bindings() -> Bindings {
+        parse(&format!("{DEFAULT_BINDINGS_INI}ThrottleRamp = 3\n")).unwrap()
+    }
+
+    fn close(actual: f32, expected: f32) -> bool {
+        (actual - expected).abs() < 1e-4
+    }
+
+    #[test]
+    fn throttle_ramp_settings_parse_and_reject_what_the_launcher_rejects() {
+        let stock = parse(DEFAULT_BINDINGS_INI).unwrap();
+        assert_eq!(stock.throttle, ThrottleSettings::default());
+        assert!(!stock.throttle.on());
+        assert_eq!(parse("MoveUp = W").unwrap().throttle, ThrottleSettings { ramp: 0.0, start: 0.15 });
+        let set = parse("ThrottleRamp = 2.5\nThrottleRampStart = 20\nMoveUp = W").unwrap().throttle;
+        assert_eq!(set, ThrottleSettings { ramp: 2.5, start: 0.2 });
+        let aliases = parse("throttle_ramp = 4 # seconds\nTHROTTLE_RAMP_START = 0\n").unwrap();
+        assert_eq!(aliases.throttle, ThrottleSettings { ramp: 4.0, start: 0.0 });
+        // A settings-only file still gets the default keys.
+        assert_eq!(aliases.axes[5], [b'W']);
+        assert_eq!(parse("ThrottleRampStart = 100").unwrap().throttle.start, 1.0);
+        for bad in [
+            "ThrottleRamp = -1", "ThrottleRamp = fast", "ThrottleRamp = NaN", "ThrottleRamp = inf",
+            "ThrottleRamp =", "ThrottleRampStart = 101", "ThrottleRampStart = -1", "ThrottleRampStart = 15%",
+        ] {
+            assert!(parse(&format!("MoveUp = W\n{bad}")).is_err(), "{bad}");
+        }
+        // F10 writes the seconds as Rust prints them, replacing an alias line.
+        let seconds = 3.0f32.to_string();
+        let text = upsert_ini_key("MoveUp = W\nthrottle_ramp = 1\n", "ThrottleRamp", &["throttle_ramp"], &seconds);
+        assert_eq!(text, "MoveUp = W\nThrottleRamp = 3\n");
+        assert_eq!(parse(&text).unwrap().throttle.ramp, 3.0);
+        assert_eq!(2.5f32.to_string(), "2.5");
+    }
+
+    #[test]
+    fn throttle_ramp_follows_its_documented_curve() {
+        let cfg = ThrottleSettings { ramp: 3.0, start: 0.15 };
+        let at = |ms| cfg.level(Duration::from_millis(ms));
+        assert_eq!(at(0), 0.15);
+        assert!(close(at(1000), 0.15 + 0.85 * (1.0f32 / 3.0).powf(1.5)));
+        assert!(close(at(1000), 0.3136) && close(at(2000), 0.6127), "{} {}", at(1000), at(2000));
+        assert_eq!((at(3000), at(60_000)), (1.0, 1.0));
+        let mut last = 0.0;
+        for ms in (0..=3000).step_by(8) {
+            assert!(at(ms) >= last);
+            last = at(ms);
+        }
+        assert_eq!(ThrottleSettings { ramp: 1.0, start: 0.0 }.level(Duration::ZERO), 0.0);
+        assert_eq!(ThrottleSettings { ramp: 1.0, start: 1.0 }.level(Duration::from_millis(1)), 1.0);
+    }
+
+    #[test]
+    fn throttle_ramp_rises_while_the_gas_key_is_held_and_restarts_on_release() {
+        for seat in [Seat::Driver, Seat::BoatDriver] {
+            let b = ramped_bindings();
+            let mut mouse = Mouse::default();
+            let at = Instant::now();
+            let mut press = |ms, vks: &[u8]| {
+                let s = pressure_sample(&mut mouse, &b, at + Duration::from_millis(ms), seat, false, true, vks);
+                [s.pad.left_trigger, s.pad.right_trigger]
+            };
+            assert_eq!(press(0, b"W"), [0.0, 0.15]);
+            let [lt, rt] = press(1000, b"W");
+            assert!(lt == 0.0 && close(rt, 0.3136), "{rt}");
+            let [lt, rt] = press(2000, b"W");
+            assert!(lt == 0.0 && close(rt, 0.6127), "{rt}");
+            assert_eq!(press(3000, b"W"), [0.0, 1.0]);
+            assert_eq!(press(9000, b"W"), [0.0, 1.0]);
+            // Letting go cuts the gas and the next press starts over.
+            assert_eq!(press(9008, &[]), [0.0; 2]);
+            assert_eq!(press(9016, b"W"), [0.0, 0.15]);
+            // Brake and reverse keep their full press, alone or with the gas.
+            assert_eq!(press(9024, b"S"), [1.0, 0.0]);
+            assert_eq!(press(9032, b"WS"), [1.0, 0.15]);
+            assert_eq!(press(10032, b"S"), [1.0, 0.0]);
+            // Fire stays a button.
+            let now = at + Duration::from_millis(10040);
+            let pad = pressure_sample(&mut mouse, &b, now, seat, false, true, &[b'W', 1]).pad;
+            assert_eq!((pad.buttons & RIGHT_SHOULDER, pad.left_trigger, pad.right_trigger), (RIGHT_SHOULDER, 0.0, 0.15));
+        }
+    }
+
+    #[test]
+    fn throttle_ramp_off_on_foot_in_aircraft_or_as_passenger_keeps_todays_triggers() {
+        let at = Instant::now();
+        let stock = parse(DEFAULT_BINDINGS_INI).unwrap();
+        let ramped = ramped_bindings();
+        let every = [Seat::Driver, Seat::BoatDriver, Seat::None, Seat::AircraftPilot, Seat::Passenger];
+        for (b, seats) in [(&stock, &every[..]), (&ramped, &every[2..])] {
+            for &seat in seats {
+                let mut mouse = Mouse::default();
+                for ms in [0, 8, 1000, 5000] {
+                    for keys in [&b"W"[..], b"S", b"WS", &[b'W', 1], &[b'W', 2]] {
+                        let now = at + Duration::from_millis(ms);
+                        let sample = pressure_sample(&mut mouse, b, now, seat, false, true, keys);
+                        assert_eq!(mouse.throttle.since, None, "{seat:?}");
+                        // The same keys on a fresh mouse and without the setting.
+                        let plain = pressure_sample(&mut Mouse::default(), &stock, at, seat, false, true, keys);
+                        assert_eq!(sample.pad, plain.pad, "{seat:?} {keys:?} at {ms} ms");
+                    }
+                }
+            }
+        }
+        // Off: the gas key is a full press from the first poll.
+        let mut mouse = Mouse::default();
+        for ms in [0, 8, 1000] {
+            let now = at + Duration::from_millis(ms);
+            let s = pressure_sample(&mut mouse, &stock, now, Seat::Driver, false, true, b"W");
+            assert_eq!((s.pad.left_trigger, s.pad.right_trigger), (0.0, 1.0));
+        }
+        // An aircraft pilot's W is still a full throttle with the ramp on.
+        let s = pressure_sample(&mut Mouse::default(), &ramped, at, Seat::AircraftPilot, false, true, b"W");
+        assert_eq!(s.pad.right_trigger, 1.0);
+        // Menus, F10 and focus loss reset the ramp; so does turning keyboard driving off.
+        let b = ramped;
+        let mut ramp = ThrottleRamp::default();
+        let held = |vk: u8| vk == b'W';
+        assert_eq!(ramp.step(&b, Seat::Driver, UiMode::None, held, at), Some(0.15));
+        assert_eq!(ramp.step(&b, Seat::Driver, UiMode::Menu, held, at + Duration::from_secs(1)), None);
+        assert_eq!(ramp.step(&b, Seat::Driver, UiMode::None, held, at + Duration::from_secs(2)), Some(0.15));
+        let foot = control_seat(Seat::Driver, false, false, StickContext::Idle);
+        assert_eq!(ramp.step(&b, foot, UiMode::None, held, at + Duration::from_secs(3)), None);
+        assert_eq!(ramp.since, None);
+    }
+
+    #[test]
+    fn throttle_ramp_leaves_the_alt_o_partial_trigger_as_it_is() {
+        let b = ramped_bindings();
+        for seat in [Seat::Driver, Seat::BoatDriver] {
+            let mut mouse = Mouse::default();
+            let at = Instant::now();
+            let mut press = |ms, vks: &[u8]| {
+                let s = pressure_sample(&mut mouse, &b, at + Duration::from_millis(ms), seat, false, true, vks);
+                [s.pad.left_trigger, s.pad.right_trigger]
+            };
+            assert_eq!(press(0, b"W"), [0.0, 0.15]);
+            assert!(press(500, b"W")[1] > 0.15);
+            // Alt + O: half RT and 9/0 trim as before, W back on the stick.
+            assert_eq!(press(600, &[0xA4, b'W', b'O']), [0.0, 0.5]);
+            assert_eq!(press(700, &[0xA4, b'W', b'O', b'0']), [0.0, 0.625]);
+            assert_eq!(press(800, &[0xA4, b'W', b'O', b'9']), [0.0, 0.5]);
+            assert_eq!(press(900, &[0xA4, b'U', b'O']), [0.5, 0.5]);
+            // Letting go of Alt with W still held starts a fresh ramp.
+            assert_eq!(press(1000, b"W"), [0.0, 0.15]);
+            // Without Alt, O stays inert in a driver's seat, as today.
+            let [lt, rt] = press(1100, b"WO");
+            assert!(lt == 0.0 && rt > 0.15 && rt < 0.2, "{rt}");
+            assert_eq!(press(1200, b"UO"), [0.0; 2]);
+        }
+    }
+
+    #[test]
+    fn throttle_ramp_lowers_only_the_trigger_the_gas_key_presses() {
+        let b = parse("MoveUp = W\nMoveDown = S\nRT = Mouse1, Num9\nLT = Mouse2\n").unwrap();
+        let drive = |layout, cinematic, gas_level, keys: &[u8]| {
+            let controls = GameplayControls { layout, gas_level, ..Default::default() };
+            eval_pad(&b, |key| keys.contains(&key), &[], Seat::Driver, cinematic, false,
+                UiMode::None, PadState::default(), 0, [0.0; 2], controls)
+        };
+        let stock = PadLayout::default();
+        let triggers = |p: PadState| (p.left_trigger, p.right_trigger);
+        assert_eq!(triggers(drive(stock, false, Some(0.4), b"W")), (0.0, 0.4));
+        assert_eq!(triggers(drive(stock, false, None, b"W")), (0.0, 1.0));
+        // A key bound to RT itself stays a full press.
+        assert_eq!(triggers(drive(stock, false, Some(0.4), &[0x69])), (0.0, 1.0));
+        assert_eq!(triggers(drive(stock, false, Some(0.4), &[b'W', 0x69])), (0.0, 1.0));
+        // Cinematic cameras keep the full gas for their speed prompts.
+        assert_eq!(triggers(drive(stock, true, Some(0.4), b"W")), (0.0, 1.0));
+        // Gas routed to X stays a button; fire routed to RT stays full.
+        let moved = PadLayout::with_routes(&[(12, 7), (11, 12)]);
+        let pad = drive(moved, false, Some(0.4), b"W");
+        assert_eq!((pad.buttons, pad.right_trigger), (X, 0.0));
+        let pad = drive(moved, false, Some(0.4), &[b'W', 1]);
+        assert_eq!((pad.buttons, pad.right_trigger), (X, 1.0));
+        // Swapped triggers ramp the gas on LT and keep the brake full on RT.
+        let swapped = PadLayout::with_routes(&[(9, 12), (12, 9)]);
+        assert_eq!(triggers(drive(swapped, false, Some(0.4), b"W")), (0.4, 0.0));
+        assert_eq!(triggers(drive(swapped, false, Some(0.4), b"WS")), (0.4, 1.0));
     }
 
     #[test]

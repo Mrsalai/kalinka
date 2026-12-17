@@ -74,6 +74,13 @@ const AIM_SENS_STEPS: &[f32] = &[
 
 const STICK_SENS_STEPS: &[f32] = &[0.045, 0.075, 0.100, 0.135, 0.175, 0.220, 0.280, 0.350];
 
+/// `ThrottleRamp` seconds; 0 is off. A hand-edited value shows as the nearest.
+const THROTTLE_RAMP_STEPS: &[f32] = &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+
+fn throttle_ramp_text(seconds: f32) -> String {
+    if seconds > 0.0 { format!("{seconds} s") } else { "off".to_owned() }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum ControlRow {
     PadSetting(usize),
@@ -83,6 +90,7 @@ enum ControlRow {
     SprintMode,
     KeyboardDriving,
     VehicleAutoCenter,
+    ThrottleRamp,
     NativeActions,
     WheelWeaponSwitch,
     AutoPadLayout,
@@ -100,6 +108,7 @@ fn control_rows(s: &State) -> Vec<ControlRow> {
         ControlRow::SprintMode,
         ControlRow::KeyboardDriving,
         ControlRow::VehicleAutoCenter,
+        ControlRow::ThrottleRamp,
         ControlRow::NativeActions,
         ControlRow::WheelWeaponSwitch,
         ControlRow::AutoPadLayout,
@@ -427,6 +436,7 @@ fn control_choice_count(row: ControlRow) -> usize {
         | ControlRow::WheelWeaponSwitch => 2,
         ControlRow::SprintMode => mnk::SprintMode::ALL.len(),
         ControlRow::VehicleAutoCenter => 3,
+        ControlRow::ThrottleRamp => THROTTLE_RAMP_STEPS.len(),
         ControlRow::PromptStyle => mnk::PromptMode::ALL.len(),
         ControlRow::PadSetting(_) | ControlRow::Bind(_) | ControlRow::ResetDefaults => 0,
     }
@@ -447,6 +457,7 @@ fn control_current_idx(row: ControlRow) -> usize {
             AutoCenterMode::Auto => 1,
             AutoCenterMode::On => 2,
         },
+        ControlRow::ThrottleRamp => nearest_idx(THROTTLE_RAMP_STEPS, mnk::throttle_settings().ramp),
         ControlRow::NativeActions => usize::from(mnk::native_actions_enabled()),
         ControlRow::WheelWeaponSwitch => usize::from(mnk::wheel_weapon_switch_enabled()),
         ControlRow::AutoPadLayout => usize::from(mnk::auto_pad_layout_enabled()),
@@ -485,6 +496,7 @@ fn control_choice_text(row: ControlRow, idx: usize) -> String {
             _ => "on",
         }
         .to_owned(),
+        ControlRow::ThrottleRamp => throttle_ramp_text(THROTTLE_RAMP_STEPS[idx.min(THROTTLE_RAMP_STEPS.len() - 1)]),
         ControlRow::PromptStyle => mnk::PromptMode::ALL
             .get(idx)
             .copied()
@@ -536,6 +548,11 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
             };
             mnk::set_vehicle_auto_center_mode(mode)
                 .map(|p| format!("VehicleAutoCenter -> {} ({})", mode.as_str(), file_label(&p)))
+        }
+        ControlRow::ThrottleRamp => {
+            let v = THROTTLE_RAMP_STEPS[idx.min(THROTTLE_RAMP_STEPS.len() - 1)];
+            mnk::set_throttle_ramp(v)
+                .map(|p| format!("ThrottleRamp -> {} ({})", throttle_ramp_text(v), file_label(&p)))
         }
         ControlRow::NativeActions => {
             let on = idx != 0;
@@ -877,6 +894,20 @@ fn control_row_view(s: &State, r: ControlRow) -> (&'static str, String, &'static
             if crate::vehicle::auto_center_hook_active() { "now" } else { "next start" },
             "Vehicle follow camera: auto (1.5s mouse hold), off (never), or on (stock). F8 cycles live.",
         ),
+        ControlRow::ThrottleRamp => {
+            let throttle = mnk::throttle_settings();
+            let value = if throttle.ramp > 0.0 {
+                format!("{} from {}%", throttle_ramp_text(throttle.ramp), (throttle.start * 100.0).round())
+            } else {
+                "off".to_owned()
+            };
+            (
+                "Progressive throttle",
+                value,
+                "now",
+                "Cars and boats: holding the gas key (W) rises from ThrottleRampStart (default 15%) to full over this time. Let go to restart.",
+            )
+        }
         ControlRow::NativeActions => (
             "Native PC actions",
             if mnk::native_actions_enabled() { "on" } else { "off" }.to_owned(),
@@ -1406,6 +1437,24 @@ mod tests {
         assert_eq!(control_choice_text(ControlRow::AutoPadLayout, 0), "off");
         assert_eq!(control_choice_text(ControlRow::AutoPadLayout, 1), "on");
         assert!(!mnk::CONTROLS.iter().any(|m| m.key == "AutoPadLayout"));
+    }
+
+    #[test]
+    fn progressive_throttle_is_one_driving_row_with_off_and_seconds() {
+        let rows = control_rows(&menu_with_options());
+        let at = |want: fn(&ControlRow) -> bool| rows.iter().position(want).unwrap();
+        let ramp = at(|r| matches!(r, ControlRow::ThrottleRamp));
+        assert_eq!(rows.iter().filter(|r| matches!(r, ControlRow::ThrottleRamp)).count(), 1);
+        assert_eq!(ramp, at(|r| matches!(r, ControlRow::VehicleAutoCenter)) + 1);
+        assert_eq!(control_choice_count(ControlRow::ThrottleRamp), THROTTLE_RAMP_STEPS.len());
+        let choices: Vec<_> = (0..THROTTLE_RAMP_STEPS.len())
+            .map(|i| control_choice_text(ControlRow::ThrottleRamp, i))
+            .collect();
+        assert_eq!(choices, ["off", "1 s", "2 s", "3 s", "4 s", "5 s"]);
+        assert_eq!(throttle_ramp_text(2.5), "2.5 s");
+        // A hand-edited ramp opens the list at the nearest step.
+        assert_eq!(nearest_idx(THROTTLE_RAMP_STEPS, 2.6), 3);
+        assert!(!mnk::CONTROLS.iter().any(|m| m.key.starts_with("Throttle")));
     }
 
     #[test]

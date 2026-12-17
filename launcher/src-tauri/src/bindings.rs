@@ -579,6 +579,24 @@ fn parse_with_extras(text: &str, mut keep: impl FnMut(&str)) -> Result<Bindings>
                 .to_owned();
             continue;
         }
+        // The progressive throttle (F10 -> Controls) has no launcher field.
+        // Reject what the game rejects and keep the line as written.
+        if key.eq_ignore_ascii_case("ThrottleRamp") || key.eq_ignore_ascii_case("throttle_ramp") {
+            val.parse::<f32>()
+                .ok()
+                .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+                .with_context(|| format!("bindings.ini line {line_no}: invalid ThrottleRamp"))?;
+            keep(raw_line);
+            continue;
+        }
+        if key.eq_ignore_ascii_case("ThrottleRampStart") || key.eq_ignore_ascii_case("throttle_ramp_start") {
+            val.parse::<f32>()
+                .ok()
+                .filter(|percent| (0.0..=100.0).contains(percent))
+                .with_context(|| format!("bindings.ini line {line_no}: invalid ThrottleRampStart"))?;
+            keep(raw_line);
+            continue;
+        }
         // The game skips unknown settings. Keep them for newer versions and mods.
         let Some(action) = canonical_action(key) else {
             keep(raw_line);
@@ -1165,6 +1183,39 @@ mod tests {
         assert!(text.ends_with("[Controls]\n[Plugin]\nCustom = 42 # keep\n"));
         assert_eq!(text.matches("Custom =").count(), 1);
         assert_eq!(load(&path).unwrap().bindings.unwrap().keys["A"], vec!["Enter"]);
+    }
+
+    #[test]
+    fn progressive_throttle_lines_are_checked_like_the_game_and_survive_saves() {
+        for good in [
+            "ThrottleRamp = 0", "ThrottleRamp = 2.5", "throttle_ramp = 3 # s", "ThrottleRampStart = 0",
+            "THROTTLE_RAMP_START = 100", "ThrottleRampStart = 15",
+        ] {
+            assert!(parse(&format!("MoveUp = W\n{good}")).is_ok(), "{good}");
+        }
+        for bad in [
+            "ThrottleRamp = -1", "ThrottleRamp = fast", "ThrottleRamp = NaN", "ThrottleRamp = inf", "ThrottleRamp =",
+            "ThrottleRampStart = 101", "ThrottleRampStart = -1", "ThrottleRampStart = 15%",
+        ] {
+            let error = format!("{:#}", parse(&format!("MoveUp = W\n{bad}")).unwrap_err());
+            assert!(error.contains("line 2: invalid ThrottleRamp"), "{bad}: {error}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bindings.ini");
+        // F10 writes the seconds in place; the launcher has no field for them.
+        fs::write(&path, "KeyboardDriving = 1\nThrottleRamp = 3\nThrottleRampStart = 20\nMoveUp = W\n").unwrap();
+        let mut edited = load(&path).unwrap().bindings.unwrap();
+        edited.keys.insert("MoveUp".to_owned(), vec!["Up".to_owned()]);
+        for _ in 0..2 {
+            edited = save(&path, edited).unwrap().bindings.unwrap();
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with("\nThrottleRamp = 3\nThrottleRampStart = 20\n"), "{text}");
+        assert_eq!(text.matches("ThrottleRamp").count(), 2);
+        assert_eq!(load(&path).unwrap().bindings.unwrap().keys["MoveUp"], vec!["Up"]);
+        // Reset writes the defaults, which leave the ramp off.
+        reset(&path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("ThrottleRamp"));
     }
 
     #[test]
