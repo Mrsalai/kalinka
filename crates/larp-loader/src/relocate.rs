@@ -34,6 +34,21 @@ use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect}
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+/// Changing the protection of a range of memory, as `VirtualProtect` does.
+#[cfg(windows)]
+type Protect = unsafe extern "system" fn(*const std::ffi::c_void, usize, u32, *mut u32) -> i32;
+
+/// The protection change of [`move_data`], so a test can make one fail.
+#[cfg(windows)]
+static PROTECT: std::sync::OnceLock<Protect> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn protect(lp: *const (), len: usize, new: u32, old: *mut u32) -> i32 {
+    let f = PROTECT.get().copied().unwrap_or(VirtualProtect);
+    // SAFETY: the range and the out pointer of the caller, as it passes them.
+    unsafe { f(lp.cast(), len, new, old) }
+}
+
 /// A range of the image's data to move.
 #[derive(Debug, Clone, Copy)]
 pub struct Moved {
@@ -327,8 +342,9 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
 
 /// Moves each range of `moved` to memory of ours near the image and aims
 /// the code that addresses it there. Returns where each range now is. On an
-/// error nothing was changed, but for `Protect`: a code section that cannot
-/// be made writable after others were, which leaves those aimed.
+/// error nothing was changed, `Protect` included: a code section that
+/// cannot be made writable after others were gives its fields and its
+/// protection back before the error.
 ///
 /// # Safety
 /// `base` is the title's image, mapped, of the build `moved` was written
@@ -354,16 +370,19 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
         homes.push(next + (m.rva & 63) as usize);
         next += span(m);
     }
-    let aimed: Vec<(u32, i32)> = sites
+    let aimed: Vec<(u32, i32, i32)> = sites
         .iter()
         .map(|s| {
             let delta = homes[s.range] as i64 - (base + moved[s.range].rva as usize) as i64;
             // SAFETY: a displacement field of the image's code, found above.
             let old = unsafe { ((base + s.field as usize) as *const i32).read_unaligned() };
-            i32::try_from(old as i64 + delta).map(|new| (s.field, new)).map_err(|_| MoveError::Reach(s.field))
+            i32::try_from(old as i64 + delta).map(|new| (s.field, old, new)).map_err(|_| MoveError::Reach(s.field))
         })
         .collect::<Result<_, _>>()?;
 
+    // The sections whose protection was given back, so that a section that
+    // cannot be made writable undoes the fields aimed in the ones before it.
+    let mut restored: Vec<(usize, u32, usize)> = Vec::new();
     // SAFETY: the image's code, made writable section by section for the
     // fields found in it and given its protection back; the ranges' bytes
     // copied before any instruction can address the block; no title code
@@ -375,13 +394,21 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
         for section in &code {
             let start = base + section.start as usize;
             let mut old = 0u32;
-            if VirtualProtect(start as *const _, section.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            if protect(start as *const _, section.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                for &(field, old, _) in &aimed {
+                    ((base + field as usize) as *mut i32).write_unaligned(old);
+                }
+                for &(start, old, len) in &restored {
+                    protect(start as *const _, len, old, std::ptr::null_mut());
+                }
                 return Err(MoveError::Protect(section.start));
             }
-            for &(field, new) in aimed.iter().filter(|(field, _)| section.contains(field)) {
+            for &(field, _, new) in aimed.iter().filter(|(field, _, _)| section.contains(field)) {
                 ((base + field as usize) as *mut i32).write_unaligned(new);
             }
-            VirtualProtect(start as *const _, section.len(), old, &mut old);
+            let mut now = 0u32;
+            protect(start as *const _, section.len(), old, &mut now);
+            restored.push((start, old, section.len() as usize));
             FlushInstructionCache(GetCurrentProcess(), start as *const _, section.len());
         }
     }
@@ -424,4 +451,124 @@ pub unsafe fn function_ends(base: usize, starts: &[u32]) -> Vec<Option<u32>> {
             })
         })
         .collect()
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// The image of the tests: two executable sections, one function in the
+    /// first that loads from a range of the second, and the range itself.
+    struct Image {
+        base: usize,
+        /// The offset in the image of the displacement field of the load.
+        field: u32,
+        /// The value the field holds before any move.
+        old: i32,
+        moved: Moved,
+    }
+
+    const CODE: u32 = 0x1000;
+    const DATA: u32 = 0x2000;
+    const LEN: u32 = 0x100;
+
+    fn image() -> Image {
+        fn put(bytes: &mut Vec<u8>, at: usize, v: u32) {
+            bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        fn put16(bytes: &mut Vec<u8>, at: usize, v: u16) {
+            bytes[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut bytes = vec![0u8; 0x3000];
+        put16(&mut bytes, 0, 0x5A4D);
+        put(&mut bytes, 0x3C, 0x80);
+        put(&mut bytes, 0x80, 0x4550);
+        put16(&mut bytes, 0x80 + 6, 2);
+        put16(&mut bytes, 0x80 + 20, 40);
+        put16(&mut bytes, 0x80 + 24, 0x20B);
+        // The function table (directory 3): one function of the first
+        // section. No relocations (directory 5).
+        put(&mut bytes, 0x80 + 24 + 112 + 24, CODE);
+        put(&mut bytes, 0x80 + 24 + 112 + 28, 12);
+        // Two executable sections of 40 bytes each.
+        for (s, start) in [(0, CODE), (1, DATA)] {
+            let at = 0x80 + 24 + 40 + 40 * s;
+            put(&mut bytes, at + 8, 40);
+            put(&mut bytes, at + 12, start);
+            put(&mut bytes, at + 36, 0x2000_0000);
+        }
+        // mov rax, [rip + disp]: the field is the displacement, four bytes
+        // after the instruction.
+        let field = CODE + 3;
+        bytes[CODE as usize..CODE as usize + 3].copy_from_slice(&[0x48, 0x8B, 0x05]);
+        let old = (DATA + 8).wrapping_sub(field + 4) as i32;
+        put(&mut bytes, field as usize, old as u32);
+        // SAFETY: a fresh allocation of the image's size, held for the test.
+        let base = unsafe {
+            windows_sys::Win32::System::Memory::VirtualAlloc(
+                std::ptr::null(),
+                bytes.len(),
+                windows_sys::Win32::System::Memory::MEM_COMMIT | windows_sys::Win32::System::Memory::MEM_RESERVE,
+                windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE,
+            )
+        } as usize;
+        // SAFETY: the allocation of the image's size, and the bytes of this
+        // test.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base as *mut u8, bytes.len()) };
+        Image {
+            base,
+            field,
+            old,
+            moved: Moved { rva: DATA, len: LEN, room: LEN, sites: 1, extra: &[], fields: &[] },
+        }
+    }
+
+    /// The section whose protection change fails. A test that fails while
+    /// holding it leaves it poisoned, so the lock is taken through this.
+    static FAIL: Mutex<Option<usize>> = Mutex::new(None);
+
+    fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    unsafe extern "system" fn protect(lp: *const std::ffi::c_void, _len: usize, new: u32, old: *mut u32) -> i32 {
+        let fail = *held(&FAIL);
+        if fail.is_some_and(|fail| lp as usize == fail) {
+            return 0;
+        }
+        if !old.is_null() {
+            // SAFETY: the out pointer of the caller, which it gives to us.
+            unsafe { *old = PAGE_EXECUTE_READWRITE };
+        }
+        1
+    }
+
+    #[test]
+    fn a_section_that_cannot_be_made_writable_leaves_no_field_aimed() {
+        let image = image();
+        *held(&FAIL) = Some(image.base + DATA as usize);
+        let set = PROTECT.set(protect);
+        assert!(set.is_ok(), "the protection hook is set once per run");
+        // SAFETY: by contract.
+        let moved = unsafe { move_data(image.base, &[image.moved]) };
+        match moved {
+            Err(MoveError::Protect(start)) => assert_eq!(start, DATA),
+            other => panic!("expected MoveError::Protect, got {other:?}"),
+        }
+        // SAFETY: the field of the image of the test.
+        let now = unsafe { ((image.base + image.field as usize) as *const i32).read_unaligned() };
+        assert_eq!(now, image.old, "the field keeps its displacement");
+    }
+
+    #[test]
+    fn a_moved_range_is_aimed_at_its_block() {
+        let image = image();
+        // SAFETY: the image of the test, mapped.
+        let homes = unsafe { move_data(image.base, &[image.moved]) }.expect("the range moves");
+        // SAFETY: the field of the image of the test.
+        let now = unsafe { ((image.base + image.field as usize) as *const i32).read_unaligned() };
+        let want = image.old + (homes[0] as i64 - (image.base + DATA as usize) as i64) as i32;
+        assert_eq!(now, want, "the field aims at the block");
+    }
 }
