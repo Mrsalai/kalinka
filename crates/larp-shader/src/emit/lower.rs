@@ -1298,6 +1298,8 @@ fn plan_latches(
 
 struct Lower<'a> {
     s: Shader,
+    #[cfg(all(feature = "ntc", target_os = "windows"))]
+    ntc_mapped: Option<V>,
     x: &'a Parts<'a>,
     shared: &'a Shared,
     bad: &'a HashMap<Value, Why>,
@@ -3733,6 +3735,12 @@ impl<'a> Lower<'a> {
         super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
         let p = x.p;
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
+        #[cfg(all(feature = "ntc", target_os = "windows"))]
+        let ntc_mapped = if x.native.stage == HwStage::Ps &&
+            p.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.name(), "image_sample" | "image_sample_l" | "image_sample_lz")) {
+            super::ntc_linker::runtime()
+                .map(|runtime| s.enable_ntc_mapped_library(runtime.version.clone()))
+        } else { None };
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
@@ -4098,6 +4106,8 @@ impl<'a> Lower<'a> {
         });
         Lower {
             s,
+            #[cfg(all(feature = "ntc", target_os = "windows"))]
+            ntc_mapped,
             x,
             shared,
             bad,
@@ -4888,7 +4898,14 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
         self.packed_shifts = Self::packed_shifts_enabled();
-        if super::abi::unified() {
+        #[cfg(all(feature = "ntc", target_os = "windows"))]
+        let ntc_unpromoted = self.ntc_mapped.is_some();
+        #[cfg(not(all(feature = "ntc", target_os = "windows")))]
+        let ntc_unpromoted = false;
+        if ntc_unpromoted {
+            // The mapped path needs the actual heap slot behind each table
+            // entry; promoted descriptors bypass those table lists.
+        } else if super::abi::unified() {
             self.plan_unified();
         } else {
             self.promoted_cbvs = self.plan_promoted_cbvs();
@@ -5176,7 +5193,19 @@ impl<'a> Lower<'a> {
                 }
                 self.s.outputs.retain(|e| e.cols != 0);
             }
-            self.s.finish()
+            let bytes = self.s.finish();
+            #[cfg(all(feature = "ntc", target_os = "windows"))]
+            if ntc_unpromoted {
+                let linked = super::ntc_linker::runtime().and_then(|runtime| {
+                    match runtime.link(&bytes, "ps_6_6") {
+                        Ok(bytes) => Some(bytes),
+                        Err(error) => { tracing::warn!(%error, "NTC pixel shader link failed"); None }
+                    }
+                }).ok_or_else(|| unsupported(0, "the experimental NTC pixel shader link"))?;
+                linked
+            } else { bytes }
+            #[cfg(not(all(feature = "ntc", target_os = "windows")))]
+            { bytes }
         };
         Ok(Lowered {
             loop_barriers,
@@ -16100,6 +16129,10 @@ impl<'a> Lower<'a> {
             return Err("an image access with tfe or lwe");
         }
         let name = inst.name();
+        #[cfg(all(feature = "ntc", target_os = "windows"))]
+        if self.ntc_mapped.is_some() && !matches!(name, "image_sample_l" | "image_sample_lz") {
+            super::ntc_linker::needs_native_texture();
+        }
         // A load or sample with no channel enabled returns the first.
         let dmask = if *dmask == 0 { &1 } else { dmask };
         let site = (b, i);
@@ -16393,6 +16426,12 @@ impl<'a> Lower<'a> {
         // The results to take the channels from: one, or one per sampler a branch chooses
         // between, with the number of the chosen one (`chosen_samplers`).
         let mut chosen = None;
+        #[cfg(all(feature = "ntc", target_os = "windows"))]
+        let mut ntc_site: Option<(V, V, V, V, V)> = None;
+        // For explicit LOD, native and NTC sampling can live on separate
+        // branches without moving an implicit derivative into divergence.
+        #[cfg(all(feature = "ntc", target_os = "windows"))]
+        let mut ntc_branch: Option<(usize, usize, usize, [Option<V>; 4])> = None;
         let rs = if sample {
             let ss = self
                 .descriptors
@@ -16492,6 +16531,25 @@ impl<'a> Lower<'a> {
                 .map(|j| addr_u32(self, coord_base + j))
                 .collect::<Result<Vec<_>, _>>()?;
             let cs = make_coords(self, &raw);
+            #[cfg(all(feature = "ntc", target_os = "windows"))]
+            if self.ntc_mapped.is_some() && kind == 2 && !*unorm && !*d16 && chosen.is_none() &&
+                matches!(name, "image_sample" | "image_sample_l" | "image_sample_lz") {
+                let lod = if name == "image_sample" {
+                    let clamped = self.s.m.bool(true);
+                    self.s.op(c, "calculateLOD.f32", Attr::ReadOnly, self.s.t.f32, 81,
+                        &[h, sh, cs[0], cs[1], cs[2], clamped])
+                } else if name == "image_sample_l" {
+                    let x = addr_packed(self, coord_base, coords)?;
+                    to_float(self, x)
+                } else { self.s.m.f32(0) };
+                if let (Ok(index), Ok(sampler)) = (self.lane_heap_index(src, false), self.lane_heap_index(ss, true)) {
+                    ntc_site = Some((index, cs[0], cs[1], lod, sampler));
+                }
+            }
+            #[cfg(all(feature = "ntc", target_os = "windows"))]
+            if self.ntc_mapped.is_some() && matches!(name, "image_sample_l" | "image_sample_lz") && ntc_site.is_none() {
+                super::ntc_linker::needs_native_texture();
+            }
             if op == 81 && shs.len() > 1 {
                 return Err("a level query with a sampler chosen by control flow");
             }
@@ -16802,10 +16860,44 @@ impl<'a> Lower<'a> {
             };
             match call {
                 Some((op_name, opcode)) => {
+                    let mut native_block = c;
+                    #[cfg(all(feature = "ntc", target_os = "windows"))]
+                    if matches!(name, "image_sample_l" | "image_sample_lz") {
+                        if let (Some(helper), Some((index, u, v, lod, sampler))) = (self.ntc_mapped, ntc_site) {
+                            let map = self.host_word(RootType::Other(super::shader::USER_NTC_MAP), 0, 0);
+                            let zero = self.s.m.f32(0);
+                            let channel = self.s.m.i32(0);
+                            let shift = self.s.m.i32(8);
+                            let sampler_flags = self.s.m.bin(c, Bin::Shl, sampler, shift);
+                            let probe_bit = self.s.m.i32(8);
+                            let probe_flags = self.s.m.bin(c, Bin::Or, sampler_flags, probe_bit);
+                            let probe = self.s.m.call(c, helper, vec![zero, map, index, u, v, lod, channel, probe_flags]);
+                            let bits = self.as_int(probe);
+                            let zero_bits = self.s.m.i32(0);
+                            let has_mapping = self.s.m.cmp(c, pred::NE, bits, zero_bits);
+                            let ntc_block = self.s.m.new_block();
+                            native_block = self.s.m.new_block();
+                            let join = self.s.m.new_block();
+                            self.s.m.terminate(c, Term::CondBr(has_mapping, ntc_block, native_block));
+                            let mut values = [None; 4];
+                            for channel in (0..4u32).filter(|ch| dmask >> ch & 1 != 0) {
+                                let ch = self.s.m.i32(channel);
+                                values[channel as usize] = Some(self.s.m.call(ntc_block, helper,
+                                    vec![zero, map, index, u, v, lod, ch, sampler_flags]));
+                            }
+                            ntc_branch = Some((native_block, ntc_block, join, values));
+                        }
+                    }
                     let mut rs = Vec::new();
                     for &sh in &shs {
                         args[1] = sh;
-                        rs.push(self.s.op(c, op_name, Attr::ReadOnly, self.s.t.res_ret, opcode, &args));
+                        rs.push(self.s.op(native_block, op_name, Attr::ReadOnly, self.s.t.res_ret, opcode, &args));
+                    }
+                    #[cfg(all(feature = "ntc", target_os = "windows"))]
+                    if let Some((native, ntc, join, _)) = ntc_branch {
+                        self.s.m.terminate(native, Term::Br(join));
+                        self.s.m.terminate(ntc, Term::Br(join));
+                        self.cur = join;
                     }
                     rs
                 }
@@ -16846,6 +16938,11 @@ impl<'a> Lower<'a> {
                 )]
             }
         };
+        let c = self.cur;
+        #[cfg(all(feature = "ntc", target_os = "windows"))]
+        let sample_block = ntc_branch.as_ref().map_or(c, |(native, _, _, _)| *native);
+        #[cfg(not(all(feature = "ntc", target_os = "windows")))]
+        let sample_block = c;
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
         };
@@ -16861,7 +16958,7 @@ impl<'a> Lower<'a> {
                 None => {
                     // The channel of the last result, or of the result the number picks.
                     let (&last, rest) = rs.split_last().ok_or("an image access without a result")?;
-                    let mut x = self.s.m.extract(c, last, ch);
+                    let mut x = self.s.m.extract(sample_block, last, ch);
                     if let Some(edge) = chosen {
                         for (k, &r) in rest.iter().enumerate().rev() {
                             let y = self.s.m.extract(c, r, ch);
@@ -16873,6 +16970,18 @@ impl<'a> Lower<'a> {
                     x
                 }
             };
+            #[cfg(all(feature = "ntc", target_os = "windows"))]
+            let x = if let Some((native, ntc, join, values)) = &ntc_branch {
+                let phi = self.s.m.phi(*join, self.s.t.f32);
+                self.s.m.set_phi(phi, vec![(x, *native), (values[ch as usize].expect("NTC channel"), *ntc)]);
+                phi
+            } else if let (Some(helper), Some((index, u, v, lod, sampler))) = (self.ntc_mapped, ntc_site) {
+                let map = self.host_word(RootType::Other(super::shader::USER_NTC_MAP), 0, 0);
+                let channel = self.s.m.i32(ch);
+                let shift = self.s.m.i32(8);
+                let flags = self.s.m.bin(c, Bin::Shl, sampler, shift);
+                self.s.m.call(c, helper, vec![x, map, index, u, v, lod, channel, flags])
+            } else { x };
             let x = if let Some(valid) = valid_ray {
                 let black = self.s.m.f32(0);
                 self.s.m.select(c, valid, x, black)

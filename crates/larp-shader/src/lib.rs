@@ -95,6 +95,9 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/meshcounts.rs"),
         include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),
+        include_str!("emit/ntc_linker.rs"),
+        #[cfg(feature = "ntc")]
+        include_str!("../../../tools/ntc_link_helper.hlsl"),
         include_str!("emit/own_bits.rs"),
         include_str!("emit/postfx.rs"),
         include_str!("emit/rect.rs"),

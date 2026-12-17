@@ -10536,12 +10536,17 @@ impl Host {
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         let mut gpu_holds = Vec::new();
+        #[cfg(feature = "ntc")]
+        let mut ntc_holds = Vec::new();
         // Pre-resolve every op's texture index once in O(1) so wave-batched
         // barriers can run without re-hashing or re-allocating.
         #[derive(Clone, Copy)]
         enum ResolvedOp<'a> {
             Upload { op_idx: usize, into: usize },
             GpuUpload { prepared: &'a crate::detile_gpu::Prepared, subresource: u32, into: usize },
+            #[cfg(feature = "ntc")]
+            NtcUpload { prepared: &'a std::sync::Arc<crate::ntc::Transcode>, subresource: u32, into: usize,
+                raw_bytes: u64, native_footprint: u64 },
             Copy { op_idx: usize, from: usize, into: usize },
         }
         let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
@@ -10558,6 +10563,14 @@ impl Host {
                     gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
                         resolved.push(ResolvedOp::GpuUpload { prepared, subresource: *subresource, into: i });
+                    }
+                }
+                #[cfg(feature = "ntc")]
+                Op::NtcUpload { into, prepared, subresource, raw_bytes, native_footprint } => {
+                    ntc_holds.push(prepared.clone());
+                    if let Some(i) = find(&mut seen, &mut seen_idx, into) {
+                        resolved.push(ResolvedOp::NtcUpload { prepared, subresource: *subresource, into: i,
+                            raw_bytes: *raw_bytes, native_footprint: *native_footprint });
                     }
                 }
                 Op::Copy { from, into, .. } => {
@@ -10637,6 +10650,28 @@ impl Host {
                                 };
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
+                            #[cfg(feature = "ntc")]
+                            ResolvedOp::NtcUpload { prepared, subresource, into, raw_bytes, native_footprint } => {
+                                crate::cardzones::layer(&list, ahead, "layer: NTC mip transcode");
+                                prepared.record(&list);
+                                // Restoration has no avoided streaming upload;
+                                // only count a streamed mip substitution here.
+                                if native_footprint != 0 {
+                                    crate::ntc::note_native_avoided(raw_bytes, native_footprint);
+                                }
+                                let to = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(&seen[into].texture),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                };
+                                let from = D3D12_TEXTURE_COPY_LOCATION {
+                                    pResource: std::mem::transmute_copy(&prepared.output),
+                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                                };
+                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                crate::cardzones::layer_close(&list);
+                            }
                             ResolvedOp::Copy { op_idx, from: f, into: i } => {
                                 if let Op::Copy { subresources, .. } = &ops[op_idx] {
                                     for &(source, destination) in subresources {
@@ -10669,6 +10704,16 @@ impl Host {
                                 wave_touched.push(into);
                             }
                             wave_ops.push(rop);
+                        }
+                        #[cfg(feature = "ntc")]
+                        ResolvedOp::NtcUpload { into, .. } => {
+                            // The NTC pass binds its own PSO and descriptor heaps.
+                            // Isolate it so the batched detile pass is rebound.
+                            flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                            wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
+                            wave_touched.push(into);
+                            wave_ops.push(rop);
+                            flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
                         }
                         ResolvedOp::Copy { op_idx, from, into } => {
                             let conflict = from == into
@@ -10751,6 +10796,8 @@ impl Host {
         for hold in gpu_holds {
             retire(hold);
         }
+        #[cfg(feature = "ntc")]
+        if !ntc_holds.is_empty() { retire(ntc_holds); }
         drop(seen);
         drop(ops);
         drop(shows);

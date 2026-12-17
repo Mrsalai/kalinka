@@ -254,6 +254,8 @@ fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Op
         let Some((_, _, hosted)) = r.shown.as_ref() else {
             continue;
         };
+        #[cfg(feature = "ntc")]
+        if hosted.ntc_resident().is_some() { continue; }
         let Some(at) = rank(hosted.heap()) else {
             continue;
         };

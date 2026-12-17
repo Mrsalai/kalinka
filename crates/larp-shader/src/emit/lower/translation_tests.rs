@@ -365,3 +365,50 @@ fn array_lod_reads_only_spatial_vgprs() {
         }
     }
 }
+
+#[cfg(all(feature = "ntc", target_os = "windows"))]
+#[test]
+#[ignore = "requires the configured NTC helper and DXC runtime"]
+fn pixel_sample_lz_links_the_resident_mapping() {
+    use crate::{io, ir, resource, structure};
+    use crate::native::{HwStage, StageIo, RootType};
+    for (opcode, expected) in [(0x27, "image_sample_lz"), (0x20, "image_sample")] {
+    let mut body: Vec<_> = (12..16).map(|s| s_mov_b32(s, 128)).collect();
+    body.extend([0x3c << 26 | opcode << 18 | 1 << 8 | 1 << 3, 3 << 21 | 4 << 16 | 5 << 8 | 1]);
+    body.push(vop1(1, 0, 256 + 5));
+    let mut native = image_program(&body);
+    native.stage = HwStage::Ps;
+    native.io = StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, cb_shader_mask: 0, patches: vec![] };
+    let program = ir::build(&native.code, false, native.vgprs).unwrap();
+    assert!(program.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == expected));
+    let st = structure::structure(&program).unwrap();
+    let res = resource::track(&program, &native.layout, native.stage, Some(&st)).unwrap();
+    let stage_io = io::raise(&program, &native).unwrap();
+    let lowered = crate::emit::with_ntc_variant(|| super::lower(&super::Parts { native: &native, p: &program, st: &st, io: &stage_io,
+        res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 })).unwrap();
+    assert!(lowered.user_data.iter().any(|u| u.root == RootType::Other(crate::emit::USER_NTC_MAP)));
+    assert!(lowered.dxil.starts_with(b"DXBC"));
+    }
+}
+
+#[cfg(all(feature = "ntc", target_os = "windows"))]
+#[test]
+#[ignore = "requires the configured NTC helper and DXC runtime"]
+fn unselected_pixel_shader_stays_native() {
+    use crate::{io, ir, resource, structure};
+    use crate::native::{HwStage, StageIo, RootType};
+    let mut body: Vec<_> = (12..16).map(|s| s_mov_b32(s, 128)).collect();
+    body.extend([0x3c << 26 | 0x27 << 18 | 1 << 8 | 1 << 3, 3 << 21 | 4 << 16 | 5 << 8 | 1]);
+    body.push(vop1(1, 0, 256 + 5));
+    let mut native = image_program(&body);
+    native.stage = HwStage::Ps;
+    native.io = StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, cb_shader_mask: 0, patches: vec![] };
+    let program = ir::build(&native.code, false, native.vgprs).unwrap();
+    let st = structure::structure(&program).unwrap();
+    let res = resource::track(&program, &native.layout, native.stage, Some(&st)).unwrap();
+    let stage_io = io::raise(&program, &native).unwrap();
+    let lowered = super::lower(&super::Parts { native: &native, p: &program, st: &st, io: &stage_io,
+        res: &res, inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 }).unwrap();
+    assert!(!lowered.user_data.iter().any(|u| u.root == RootType::Other(crate::emit::USER_NTC_MAP)));
+    assert!(lowered.dxil.starts_with(b"DXBC"));
+}

@@ -42,6 +42,8 @@ diagnostics = []
 replay = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
 aftermath = []
+# Optional experimental NVIDIA SDK bridge; requires VODKA_NTC_SDK_INCLUDE.
+ntc = ["larp-shader/ntc"]
 
 [lints]
 workspace = true

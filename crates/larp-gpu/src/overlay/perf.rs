@@ -847,6 +847,13 @@ mod sampler {
                     rows.push(line("shared", format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])), tone));
                 }
             }
+            #[cfg(feature = "ntc")]
+            if let Some(ntc) = crate::ntc::overlay_stats() {
+                rows.push(line("NTC queried", ntc.queried.to_string(), Tone::Value));
+                rows.push(line("NTC converted", ntc.converted.to_string(), Tone::Value));
+                let saved_mb = ntc.saved_bytes as f64 / f64::from(1u32 << 20);
+                rows.push(line("NTC saved est.", format!("{saved_mb:.1} MB"), Tone::Value));
+            }
             // Reflex 2 Frame Warp metrics (only shown in the expanded panel when enabled).
             if let Some(fw) = crate::framewarp::overlay_stats() {
                 for (label, value, tone) in framewarp_rows(fw) {

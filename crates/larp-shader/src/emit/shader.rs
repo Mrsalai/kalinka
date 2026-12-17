@@ -288,6 +288,9 @@ pub const USER_ZERO: u32 = 0x10a;
 /// `(bias >> 2)` alignment shifts (`0, 4, 8, or 12` bytes) for up to 16
 /// promoted static table root SRVs (`t<PROMOTED_SRV_BASE + k>`).
 pub const USER_PROMOTED_SRV_SHIFTS: u32 = 0x10b;
+/// View-heap index of an immutable, per-draw NTC binding map.
+#[cfg(feature = "ntc")]
+pub const USER_NTC_MAP: u32 = 0x10c;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -420,9 +423,45 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// Experimental external sampler declaration and matching DXC version.
+    #[cfg(any(test, feature = "ntc"))]
+    link_proof: Option<(V, Vec<u8>, Vec<u8>)>,
+    #[cfg(any(test, feature = "ntc"))]
+    link_resource_mode: bool,
+    #[cfg(any(test, feature = "ntc"))]
+    link_root_uavs: Vec<(u8, V)>,
+    #[cfg(any(test, feature = "ntc"))]
+    link_other_resources: Vec<(u8, u32, u32, V)>,
 }
 
 impl Shader {
+    /// Declare the NTC library entry before any static resource handle is
+    /// emitted. Callers must link the resulting library before submitting it.
+    #[cfg(feature = "ntc")]
+    #[allow(dead_code)]
+    pub fn enable_ntc_library(&mut self, version: Vec<u8>) -> V {
+        self.link_resource_mode = true;
+        let types = vec![self.t.i32, self.t.i32, self.t.i32, self.t.i32,
+            self.t.f32, self.t.f32, self.t.f32, self.t.i32, self.t.i32, self.t.i32];
+        let ty = self.m.func_ty(self.t.f32, types);
+        self.m.ptr(ty);
+        let helper = self.m.function("\u{1}?vodka_ntc_sample@@YAMIIIIMMMIII@Z", ty, None, false);
+        self.link_proof = Some((helper, version, vec![5, 5, 5, 5, 9, 9, 9, 5, 5, 5]));
+        helper
+    }
+    /// Declare the per-draw mapped sampler. The native result is supplied by
+    /// the original instruction and is returned for an unmapped descriptor.
+    #[cfg(feature = "ntc")]
+    pub fn enable_ntc_mapped_library(&mut self, version: Vec<u8>) -> V {
+        self.link_resource_mode = true;
+        let types = vec![self.t.f32, self.t.i32, self.t.i32, self.t.f32,
+            self.t.f32, self.t.f32, self.t.i32, self.t.i32];
+        let ty = self.m.func_ty(self.t.f32, types);
+        self.m.ptr(ty);
+        let helper = self.m.function("\u{1}?vodka_ntc_mapped_sample@@YAMMIIMMMII@Z", ty, None, false);
+        self.link_proof = Some((helper, version, vec![9, 5, 5, 9, 9, 9, 5, 5]));
+        helper
+    }
     /// Whether a compute shader's thread group is declared as one row (see
     /// [`Shader::host_threads`]).
     pub fn flat_group(&self) -> bool {
@@ -514,6 +553,14 @@ impl Shader {
             lds: None,
             main,
             entry,
+            #[cfg(any(test, feature = "ntc"))]
+            link_proof: None,
+            #[cfg(any(test, feature = "ntc"))]
+            link_resource_mode: false,
+            #[cfg(any(test, feature = "ntc"))]
+            link_root_uavs: Vec::new(),
+            #[cfg(any(test, feature = "ntc"))]
+            link_other_resources: Vec::new(),
         }
     }
 
@@ -628,8 +675,34 @@ impl Shader {
         self.m.call(block, f, all)
     }
 
+    #[cfg(any(test, feature = "ntc"))]
+    fn library_binding(&mut self, kind: u8, space: u32, slot: u32, block: usize, props: (u32, u32)) -> V {
+        let global = if let Some(&(_, _, _, global)) = self.link_other_resources.iter().find(|(k, s, r, _)| (*k, *s, *r) == (kind, space, slot)) {
+            global
+        } else {
+            let global = self.m.library_global(&format!("vodka_lib_{kind}_{space}_{slot}"), self.t.handle);
+            self.link_other_resources.push((kind, space, slot, global));
+            global
+        };
+        let loaded = self.m.load(block, global);
+        let h = self.op(block, "createHandleForLib.dx.types.Handle", Attr::ReadOnly, self.t.handle, 160, &[loaded]);
+        self.annotate(block, h, props.0, props.1)
+    }
+
+    #[cfg(any(test, feature = "ntc"))]
+    fn library_metadata_pointer(&mut self, kind: u8, space: u32, slot: u32, original: V) -> V {
+        if let Some(&(_, _, _, global)) = self.link_other_resources.iter().find(|(k, s, r, _)| (*k, *s, *r) == (kind, space, slot)) {
+            let ty = self.m.type_of(original);
+            self.m.library_resource_pointer(global, ty)
+        } else { original }
+    }
+
     /// The handle of the user-data constant buffer, made in the entry block.
     pub fn user_data_handle(&mut self) -> V {
+        #[cfg(any(test, feature = "ntc"))]
+        if self.link_resource_mode {
+            return self.library_binding(2, USER_DATA_SPACE, 0, self.entry, (13, u32::MAX));
+        }
         let bind = [
             self.m.i32(0),
             self.m.i32(0),
@@ -657,6 +730,12 @@ impl Shader {
         if let Some(&(_, h)) = self.root_cbvs.iter().find(|r| r.0 == slot) {
             return h;
         }
+        #[cfg(any(test, feature = "ntc"))]
+        if self.link_resource_mode {
+            let h = self.library_binding(2, ROOT_CBV_SPACE, u32::from(slot), self.entry, (13, 65536));
+            self.root_cbvs.push((slot, h));
+            return h;
+        }
         let r = self.m.i32(u32::from(slot));
         let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(2)];
         let bind = self.m.aggregate(self.t.bind, &bind);
@@ -678,6 +757,13 @@ impl Shader {
     /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
     pub fn root_srv_handle(&mut self, slot: u8) -> V {
         if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
+            return h;
+        }
+        #[cfg(any(test, feature = "ntc"))]
+        if self.link_resource_mode {
+            let h = self.library_binding(0, ROOT_CBV_SPACE, u32::from(slot), self.entry, (11, 0));
+            self.flags |= flags::RAW_BUFFERS;
+            self.root_srvs.push((slot, h));
             return h;
         }
         let r = self.m.i32(u32::from(slot));
@@ -715,6 +801,13 @@ impl Shader {
         {
             return h;
         }
+        #[cfg(any(test, feature = "ntc"))]
+        if self.link_resource_mode {
+            let h = self.library_binding(0, PROMOTED_TABLE_SRV_SPACE, u32::from(slot), self.entry, props);
+            if shape == 11 { self.flags |= flags::RAW_BUFFERS; }
+            self.table_srvs.push((slot, shape, comp_type, h));
+            return h;
+        }
         let r = self.m.i32(u32::from(slot));
         let bind = [r, r, self.m.i32(PROMOTED_TABLE_SRV_SPACE), self.m.i8(0)];
         let bind = self.m.aggregate(self.t.bind, &bind);
@@ -739,6 +832,13 @@ impl Shader {
     /// The handle of promoted table sampler `s<reg>` in [`PROMOTED_TABLE_SRV_SPACE`].
     pub fn table_sampler_handle(&mut self, reg: u8, cmp: bool) -> V {
         if let Some(&(_, _, h)) = self.table_samplers.iter().find(|r| r.0 == reg && r.1 == cmp) {
+            return h;
+        }
+        #[cfg(any(test, feature = "ntc"))]
+        if self.link_resource_mode {
+            let h = self.library_binding(3, PROMOTED_TABLE_SRV_SPACE, u32::from(reg), self.entry,
+                (14 | if cmp { 0x8000 } else { 0 }, 0));
+            self.table_samplers.push((reg, cmp, h));
             return h;
         }
         let r = self.m.i32(u32::from(reg));
@@ -768,6 +868,13 @@ impl Shader {
             .iter()
             .find(|r| r.0 == reg && r.1 == shape && r.2 == comp_type)
         {
+            return h;
+        }
+        #[cfg(any(test, feature = "ntc"))]
+        if self.link_resource_mode {
+            let h = self.library_binding(1, PROMOTED_TABLE_SRV_SPACE, u32::from(reg), self.entry, (props.0 | 0x1000, props.1));
+            if shape == 11 { self.flags |= flags::RAW_BUFFERS; }
+            self.table_uavs.push((reg, shape, comp_type, h));
             return h;
         }
         let r = self.m.i32(u32::from(reg));
@@ -823,6 +930,17 @@ impl Shader {
         if let Some(&(_, h)) = self.root_uavs.iter().find(|r| r.0 == slot) {
             return h;
         }
+        #[cfg(any(test, feature = "ntc"))]
+        if self.link_resource_mode {
+            let global = self.m.library_global(&format!("vodka_root_uav_{slot}"), self.t.handle);
+            let loaded = self.m.load(self.entry, global);
+            let h = self.op(self.entry, "createHandleForLib.dx.types.Handle", Attr::ReadOnly, self.t.handle, 160, &[loaded]);
+            let h = self.annotate(self.entry, h, 11 | 0x1000, 0);
+            self.flags |= flags::RAW_BUFFERS;
+            self.root_uavs.push((slot, h));
+            self.link_root_uavs.push((slot, global));
+            return h;
+        }
         let r = self.m.i32(u32::from(slot));
         let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(1)];
         let bind = self.m.aggregate(self.t.bind, &bind);
@@ -845,6 +963,11 @@ impl Shader {
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set).
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
+        #[cfg(any(test, feature = "ntc"))]
+        if self.link_resource_mode {
+            let cmp = if self.cmp_samplers >> n & 1 != 0 { 0x8000 } else { 0 };
+            return self.library_binding(3, SAMPLER_SPACE, n, block, (14 | cmp, 0));
+        }
         let bind = [
             self.m.i32(n),
             self.m.i32(n),
@@ -1102,6 +1225,10 @@ impl Shader {
                 let ty = self.m.named_struct("UserData", vec![arr]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
+                #[cfg(any(test, feature = "ntc"))]
+                let u = self.library_metadata_pointer(2, USER_DATA_SPACE, 0, u);
+                #[cfg(any(test, feature = "ntc"))]
+                let empty = if self.link_resource_mode { self.m.md_str("vodka_user_data") } else { empty };
                 let ops = vec![
                     Some(i32c(&mut self, 0)),
                     Some(self.m.md_value(u)),
@@ -1125,6 +1252,10 @@ impl Shader {
             let p = self.m.ptr(ty);
             let u = self.m.undef(p);
             for (slot, _) in self.root_cbvs.clone() {
+                #[cfg(any(test, feature = "ntc"))]
+                let u = self.library_metadata_pointer(2, ROOT_CBV_SPACE, u32::from(slot), u);
+                #[cfg(any(test, feature = "ntc"))]
+                let empty = if self.link_resource_mode { self.m.md_str(&format!("vodka_cbv_{slot}")) } else { empty };
                 let ops = vec![
                     Some(i32c(&mut self, cbv_list.len() as u32)),
                     Some(self.m.md_value(u)),
@@ -1165,6 +1296,10 @@ impl Shader {
                     } else {
                         (raw_u, 11, None)
                     };
+                    #[cfg(any(test, feature = "ntc"))]
+                    let u = self.library_metadata_pointer(0, ROOT_CBV_SPACE, u32::from(slot), u);
+                    #[cfg(any(test, feature = "ntc"))]
+                    let empty = if self.link_resource_mode { self.m.md_str(&format!("vodka_srv_{slot}")) } else { empty };
                     let ops = vec![
                         Some(i32c(&mut self, id)),
                         Some(self.m.md_value(u)),
@@ -1215,6 +1350,10 @@ impl Shader {
                         ];
                         (self.m.undef(p), Some(self.m.md_node(extra)), 3u32)
                     };
+                    #[cfg(any(test, feature = "ntc"))]
+                    let u = self.library_metadata_pointer(0, PROMOTED_TABLE_SRV_SPACE, u32::from(slot), u);
+                    #[cfg(any(test, feature = "ntc"))]
+                    let empty = if self.link_resource_mode { self.m.md_str(&format!("vodka_table_srv_{slot}_{shape}_{comp_type}")) } else { empty };
                     let ops = vec![
                         Some(i32c(&mut self, id)),
                         Some(self.m.md_value(u)),
@@ -1274,6 +1413,10 @@ impl Shader {
                         ];
                         (self.m.undef(p), Some(self.m.md_node(extra)), 6u32)
                     };
+                    #[cfg(any(test, feature = "ntc"))]
+                    let u = self.library_metadata_pointer(1, PROMOTED_TABLE_SRV_SPACE, u32::from(reg), u);
+                    #[cfg(any(test, feature = "ntc"))]
+                    let empty = if self.link_resource_mode { self.m.md_str(&format!("vodka_table_uav_{reg}_{shape}_{comp_type}")) } else { empty };
                     let ops = vec![
                         Some(i32c(&mut self, id)),
                         Some(self.m.md_value(u)),
@@ -1303,6 +1446,12 @@ impl Shader {
                 let first = list.len();
                 for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
                     let n = first + n;
+                    #[cfg(any(test, feature = "ntc"))]
+                    let u = if let Some(&(_, global)) = self.link_root_uavs.iter().find(|(reg, _)| *reg == slot) {
+                        self.m.library_resource_pointer(global, p)
+                    } else { u };
+                    #[cfg(any(test, feature = "ntc"))]
+                    let empty = if self.link_resource_mode { self.m.md_str(&format!("vodka_uav_{slot}")) } else { empty };
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
@@ -1334,6 +1483,10 @@ impl Shader {
                 let mut list = Vec::new();
                 for n in 0..self.samplers {
                     let kind = (self.cmp_samplers >> n & 1) as u32;
+                    #[cfg(any(test, feature = "ntc"))]
+                    let u = self.library_metadata_pointer(3, SAMPLER_SPACE, n, u);
+                    #[cfg(any(test, feature = "ntc"))]
+                    let empty = if self.link_resource_mode { self.m.md_str(&format!("vodka_sampler_{n}")) } else { empty };
                     let ops = vec![
                         Some(i32c(&mut self, n)),
                         Some(self.m.md_value(u)),
@@ -1359,6 +1512,10 @@ impl Shader {
                     }
                     declared.push(reg);
                     let id = list.len() as u32;
+                    #[cfg(any(test, feature = "ntc"))]
+                    let u = self.library_metadata_pointer(3, PROMOTED_TABLE_SRV_SPACE, u32::from(reg), u);
+                    #[cfg(any(test, feature = "ntc"))]
+                    let empty = if self.link_resource_mode { self.m.md_str(&format!("vodka_table_sampler_{reg}")) } else { empty };
                     let ops = vec![
                         Some(i32c(&mut self, id)),
                         Some(self.m.md_value(u)),
@@ -1495,13 +1652,27 @@ impl Shader {
             let n = Some(i32c(&mut self, n));
             props.push(self.m.md_node(vec![n]));
         }
+        #[cfg(any(test, feature = "ntc"))]
+        if self.link_proof.is_some() {
+            // Library entry properties carry the original shader stage.
+            props.push(i32c(&mut self, 8));
+            let stage = if self.pixel { 0 } else { 5 };
+            props.push(i32c(&mut self, stage));
+            props.push(i32c(&mut self, 5));
+            let zero = Some(i32c(&mut self, 0));
+            props.push(self.m.md_node(vec![zero]));
+        }
         let props =
             (!props.is_empty()).then(|| self.m.md_node(props.into_iter().map(Some).collect()));
         let main = self.m.md_value(self.main);
         let name = self.m.md_str("main");
+        #[cfg(any(test, feature = "ntc"))]
+        let entry_resources = if self.link_proof.is_some() { None } else { resources };
+        #[cfg(not(any(test, feature = "ntc")))]
+        let entry_resources = resources;
         let entry = self
             .m
-            .md_node(vec![Some(main), Some(name), sigs, resources, props]);
+            .md_node(vec![Some(main), Some(name), sigs, entry_resources, props]);
 
         let ident = self.m.md_str("larp");
         let ident = self.m.md_node(vec![Some(ident)]);
@@ -1519,9 +1690,54 @@ impl Shader {
             (None, true) => ("ps", 0),
             (None, false) => ("vs", 1),
         };
+        #[cfg(any(test, feature = "ntc"))]
+        let name = if self.link_proof.is_some() { "lib" } else { name };
         let name = self.m.md_str(name);
         let sm = self.m.md_node(vec![Some(name), Some(six), Some(six)]);
         self.m.named_md("dx.shaderModel", vec![sm]);
+        #[cfg(any(test, feature = "ntc"))]
+        if let Some((helper, _, codes)) = self.link_proof.as_ref() {
+            // DXC's library linker uses type annotations for externally
+            // declared functions. Proof signature: float helper(float).
+            let helper = *helper;
+            let codes = codes.clone();
+            let empty = self.m.md_node(vec![]);
+            let i7 = i32c(&mut self, 7);
+            let i9 = i32c(&mut self, 9);
+            let float_type = self.m.md_node(vec![Some(i7), Some(i9)]);
+            let ret_tag = i32c(&mut self, 1);
+            let ret = self.m.md_node(vec![Some(ret_tag), Some(float_type), Some(empty)]);
+            let mut helper_args = vec![Some(ret)];
+            for code in codes {
+                let tag = i32c(&mut self, 7);
+                let code = i32c(&mut self, u32::from(code));
+                let ty = self.m.md_node(vec![Some(tag), Some(code)]);
+                let tag = i32c(&mut self, 0);
+                helper_args.push(Some(self.m.md_node(vec![Some(tag), Some(ty), Some(empty)])));
+            }
+            let helper_annotation = self.m.md_node(helper_args);
+            let main_tag = i32c(&mut self, 0);
+            let main_ret = self.m.md_node(vec![Some(main_tag), Some(empty), Some(empty)]);
+            let main_annotation = self.m.md_node(vec![Some(main_ret)]);
+            let tag = i32c(&mut self, 1);
+            let main_value = self.m.md_value(self.main);
+            let helper_value = self.m.md_value(helper);
+            let annotations = self.m.md_node(vec![Some(tag), Some(main_value), Some(main_annotation), Some(helper_value), Some(helper_annotation)]);
+            self.m.named_md("dx.typeAnnotations", vec![annotations]);
+            let empty_name = self.m.md_str("");
+            let lib_props = if self.flags != 0 {
+                let tag = i32c(&mut self, 0);
+                let i64t = self.m.int(64);
+                let flags = self.m.int_const(i64t, self.flags as i64);
+                let flags = self.m.md_value(flags);
+                Some(self.m.md_node(vec![Some(tag), Some(flags)]))
+            } else { None };
+            let library = self.m.md_node(vec![None, Some(empty_name), None, resources, lib_props]);
+            self.m.named_md("dx.entryPoints", vec![library, entry]);
+        } else {
+            self.m.named_md("dx.entryPoints", vec![entry]);
+        }
+        #[cfg(not(any(test, feature = "ntc")))]
         self.m.named_md("dx.entryPoints", vec![entry]);
 
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
@@ -1533,6 +1749,8 @@ impl Shader {
         self.m.shape_loops();
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
+        #[cfg(any(test, feature = "ntc"))]
+        let kind = if self.link_proof.is_some() { 6 } else { kind };
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
         dxil.extend(b"DXIL");
@@ -1540,6 +1758,11 @@ impl Shader {
         dxil.extend(16u32.to_le_bytes());
         dxil.extend((bitcode.len() as u32).to_le_bytes());
         dxil.extend(&bitcode);
+
+        #[cfg(any(test, feature = "ntc"))]
+        if let Some((_, version, _)) = &self.link_proof {
+            return container::build(&[(b"VERS", version), (b"DXIL", &dxil)]);
+        }
 
         let mut features = 0u64;
         if self.flags & flags::UAVS_64 != 0 {
@@ -1734,6 +1957,211 @@ fn packed_signature_rows_follow_semantic_name_offsets() {
 mod tests {
     use super::*;
     use crate::emit::bitcode::{Bin, Term};
+
+    #[test]
+    #[ignore = "requires a current dxc.exe via VODKA_DXC_TEST"]
+    fn dxc_links_generated_shader_to_external_helper() {
+        let dxc = std::env::var_os("VODKA_DXC_TEST").unwrap();
+        let dir = std::env::temp_dir().join(format!("vodka-dxil-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("helper.hlsl");
+        let helper = dir.join("helper.dxil");
+        let shader = dir.join("shader.dxil");
+        let linked = dir.join("linked.dxil");
+        std::fs::write(&source, "export float helper(float x) { return x * 0.5; }\n").unwrap();
+        let output = std::process::Command::new(&dxc).args(["-T", "lib_6_6"]).arg(&source).arg("-Fo").arg(&helper).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let bytes = std::fs::read(&helper).unwrap();
+        let n = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
+        let version = (0..n).find_map(|i| {
+            let at = 32 + 4 * i;
+            let off = u32::from_le_bytes(bytes[at..at + 4].try_into().ok()?) as usize;
+            if bytes.get(off..off + 4)? != b"VERS" { return None; }
+            let len = u32::from_le_bytes(bytes.get(off + 4..off + 8)?.try_into().ok()?) as usize;
+            Some(bytes.get(off + 8..off + 8 + len)?.to_vec())
+        }).expect("DXC library version");
+        let mut s = Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        let fty = s.m.func_ty(s.t.f32, vec![s.t.f32]);
+        s.m.ptr(fty);
+        let f = s.m.function("\u{1}?helper@@YAMM@Z", fty, None, false);
+        let input = s.m.f32(1.0f32.to_bits());
+        let value = s.m.call(s.entry, f, vec![input]);
+        s.link_resource_mode = true;
+        s.user_data = 4;
+        let ud = s.user_data_handle();
+        let cbv = s.root_cbv_handle(3);
+        let srv = s.root_srv_handle(4);
+        let table_srv = s.table_srv_handle(5, (11, 0));
+        let table_uav = s.table_uav_handle(6, (11, 0));
+        let tex = s.table_srv_handle(7, (2, 0x409));
+        let table_sampler = s.table_sampler_handle(1, false);
+        s.samplers = 1;
+        let fixed_sampler = s.sampler_handle(s.entry, 0);
+        let zero = s.m.i32(0);
+        let ud_data = s.op(s.entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, zero]);
+        let cbv_data = s.op(s.entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[cbv, zero]);
+        let i32t = s.t.i32;
+        let raw_type = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let undef = s.m.undef(s.t.i32);
+        let mask = s.m.i8(1);
+        let four = s.m.i32(4);
+        let srv_data = s.op(s.entry, "rawBufferLoad.i32", Attr::ReadOnly, raw_type, 139, &[srv, zero, undef, mask, four]);
+        let table_data = s.op(s.entry, "rawBufferLoad.i32", Attr::ReadOnly, raw_type, 139, &[table_srv, zero, undef, mask, four]);
+        let ud_value = s.m.extract(s.entry, ud_data, 0);
+        let cbv_value = s.m.extract(s.entry, cbv_data, 0);
+        let srv_value = s.m.extract(s.entry, srv_data, 0);
+        let table_value = s.m.extract(s.entry, table_data, 0);
+        let fzero = s.m.f32(0);
+        let fundef = s.m.undef(s.t.f32);
+        let iundef = s.m.undef(s.t.i32);
+        let sample_args = |sampler| [tex, sampler, fzero, fzero, fundef, fundef, iundef, iundef, iundef, fzero];
+        let sampled_a = s.op(s.entry, "sampleLevel.f32", Attr::ReadOnly, s.t.res_ret, 62, &sample_args(table_sampler));
+        let sampled_b = s.op(s.entry, "sampleLevel.f32", Attr::ReadOnly, s.t.res_ret, 62, &sample_args(fixed_sampler));
+        let sampled_a = s.m.extract(s.entry, sampled_a, 0);
+        let sampled_b = s.m.extract(s.entry, sampled_b, 0);
+        let sampled_a = s.m.cast(s.entry, crate::emit::bitcode::Cast::Bitcast, sampled_a, s.t.i32);
+        let sampled_b = s.m.cast(s.entry, crate::emit::bitcode::Cast::Bitcast, sampled_b, s.t.i32);
+        let uav = s.root_uav_handle(0);
+        let bits = s.m.cast(s.entry, crate::emit::bitcode::Cast::Bitcast, value, s.t.i32);
+        let bits = s.m.bin(s.entry, Bin::Add, bits, ud_value);
+        let bits = s.m.bin(s.entry, Bin::Add, bits, cbv_value);
+        let bits = s.m.bin(s.entry, Bin::Add, bits, srv_value);
+        let bits = s.m.bin(s.entry, Bin::Add, bits, table_value);
+        let bits = s.m.bin(s.entry, Bin::Add, bits, sampled_a);
+        let bits = s.m.bin(s.entry, Bin::Add, bits, sampled_b);
+        let zero = s.m.i32(0);
+        let undef = s.m.undef(s.t.i32);
+        let mask = s.m.i8(1);
+        let four = s.m.i32(4);
+        s.op(s.entry, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, zero, undef, bits, undef, undef, undef, mask, four]);
+        s.op(s.entry, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[table_uav, zero, undef, bits, undef, undef, undef, mask, four]);
+        s.m.terminate(s.entry, Term::Ret);
+        s.link_proof = Some((f, version, vec![9]));
+        std::fs::write(&shader, s.finish()).unwrap();
+        let libs = format!("{};{}", shader.display(), helper.display());
+        let result = std::process::Command::new(&dxc).args(["-link", "-T", "cs_6_6", "-E", "main", &libs, "-Fo"])
+            .arg(&linked).output().unwrap();
+        assert!(result.status.success(), "stdout: {} stderr: {}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        assert!(linked.exists());
+        let dump = std::process::Command::new(dxc).arg("-dumpbin").arg(&linked).output().unwrap();
+        assert!(dump.status.success());
+        let dump = String::from_utf8_lossy(&dump.stdout);
+        for binding in ["vodka_user_data", "vodka_cbv_3", "vodka_srv_4", "vodka_table_srv_5", "vodka_table_uav_6", "vodka_uav_0", "vodka_table_srv_7", "vodka_table_sampler_1", "vodka_sampler_0"] {
+            assert!(dump.contains(binding), "linked shader lost binding {binding}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires VODKA_DXC_TEST and VODKA_NTC_TEST_LIBRARY"]
+    fn dxc_links_generated_shader_to_ntc_sampler() {
+        let dxc = std::env::var_os("VODKA_DXC_TEST").unwrap();
+        let helper = std::path::PathBuf::from(std::env::var_os("VODKA_NTC_TEST_LIBRARY").unwrap());
+        let bytes = std::fs::read(&helper).unwrap();
+        let n = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
+        let version = (0..n).find_map(|i| {
+            let at = 32 + 4 * i;
+            let off = u32::from_le_bytes(bytes[at..at + 4].try_into().ok()?) as usize;
+            if bytes.get(off..off + 4)? != b"VERS" { return None; }
+            let len = u32::from_le_bytes(bytes.get(off + 4..off + 8)?.try_into().ok()?) as usize;
+            Some(bytes.get(off + 8..off + 8 + len)?.to_vec())
+        }).expect("DXC library version");
+        let dir = std::env::temp_dir().join(format!("vodka-ntc-dxil-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shader = dir.join("shader.dxil");
+        let linked = dir.join("linked.dxil");
+        let mut s = Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        #[cfg(feature = "ntc")]
+        let f = {
+            assert_eq!(super::super::ntc_linker::library_version(&bytes).unwrap(), version);
+            s.enable_ntc_library(version.clone())
+        };
+        #[cfg(not(feature = "ntc"))]
+        let f = {
+            let types = vec![s.t.i32, s.t.i32, s.t.i32, s.t.i32, s.t.f32, s.t.f32, s.t.f32, s.t.i32, s.t.i32, s.t.i32];
+            let fty = s.m.func_ty(s.t.f32, types);
+            s.m.ptr(fty);
+            s.m.function("\u{1}?vodka_ntc_sample@@YAMIIIIMMMIII@Z", fty, None, false)
+        };
+        let args = vec![s.m.i32(0), s.m.i32(1), s.m.i32(2), s.m.i32(0),
+            s.m.f32(0.37f32.to_bits()), s.m.f32(0.42f32.to_bits()), s.m.f32(1.25f32.to_bits()),
+            s.m.i32(0), s.m.i32(0), s.m.i32(3)];
+        let value = s.m.call(s.entry, f, args);
+        s.link_resource_mode = true;
+        let uav = s.root_uav_handle(0);
+        let bits = s.m.cast(s.entry, crate::emit::bitcode::Cast::Bitcast, value, s.t.i32);
+        let zero = s.m.i32(0);
+        let undef = s.m.undef(s.t.i32);
+        let mask = s.m.i8(1);
+        let four = s.m.i32(4);
+        s.op(s.entry, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, zero, undef, bits, undef, undef, undef, mask, four]);
+        s.m.terminate(s.entry, Term::Ret);
+        s.link_proof = Some((f, version, vec![5, 5, 5, 5, 9, 9, 9, 5, 5, 5]));
+        std::fs::write(&shader, s.finish()).unwrap();
+        let libs = format!("{};{}", shader.display(), helper.display());
+        let result = std::process::Command::new(dxc).args(["-link", "-T", "cs_6_6", "-E", "main", &libs, "-Fo"])
+            .arg(&linked).output().unwrap();
+        assert!(result.status.success(), "stdout: {} stderr: {}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        assert!(linked.exists());
+        #[cfg(feature = "ntc")]
+        if let Some(dll) = std::env::var_os("VODKA_DXC_TEST_DLL") {
+            let runtime = super::super::ntc_linker::Runtime::load(dll.into(), helper.clone()).unwrap();
+            let linker = runtime.checked_linker().unwrap();
+            let result = linker.link(&std::fs::read(&shader).unwrap(), &runtime.helper, "cs_6_6").unwrap();
+            assert!(result.starts_with(b"DXBC"));
+            std::fs::write(&linked, result).unwrap();
+        }
+        if let Some(out) = std::env::var_os("VODKA_NTC_LINKED_COMPUTE_OUT") { std::fs::copy(&linked, out).unwrap(); }
+    }
+
+    #[cfg(feature = "ntc")]
+    #[test]
+    #[ignore = "requires VODKA_DXC_TEST_DLL and VODKA_NTC_TEST_LIBRARY"]
+    fn dxc_links_mapped_sampler_and_native_fallback() {
+        let dll = std::path::PathBuf::from(std::env::var_os("VODKA_DXC_TEST_DLL").unwrap());
+        let helper = std::path::PathBuf::from(std::env::var_os("VODKA_NTC_TEST_LIBRARY").unwrap());
+        let runtime = super::super::ntc_linker::Runtime::load(dll, helper).unwrap();
+        let mut s = Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        let f = s.enable_ntc_mapped_library(runtime.version.clone());
+        let uav = s.root_uav_handle(0);
+        for (offset, texture) in [(0, 42), (4, 43)] {
+            let args = vec![s.m.f32(0.75f32.to_bits()), s.m.i32(3), s.m.i32(texture),
+                s.m.f32(0.37f32.to_bits()), s.m.f32(0.42f32.to_bits()), s.m.f32(1.25f32.to_bits()), s.m.i32(0), s.m.i32(3)];
+            let value = s.m.call(s.entry, f, args);
+            let bits = s.m.cast(s.entry, crate::emit::bitcode::Cast::Bitcast, value, s.t.i32);
+            let at = s.m.i32(offset);
+            let undef = s.m.undef(s.t.i32);
+            let mask = s.m.i8(1);
+            let four = s.m.i32(4);
+            s.op(s.entry, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[uav, at, undef, bits, undef, undef, undef, mask, four]);
+        }
+        s.m.terminate(s.entry, Term::Ret);
+        let generated = s.finish();
+        let linked = runtime.link(&generated, "cs_6_6").unwrap();
+        assert!(linked.starts_with(b"DXBC"));
+        if std::env::var("VODKA_NTC_LINK_STRESS").as_deref() == Ok("1") {
+            use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let private = || {
+                let mut counters = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+                let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast(), counters.cb) };
+                assert_ne!(ok, 0);
+                counters.PrivateUsage
+            };
+            let before = private();
+            let mut peak = before;
+            for _ in 0..32 {
+                let result = runtime.link(&generated, "cs_6_6").unwrap();
+                assert!(result.starts_with(b"DXBC"));
+                peak = peak.max(private());
+            }
+            println!("32 repeated NTC links: private bytes before={before} peak={peak}");
+            assert!(peak.saturating_sub(before) < 1024 * 1024 * 1024, "NTC linker grew by more than 1 GiB");
+        }
+        if let Some(out) = std::env::var_os("VODKA_NTC_MAPPED_COMPUTE_OUT") { std::fs::write(out, linked).unwrap(); }
+    }
 
     fn slow_op(
         s: &mut Shader,

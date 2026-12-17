@@ -1337,6 +1337,8 @@ extern "system" fn phases_created() -> u64 {
     larp_gpu::pipeline::with_render_phase_preloads(|| {
         let result = original();
         larp_hle::modules::d3d12x::wait_until_all_made();
+        #[cfg(feature = "ntc")]
+        larp_gpu::mips::startup_ntc_cache();
         result
     })
 }
@@ -1348,6 +1350,8 @@ extern "system" fn phases_created() -> u64 {
 pub fn render_phases_create(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "a first run's world starts while its pipelines are still being made";
     let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases_create) else {
+        #[cfg(feature = "ntc")]
+        larp_gpu::mips::cancel_ntc_startup();
         tracing::warn!("hook: none for this build (frame_render_phases_create): {WITHOUT}");
         return;
     };
@@ -1359,7 +1363,11 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
             larp_gpu::pipeline::render_phase_wait_installed();
             tracing::info!("pipelines: menu input enabled during startup, waiting at render phases");
         }
-        Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
+        Err(e) => {
+            #[cfg(feature = "ntc")]
+            larp_gpu::mips::cancel_ntc_startup();
+            tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva)
+        }
     }
 }
 

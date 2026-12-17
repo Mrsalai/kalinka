@@ -6,6 +6,14 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    println!("cargo:rerun-if-env-changed=VODKA_NTC_SDK_INCLUDE");
+    if std::env::var_os("CARGO_FEATURE_NTC").is_some() {
+        let include = std::env::var_os("VODKA_NTC_SDK_INCLUDE")
+            .expect("the ntc feature needs VODKA_NTC_SDK_INCLUDE pointing to RTXNTC-Library/include");
+        println!("cargo:rerun-if-changed=ntc/bridge.cpp");
+        cc::Build::new().cpp(true).std("c++17").flag_if_supported("/EHsc")
+            .include(include).file("ntc/bridge.cpp").compile("vodka_ntc_bridge");
+    }
     let mut build = cc::Build::new();
     build
         .cpp(true)

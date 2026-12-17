@@ -129,6 +129,10 @@ pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod rect;
 mod sampler;
 mod shader;
+#[cfg(all(feature = "ntc", target_os = "windows"))]
+mod ntc_linker;
+#[cfg(all(feature = "ntc", target_os = "windows"))]
+pub use ntc_linker::{cache_key as ntc_shader_cache_key, ntc_exclusive_coverage, with_ntc_variant};
 mod threading;
 pub mod validator;
 mod wave;
@@ -165,6 +169,8 @@ pub use interphigh::{
     InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary,
 };
 pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell, mesh_report_slot};
+#[cfg(feature = "ntc")]
+pub use shader::USER_NTC_MAP;
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;

@@ -474,6 +474,9 @@ pub(crate) struct Hosted {
     /// `NONE_THERE`): its views start there (`LARP_FILLED_LEVELS`, [`find`]);
     /// for `crate::texlevels` too.
     present: std::sync::atomic::AtomicU32,
+    /// A descriptor-only texture pins its NTC data until all views retire.
+    #[cfg(feature = "ntc")]
+    ntc_resident: Option<Arc<crate::ntc::Resident>>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Hosted {}
@@ -694,6 +697,8 @@ impl Hosted {
             rest: SHADER_READ,
             heap: AtomicU64::new(0),
             present: std::sync::atomic::AtomicU32::new(NEVER_READ),
+            #[cfg(feature = "ntc")]
+            ntc_resident: None,
         }
     }
 
@@ -701,6 +706,41 @@ impl Hosted {
     /// not made yet. `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
         Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+    }
+
+    /// Descriptor-compatible, unbacked texture for a fully NTC-resident
+    /// mip chain. It must only be published when all native consumers can
+    /// be restored before they read it; unmapped tile reads are not the
+    /// texture's contents. The resident data stays pinned through descriptor
+    /// and GPU retirement, independently of the NTC cache's eviction.
+    #[cfg(feature = "ntc")]
+    pub(crate) fn for_ntc_proxy(shape: &Shape, resident: Arc<crate::ntc::Resident>) -> Option<Arc<Hosted>> {
+        let host = crate::host::host()?;
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        unsafe {
+            host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32).ok()?;
+        }
+        if options.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0 { return None; }
+        let mut hosted = Self::make(shape, MIP_HANDLE)?;
+        let mut desc = hosted.desc;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+        let mut texture: Option<ID3D12Resource> = None;
+        // A newly made Hosted enters the mip drain in COPY_DEST; the Shows
+        // operation transitions it to the common shader-read resting state.
+        unsafe { host.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture).ok()?; }
+        hosted.made.set(Some((texture?, 0))).ok()?;
+        hosted.ntc_resident = Some(resident);
+        crate::ntc::proxy_created();
+        hosted.present.store(shape.held, Relaxed);
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE_BY[size_class(0)][0].fetch_add(1, Relaxed);
+        MADE[MIP_HANDLE].fetch_add(1, Relaxed);
+        Some(Arc::new(hosted))
+    }
+
+    #[cfg(feature = "ntc")]
+    pub(crate) fn ntc_resident(&self) -> Option<&Arc<crate::ntc::Resident>> {
+        self.ntc_resident.as_ref()
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
@@ -755,6 +795,10 @@ impl Hosted {
             rest: self.rest,
             heap: AtomicU64::new(heap),
             present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
+            #[cfg(feature = "ntc")]
+            // The compactor must not copy an unbacked proxy as though it
+            // held BC1. Proxy promotion is excluded from compaction.
+            ntc_resident: None,
         })
     }
 
@@ -936,6 +980,13 @@ impl Hosted {
 
 impl Drop for Hosted {
     fn drop(&mut self) {
+        // Recorded draws may still sample the latent and parameter buffers
+        // after the last CPU-side descriptor reference has gone away.
+        #[cfg(feature = "ntc")]
+        if let Some(resident) = self.ntc_resident.take() {
+            crate::ntc::proxy_retired();
+            crate::host::retire(resident);
+        }
         self.early_drained();
         // (One made early that `made` never took is retired as made.)
         let early = self.early.close();

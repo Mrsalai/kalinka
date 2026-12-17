@@ -68,6 +68,8 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     /// Builds or consumes data in the title's culling chain.
     cull: bool,
+    #[cfg(feature = "ntc")]
+    ntc_variant: bool,
     container: Vec<u8>,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
@@ -181,6 +183,8 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
+                #[cfg(feature = "ntc")]
+                ntc_variant: false,
                 container: bytes.into_owned(),
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
@@ -192,6 +196,25 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
             shader
         }
     }
+}
+
+/// Share translations without pinning shaders after their last pipeline is evicted.
+#[cfg(feature = "ntc")]
+fn ntc_shader(original: &Arc<Shader>) -> Arc<Shader> {
+    static VARIANTS: Mutex<Option<HashMap<[u8; 32], std::sync::Weak<Shader>>>> = Mutex::new(None);
+    let key = *blake3::hash(&original.container).as_bytes();
+    let mut guard = VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
+    let variants = guard.get_or_insert_with(HashMap::new);
+    if let Some(found) = variants.get(&key).and_then(std::sync::Weak::upgrade) { return found; }
+    variants.retain(|_, value| value.strong_count() > 0);
+    let shader = Arc::new(Shader {
+        stage: original.stage, hash: original.hash.clone(), cull: original.cull,
+        ntc_variant: true, container: original.container.clone(),
+        builder_spilled: OnceLock::new(), compile_started: Default::default(),
+        translated: OnceLock::new(), unreplaced: OnceLock::new(), quad: OnceLock::new(),
+    });
+    variants.insert(key, Arc::downgrade(&shader));
+    shader
 }
 
 /// A translated shader and the console resources its code reads.
@@ -212,6 +235,9 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// All image accesses in this NTC translation can avoid native sampling.
+    #[cfg(feature = "ntc")]
+    pub(crate) ntc_exclusive: bool,
     /// Host DXIL bytecode; shed after warmup ([`shed_dxil`]) and reloaded from the on-disk shader cache on demand.
     dxil: Mutex<Option<Arc<[u8]>>>,
     plan: OnceLock<Arc<host::Plan>>,
@@ -315,6 +341,24 @@ impl Shader {
     #[cold]
     #[inline(never)]
     fn translated_slow(&self) -> Option<&Translated> {
+        #[cfg(feature = "ntc")]
+        if self.ntc_variant {
+            return timed(&self.translated, || {
+                let result = larp_shader::emit::with_ntc_variant(|| {
+                    larp_shader::emit::ntc_shader_cache_key()?;
+                    let c = larp_shader::Container::parse(&self.container).ok()?;
+                    let programs = c.part(larp_shader::FourCC::DXIL)
+                        .and_then(|part| larp_shader::native_programs(part.data).ok()).unwrap_or_default();
+                    let host = crate::shader_cache::host_shader_ntc(&self.container).ok()?;
+                    let mut translated = native_half(host, programs);
+                    translated.ntc_exclusive = larp_shader::emit::ntc_exclusive_coverage();
+                    translated.store_dxil();
+                    Some(translated)
+                });
+                if result.is_none() { tracing::warn!(hash = %self.hash, "NTC variant translation failed; using native pipeline"); }
+                result
+            });
+        }
         timed(
             &self.translated,
             || {
@@ -674,6 +718,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        #[cfg(feature = "ntc")]
+        ntc_exclusive: false,
         dxil: Mutex::new(Some(dxil)),
         plan: OnceLock::new(),
     }));
@@ -682,6 +728,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         cull: false,
+        #[cfg(feature = "ntc")]
+        ntc_variant: false,
         container: Vec::new(),
         builder_spilled: OnceLock::new(),
         translated,
@@ -843,7 +891,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, #[cfg(feature = "ntc")] ntc_exclusive: false, dxil: Mutex::new(None), plan: OnceLock::new() }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -983,6 +1031,70 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     }
     let p = pipeline(this);
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+}
+
+/// Resident variants are demand-built and held in a bounded LRU. The draw
+/// keeps its Arc through recording; command lists retain the D3D objects.
+#[cfg(feature = "ntc")]
+pub(crate) fn ntc_pipeline(this: This, seen: Option<std::sync::Weak<crate::ntc::Resident>>) -> Option<Arc<make::Pending>> {
+    if this.is_null() || !crate::ntc::has_resident() { return None; }
+    let p = pipeline(this);
+    if !p.shaders.iter().any(|s| s.stage == "pixel" && !s.container.is_empty()) ||
+        p.shaders.iter().any(|s| s.stage == "mesh" || s.stage == "compute" ||
+            (s.stage == "pixel" && s.translated().is_some_and(|t| t.replaced))) { return None; }
+    struct Entry { pending: Arc<make::Pending>, used: u64, requested: bool, announced: bool }
+    #[derive(Default)]
+    struct Cache { entries: HashMap<String, Entry>, eligible: HashMap<String, std::sync::Weak<crate::ntc::Resident>>, clock: u64 }
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(Cache::default);
+    let key = p.host.key().to_owned();
+    if let Some(resident) = seen {
+        if cache.eligible.len() >= 1024 { cache.eligible.retain(|_, value| value.strong_count() > 0); }
+        cache.eligible.insert(key.clone(), resident);
+    }
+    if !cache.entries.contains_key(&key) {
+        if cache.eligible.get(&key).and_then(std::sync::Weak::upgrade).is_none() {
+            cache.eligible.remove(&key);
+            return None;
+        }
+        const MAX_RESIDENT_PIPELINES: usize = 64;
+        if cache.entries.len() >= MAX_RESIDENT_PIPELINES {
+            if let Some(victim) = cache.entries.iter().min_by_key(|(_, e)| e.used).map(|(key, _)| key.clone()) {
+                cache.entries.remove(&victim);
+            }
+        }
+        let pending = Arc::new(make::Pending::ntc_of(&p.host));
+        cache.entries.insert(key.clone(), Entry { pending, used: 0, requested: false, announced: false });
+    }
+    cache.clock = cache.clock.wrapping_add(1);
+    let clock = cache.clock;
+    let entry = cache.entries.get_mut(&key)?;
+    entry.used = clock;
+    if !entry.requested && make::request_ntc_background(entry.pending.clone()) {
+        entry.requested = true;
+    }
+    let host = make::peek(&entry.pending)?;
+    let mapped = host.stages.iter().any(|stage| stage.shader.stage == "pixel" &&
+        stage.translated().host.user_data.iter().any(|word|
+            word.root == larp_shader::RootType::Other(larp_shader::emit::USER_NTC_MAP)));
+    if !mapped {
+        if !entry.announced {
+            entry.announced = true;
+            tracing::warn!(pipeline = %entry.pending.key(), "NTC pipeline lacks mapped sampling; keeping native pipeline");
+        }
+        return None;
+    }
+    if !entry.announced {
+        entry.announced = true;
+        tracing::info!(pipeline = %entry.pending.key(), "NTC resident pipeline variant ready");
+    }
+    Some(entry.pending.clone())
+}
+
+#[cfg(feature = "ntc")]
+pub(crate) fn ntc_host(pending: &Arc<make::Pending>) -> Option<&host::HostPipeline> {
+    make::peek(pending)
 }
 
 /// Host pipelines queued and not made yet.
@@ -1633,7 +1745,7 @@ mod shed_tests {
         }
     }
     fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
-        let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, #[cfg(feature = "ntc")] ntc_exclusive: false, dxil: Mutex::new(None), plan: OnceLock::new() };
         t.store_dxil();
         t
     }
@@ -1642,7 +1754,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, #[cfg(feature = "ntc")] ntc_variant: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {
@@ -1662,7 +1774,7 @@ mod shed_tests {
     #[test]
     fn store_dxil_moves_host_dxil_into_sheddable_slot() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, dxil: Mutex::new(None), plan: OnceLock::new() };
+        let mut t = Translated { host: host_shader(vec![1, 2, 3, 4]), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced: false, #[cfg(feature = "ntc")] ntc_exclusive: false, dxil: Mutex::new(None), plan: OnceLock::new() };
         let before = kept();
         t.store_dxil();
         assert!(t.host.dxil.is_empty());
