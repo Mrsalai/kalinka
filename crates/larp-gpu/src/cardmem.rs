@@ -577,6 +577,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         pc_ram_free_mb,
         pc_commit_free_mb,
         free_in_layer_heaps_mb = free,
+        // The card use no pool or layer heap names: the driver's, the
+        // pipelines' and NGX/Streamline's own allocations (#3255).
+        unpooled_mb = mb(unpooled(f.used, &a)),
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
@@ -623,6 +626,11 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     );
     #[cfg(feature = "diagnostics")]
     placeline::pressure_log::summary();
+}
+
+/// Card use past what the layer's pools and heaps hold.
+fn unpooled(used: u64, a: &crate::hostmem::Account) -> u64 {
+    used.saturating_sub(a.total(crate::hostmem::Place::Card))
 }
 
 /// The streaming pressure's level now, for the menu and the panel.
@@ -906,6 +914,17 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpooled_is_card_use_past_pools_and_free_heap_space() {
+        let mut a = crate::hostmem::Account { pools: Default::default(), free: [0; 2], streamed_free: 0 };
+        let card = crate::hostmem::Place::Card as usize;
+        a.pools[0][card] = 6 << 30;
+        a.pools[1][1 - card] = 3 << 30;
+        a.free[card] = 1 << 30;
+        assert_eq!(unpooled(10 << 30, &a), 3 << 30);
+        assert_eq!(unpooled(5 << 30, &a), 0);
+    }
 
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
