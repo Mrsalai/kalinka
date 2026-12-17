@@ -2931,7 +2931,7 @@ impl HostHeap {
                 // so a mip handle's exchange or a release after the
                 // judgement finds the slot and acts on it once this making
                 // lets the lock go.
-                let event = make_event_found(at, found.take(), batch.and_then(|b| b.cache.as_mut()));
+                let event = make_event_found(at, found.take(), batch.and_then(|b| b.cache.as_mut()), true);
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
                     // counted made, so the record's event, which writes
@@ -4831,7 +4831,7 @@ fn make_event(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>, u8)> {
-    make_event_found(at, crate::texevents::lookup(view), None)
+    make_event_found(at, crate::texevents::lookup(view), None, false)
 }
 
 // A translator can rewrite a title shadow slot as soon as its made lock
