@@ -91,6 +91,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
     "LARP_WEATHER_FIX",
+    "LARP_VICTORY_PERF",
     "LARP_RAIN_FIX",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
@@ -439,6 +440,11 @@ pub(super) fn build(
     }
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
+    }
+    if kind == Kind::Play && launch.victory_performance {
+        child.env("LARP_VICTORY_PERF", "1");
+    } else {
+        child.env_remove("LARP_VICTORY_PERF");
     }
     if kind == Kind::Play && launch.rain_fix {
         child.env("LARP_RAIN_FIX", "1");

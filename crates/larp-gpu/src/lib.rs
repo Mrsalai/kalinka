@@ -29,6 +29,7 @@ mod cullfirst;
 pub mod nvprofile;
 mod pix;
 mod made;
+mod victory;
 mod heaps;
 mod refill;
 mod sparse;

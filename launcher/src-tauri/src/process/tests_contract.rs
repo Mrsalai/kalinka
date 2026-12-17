@@ -127,6 +127,18 @@ fn default_play_command() {
 }
 
 #[test]
+fn victory_play_keeps_lazy_compilation_disabled_when_requested() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = fixture(temp.path());
+    config.launch.victory_performance = true;
+    config.launch.lazy_pipelines = false;
+    let child = action(&config, temp.path(), Kind::Play, false);
+    for (name, value) in [("LARP_VICTORY_PERF", "1"), ("LARP_LAZY_PIPELINES", "0")] {
+        assert!(child.get_envs().any(|(key, val)| key == name && val == Some(std::ffi::OsStr::new(value))));
+    }
+}
+
+#[test]
 fn configured_play_and_balanced_have_distinct_environment_contracts() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -134,6 +146,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
     config.launch = config::LaunchOptions {
         console: "series-x".into(),
         resolution: "2560x1440".into(),
+        victory_performance: true,
         skip_intro: false,
         stream_budget: Some(3072),
         card_budget: Some(6144),
@@ -233,6 +246,7 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         ("LARP_OVERLAY_THEME", "ember;accent=#abcdef"),
         ("LARP_OWNED", "9PN4LLBR8RCH,9PLVSSH8849X"),
         ("LARP_PERF_OVERLAY", "1"),
+        ("LARP_VICTORY_PERF", "1"),
         ("LARP_RAIN_FIX", "1"),
         ("LARP_SUBRENDER_WORKERS", "5"),
         ("LARP_VSYNC", "1"),
@@ -457,7 +471,7 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
 
 // Independent snapshot, including launch settings supplied by the shared title schema.
 const MANAGED: &str = "
-    LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
+    VICTORY_PERF LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
     DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE

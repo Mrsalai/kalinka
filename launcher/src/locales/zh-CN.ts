@@ -322,6 +322,8 @@ export default {
   "DNS lookup failed.": "DNS 查询失败。",
   "Connection failed.": "连接失败。",
   "Network request failed.": "网络请求失败。",
+  "VIctory performance (experimental)": "VIctory 性能模式（实验性）",
+  "Prioritizes waiting frames on Radeon. Uses draw history when lazy compilation is enabled. Streaming may slow down.": "在 Radeon 上优先处理等待中的帧。启用延迟编译时使用绘制历史。加载速度可能降低。",
   "GPU crash details": "GPU 崩溃详情",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "GPU 崩溃时将更多信息保存到 launcher.log。可能会降低性能。",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "此版本需要支持 x86-64-v3 的处理器。不可用的功能：{0}。",

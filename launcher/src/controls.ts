@@ -237,6 +237,12 @@ export const launchFields: LaunchFieldMeta[] = [
     choices: [['full', 'Full'], ['balanced', 'Balanced'], ['fast', 'Fast']],
   },
   {
+    key: 'victoryPerformance',
+    label: 'VIctory performance (experimental)',
+    description: 'Prioritizes waiting frames on Radeon. Uses draw history when lazy compilation is enabled. Streaming may slow down.',
+    control: 'toggle',
+  },
+  {
     key: 'gpuCrashDiagnostics',
     label: 'GPU crash details',
     description: 'Save extra details in launcher.log after a GPU crash. May reduce performance.',
@@ -538,6 +544,7 @@ export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir'
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
+  'victoryPerformance',
   'dlssPreset',
   'dlssInt8',
   'upscaler_sharpener',

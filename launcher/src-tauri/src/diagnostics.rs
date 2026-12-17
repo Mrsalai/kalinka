@@ -297,6 +297,7 @@ fn report(
             );
         }
         let launch = serde_json::json!({
+            "victoryPerformance": opt.victory_performance,
             "configFit": fit,
             "console": opt.console, "resolution": opt.resolution, "rt": opt.rt,
             "dlssPreset": opt.dlss_preset, "dlssInt8": opt.dlss_int8,

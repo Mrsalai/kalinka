@@ -81,6 +81,7 @@ mod ds_input {
 pub struct LaunchOptions {
     pub console: String,
     pub resolution: String,
+    pub victory_performance: bool,
     pub skip_intro: bool,
     pub stream_budget: Option<u64>,
     pub card_budget: Option<u64>,
@@ -159,6 +160,7 @@ impl Default for LaunchOptions {
         Self {
             console: "series-s".into(),
             resolution: DEFAULT.into(),
+            victory_performance: false,
             skip_intro: true,
             stream_budget: None,
             card_budget: None,
@@ -651,6 +653,18 @@ mod tests {
             assert!(saved["launch"].get("dsPreferNative").is_none());
             assert_eq!(serde_json::from_value::<Config>(saved).unwrap(), config);
         }
+    }
+
+    #[test]
+    fn victory_profile_is_opt_in_and_preserves_lazy_preference() {
+        let mut config: Config = serde_json::from_str(r#"{"launch": {}}"#).unwrap();
+        assert!(!config.launch.victory_performance);
+        config.launch.victory_performance = true;
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["launch"]["victoryPerformance"], true);
+        let restored: Config = serde_json::from_value(saved).unwrap();
+        assert!(restored.launch.victory_performance);
+        assert!(!restored.launch.lazy_pipelines);
     }
 
     #[test]

@@ -321,6 +321,8 @@ export default {
   "DNS lookup failed.": "فشل البحث عبر DNS.",
   "Connection failed.": "تعذّر الاتصال.",
   "Network request failed.": "فشل طلب الشبكة.",
+  "VIctory performance (experimental)": "أداء VIctory (تجريبي)",
+  "Prioritizes waiting frames on Radeon. Uses draw history when lazy compilation is enabled. Streaming may slow down.": "يعطي الأولوية للإطارات المنتظرة على Radeon. يستخدم سجل الرسم عند تفعيل الترجمة المؤجلة. قد يتباطأ تحميل البيانات.",
   "GPU crash details": "تفاصيل تعطل بطاقة الرسومات",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "يحفظ تفاصيل إضافية في launcher.log عند تعطل بطاقة الرسومات. قد يقلل الأداء.",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "يتطلب هذا الإصدار معالجًا يدعم x86-64-v3. الميزات غير المتاحة: {0}.",

@@ -319,6 +319,8 @@ export default {
   "DNS lookup failed.": "Ошибка поиска DNS.",
   "Connection failed.": "Не удалось подключиться.",
   "Network request failed.": "Ошибка сетевого запроса.",
+  "VIctory performance (experimental)": "Производительность VIctory (экспериментально)",
+  "Prioritizes waiting frames on Radeon. Uses draw history when lazy compilation is enabled. Streaming may slow down.": "Повышает приоритет ожидающих кадров на Radeon. При отложенной компиляции использует историю отрисовки. Подгрузка может замедлиться.",
   "GPU crash details": "Подробности сбоев видеокарты",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "Сохраняет сведения о сбое видеокарты в launcher.log. Может снизить производительность.",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "Для этой версии нужен процессор x86-64-v3. Недоступные функции: {0}.",

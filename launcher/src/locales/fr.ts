@@ -320,6 +320,8 @@ export default {
   "DNS lookup failed.": "Échec de la résolution DNS.",
   "Connection failed.": "Échec de la connexion.",
   "Network request failed.": "Échec de la requête réseau.",
+  "VIctory performance (experimental)": "Performances VIctory (expérimental)",
+  "Prioritizes waiting frames on Radeon. Uses draw history when lazy compilation is enabled. Streaming may slow down.": "Donne la priorité aux images en attente sur Radeon. Utilise l’historique de rendu si la compilation différée est activée. Le chargement peut ralentir.",
   "GPU crash details": "Détails des plantages du GPU",
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "Enregistre plus de détails dans launcher.log en cas de plantage du GPU. Peut réduire les performances.",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "Cette version nécessite un processeur x86-64-v3. Fonctions indisponibles : {0}.",
