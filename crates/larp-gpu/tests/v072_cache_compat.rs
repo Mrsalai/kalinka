@@ -99,7 +99,7 @@ fn translation_inputs() {
     pin(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]),
-        "aba1603635fa847a1d9eab5da26648e0e869f393133aea6599a73d11b53b8bba",
+        "84489667448adc8f620585c604c8ce3a124e623e561048bea47cee5e75f8ed4b",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
@@ -144,7 +144,7 @@ fn pipeline_keys() {
                 "fn folder()",
             ),
         ],
-        "094189f202fbbfdb46989bfc2d258dd5c6ed4f1ef308f6432bfe4c5120dbb3f1",
+        "159820eaf15639f4ea4dfe516ba2e0de7b13000b628c250ab2c9b10a16fb04be",
     );
     pin(
         "pipeline keys",
@@ -171,7 +171,7 @@ fn pipeline_keys() {
             section(HOST, "fn build(", "let make = |desc:"),
             section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
-        "2db24ab6b9c578f2bef43044a744bf9f8885f3d6af634f52947f96402f68a82c",
+        "166e4234f6dee1ad79e7d08bcb762b7b6fb540ba45a82ca0430f1d6720b3ec29",
     );
     // Include the conversion both to and from sampler words, as well as
     // the ordered table and the places appended to the serialized root.
@@ -212,21 +212,15 @@ fn replacement_inputs() {
                 fs::read_to_string(path).unwrap(),
             ]
         });
-    // Source changes and compiler changes are reviewed independently.
-    pin(
-        "replacement sources",
-        sources,
-        "6270bf269633809a4c1127c0191ef044ee336d27cb51f78db76999dab5ad2285",
-    );
     let build = include_str!("../../../apps/larp/build.rs");
     pin(
-        "replacement compiler settings and build logic",
-        [
-            section(build, "const STAGES:", "fn modified("),
-            section(build, "fn compile(", "fn stage_replacements("),
-            section(build, "fn replacements()", "compile_pending(jobs,"),
-        ],
-        "6df7d587831758ed4141826746ec2c5293bf52f4a905db7ef5f6c6427cd0270e",
+        "replacement sources and compiler options",
+        sources.chain([
+            section(build, "const STAGES:", "fn modified(").to_owned(),
+            section(build, "fn compile(", "fn stage_replacements(").to_owned(),
+            section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
+        ]),
+        "c244aac69321e1574a07d4ceb2f20fc4a69f6e752db4fbc350b55ee554b33031",
     );
 }
 
@@ -288,7 +282,7 @@ fn shipped_replacements() {
             (name, digest)
         })
         .collect();
-    assert_eq!(expected.len(), 182);
+    assert_eq!(expected.len(), 183);
     let mut names = Vec::new();
     for path in files(&dir) {
         let name = path
@@ -417,6 +411,7 @@ b2af581eab02508304eabc62a4c6bec7fe66b8edcdeff373d18f0fc84768ebba  693d1d787d4a22
 3110bc3c3d0a6b2a78599f0fd0a476da24417e9f7ddd08ca7890d584210d67e1  693d1d787d4a22eb.compute.views
 d0305be8ead7c4813b31f897ba68a8594c5b0b6cc293130a592129c20d152b22  6d7fe7745ab9c6d8.compute.dxil
 0becc4dda929ecae4474756eab4eb6f1490df9c5512cf67afcd3956db236ac05  6d7fe7745ab9c6d8.compute.views
+d13c5620d3c2fcf21b903e8f0fff7253c2f7dfd8bf0160bf2c9c369579517bc7  6f225b641c5b0708.compute.dxil
 91efa433d6c6d4f8dfdc64f6d43cd6a56503f08f5541b543999d259eb94216af  7c1419b5888b6d38.compute.dxil
 c341207ffe65247deaa85313a78d1cf6e4488c2266a4f272d92c9baf75942cf5  7c649c422f6208e4.pixel.dxil
 61bd3a8fbd572d082781e20b4ed1093b86ae7437498a90fa2b0ea1354e81b639  7ec122fc9eedf367.compute.dxil
