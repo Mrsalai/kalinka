@@ -4,8 +4,8 @@ import { getLanguage, t } from '../../i18n'
 import { tx } from '../../render'
 import { esc } from '../../ui'
 
-export function saveDate(seconds: number | null): string {
-  return seconds ? new Date(seconds * 1000).toLocaleString(getLanguage(), {
+export function saveDate(seconds: number | null | undefined): string {
+  return seconds != null ? new Date(seconds * 1000).toLocaleString(getLanguage(), {
     dateStyle: 'medium', timeStyle: 'short',
   }) : t('unknown date')
 }
@@ -20,16 +20,21 @@ function confirmChange(heading: string, body: string, action: string): Promise<b
 
 // First run and Saves must show the same comparison and submit the exact preview.
 export function confirmSaveImport(preview: ImportPreview): Promise<boolean> {
-  const slots = preview.replacedSlots.map(slot =>
-    `<li><bdi dir="ltr">${esc(slot.profile)} / ${esc(slot.title)} / ${esc(slot.name)}</bdi></li>`,
-  )
+  const older: string[] = []
+  const other: string[] = []
+  for (const slot of preview.replacedSlots) {
+    const dates = tx('Current {0} · Incoming {1}', saveDate(slot.current?.secs), saveDate(slot.incoming?.secs))
+    const warning = slot.older ? ` <strong class="save-warning">${tx('Older save')}</strong>` : ''
+    const rows = slot.older ? older : other
+    rows.push(`<li><bdi dir="ltr">${esc(slot.profile)} / ${esc(slot.title)} / ${esc(slot.name)}</bdi>${warning}
+      <div class="save-dates">${dates}</div></li>`)
+  }
   return confirmChange(t('Import saves?'), `
     <p><bdi dir="ltr" class="save-path">${esc(preview.source)}</bdi></p>
     <p>${esc(slotCount(preview.slots))} · ${tx('Newest save {0}', saveDate(preview.newest))}</p>
-    ${preview.older ? `<p class="save-warning">${tx('These saves are older than yours. Your newest save is from {0}.', saveDate(preview.currentNewest))}</p>` : ''}
-    ${slots.length
-      ? `<p>${tx('Slots that will be replaced')}</p><ul>${slots.join('')}</ul>`
-      : `<p>${tx('No current slots will be replaced.')}</p>`}`, t('Import'))
+    ${preview.replacedSlots.length
+      ? `<p>${tx('Slots that will be replaced')}</p><ul>${older.join('')}${other.join('')}</ul>`
+      : `<p>${tx('No current slots will be replaced.')}</p>`}`, older.length ? t('Replace newer saves') : t('Import'))
 }
 
 export function confirmSaveRestore(backup: SaveBackup): Promise<boolean> {

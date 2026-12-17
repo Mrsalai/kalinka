@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import type { SaveSource } from '../types'
 
-// All dates are Unix seconds. Labels come from the save itself and may be absent.
+// Overview dates are Unix seconds. Labels come from the save itself and may be absent.
 export interface CurrentSaves {
   dataDir: string
   path: string
@@ -18,10 +18,16 @@ export interface SaveBackup {
   reason: string
 }
 
-export interface SaveSlot {
+// Keep the fractional part intact when sending the preview back to Rust.
+type SaveTime = { secs: number, nanos: number }
+
+interface ReplacedSlot {
   profile: string
   title: string
   name: string
+  incoming: SaveTime | null
+  current: SaveTime | null
+  older: boolean
 }
 
 export interface ImportPreview {
@@ -30,8 +36,7 @@ export interface ImportPreview {
   slots: number
   newest: number | null
   currentNewest: number | null
-  older: boolean
-  replacedSlots: SaveSlot[]
+  replacedSlots: ReplacedSlot[]
 }
 
 export interface ImportResult {

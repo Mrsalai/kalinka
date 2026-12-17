@@ -134,7 +134,7 @@ function renderSaves(): string {
           <span class="runtime-tag">${esc(slotCount(src.slots))}</span>
         </div>
         <bdi dir="ltr" class="runtime-detail save-path">${esc(src.dataDir)}</bdi>
-        <p class="runtime-detail">${tx('Newest save {0}', saveDate(src.newest))}${older ? ` · <span class="save-warning">${tx('Older than your current saves')}</span>` : ''}</p>
+        <p class="runtime-detail">${tx('Newest save {0}', saveDate(src.newest || null))}${older ? ` · <span class="save-warning">${tx('Older than your current saves')}</span>` : ''}</p>
         ${result ? `<p class="runtime-files-note">${esc(backendText(result))}</p>` : ''}
       </div>
       <div class="runtime-actions" role="group" aria-label="${esc(src.dataDir)}">

@@ -2,9 +2,10 @@
 //! renames touch active saves. A failed second rename rolls the first one back.
 
 use std::{
+    collections::{BTreeMap, HashMap},
     fs, io,
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -64,25 +65,24 @@ fn entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
     fs::read_dir(dir).into_iter().flatten().flatten()
 }
 
-fn modified_seconds(path: &Path) -> Option<u64> {
+fn modified(path: &Path) -> Option<Duration> {
     fs::metadata(path)
         .ok()?
         .modified()
         .ok()?
         .duration_since(SystemTime::UNIX_EPOCH)
         .ok()
-        .map(|d| d.as_secs())
 }
 
 #[derive(Debug)]
 struct Story {
     name: String,
-    newest: Option<u64>,
+    modified: Option<Duration>,
     label: Option<String>,
 }
 
 /// Use the runtime's readable version and display name, without migration or cleanup.
-fn story(slot: &fs::DirEntry) -> Option<Story> {
+fn story(slot: &fs::DirEntry, modified: impl Fn(&Path) -> Option<Duration>) -> Option<Story> {
     let file = slot.file_name();
     let name = file.to_str()?;
     if !name.starts_with("SARC") || name.contains('.') || !plain_dir(&slot.path()) {
@@ -103,15 +103,15 @@ fn story(slot: &fs::DirEntry) -> Option<Story> {
             }
         }
         let contents = save_layout::legacy_contents(&slot.path()).ok()?;
-        let newest = contents
+        let modified = contents
             .blobs
             .into_iter()
             .filter(|(_, _, size)| *size > 0)
-            .map(|(_, path, _)| modified_seconds(&path))
+            .map(|(_, path, _)| modified(&path))
             .max()?;
         return Some(Story {
             name: legacy,
-            newest,
+            modified,
             label: contents.display,
         });
     }
@@ -119,7 +119,7 @@ fn story(slot: &fs::DirEntry) -> Option<Story> {
     let (path, manifest) = current_version(&slot.path()).ok()??;
     (!manifest.blobs.is_empty() && data_file(&path.join("0"))).then(|| Story {
         name: manifest.name,
-        newest: modified_seconds(&path.join(save_layout::MANIFEST)),
+        modified: modified(&path.join(save_layout::MANIFEST)),
         label: Some(manifest.display),
     })
 }
@@ -160,14 +160,24 @@ pub struct Slot {
     name: String,
 }
 
+#[derive(Debug)]
+struct SlotFile {
+    path: PathBuf,
+    modified: Option<Duration>,
+}
+
 #[derive(Debug, Default)]
 struct Inventory {
-    slots: std::collections::BTreeMap<Slot, PathBuf>,
+    slots: BTreeMap<Slot, SlotFile>,
     newest: Option<u64>,
     label: Option<String>,
 }
 
 fn inventory(saves: &Path) -> Inventory {
+    inventory_with_dates(saves, modified)
+}
+
+fn inventory_with_dates(saves: &Path, modified: impl Fn(&Path) -> Option<Duration>) -> Inventory {
     let mut result = Inventory::default();
     if !plain_dir(saves) {
         return result;
@@ -175,11 +185,14 @@ fn inventory(saves: &Path) -> Inventory {
     for profile in entries(saves).filter(|e| plain_dir(&e.path())) {
         for title in entries(&profile.path()).filter(|e| plain_dir(&e.path())) {
             for entry in entries(&title.path()) {
-                let Some(story) = story(&entry) else { continue };
-                if story.newest > result.newest {
-                    result.newest = story.newest;
+                let Some(story) = story(&entry, &modified) else {
+                    continue;
+                };
+                let newest = story.modified.map(|time| time.as_secs());
+                if newest > result.newest {
+                    result.newest = newest;
                     result.label = story.label.filter(|s| !s.trim().is_empty());
-                } else if story.newest == result.newest {
+                } else if newest == result.newest {
                     // Don't guess which of two equally recent slots to label.
                     result.label = None;
                 }
@@ -189,7 +202,10 @@ fn inventory(saves: &Path) -> Inventory {
                         title: title.file_name().to_string_lossy().into_owned(),
                         name: story.name,
                     },
-                    entry.path(),
+                    SlotFile {
+                        path: entry.path(),
+                        modified: story.modified,
+                    },
                 );
             }
         }
@@ -327,6 +343,14 @@ fn validate_staged_saves(saves: &Path) -> Result<()> {
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
+    copy_tree_with_dates(from, to, |_, _| {})
+}
+
+fn copy_tree_with_dates(
+    from: &Path,
+    to: &Path,
+    mut record: impl FnMut(PathBuf, SystemTime),
+) -> Result<u64> {
     // A mapped drive and its UNC path need not canonicalize alike. Never
     // descend into our own randomly named staging folder through an alias.
     let staging_name = to.parent().and_then(Path::file_name);
@@ -367,9 +391,11 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
                     source.display()
                 );
                 // Keep the original save chronology across imports, backups and restores.
+                let modified = metadata.modified()?;
                 output
-                    .set_modified(metadata.modified()?)
+                    .set_modified(modified)
                     .with_context(|| format!("Preserving the save date on {}", target.display()))?;
+                record(target, modified);
                 copied += 1;
             }
         }
@@ -402,6 +428,16 @@ pub(crate) fn separate_source(source: &Path, data_dir: &Path) -> Result<PathBuf>
     Ok(from)
 }
 
+// Keep both timestamps at filesystem precision for the confirmation recheck.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Replacement {
+    #[serde(flatten)]
+    slot: Slot,
+    incoming: Option<Duration>,
+    current: Option<Duration>,
+    older: bool,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportPreview {
@@ -410,8 +446,7 @@ pub struct ImportPreview {
     slots: usize,
     newest: Option<u64>,
     current_newest: Option<u64>,
-    older: bool,
-    replaced_slots: Vec<Slot>,
+    replaced_slots: Vec<Replacement>,
 }
 
 fn comparison(
@@ -426,12 +461,19 @@ fn comparison(
         slots: incoming.slots.len(),
         newest: incoming.newest,
         current_newest: current.newest,
-        older: matches!((incoming.newest, current.newest), (Some(a), Some(b)) if a < b),
         replaced_slots: incoming
             .slots
-            .keys()
-            .filter(|s| current.slots.contains_key(s))
-            .cloned()
+            .iter()
+            .filter_map(|(slot, file)| {
+                let incoming = file.modified;
+                let current = current.slots.get(slot)?.modified;
+                Some(Replacement {
+                    slot: slot.clone(),
+                    incoming,
+                    current,
+                    older: matches!((incoming, current), (Some(a), Some(b)) if a < b),
+                })
+            })
             .collect(),
     }
 }
@@ -466,13 +508,14 @@ fn keep_other_slots(
     incoming: &Inventory,
     staged: &Path,
 ) -> Result<()> {
-    for (slot, path) in &current.slots {
+    for (slot, file) in &current.slots {
         if incoming.slots.contains_key(slot) {
             continue;
         }
-        let dest = staged.join(path.strip_prefix(active)?);
+        let dest = staged.join(file.path.strip_prefix(active)?);
         fs::create_dir_all(dest.parent().unwrap())?;
-        copy_tree(path, &dest).with_context(|| format!("Keeping current slot {}", slot.name))?;
+        copy_tree(&file.path, &dest)
+            .with_context(|| format!("Keeping current slot {}", slot.name))?;
     }
     validate_staged_saves(staged)?;
     let merged = inventory(staged);
@@ -484,6 +527,25 @@ fn keep_other_slots(
         );
     }
     Ok(())
+}
+
+// The destination filesystem may round timestamps. Compare the dates we copied.
+fn copied_inventory(staged: &Path, dates: &HashMap<PathBuf, SystemTime>) -> Inventory {
+    inventory_with_dates(staged, |path| match dates.get(path) {
+        Some(time) => time.duration_since(SystemTime::UNIX_EPOCH).ok(),
+        // A case-insensitive volume can resolve a differently cased manifest.
+        None => modified(path),
+    })
+}
+
+fn stage_import(from: &Path, staged: &Path) -> Result<(u64, Inventory)> {
+    let mut dates = HashMap::new();
+    let files = copy_tree_with_dates(from, staged, |path, time| {
+        dates.insert(path, time);
+    })
+    .context("Copying the saves")?;
+    validate_staged_saves(staged)?;
+    Ok((files, copied_inventory(staged, &dates)))
 }
 
 fn import(
@@ -499,9 +561,7 @@ fn import(
     fs::create_dir_all(&title)?;
     let staging = tempfile::tempdir_in(&title)?;
     let staged = staging.path().join("saves");
-    let files = copy_tree(&from, &staged).context("Copying the saves")?;
-    validate_staged_saves(&staged)?;
-    let incoming = inventory(&staged);
+    let (files, incoming) = stage_import(&from, &staged)?;
     ensure!(
         !incoming.slots.is_empty(),
         "No story saves in {}",

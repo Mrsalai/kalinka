@@ -88,18 +88,33 @@ test('Recheck all refreshes both inventories and never wipes a save result', asy
 
 test('confirmation shows exact slot identities, age, escaping and the scope of restore', () => {
   const s = fixture()
-  const preview = { slots: 3, source: 'A & B', newest: 1712345000, currentNewest: 1712345500, older: true,
-    replacedSlots: [{ profile: '<user>', title: 'game', name: 'slot-2' }] }
-  const { body } = s.confirmSaveImport(preview)
-  assert.match(body, /A &amp; B[^]*3 slots[^]*older than yours[^]*&lt;user&gt; \/ game \/ slot-2/)
+  const current = { secs: 1712345500, nanos: 0 }
+  const earlier = { secs: 1712345000, nanos: 0 }
+  const slot = { profile: '<user>', title: 'game', name: 'slot-1', current, incoming: null, older: false }
+  const preview = { slots: 3, source: 'A & B', newest: 1712346000, currentNewest: current.secs,
+    replacedSlots: [slot, { ...slot, name: 'slot-2', incoming: earlier, older: true }] }
+  const { body, action } = s.confirmSaveImport(preview)
+  assert.equal(action, 'Replace newer saves')
+  assert.match(body, /A &amp; B[^]*3 slots[^]*&lt;user&gt; [/] game [/] slot-2[^]*Older save[^]*slot-1[^]*unknown date/)
+  assert.equal(body.match(/Older save/g).length, 1)
+  assert.ok(body.includes('Current ' + s.saveDate(current.secs) + ' · Incoming ' + s.saveDate(earlier.secs)))
   assert.ok(body.includes(s.saveDate(preview.newest)))
-  assert.ok(body.includes(s.saveDate(preview.currentNewest)))
-  const fresh = s.confirmSaveImport({ ...preview, older: false, replacedSlots: [] })
-  assert.doesNotMatch(fresh.body, /older than yours/)
+  assert.equal(preview.replacedSlots[0], slot)
+  const fresh = s.confirmSaveImport({ ...preview, replacedSlots: [] })
+  assert.equal(fresh.action, 'Import')
   assert.match(fresh.body, /No current slots will be replaced/)
   const restore = s.confirmSaveRestore({ slots: 1, created: 1, id: 'restore & undo' })
   assert.match(restore.body, /1 slot[^]*restore &amp; undo[^]*replaces all current saves/)
   for (const text of [body, fresh.body, restore.body]) {
     assert.doesNotMatch(text, /<user>/)
   }
+})
+
+test('a newer unrelated save does not turn a safe replacement into a downgrade', () => {
+  const s = fixture()
+  const time = { secs: 0, nanos: 0 }
+  const { body, action } = s.confirmSaveImport({ slots: 1, source: 'backup', newest: 0, currentNewest: 200,
+    replacedSlots: [{ profile: 'p', title: 'game', name: 'slot', incoming: time, current: time, older: false }] })
+  assert.equal(action, 'Import')
+  assert.doesNotMatch(body, /Older save|unknown date|save-warning/)
 })
