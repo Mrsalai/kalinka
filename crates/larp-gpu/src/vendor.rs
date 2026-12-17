@@ -179,6 +179,7 @@ pub(crate) struct HostPolicy {
     pub keep_blas_compaction: bool,
     pub compact_prebuilt_rt: bool,
     pub keep_updatable_rt_whole: bool,
+    pub guard_indexed_refits: bool,
     pub order_rt_position_copies: bool,
     // Snapshot for reporting. The translator owns this switch and its override.
     pub bvh_fences: bool,
@@ -254,6 +255,7 @@ impl HostPolicy {
                 _ => native_nvidia,
             },
             keep_updatable_rt_whole: nvidia_wine,
+            guard_indexed_refits: nvidia_wine,
             order_rt_position_copies: nvidia_wine,
             bvh_fences: amd,
         }
@@ -303,6 +305,7 @@ impl HostPolicy {
             (self.keep_blas_compaction, "blas-compaction"),
             (self.compact_prebuilt_rt, "compact-prebuilt-rt"),
             (self.keep_updatable_rt_whole, "whole-updatable-rt"),
+            (self.guard_indexed_refits, "guard-indexed-refits"),
             (self.order_rt_position_copies, "order-position-copies"),
             (self.bvh_fences, "bvh-fences"),
             (emit::heap_first_lane_enabled(), "heap-first-lane"),
@@ -752,6 +755,7 @@ mod tests {
                     p.limit_pager_budget,
                     p.whole_buffers,
                     p.keep_updatable_rt_whole,
+                    p.guard_indexed_refits,
                     p.order_rt_position_copies,
                 ] {
                     assert_eq!(flag, nv && wine);

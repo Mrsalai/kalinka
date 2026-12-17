@@ -111,6 +111,7 @@
 //! Diagnostics builds count it in the frame lines ([`report`]), with the
 //! title's premises the design rests on.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -189,7 +190,7 @@ pub fn classes(placed: usize, vertex: usize) {
     CLASSES[1].store(vertex, Relaxed);
 }
 
-/// A piece's kind, by its buffer object's class; for the report only.
+/// A piece's kind, by its buffer object's class. Only placed uploads are immutable.
 /// The class of placed buffers is also that of the title's plain buffer
 /// objects whose bind has no vertex, index or constant bit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -212,6 +213,15 @@ fn kind_of(vtable: usize) -> Kind {
     }
 }
 
+/// Refills and GPU writes disqualify an upload permanently, even if they
+/// race its initial copy. Cache the last packed range checked (offset, fits).
+#[derive(Clone, Copy)]
+enum IndexUpload {
+    Pending,
+    Ready(Option<(usize, bool)>),
+    Invalid,
+}
+
 struct Piece {
     /// Which making this is (an older upload still preparing cannot publish).
     id: u64,
@@ -230,6 +240,7 @@ struct Piece {
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
+    indices: Cell<IndexUpload>,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<Arc<crate::sparse::Span>>,
@@ -318,6 +329,16 @@ fn slot_address(slot: u32) -> u64 {
 }
 
 impl State {
+    /// A write can start in a gap or extend into a neighbouring piece.
+    fn invalidate_indices(&mut self, address: u64, len: u64) -> Option<&mut Piece> {
+        let first = self.at(address).map(|(&a, _)| a);
+        let end = address.saturating_add(len.max(1));
+        for (_, p) in self.pieces.range_mut(first.unwrap_or(address)..end) {
+            p.indices.set(IndexUpload::Invalid);
+        }
+        self.pieces.get_mut(&first?)
+    }
+
     /// The piece holding `address`.
     fn at(&self, address: u64) -> Option<(&u64, &Piece)> {
         self.pieces.range(..=address).next_back().filter(|(a, p)| address < **a + p.len.max(UNIT))
@@ -737,6 +758,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bind,
                 kind,
                 written: false,
+                indices: Cell::new(if kind == Kind::Placed { IndexUpload::Pending } else { IndexUpload::Invalid }),
                 span: span.map(Arc::new),
                 #[cfg(feature = "diagnostics")]
                 bound: false,
@@ -803,7 +825,8 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    let read = crate::host::read_title(system as *const u8, into);
+    if !read {
         add(UNREADABLE, 1);
     }
     let g = state();
@@ -820,6 +843,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     // Do not let release or reuse intervene between validation and publication.
     reservation.publish(copy, piece.span.clone());
+    if read && matches!(piece.indices.get(), IndexUpload::Pending) {
+        piece.indices.set(IndexUpload::Ready(None));
+    }
     drop(g);
 }
 
@@ -1146,6 +1172,7 @@ pub(crate) fn filled(system: usize, len: usize) {
             .into_iter()
             .filter_map(|address| {
                 let p = s.pieces.get_mut(&address)?;
+                p.indices.set(IndexUpload::Invalid);
                 #[cfg(feature = "diagnostics")]
                 if p.bound {
                     add(FILLED_BOUND, 1);
@@ -1199,6 +1226,7 @@ mod tests {
                 bind: 0,
                 kind: Kind::Placed,
                 written: false,
+                indices: Cell::new(IndexUpload::Ready(None)),
                 span: None,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
@@ -1208,6 +1236,20 @@ mod tests {
         for part in system / REACH..=(system + used.max(1) - 1) / REACH {
             s.by_system.entry(part).or_default().push(address);
         }
+    }
+
+    #[test]
+    fn index_writes_invalidate_overlapping_pieces_only() {
+        let mut s = State::default();
+        for a in [256, 512, 1024, 1280] {
+            insert(&mut s, a, a as usize, 252);
+        }
+        assert_eq!(s.invalidate_indices(500, 13).unwrap().id, 256);
+        assert!(s.invalidate_indices(1000, 280).is_none());
+        for a in [256, 512, 1024] {
+            assert!(matches!(s.pieces[&a].indices.get(), IndexUpload::Invalid));
+        }
+        assert!(matches!(s.pieces[&1280].indices.get(), IndexUpload::Ready(_)));
     }
 
     #[test]
@@ -1356,6 +1398,45 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     p.system as u64 + (at - a)
 }
 
+/// A live, unchanged upload covering the indices. Never read title memory
+/// under the pieces lock. A reused address has a different piece id.
+pub(crate) fn index_generation(at: u64, bytes: u64, packed: bool) -> Option<u64> {
+    if bytes == 0 || !holds(at, bytes) {
+        return None;
+    }
+    let g = state();
+    let (&base, p) = g.as_ref()?.at(at)?;
+    let IndexUpload::Ready(cached) = p.indices.get() else { return None };
+    let offset = (at - base) as usize;
+    let left = p.used.checked_sub(offset)?;
+    if bytes <= left as u64 {
+        return Some(p.id);
+    }
+    if !packed {
+        return None;
+    }
+    if let Some((start, fits)) = cached && start == offset {
+        return fits.then_some(p.id);
+    }
+    let (id, system) = (p.id, p.system + offset);
+    drop(g);
+    let fits = crate::bvh::packed_piece_fits(system, left);
+    let g = state();
+    let p = g.as_ref()?.current(base, id)?;
+    if !matches!(p.indices.get(), IndexUpload::Ready(_)) {
+        return None;
+    }
+    p.indices.set(IndexUpload::Ready(Some((offset, fits))));
+    fits.then_some(id)
+}
+
+/// Check again after placement, just before recording an in-place update.
+pub(crate) fn indices_current(mut indices: impl Iterator<Item = (u64, u64)>) -> bool {
+    let g = state();
+    let Some(s) = g.as_ref() else { return false };
+    indices.all(|(at, id)| s.at(at).is_some_and(|(_, p)| p.id == id && matches!(p.indices.get(), IndexUpload::Ready(_))))
+}
+
 /// [`readable`] for a piece no program was declared to write: None for
 /// the address of one that was (its bytes on the card are not the system
 /// copy's).
@@ -1382,11 +1463,10 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
 pub(crate) fn gpu_written(address: u64, len: u64) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    let Some(a) = s.at(address).map(|(a, _)| *a) else {
+    let Some(p) = s.invalidate_indices(address, len) else {
         add(WRITES_NO_PIECE, 1);
         return;
     };
-    let Some(p) = s.pieces.get_mut(&a) else { return };
     p.written = true;
     #[cfg(feature = "diagnostics")]
     {
@@ -1398,8 +1478,6 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
         let mut binds = WRITE_BINDS.lock().unwrap_or_else(|e| e.into_inner());
         *binds.entry(bind).or_default() += 1;
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = len;
 }
 
 /// A write the layer would make itself at a piece's address.

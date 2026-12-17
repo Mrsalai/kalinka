@@ -19,8 +19,9 @@
 //!   instance descriptions with every prebuilt bottom level's title address replaced by its
 //!   host structure's (a pass of ours; an instance naming no host structure gets mask 0 and no
 //!   structure, and is counted). An update needs the structure it updates; without one it is
-//!   a full build, counted. Its scratch is the range of the title's scratch buffer the call
-//!   names ([`title_scratch`]);
+//!   a full build, counted. Most builds use the title's scratch ([`title_scratch`]).
+//!   NVIDIA under Wine reserves full build space and layer scratch for indexed updates
+//!   ([`indexed_update`]);
 //! - **rehydrate**: a full build from the call's geometry descriptions (the build does not
 //!   read the dehydrated bytes; diagnostics builds count their leaves' opaque bits), with
 //!   scratch of the layer's own (the title gives a rehydrate none);
@@ -805,7 +806,7 @@ fn count(hash: &str, what: usize) {
         }
     }
 }
-/// Bytes of the layer's own scratch (a rehydrate call's builds) of one call, the most.
+/// Maximum bytes of the layer's own scratch used by one call.
 static SCRATCH_MOST: AtomicU64 = AtomicU64::new(0);
 
 /// Why a structure gets no host structure. Those [`header`] and [`describe`] find (a format, a
@@ -897,6 +898,8 @@ struct Structure {
     /// Stable signature of the geometry/instance layout used when this structure was built,
     /// checked before permitting an in-place `PERFORM_UPDATE` (larp #5464).
     geom_sig: u64,
+    /// Only verified index inputs can be refit on NVIDIA under Wine. Copies have no history.
+    indices: Option<Vec<IndexSource>>,
     /// A top level: the bottom levels alive when it was built (what its instances may name).
     holds: Option<Arc<Holds>>,
     /// A bottom level's copy of its positions, a top level's instance
@@ -1246,6 +1249,12 @@ impl<T> Versions<T> {
     /// A foreign recording can be cancelled even after we upload the table.
     fn for_list(&self, list: u64) -> Option<&Arc<Generation<T>>> {
         self.pending.iter().rev().find(|g| g.list == list).or(self.submitted.as_ref())
+    }
+
+    /// A foreign pending writer can be cancelled or submitted out of order.
+    fn ordered_for_refit(&self, list: u64) -> bool {
+        self.pending.iter().all(|g| g.list == list)
+            && self.for_list(list).map(|g| g.build) == self.latest().map(|g| g.build)
     }
 
     fn readers(&self) -> impl Iterator<Item = &Arc<Generation<T>>> {
@@ -3428,12 +3437,38 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     crate::host::read_into(at as *const u8, bytes).then_some(v)
 }
 
+/// Geometry counts and formats are already checked by geom_signature.
+/// Packed indices also depend on the decoder's byte limit and winding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IndexSource {
+    address: u64,
+    generation: u64,
+    packed: Option<(u32, bool)>,
+}
+
+fn same_indices(previous: Option<&[IndexSource]>, current: &[IndexSource]) -> bool {
+    !current.is_empty() && previous == Some(current)
+}
+
+/// Reserve full build space and layer scratch until recording can prove
+/// that all indices match (VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03768).
+fn indexed_update(flags: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> bool {
+    flags & PERFORM_UPDATE != 0 && geometries.iter().any(|g| {
+        g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES
+            // SAFETY: the geometry type selects the triangle variant.
+            && unsafe { g.Anonymous.Triangles.IndexFormat != DXGI_FORMAT_UNKNOWN }
+    })
+}
+
 /// One structure of a call, as the host builds it.
 struct Job {
     dest: u64,
     top: bool,
     flags: u32,
     count: u32,
+    /// One source per indexed section, absent if any is untracked.
+    indices: Option<Vec<IndexSource>>,
+    indexed_update: bool,
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap, ib bytes).
@@ -3462,8 +3497,8 @@ struct Job {
     /// Decided atomically with the write claim, before taking a snapshot.
     reuse_slab: bool,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
-    /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
-    /// and the layer's own is used.
+    /// ([`title_scratch`]). Rehydrations and guarded indexed updates use `None`
+    /// to allocate disjoint ranges of the layer's scratch for this list.
     scratch: Option<(u64, u64)>,
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
@@ -3483,7 +3518,7 @@ struct Job {
 /// Each structure is built at its destination, in the block of the title's structure memory
 /// it lies in, when its host size fits the range the title gave it ([`placed`], decided here,
 /// where no lock of the layer is held: the arena's entries take a lock of the title's), with
-/// the scratch the title gave it ([`title_scratch`]).
+/// title scratch ([`title_scratch`]) or layer scratch ([`indexed_update`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let count = u64::from(count.min(4096));
     if off() {
@@ -3503,8 +3538,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8) {
+        if let Some(mut job) = job(dest, d + 8, ready.rt_host) {
             job.posts = posts;
+            job.indexed_update = ready.rt_host.guard_indexed_refits && indexed_update(job.flags, &job.geometries);
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
@@ -3514,7 +3550,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // In particular a Radeon compaction-flag mismatch promotes the
             // refit to a full build. Place an oversized BLAS in a slab now,
             // while it is safe to consult the title's allocation table.
-            let standing = if job.flags & PERFORM_UPDATE != 0 {
+            let standing = if !job.indexed_update && job.flags & PERFORM_UPDATE != 0 {
                 let m = map_read();
                 m.as_ref().and_then(|m| m.get(&dest)).and_then(|s| {
                     let flags = resolved_build_flags(
@@ -3531,10 +3567,14 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let scratch_need = job.scratch_size(standing.is_some());
-            let Some(scratch) = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need) else { continue };
+            if !job.indexed_update {
+                let Some(scratch) = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need) else {
+                    continue;
+                };
+                job.scratch = Some(scratch);
+            }
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
             job.placement = placement;
-            job.scratch = Some(scratch);
             jobs.push(job);
         }
     }
@@ -3542,6 +3582,16 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 }
 
 impl Job {
+    fn can_refit(&self, source: &Structure) -> bool {
+        let in_place = match self.placement {
+            Placement::Block { .. } => source.gpu == self.dest,
+            Placement::Slab => source.lease.is_some(),
+        };
+        let Some(indices) = self.indices.as_deref() else { return false };
+        in_place && same_indices(source.indices.as_deref(), indices)
+            && crate::pieces::indices_current(indices.iter().map(|i| (i.address, i.generation)))
+    }
+
     fn scratch_size(&self, updating: bool) -> u64 {
         if updating { self.info.UpdateScratchDataSizeInBytes } else { self.info.ScratchDataSizeInBytes }
     }
@@ -3701,7 +3751,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
-        if let Some(mut job) = job(dest, d + 8) {
+        if let Some(mut job) = job(dest, d + 8, ready.rt_host) {
             job.flags = rehydrate_flags(job.flags, job.top, ready.rt_host.compact_prebuilt_rt);
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
@@ -3787,6 +3837,7 @@ impl Drop for Landed {
                     updatable: false,
                     build_flags: g.build_flags,
                     geom_sig: g.geom_sig,
+                    indices: None,
                     holds: None,
                     range: g.range.clone(),
                     ranges: None,
@@ -4083,6 +4134,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 updatable,
                 build_flags,
                 geom_sig,
+                indices: None,
                 holds,
                 range: range.clone(),
                 ranges: from.ranges.clone(),
@@ -4171,7 +4223,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
 
 /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
 /// structure at `dest`; `None` (the structure loses any host structure it had) when refused.
-fn job(dest: u64, inputs: u64) -> Option<Job> {
+fn job(dest: u64, inputs: u64, host: &crate::vendor::HostPolicy) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
         discard(dest);
@@ -4187,6 +4239,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         flags,
         count,
         geometries: Vec::new(),
+        indices: None,
+        indexed_update: false,
         decodes: Vec::new(),
         positions: Vec::new(),
         transforms: Vec::new(),
@@ -4232,9 +4286,11 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         COPIES.with(|c| c.borrow_mut().push((copy, at, len)));
         return Some(job);
     }
+    job.indices = (host.guard_indexed_refits && flags & ALLOW_UPDATE != 0)
+        .then(|| Vec::with_capacity(count.min(MOST_GEOMETRIES) as usize));
     let mut copies = Vec::new();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        match geometry(at + i * 56, &mut copies) {
+        match geometry(at + i * 56, &mut copies, &mut job.indices) {
             Ok((g, decode, positions, transform, seen)) => {
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
@@ -4786,6 +4842,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
 fn geometry(
     g: u64,
     copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
+    sources: &mut Option<Vec<IndexSource>>,
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
@@ -4847,11 +4904,22 @@ fn geometry(
     } else {
         0
     };
+    // Sample the generation before resolving the shadow. Reuse between the
+    // two lookups then fails the generation check at recording.
+    let mut index_copy = |bytes, packed: Option<(u32, bool)>| {
+        if let Some(list) = sources {
+            match crate::pieces::index_generation(ib, bytes, packed.is_some()) {
+                Some(generation) => list.push(IndexSource { address: ib, generation, packed }),
+                None => *sources = None,
+            }
+        }
+        copy_of(ib, bytes)
+    };
     let (index_gpu, decode) = match index_format {
         0 => (0, None),
         57 | 42 => {
             let size = if index_format == 57 { 2 } else { 4 };
-            let gpu = copy_of(ib, u64::from(indices) * size)?;
+            let gpu = index_copy(u64::from(indices) * size, None)?;
             if gpu % size != 0 {
                 return Err(Refusal::Alignment);
             }
@@ -4867,7 +4935,7 @@ fn geometry(
                 .ok()
                 .filter(|&n| n <= u32::MAX - 16)
                 .ok_or(Refusal::Unreadable)?;
-            let gpu = copy_of(ib, len)?;
+            let gpu = index_copy(len, Some((ib_bytes, swap)))?;
             if gpu % 4 != 0 {
                 return Err(Refusal::Alignment);
             }
@@ -5372,7 +5440,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // around the builds (several builds may share one block resource).
     let mut build_resources: Vec<ID3D12Resource> = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
-    // offset in it, for a rehydrate).
+    // offset in it, for a rehydrate or a guarded indexed update).
     let mut build_memory = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
@@ -5393,12 +5461,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let mut accepted: Vec<AcceptedBuild<'_>> = Vec::with_capacity(jobs.len());
         let mut dests = DestBatch::default();
         // Every job's standing generation, under one MAP read lock.
-        let snapshot: Vec<Option<Arc<Generation>>> = {
+        let list = l.id();
+        let prior = |map: &Option<Structures>, job: &Job| {
+            let versions = map.as_ref().and_then(|m| m.get(&job.dest));
+            let ordered = job.indexed_update && versions.is_some_and(|v| v.ordered_for_refit(list));
+            (versions.and_then(|v| v.latest().cloned()), ordered)
+        };
+        let snapshot: Vec<_> = {
             let guard = map_read();
-            jobs.iter().map(|j| guard.as_ref().and_then(|m| m.get(&j.dest)).and_then(|v| v.latest().cloned())).collect()
+            jobs.iter().map(|j| prior(&guard, j)).collect()
         };
         let mut published_into = PublishedInto {
-            list: l.id(),
+            list,
             writes: &mut writes,
             scratch_len: &mut scratch_len,
             build_memory: &mut build_memory,
@@ -5414,16 +5488,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // Re-resolve after placement. Do not hold the map across host calls.
             // A destination already in this batch is read again once the
             // builds before it are published.
-            let previous = if dests.repeat(job.dest) {
+            let (previous, ordered) = if dests.repeat(job.dest) {
                 publish_builds(&mut accepted, &mut published_into, &mut access);
-                current(job.dest)
+                prior(&map_read(), job)
             } else {
                 snapshot[k].clone()
             };
             let (source, was_compactable, old_lease) = previous.as_ref()
                 .map_or((None, false, None), |s| (Some(s.update_source()), s.compactable, s.lease.clone()));
             let geom_sig = job.geom_sig;
-            let mut flags = resolved_build_flags(job.flags, source, job.top, geom_sig, keep_compaction);
+            let can_refit = !job.indexed_update || (ordered && previous.as_ref().is_some_and(|s| job.can_refit(s)));
+            let mut flags = resolved_build_flags(job.flags, source.filter(|_| can_refit), job.top, geom_sig, keep_compaction);
             if !job.reuse_slab && matches!(job.placement, Placement::Slab) {
                 // A later, updatable allocation can reuse this name before
                 // the old copy list resets. A fresh lease requires a full
@@ -5566,6 +5641,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     updatable,
                     build_flags: flags & !PERFORM_UPDATE,
                     geom_sig,
+                    indices: job.indices.take(),
                     holds,
                     range,
                     ranges,
@@ -5641,7 +5717,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if descs.is_empty() {
         return finish_preparation();
     }
-    // The layer's scratch, for a rehydrate call's builds.
+    // Layer scratch for rehydration and guarded indexed updates.
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
     let scratch = if scratch_len == 0 {
         None
@@ -5891,6 +5967,77 @@ mod uav_barrier_tests {
         let no_scratch = build_barriers(&[], None, false);
         assert_eq!(no_scratch.len(), 1);
         assert!(is_global(&no_scratch[0]));
+    }
+}
+
+#[cfg(test)]
+mod indexed_update_tests {
+    use super::*;
+
+    fn section(triangles: u32, vertices: u32, format: DXGI_FORMAT) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+        let mut g = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            ..Default::default()
+        };
+        g.Anonymous.Triangles.IndexFormat = format;
+        g.Anonymous.Triangles.IndexCount = if format == DXGI_FORMAT_UNKNOWN { 0 } else { triangles * 3 };
+        g.Anonymous.Triangles.VertexCount = vertices;
+        g
+    }
+
+    #[test]
+    fn only_indexed_blas_updates_need_private_scratch() {
+        let request = ALLOW_UPDATE | PERFORM_UPDATE;
+        let plain = section(1, 3, DXGI_FORMAT_UNKNOWN);
+        let indexed = [section(2, 4, DXGI_FORMAT_R16_UINT)];
+        let mixed = [plain, section(1, 3, DXGI_FORMAT_R32_UINT)];
+        assert!(indexed_update(request, &indexed));
+        assert!(indexed_update(request, &mixed));
+        assert!(!indexed_update(request, &[plain]));
+        assert!(!indexed_update(request, &[])); // TLAS
+        assert!(!indexed_update(ALLOW_UPDATE, &indexed));
+    }
+
+    #[test]
+    fn index_tracking_preserves_prior_sources_across_plain_sections() {
+        let a = IndexSource { address: 256, generation: 1, packed: None };
+        let mut sources = Some(vec![a]);
+        let mut desc = [0u32; 14];
+        desc[5] = DXGI_FORMAT_R32G32B32_FLOAT.0 as u32;
+        assert!(geometry(desc.as_ptr() as u64, &mut Vec::new(), &mut sources).is_ok());
+        assert!(same_indices(sources.as_deref(), &[a]));
+    }
+
+    #[test]
+    fn index_refit_requires_the_same_upload_and_decoder_for_every_section() {
+        let a = IndexSource { address: 256, generation: 1, packed: Some((48, false)) };
+        let b = IndexSource { address: 512, ..a };
+        let old = [a, b];
+        assert!(same_indices(Some(&old), &old));
+        assert!(!same_indices(None, &old));
+        assert!(!same_indices(Some(&[]), &[]));
+        for changed in [
+            a,
+            IndexSource { generation: 2, ..b },
+            IndexSource { packed: Some((48, true)), ..b },
+            IndexSource { packed: Some((50, false)), ..b },
+            IndexSource { packed: None, ..b },
+        ] {
+            assert!(!same_indices(Some(&old), &[a, changed]));
+        }
+    }
+
+    #[test]
+    fn index_refit_cannot_depend_on_a_foreign_pending_writer() {
+        let mut v = Versions::<u32>::new();
+        let a = v.record_on(1, false, 5);
+        assert!(v.ordered_for_refit(5));
+        assert!(!v.ordered_for_refit(6));
+        let b = v.record_on(2, false, 6);
+        v.submit(&b, false).unwrap();
+        assert!(!v.ordered_for_refit(7));
+        v.take_pending(&a);
+        assert!(v.ordered_for_refit(7));
     }
 }
 
@@ -7551,7 +7698,7 @@ pub(crate) fn report(frames: f64) {
          {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \
          (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
          copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}; structures alive \
-         {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
+         {alive} ({tops} top levels), {:.1} MB; the layer's scratch at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
          of other memory; no buffer {:.2}, not one of our lists {:.2}; rehydrated leaves' opaque bit against \
          their geometry's flag, per frame (since the start): structures read {}, leaves {}, opaque {}, differing \
          {} of which leaf opaque and geometry not {} and geometry opaque and leaf not {}, naming no geometry {}; \
@@ -8954,6 +9101,7 @@ mod cpu_overhaul_tests {
             updatable: false,
             build_flags: 0,
             geom_sig: 0,
+            indices: None,
             holds: None,
             range: None,
             ranges: None,
