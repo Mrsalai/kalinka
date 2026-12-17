@@ -37,6 +37,7 @@ const PROFILE_CHOOSER: usize = 0xd1_bc90;
 const PRODUCER_GATE: usize = 0xd1_bab0;
 const SOURCE_FIND: usize = 0xd1_b0b0;
 const SOURCE_GET: usize = 0xd1_b010;
+const COMPONENT_10: usize = 0x505_6860;
 const COMPONENT_12: usize = 0x4ec_2d10;
 const COMPONENT_17: usize = 0x4e2_4670;
 
@@ -73,13 +74,18 @@ static UNDERWATER: AtomicBool = AtomicBool::new(false);
 const INDOORS: [usize; 4] = [0x76d_57b2, 0x926_e83c, 0x92d_ef65, 0x99a_ae18];
 /// When the producer last saw the player in a vehicle.
 static LAST_WHEEL_MS: AtomicU64 = AtomicU64::new(0);
-/// Last vehicle pointer seen, to reset gear words on a vehicle change.
+/// Last vehicle pointer seen, to reset the gear on a vehicle change.
 static LAST_VEHICLE: AtomicUsize = AtomicUsize::new(0);
-/// The last two COMPONENT_17 words, packed (a << 16 | b); invalid (0xffff)
-/// until the first geared read so entering a car is not a gear edge.
-static GEAR_WORDS: AtomicU32 = AtomicU32::new(0xffff_ffff);
-/// When the COMPONENT_17 words last changed between two geared states.
+/// The current gear read from the handling component (COMPONENT_10, +0xd4);
+/// [`GEAR_NONE`] until the first read in a vehicle so entering one is not a
+/// gear edge. This is the title's own shift value (the one its vehicle event
+/// code compares to detect up/down shifts), not the component-17 words.
+static GEAR_INDEX: AtomicI32 = AtomicI32::new(GEAR_NONE);
+/// The gear before the last change, for the gear-click log.
+static GEAR_FROM: AtomicI32 = AtomicI32::new(GEAR_NONE);
+/// When the current gear last changed between two valid reads.
 static GEAR_EDGE_MS: AtomicU64 = AtomicU64::new(0);
+const GEAR_NONE: i32 = -1;
 const WHEEL_HOLD_MS: u64 = 500;
 
 /// True while the vehicle producer last saw the player in a vehicle.
@@ -121,14 +127,25 @@ pub(super) fn in_player_vehicle(now: u64) -> bool {
     super::active() && now.saturating_sub(LAST_WHEEL_MS.load(Ordering::Relaxed)) < WHEEL_HOLD_MS
 }
 
-/// The last two COMPONENT_17 words the producer saw (diagnostics).
-pub(super) fn gear_words() -> u32 {
-    GEAR_WORDS.load(Ordering::Relaxed)
+/// The gear before and after the last real gear change (diagnostics).
+pub(super) fn gear_change() -> (i32, i32) {
+    (GEAR_FROM.load(Ordering::Relaxed), GEAR_INDEX.load(Ordering::Relaxed))
 }
 
-/// When the component-17 words last changed between two geared states.
+/// When the current gear last changed between two valid reads.
 pub(super) fn gear_edge_ms() -> u64 {
     GEAR_EDGE_MS.load(Ordering::Relaxed)
+}
+
+/// Whether a component-10 gear read is a usable gear index.
+fn valid_gear(g: i32) -> bool {
+    (0..=32).contains(&g)
+}
+
+/// Whether two usable gear reads are a gear change (no edge on the first
+/// read or after a lost read).
+fn gear_edge(prev: i32, gear: i32) -> bool {
+    prev != GEAR_NONE && gear != GEAR_NONE && prev != gear
 }
 
 /// Redirects the producer's call.
@@ -200,6 +217,7 @@ extern "system" fn producer(owner: usize, player: usize) -> u8 {
         unsafe { notch(owner, player) };
     } else {
         IN_VEHICLE.store(false, Ordering::Relaxed);
+        GEAR_INDEX.store(GEAR_NONE, Ordering::Relaxed);
     }
     result
 }
@@ -222,10 +240,12 @@ unsafe fn notch(owner: usize, player: usize) {
         UNDERWATER.store(*((player + PED_SURFACED) as *const u8) & 0x08 == 0, Ordering::Relaxed);
         let holder = at::<Lookup>(PLAYER_VEHICLE)(player_id);
         if holder == 0 || *((holder + 16) as *const u8) & 0x20 == 0 {
+            GEAR_INDEX.store(GEAR_NONE, Ordering::Relaxed);
             return;
         }
         let vehicle = *((holder + 2200) as *const usize);
         if vehicle == 0 {
+            GEAR_INDEX.store(GEAR_NONE, Ordering::Relaxed);
             return;
         }
         let class = *((vehicle + 250) as *const u8);
@@ -236,13 +256,35 @@ unsafe fn notch(owner: usize, player: usize) {
         let reentered = last_vehicle != vehicle
             || now.saturating_sub(LAST_WHEEL_MS.load(Ordering::Relaxed)) >= WHEEL_HOLD_MS;
         if reentered {
-            GEAR_WORDS.store(0xffff_ffff, Ordering::Relaxed);
+            GEAR_INDEX.store(GEAR_NONE, Ordering::Relaxed);
         }
         LAST_WHEEL_MS.store(now, Ordering::Relaxed);
+        let vehicle_id = *((vehicle + 156) as *const u32);
+        // The real current gear: the handling component (C10) +0xd4. The
+        // title's own shift-event code compares this exact field between
+        // frames to detect upshifts/downshifts. Skip class 8 (motorcycles).
+        if class != 8 {
+            let gear = match at::<Lookup>(COMPONENT_10)(vehicle_id) {
+                0 => GEAR_NONE,
+                c => {
+                    let g = *((c + 0xd4) as *const i32);
+                    if valid_gear(g) { g } else { GEAR_NONE }
+                }
+            };
+            let prev = GEAR_INDEX.swap(gear, Ordering::Relaxed);
+            if gear_edge(prev, gear) {
+                GEAR_FROM.store(prev, Ordering::Relaxed);
+                GEAR_EDGE_MS.store(now, Ordering::Relaxed);
+                if super::env::flag("LARP_DS_RUMBLE_LOG") {
+                    tracing::info!(prev_gear = prev, gear, "gear changed (component 10)");
+                }
+            }
+        } else {
+            GEAR_INDEX.store(GEAR_NONE, Ordering::Relaxed);
+        }
         if !limiter || class == 8 {
             return;
         }
-        let vehicle_id = *((vehicle + 156) as *const u32);
         let mode = at::<Mode>(CONTROL_MODE)(player);
         let simple = (mode & !2) == 0 || mode == 3;
         let (mut key, mut other) = (0u32, 0u32);
@@ -254,25 +296,7 @@ unsafe fn notch(owner: usize, player: usize) {
         };
         let geared = match at::<Lookup>(COMPONENT_17)(vehicle_id) {
             0 => false,
-            c => {
-                let a = *((c + 0x5d0) as *const u16);
-                let b = *((c + 0x5d8) as *const u16);
-                let gears = (u32::from(a) << 16) | u32::from(b);
-                let prev = GEAR_WORDS.swap(gears, Ordering::Relaxed);
-                let now_geared = a != 0xffff && b != 0xffff;
-                let prev_geared = (prev >> 16) != 0xffff && (prev & 0xffff) != 0xffff;
-                if prev != gears && now_geared && prev_geared {
-                    GEAR_EDGE_MS.store(now, Ordering::Relaxed);
-                }
-                if prev != gears && super::env::flag("LARP_DS_RUMBLE_LOG") {
-                    tracing::info!(
-                        prev = format_args!("{prev:#010x}"),
-                        gears = format_args!("{gears:#010x}"),
-                        "gear words changed (component 17)"
-                    );
-                }
-                now_geared
-            }
+            c => *((c + 0x5d0) as *const u16) != 0xffff && *((c + 0x5d8) as *const u16) != 0xffff,
         };
         let mut recorded = f32::from_bits(RECORDED.load(Ordering::Relaxed));
         let apply = decide(class, gate && flagged, geared, throttle(), &mut recorded);
@@ -314,6 +338,17 @@ unsafe fn notch(owner: usize, player: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gear_edges_ignore_first_and_lost_reads() {
+        assert!(valid_gear(0) && valid_gear(7) && !valid_gear(-1) && !valid_gear(33));
+        assert!(!gear_edge(GEAR_NONE, 3));
+        assert!(gear_edge(3, 4));
+        assert!(gear_edge(4, 3));
+        assert!(!gear_edge(4, 4));
+        assert!(!gear_edge(4, GEAR_NONE));
+        assert!(!gear_edge(GEAR_NONE, GEAR_NONE));
+    }
 
     #[test]
     fn decisions() {

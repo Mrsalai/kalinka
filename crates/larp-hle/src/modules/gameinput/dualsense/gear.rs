@@ -5,7 +5,8 @@
 //!   `LARP_DS_TRIGGER_VIBRATION`, `LARP_DS_TRIGGER_MAX`) edits the title's
 //!   encoded 11-byte trigger effects before the intensity scale.
 //! - `LARP_DS_GEAR_CLICK=1` plays a short release/click sequence per trigger
-//!   when the vehicle notch hook sees a gear-word change in the player's car.
+//!   when the vehicle notch hook sees the current gear (handling component
+//!   C10 +0xd4) change in the player's car.
 //! - The hybrid crash effect's trigger vibration (`super::synth::crash_state_now`)
 //!   overlays both triggers for the first 120 ms of a crash.
 
@@ -300,8 +301,10 @@ fn gear_click_on_edge(now: u64, left_effect: bool, right_effect: bool) {
         start: now,
         effect: gear_click_effect(),
     });
+    let (prev_gear, gear) = super::notch::gear_change();
     tracing::info!(
-        gear_words = format_args!("{:#010x}", super::notch::gear_words()),
+        prev_gear,
+        gear,
         left_threshold = left_effect,
         right_threshold = right_effect,
         "gear snap: heavy trigger click"
