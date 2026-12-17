@@ -149,6 +149,11 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // SAFETY: this is the private image whose original hash we just computed.
+    // No title thread has started. Refuse to run on a partial installation.
+    if unsafe { larp_loader::install_frame_admission(&hash, image.base())? } {
+        tracing::info!("batch pool: waiting at acquisition, all three return paths enabled");
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
