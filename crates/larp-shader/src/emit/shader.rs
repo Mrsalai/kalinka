@@ -1529,6 +1529,13 @@ impl Shader {
         if super::translator_facts().join_edges {
             self.m.skip_empty_edges();
         }
+        // Loop tails (Aintor, vodka-rdna #196): a join reached from several places inside a
+        // loop is copied into each of them (growth capped at +25 %, all or nothing), so the
+        // driver's structurizer keeps nested control flow instead of a per-lane path-id state
+        // machine with extra loop-carried registers. Moves no instruction across a lane boundary.
+        if super::translator_facts().loop_tails {
+            self.m.duplicate_loop_tails();
+        }
         self.m.single_latches();
         self.m.shape_loops();
         let bitcode = self.m.write();

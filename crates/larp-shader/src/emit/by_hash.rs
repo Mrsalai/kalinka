@@ -474,6 +474,7 @@ impl OptProfile {
 }
 
 const PROFILES: &[(u64, OptProfile)] = include!("by_hash/profiles.rs");
+const PROFILES_RDNA2: &[(u64, OptProfile)] = include!("by_hash/profiles_rdna2.rs");
 
 struct EnvProfiles {
     file_digest: Option<[u8; 32]>,
@@ -559,6 +560,11 @@ pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
     }
     if let Some(prof) = env.wildcard {
         return prof;
+    }
+    if super::translator_facts().rdna2_tuning {
+        if let Some(e) = PROFILES_RDNA2.iter().find(|e| e.0 == h) {
+            return e.1;
+        }
     }
     PROFILES
         .iter()

@@ -284,6 +284,8 @@ pub fn shader_opt() -> u32 {
         passes.other
     } else if RX_9000.load(std::sync::atomic::Ordering::Relaxed) {
         passes.rx_9000
+    } else if translator_facts().rdna2_tuning {
+        passes.rdna2
     } else {
         passes.radeon
     }
@@ -293,6 +295,7 @@ struct ShaderPasses {
     other: u32,
     radeon: u32,
     rx_9000: u32,
+    rdna2: u32,
 }
 
 impl ShaderPasses {
@@ -302,7 +305,11 @@ impl ShaderPasses {
         // Both masks already honor an explicit LARP_SHADER_OPT. Only a
         // recognized AMD override should replace the family default.
         let rx_9000 = if lighting_override(fast).is_some() { radeon } else { other };
-        Self { other, radeon, rx_9000 }
+        // RDNA 2 keeps fast float math by default as well (RX 6800: -29 % instructions over
+        // the 65 heaviest programs, no lighting artifacts seen in play); LARP_AMD_FAST_FP=0
+        // restores the strict math.
+        let rdna2 = rx_9000;
+        Self { other, radeon, rx_9000, rdna2 }
     }
 }
 
