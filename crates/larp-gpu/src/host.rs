@@ -13638,8 +13638,11 @@ impl Host {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
-                let pipelines = describe_pipelines(try_snapshot(&run.pipelines, Clone::clone).as_deref());
-                tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines}", runs.len());
+                let snapshot = try_snapshot(&run.pipelines, Clone::clone);
+                let chunks = pipeline_chunks(snapshot.as_deref());
+                for (part, pipelines) in chunks.iter().enumerate() {
+                    tracing::error!("the submission at the removal, list {n} of {}: pipelines part {}/{} {pipelines}", runs.len(), part + 1, chunks.len());
+                }
             }
             fail(format_args!(
                 "host GPU device removed after a submission of {} lists{}{}",
@@ -16622,6 +16625,33 @@ fn describe_pipelines(pipelines: Option<&[std::sync::Arc<str>]>) -> String {
     pipelines.map_or_else(|| "unavailable".into(), |p| format!("{p:?}"))
 }
 
+// Keep each record comfortably below the launcher's 4096-byte diagnostic
+// line limit, including the tracing prefix and list metadata.
+fn pipeline_chunks(pipelines: Option<&[std::sync::Arc<str>]>) -> Vec<String> {
+    const LIMIT: usize = 2048;
+    let Some(pipelines) = pipelines else { return vec!["unavailable".into()] };
+    if pipelines.is_empty() { return vec!["[]".into()]; }
+    let mut chunks = Vec::new();
+    let mut current = String::from("[");
+    for name in pipelines {
+        let mut entry = format!("{name:?}");
+        if entry.len() > 512 {
+            entry.truncate(entry.floor_char_boundary(500));
+            entry.push_str("...<truncated>");
+        }
+        if current.len() + entry.len() + 3 > LIMIT {
+            current.push(']');
+            chunks.push(current);
+            current = String::from("[");
+        }
+        if current.len() > 1 { current.push_str(", "); }
+        current.push_str(&entry);
+    }
+    current.push(']');
+    chunks.push(current);
+    chunks
+}
+
 fn line_snapshot(noted: usize) -> Option<Vec<FlightReport>> {
     try_snapshot(&LINE, |line| flight_snapshot(&flights_of(line), noted))
 }
@@ -16662,15 +16692,17 @@ fn say_flights(flights: &[FlightReport], what: &str, error: bool) {
     for f in flights {
         for list in &f.lists {
             let n = list.index;
-            let pipelines = describe_pipelines(list.pipelines.as_deref());
+            let chunks = pipeline_chunks(list.pipelines.as_deref());
             #[cfg(feature = "diagnostics")]
             let count = list.notes.as_ref().map_or_else(|| "notes unavailable, ".into(), |(n, _)| format!("{n} commands noted, "));
             #[cfg(not(feature = "diagnostics"))]
             let count = "";
-            say!(
-                "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {count}pipelines {pipelines}",
-                f.number, crate::queues::name(f.queue), f.fence, list.order + 1, f.total
-            );
+            for (part, pipelines) in chunks.iter().enumerate() {
+                say!(
+                    "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {count}pipelines part {}/{} {pipelines}",
+                    f.number, crate::queues::name(f.queue), f.fence, list.order + 1, f.total, part + 1, chunks.len()
+                );
+            }
             #[cfg(feature = "diagnostics")]
             if let Some((_, notes)) = &list.notes {
                 for note in notes {
@@ -19068,6 +19100,23 @@ mod removal_tests {
         }
         let absent = failure_details("unavailable host".into(), None::<&str>, || panic!("collected"));
         assert_eq!(absent, ("unavailable host".into(), false));
+    }
+
+    #[test]
+    fn pipeline_reports_keep_long_lists_in_bounded_ordered_chunks() {
+        let names: Vec<std::sync::Arc<str>> = (0..400)
+            .map(|i| format!("[compute {i:016x}]").into())
+            .collect();
+        let chunks = pipeline_chunks(Some(&names));
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= 2048));
+        let entries: Vec<_> = chunks.iter().flat_map(|s| s[1..s.len() - 1].split(", ")).collect();
+        assert_eq!(entries, names.iter().map(|n| format!("{n:?}")).collect::<Vec<_>>());
+        assert_eq!(pipeline_chunks(None), ["unavailable"]);
+        assert_eq!(pipeline_chunks(Some(&[])), ["[]"]);
+        let huge: Vec<std::sync::Arc<str>> = vec!["é".repeat(2000).into()];
+        let chunks = pipeline_chunks(Some(&huge));
+        assert!(chunks[0].len() <= 2048 && chunks[0].contains("<truncated>"));
     }
 
     #[test]
