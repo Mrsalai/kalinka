@@ -361,6 +361,7 @@ pub(crate) struct NtcIdentity {
     pub content: Content,
     pub width: u32,
     pub height: u32,
+    pub format: u32,
     pub full_mips: u32,
     pub shown_first: u32,
     pub host_base: u32,
@@ -371,14 +372,15 @@ pub(crate) struct NtcIdentity {
 fn ntc_identity_of(record: &Record) -> Option<NtcIdentity> {
     let content = record.range.content?;
     if record.range.cpu_read || record.loaded.is_some() { return None; }
-    let (shown_first, shape, _) = record.shown.as_ref()?;
+    let (shown_first, shape, hosted) = record.shown.as_ref()?;
     let layout = shape.layout();
     let d = &layout.desc;
     if d.dimension != larp_formats::texture::Dimension::Tex2d || layout.slices != 1 || layout.thick || d.samples != 1 {
         return None;
     }
     let (host_base, held_first) = shape.levels();
-    Some(NtcIdentity { content, width: d.width, height: d.height, full_mips: d.mips,
+    let format = experiment::bc_format(hosted.desc().Format.0)?;
+    Some(NtcIdentity { content, width: d.width, height: d.height, format, full_mips: d.mips,
         shown_first: *shown_first, host_base, held_first })
 }
 
@@ -412,7 +414,7 @@ pub(crate) fn ntc_proxy_resident(view: &crate::descriptor::View) -> Option<Arc<c
 pub(crate) fn promote_ntc(view: &crate::descriptor::View, resident: Arc<crate::ntc::Resident>) -> bool {
     let crate::descriptor::View::Placed(false, resource, desc) = view else { return false };
     let format = if desc[0] == 0 { resource[8] } else { desc[0] };
-    if !matches!(crate::resource::pc_format(format), 71 | 72) { return false; }
+    if !matches!(crate::resource::pc_format(format), 71 | 72 | 74 | 75 | 77 | 78 | 80 | 83 | 98 | 99) { return false; }
     let handle = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
     if NTC_PROMOTION_BACKOFF.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
         .get(&handle).is_some_and(|until| *until > Instant::now()) { return false; }

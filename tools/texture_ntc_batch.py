@@ -20,7 +20,7 @@ from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from pathlib import Path
 
-JOB = re.compile(r'([0-9a-f]{8})_(\d+)_(\d+)x(\d+)_mip(\d+)_([0-9a-f]{64})\.job')
+JOB = re.compile(r'([0-9a-f]{8})_(\d+)_(\d+)x(\d+)(?:_f([23457]))?_mip(\d+)_([0-9a-f]{64})\.job')
 
 
 def saves_enough(source_bytes, stored_bytes, minimum_kib):
@@ -89,11 +89,11 @@ def groups(paths):
         match = JOB.fullmatch(path.name)
         if not match:
             continue
-        asset, index, width, height, level, _ = match.groups()
+        asset, index, width, height, fmt, level, _ = match.groups()
         width, height, level = int(width), int(height), int(level)
         if not (1 <= width <= 16384 and 1 <= height <= 16384 and level < 16):
             continue
-        result[(asset, int(index), width, height)][level].append(path)
+        result[(asset, int(index), width, height, int(fmt or 1))][level].append(path)
     return result
 
 
@@ -163,7 +163,7 @@ class StartupMemo:
 
 
 def build_group(key, levels, args, memo=None):
-    asset, index, width, height = key
+    asset, index, width, height, fmt = key
     ordered = sorted(levels)
     if not ordered or ordered != list(range(ordered[0], ordered[-1] + 1)):
         return 'incomplete'
@@ -178,7 +178,8 @@ def build_group(key, levels, args, memo=None):
     for level in ordered:
         raw = levels[level][0].read_bytes()
         w, h = max(1, width >> level), max(1, height >> level)
-        if len(raw) != 8 + ((w + 3) // 4) * ((h + 3) // 4) * 8 or raw[:8] != struct.pack('<II', w, h):
+        block_bytes = 8 if fmt in (1, 4) else 16
+        if len(raw) != 8 + ((w + 3) // 4) * ((h + 3) // 4) * block_bytes or raw[:8] != struct.pack('<II', w, h):
             return 'invalid'
         digest.update(struct.pack('<I', level))
         digest.update(raw)
@@ -187,13 +188,16 @@ def build_group(key, levels, args, memo=None):
         raw_hashes.append(sidecar.read_bytes() if sidecar.exists() else b'')
     # A fingerprinted chain has a distinct cache identity from legacy entries.
     fingerprinted = all(len(value) == 32 for value in raw_hashes)
+    if fmt != 1 and not fingerprinted:
+        return 'incomplete'
     if fingerprinted:
         digest.update(b'raw-fingerprints-v2')
         for value in raw_hashes:
             digest.update(value)
     # Include encoder settings so changes do not silently reuse an older result.
     digest.update(f'{args.game_build}:{args.steps}:{args.bpp}'.encode())
-    name = f'{asset}_{index}_{width}x{height}_{digest.hexdigest()}'
+    suffix = '' if fmt == 1 else f'_f{fmt}'
+    name = f'{asset}_{index}_{width}x{height}{suffix}_{digest.hexdigest()}'
     output = args.output / (name + '.ntc')
     skip = args.output / (name + f'.min{args.min_savings_kib}kib.skip')
     if output.exists() and Path(str(output) + '.vni').exists():
@@ -215,11 +219,11 @@ def build_group(key, levels, args, memo=None):
         mips = work / 'mips'
         mips.mkdir()
         for level, data in zip(ordered, sources):
-            (mips / f'mip-{level:02}.bc1').write_bytes(data)
+            (mips / f'mip-{level:02}.bc{fmt}').write_bytes(data)
         generated = work / 'chain.ntc'
         cmd = [sys.executable, str(args.helper), str(mips), str(generated), '--width', str(width),
                '--height', str(height), '--cli', str(args.cli), '--asset', f'{asset}:{index}',
-               '--game-build', args.game_build, '--steps', str(args.steps), '--bpp', str(args.bpp)]
+               '--game-build', args.game_build, '--steps', str(args.steps), '--bpp', str(args.bpp), '--format', f'bc{fmt}']
         if fingerprinted:
             fingerprints = work / 'raw-hashes.bin'
             fingerprints.write_bytes(b''.join(raw_hashes))
@@ -278,9 +282,9 @@ def run_jobs(args):
         if journal.exists():
             for line in journal.read_text().splitlines():
                 parts = line.split(':')
-                if len(parts) == 4:
+                if len(parts) in (4, 5):
                     try:
-                        order.setdefault((parts[0], int(parts[1]), int(parts[2]), int(parts[3])), len(order))
+                        order.setdefault((parts[0], int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4]) if len(parts) == 5 else 1), len(order))
                     except ValueError:
                         continue
         # Scan the complete recorded queue, then prioritize its oldest assets.

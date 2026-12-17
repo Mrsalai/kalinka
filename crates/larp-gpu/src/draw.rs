@@ -2573,8 +2573,8 @@ impl State {
         let View::Placed(false, resource, desc) = view else { return None };
         let format = if desc[0] == 0 { resource[8] } else { desc[0] };
         let format = crate::resource::pc_format(format);
-        if !matches!(format, 71 | 72) { return None; }
-        let sample_flags = if format == 72 { 4 } else { 0 };
+        if !matches!(format, 71 | 72 | 74 | 75 | 77 | 78 | 80 | 83 | 98 | 99) { return None; }
+        let sample_flags = if matches!(format, 72 | 75 | 78 | 99) { 4 } else { 0 };
         let (first, first_game_mip, identity) = views.ntc_views_for_view(view, resident, prepared)?;
         // The view can expose a narrower range than the published handle.
         let Some((view_first, view_count)) = ntc_view_mips(desc, &identity) else {
@@ -2604,8 +2604,8 @@ impl State {
             let sampler = samplers.ntc_sampler_slot()?;
             let format = if desc[0] == 0 { resource[8] } else { desc[0] };
             let format = crate::resource::pc_format(format);
-            if !matches!(format, 71 | 72) { return None; }
-            Some((resident, first, count, samplers, sampler, if format == 72 { 4 } else { 0 }, identity))
+            if !matches!(format, 71 | 72 | 74 | 75 | 77 | 78 | 80 | 83 | 98 | 99) { return None; }
+            Some((resident, first, count, samplers, sampler, if matches!(format, 72 | 75 | 78 | 99) { 4 } else { 0 }, identity))
         })();
         let Some((resident, first, count, samplers, sampler, sample_flags, identity)) = candidate else {
             let before = self.ntc_bindings.len();
@@ -13729,7 +13729,7 @@ mod tests {
     #[test]
     fn ntc_uses_view_mip_range_and_refuses_unpublished_levels() {
         let identity = crate::mips::NtcIdentity {
-            content: crate::mips::Content { path: 1, index: 2 }, width: 512, height: 512,
+            content: crate::mips::Content { path: 1, index: 2 }, width: 512, height: 512, format: 1,
             full_mips: 10, shown_first: 2, host_base: 0, held_first: 2,
         };
         let mut desc = [0u32; 16];

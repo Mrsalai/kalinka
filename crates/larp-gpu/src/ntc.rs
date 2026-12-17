@@ -170,6 +170,7 @@ pub(crate) struct CacheIndex {
     content: crate::mips::Content,
     width: u32,
     height: u32,
+    format: u32,
     first: u32,
     ntc_crc: u32,
     mip_crc: Vec<u32>,
@@ -177,13 +178,13 @@ pub(crate) struct CacheIndex {
 }
 impl CacheIndex {
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
-        const HEAD: usize = 72;
         let read = |at: usize| -> Option<u32> {
             Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
         };
         if bytes.get(..8) != Some(b"VNTCID01") { return Err("unsupported NTC index"); }
         let version = read(8).ok_or("missing NTC index version")?;
-        if !matches!(version, 1 | 2) { return Err("unsupported NTC index"); }
+        if !matches!(version, 1 | 2 | 3) { return Err("unsupported NTC index"); }
+        let head = if version == 3 { 76 } else { 72 };
         let build = bytes.get(12..44).ok_or("truncated NTC index")?.try_into().map_err(|_| "invalid build identity")?;
         let content = crate::mips::Content { path: read(44).ok_or("missing asset path")?, index: read(48).ok_or("missing asset index")? };
         let width = read(52).ok_or("missing width")?;
@@ -191,23 +192,25 @@ impl CacheIndex {
         let first = read(60).ok_or("missing first mip")?;
         let count = read(64).ok_or("missing mip count")?;
         let ntc_crc = read(68).ok_or("missing NTC checksum")?;
+        let format = if version == 3 { read(72).ok_or("missing source format")? } else { 1 };
+        if !matches!(format, 1 | 2 | 3 | 4 | 5 | 7) { return Err("unsupported source format"); }
         if width == 0 || height == 0 || width > 16384 || height > 16384 || count == 0 || count > 16 ||
             first.checked_add(count).is_none_or(|end| end > u32::BITS - width.max(height).leading_zeros()) ||
-            bytes.len() != HEAD + count as usize * (if version == 2 { 36 } else { 4 }) {
+            bytes.len() != head + count as usize * (if version >= 2 { 36 } else { 4 }) {
             return Err("invalid NTC index geometry");
         }
-        let mip_crc = (0..count as usize).map(|i| read(HEAD + i * 4).unwrap()).collect();
-        let raw_hashes = if version == 2 {
-            let start = HEAD + count as usize * 4;
+        let mip_crc = (0..count as usize).map(|i| read(head + i * 4).unwrap()).collect();
+        let raw_hashes = if version >= 2 {
+            let start = head + count as usize * 4;
             Some((0..count as usize).map(|i| bytes[start + i * 32..start + (i + 1) * 32].try_into().unwrap()).collect())
         } else { None };
-        Ok(Self { build, content, width, height, first, ntc_crc, mip_crc, raw_hashes })
+        Ok(Self { build, content, width, height, format, first, ntc_crc, mip_crc, raw_hashes })
     }
 
     fn matches_identity(&self, build: &[u8; 32], identity: &crate::mips::NtcIdentity,
         requested: std::ops::Range<u32>) -> bool {
         &self.build == build && self.content == identity.content && self.width == identity.width &&
-            self.height == identity.height && requested.start < requested.end && requested.start >= self.first &&
+            self.height == identity.height && self.format == identity.format && requested.start < requested.end && requested.start >= self.first &&
             requested.end <= self.first + self.mip_crc.len() as u32 && requested.end <= identity.full_mips
     }
 
@@ -243,10 +246,10 @@ pub(crate) struct VerifiedChain {
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-struct AssetKey { content: crate::mips::Content, width: u32, height: u32 }
+struct AssetKey { content: crate::mips::Content, width: u32, height: u32, format: u32 }
 impl AssetKey {
     fn of(identity: &crate::mips::NtcIdentity) -> Self {
-        Self { content: identity.content, width: identity.width, height: identity.height }
+        Self { content: identity.content, width: identity.width, height: identity.height, format: identity.format }
     }
 }
 #[derive(Default)]
@@ -257,7 +260,7 @@ struct Catalog {
 }
 impl Catalog {
     fn add(&mut self, candidate: Candidate) {
-        let key = AssetKey { content: candidate.index.content, width: candidate.index.width, height: candidate.index.height };
+        let key = AssetKey { content: candidate.index.content, width: candidate.index.width, height: candidate.index.height, format: candidate.index.format };
         self.by_asset.entry(key).or_default().push(self.candidates.len());
         self.candidates.push(candidate);
     }
@@ -297,9 +300,9 @@ impl Catalog {
         }
     }
 
-    fn note(&mut self, content: crate::mips::Content, width: u32, height: u32, level: u32, bytes: &[u8]) -> bool {
+    fn note(&mut self, content: crate::mips::Content, width: u32, height: u32, format: u32, level: u32, bytes: &[u8]) -> bool {
         let mut matched = false;
-        let indices = self.by_asset.get(&AssetKey { content, width, height }).cloned().unwrap_or_default();
+        let indices = self.by_asset.get(&AssetKey { content, width, height, format }).cloned().unwrap_or_default();
         for i in indices {
             let index = &self.candidates[i].index;
             let Some(bit) = level.checked_sub(index.first).filter(|&n| n < index.mip_crc.len() as u32) else { continue };
@@ -357,7 +360,7 @@ impl Catalog {
             .take(16384) {
             let sidecar = entry.path();
             let Ok(meta) = entry.metadata() else { continue };
-            if meta.len() > 648 { continue; }
+            if meta.len() > 652 { continue; }
             let Ok(data) = std::fs::read(&sidecar) else { continue };
             let Ok(index) = CacheIndex::parse(&data) else { continue };
             if &index.build != build { continue; }
@@ -537,11 +540,11 @@ pub(crate) fn refresh_catalog_async() -> bool {
 }
 
 /// Called on the background detiling worker, never on the streaming thread.
-pub(crate) fn note_source(content: crate::mips::Content, width: u32, height: u32, level: u32, bytes: &[u8]) -> bool {
+pub(crate) fn note_source(content: crate::mips::Content, width: u32, height: u32, format: u32, level: u32, bytes: &[u8]) -> bool {
     if std::env::var("VODKA_NTC_RESIDENT").as_deref() != Ok("1") { return false; }
     let mut guard = catalog().lock().unwrap_or_else(|e| e.into_inner());
     let before = guard.revision;
-    let matched = guard.note(content, width, height, level, bytes);
+    let matched = guard.note(content, width, height, format, level, bytes);
     let changed = guard.revision != before;
     drop(guard);
     if changed { RESIDENT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release); }
@@ -550,11 +553,11 @@ pub(crate) fn note_source(content: crate::mips::Content, width: u32, height: u32
 
 /// The deferred writer uses this to upgrade legacy cache entries with tiled
 /// fingerprints, even when their decoded BC1 checksum already matches.
-pub(crate) fn has_raw_index(content: crate::mips::Content, width: u32, height: u32,
+pub(crate) fn has_raw_index(content: crate::mips::Content, width: u32, height: u32, format: u32,
     level: u32, fingerprint: &[u8; 32]) -> bool {
     if std::env::var("VODKA_NTC_RESIDENT").as_deref() != Ok("1") { return false; }
     let guard = catalog().lock().unwrap_or_else(|e| e.into_inner());
-    let found = guard.by_asset.get(&AssetKey { content, width, height }).into_iter().flatten()
+    let found = guard.by_asset.get(&AssetKey { content, width, height, format }).into_iter().flatten()
         .any(|&i| guard.candidates[i].index.matches_raw_mip(level, fingerprint));
     found
 }
@@ -852,7 +855,7 @@ fn create_transcode_pass(device: &ID3D12Device, dxil: &[u8]) -> Result<Transcode
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
         D3D12_ROOT_PARAMETER { ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
             Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS {
-                ShaderRegister: 1, RegisterSpace: 0, Num32BitValues: 4 } },
+                ShaderRegister: 1, RegisterSpace: 0, Num32BitValues: 5 } },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL },
     ];
     let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: params.len() as u32,
@@ -979,7 +982,7 @@ pub(crate) struct Transcode {
     samplers: ID3D12DescriptorHeap,
     resident: Arc<Resident>,
     budget: TranscodeBudget,
-    params: [u32; 4],
+    params: [u32; 5],
 }
 
 impl Transcode {
@@ -993,9 +996,15 @@ impl Transcode {
     fn prepare_with_device(device: &ID3D12Device, resident: Arc<Resident>, first_game_mip: u32, game_mip: u32,
         width: u32, height: u32, footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> Option<Arc<Self>> {
         let relative = game_mip.checked_sub(first_game_mip)?;
+        let format = match footprint.Footprint.Format.0 {
+            70..=72 => 1, 73..=75 => 2, 76..=78 => 3,
+            79 | 80 => 4, 82 | 83 => 5, 97..=99 => 7,
+            _ => return None,
+        };
+        let block_bytes = if format == 1 || format == 4 { 8 } else { 16 };
         if relative >= resident.prepared.info.color_mips || width == 0 || height == 0 ||
             footprint.Footprint.Depth != 1 || footprint.Footprint.Width != width || footprint.Footprint.Height != height ||
-            footprint.Footprint.RowPitch < width.div_ceil(4).checked_mul(8)? { return None; }
+            footprint.Footprint.RowPitch < width.div_ceil(4).checked_mul(block_bytes)? { return None; }
         let bytes = u64::from(footprint.Footprint.RowPitch).checked_mul(u64::from(height.div_ceil(4)))?;
         if bytes == 0 || bytes > 128 * 1024 * 1024 || bytes % 4 != 0 { return None; }
         let budget = TranscodeBudget::reserve(bytes)?;
@@ -1023,7 +1032,7 @@ impl Transcode {
             let mut footprint = footprint;
             footprint.Offset = 0;
             Some(Arc::new(Self { output, footprint, views, samplers, resident, budget,
-                params: [relative, width, height, footprint.Footprint.RowPitch] }))
+                params: [relative, width, height, footprint.Footprint.RowPitch, format] }))
         }
     }
 
@@ -1041,7 +1050,7 @@ impl Transcode {
             list.SetPipelineState(&pass.pipeline);
             list.SetComputeRootDescriptorTable(0, self.views.GetGPUDescriptorHandleForHeapStart());
             list.SetComputeRootDescriptorTable(1, self.samplers.GetGPUDescriptorHandleForHeapStart());
-            list.SetComputeRoot32BitConstants(2, 4, self.params.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(2, 5, self.params.as_ptr().cast(), 0);
             list.Dispatch(self.params[1].div_ceil(4).div_ceil(8), self.params[2].div_ceil(4).div_ceil(8), 1);
             list.ResourceBarrier(&[crate::host::transition(&self.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -1220,7 +1229,7 @@ fn resident_worker() -> Option<&'static ResidentWorker> {
                     let native_bytes: u64 = (job.identity.held_first..job.identity.full_mips).map(|level| {
                         let width = job.identity.width.checked_shr(level).unwrap_or(0).max(1);
                         let height = job.identity.height.checked_shr(level).unwrap_or(0).max(1);
-                        u64::from(width.div_ceil(4)) * u64::from(height.div_ceil(4)) * 8
+                        u64::from(width.div_ceil(4)) * u64::from(height.div_ceil(4)) * if matches!(job.identity.format, 1 | 4) { 8 } else { 16 }
                     }).sum();
                     let staged = upload.copied_texel_bytes.saturating_add(upload.copied_parameter_bytes);
                     let transfer_saving = native_bytes.saturating_sub(staged);
@@ -1269,7 +1278,7 @@ fn resident_worker() -> Option<&'static ResidentWorker> {
                         let native_bc1_bytes: u64 = (job.identity.held_first..job.identity.full_mips).map(|level| {
                             let width = job.identity.width.checked_shr(level).unwrap_or(0).max(1);
                             let height = job.identity.height.checked_shr(level).unwrap_or(0).max(1);
-                            u64::from(width.div_ceil(4)) * u64::from(height.div_ceil(4)) * 8
+                            u64::from(width.div_ceil(4)) * u64::from(height.div_ceil(4)) * if matches!(job.identity.format, 1 | 4) { 8 } else { 16 }
                         }).sum();
                         let potential_replacement_savings = job.native_allocation.map(|native|
                             i128::from(native) - i128::from(resident.upload.allocation_bytes));
@@ -1577,7 +1586,7 @@ mod tests {
         for mip in mips { index.extend_from_slice(&zlib_rs::crc32::crc32(0, mip).to_le_bytes()); }
         let cache = CacheIndex::parse(&index).unwrap();
         let identity = crate::mips::NtcIdentity { content: crate::mips::Content { path: 7, index: 9 }, width: 1024,
-            height: 512, full_mips: 11, shown_first: 1, host_base: 1, held_first: 1 };
+            height: 512, format: 1, full_mips: 11, shown_first: 1, host_base: 1, held_first: 1 };
         assert!(cache.matches(&build, &identity, 1..3, ntc));
         assert!(!cache.matches(&[0; 32], &identity, 1..3, ntc));
         assert!(!cache.matches(&build, &identity, 0..2, ntc));
@@ -1591,6 +1600,17 @@ mod tests {
         let mut changed = identity;
         changed.content.index += 1;
         assert!(!cache.matches(&build, &changed, 1..3, ntc));
+        changed = identity;
+        changed.format = 7;
+        assert!(!cache.matches(&build, &changed, 1..3, ntc));
+        let mut v3 = index[..72].to_vec();
+        v3[8..12].copy_from_slice(&3u32.to_le_bytes());
+        v3.extend_from_slice(&7u32.to_le_bytes());
+        v3.extend_from_slice(&index[72..]);
+        v3.extend_from_slice(&[0u8; 64]);
+        let bc7 = CacheIndex::parse(&v3).unwrap();
+        assert!(bc7.matches(&build, &changed, 1..3, ntc));
+        assert!(!bc7.matches(&build, &identity, 1..3, ntc));
 
         let dir = std::env::temp_dir().join(format!("vodka-ntc-catalog-test-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -1601,16 +1621,16 @@ mod tests {
         let mut catalog = Catalog::load(&build, &dir);
         assert_eq!(catalog.candidates.len(), 1);
         assert!(catalog.ready(&build, &identity, 1..3).is_none());
-        assert!(catalog.note(identity.content, identity.width, identity.height, 1, mips[0]));
-        assert!(catalog.note(identity.content, identity.width, identity.height, 2, mips[1]));
+        assert!(catalog.note(identity.content, identity.width, identity.height, identity.format, 1, mips[0]));
+        assert!(catalog.note(identity.content, identity.width, identity.height, identity.format, 2, mips[1]));
         assert!(catalog.ready(&build, &identity, 1..3).is_some());
-        assert!(!catalog.note(identity.content, identity.width, identity.height, 2, b"changed"));
+        assert!(!catalog.note(identity.content, identity.width, identity.height, identity.format, 2, b"changed"));
         assert!(catalog.ready(&build, &identity, 1..3).is_none());
         assert!(Catalog::load(&[0; 32], &dir).candidates.is_empty());
         std::fs::write(&texture, b"corrupt").unwrap();
         let mut corrupt = Catalog::load(&build, &dir);
         assert_eq!(corrupt.candidates.len(), 1);
-        assert!(!corrupt.note(identity.content, identity.width, identity.height, 1, mips[0]));
+        assert!(!corrupt.note(identity.content, identity.width, identity.height, identity.format, 1, mips[0]));
         assert!(corrupt.ready(&build, &identity, 1..3).is_none());
         std::fs::remove_file(texture).unwrap();
         std::fs::remove_file(sidecar).unwrap();
@@ -1647,7 +1667,7 @@ mod tests {
         let index = CacheIndex::parse(&std::fs::read(sidecar).unwrap()).unwrap();
         let ntc = std::fs::read(path).unwrap();
         let identity = crate::mips::NtcIdentity { content: crate::mips::Content { path: 0x0424cb40, index: 1394 },
-            width: 512, height: 512, full_mips: 10, shown_first: 0, host_base: 0, held_first: 0 };
+            width: 512, height: 512, format: 1, full_mips: 10, shown_first: 0, host_base: 0, held_first: 0 };
         let hash = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
         let build = blake3::Hash::from_hex(hash).unwrap();
         assert!(index.matches(build.as_bytes(), &identity, 0..4, &ntc));
@@ -1660,10 +1680,10 @@ mod tests {
         for level in 0..4 {
             let source = std::env::temp_dir().join(format!("codex-ntc-chain-test/mip-{level:02}.bc1"));
             let bytes = std::fs::read(source).unwrap();
-            catalog.note(identity.content, identity.width, identity.height, level, &bytes);
+            catalog.note(identity.content, identity.width, identity.height, identity.format, level, &bytes);
         }
         assert!(catalog.ready(build.as_bytes(), &identity, 0..4).is_some());
-        catalog.note(identity.content, identity.width, identity.height, 2, b"different mip");
+        catalog.note(identity.content, identity.width, identity.height, identity.format, 2, b"different mip");
         assert!(catalog.ready(build.as_bytes(), &identity, 0..4).is_none());
         assert!(catalog.ready(build.as_bytes(), &identity, 0..2).is_some());
     }
@@ -1766,7 +1786,7 @@ mod tests {
         assert!(!prepared.matches_game_mips(1024, 1024, 1, 1..6));
         assert!(!prepared.matches_game_mips(1024, 512, 1, 1..5));
         let identity = crate::mips::NtcIdentity { content: crate::mips::Content { path: 1, index: 2 },
-            width: 512, height: 512, full_mips: 10, shown_first: 0, host_base: 0, held_first: 0 };
+            width: 512, height: 512, format: 1, full_mips: 10, shown_first: 0, host_base: 0, held_first: 0 };
         let mut chain = VerifiedChain { digest: blake3::hash(&data), bytes: data.clone().into(), first_game_mip: 0, fingerprinted: false };
         assert!(prepared.matches_chain(&chain, &identity, 0..4));
         chain.digest = blake3::hash(b"different chain");

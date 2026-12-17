@@ -2,11 +2,11 @@
 
 ## Deferred NTC cache preparation
 
-The game's capture, cache indexing, resident sampling, and restoration paths
-currently accept BC1 only. The standalone chain helper can also decode unsigned
-BC2, BC3, BC4, BC5, and BC7 input for offline experiments, but refuses to
-publish those formats as game cache entries until the runtime identifies and
-restores them correctly. Signed BC4/BC5 and HDR BC6H are not supported.
+The experimental capture and resident paths accept BC1, BC2, BC3, unsigned
+BC4/BC5 and BC7 2D textures. Source formats are included in cache identities;
+old BC1 entries remain compatible. Restoration reconstructs matching BC blocks
+on the GPU; BC7 reconstruction uses mode 6 and requires visual quality checks.
+Signed BC4/BC5 and HDR BC6H are not supported.
 
 The opt-in hook preserves the original mip and snapshots eligible BC1 reads
 to a bounded queue. A background worker detiles those reads and writes pending

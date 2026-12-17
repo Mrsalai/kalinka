@@ -309,8 +309,8 @@ def main():
         p.error('invalid dimensions, step count or bitrate')
     if (args.asset is None) != (args.game_build is None):
         p.error('--asset and --game-build must be supplied together')
-    if args.format != 'bc1' and args.asset is not None:
-        p.error('game cache indices currently support BC1 only')
+    if args.format != 'bc1' and args.asset is not None and args.raw_hashes is None:
+        p.error('non-BC1 game cache indices require raw mip fingerprints')
     identity = None
     if args.asset is not None:
         try:
@@ -370,9 +370,11 @@ def main():
         fingerprints = args.raw_hashes.read_bytes() if args.raw_hashes else b''
         if fingerprints and len(fingerprints) != len(chain) * 32:
             raise ValueError('invalid raw fingerprint count')
-        version = 2 if fingerprints else 1
+        version = 3 if args.format != 'bc1' else (2 if fingerprints else 1)
         header = struct.pack('<8sI32s7I', b'VNTCID01', version, build, path, index,
                              args.width, args.height, base, len(chain), zlib.crc32(blob))
+        if version == 3:
+            header += struct.pack('<I', FORMATS[args.format][0])
         checksums = b''.join(struct.pack('<I', zlib.crc32(data)) for _, _, _, data in chain)
         args.output.with_suffix(args.output.suffix + '.vni').write_bytes(header + checksums + fingerprints)
     print(json.dumps(manifest, indent=2))

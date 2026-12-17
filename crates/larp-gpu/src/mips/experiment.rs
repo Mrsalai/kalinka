@@ -9,7 +9,15 @@ use windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT;
 use super::{Content, Hosted, Shape};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-pub(super) struct Key { path: u32, index: u32, width: u32, height: u32 }
+pub(super) struct Key { path: u32, index: u32, width: u32, height: u32, format: u32 }
+
+pub(super) fn bc_format(format: i32) -> Option<u32> {
+    match format {
+        70..=72 => Some(1), 73..=75 => Some(2), 76..=78 => Some(3),
+        79 | 80 => Some(4), 82 | 83 => Some(5), 97..=99 => Some(7),
+        _ => None,
+    }
+}
 
 fn parse(s: &str) -> Option<Key> {
     let mut p = s.split(':');
@@ -19,6 +27,7 @@ fn parse(s: &str) -> Option<Key> {
         index: p.next()?.parse().ok()?,
         width: p.next()?.parse().ok()?,
         height: p.next()?.parse().ok()?,
+        format: 1,
     };
     (p.next().is_none() && result.width != 0 && result.height != 0).then_some(result)
 }
@@ -67,11 +76,12 @@ pub(super) fn selected(content: Option<Content>, shape: &Shape, hosted: &Hosted,
     // Only a single-slice BC1 2D texture with no title CPU readers. Do not
     // change an image while the kept-texture comparison is enabled.
     let format = hosted.desc().Format.0;
-    if cpu || hashes || !matches!(format, 70..=72)
+    let Some(bc) = bc_format(format) else { return Mode::default() };
+    if cpu || hashes
         || d.dimension != larp_formats::texture::Dimension::Tex2d
         || d.samples != 1 || layout.slices != 1 || layout.thick
     { return Mode::default(); }
-    let key = Key { path: content.path, index: content.index, width: d.width, height: d.height };
+    let key = Key { path: content.path, index: content.index, width: d.width, height: d.height, format: bc };
     if listing() {
         static SEEN: OnceLock<Mutex<HashSet<Key>>> = OnceLock::new();
         if let Ok(mut seen) = SEEN.get_or_init(|| Mutex::new(HashSet::new())).lock() {
@@ -86,7 +96,8 @@ pub(super) fn selected(content: Option<Content>, shape: &Shape, hosted: &Hosted,
         SCANNED.get_or_init(|| Mutex::new(HashSet::new())).lock().ok()
             .and_then(|set| (set.len() < 512 && !set.contains(&key)).then_some(key))
     } else { None };
-    Mode { replace: wanted == Some(key), capture: capture == Some(key), scan, ntc: (ntc_all || ntc == Some(key)).then_some(key) }
+    Mode { replace: bc == 1 && wanted == Some(key), capture: bc == 1 && capture == Some(key),
+        scan: if bc == 1 { scan } else { None }, ntc: (ntc_all || ntc == Some(key)).then_some(key) }
 }
 
 /// Fingerprint both tiled bytes and the layout interpreting them.
@@ -120,7 +131,7 @@ pub(super) fn raw_fingerprint(layout: &larp_formats::texture::Layout, level: u32
 pub(super) fn identity(key: Key, shape: &Shape) -> crate::mips::NtcIdentity {
     let (host_base, held_first) = shape.levels();
     crate::mips::NtcIdentity { content: Content { path: key.path, index: key.index },
-        width: key.width, height: key.height, full_mips: shape.layout().desc.mips,
+        width: key.width, height: key.height, format: key.format, full_mips: shape.layout().desc.mips,
         shown_first: held_first, host_base, held_first }
 }
 
@@ -322,7 +333,7 @@ fn deferred_sender() -> &'static std::sync::mpsc::SyncSender<Deferred> {
                                         let Some(level) = name.split("_mip").nth(1).and_then(|s| s.get(..2)).and_then(|s| s.parse().ok()) else { continue };
                                         if let Ok(data) = std::fs::read(path) {
                                             if let Some(bytes) = data.get(8..) {
-                                                crate::ntc::note_source(Content { path: key.path, index: key.index }, key.width, key.height, level, bytes);
+                                                crate::ntc::note_source(Content { path: key.path, index: key.index }, key.width, key.height, key.format, level, bytes);
                                             }
                                         }
                                     }
@@ -337,11 +348,13 @@ fn deferred_sender() -> &'static std::sync::mpsc::SyncSender<Deferred> {
             for job in rx {
                 DEFERRED_QUEUED.fetch_sub(1, Ordering::Relaxed);
                 let key = job.key;
-                let name = format!("{:08x}:{}:{}:{}", key.path, key.index, key.width, key.height);
+                let name = if key.format == 1 { format!("{:08x}:{}:{}:{}", key.path, key.index, key.width, key.height) }
+                    else { format!("{:08x}:{}:{}:{}:{}", key.path, key.index, key.width, key.height, key.format) };
                 let previously_queued = queued.contains(&name);
                 let missing = persist_deferred(&dir, job);
                 if missing && previously_queued && resident {
-                    let prefix = format!("{:08x}_{}_{}x{}_mip", key.path, key.index, key.width, key.height);
+                    let prefix = if key.format == 1 { format!("{:08x}_{}_{}x{}_mip", key.path, key.index, key.width, key.height) }
+                        else { format!("{:08x}_{}_{}x{}_f{}_mip", key.path, key.index, key.width, key.height, key.format) };
                     let paths: Vec<_> = std::fs::read_dir(&dir).ok().into_iter().flatten().filter_map(Result::ok)
                         .map(|entry| entry.path()).filter(|path| path.file_name().and_then(|n| n.to_str())
                             .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".job"))).collect();
@@ -387,7 +400,8 @@ fn persist_deferred(dir: &std::path::Path, job: Deferred) -> bool {
         let height = job.key.height.checked_shr(level).unwrap_or(0).max(1);
         let Ok(row_bytes) = usize::try_from(row_bytes) else { continue };
         if f.Footprint.Depth != 1 || row_bytes > f.Footprint.RowPitch as usize
-            || row_bytes != ((width as usize + 3) / 4) * 8 || rows as usize != (height as usize + 3) / 4 { continue; }
+            || row_bytes != ((width as usize + 3) / 4) * if matches!(job.key.format, 1 | 4) { 8 } else { 16 }
+            || rows as usize != (height as usize + 3) / 4 { continue; }
         let mut bytes = Vec::with_capacity(row_bytes * rows as usize);
         for row in 0..rows as usize {
             let start = f.Offset as usize + row * f.Footprint.RowPitch as usize;
@@ -396,12 +410,13 @@ fn persist_deferred(dir: &std::path::Path, job: Deferred) -> bool {
         }
         #[cfg(feature = "ntc")]
         { missing |= !crate::ntc::note_source(Content { path: job.key.path, index: job.key.index },
-            job.key.width, job.key.height, level, &bytes); }
+            job.key.width, job.key.height, job.key.format, level, &bytes); }
         #[cfg(not(feature = "ntc"))]
         { missing = true; }
         let hash = blake3::hash(&bytes).to_hex();
-        let file = format!("{:08x}_{}_{}x{}_mip{:02}_{}.job", job.key.path, job.key.index,
-            job.key.width, job.key.height, level, hash);
+        let suffix = if job.key.format == 1 { String::new() } else { format!("_f{}", job.key.format) };
+        let file = format!("{:08x}_{}_{}x{}{}_mip{:02}_{}.job", job.key.path, job.key.index,
+            job.key.width, job.key.height, suffix, level, hash);
         let target = dir.join(file);
         // Fingerprint the exact tiled bytes that the native upload would use.
         // This lets a future load verify identity without detiling on its path.
@@ -415,7 +430,7 @@ fn persist_deferred(dir: &std::path::Path, job: Deferred) -> bool {
                         let fingerprint = raw_fingerprint(&job.layout, relative, raw);
                         #[cfg(feature = "ntc")]
                         if !crate::ntc::has_raw_index(Content { path: job.key.path, index: job.key.index },
-                            job.key.width, job.key.height, level, &fingerprint) { missing = true; }
+                            job.key.width, job.key.height, job.key.format, level, &fingerprint) { missing = true; }
                         if std::fs::read(&raw_path).ok().is_none_or(|existing| existing.as_slice() != fingerprint.as_slice()) {
                             let result = std::fs::write(&raw_tmp, fingerprint).and_then(|_| {
                                 if raw_path.exists() { std::fs::remove_file(&raw_path)?; }
@@ -489,7 +504,7 @@ fn prepare_if_changed(root: &std::path::Path, build: &str, key: Key,
     };
     let dir = root.join("pending").join(build).join("done");
     std::fs::create_dir_all(&dir)?;
-    let marker = dir.join(format!("{:08x}_{}_{}x{}.done", key.path, key.index, key.width, key.height));
+    let marker = dir.join(format!("{:08x}_{}_{}x{}_f{}.done", key.path, key.index, key.width, key.height, key.format));
     if let Some(artifacts) = chain_artifacts(&output, key)? {
         let current = signature(artifacts);
         if std::fs::read(&marker).ok().is_some_and(|data| data.as_slice() == current.as_slice()) { return Ok(false); }
@@ -506,7 +521,8 @@ fn prepare_if_changed(root: &std::path::Path, build: &str, key: Key,
 }
 
 fn chain_artifacts(dir: &std::path::Path, key: Key) -> std::io::Result<Option<[u8; 32]>> {
-    let prefix = format!("{:08x}_{}_{}x{}_", key.path, key.index, key.width, key.height);
+    let suffix = if key.format == 1 { String::new() } else { format!("_f{}", key.format) };
+    let prefix = format!("{:08x}_{}_{}x{}{}_", key.path, key.index, key.width, key.height, suffix);
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -683,7 +699,7 @@ mod tests {
     fn artifact_signature_changes_when_cached_chain_is_removed() {
         let dir = std::env::temp_dir().join(format!("vodka-ntc-artifacts-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let key = Key { path: 1, index: 2, width: 64, height: 64 };
+        let key = Key { path: 1, index: 2, width: 64, height: 64, format: 1 };
         let payload = dir.join("00000001_2_64x64_test.ntc");
         let index = dir.join("00000001_2_64x64_test.ntc.vni");
         std::fs::write(&payload, b"payload").unwrap();
@@ -698,7 +714,7 @@ mod tests {
 
     #[test]
     fn selection_requires_complete_identity() {
-        assert_eq!(parse("0x1234abcd:42:1024:512"), Some(Key { path: 0x1234abcd, index: 42, width: 1024, height: 512 }));
+        assert_eq!(parse("0x1234abcd:42:1024:512"), Some(Key { path: 0x1234abcd, index: 42, width: 1024, height: 512, format: 1 }));
         for bad in ["123:1:1", "bad:1:0:5", "z:1:4:4", "1:2:3:4:5"] { assert_eq!(parse(bad), None); }
     }
 
@@ -734,7 +750,7 @@ mod tests {
             mips: 1, element_bytes: 8, block: 4, samples: 1, swizzle: Swizzle::LINEAR }).unwrap();
         let f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
             Width: 64, Height: 64, RowPitch: 256, Depth: 1, ..Default::default() } };
-        let job = Deferred { key: Key { path: 1, index: 2, width: 64, height: 64 }, shift: 0, offset: 0,
+        let job = Deferred { key: Key { path: 1, index: 2, width: 64, height: 64, format: 1 }, shift: 0, offset: 0,
             bytes: vec![0x55; layout.size as usize], layout, pieces: vec![(0, 0)],
             parts: vec![(0, 0, 0, f, 16, 128, 4096)], total: 4096 };
         let dir = std::env::temp_dir().join(format!("vodka-ntc-deferred-test-{}", std::process::id()));
@@ -759,7 +775,7 @@ mod tests {
         let (start, end) = super::super::place(&layout, 1, 0);
         let f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
             Width: 64, Height: 64, RowPitch: 256, Depth: 1, ..Default::default() } };
-        let job = Deferred { key: Key { path: 1, index: 2, width: 128, height: 128 }, shift: 0, offset: start,
+        let job = Deferred { key: Key { path: 1, index: 2, width: 128, height: 128, format: 1 }, shift: 0, offset: start,
             bytes: vec![0x6a; (end - start) as usize], layout, pieces: vec![(1, 0)],
             parts: vec![(1, 0, 1, f, 16, 128, 4096)], total: 4096 };
         let dir = std::env::temp_dir().join(format!("vodka-ntc-partial-test-{}", std::process::id()));
