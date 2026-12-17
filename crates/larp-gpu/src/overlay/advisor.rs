@@ -175,6 +175,114 @@ impl Usage {
     }
 }
 
+/// The active host upscaler named in user-facing hints (`DLSS`, `FSR`, `XeSS`),
+/// or [`Upscaler::Own`] when the title's built-in TAAU runs (no host upscaler
+/// mode applies).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Upscaler {
+    #[default]
+    Dlss,
+    Fsr,
+    Xess,
+    Own,
+}
+
+impl Upscaler {
+    fn from_dlss(upscaler: u32) -> Self {
+        match upscaler {
+            crate::dlss::DLSS => Self::Dlss,
+            crate::dlss::FSR => Self::Fsr,
+            crate::dlss::XESS => Self::Xess,
+            _ => Self::Own,
+        }
+    }
+
+    const fn vram_summary(self) -> &'static str {
+        match self {
+            Self::Dlss => "lower Texture detail or DLSS",
+            Self::Fsr => "lower Texture detail or FSR",
+            Self::Xess => "lower Texture detail or XeSS",
+            Self::Own => "lower Texture detail or resolution",
+        }
+    }
+
+    const fn vram_tip(self) -> &'static str {
+        match self {
+            Self::Dlss => "lower Texture detail or DLSS",
+            Self::Fsr => "lower Texture detail or FSR",
+            Self::Xess => "lower Texture detail or XeSS",
+            Self::Own => "lower Texture detail or res",
+        }
+    }
+
+    const fn gpu_fix_summary(self, fix: GpuFix) -> &'static str {
+        match (fix, self) {
+            (GpuFix::NeuralRendering, Self::Dlss) => "turn off Neural Rendering or lower DLSS mode",
+            (GpuFix::NeuralRendering, Self::Fsr) => "turn off Neural Rendering or lower FSR mode",
+            (GpuFix::NeuralRendering, Self::Xess) => "turn off Neural Rendering or lower XeSS mode",
+            (GpuFix::NeuralRendering, Self::Own) => "turn off Neural Rendering or lower resolution",
+            (GpuFix::FrameGeneration, Self::Dlss) => "enable Frame Gen or lower DLSS mode",
+            (GpuFix::FrameGeneration, Self::Fsr) => "enable Frame Gen or lower FSR mode",
+            (GpuFix::FrameGeneration, Self::Xess) => "enable Frame Gen or lower XeSS mode",
+            (GpuFix::FrameGeneration, Self::Own) => "enable Frame Gen or lower resolution",
+            (GpuFix::Resolution, Self::Dlss) => "lower DLSS mode or resolution",
+            (GpuFix::Resolution, Self::Fsr) => "lower FSR mode or resolution",
+            (GpuFix::Resolution, Self::Xess) => "lower XeSS mode or resolution",
+            (GpuFix::Resolution, Self::Own) => "lower resolution",
+        }
+    }
+
+    const fn gpu_resolution_tip(self) -> &'static str {
+        match self {
+            Self::Dlss => "lower DLSS or resolution",
+            Self::Fsr => "lower FSR or resolution",
+            Self::Xess => "lower XeSS or resolution",
+            Self::Own => "lower resolution",
+        }
+    }
+
+    const fn vram_alert_fix(self, fix: VramFix) -> &'static str {
+        match (fix, self) {
+            (VramFix::NeuralRendering, Self::Dlss) => {
+                "Fix: Press F10 -> turn off Neural Rendering, lower Texture detail, or lower DLSS"
+            }
+            (VramFix::NeuralRendering, Self::Fsr) => {
+                "Fix: Press F10 -> turn off Neural Rendering, lower Texture detail, or lower FSR"
+            }
+            (VramFix::NeuralRendering, Self::Xess) => {
+                "Fix: Press F10 -> turn off Neural Rendering, lower Texture detail, or lower XeSS"
+            }
+            (VramFix::NeuralRendering, Self::Own) => {
+                "Fix: Press F10 -> turn off Neural Rendering, lower Texture detail, or lower res"
+            }
+            (VramFix::RayReconstruction, Self::Dlss) => {
+                "Fix: Press F10 -> lower Texture detail, turn off Ray Reconstruction, or DLSS"
+            }
+            (VramFix::RayReconstruction, Self::Fsr) => {
+                "Fix: Press F10 -> lower Texture detail, turn off Ray Reconstruction, or FSR"
+            }
+            (VramFix::RayReconstruction, Self::Xess) => {
+                "Fix: Press F10 -> lower Texture detail, turn off Ray Reconstruction, or XeSS"
+            }
+            (VramFix::RayReconstruction, Self::Own) => {
+                "Fix: Press F10 -> lower Texture detail, turn off Ray Reconstruction, or lower res"
+            }
+            (VramFix::TextureDetail, Self::Dlss) => {
+                "Fix: Press F10 -> lower Texture detail, lower DLSS mode, or lower resolution"
+            }
+            (VramFix::TextureDetail, Self::Fsr) => {
+                "Fix: Press F10 -> lower Texture detail, lower FSR mode, or lower resolution"
+            }
+            (VramFix::TextureDetail, Self::Xess) => {
+                "Fix: Press F10 -> lower Texture detail, lower XeSS mode, or lower resolution"
+            }
+            (VramFix::TextureDetail, Self::Own) => {
+                "Fix: Press F10 -> lower Texture detail or lower resolution"
+            }
+        }
+    }
+}
+
 /// What one sample saw.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct AdvisorSample {
@@ -200,6 +308,7 @@ pub struct AdvisorSample {
     pub neural_rendering: bool,
     pub ray_reconstruction: bool,
     pub frame_generation: bool,
+    pub upscaler: Upscaler,
 }
 
 /// Whether the frame rate suffers: under 90% of the cap, or without one
@@ -278,12 +387,12 @@ pub enum Diagnosis {
     /// No GPU figures yet.
     Measuring,
     /// `usage`: `None` when DXGI did not say (streaming pressure did).
-    VramFull { usage: Option<Usage>, fix: VramFix },
+    VramFull { usage: Option<Usage>, fix: VramFix, upscaler: Upscaler },
     /// `left`: commit headroom, or with `shared` the shared GPU memory left.
     LowMemory { left: u64, shared: bool },
     CompilingShaders { left: u64 },
     FrameCap { cap: u32 },
-    GpuBound { busy: f32, fix: GpuFix },
+    GpuBound { busy: f32, fix: GpuFix, upscaler: Upscaler },
     CpuBound { busy: f32, frame_generation: bool },
 }
 
@@ -291,7 +400,7 @@ pub enum Diagnosis {
 /// the frame cap, and last which of the GPU and the CPU the frames wait on.
 pub fn diagnose(s: &AdvisorSample) -> Diagnosis {
     if vram_full(s) {
-        return Diagnosis::VramFull { usage: s.vram, fix: vram_fix(s) };
+        return Diagnosis::VramFull { usage: s.vram, fix: vram_fix(s), upscaler: s.upscaler };
     }
     if let Some(left) = low_commit(s) {
         return Diagnosis::LowMemory { left, shared: false };
@@ -318,7 +427,7 @@ pub fn diagnose(s: &AdvisorSample) -> Diagnosis {
         } else {
             GpuFix::Resolution
         };
-        Diagnosis::GpuBound { busy, fix }
+        Diagnosis::GpuBound { busy, fix, upscaler: s.upscaler }
     } else {
         Diagnosis::CpuBound { busy, frame_generation: s.frame_generation }
     }
@@ -490,11 +599,11 @@ impl Diagnosis {
     pub fn summary(&self) -> String {
         match *self {
             Diagnosis::Measuring => "measuring...".into(),
-            Diagnosis::VramFull { usage, fix } => {
+            Diagnosis::VramFull { usage, fix, upscaler } => {
                 let fix = match fix {
                     VramFix::NeuralRendering => "turn off NR or Texture detail",
                     VramFix::RayReconstruction => "lower Texture detail or RR",
-                    VramFix::TextureDetail => "lower Texture detail or DLSS",
+                    VramFix::TextureDetail => upscaler.vram_summary(),
                 };
                 match usage {
                     Some(u) => format!("VRAM FULL ({:.1}/{:.1} GB) - {fix}", gb(u.used), gb(u.budget)),
@@ -512,13 +621,8 @@ impl Diagnosis {
                 format!("Capped at {cap} FPS (F10 -> Frame-rate cap)")
             }
             Diagnosis::FrameCap { cap } => format!("FPS cap ({cap} FPS) - raise cap in F10"),
-            Diagnosis::GpuBound { busy, fix } => {
-                let fix = match fix {
-                    GpuFix::NeuralRendering => "turn off Neural Rendering or lower DLSS mode",
-                    GpuFix::FrameGeneration => "enable Frame Gen or lower DLSS mode",
-                    GpuFix::Resolution => "lower DLSS mode or resolution",
-                };
-                format!("GPU ({busy:.0}% busy) - {fix}")
+            Diagnosis::GpuBound { busy, fix, upscaler } => {
+                format!("GPU ({busy:.0}% busy) - {}", upscaler.gpu_fix_summary(fix))
             }
             Diagnosis::CpuBound { busy, frame_generation } => {
                 let fix = if frame_generation {
@@ -552,10 +656,10 @@ impl Diagnosis {
     pub fn tip(&self) -> Option<&'static str> {
         Some(match *self {
             Diagnosis::Measuring => return None,
-            Diagnosis::VramFull { fix, .. } => match fix {
+            Diagnosis::VramFull { fix, upscaler, .. } => match fix {
                 VramFix::NeuralRendering => "off NR or lower Texture detail",
                 VramFix::RayReconstruction => "lower Texture detail or off RR",
-                VramFix::TextureDetail => "lower Texture detail or DLSS",
+                VramFix::TextureDetail => upscaler.vram_tip(),
             },
             Diagnosis::LowMemory { .. } => "close background apps",
             Diagnosis::CompilingShaders { .. } => "clears by itself",
@@ -563,7 +667,7 @@ impl Diagnosis {
             Diagnosis::FrameCap { .. } => "raise the cap in F10",
             Diagnosis::GpuBound { fix: GpuFix::NeuralRendering, .. } => "turn off Neural Rendering",
             Diagnosis::GpuBound { fix: GpuFix::FrameGeneration, .. } => "enable Frame Gen",
-            Diagnosis::GpuBound { fix: GpuFix::Resolution, .. } => "lower DLSS or resolution",
+            Diagnosis::GpuBound { fix: GpuFix::Resolution, upscaler, .. } => upscaler.gpu_resolution_tip(),
             Diagnosis::CpuBound { frame_generation: false, .. } => "Frame Gen; graphics won't help",
             Diagnosis::CpuBound { frame_generation: true, .. } => "close background apps",
         })
@@ -606,7 +710,7 @@ impl AlertKind {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Cause {
     /// The card's memory; `usage` `None` when DXGI did not say.
-    Vram { usage: Option<Usage>, fix: VramFix },
+    Vram { usage: Option<Usage>, fix: VramFix, upscaler: Upscaler },
     /// RAM and pagefile: what could still be committed.
     LowCommit { left: u64 },
     /// The shared GPU memory.
@@ -618,7 +722,7 @@ pub enum Cause {
 /// Which alerts' problems `s` has, by [`AlertKind`], and their figures.
 /// Pipeline preparation under the startup hold has its own progress bar.
 pub fn conditions(s: &AdvisorSample) -> [Option<Cause>; KINDS.len()] {
-    let vram = vram_full(s).then_some(Cause::Vram { usage: s.vram, fix: vram_fix(s) });
+    let vram = vram_full(s).then_some(Cause::Vram { usage: s.vram, fix: vram_fix(s), upscaler: s.upscaler });
     // Each cause sustains and recovers independently. A single shared-memory
     // spike must not replace a recovering commit warning or inherit its timer.
     let memory = low_commit(s).map(|left| Cause::LowCommit { left });
@@ -653,8 +757,8 @@ impl Track {
             // Streaming pressure can persist through a failed DXGI query.
             // Keep the last measured figures but use the current settings.
             self.cause = Some(match (self.cause, cause) {
-                (Some(Cause::Vram { usage: Some(u), .. }), Cause::Vram { usage: None, fix }) => {
-                    Cause::Vram { usage: Some(u), fix }
+                (Some(Cause::Vram { usage: Some(u), .. }), Cause::Vram { usage: None, fix, upscaler }) => {
+                    Cause::Vram { usage: Some(u), fix, upscaler }
                 }
                 _ => cause,
             });
@@ -708,8 +812,9 @@ impl Alerts {
         // Turning off a feature may itself relieve pressure. While the
         // warning recovers, keep its figures but drop advice to turn it off.
         let vram = &mut self.tracks[AlertKind::Vram as usize];
-        if vram.off_since.is_some() && let Some(Cause::Vram { fix, .. }) = &mut vram.cause {
+        if vram.off_since.is_some() && let Some(Cause::Vram { fix, upscaler, .. }) = &mut vram.cause {
             *fix = vram_fix(sample);
+            *upscaler = sample.upscaler;
         }
     }
 
@@ -777,22 +882,12 @@ pub fn alert_lines(cause: Cause) -> [String; 3] {
     const MEMORY_EFFECT: &str = "risk of heavy stutters or crash";
     const MEMORY_FIX: &str = "Fix: Close browser/background apps, or free disk space for Windows pagefile";
     let (what, fix) = match cause {
-        Cause::Vram { usage, fix } => (
+        Cause::Vram { usage, fix, upscaler } => (
             match usage {
                 Some(u) => format!("VRAM NEARLY FULL ({:.1} / {:.1} GB) - {VRAM_EFFECT}", gb(u.used), gb(u.budget)),
                 None => format!("VRAM NEARLY FULL - {VRAM_EFFECT}"),
             },
-            match fix {
-                VramFix::NeuralRendering => {
-                    "Fix: Press F10 -> turn off Neural Rendering, lower Texture detail, or lower DLSS"
-                }
-                VramFix::RayReconstruction => {
-                    "Fix: Press F10 -> lower Texture detail, turn off Ray Reconstruction, or DLSS"
-                }
-                VramFix::TextureDetail => {
-                    "Fix: Press F10 -> lower Texture detail, lower DLSS mode, or lower resolution"
-                }
-            },
+            upscaler.vram_alert_fix(fix),
         ),
         Cause::LowCommit { left } => {
             (format!("LOW MEMORY ({:.1} GB RAM + pagefile left) - {MEMORY_EFFECT}", gb(left)), MEMORY_FIX)
@@ -1024,6 +1119,7 @@ fn gather(fps: Option<f32>) -> AdvisorSample {
         neural_rendering: crate::dlss::nr::asked(),
         ray_reconstruction: crate::rr::ready() && crate::rr::switching(false),
         frame_generation: crate::dlssfg::generated_each() > 0 || crate::xefg::status().is_some(),
+        upscaler: Upscaler::from_dlss(crate::dlss::active_upscaler()),
     }
 }
 
@@ -1139,6 +1235,7 @@ mod tests {
             neural_rendering: false,
             ray_reconstruction: false,
             frame_generation: true,
+            upscaler: Upscaler::Dlss,
         }
     }
 
@@ -1156,7 +1253,11 @@ mod tests {
     fn causes(on: [bool; KINDS.len()]) -> [Option<Cause>; KINDS.len()] {
         let [vram, memory, shared, shaders] = on;
         [
-            vram.then_some(Cause::Vram { usage: usage(15 * GB, 15 * GB), fix: VramFix::TextureDetail }),
+            vram.then_some(Cause::Vram {
+                usage: usage(15 * GB, 15 * GB),
+                fix: VramFix::TextureDetail,
+                upscaler: Upscaler::Dlss,
+            }),
             memory.then_some(Cause::LowCommit { left: GB }),
             shared.then_some(Cause::SharedFull { usage: Usage { used: 15 * GB, budget: 16 * GB } }),
             shaders.then_some(Cause::Shaders { left: 50 }),
@@ -1166,11 +1267,11 @@ mod tests {
     #[test]
     fn diagnose_names_every_limiter_in_priority_order() {
         let s = healthy();
-        assert_eq!(diagnose(&s), Diagnosis::GpuBound { busy: 97.0, fix: GpuFix::Resolution });
+        assert_eq!(diagnose(&s), Diagnosis::GpuBound { busy: 97.0, fix: GpuFix::Resolution, upscaler: Upscaler::Dlss });
         let nr = AdvisorSample { neural_rendering: true, ..s };
-        assert_eq!(diagnose(&nr), Diagnosis::GpuBound { busy: 97.0, fix: GpuFix::NeuralRendering });
+        assert_eq!(diagnose(&nr), Diagnosis::GpuBound { busy: 97.0, fix: GpuFix::NeuralRendering, upscaler: Upscaler::Dlss });
         let no_fg = AdvisorSample { frame_generation: false, ..s };
-        assert_eq!(diagnose(&no_fg), Diagnosis::GpuBound { busy: 97.0, fix: GpuFix::FrameGeneration });
+        assert_eq!(diagnose(&no_fg), Diagnosis::GpuBound { busy: 97.0, fix: GpuFix::FrameGeneration, upscaler: Upscaler::Dlss });
         let cpu = AdvisorSample { gpu_busy: Some(54.0), frame_generation: false, ..s };
         assert_eq!(diagnose(&cpu), Diagnosis::CpuBound { busy: 54.0, frame_generation: false });
         assert!(diagnose(&cpu).summary().contains("enable Frame Gen"));
@@ -1192,7 +1293,7 @@ mod tests {
         assert_eq!(diagnose(&commit), Diagnosis::LowMemory { left: GB + GB / 2, shared: false });
         // Past its budget the card spills whatever the frame rate.
         let vram = AdvisorSample { vram: usage(15 * GB + 1, 15 * GB), ..commit };
-        assert_eq!(diagnose(&vram), Diagnosis::VramFull { usage: vram.vram, fix: VramFix::TextureDetail });
+        assert_eq!(diagnose(&vram), Diagnosis::VramFull { usage: vram.vram, fix: VramFix::TextureDetail, upscaler: Upscaler::Dlss });
         let pressure = AdvisorSample { pressure_level: 2, ..s };
         assert!(matches!(diagnose(&pressure), Diagnosis::VramFull { .. }));
         let level_one = AdvisorSample { pressure_level: 1, ..s };
@@ -1441,7 +1542,7 @@ mod tests {
         alerts.step(t0 + TICK * 11, conditions(&nr), Mode::Auto);
         assert_eq!(
             alerts.tracks[AlertKind::Vram as usize].cause,
-            Some(Cause::Vram { usage: full.vram, fix: VramFix::NeuralRendering })
+            Some(Cause::Vram { usage: full.vram, fix: VramFix::NeuralRendering, upscaler: Upscaler::Dlss })
         );
         for (n, pressure_level) in [(12, 0), (13, 2), (14, 0), (19, 0)] {
             let sample = AdvisorSample { vram: None, pressure_level, ..healthy() };
@@ -1453,9 +1554,9 @@ mod tests {
     #[test]
     fn figures_dxgi_did_not_give_are_not_made_up() {
         let s = AdvisorSample { vram: None, shared: None, pressure_level: 2, ..healthy() };
-        assert_eq!(diagnose(&s), Diagnosis::VramFull { usage: None, fix: VramFix::TextureDetail });
+        assert_eq!(diagnose(&s), Diagnosis::VramFull { usage: None, fix: VramFix::TextureDetail, upscaler: Upscaler::Dlss });
         let [vram, memory, shared, _] = conditions(&s);
-        assert_eq!(vram, Some(Cause::Vram { usage: None, fix: VramFix::TextureDetail }));
+        assert_eq!(vram, Some(Cause::Vram { usage: None, fix: VramFix::TextureDetail, upscaler: Upscaler::Dlss }));
         assert_eq!((memory, shared), (None, None));
         let d = diagnose(&s);
         for text in alert_lines(vram.unwrap()).into_iter().chain([d.summary(), d.short()]) {
@@ -1593,42 +1694,99 @@ mod tests {
     #[test]
     fn vram_advice_names_only_enabled_features_and_always_offers_texture_detail() {
         let max = 99_999 * GB / 10;
-        for (neural_rendering, ray_reconstruction, fix) in [
-            (false, false, VramFix::TextureDetail),
-            (false, true, VramFix::RayReconstruction),
-            (true, false, VramFix::NeuralRendering),
-            (true, true, VramFix::NeuralRendering),
-        ] {
-            for vram in [usage(max, max), None] {
-                let s = AdvisorSample { vram, pressure_level: 2, neural_rendering, ray_reconstruction, ..healthy() };
-                let d = diagnose(&s);
-                assert_eq!(d, Diagnosis::VramFull { usage: vram, fix });
-                let cause = conditions(&s)[AlertKind::Vram as usize].unwrap();
-                assert_eq!(cause, Cause::Vram { usage: vram, fix });
-                let lines = alert_lines(cause);
-                for line in &lines {
-                    assert!(line.is_ascii() && line.len() <= usize::from(ALERT_COLUMNS), "{line}");
-                }
-                let summary = d.summary();
-                let tip = d.tip().unwrap();
-                assert!(summary.chars().count() <= SUMMARY_MOST, "{summary}");
-                assert!(tip.chars().count() <= 30, "{tip}");
-                for text in [lines[1].as_str(), &summary, tip] {
-                    assert!(text.contains("Texture detail"), "{text}");
-                    assert_eq!(text.contains("Neural Rendering") || text.contains("NR"), neural_rendering, "{text}");
-                    assert_eq!(
-                        text.contains("Ray Reconstruction") || text.contains("RR"),
-                        ray_reconstruction && !neural_rendering,
-                        "{text}"
-                    );
+        for upscaler in [Upscaler::Dlss, Upscaler::Fsr, Upscaler::Xess, Upscaler::Own] {
+            for (neural_rendering, ray_reconstruction, fix) in [
+                (false, false, VramFix::TextureDetail),
+                (false, true, VramFix::RayReconstruction),
+                (true, false, VramFix::NeuralRendering),
+                (true, true, VramFix::NeuralRendering),
+            ] {
+                for vram in [usage(max, max), None] {
+                    let s = AdvisorSample {
+                        vram,
+                        pressure_level: 2,
+                        neural_rendering,
+                        ray_reconstruction,
+                        upscaler,
+                        ..healthy()
+                    };
+                    let d = diagnose(&s);
+                    assert_eq!(d, Diagnosis::VramFull { usage: vram, fix, upscaler });
+                    let cause = conditions(&s)[AlertKind::Vram as usize].unwrap();
+                    assert_eq!(cause, Cause::Vram { usage: vram, fix, upscaler });
+                    let lines = alert_lines(cause);
+                    for line in &lines {
+                        assert!(line.is_ascii() && line.len() <= usize::from(ALERT_COLUMNS), "{line}");
+                    }
+                    let summary = d.summary();
+                    let tip = d.tip().unwrap();
+                    assert!(summary.chars().count() <= SUMMARY_MOST, "{summary}");
+                    assert!(tip.chars().count() <= 30, "{tip}");
+                    for text in [lines[1].as_str(), &summary, tip] {
+                        assert!(text.contains("Texture detail"), "{text}");
+                        assert_eq!(text.contains("Neural Rendering") || text.contains("NR"), neural_rendering, "{text}");
+                        assert_eq!(
+                            text.contains("Ray Reconstruction") || text.contains("RR"),
+                            ray_reconstruction && !neural_rendering,
+                            "{text}"
+                        );
+                        if upscaler != Upscaler::Dlss {
+                            assert!(!text.contains("DLSS"), "{upscaler:?} should not suggest DLSS: {text}");
+                        }
+                    }
                 }
             }
         }
     }
 
     #[test]
+    fn active_upscaler_names_fsr_xess_or_omits_dlss_when_non_nvidia() {
+        assert_eq!(Upscaler::from_dlss(crate::dlss::DLSS), Upscaler::Dlss);
+        assert_eq!(Upscaler::from_dlss(crate::dlss::FSR), Upscaler::Fsr);
+        assert_eq!(Upscaler::from_dlss(crate::dlss::XESS), Upscaler::Xess);
+        assert_eq!(Upscaler::from_dlss(crate::dlss::OWN), Upscaler::Own);
+
+        let vram_u = usage(97 * GB / 10, 121 * GB / 10);
+        for (upscaler, expected_alert, expected_summary, expected_gpu_summary, expected_gpu_tip) in [
+            (
+                Upscaler::Fsr,
+                "Fix: Press F10 -> lower Texture detail, lower FSR mode, or lower resolution",
+                "VRAM FULL (9.7/12.1 GB) - lower Texture detail or FSR",
+                "GPU (96% busy) - lower FSR mode or resolution",
+                "lower FSR or resolution",
+            ),
+            (
+                Upscaler::Xess,
+                "Fix: Press F10 -> lower Texture detail, lower XeSS mode, or lower resolution",
+                "VRAM FULL (9.7/12.1 GB) - lower Texture detail or XeSS",
+                "GPU (96% busy) - lower XeSS mode or resolution",
+                "lower XeSS or resolution",
+            ),
+            (
+                Upscaler::Own,
+                "Fix: Press F10 -> lower Texture detail or lower resolution",
+                "VRAM FULL (9.7/12.1 GB) - lower Texture detail or resolution",
+                "GPU (96% busy) - lower resolution",
+                "lower resolution",
+            ),
+        ] {
+            let vram = Cause::Vram { usage: vram_u, fix: VramFix::TextureDetail, upscaler };
+            assert_eq!(alert_lines(vram)[1], expected_alert);
+            let d_vram = Diagnosis::VramFull { usage: vram_u, fix: VramFix::TextureDetail, upscaler };
+            assert_eq!(d_vram.summary(), expected_summary);
+            let d_gpu = Diagnosis::GpuBound { busy: 96.0, fix: GpuFix::Resolution, upscaler };
+            assert_eq!(d_gpu.summary(), expected_gpu_summary);
+            assert_eq!(d_gpu.tip(), Some(expected_gpu_tip));
+        }
+    }
+
+    #[test]
     fn alert_copy_matches_the_design_and_fits() {
-        let vram = Cause::Vram { usage: usage(146 * GB / 10, 148 * GB / 10), fix: VramFix::TextureDetail };
+        let vram = Cause::Vram {
+            usage: usage(146 * GB / 10, 148 * GB / 10),
+            fix: VramFix::TextureDetail,
+            upscaler: Upscaler::Dlss,
+        };
         assert_eq!(
             alert_lines(vram),
             [
@@ -1665,17 +1823,24 @@ mod tests {
     fn limiter_texts_fit_the_f9_and_f10_rows() {
         let s = healthy();
         let fix = VramFix::TextureDetail;
-        let mut cases = vec![Diagnosis::Measuring, Diagnosis::VramFull { usage: None, fix }];
-        for busy in [0.0, 9.0, 54.0, 84.9, 85.0, 99.9, 100.0] {
-            for fix in [GpuFix::NeuralRendering, GpuFix::FrameGeneration, GpuFix::Resolution] {
-                cases.push(Diagnosis::GpuBound { busy, fix });
+        let upscaler = Upscaler::Dlss;
+        let mut cases = vec![Diagnosis::Measuring, Diagnosis::VramFull { usage: None, fix, upscaler }];
+        for u in [Upscaler::Dlss, Upscaler::Fsr, Upscaler::Xess, Upscaler::Own] {
+            for busy in [0.0, 9.0, 54.0, 84.9, 85.0, 99.9, 100.0] {
+                for fix in [GpuFix::NeuralRendering, GpuFix::FrameGeneration, GpuFix::Resolution] {
+                    cases.push(Diagnosis::GpuBound { busy, fix, upscaler: u });
+                }
             }
+        }
+        for busy in [0.0, 9.0, 54.0, 84.9, 85.0, 99.9, 100.0] {
             cases.push(Diagnosis::CpuBound { busy, frame_generation: false });
             cases.push(Diagnosis::CpuBound { busy, frame_generation: true });
         }
         // Figures up to four digits of GB.
         for bytes in [0, GB / 3, 15 * GB, 99 * GB + GB * 9 / 10, 128 * GB, 99_999 * GB / 10] {
-            cases.push(Diagnosis::VramFull { usage: usage(bytes, bytes), fix });
+            for u in [Upscaler::Dlss, Upscaler::Fsr, Upscaler::Xess, Upscaler::Own] {
+                cases.push(Diagnosis::VramFull { usage: usage(bytes, bytes), fix, upscaler: u });
+            }
             cases.push(Diagnosis::LowMemory { left: bytes, shared: false });
             cases.push(Diagnosis::LowMemory { left: bytes, shared: true });
         }
@@ -1694,11 +1859,11 @@ mod tests {
             }
         }
         // A 128 GB card fits with room to spare.
-        let big = Diagnosis::VramFull { usage: usage(1279 * GB / 10, 128 * GB), fix }.summary();
+        let big = Diagnosis::VramFull { usage: usage(1279 * GB / 10, 128 * GB), fix, upscaler }.summary();
         assert_eq!(big, "VRAM FULL (127.9/128.0 GB) - lower Texture detail or DLSS");
         assert!(big.chars().count() + 4 <= SUMMARY_MOST);
         assert_eq!(
-            Diagnosis::VramFull { usage: usage(146 * GB / 10, 148 * GB / 10), fix }.summary(),
+            Diagnosis::VramFull { usage: usage(146 * GB / 10, 148 * GB / 10), fix, upscaler }.summary(),
             "VRAM FULL (14.6/14.8 GB) - lower Texture detail or DLSS"
         );
         assert_eq!(Diagnosis::CompilingShaders { left: 42 }.summary(), "Preparing pipelines (42 left)");
@@ -1715,7 +1880,7 @@ mod tests {
             Diagnosis::CpuBound { busy: 54.0, frame_generation: false }.summary(),
             "CPU (GPU 54% busy) - enable Frame Gen (lower graphics won't help)"
         );
-        assert!(Diagnosis::VramFull { usage: None, fix }.is_memory());
+        assert!(Diagnosis::VramFull { usage: None, fix, upscaler }.is_memory());
         assert!(!Diagnosis::FrameCap { cap: 60 }.is_memory());
     }
 
@@ -1725,14 +1890,18 @@ mod tests {
     #[test]
     fn the_published_summary_moves_the_generation_only_when_it_changes() {
         let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
-        let d = Diagnosis::GpuBound { busy: 97.0, fix: GpuFix::Resolution };
+        let d = Diagnosis::GpuBound { busy: 97.0, fix: GpuFix::Resolution, upscaler: Upscaler::Dlss };
         publish(Some(d));
         let g = generation();
         publish(Some(d));
         assert_eq!(generation(), g);
-        publish(Some(Diagnosis::GpuBound { busy: 96.0, fix: GpuFix::Resolution }));
+        publish(Some(Diagnosis::GpuBound { busy: 96.0, fix: GpuFix::Resolution, upscaler: Upscaler::Dlss }));
         assert_ne!(generation(), g);
         assert_eq!(limiter().0, "GPU (96% busy) - lower DLSS mode or resolution");
+        let g2 = generation();
+        publish(Some(Diagnosis::GpuBound { busy: 96.0, fix: GpuFix::Resolution, upscaler: Upscaler::Fsr }));
+        assert_ne!(generation(), g2);
+        assert_eq!(limiter().0, "GPU (96% busy) - lower FSR mode or resolution");
         publish(None);
         assert_eq!(limiter(), ("measuring...".to_owned(), Tone::Dim));
     }
@@ -1753,5 +1922,15 @@ mod tests {
         let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!state.alerts.dismissed && state.alerts.shown.is_none() && state.drawn.is_none());
         assert!(state.alerts.tracks.iter().all(|t| !t.active && t.cause.is_none()));
+    }
+
+    #[test]
+    fn gather_reads_active_upscaler_instead_of_defaulting_to_dlss() {
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        // With no host upscaler initialized in unit tests, `dlss::active_upscaler()`
+        // resolves to `OWN`; hardcoding `Upscaler::Dlss` in `gather()` fails this check.
+        assert_eq!(crate::dlss::active_upscaler(), crate::dlss::OWN);
+        let sample = gather(None);
+        assert_eq!(sample.upscaler, Upscaler::Own);
     }
 }

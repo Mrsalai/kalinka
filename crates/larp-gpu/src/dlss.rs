@@ -330,6 +330,16 @@ pub(crate) fn upscaler() -> u32 {
     upscaler_of(selection())
 }
 
+/// What the player can tune in the current run. A selected host backend
+/// cannot answer once the title has fallen back to its own upscaler.
+pub(crate) fn active_upscaler() -> u32 {
+    active_upscaler_of(NOT_USED.get().is_some(), upscaler())
+}
+
+const fn active_upscaler_of(not_used: bool, selected: u32) -> u32 {
+    if not_used { OWN } else { selected }
+}
+
 fn selection() -> u64 {
     match TAKEN.load(Relaxed) {
         NOT_TAKEN => asked_for(),
@@ -2714,6 +2724,14 @@ mod tests {
                 let width = lines.min(output / 16).max(1) * 16;
                 assert_eq!(perf_quality(width as f32 / output as f32), expected, "{output} at {scale}");
             }
+        }
+    }
+
+    #[test]
+    fn active_upscaler_returns_own_after_host_fallback() {
+        for selected in [OWN, DLSS, FSR, XESS] {
+            assert_eq!(super::active_upscaler_of(false, selected), selected);
+            assert_eq!(super::active_upscaler_of(true, selected), OWN);
         }
     }
 }

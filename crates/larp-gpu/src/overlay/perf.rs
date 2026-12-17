@@ -967,22 +967,27 @@ mod sampler {
 
         #[test]
         fn limiter_rows_fit_columns_and_the_simple_panel_shows_only_memory() {
-            use super::super::super::advisor::{Diagnosis, GpuFix, Usage, VramFix};
+            use super::super::super::advisor::{Diagnosis, GpuFix, Upscaler, Usage, VramFix};
             let cases = [
                 Diagnosis::Measuring,
                 Diagnosis::VramFull {
                     usage: Some(Usage { used: 9999 << 30, budget: 9999 << 30 }),
                     fix: VramFix::NeuralRendering,
+                    upscaler: Upscaler::Dlss,
                 },
                 Diagnosis::VramFull {
                     usage: Some(Usage { used: 9999 << 30, budget: 9999 << 30 }),
                     fix: VramFix::RayReconstruction,
+                    upscaler: Upscaler::Dlss,
                 },
-                Diagnosis::VramFull { usage: None, fix: VramFix::TextureDetail },
+                Diagnosis::VramFull { usage: None, fix: VramFix::TextureDetail, upscaler: Upscaler::Fsr },
+                Diagnosis::VramFull { usage: None, fix: VramFix::TextureDetail, upscaler: Upscaler::Xess },
+                Diagnosis::VramFull { usage: None, fix: VramFix::TextureDetail, upscaler: Upscaler::Own },
                 Diagnosis::LowMemory { left: 1 << 30, shared: true },
                 Diagnosis::CompilingShaders { left: u64::MAX },
                 Diagnosis::FrameCap { cap: 240 },
-                Diagnosis::GpuBound { busy: 100.0, fix: GpuFix::NeuralRendering },
+                Diagnosis::GpuBound { busy: 100.0, fix: GpuFix::NeuralRendering, upscaler: Upscaler::Dlss },
+                Diagnosis::GpuBound { busy: 100.0, fix: GpuFix::Resolution, upscaler: Upscaler::Fsr },
                 Diagnosis::CpuBound { busy: 54.0, frame_generation: false },
             ];
             for d in cases {
