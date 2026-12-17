@@ -13,14 +13,33 @@ type Extent = (u64, u32);
 pub(super) struct FullRecord {
     pub address: u64,
     pub needs_split: bool,
+    pub fits_split: bool,
 }
 
 // The +0 record counts four 8x8 groups per active 16x16 tile. We know
 // the grid, not the GPU's active count. Only route a redirected record
 // through the split pass when the grid can exceed the host X limit.
 fn needs_split((width, height): Extent) -> bool {
-    let tiles = width.div_ceil(16).saturating_mul(u64::from(height.div_ceil(16)));
-    tiles > u64::from(crate::indirect::PART / 4)
+    tiles(width, height) > u64::from(crate::indirect::PART / 4)
+}
+
+fn tiles(width: u64, height: u32) -> u64 {
+    width.div_ceil(16).saturating_mul(u64::from(height.div_ceil(16)))
+}
+
+// The split pass holds at most SPLIT parts of PART groups each, and the
+// clamp shader drops every group past the last part. A grid whose four
+// groups per tile do not fit there must be executed as the title made it,
+// or its bottom rows never resolve.
+fn fits_split((width, height): Extent) -> bool {
+    tiles(width, height).saturating_mul(4) <= u64::from(crate::indirect::SPLIT) * u64::from(crate::indirect::PART)
+}
+
+// A water grid too large for the split pass's six parts is executed as
+// the title made it: the clamp shader would drop every group past part
+// six. A grid that fits keeps the split pass, as on main.
+pub(super) fn exempt_from_split(r: &FullRecord) -> bool {
+    !(r.needs_split && r.fits_split)
 }
 
 // Settings and internal resolution can change during play. Report each
@@ -148,7 +167,11 @@ impl State {
                 "water reflections: temporal resolve"
             );
         }
-        record.map(|address| FullRecord { address, needs_split: needs_split(written) })
+        record.map(|address| FullRecord {
+            address,
+            needs_split: needs_split(written),
+            fits_split: fits_split(written),
+        })
     }
 }
 
@@ -180,6 +203,47 @@ mod tests {
             }
             assert!(seen.iter().all(|&mask| mask == 0xf));
         }
+    }
+
+    #[test]
+    fn a_grid_past_the_split_capacity_is_not_routed_to_parts() {
+        let part = u64::from(crate::indirect::PART);
+        let split = u64::from(crate::indirect::SPLIT);
+        // The split pass holds split * part groups, four per 16x16 tile.
+        let max_tiles = split * part / 4;
+        assert_eq!(max_tiles, 98_302);
+        let grid = |n: u64| (n * 16, 16);
+        assert!(needs_split(grid(max_tiles)));
+        assert!(fits_split(grid(max_tiles)));
+        assert!(!fits_split(grid(max_tiles + 1)));
+        // Native 7680x4320: 129,600 tiles, 518,400 groups.
+        assert!(needs_split((7680, 4320)));
+        assert!(!fits_split((7680, 4320)));
+        // Such a record is executed as made, never in parts.
+        for tiles in [max_tiles + 1, 129_600] {
+            let extent = grid(tiles);
+            assert!(needs_split(extent) && !fits_split(extent));
+        }
+        // A grid that fits keeps the parts path.
+        assert!(needs_split((3840, 2160)) && fits_split((3840, 2160)));
+    }
+
+    #[test]
+    fn only_grids_that_fit_the_split_pass_keep_the_parts_path() {
+        let record = |needs_split, fits_split| FullRecord {
+            address: 0,
+            needs_split,
+            fits_split,
+        };
+        // The filter in draw.rs exempts a grid only when it needs the
+        // split pass but does not fit it.
+        assert!(exempt_from_split(&record(true, false)));
+        // A grid that fits keeps the split pass, as on main (!needs_split
+        // was false for it there too).
+        assert!(!exempt_from_split(&record(true, true)));
+        // A small grid never needed the split pass and stays as made.
+        assert!(exempt_from_split(&record(false, true)));
+        assert!(exempt_from_split(&record(false, false)));
     }
 
     #[test]

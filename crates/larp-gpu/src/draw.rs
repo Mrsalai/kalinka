@@ -12250,8 +12250,11 @@ impl State {
             None
         };
         let hash = based.and(p.stages.first()).map(|stage| stage.shader.hash.as_str());
-        let exempt = hash.and_then(crate::indirect::bounded)
-            .filter(|_| !water.is_some_and(|r| r.needs_split));
+        // A water grid too large for the split pass's six parts is executed
+        // as made: the clamp shader would drop every group past part six.
+        let exempt = hash
+            .and_then(crate::indirect::bounded)
+            .filter(|_| !water.is_some_and(|r| water::exempt_from_split(&r)));
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (clamped, at, exec_kind, exec_stride) = {
