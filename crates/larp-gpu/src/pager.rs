@@ -174,12 +174,29 @@ struct PendingDecommit {
     page: u32,
     order: Option<usize>,
     committed: u32,
+    /// Pages within `[page .. page + committed)` still counted in [`COMMITTED`].
+    accounted: u32,
 }
 
-fn retire_pages(base: usize, page: u32, committed: u32) {
+fn retire_pages(base: usize, page: u32, committed: u32, accounted: u32) {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let start = base + page as usize * PAGE;
     let mut retired = RETIRED_PAGES.lock().unwrap_or_else(|e| e.into_inner());
-    retired.extend((0..committed).map(|i| start + i as usize * PAGE));
+    let addresses = (0..committed).map(|i| start + i as usize * PAGE);
+    // A failed decommit or late storage write can outlive an arena. A
+    // reopened arena must inherit only pages still charged to COMMITTED.
+    for at in addresses {
+        if accounted < committed {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: the lifecycle guard keeps the reservation stable. The
+            // query reads metadata only, even for pages that are now holes.
+            let queried = unsafe { VirtualQuery(at as *const _, &mut info, std::mem::size_of_val(&info)) };
+            if queried != 0 && info.State != MEM_COMMIT {
+                continue;
+            }
+        }
+        retired.insert(at);
+    }
 }
 
 struct DecommitGuard;
@@ -253,7 +270,12 @@ impl WarmPool {
         };
         let block = self.by_order[order].pop_front().unwrap();
         self.bytes -= u64::from(block.committed) * PAGE as u64;
-        pending.push(PendingDecommit { page: block.page, order: Some(order), committed: block.committed });
+        pending.push(PendingDecommit {
+            page: block.page,
+            order: Some(order),
+            committed: block.committed,
+            accounted: block.committed,
+        });
         add(WARM_EVICTED, 1);
         true
     }
@@ -277,8 +299,9 @@ fn finish_decommits(batch: Option<PendingBatch>) {
     // Record the remaining committed prefix in place. Only a successful
     // whole-block decommit can transfer ownership back to the buddy.
     for item in &mut batch.items {
-        if State::decommit_at(batch.base, item.page, item.committed) {
+        if item.accounted == 0 || State::decommit_at_accounted(batch.base, item.page, item.committed, item.accounted) {
             item.committed = 0;
+            item.accounted = 0;
         }
     }
     let mut g = state();
@@ -286,7 +309,7 @@ fn finish_decommits(batch: Option<PendingBatch>) {
         drop(g);
         for item in batch.items {
             if item.committed != 0 {
-                retire_pages(batch.base, item.page, item.committed);
+                retire_pages(batch.base, item.page, item.committed, item.accounted);
             }
         }
         return;
@@ -297,10 +320,10 @@ fn finish_decommits(batch: Option<PendingBatch>) {
                 st.buddy.give(item.page, order);
                 continue;
             }
-        } else if let Some((page, order, prefix)) = st.trimming.remove(&item.page).flatten() {
+        } else if let Some((page, order, prefix_c, prefix_a)) = st.trimming.remove(&item.page).flatten() {
             // The prefix was freed during an off-lock retry. Reunite it
             // with any tail still committed before making it reusable.
-            st.give(page, order, prefix + item.committed);
+            st.give_with_accounted(page, order, prefix_c + item.committed, prefix_a + item.accounted);
             // The freeing thread already enforced its cap without this
             // block. Use the current cap and leave eviction I/O off-lock.
             st.warm.evict_over(st.warm_cap, &mut st.pending_decommits);
@@ -702,8 +725,10 @@ enum Kind {
 struct Block {
     order: u8,
     kind: Kind,
-    /// Its first pages that are committed: its chunk's.
+    /// Length of the originally charged prefix, including any holes.
     committed: u32,
+    /// Subset of `[0..committed)` already decommitted in place (64 KiB texture-only pages).
+    decommitted: u32,
 }
 
 /// A small page: whether it holds GPU chunks, and which of its 16 slots are
@@ -808,6 +833,8 @@ struct State {
     buddy: Buddy,
     /// Live blocks by first page.
     blocks: BTreeMap<u32, Block>,
+    /// Sorted disjoint decommitted 64 KiB page intervals `[start, end)` inside live blocks.
+    block_holes: BTreeMap<u32, Vec<(u32, u32)>>,
     /// Small pages by page, and per class (CPU 0, GPU 1) and longest free
     /// run (1 to 16) the pages that have it.
     small: BTreeMap<u32, Small>,
@@ -815,9 +842,9 @@ struct State {
     /// Shared pages with at least one resting slot, once per page.
     resting_small: Vec<u32>,
     /// Blocks given back while a storage read still wrote them (first
-    /// page, order and committed pages): free again once it does not
-    /// ([`State::settle_for_take`]).
-    resting: Vec<(u32, usize, u32)>,
+    /// page, order, committed span, and accounted committed pages): free again
+    /// once it does not ([`State::settle_for_take`]).
+    resting: Vec<(u32, usize, u32, u32)>,
     /// Pages inherited from earlier reservations. Drain through decommit
     /// before reuse, since a fresh reservation can have the same address.
     inherited: Vec<u32>,
@@ -829,8 +856,8 @@ struct State {
     /// Sampled outside both locks at the start of each map operation.
     warm_cap: u64,
     pending_decommits: Vec<PendingDecommit>,
-    /// Tail start -> prefix returned while its trim was outside STATE.
-    trimming: BTreeMap<u32, Option<(u32, usize, u32)>>,
+    /// Tail start -> prefix `(page, order, committed, accounted)` returned while its trim was outside STATE.
+    trimming: BTreeMap<u32, Option<(u32, usize, u32, u32)>>,
 }
 
 #[derive(Default)]
@@ -849,18 +876,18 @@ enum TakeError {
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
 fn settle_resting(
-    resting: &mut Vec<(u32, usize, u32)>,
+    resting: &mut Vec<(u32, usize, u32, u32)>,
     mut written: impl FnMut(u32, usize) -> bool,
-    mut release: impl FnMut(u32, usize, u32),
+    mut release: impl FnMut(u32, usize, u32, u32),
 ) {
     let mut i = 0;
     while i < resting.len() {
-        let (page, order, committed) = resting[i];
+        let (page, order, committed, accounted) = resting[i];
         if written(page, order) {
             i += 1;
         } else {
             resting.swap_remove(i);
-            release(page, order, committed);
+            release(page, order, committed, accounted);
         }
     }
 }
@@ -892,25 +919,28 @@ impl Drop for State {
         // The lifecycle lock excludes a reopen. The old state has already
         // been detached from STATE and needs no buddy returns.
         self.resting.extend(self.trimming.values().flatten().copied());
-        self.resting.extend(self.inherited.drain(..).map(|page| (page, 0, 1)));
-        for (page, order, committed) in self.resting.drain(..) {
+        self.resting.extend(self.inherited.drain(..).map(|page| (page, 0, 1, 1)));
+        for (page, order, committed, accounted) in self.resting.drain(..) {
+            if accounted == 0 {
+                continue;
+            }
             if Self::written_at(self.base, page, order) {
-                retire_pages(self.base, page, committed);
+                retire_pages(self.base, page, committed, accounted);
             } else {
-                self.pending_decommits.push(PendingDecommit { page, order: Some(order), committed });
+                self.pending_decommits.push(PendingDecommit { page, order: Some(order), committed, accounted });
             }
         }
         // These pages still have owners, whose memory stays as it is. Only
         // keep a destination out of an arena opened over it.
         for page in self.resting_small.drain(..) {
             if Self::written_at(self.base, page, 0) {
-                retire_pages(self.base, page, 1);
+                retire_pages(self.base, page, 1, 1);
             }
         }
         self.warm.evict_over(0, &mut self.pending_decommits);
         for item in self.pending_decommits.drain(..) {
-            if !Self::decommit_at(self.base, item.page, item.committed) {
-                retire_pages(self.base, item.page, item.committed);
+            if item.accounted != 0 && !Self::decommit_at_accounted(self.base, item.page, item.committed, item.accounted) {
+                retire_pages(self.base, item.page, item.committed, item.accounted);
             }
         }
     }
@@ -933,6 +963,7 @@ impl State {
             pages,
             buddy: Buddy::new(pages, inherited.iter().copied()),
             blocks: BTreeMap::new(),
+            block_holes: BTreeMap::new(),
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting_small: Vec::new(),
@@ -974,12 +1005,12 @@ impl State {
     }
 
     /// Absorb an unstarted trim on rollback or a failed trim on release.
-    fn absorb_pending_tail(&mut self, page: u32, order: usize, committed: u32) -> u32 {
+    fn absorb_pending_tail(&mut self, page: u32, order: usize, committed: u32, accounted: u32) -> (u32, u32) {
         if committed == 1 << order {
-            return committed;
+            return (committed, accounted);
         }
         let Some(tail_start) = page.checked_add(committed) else {
-            return committed;
+            return (committed, accounted);
         };
         let block_end = page.saturating_add(1u32 << order);
         let Some(idx) = self.pending_decommits.iter().position(|item| {
@@ -987,10 +1018,10 @@ impl State {
                 && item.page == tail_start
                 && item.page.checked_add(item.committed).is_some_and(|end| end <= block_end)
         }) else {
-            return committed;
+            return (committed, accounted);
         };
         let tail = self.pending_decommits.swap_remove(idx);
-        committed.saturating_add(tail.committed)
+        (committed.saturating_add(tail.committed), accounted.saturating_add(tail.accounted))
     }
 
     fn address(&self, page: u32) -> usize {
@@ -1026,18 +1057,27 @@ impl State {
 
     /// Never cache, decommit or recycle a destination while storage writes it.
     fn give(&mut self, page: u32, order: usize, committed: u32) {
+        self.give_with_accounted(page, order, committed, committed);
+    }
+
+    fn give_with_accounted(&mut self, page: u32, order: usize, committed: u32, accounted: u32) {
         // A failed trim can be retried while the map's owner is freeing it.
         // Never let a growing reuse race VirtualFree on that same tail.
         if committed < 1 << order && let Some(prefix) = self.trimming.get_mut(&(page + committed)) {
-            *prefix = Some((page, order, committed));
+            *prefix = Some((page, order, committed, accounted));
             return;
         }
-        let committed = self.absorb_pending_tail(page, order, committed);
+        let (committed, accounted) = self.absorb_pending_tail(page, order, committed, accounted);
         if self.written(page, order) {
-            self.resting.push((page, order, committed));
+            self.resting.push((page, order, committed, accounted));
             add(RESTED, 1);
-        } else if u64::from(committed) * PAGE as u64 > self.warm_cap {
-            self.pending_decommits.push(PendingDecommit { page, order: Some(order), committed });
+        } else if accounted == 0 {
+            // All committed pages in this block were already decommitted in place.
+            self.buddy.give(page, order);
+        } else if accounted < committed || u64::from(committed) * PAGE as u64 > self.warm_cap {
+            // Never place a block with decommitted holes into WarmPool (which assumes
+            // a contiguous committed prefix `[page .. page + committed)`).
+            self.pending_decommits.push(PendingDecommit { page, order: Some(order), committed, accounted });
         } else {
             self.warm.push(page, order, committed);
         }
@@ -1048,7 +1088,7 @@ impl State {
             if self.pending_decommits.len() >= limit || Self::written_at(self.base, page, 0) {
                 return true;
             }
-            self.pending_decommits.push(PendingDecommit { page, order: Some(0), committed: 1 });
+            self.pending_decommits.push(PendingDecommit { page, order: Some(0), committed: 1, accounted: 1 });
             false
         });
     }
@@ -1056,10 +1096,21 @@ impl State {
     fn settle_for_take(&mut self) {
         self.settle_inherited(usize::MAX);
         let base = self.base;
+        let warm = &mut self.warm;
+        let buddy = &mut self.buddy;
+        let pending = &mut self.pending_decommits;
         settle_resting(
             &mut self.resting,
             |page, order| Self::written_at(base, page, order),
-            |page, order, committed| self.warm.push(page, order, committed),
+            |page, order, committed, accounted| {
+                if accounted == 0 {
+                    buddy.give(page, order);
+                } else if accounted < committed {
+                    pending.push(PendingDecommit { page, order: Some(order), committed, accounted });
+                } else {
+                    warm.push(page, order, committed);
+                }
+            },
         );
     }
 
@@ -1073,7 +1124,12 @@ impl State {
             attempt.used_warm = true;
             if committed < needed {
                 if !self.commit(page + committed, needed - committed) {
-                    self.pending_decommits.push(PendingDecommit { page, order: Some(order), committed });
+                    self.pending_decommits.push(PendingDecommit {
+                        page,
+                        order: Some(order),
+                        committed,
+                        accounted: committed,
+                    });
                     return Err(TakeError::NoRoom);
                 }
             } else if committed > needed {
@@ -1083,6 +1139,7 @@ impl State {
                     page: page + needed,
                     order: None,
                     committed: committed - needed,
+                    accounted: committed - needed,
                 });
             }
             return Ok(page);
@@ -1128,7 +1185,7 @@ impl State {
         true
     }
 
-    fn decommit_at(base: usize, page: u32, pages: u32) -> bool {
+    fn decommit_at_accounted(base: usize, page: u32, pages: u32, accounted: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         #[cfg(test)]
         if tests::FAIL_DECOMMIT.swap(false, Relaxed) {
@@ -1138,7 +1195,8 @@ impl State {
         let started = std::time::Instant::now();
         let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
         // SAFETY: pages of the arena's reservation that nothing is handed
-        // out in and no storage read writes (`give`, `settle_for_take`).
+        // out in and no storage read writes (`give`, `settle_for_take`), or
+        // complete 64 KiB texture-only pages proven uploaded by `mips::placed_pages`.
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if !done {
@@ -1151,7 +1209,9 @@ impl State {
             return false;
         }
         add(DECOMMITS, 1);
-        COMMITTED.fetch_sub(len as u64, Relaxed);
+        if accounted != 0 {
+            COMMITTED.fetch_sub(accounted as u64 * PAGE as u64, Relaxed);
+        }
         true
     }
 
@@ -1164,7 +1224,7 @@ impl State {
         }
         let committed = bytes.div_ceil(PAGE as u64) as u32;
         let page = self.take_pages(order, committed, attempt)?;
-        self.blocks.insert(page, Block { order: order as u8, kind, committed });
+        self.blocks.insert(page, Block { order: order as u8, kind, committed, decommitted: 0 });
         self.counted += u64::from(committed) * PAGE as u64;
         Ok(self.address(page))
     }
@@ -1190,7 +1250,9 @@ impl State {
             return None;
         }
         self.blocks.remove(&page);
-        self.give(page, b.order as usize, b.committed);
+        self.block_holes.remove(&page);
+        let accounted = b.committed.saturating_sub(b.decommitted);
+        self.give_with_accounted(page, b.order as usize, b.committed, accounted);
         self.counted = self.counted.saturating_sub(charged);
         // The buffers whose memory lies in it have their pieces released, and the
         // ray-tracing structures named in it end.
@@ -2018,6 +2080,153 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
+/// Cumulative bytes decommitted in place from texture-only 64 KiB arena pages.
+static TEXTURE_DECOMMITTED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn texture_page_decommit_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_TEXTURE_PAGE_DECOMMIT").as_deref() == Ok("1");
+        tracing::info!(
+            on,
+            "streamed memory: decommit 64 KiB texture-only arena pages on placement (LARP_TEXTURE_PAGE_DECOMMIT=1 enables)"
+        );
+        on
+    })
+}
+
+/// Returns `(arena_committed_bytes, cumulative_texture_decommitted_bytes)` for diagnostics.
+pub(crate) fn arena_commit_stats() -> (u64, u64) {
+    (COMMITTED.load(Relaxed), TEXTURE_DECOMMITTED_BYTES.load(Relaxed))
+}
+
+/// Returns sorted, disjoint sub-intervals of `[start, end)` not covered by `existing`.
+fn subtract_intervals(start: u32, end: u32, existing: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut cur = start;
+    for &(hs, he) in existing {
+        if he <= cur {
+            continue;
+        }
+        if hs >= end {
+            break;
+        }
+        if hs > cur {
+            out.push((cur, hs));
+        }
+        cur = he.max(cur);
+        if cur >= end {
+            break;
+        }
+    }
+    if cur < end {
+        out.push((cur, end));
+    }
+    out
+}
+
+/// Merges `[start, end)` into a sorted, disjoint, non-adjacent interval list.
+fn merge_interval(holes: &mut Vec<(u32, u32)>, mut start: u32, mut end: u32) {
+    let mut out = Vec::with_capacity(holes.len() + 1);
+    let mut inserted = false;
+    for &(hs, he) in holes.iter() {
+        if he < start {
+            out.push((hs, he));
+        } else if end < hs {
+            if !inserted {
+                out.push((start, end));
+                inserted = true;
+            }
+            out.push((hs, he));
+        } else {
+            start = start.min(hs);
+            end = end.max(he);
+        }
+    }
+    if !inserted {
+        out.push((start, end));
+    }
+    *holes = out;
+}
+
+/// Decommits complete 64 KiB texture-only pages inside live large GPU arena blocks (`order > 0`),
+/// returning any sub-ranges that were not decommitted so the caller can fall back to
+/// `DiscardVirtualMemory`.
+pub(crate) fn decommit_texture_pages(pages: &[(usize, usize)]) -> std::borrow::Cow<'_, [(usize, usize)]> {
+    decommit_placed_pages(pages, texture_page_decommit_enabled())
+}
+
+fn decommit_placed_pages(pages: &[(usize, usize)], enabled: bool) -> std::borrow::Cow<'_, [(usize, usize)]> {
+    if pages.is_empty() || !enabled {
+        return std::borrow::Cow::Borrowed(pages);
+    }
+    let mut g = state();
+    let Some(st) = g.as_mut() else {
+        return std::borrow::Cow::Borrowed(pages);
+    };
+    let arena_start = st.base;
+    let arena_end = st.base + st.pages as usize * PAGE;
+    let mut remnants = Vec::new();
+    for &(a, b) in pages {
+        if b <= a {
+            continue;
+        }
+        let a64 = a.saturating_add(PAGE - 1) & !(PAGE - 1);
+        let b64 = b & !(PAGE - 1);
+        if a64 >= b64 || a64 < arena_start || b64 > arena_end {
+            remnants.push((a, b));
+            continue;
+        }
+        if a < a64 {
+            remnants.push((a, a64));
+        }
+        let mut cur = ((a64 - arena_start) / PAGE) as u32;
+        let end = ((b64 - arena_start) / PAGE) as u32;
+        while cur < end {
+            let block_hit = st
+                .blocks
+                .range(..=cur)
+                .next_back()
+                .map(|(&bp, &bl)| (bp, bl))
+                .filter(|&(bp, bl)| cur < bp + bl.committed);
+            let Some((bpage, b)) = block_hit else {
+                let next_b = st.blocks.range((cur + 1)..end).next().map_or(end, |(&p, _)| p);
+                remnants.push((st.address(cur), st.address(next_b)));
+                cur = next_b;
+                continue;
+            };
+            let seg_end = end.min(bpage + b.committed);
+            // Only decommit inside large GPU blocks (never small pages or order-0 blocks
+            // that trim/unslot can convert into small pages) with no in-flight storage read.
+            if b.order == 0 || b.kind != Kind::Gpu || st.written(bpage, b.order as usize) {
+                remnants.push((st.address(cur), st.address(seg_end)));
+                cur = seg_end;
+                continue;
+            }
+            let fresh = {
+                let existing = st.block_holes.get(&bpage).map_or(&[][..], Vec::as_slice);
+                subtract_intervals(cur, seg_end, existing)
+            };
+            for (h0, h1) in fresh {
+                let count = h1 - h0;
+                if State::decommit_at_accounted(st.base, h0, count, count) {
+                    if let Some(live) = st.blocks.get_mut(&bpage) {
+                        live.decommitted += count;
+                    }
+                    merge_interval(st.block_holes.entry(bpage).or_default(), h0, h1);
+                    TEXTURE_DECOMMITTED_BYTES.fetch_add(u64::from(count) * PAGE as u64, Relaxed);
+                } else {
+                    remnants.push((st.address(h0), st.address(h1)));
+                }
+            }
+            cur = seg_end;
+        }
+        if b64 < b {
+            remnants.push((b64, b));
+        }
+    }
+    std::borrow::Cow::Owned(remnants)
+}
 
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
@@ -3981,6 +4190,132 @@ mod tests {
         }
         assert_eq!(TEST_USED.load(Relaxed), 0);
         assert_all_waiters_zero();
+        assert_eq!(BREACHES.load(Relaxed), breaches_before);
+    }
+
+    #[test]
+    fn texture_page_decommit_releases_commit_and_keeps_accounting_exact() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE};
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let breaches_before = BREACHES.load(Relaxed);
+        let arena = TestArena::open(16, (16 * PAGE) as u64);
+        let committed0 = COMMITTED.load(Relaxed);
+
+        // SAFETY: this fixture owns the four-page map and its reservation.
+        let mut map = single_physical_map((4 * PAGE) as u64);
+        assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        let base = map_dest(&map);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + (4 * PAGE) as u64);
+
+        // Pass an unaligned range covering partial head (4 KiB), 2 full 64 KiB interior pages,
+        // and partial tail (4 KiB): only the 2 full interior 64 KiB pages should decommit.
+        let range_start = base + PAGE - SLOT;
+        let range_end = base + 3 * PAGE + SLOT;
+        let original = [(range_start, range_end)];
+        assert!(matches!(decommit_placed_pages(&original, false), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + (4 * PAGE) as u64);
+        let before = arena_commit_stats().1;
+        let remnants = decommit_placed_pages(&original, true);
+        assert_eq!(remnants, vec![(range_start, base + PAGE), (base + 3 * PAGE, range_end)]);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + (2 * PAGE) as u64);
+        assert_eq!(query_page_state(base), MEM_COMMIT);
+        assert_eq!(query_page_state(base + PAGE), MEM_RESERVE);
+        assert_eq!(query_page_state(base + 2 * PAGE), MEM_RESERVE);
+        assert_eq!(query_page_state(base + 3 * PAGE), MEM_COMMIT);
+
+        // Overlapping second call must not double-decommit or double-subtract COMMITTED.
+        assert!(decommit_placed_pages(&[(base + PAGE, base + 3 * PAGE)], true).is_empty());
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + (2 * PAGE) as u64);
+
+        assert_eq!(arena_commit_stats().1 - before, (2 * PAGE) as u64);
+        assert_eq!(TEST_USED.load(Relaxed), (4 * PAGE) as u64);
+        // Freeing a block with holes must bypass WarmPool, decommit the remaining 2 pages,
+        // return the block to buddy, and restore COMMITTED to exact baseline.
+        // SAFETY: release exactly the live fixture allocation.
+        unsafe { free_map(map.as_mut_ptr()) };
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+        assert_eq!(state().as_ref().unwrap().warm.bytes, 0);
+        assert_eq!(query_page_state(base), MEM_RESERVE);
+        assert_eq!(query_page_state(base + 3 * PAGE), MEM_RESERVE);
+
+        // Reallocating the same order must cleanly recommit all 4 pages with zero faults.
+        assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        assert_eq!(map_dest(&map), base);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + (4 * PAGE) as u64);
+        for p in 0..4 {
+            assert_eq!(query_page_state(base + p * PAGE), MEM_COMMIT);
+        }
+
+        // Decommit all 4 pages in place (accounted == 0), then free: immediate buddy return.
+        assert!(decommit_placed_pages(&[(base, base + 4 * PAGE)], true).is_empty());
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+        // SAFETY: release exactly the live fixture allocation.
+        unsafe { free_map(map.as_mut_ptr()) };
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+        assert_eq!(state().as_ref().unwrap().warm.bytes, 0);
+
+        drop(arena);
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+        assert_eq!(BREACHES.load(Relaxed), breaches_before);
+    }
+
+    #[test]
+    fn texture_page_holes_survive_failed_decommit_and_reopen_without_double_charging() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let arena = TestArena::open(4, (4 * PAGE) as u64);
+        let committed0 = COMMITTED.load(Relaxed);
+        let mut map = single_physical_map((4 * PAGE) as u64);
+        // SAFETY: the fixture owns the map and its backing reservation.
+        assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        let range = [(arena.base + PAGE, arena.base + 3 * PAGE)];
+        TEST_WRITING.store(arena.base, Relaxed);
+        assert_eq!(decommit_placed_pages(&range, true).as_ref(), &range);
+        TEST_WRITING.store(0, Relaxed);
+        FAIL_DECOMMIT.store(true, Relaxed);
+        assert_eq!(decommit_placed_pages(&range, true).as_ref(), &range);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + (4 * PAGE) as u64);
+        assert!(decommit_placed_pages(&range, true).is_empty());
+
+        FAIL_DECOMMIT.store(true, Relaxed);
+        // SAFETY: release exactly the live fixture allocation.
+        unsafe { free_map(map.as_mut_ptr()) };
+        FAIL_DECOMMIT.store(true, Relaxed);
+        open(arena.base, 4 * PAGE);
+        assert_eq!(state().as_ref().unwrap().inherited, [0, 3]);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + (2 * PAGE) as u64);
+        drop(arena);
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+    }
+
+    #[test]
+    fn texture_page_decommit_skips_order0_and_cpu_blocks() {
+        use windows_sys::Win32::System::Memory::MEM_COMMIT;
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let breaches_before = BREACHES.load(Relaxed);
+        let arena = TestArena::open(16, (16 * PAGE) as u64);
+        let committed0 = COMMITTED.load(Relaxed);
+
+        let mut gpu_o0 = single_physical_map(PAGE as u64);
+        let mut cpu_o2 = single_virtual_map((4 * PAGE) as u64);
+        // SAFETY: both maps belong to this fixture and fit the reservation.
+        assert!(unsafe { alloc_map(gpu_o0.as_mut_ptr()) });
+        assert!(unsafe { alloc_map(cpu_o2.as_mut_ptr()) });
+        let g0 = map_dest(&gpu_o0);
+        let c2 = map_dest(&cpu_o2);
+
+        assert_eq!(decommit_placed_pages(&[(g0, g0 + PAGE)], true), vec![(g0, g0 + PAGE)]);
+        assert_eq!(decommit_placed_pages(&[(c2, c2 + 4 * PAGE)], true), vec![(c2, c2 + 4 * PAGE)]);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + (5 * PAGE) as u64);
+        assert_eq!(query_page_state(g0), MEM_COMMIT);
+        assert_eq!(query_page_state(c2), MEM_COMMIT);
+
+        // SAFETY: both fixture maps are still live.
+        unsafe {
+            free_map(cpu_o2.as_mut_ptr());
+            free_map(gpu_o0.as_mut_ptr());
+        }
+        drop(arena);
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
     }
 }

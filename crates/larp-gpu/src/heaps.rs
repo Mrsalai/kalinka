@@ -361,7 +361,11 @@ pub(crate) fn low_ram() -> bool {
 // one sample and stay lean until both commit and physical RAM recover.
 fn ram_pressure(previous: bool, headroom: Option<(u64, u64)>) -> bool {
     let Some((commit, physical)) = headroom else { return previous };
-    commit.min(physical) < if previous { 3 << 30 } else { 2 << 30 }
+    if previous {
+        commit <= 5 << 30 || physical < 3 << 30
+    } else {
+        commit < 4 << 30 || physical < 2 << 30
+    }
 }
 
 fn upload_spares(ram: bool, headroom: Option<(u64, u64)>, video: Option<[u64; 4]>, previous: usize) -> usize {
@@ -371,9 +375,9 @@ fn upload_spares(ram: bool, headroom: Option<(u64, u64)>, video: Option<[u64; 4]
     if !ram {
         return UPLOAD_LIMIT;
     }
-    // Match the pipeline workers' critical floor. A failed sample must
-    // not relax an existing critical limit.
-    headroom.map_or(previous.min(1), |(commit, physical)| usize::from(commit.min(physical) >= 1 << 30))
+    // Keep the physical RAM guard independent of the earlier commit guard.
+    // A failed sample must not relax an existing critical limit.
+    headroom.map_or(previous.min(1), |(commit, physical)| usize::from(commit >= 2560 << 20 && physical >= 1 << 30))
 }
 
 fn upload_growth_allowed() -> bool {
@@ -970,10 +974,10 @@ mod tests {
             }
             made
         };
-        for (free, expected) in [(gib, 1), (gib - 1, 20)] {
-            assert_eq!(allocations((free, 8 * gib)), expected);
-            assert_eq!(allocations((8 * gib, free)), expected);
-        }
+        assert_eq!(allocations((2560 << 20, 8 * gib)), 1);
+        assert_eq!(allocations(((2560 << 20) - 1, 8 * gib)), 20);
+        assert_eq!(allocations((8 * gib, gib)), 1);
+        assert_eq!(allocations((8 * gib, gib - 1)), 20);
     }
 
     #[test]
@@ -982,9 +986,11 @@ mod tests {
         for sample in [(gib, 8 * gib), (8 * gib, gib)] {
             assert!(ram_pressure(false, Some(sample)));
         }
-        assert!(!ram_pressure(false, Some((2 * gib, 2 * gib))));
-        assert!(ram_pressure(true, Some((3 * gib, 3 * gib - 1))));
-        assert!(!ram_pressure(true, Some((3 * gib, 3 * gib))));
+        assert!(ram_pressure(false, Some((4 * gib - 1, 8 * gib))));
+        assert!(!ram_pressure(false, Some((4 * gib, 2 * gib))));
+        assert!(ram_pressure(true, Some((5 * gib, 8 * gib))));
+        assert!(ram_pressure(true, Some((8 * gib, 3 * gib - 1))));
+        assert!(!ram_pressure(true, Some((5 * gib + 1, 3 * gib))));
         for previous in [true, false] {
             assert_eq!(ram_pressure(previous, None), previous);
         }

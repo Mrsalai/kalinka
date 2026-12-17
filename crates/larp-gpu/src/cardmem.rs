@@ -591,12 +591,15 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = host_memory_mb();
     #[cfg(not(windows))]
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = [None::<u64>; 4];
+    let (arena_commit, tex_decommit) = crate::pager::arena_commit_stats();
     tracing::info!(
         pools = %pools,
         ram_mb,
         committed_mb,
         pc_ram_free_mb,
         pc_commit_free_mb,
+        arena_commit_mb = mb(arena_commit),
+        tex_decommit_mb = mb(tex_decommit),
         free_in_layer_heaps_mb = free,
         placed_card_free_mb,
         placed_fixed_tiles_free_mb,
