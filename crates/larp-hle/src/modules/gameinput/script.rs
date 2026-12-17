@@ -10,6 +10,9 @@
 //! ```text
 //! <when> <what>
 //! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//!         | w<seconds>s since the first world frame, confirmed after
+//!           one second of continuous world rendering. This clock keeps
+//!           running even through menus or a frame with few draws.
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -52,6 +55,7 @@ const PRESS: Duration = Duration::from_millis(150);
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum When {
     Seconds(Duration),
+    World(Duration),
     Frame(u64),
 }
 
@@ -98,15 +102,16 @@ fn when(word: &str) -> Result<When, String> {
             .map(When::Frame)
             .map_err(|_| format!("bad frame `{word}`"))
     } else if let Some(seconds) = word.strip_suffix('s') {
+        let (seconds, world) = seconds.strip_prefix('w').map_or((seconds, false), |s| (s, true));
         seconds
             .parse::<f64>()
             .ok()
             .filter(|s| *s >= 0.0)
             .and_then(|s| Duration::try_from_secs_f64(s).ok())
-            .map(When::Seconds)
+            .map(|t| if world { When::World(t) } else { When::Seconds(t) })
             .ok_or_else(|| format!("bad time `{word}`"))
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s` or `f<frame>`)"))
+        Err(format!("`{word}` is no time (<seconds>s, w<seconds>s or f<frame>)"))
     }
 }
 
@@ -171,6 +176,7 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
 struct Scripted {
     host: Box<dyn Source>,
     started: Instant,
+    world_start: Option<Instant>,
     /// Steps still to happen, in file order.
     pending: Vec<Step>,
     buttons: u32,
@@ -178,6 +184,27 @@ struct Scripted {
     releases: Vec<(Instant, u32)>,
     sticks: [Option<(f32, f32)>; 2],
     triggers: [Option<f32>; 2],
+}
+
+// A sparse frame during camera motion must not rewind the route or
+// postpone a stick release. Latch once, after the first sustained scene.
+fn world_elapsed(start: &mut Option<Instant>, now: Instant, drawn: Option<Duration>) -> Option<Duration> {
+    if start.is_none() {
+        *start = now.checked_sub(drawn.filter(|d| *d >= Duration::from_secs(1))?);
+    }
+    start.map(|t| now.saturating_duration_since(t))
+}
+
+#[test]
+fn world_route_ignores_brief_scenes_and_keeps_time_through_sparse_frames() {
+    let mut start = None;
+    let now = Instant::now();
+    let secs = Duration::from_secs;
+    assert_eq!(world_elapsed(&mut start, now, None), None);
+    assert_eq!(world_elapsed(&mut start, now, Some(Duration::from_millis(400))), None);
+    assert_eq!(world_elapsed(&mut start, now + secs(2), Some(secs(2))), Some(secs(2)));
+    assert_eq!(world_elapsed(&mut start, now + secs(5), None), Some(secs(5)));
+    assert_eq!(world_elapsed(&mut start, now + secs(8), Some(secs(1))), Some(secs(8)));
 }
 
 impl Scripted {
@@ -198,7 +225,9 @@ impl Scripted {
         }
         let elapsed = now.saturating_duration_since(self.started);
         let frame = larp_gpu::frame::current();
+        let world = world_elapsed(&mut self.world_start, now, larp_gpu::world_drawn_for());
         let due = |s: &Step| match s.when {
+            When::World(at) => world.is_some_and(|t| t >= at),
             When::Seconds(at) => elapsed >= at,
             When::Frame(at) => frame >= at,
         };
@@ -206,6 +235,11 @@ impl Scripted {
             std::mem::take(&mut self.pending).into_iter().partition(due);
         self.pending = left;
         for step in due {
+            if let When::World(at) = step.when {
+                tracing::info!(frame, requested_ms = at.as_millis() as u64,
+                    elapsed_ms = world.unwrap_or_default().as_millis() as u64,
+                    "input script: world step {}", step.what);
+            }
             tracing::debug!(
                 "input script: frame {frame}, {:.1} s: {}",
                 elapsed.as_secs_f64(),
@@ -329,6 +363,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             Box::new(Scripted {
                 host,
                 started,
+                world_start: None,
                 pending: steps,
                 buttons: 0,
                 releases: Vec::new(),
@@ -340,5 +375,15 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
             host
         }
+    }
+}
+
+#[test]
+fn world_script_moments_are_distinct_and_finite() {
+    assert_eq!(when("w1.25s"), Ok(When::World(Duration::from_millis(1250))));
+    assert_eq!(when("1.25s"), Ok(When::Seconds(Duration::from_millis(1250))));
+    assert_eq!(when("f45"), Ok(When::Frame(45)));
+    for bad in ["w-1s", "wNaNs", "wINFs", "w", "w1", "ws"] {
+        assert!(when(bad).is_err());
     }
 }
