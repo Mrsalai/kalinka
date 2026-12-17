@@ -5644,8 +5644,8 @@ impl Module {
                     // Ubfe(width, offset, value): constant-fold or collapse Ubfe(w, off, x << off) -> x & mask.
                     if opcode == 52
                         && let (Some(w), Some(off)) = (self.int_value(a), self.int_value(b))
-                        && w < 32
-                        && off < 32
+                        && (0..32).contains(&w)
+                        && (0..32).contains(&off)
                     {
                         let (w, off) = (w as u32, off as u32);
                         if w == 0 {
@@ -19232,6 +19232,35 @@ mod pr3145_tests {
             .any(|&id| matches!(&s.m.insts[id as usize].op, Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.unary.f32" && s.m.int_value(args[0]) == Some(7)));
         assert!(!has_binary_f32, "med3(x, 0.0, 1.0) should collapse all FMin/FMax calls");
         assert!(has_sat, "med3(x, 0.0, 1.0) should fold to Saturate(x)");
+    }
+
+    #[test]
+    fn ubfe_with_a_negative_constant_offset_is_not_folded_as_a_small_offset() {
+        // `v_bfe_u32 v, v0, -16, 8` reads bits 16..24 (the offset is taken modulo 32), and the
+        // constants are stored sign-extended, so `-16 < 32` must not pass for a small offset.
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let ptr_i = s.m.global("out_i", s.t.i32, 3);
+        let k8 = s.m.i32(8);
+        let koff = s.m.i32(0xFFFF_FFF0);
+        let kval = s.m.i32(0x1234_5678);
+        let ubfe = s.op(b, "tertiary.i32", Attr::ReadNone, s.t.i32, 52, &[k8, koff, kval]);
+        s.m.store(b, ptr_i, ubfe);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(DEAD | FOLD | REUSE);
+
+        let stored = s.m.blocks[b]
+            .body
+            .iter()
+            .find_map(|&id| match s.m.insts[id as usize].op {
+                Op::Store(_, v) => Some(v),
+                _ => None,
+            })
+            .expect("the store stays");
+        // Either left as the call, or folded to the hardware's (0x12345678 >> 16) & 0xFF.
+        if let Some(k) = s.m.int_value(stored) {
+            assert_eq!(k as u32, 0x34);
+        }
     }
 
     #[test]
