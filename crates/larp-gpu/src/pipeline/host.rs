@@ -1045,7 +1045,49 @@ fn derive_static_param_masks(stages: &[Stage]) -> (u64, u64) {
 /// `shared_shader`.
 fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>]) -> bool {
     const SUN_TILE_HASHES: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
-    matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
+    let [cs] = shaders else { return false };
+    if cs.stage != "compute" {
+        return false;
+    }
+    let hash = cs.hash.as_str();
+    SUN_TILE_HASHES.contains(&hash) || listed_lean_compute(hash, || crate::shader_replace::has(hash, "compute"))
+}
+
+/// Whether compute program `hash` is built lean through the water-tile guard
+/// or `LARP_LEAN_COMPUTE_HASHES`. Not when the program has an active
+/// replacement (`replaced`, asked only for a listed program): the lean build
+/// runs the unpromoted translation, which would leave the shipped replacement
+/// unused (#3090 review).
+fn listed_lean_compute(hash: &str, replaced: impl FnOnce() -> bool) -> bool {
+    let listed =
+        (water_tile_guard_enabled() && WATER_TILE_HASHES.contains(&hash)) || extra_lean_hashes().iter().any(|h| h == hash);
+    listed && !replaced()
+}
+
+/// Water tile list (`1aa247ed3653b616`) and the tiled local-light water
+/// transmission pass (`6f225b641c5b0708`, TV_Tiled_LocalLights). With promoted
+/// bindings these produce black, stair-stepped 16x16 tiles on ocean water on
+/// RDNA (#2516, #2783); `LARP_PROMOTE_BINDINGS=0` clears it. Build only these
+/// unpromoted. Opt out with `LARP_WATER_TILE_GUARD=0`.
+const WATER_TILE_HASHES: [&str; 2] = ["1aa247ed3653b616", "6f225b641c5b0708"];
+
+fn water_tile_guard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(std::env::var("LARP_WATER_TILE_GUARD").as_deref().map(str::trim),
+            Ok("0") | Ok("off") | Ok("false"))
+    })
+}
+
+/// Extra compute shader hashes (16 hex chars, comma separated) to build
+/// unpromoted: `LARP_LEAN_COMPUTE_HASHES=abcd...,1234...`.
+fn extra_lean_hashes() -> &'static [String] {
+    static H: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    H.get_or_init(|| {
+        std::env::var("LARP_LEAN_COMPUTE_HASHES")
+            .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect())
+            .unwrap_or_default()
+    })
 }
 
 /// #2810: enumerate complete stage translations in a fixed order. Each
@@ -1118,7 +1160,7 @@ impl HostPipeline {
         if guarded {
             static LOGGED: std::sync::Once = std::sync::Once::new();
             LOGGED.call_once(|| {
-                tracing::info!(?shaders, "sun-tile guard active: using unpromoted bindings");
+                tracing::info!(?shaders, "sun-tile/water-tile guard active: using unpromoted bindings");
             });
         }
         let lean = if guarded { LeanStages::All } else { LeanStages::None };
@@ -2655,6 +2697,23 @@ mod tests {
         for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
             let shaders = [guard_shader("compute", hash)];
             assert!(sun_tile_lean_compute_guard(&shaders));
+        }
+    }
+
+    #[test]
+    fn water_tile_compute_guard_applies_on_every_vendor() {
+        for hash in WATER_TILE_HASHES {
+            assert!(listed_lean_compute(hash, || false), "{hash}");
+            assert!(!sun_tile_lean_compute_guard(&[guard_shader("pixel", hash)]));
+        }
+    }
+
+    /// The lean build runs the unpromoted translation, which skips replacements: a guarded
+    /// program with an active replacement keeps it (`1aa247ed3653b616` ships one).
+    #[test]
+    fn water_tile_guard_leaves_replaced_programs_alone() {
+        for hash in WATER_TILE_HASHES {
+            assert!(!listed_lean_compute(hash, || true), "{hash}");
         }
     }
 
