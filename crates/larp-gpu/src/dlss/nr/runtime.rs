@@ -30,6 +30,7 @@ const BAD_HASH: &str = "Invalid openNR DLL. Reinstall via Get Runtimes";
 pub(super) const UPDATE: &str = "Update the NVIDIA driver to 610.88 or newer";
 pub(super) const OUT_OF_DATE: u32 = 0xBAD0_000C;
 const MIN_DRIVER: u32 = 61088;
+const NOT_ELIGIBLE: &str = "Requires an eligible NVIDIA RTX GPU on native Windows";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Card {
@@ -579,7 +580,7 @@ fn discover(host: &Host) -> Result<Selection, &'static str> {
         });
     }
     let card = card(Vendor::from(desc.VendorId), crate::host::on_wine(), &model)
-        .ok_or("Requires an eligible NVIDIA RTX GPU on native Windows")?;
+        .ok_or_else(|| amd::refusal(&desc, NOT_ELIGIBLE))?;
     let ngx = crate::dlss::ngx().ok_or(NO_NGX)?;
     let exe = std::env::current_exe().map_err(|_| "Cannot locate the program folder")?;
     let program = exe.parent().ok_or("Cannot locate the program folder")?;

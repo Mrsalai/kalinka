@@ -45,6 +45,8 @@ const BAD_SHADERS: &str = "AMD NR shaders changed. Rerun install-dlss-nr-amd.sh"
 const NO_PROTON: &str = "AMD NR needs Proton (vkd3d-proton)";
 const NO_CARD: &str = "AMD NR requires a Radeon RX 9000 GPU";
 const NO_LAYOUT: &str = "AMD NR parameter maps have no known layout";
+/// `neural_rendering = on` on a card this route serves: say which value works.
+const CHOOSE_AMD: &str = "This AMD GPU needs Neural Rendering set to AMD";
 
 /// `dlssnr_core.dll`: `artifacts/optiscaler/nr/_nvngx.dll` as DLSSNR-AMD's own
 /// `linux/build/build_optiscaler_nr.sh` builds it at commit 9419050 of
@@ -105,19 +107,33 @@ pub(in crate::dlss::nr) struct Install {
     _models: Vec<LocalCopy>,
 }
 
+/// Whether the process runs under Wine, and whether this adapter is one the
+/// AMD route serves.
+fn served(desc: &DXGI_ADAPTER_DESC1) -> (bool, bool) {
+    let wine = crate::host::on_wine();
+    let card = amd_card(
+        Vendor::from(desc.VendorId),
+        wine,
+        &String::from_utf16_lossy(&desc.Description),
+    );
+    (wine, card)
+}
+
+/// The NGX routes' refusal. On a card the AMD route serves, `on` was asked
+/// where `amd` was meant, so say so instead of naming NVIDIA.
+pub(super) fn refusal(desc: &DXGI_ADAPTER_DESC1, nvidia: &'static str) -> &'static str {
+    if served(desc).1 { CHOOSE_AMD } else { nvidia }
+}
+
 pub(super) fn discover(
     host: &crate::host::Host,
     desc: &DXGI_ADAPTER_DESC1,
 ) -> Result<Install, &'static str> {
-    let wine = crate::host::on_wine();
+    let (wine, card) = served(desc);
     if !wine {
         return Err(NO_PROTON);
     }
-    if !amd_card(
-        Vendor::from(desc.VendorId),
-        wine,
-        &String::from_utf16_lossy(&desc.Description),
-    ) {
+    if !card {
         return Err(NO_CARD);
     }
     if !interop(&host.device) {
@@ -613,8 +629,16 @@ mod tests {
     #[test]
     fn errors_fit_one_f10_row() {
         for why in [
-            MISSING, BAD_CORE, NO_MODEL, BAD_MODEL, NO_SHADERS, BAD_SHADERS, NO_PROTON, NO_CARD,
+            MISSING,
+            BAD_CORE,
+            NO_MODEL,
+            BAD_MODEL,
+            NO_SHADERS,
+            BAD_SHADERS,
+            NO_PROTON,
+            NO_CARD,
             NO_LAYOUT,
+            CHOOSE_AMD,
         ] {
             assert!(
                 format!("{why}. Restart to retry.").chars().count() <= 74,
