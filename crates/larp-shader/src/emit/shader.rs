@@ -1051,6 +1051,13 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            if self.threads.is_some()
+                && self.mesh.is_none()
+                && self.geometry.is_none()
+                && super::by_hash::screen_probe_reuse(super::by_hash::current_hash())
+            {
+                self.m.reuse_screen_probe_values(passes);
+            }
             if (self.threads.is_some() || self.pixel)
                 && self.mesh.is_none()
                 && self.geometry.is_none()

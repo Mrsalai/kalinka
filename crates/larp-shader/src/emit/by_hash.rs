@@ -994,7 +994,23 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(prof.tag());
         any = true;
     }
+    if screen_probe_reuse(h) {
+        f.u64(0x5052_4f42_455f_5631); // PROBE_V1
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+// CS_ScreenProbes_ActivateRays. Use this same predicate when forming the cache key.
+pub(super) fn screen_probe_reuse(h: u64) -> bool {
+    h == 0x39f0_e9ae_b156_a61c
+}
+
+#[test]
+fn screen_probe_reuse_only_targets_ray_activation() {
+    assert!(screen_probe_reuse(0x39f0_e9ae_b156_a61c));
+    assert!(!screen_probe_reuse(0x39f0_e9ae_b156_a61d));
+    assert!(!screen_probe_reuse(0));
 }
 
 fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
