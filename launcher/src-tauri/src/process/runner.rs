@@ -282,8 +282,21 @@ impl Runner {
                 }
                 crate::pcsetup::repair_bundled_promoted_sidecars(config, root);
                 warn_foreign_shaders(config, root, output);
+                let program = PathBuf::from(first.get_program());
+                if config.launch.recording_alias
+                    && program == config.paths.larp_exe
+                    && !program
+                        .file_name()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("larp.exe"))
+                    && !crate::platform::is_wrapper_runner(&program)
+                {
+                    output.note(
+                        "Could not create larp.exe beside vodka.exe; starting vodka.exe instead. An existing larp.exe was left untouched - delete it manually if it is a stale alias.",
+                    );
+                }
                 if nvidia {
-                    ensure_nvprofile(&config.paths.larp_exe, root, output);
+                    // The driver profile is per image path, so the alias needs its own.
+                    ensure_nvprofile(&program, root, output);
                 }
             }
             Kind::Shaders => {

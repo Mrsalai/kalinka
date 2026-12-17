@@ -1,4 +1,5 @@
 use super::*;
+use crate::platform::recording_alias;
 
 #[test]
 fn playtest_export_matches_full_and_play_without_writing() {
@@ -797,4 +798,69 @@ fn powershell_quoting_doubles_every_quote_powershell_reads_as_one() {
         ps_single_quote("\u{2018}a\u{201A}b\u{201B}"),
         "'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'"
     );
+}
+
+#[test]
+fn recording_alias_links_larp_exe_and_never_deletes_a_foreign_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let exe = temp.path().join("vodka.exe");
+    fs::write(&exe, b"one").unwrap();
+    let alias = recording_alias(&exe).unwrap();
+    assert_eq!(alias, temp.path().join("larp.exe"));
+    assert_eq!(fs::read(&alias).unwrap(), b"one");
+    assert_eq!(recording_alias(&exe).unwrap(), alias);
+
+    // A different build's larp.exe in the same folder is never deleted:
+    // the alias is refused and the file is left exactly as it was.
+    fs::remove_file(&alias).unwrap();
+    fs::write(&alias, b"other build").unwrap();
+    assert!(recording_alias(&exe).is_err());
+    assert_eq!(fs::read(&alias).unwrap(), b"other build");
+
+    // Once it is removed by hand the alias is created again. An update
+    // of vodka.exe then makes the stale alias refuse (leftover from an
+    // older build) instead of being silently replaced.
+    fs::remove_file(&alias).unwrap();
+    assert_eq!(fs::read(recording_alias(&exe).unwrap()).unwrap(), b"one");
+    fs::remove_file(&exe).unwrap();
+    fs::write(&exe, b"two!").unwrap();
+    assert!(recording_alias(&exe).is_err());
+    assert_eq!(fs::read(&alias).unwrap(), b"one");
+    fs::remove_file(&alias).unwrap();
+    assert_eq!(fs::read(recording_alias(&exe).unwrap()).unwrap(), b"two!");
+
+    // A core already named larp.exe is started as it is.
+    assert_eq!(recording_alias(&alias).unwrap(), alias);
+}
+
+#[test]
+fn recording_alias_keeps_the_medal_shim_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let vodka = root.join("vodka.exe");
+    let larp = root.join("larp.exe");
+    let mut shim = b"MZ".to_vec();
+    shim.extend("VODKA-MEDAL-SHIM".encode_utf16().flat_map(u16::to_le_bytes));
+    fs::write(&vodka, &shim).unwrap();
+    fs::write(&larp, b"the real runner").unwrap();
+
+    // The shim already starts the real build as larp.exe: start the shim as
+    // configured and never replace larp.exe with a link to the shim.
+    assert_eq!(recording_alias(&vodka).unwrap(), vodka);
+    assert_eq!(fs::read(&vodka).unwrap(), shim);
+    assert_eq!(fs::read(&larp).unwrap(), b"the real runner");
+
+    let mut cfg = shader_config(root);
+    cfg.paths.larp_exe = vodka.clone();
+    cfg.launch.recording_alias = true;
+    let play = prepare_command(&cfg, root, Kind::Play).unwrap();
+    assert_eq!(PathBuf::from(play.get_program()), vodka);
+    let shaders = prepare_command(&cfg, root, Kind::Shaders).unwrap();
+    assert_eq!(PathBuf::from(shaders.get_program()), vodka);
+    assert_eq!(fs::read(&larp).unwrap(), b"the real runner");
+
+    // With no target beside the shim, no recursive larp.exe is created.
+    fs::remove_file(&larp).unwrap();
+    assert_eq!(recording_alias(&vodka).unwrap(), vodka);
+    assert!(!larp.exists());
 }
