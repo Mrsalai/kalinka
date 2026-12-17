@@ -28,11 +28,18 @@ include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
 pub(crate) const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 
-// The published v0.7.2 pack is unchanged in v0.7.3. Pin one digest over
-// the sorted release manifest (name, NUL, binary SHA-256), including the
-// guarded variant. Regenerate with bundled_shader_fingerprint when shipping
-// changed replacements. Launcher-only builds never read Cargo's DXC outputs.
-const SHADER_PACK_SHA256: &str = "0fa6e8f72eff21e413135767c7817a0e5c7a4218c5299b8c17e45dd4eca0fbd5";
+// Digest of the published v0.7.7 pack (v0.7.7 changed 6871d6e4b3ac9a10 and
+// added 6f225b641c5b0708). Pin one digest over the sorted release manifest
+// (name, NUL, binary SHA-256), including the guarded variant. Regenerate with
+// bundled_shader_fingerprint when shipping changed replacements, then update
+// SHADER_PACK_MANIFEST_SHA256. Launcher-only builds never read Cargo's DXC outputs.
+const SHADER_PACK_SHA256: &str = "7a4e5a2b98977793435c6bea07a83c7c9da75c30f432205cad1fa90f8831c6d1";
+
+// Digest of the manifest names SHADER_PACK_SHA256 was generated for. A change
+// to shaders/replace fails shader_pack_digest_matches_manifest until the pack
+// digest is regenerated (#3755: a stale digest flagged every clean pack).
+#[cfg(test)]
+const SHADER_PACK_MANIFEST_SHA256: &str = "b7168fa896e15e8bddf25eabad717462b6181418c9e37aee60da8a6c9989ab2a";
 
 fn shader_fingerprint(dir: &Path, names: &[&str]) -> Result<String> {
     shader_fingerprint_with(dir, names, |_| None)
@@ -1123,6 +1130,21 @@ mod shared_tests {
     fn bundled_shader_fingerprint() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
         assert_eq!(bundled_fingerprint(&dir).unwrap(), SHADER_PACK_SHA256);
+    }
+
+    #[test]
+    fn shader_pack_digest_matches_manifest() {
+        use sha2::{Digest, Sha256};
+        let mut manifest = Sha256::new();
+        for name in bundled_names() {
+            manifest.update(name.as_bytes());
+            manifest.update([0]);
+        }
+        assert_eq!(
+            format!("{:x}", manifest.finalize()),
+            SHADER_PACK_MANIFEST_SHA256,
+            "shaders/replace changed: regenerate SHADER_PACK_SHA256 from the release pack, then this manifest digest"
+        );
     }
 
     #[test]
