@@ -270,6 +270,8 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// The selected adapter's PCI IDs. No driver query after device loss.
+    adapter_ids: (u32, u32),
     /// Use the unoptimized tiled-shadow shader on affected Blackwell drivers.
     shadow_od: bool,
 }
@@ -2057,13 +2059,50 @@ pub(crate) fn frame_thread() {
     }
 }
 
+// Localized DXGI descriptions can contain line breaks before the HRESULT.
+// The launcher parses only the failure header, never arbitrary later output.
+fn clean_reason(error: &windows::core::Error) -> String {
+    error.to_string().replace(['\r', '\n'], " ")
+}
+
+// Preserve the actual query result even if the DRED list exceeds the
+// launcher's line limit (#2070). Only a device loss gets the prefix.
+fn with_removal_prefix(text: &mut String, code: u32, (vendor, device): (u32, u32)) {
+    text.insert_str(0, &format!("removed_hr=0x{code:08X}; adapter={vendor:04X}:{device:04X}; "));
+}
+
+#[test]
+fn failure_header_uses_the_queried_code_only_for_device_loss() {
+    let (text, removed) = failure_details("submission failed".into(), None::<&str>, String::new);
+    assert!(!removed);
+    assert_eq!(text, "submission failed");
+    let (mut text, removed) = failure_details("submission failed".into(), Some("lost"), String::new);
+    assert!(removed);
+    with_removal_prefix(&mut text, 0x887a0007, (0x1002, 0x1234));
+    assert!(text.starts_with("removed_hr=0x887A0007; adapter=1002:1234; submission failed; "));
+}
+
+#[test]
+fn the_removal_hresult_stays_on_the_failure_header() {
+    for newline in ["\r", "\n", "\r\n"] {
+        let message = format!("Problema interno{newline}del driver");
+        let error = windows::core::Error::new(windows::core::HRESULT(0x887a0020u32 as i32), message.as_str());
+        let reason = clean_reason(&error);
+        let (mut text, _) = failure_details("host GPU device removed".into(), Some(reason), String::new);
+        with_removal_prefix(&mut text, 0x887a0020, (0x10de, 0xabc));
+        assert!(!text.contains(['\r', '\n']));
+        assert!(text.starts_with("removed_hr=0x887A0020; adapter=10DE:0ABC; host GPU device removed; "));
+        assert!(text.contains("; device removed: Problema interno"));
+    }
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let host = host();
     // SAFETY: a plain query.
-    let reason = host.and_then(|h| unsafe { h.device.GetDeviceRemovedReason() }.err());
+    let reason = host.and_then(|h| unsafe { h.device.GetDeviceRemovedReason() }.err()).map(|e| clean_reason(&e));
     finish_failure(host, failure_details(what.to_string(), reason, String::new))
 }
 
@@ -2095,6 +2134,10 @@ fn signal_result<T, E: std::fmt::Display, D: std::fmt::Display>(
 
 fn finish_failure(host: Option<&Host>, (mut text, removed): (String, bool)) -> ! {
     if removed {
+        // SAFETY: a plain query; the removal reason does not change once set.
+        if let Some(error) = host.and_then(|h| unsafe { h.device.GetDeviceRemovedReason() }.err()) {
+            with_removal_prefix(&mut text, error.code().0 as u32, host.map_or((0, 0), |h| h.adapter_ids));
+        }
         log_removal_context();
     }
     if let Some(host) = host {
@@ -2813,6 +2856,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             messages,
             presenter: Mutex::new(None),
             adapter,
+            adapter_ids: (desc.VendorId, desc.DeviceId),
             shadow_od: policy.shadow_od,
         })
     }
@@ -13432,7 +13476,7 @@ impl Host {
             let (marks, fence) = signal_result(
                 signalled,
                 // SAFETY: a plain query on the device that submitted these runs.
-                || unsafe { self.device.GetDeviceRemovedReason() }.err(),
+                || unsafe { self.device.GetDeviceRemovedReason() }.err().map(|e| clean_reason(&e)),
                 || format!("{}{}", self.removal_data(runs), last_notes(runs)),
                 |details| finish_failure(Some(self), details),
             );

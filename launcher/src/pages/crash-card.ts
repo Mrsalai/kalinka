@@ -8,8 +8,16 @@ import { esc } from '../ui'
 import { views } from '../views'
 
 export function renderCrashCard(crash: Crash): string {
-  const code = crash.exitCode == null ? '' : '0x' + crash.exitCode.toString(16).toUpperCase().padStart(8, '0')
-  const details = [code, crash.faultingModule].filter(Boolean).join(' · ')
+  // The reported exception may precede a different process exit status.
+  const codes = [crash.exceptionCode, crash.exitCode]
+    .filter((code, index): code is number => code != null && (!index || code !== crash.exceptionCode))
+    .map(code => '0x' + code.toString(16).toUpperCase().padStart(8, '0'))
+    .join(' → ')
+  const offset = crash.faultingOffset
+  const site = crash.faultingModule && offset != null && Number.isSafeInteger(offset) && offset >= 0
+    ? crash.faultingModule + '+0x' + offset.toString(16)
+    : crash.faultingModule
+  const details = [codes, site, crash.deviceRemovalReason].filter(Boolean).join(' · ')
   const title = crash.confidence === 'unknown'
     ? tx('Possible cause · {0}', t(crash.likelyCause))
     : tx(crash.likelyCause)

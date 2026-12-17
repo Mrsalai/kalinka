@@ -21,6 +21,7 @@ pub(crate) struct Crash {
     /// another status (0xC0000409 after an access violation), if any.
     exception_code: Option<u32>,
     faulting_module: Option<String>,
+    device_removal_reason: Option<&'static str>,
     faulting_offset: Option<u64>,
     likely_cause: &'static str,
     next_steps: Vec<&'static str>,
@@ -167,6 +168,11 @@ pub(super) fn classify(
         exit_code,
         exception_code: primary.map(|(code, _)| code),
         faulting_module: module.map(str::to_owned),
+        device_removal_reason: if hex == 0x887a_0005 {
+            super::removal_reason(header)
+        } else {
+            None
+        },
         faulting_offset: site.map(|(_, offset)| offset),
         likely_cause,
         next_steps,
@@ -419,6 +425,24 @@ mod tests {
         // On stderr a later fault replaces an earlier one of the same child.
         let crash = card(FAST_FAIL, &[DRIVER_AV, "larp: unhandled exception 0xc0000409 at vodka.exe+0x10"], None);
         assert_eq!((crash.exception_code, crash.faulting_module.as_deref()), (None, Some("vodka.exe")));
+    }
+
+    #[test]
+    fn device_removal_card_keeps_only_the_verified_reason() {
+        let header =
+            "larp: host GPU failure: Present; device removed: Problema interno (0x887A0020)";
+        let crash = card(0x887a_0005, &[header], None);
+        let value = serde_json::to_value(crash).unwrap();
+        assert_eq!(
+            value["deviceRemovalReason"],
+            "DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887A0020)"
+        );
+        assert_eq!(card(1, &[header], None).device_removal_reason, None);
+        let debug = header.replace("device removed:", "debug layer:");
+        assert_eq!(
+            card(0x887a_0005, &[&debug], None).device_removal_reason,
+            None
+        );
     }
 
     #[test]

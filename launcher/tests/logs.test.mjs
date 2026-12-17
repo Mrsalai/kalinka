@@ -127,6 +127,17 @@ test('crash copy is escaped, conditional on confidence, ordered and honest about
   assert.match(html, /<ol>.*Try &lt;one&gt;.*Try two\..*<\/ol>/)
   assert.match(html, /0xC0000005 · driver\.dll/)
   assert.match(renderCrashCard({ ...crash, exitCode: 1 }), /0x00000001/)
+  const first = { ...crash, exceptionCode: 0xc0000005, exitCode: 0xc0000409, faultingOffset: 0x460be7 }
+  assert.match(renderCrashCard(first), /0xC0000005 → 0xC0000409 · driver\.dll\+0x460be7/)
+  assert.match(renderCrashCard({ ...first, exitCode: null, faultingOffset: 0 }), /0xC0000005 · driver\.dll\+0x0/)
+  assert.doesNotMatch(renderCrashCard({ ...first, faultingModule: null }), /460be7/)
+  assert.doesNotMatch(renderCrashCard({ ...first, faultingOffset: 2 ** 60 }), /driver\.dll\+/)
+  assert.doesNotMatch(renderCrashCard({ ...first, exitCode: first.exceptionCode }), /→/)
+  const deviceRemovalReason = 'DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887A0020)'
+  const combined = renderCrashCard({ ...first, deviceRemovalReason })
+  assert.ok(combined.includes('driver.dll+0x460be7 · ' + deviceRemovalReason))
+  const gpu = renderCrashCard({ ...crash, exitCode: 0x887a0005, faultingModule: null, deviceRemovalReason })
+  assert.ok(gpu.includes('0x887A0005') && gpu.includes(deviceRemovalReason))
   const unknown = renderCrashCard({ ...crash, confidence: 'unknown', exitCode: null, faultingModule: null })
   assert.match(unknown, /Possible cause · A &lt;fault&gt; &amp; a warning\./)
   assert.doesNotMatch(unknown, /<code|0x|driver\.dll|null/)

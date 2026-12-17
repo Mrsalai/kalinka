@@ -165,6 +165,12 @@ pub(super) fn loader_failure_header(tail: &str) -> Option<&str> {
 // operation and DRED, before any free-form debug message. Keep only the code.
 pub(super) fn removal_reason(header: &str) -> Option<&'static str> {
     let failure = header.strip_prefix("larp: host GPU failure: ")?;
+    // New runtimes put the queried HRESULT first. Do not search arbitrary
+    // breadcrumbs or debug-layer text for a lookalike field.
+    if let Some(fields) = failure.strip_prefix("removed_hr=0x") {
+        let (code, _) = fields.split_once("; ")?;
+        return removal_name(code);
+    }
     let mut fields = failure.split("; ").skip(1).take_while(|field| {
         !field.starts_with("debug layer:") && !field.starts_with("no debug layer messages")
     });
@@ -177,9 +183,14 @@ pub(super) fn removal_reason(header: &str) -> Option<&'static str> {
     if description.trim().is_empty() || description.contains("0x") || description.contains("0X") {
         return None;
     }
+    removal_name(code.strip_suffix(')')?)
+}
+
+fn removal_name(code: &str) -> Option<&'static str> {
     match code {
-        "887A0006)" => Some("DXGI_ERROR_DEVICE_HUNG (0x887A0006)"),
-        "887A0007)" => Some("DXGI_ERROR_DEVICE_RESET (0x887A0007)"),
+        "887A0006" => Some("DXGI_ERROR_DEVICE_HUNG (0x887A0006)"),
+        "887A0007" => Some("DXGI_ERROR_DEVICE_RESET (0x887A0007)"),
+        "887A0020" => Some("DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887A0020)"),
         _ => None,
     }
 }

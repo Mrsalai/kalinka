@@ -571,6 +571,18 @@ fn play_removal_preserves_only_the_terminal_device_reason() {
     let generic = removed(&[]);
     assert_eq!(removed(&[GPU_HUNG]), HUNG_NOTICE);
     assert_eq!(removed(&[&reset]), RESET_NOTICE);
+    let internal = GPU_HUNG.replace(
+        "Fehler (0x887A0006)",
+        "Problema interno del driver (0x887A0020)",
+    );
+    assert_eq!(
+        removed(&[&internal]),
+        "GPU failure (0x887A0005). DXGI_ERROR_DRIVER_INTERNAL_ERROR (0x887A0020)."
+    );
+    assert_eq!(
+        removed(&[&internal.replace("887A0020", "887A00200")]),
+        generic
+    );
     let quoted = format!("  title said: {GPU_HUNG}");
     let header = reset.split_once("; no debug layer").unwrap().0;
     let debug = format!("{header}; debug layer: previous error (0x887A0006)");
@@ -848,6 +860,15 @@ fn shader_prepare_crashes_get_their_own_advice() {
     let message = diagnose_run(Kind::Shaders, Some(0xC000_0005_u32 as i32), None, "");
     assert!(message.contains("Prepare Shaders again"), "{message}");
     assert!(!message.contains("MFG"), "{message}");
+}
+
+#[test]
+fn removal_code_precedes_a_truncated_dred_report() {
+    let line = "larp: host GPU failure: removed_hr=0x887A0006; adapter=10DE:0ABC; breadcrumbs [truncated]";
+    assert_eq!(removal_reason(line), Some("DXGI_ERROR_DEVICE_HUNG (0x887A0006)"));
+    assert_eq!(removal_reason(&line.replace("0006;", "00060;")), None);
+    assert_eq!(removal_reason(&line.replace("removed_hr", "debug layer: removed_hr")), None);
+    assert_eq!(removal_reason(&line.replace("0006;", "0005;")), None);
 }
 
 #[test]
