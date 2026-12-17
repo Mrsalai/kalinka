@@ -734,10 +734,40 @@ fn guide_transitions(
     Some(())
 }
 
+/// The camera's pitch at the last upscaler dispatch, in degrees (up
+/// positive), as f32 bits; and when it was taken, in ms since [`LOOK_START`].
+static LOOK_PITCH: AtomicU32 = AtomicU32::new(0);
+static LOOK_AT_MS: AtomicU64 = AtomicU64::new(0);
+static LOOK_START: OnceLock<Instant> = OnceLock::new();
+
+/// Notes the camera's pitch from the title's camera (rows right, up, back;
+/// the world's up is +Z): looking along -back, its height is -back.z.
+fn note_look() {
+    let Some(camera) = CAMERA_SOURCE.get().and_then(|read| read()) else { return };
+    let up = -camera.matrix[2][2];
+    if !up.is_finite() || up.abs() > 1.001 {
+        return;
+    }
+    let pitch = up.clamp(-1.0, 1.0).asin().to_degrees();
+    let start = LOOK_START.get_or_init(Instant::now);
+    LOOK_PITCH.store(pitch.to_bits(), Relaxed);
+    LOOK_AT_MS.store(start.elapsed().as_millis() as u64 + 1, Relaxed);
+}
+
+/// How far up the camera looks, in degrees (-90 straight down, 90 straight
+/// up), as of the last upscaler dispatch; `None` without a camera hook, or
+/// when none came in the last second (menus, loading, no upscaler).
+pub fn look_pitch() -> Option<f32> {
+    let at = LOOK_AT_MS.load(Relaxed);
+    let now = LOOK_START.get()?.elapsed().as_millis() as u64 + 1;
+    (at != 0 && now.saturating_sub(at) < 1000).then(|| f32::from_bits(LOOK_PITCH.load(Relaxed)))
+}
+
 /// The title's upscaler dispatch was answered on `list`, the host side of
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    note_look();
     let Some(epoch) = capture_epoch() else { return };
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_copy(d.depth), crate::resource::host_copy(d.vectors)) else {

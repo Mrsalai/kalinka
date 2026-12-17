@@ -151,6 +151,16 @@ pub enum LastInput {
 /// [`LastInput`] encoded as a u8; 0 until any input is seen.
 static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// Left-stick magnitude (0..1) of the merged pad state the title reads
+/// (host pad, HID PlayStation pad and keyboard-to-pad keys): the footstep
+/// pulse generator uses it to know when the player is walking or running.
+static WALK_INPUT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The latest merged left-stick magnitude, 0..1.
+pub(crate) fn walk_magnitude() -> f32 {
+    f32::from_bits(WALK_INPUT.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 impl LastInput {
     const fn code(self) -> u8 {
         match self {
@@ -190,6 +200,16 @@ pub fn xinput_connected() -> bool {
     {
         false
     }
+}
+
+/// How heavy the rain falls on the player now (0 dry, or indoors, or in a
+/// mission; 1 a downpour), from the title's weather: the DualSense's
+/// actuators play it as taps (`dualsense` rain haptics).
+pub fn set_rain_haptics(level: f32) {
+    #[cfg(windows)]
+    dualsense::set_rain_haptics(level);
+    #[cfg(not(windows))]
+    let _ = level;
 }
 
 /// Whether DualSenses get the PS5 build's behaviour through SDL (`dualsense`,
@@ -2003,7 +2023,13 @@ impl State {
             note_input(LastInput::KeyboardMouse);
         }
         let typed = self.taps.poll(typed, retain_taps, now);
-        self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
+        let merged_pad = with_keys(pad, &typed);
+        let mag = (merged_pad.left_x * merged_pad.left_x
+            + merged_pad.left_y * merged_pad.left_y)
+            .sqrt()
+            .clamp(0.0, 1.0);
+        WALK_INPUT.store(mag.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        self.update(devices, PAD, Some(Value::Pad(merged_pad)), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -2550,6 +2576,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if playstation::enabled() {
         playstation::set_levels(feedback, left_trigger, right_trigger);
     }
+    dualsense::note_rumble_levels(low, high);
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls

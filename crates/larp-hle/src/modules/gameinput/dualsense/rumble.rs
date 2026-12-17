@@ -79,13 +79,21 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// `LARP_DS_GENTLE_RUMBLE=1` (upstream #759/#724): below 0.1 the small motor
+/// follows the requested strength instead of the PS5 curve's ~42% floor.
+fn gentle_rumble() -> bool {
+    static GENTLE: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| super::env::flag("LARP_DS_GENTLE_RUMBLE"));
+    *GENTLE
+}
+
 /// The PS5's split of strength `x`: (heavy, light).
 fn ps5_split(x: f32) -> (f32, f32) {
     let v = if x.is_nan() || x < 0.0 { 0.0 } else { x.min(1.0) };
     if v == 0.0 {
         (0.0, 0.0)
     } else if v < 0.1 {
-        (0.0, v * 5.833_333_5 + 0.416_666_7)
+        (0.0, if gentle_rumble() { v } else { v * 5.833_333_5 + 0.416_666_7 })
     } else if v < 0.9 {
         (v * 0.925 + 0.075, 0.0)
     } else {
