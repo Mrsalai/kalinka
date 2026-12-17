@@ -139,7 +139,7 @@ impl Runner {
         let mut output = Output {
             installation,
             app,
-            log,
+            log: std::io::BufWriter::new(log),
             history: self.history.clone(),
             status: Status::starting(kind),
         };
