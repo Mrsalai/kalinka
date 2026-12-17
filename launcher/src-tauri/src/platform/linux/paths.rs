@@ -326,6 +326,18 @@ mod tests {
         );
     }
     #[test]
+    fn proton_check_requires_an_executable_launcher() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let proton = t.path().join("proton");
+        std::fs::write(&proton, "").unwrap();
+        for (mode, ok) in [(0o644, false), (0o755, true)] {
+            std::fs::set_permissions(&proton, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(check_path("proton", t.path()).is_ok(), ok, "{mode:o}");
+        }
+    }
+
+    #[test]
     fn no_ancestor_discovery_or_escaping_scripts() {
         let t = tempfile::tempdir().unwrap();
         let r = t.path();
@@ -366,7 +378,16 @@ pub(crate) fn check_path(key: &str, path: &Path) -> Result<()> {
                 let p = env.expand(path)?;
                 match key {
                     "wine" => ensure!(p.is_file(), "Select the Wine executable"),
-                    "proton" => ensure!(p.join("proton").is_file(), "Choose a Proton installation"),
+                    "proton" => {
+                        let proton = p.join("proton");
+                        ensure!(proton.is_file(), "Choose a Proton installation");
+                        use std::os::unix::fs::PermissionsExt;
+                        ensure!(
+                            std::fs::metadata(&proton)?.permissions().mode() & 0o111 != 0,
+                            "The proton launcher is not executable: {}",
+                            proton.display()
+                        );
+                    }
                     "fsr" => ensure!(p.is_dir(), "Choose the FSR runtime folder"),
                     _ => {
                         crate::config::writable_dir(&env.resolved(&p)?)?;
