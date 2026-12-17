@@ -441,11 +441,20 @@ fn native_mfg_card() -> Option<u32> {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
         factory.EnumAdapters1(0).ok()?.GetDesc1().ok()?
     };
-    (desc.VendorId == 0x10de && desc.DeviceId >= 0x2B00).then_some(desc.DeviceId)
+    crate::vendor::native_mfg_device(desc.VendorId, desc.DeviceId)
 }
 
 /// The MFG Unlocker's DLL is loaded ([`load_mfg_unlocker`]).
 static MFG_UNLOCKER_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Raw residency, independent of the generated-frame multiplier policy.
+pub(crate) fn mfg_unlocker_resident() -> bool {
+    MFG_UNLOCKER_LOADED.load(Relaxed)
+}
+
+fn unlocker_multiplier(resident: bool, most: Option<&str>) -> bool {
+    resident && most.map(str::trim) != Some("1")
+}
 
 /// Whether the MFG Unlocker is loaded: it changes the generated-frame count
 /// inside DLSS-G, while Streamline still reports the card's own most (one on
@@ -453,8 +462,7 @@ static MFG_UNLOCKER_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::A
 /// Streamline refuses is still stepped down ([`stepped_down_max`]).
 /// `LARP_MFG_STREAMLINE_MOST=1` holds to Streamline's most anyway (#198).
 pub(crate) fn mfg_unlocker_loaded() -> bool {
-    MFG_UNLOCKER_LOADED.load(Relaxed)
-        && !matches!(std::env::var("LARP_MFG_STREAMLINE_MOST").as_deref().map(str::trim), Ok("1"))
+    unlocker_multiplier(mfg_unlocker_resident(), std::env::var("LARP_MFG_STREAMLINE_MOST").ok().as_deref())
 }
 
 fn dlss_int8_modes(value: &str) -> Result<Option<(&'static str, &'static str)>, ()> {
@@ -1363,6 +1371,14 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::{dlss_int8_ini, dlss_int8_modes};
+
+    #[test]
+    fn multiplier_mask_does_not_define_residency() {
+        assert!(!super::unlocker_multiplier(false, None));
+        assert!(super::unlocker_multiplier(true, None));
+        assert!(super::unlocker_multiplier(true, Some("0")));
+        assert!(!super::unlocker_multiplier(true, Some(" 1 ")));
+    }
 
     #[test]
     fn support_error_keeps_the_probe_result_and_only_its_remedy() {

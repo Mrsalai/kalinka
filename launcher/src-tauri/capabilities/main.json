@@ -11,6 +11,7 @@
     "core:window:allow-is-maximized",
     "core:webview:allow-set-webview-zoom",
     "dialog:allow-open",
-    "dialog:allow-ask"
+    "dialog:allow-ask",
+    "dialog:allow-save"
   ]
 }

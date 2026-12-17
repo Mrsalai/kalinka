@@ -2,9 +2,9 @@
 
 ## 0.8.0
 
-Built on 0.7.3 (merged from upstream; where both had the same fix, 0.7.3's version is kept when it is the more complete one) with the open community fixes below merged and reviewed. None of it has been checked in the running game.
+Built on 0.7.7 (merged from upstream; where both had the same fix, upstream's version is kept when it is the more complete one) with the open community fixes below merged and reviewed. None of it has been checked in the running game.
 
-**Upgrading from 0.7.3:** shaders are prepared again once. This release changes the shader translator (FMA split, ray-query stubs), the pipeline keys and some replacement shaders, so 0.7.3's zero-rebuild cache does not carry over.
+**Upgrading from 0.7.7:** shaders are prepared again once. This release changes the shader translator (FMA split, ray-query stubs), the pipeline keys and some replacement shaders, so upstream's zero-rebuild cache and shipped shader profiles do not carry over.
 
 Merging 0.7.3, where both changed the same thing:
 - Storage workers stay level with the list translators by default (#1194; `LARP_DSTORAGE_PRIORITY=normal` opts out, and 0.7.3's `match` still works), inside 0.7.3's burst workers.
@@ -14,6 +14,17 @@ Merging 0.7.3, where both changed the same thing:
 - The Standard-layout reload fix from 0.7.3 works together with the last-route memory (#1304, #1403).
 - 0.7.3's ray-tracing build barriers replace the #1330 batch-split reuse.
 - The DLSS 5 Swapper toggle sits next to 0.7.3's built-in DLSS 5 Neural Rendering in Settings → Upscaling. They are separate options.
+
+Merging 0.7.4 to 0.7.7, where both changed the same thing:
+- Upstream took these fixes from this branch, so its versions are used: the XMA quant-step fix (#1020), the secondary sampler mip bias (#1099), Frame Warp in F10, and the compaction threshold (#1008).
+- Translator threads use 0.7.6's cap of 8 (#1896 driving stalls) instead of #1035's 12. Our multi-CCD core split is kept.
+- Pager: 0.7.7's elastic budget holds at its ceiling instead of our `may_rise` step.
+- Heap feed: 0.7.7's flush-first `put_direct` replaces the #1209 O(1) check; the #1209 gap guard is kept.
+- XeLL pacing before the game tick (#1011) is rebuilt on 0.7.7's XeSS FG startup states.
+- DLSS keeps the spare feature across upscaler rebuilds (#962) alongside 0.7.7's idle SR release.
+- Pipeline blobs keep the no-copy read (#1321) with 0.7.7's disk-load counts.
+- `LARP_PIPELINE_SKIP_NEW_MS` (opt-in) works inside 0.7.7's `wait_until_ready`.
+- The ray-query stubs (GTX 16) are part of 0.7.7's translator key, appended only when they are on.
 
 - Crashes: use-after-free in async calls, faults inside the crash handler, freed descriptor slots reused while the GPU still read them, an empty frame context pool (#1237), low address space at startup (#1198, #1353, #1374), diagnostics builds no longer bypass the persistent descriptor fast path (#794), and unresolved imports now named in the launcher (#1325).
 - NVIDIA rendering: ray-traced effects on GTX 16 cards without DXR 1.1, subtitles kept out of frame generation at 4K, a stalled DLSS-G picture now recovers, the secondary texture LOD bias is honoured, thick volume textures use the right layout, and non-pooled 2D RGBA/R10G10B10A2 render targets on NVIDIA can be placed in exact-sized private heaps. Opt-in: `LARP_PLACED_RT=1` (placed render targets, #989), `LARP_FG_WIRES=1` (fences in frame generation), `LARP_PIPELINE_SKIP_NEW_MS` (new-pipeline hitches), and a DLSS road speckle filter (#143).
