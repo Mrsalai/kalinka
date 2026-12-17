@@ -182,6 +182,13 @@ float3 decode_gbuf_normal(float3 rgb)
     return decode_oct(mad(0.000488400517f, float2(v & 4095u, (v >> 12u) & 4095u), -1.0f));
 }
 
+// The kind of surface the title keeps histories apart by.
+uint surface_class(uint matFlags)
+{
+    const uint id = matFlags & 7u;
+    return select((matFlags & 3u) == 1u, 1u, select(id == 2u, 2u, select((id == 3u) | ((matFlags & 64u) != 0u), 3u, 0u)));
+}
+
 Nearby look_nearby(uint2 pix, float4 screenParams, float3 pos, float3 N, float linearZ, uint surfaceClass,
                    float4 cam8, float4 cam24, float3 cam40, float2 mvScale, float exposure, bool history)
 {
@@ -222,10 +229,13 @@ Nearby look_nearby(uint2 pix, float4 screenParams, float3 pos, float3 N, float l
                 float2 went = mad(mvScale, mvTex.SampleLevel(s0, uvq, 0.0f).xy, uvq);
                 float3 c = posq.x * r0.xyw + posq.y * r1.xyw + posq.z * r2.xyw + r3.xyw;
                 float2 stood = float2(mad(0.5f, c.x / c.z, 0.5f), mad(-0.5f, c.y / c.z, 0.5f));
-                if (length(went - stood) > 0.002f) moves = true; else stands = true;
+                // Behind the camera of the frame before, there is nothing to compare with: taken as moving.
+                if (!(c.z > 0.0f) || length(went - stood) > 0.002f) moves = true; else stands = true;
             }
             continue;
         }
+        // Neither this frame's light nor the last one's from another kind of surface.
+        if (surface_class(asuint(gbufMatTex.Load(int3(q, 0)).y)) != surfaceClass) continue;
         float nd = dot(decode_gbuf_normal(gbufNormTex.Load(int3(q, 0)).xyz), N);
         if (nd < 0.85f) continue;
         float near = (1.15f - r) * nd * nd;
@@ -352,9 +362,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     bool isMat1 = (matId2 == 1u);
     bool isMat2 = (matId3 == 2u);
     bool isMat1Or2 = isMat1 | isMat2;
-    uint surfaceClass = select(isMat1, 1u,
-        select(isMat2, 2u,
-        select((matId3 == 3u) | ((matFlags & 64u) != 0u), 3u, 0u)));
+    uint surfaceClass = surface_class(matFlags);
 
     // Reconstruct linear depth and view/world-relative position.
     float2 ndc = float2(mad(uv.x, 2.0f, -1.0f), mad(uv.y, -2.0f, 1.0f));
