@@ -35,8 +35,8 @@ const MIN_DRIVER: u32 = 61088;
 enum Card {
     Legacy,
     Blackwell,
-    /// Radeon RX 9000 on the AMD route. Never reaches `select` or the NGX probe.
-    Rdna4,
+    /// Radeon RX 9000 under Proton (`amd::amd_card`), DLSSNR route only.
+    Radeon,
 }
 
 // Keep in sync with neuralRenderingGpu in launcher/src/render.ts. Workstation
@@ -131,7 +131,7 @@ fn local(path: &Path) -> bool {
 }
 
 // Wine names a drive's device by its Unix mount, never `\Device\X`, so the
-// AMD route (Proton only) skips that one check and keeps the rest.
+// Proton-only route skips that one check and keeps the rest.
 fn local_on(path: &Path, wine: bool) -> bool {
     let Some(drive) = drive_letter(path) else {
         return false;
@@ -186,9 +186,9 @@ fn check_component(
     check_component_on(attributes, is_directory, directory, false)
 }
 
-// Wine marks every Unix mount point ("/", a separate /home) as a mount-point
+// Wine marks every Unix mount point (the root, a separate /home) as a mount-point
 // reparse directory and shows Unix symlinks as plain entries, so the flag
-// says nothing there. The AMD route (Proton only) accepts it on directories;
+// says nothing there. The Proton-only route accepts it on directories;
 // the core and model files are hash-checked on their pinned handles.
 fn check_component_on(
     attributes: u32,
@@ -411,7 +411,7 @@ impl Capabilities {
 enum Route {
     SignedNgx,
     OpenNrDirect,
-    /// `neural_rendering = amd`: DLSSNR-AMD over vkd3d-proton interop.
+    /// The Proton-only DLSSNR core; chosen in `discover`, never by `select`.
     AmdVk,
 }
 
@@ -530,7 +530,7 @@ struct Selection {
     evidence: Evidence,
     _signed: Vec<LocalCopy>,
     compat: Option<Compatibility>,
-    /// None only on the AMD route, which never touches NVIDIA's NGX.
+    /// None only on the Proton-only DLSSNR route, which never touches NGX.
     ngx: Option<&'static Ngx>,
     amd: Option<amd::Install>,
 }
@@ -563,12 +563,12 @@ fn discover(host: &Host) -> Result<Selection, &'static str> {
         .trim_end_matches('\0')
         .to_owned();
     if super::amd_asked() {
-        // `neural_rendering = amd` only. Every NVIDIA check below stays as it is.
+        // `neural_rendering = amd` only. Every NGX check below stays as it is.
         let install = amd::discover(host, &desc)?;
         return Ok(Selection {
             evidence: Evidence {
                 model,
-                card: Card::Rdna4,
+                card: Card::Radeon,
                 driver: None,
                 route: Route::AmdVk,
             },
@@ -598,7 +598,7 @@ fn discover(host: &Host) -> Result<Selection, &'static str> {
     let caps = Parameters::new(ngx)?.probe();
     let route = select(card, !copies.is_empty(), driver, caps)?;
     let compat = match route {
-        Route::SignedNgx => None,
+        Route::SignedNgx | Route::AmdVk => None,
         Route::OpenNrDirect => Some(compatibility(program)?),
     };
     tracing::info!(?route, ?driver, "DLSS neural rendering: selected runtime");
@@ -638,14 +638,14 @@ pub(super) struct Calls {
 
 // Keep the owner inside the direct variant. A test can exercise the same
 // retirement path with a drop recorder in place of the loaded module.
-pub(super) enum Backend<Owner = direct::Session, Amd = amd::Session> {
+pub(super) enum Backend<Owner = direct::Session, Core = amd::Session> {
     SignedNgx(Calls),
     OpenNrDirect(Calls, Owner),
-    /// DLSSNR-AMD's core under Proton. No caller alias: it has no caller check.
-    AmdVk(Calls, Amd),
+    /// The DLSSNR core under Proton. No caller alias: it has no caller check.
+    AmdVk(Calls, Core),
 }
 
-impl<Owner, Amd> Backend<Owner, Amd> {
+impl<Owner, Core> Backend<Owner, Core> {
     fn call<T>(&self, call: impl FnOnce(&Calls) -> T) -> T {
         match self {
             Self::SignedNgx(calls) | Self::AmdVk(calls, _) => call(calls),
@@ -1089,6 +1089,7 @@ mod tests {
                 match expected {
                     Card::Blackwell => Err(MISSING),
                     Card::Legacy => Ok(Route::OpenNrDirect),
+                    Card::Radeon => unreachable!("NVIDIA names only"),
                 },
                 "{name}"
             );

@@ -1371,6 +1371,8 @@ mod tests {
                 "if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {",
             ),
             ("dlss/nr/runtime.rs", "if vendor != Vendor::Nvidia || wine {"),
+            ("dlss/nr/runtime/amd.rs", "if vendor != Vendor::Amd || !wine {"),
+            ("dlss/nr/runtime/amd.rs", "let wine = crate::host::on_wine();"),
             (
                 "reflex.rs",
                 "if crate::vendor::policy().vendor != crate::vendor::Vendor::Nvidia {",

@@ -18,6 +18,7 @@
 //! dlss-nr-amd/dlssnr-amd/CC_SILVER_AARDWOLD.bin    (optional, the user's)
 //! dlss-nr-amd/dlssnr-amd/shaders/                  (from the core's commit)
 //! ```
+use crate::vendor::Vendor;
 use super::{Calls, LocalCopy, Parameters, UNVERIFIED, digest, local_copy_named, succeeded};
 use crate::dlss::{DestroyParams, GetParams, Layout, Map, NGX_VERSION_API, Params, export, probe};
 use std::ffi::{OsString, c_void};
@@ -79,8 +80,8 @@ const INTEROP_DEVICE1: GUID = GUID::from_u128(0x902d8115_59eb_4406_9518_fe00f991
 /// Radeon RX 9000 (RDNA4): the only shaders the Linux core has. Under
 /// vkd3d-proton the name is RADV's, for example
 /// "AMD Radeon RX 9070 XT (RADV GFX1201)".
-pub(super) fn amd_card(vendor: u32, wine: bool, name: &str) -> bool {
-    if vendor != 0x1002 || !wine {
+pub(super) fn amd_card(vendor: Vendor, wine: bool, name: &str) -> bool {
+    if vendor != Vendor::Amd || !wine {
         return false;
     }
     let name = name.trim_end_matches('\0').to_ascii_uppercase();
@@ -113,7 +114,7 @@ pub(super) fn discover(
         return Err(NO_PROTON);
     }
     if !amd_card(
-        desc.VendorId,
+        Vendor::from(desc.VendorId),
         wine,
         &String::from_utf16_lossy(&desc.Description),
     ) {
@@ -274,10 +275,10 @@ fn choose_network(folder: &std::path::Path, large: bool) {
     let ini = folder.join("dlssnr-amd.ini");
     let text = std::fs::read_to_string(&ini).unwrap_or_default();
     let chosen = with_network(&text, name);
-    if chosen != text {
-        if let Err(error) = write_local(&ini, chosen.as_bytes()) {
-            tracing::warn!(%error, "DLSS neural rendering: could not choose the DLSSNR-AMD network");
-        }
+    if chosen != text
+        && let Err(error) = write_local(&ini, chosen.as_bytes())
+    {
+        tracing::warn!(%error, "DLSS neural rendering: could not choose the DLSSNR-AMD network");
     }
 }
 
@@ -539,9 +540,9 @@ mod tests {
             "AMD Radeon Graphics (RADV GFX1201)",
             "amd radeon rx 9070\0",
         ] {
-            assert!(amd_card(0x1002, true, name), "{name}");
-            assert!(!amd_card(0x1002, false, name), "native Windows: {name}");
-            assert!(!amd_card(0x10de, true, name), "vendor: {name}");
+            assert!(amd_card(crate::vendor::Vendor::Amd, true, name), "{name}");
+            assert!(!amd_card(crate::vendor::Vendor::Amd, false, name), "native Windows: {name}");
+            assert!(!amd_card(crate::vendor::Vendor::Nvidia, true, name), "vendor: {name}");
         }
         for name in [
             "AMD Radeon RX 7900 XTX (RADV GFX1100)",
@@ -550,7 +551,7 @@ mod tests {
             "AMD Radeon RX 90700",
             "AMD Radeon Graphics (RADV GFX1103_R1)",
         ] {
-            assert!(!amd_card(0x1002, true, name), "{name}");
+            assert!(!amd_card(crate::vendor::Vendor::Amd, true, name), "{name}");
         }
     }
 
