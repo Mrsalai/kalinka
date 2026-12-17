@@ -1981,7 +1981,9 @@ impl State {
             note_input(LastInput::KeyboardMouse);
         }
         let typed = self.taps.poll(typed, retain_taps, now);
-        let merged = rawpad::press(with_keys(pad, &typed), &keys);
+        // Not with a pad in the user's hands either: it has these buttons.
+        let raw = rawpad::on() && !HOST_PAD_USED.load(Ordering::Relaxed);
+        let merged = rawpad::press(raw, with_keys(pad, &typed), &keys);
         self.update(devices, PAD, Some(Value::Pad(merged)), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
