@@ -495,6 +495,33 @@ fn matching_crash_file_suppresses_plain_startup_recovery() {
 }
 
 #[test]
+fn archive_hints_require_a_matching_breakpoint_and_do_not_claim_corruption() {
+    let diagnose = |kind, tail: &str| diagnose_run(kind, Some(0x8000_0003_u32 as i32), None, tail);
+    let header = "larp: unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll";
+    for (kind, offset) in [
+        (Kind::Shaders, "1ce6e13"),
+        (Kind::Play, "29defb1"),
+        (Kind::Play, "4ffd8b8"),
+    ] {
+        let tail = format!("{header}+0x{offset}");
+        let message = diagnose(kind, &tail);
+        assert!(message.contains(".rpf") && message.contains("same build"), "{message}");
+        assert_eq!(message.contains("audio.rpf"), offset == "4ffd8b8");
+        assert!(!message.contains("Corrupted or truncated"));
+        let other_build = tail.replace("b99f876b74d4a77f", "1234567890abcdef");
+        assert!(!diagnose(kind, &other_build).contains("audio.rpf"));
+        for other in [
+            format!("{tail}0"),
+            tail.replace("larp-image-", "plugin-"),
+            tail.replace("unhandled", "first-chance"),
+            format!("{header}+0x22106e0\n#1  larp-image-test.dll+0x{offset}"),
+        ] {
+            assert!(!diagnose(kind, &other).contains(".rpf"), "{other}");
+        }
+    }
+}
+
+#[test]
 fn breakpoint_hints_require_the_actual_game_fault_site() {
     let diagnose = |tail: &str| diagnose_run(Kind::Play, Some(0x8000_0003_u32 as i32), None, tail);
     let direct = "unhandled exception 0x80000003 at larp-image-test.dll+0x2219650";

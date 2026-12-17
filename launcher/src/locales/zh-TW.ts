@@ -327,6 +327,8 @@ export default {
   "Save extra details in launcher.log after a GPU crash. May reduce performance.": "GPU 當機時將更多資訊儲存至 launcher.log。可能會降低效能。",
   "This build needs an x86-64-v3 CPU. Unavailable features: {0}.": "此版本需要支援 x86-64-v3 的處理器。無法使用的功能：{0}。",
   "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.": "vodka.exe 所在的目錄中缺少 shader-replace 資料夾。請將 vodka-win64.zip 的所有內容（包括 shader-replace）解壓縮到同一個資料夾。",
+  "Game assertion (0x80000003). An .rpf archive may be incomplete. Compare archive sizes and hashes with a known-good copy of the same build.": "遊戲斷言失敗 (0x80000003)。某個 .rpf 封裝檔可能不完整。請與相同組建版本的完整副本比對檔案大小和雜湊值。",
+  "Game assertion (0x80000003 at +0x4ffd8b8). Check audio.rpf first. Compare its size and hash with a known-good copy of the same build.": "遊戲斷言失敗 (0x80000003，位置 +0x4ffd8b8)。請先檢查 audio.rpf，與相同組建版本的完整副本比對檔案大小和雜湊值。",
   "Another launcher operation is in progress": "啟動器正在執行其他操作",
   "Stop the current operation before importing saves.": "請先停止目前的操作，再匯入存檔。",
   "Choose a save folder separate from the current VODKA saves.": "請選擇與目前 VODKA 存檔資料夾相互獨立的存檔資料夾。",

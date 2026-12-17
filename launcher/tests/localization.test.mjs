@@ -1012,6 +1012,24 @@ test('Bindings: saving a stale edit explains how to recover in each language', a
   }
 })
 
+test('archive breakpoint hints keep the evidence in every language', async () => {
+  const source = read('../src-tauri/src/process/diagnose.rs')
+  const hints = [...source.matchAll(/"(Game assertion \(0x80000003[^"]+same build\.)"/g)].map(m => m[1])
+  assert.equal(hints.length, 2)
+  for (const code of languages) {
+    await setLanguage(code, null)
+    for (const message of hints) {
+      const shown = backendText(message)
+      assert.notEqual(shown, message, code)
+      assert.ok(shown.includes('0x80000003') && shown.includes('.rpf'), code)
+      for (const token of ['audio.rpf', '+0x4ffd8b8']) {
+        assert.equal(shown.includes(token), message.includes(token), code)
+      }
+    }
+  }
+  await setLanguage('en', null)
+})
+
 test('Play: the missing shader-replace launch error is localized and keeps its path', async () => {
   const literal = /"(Missing 'shader-replace' folder next to vodka\.exe \(\{\}\)\.[^"]*)"/.exec(read('../src-tauri/src/process/environment.rs'))?.[1]
   assert.ok(literal, 'The launch environment no longer sends this message')

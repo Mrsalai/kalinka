@@ -327,6 +327,8 @@ export default {
   "The cache folder does not exist yet. Prepare shaders first.": "مجلد ذاكرة التخزين المؤقت غير موجود بعد. حضّر المظللات أولًا.",
   "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).": "زاد برنامج التشغيل الذاكرة المخصصة للمظللات في vodka.exe للحد من عمليات إعادة ضبط الجهاز بسبب الخطأ 0x887A0005.",
   "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.": "مجلد shader-replace غير موجود بجوار vodka.exe. فك ضغط أرشيف vodka-win64.zip بالكامل، بما فيه مجلد shader-replace، في مجلد واحد.",
+  "Game assertion (0x80000003). An .rpf archive may be incomplete. Compare archive sizes and hashes with a known-good copy of the same build.": "خطأ في اللعبة (0x80000003). قد يكون أحد أرشيفات .rpf غير مكتمل. قارن الأحجام وقيم التجزئة بنسخة سليمة من نفس الإصدار والبنية.",
+  "Game assertion (0x80000003 at +0x4ffd8b8). Check audio.rpf first. Compare its size and hash with a known-good copy of the same build.": "خطأ في اللعبة (0x80000003 عند +0x4ffd8b8). تحقّق من audio.rpf أولًا. قارن حجمه وقيمة التجزئة بنسخة سليمة من نفس الإصدار والبنية.",
   "Downloading official archive": "جارٍ تنزيل الأرشيف الرسمي",
   "Verifying SHA-256 checksum…": "جارٍ التحقق من قيمة SHA-256…",
   "Verifying archive files": "جارٍ التحقق من ملفات الأرشيف",
