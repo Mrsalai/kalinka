@@ -174,6 +174,30 @@ test('one click trim and Undo preserve intervening FPS edits and discard stale U
   assert.equal(app.values.frame_generation, '2x')
 })
 
+test('Video memory limit caps the fit budget and changes the fit signature', () => {
+  const base = config()
+  const values = { upscaler: 'dlss', upscaler_mode: 'quality', ray_reconstruction: 'on', frame_generation: 'off' }
+  const limited = config({ cardBudget: 6144 })
+  const signature = fitSignature(ampere, base, values)
+  assert.equal(fitSignature(ampere, base, values), signature)
+  assert.equal(fitSignature(ampere, config({ cardBudget: null }), values), signature)
+  assert.notEqual(fitSignature(ampere, limited, values), signature)
+  assert.notEqual(fitSignature(ampere, config({ cardBudget: 6144 }), values), fitSignature(ampere, config({ cardBudget: 8192 }), values))
+  const fit = evaluateConfigFit(ampere, limited, values)
+  assert.equal(fit.estimated_gb, 6.45)
+  assert.equal(fit.budget_gb, 6)
+  assert.equal(fit.verdict, 'over')
+  assert.deepEqual(fit.trim_actions.map(a => a.key), ['ray_reconstruction'])
+  assert.equal(evaluateConfigFit(ampere, config({ cardBudget: 0 }), values).budget_gb, 7.04)
+  assert.equal(evaluateConfigFit(ampere, config({ cardBudget: Number.NaN }), values).budget_gb, 7.04)
+  const tiny = evaluateConfigFit(ampere, config({ cardBudget: 5 }), { ...values, ray_reconstruction: 'off' })
+  assert.equal(tiny.budget_gb, 0.01)
+  assert.equal(tiny.verdict, 'over')
+  const unknown = evaluateConfigFit({ arch: 'ampere', vendorId: 0x10de, vramBytes: 0 }, limited, values)
+  assert.equal(unknown.budget_gb, 0)
+  assert.equal(unknown.verdict, 'fits')
+})
+
 test('trim clears INT8 on the launch config, undo restores it and mode changes invalidate dismissal', () => {
   const app = fixture()
   app.config = config({ console: 'series-x', dlssInt8: 'm-perf' })

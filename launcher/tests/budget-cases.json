@@ -198,5 +198,53 @@
     "settings": {"upscaler": "off"},
     "estimate": 6.8, "budget": 6.6, "verdict": "over",
     "flagged": ["console", "resolution"], "trim": ["console"]
+  },
+  {
+    "name": "RTX 3070 8 GB Series S 1080p DLSS Quality with RR and 6144 MB limit",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"console": "series-s", "resolution": "1920x1080", "cardBudget": 6144},
+    "settings": {"upscaler": "dlss", "upscaler_mode": "quality", "ray_reconstruction": "on", "frame_generation": "off"},
+    "estimate": 6.45, "budget": 6, "verdict": "over",
+    "flagged": ["ray_reconstruction", "upscaler_mode"], "trim": ["ray_reconstruction"]
+  },
+  {
+    "name": "RTX 3070 8 GB Series S 1080p with 8192 MB limit stays at the 88% budget",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"console": "series-s", "resolution": "1920x1080", "cardBudget": 8192},
+    "settings": {"upscaler": "dlss", "upscaler_mode": "quality", "ray_reconstruction": "off", "frame_generation": "off"},
+    "estimate": 5.55, "budget": 7.04, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "RTX 4080 16 GB Series X 1440p with RR and 6144 MB limit",
+    "gpu": "NVIDIA GeForce RTX 4080", "arch": "ada", "gb": 16,
+    "launch": {"console": "series-x", "resolution": "2560x1440", "cardBudget": 6144},
+    "settings": {"upscaler": "dlss", "upscaler_mode": "quality", "ray_reconstruction": "on", "frame_generation": "off"},
+    "estimate": 7.25, "budget": 6, "verdict": "over",
+    "flagged": ["console", "resolution", "ray_reconstruction", "upscaler_mode"], "trim": ["ray_reconstruction", "upscaler_mode", "console"]
+  },
+  {
+    "name": "RTX 3070 8 GB Series S 1080p DLSS Quality with RR and 0 MB limit",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"console": "series-s", "resolution": "1920x1080", "cardBudget": 0},
+    "settings": {"upscaler": "dlss", "upscaler_mode": "quality", "ray_reconstruction": "on", "frame_generation": "off"},
+    "estimate": 6.45, "budget": 7.04, "verdict": "fits",
+    "flagged": [], "trim": []
+  },
+  {
+    "name": "RTX 3070 8 GB Series S 1080p DLSS Quality with RR and 7168 MB limit is tight",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"console": "series-s", "resolution": "1920x1080", "cardBudget": 7168},
+    "settings": {"upscaler": "dlss", "upscaler_mode": "quality", "ray_reconstruction": "on", "frame_generation": "off"},
+    "estimate": 6.45, "budget": 7, "verdict": "tight",
+    "flagged": ["ray_reconstruction", "upscaler_mode"], "trim": []
+  },
+  {
+    "name": "RTX 3070 8 GB Series S 1080p DLSS Quality with a 5 MB limit floors at 0.01 GB",
+    "gpu": "NVIDIA GeForce RTX 3070", "arch": "ampere", "gb": 8,
+    "launch": {"console": "series-s", "resolution": "1920x1080", "cardBudget": 5},
+    "settings": {"upscaler": "dlss", "upscaler_mode": "quality", "ray_reconstruction": "off", "frame_generation": "off"},
+    "estimate": 5.55, "budget": 0.01, "verdict": "over",
+    "flagged": ["upscaler_mode"], "trim": ["upscaler_mode"]
   }
 ]

@@ -76,7 +76,11 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
     effective === 'quality' ? 15 : effective === 'ultra quality' ? 30 : effective === 'native' ? 45 : 0, 'feature')
 
   const total = Math.round((hw?.vramBytes ?? 0) * 100 / 2 ** 30)
-  const budget = Math.round(total * 88 / 100)
+  let budget = Math.round(total * 88 / 100)
+  const cardBudget = launch.cardBudget
+  if (typeof cardBudget === 'number' && Number.isFinite(cardBudget) && cardBudget > 0) {
+    budget = Math.min(budget, Math.max(1, Math.round(cardBudget * 100 / 1024)))
+  }
   const over = budget > 0 && estimate >= budget
   const tight = budget > 0 && estimate + tightMargin >= budget
   const flagged_controls: string[] = []
@@ -145,9 +149,9 @@ export function trimEdits(config: Config, settings: Values, actions: TrimAction[
 }
 
 export function fitSignature(hw: Hardware | undefined, config: Config, values: Values): string {
-  const { console, resolution, dlssPreset, dlssInt8 } = config.launch
+  const { console, resolution, dlssPreset, dlssInt8, cardBudget } = config.launch
   const keys = ['upscaler', 'upscaler_mode', 'frame_generator', 'frame_generation', 'ray_reconstruction', 'neural_rendering', 'frame_warp']
   const effective: Values = { ...values, ...config.linux?.pins }
-  return JSON.stringify([hw?.arch, hw?.vendorId, hw?.vramBytes, console, resolution, dlssPreset, dlssInt8,
+  return JSON.stringify([hw?.arch, hw?.vendorId, hw?.vramBytes, console, resolution, dlssPreset, dlssInt8, cardBudget,
     ...keys.map(key => effective[key] ?? 'default')])
 }
