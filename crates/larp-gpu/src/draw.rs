@@ -7475,6 +7475,18 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        // Many named slots (a burst of views the title wrote): made ahead on
+        // helper threads and this one, so the loop below finds them made
+        // instead of making each in turn under the pass's lock
+        // (`crate::heappass`). In a diagnostics build only the named ones:
+        // the sweep's share is looked at before it is made.
+        #[cfg(feature = "diagnostics")]
+        let premade = &slots[..named];
+        #[cfg(not(feature = "diagnostics"))]
+        let premade = &slots[..];
+        if alive && premade.len() >= crate::heappass::MIN_SLOTS {
+            crate::heappass::premake(heap, host, premade);
+        }
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
