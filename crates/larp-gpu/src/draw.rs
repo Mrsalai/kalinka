@@ -6422,6 +6422,18 @@ impl State {
         }
     }
 
+    /// Only a recorded zero address: a missing entry, a different type and
+    /// a valid buffer whose *contents* are zero are not the same thing.
+    fn null_mirror_weights(&self) -> bool {
+        use crate::pipeline::mirror::{WEIGHTS_ENTRY, WEIGHTS_TABLE};
+        let Some(&Root::Table(table)) = self.graphics.get(usize::from(WEIGHTS_TABLE)) else {
+            return false;
+        };
+        table != 0 && table.checked_add(u64::from(WEIGHTS_ENTRY) * 32)
+            .and_then(crate::descriptor::view)
+            .is_some_and(|v| matches!(v, View::Constant(0, _)))
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -6500,9 +6512,15 @@ impl State {
         } else {
             self.sent.sync_epochs(compute, sent_epochs, p.static_data_params, p.rtas_params);
         }
+        // A mirror pass can alternate between live and null weights while
+        // keeping the same title pipeline. Check before the PSO equality test.
+        let current = p.stages.last()
+            .and_then(|s| s.plan.mirror_current.as_ref())
+            .filter(|_| self.null_mirror_weights());
+        let pso = current.unwrap_or(&p.pso);
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if self.host_pipeline != pso.as_raw() as usize {
             let list_id = list.id();
             if self.kept_list != list_id {
                 self.kept_list = list_id;
@@ -6511,8 +6529,8 @@ impl State {
                 self.kept_unk.clear();
             }
             // SAFETY: an open list and a live pipeline.
-            let set_pipeline = || unsafe { l.SetPipelineState(&p.pso) };
-            if let Some(trace) = &p.bind_trace {
+            let set_pipeline = || unsafe { l.SetPipelineState(pso) };
+            if let Some(trace) = p.bind_trace.as_ref().filter(|_| current.is_none()) {
                 let (bind, elapsed_us) = if compute {
                     trace.measure(set_pipeline)
                 } else {
@@ -6525,7 +6543,7 @@ impl State {
                         kind = if compute { "compute" } else { "graphics" },
                         prewarmed = trace.prewarmed,
                         list = list_id,
-                        pso = format_args!("{:p}", p.pso.as_raw()),
+                        pso = format_args!("{:p}", pso.as_raw()),
                         blob = %trace.blob,
                         shaders = %p.name,
                         "PSO bind: SetPipelineState"
@@ -6534,12 +6552,16 @@ impl State {
             } else {
                 set_pipeline();
             }
-            self.host_pipeline = p.pso.as_raw() as usize;
+            self.host_pipeline = pso.as_raw() as usize;
             if self.noted_pipelines.insert(self.host_pipeline) {
                 list.used_pipeline(&p.name);
             }
             // The title may release the pipeline before it submits the list.
-            self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+            if current.is_some() {
+                list.keep(pso);
+            } else {
+                self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+            }
         }
         // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
         // across all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
@@ -6606,7 +6628,7 @@ impl State {
         let promoted_cache_on = promoted_stage_cache_enabled() && !crate::shows::stale_any();
         #[cfg(not(feature = "diagnostics"))]
         let promoted_cache_on = promoted_stage_cache_enabled();
-        let pso_raw = p.pso.as_raw() as usize;
+        let pso_raw = pso.as_raw() as usize;
         let mut writes_buffers = false;
         for stage in &p.stages {
             let t = stage.translated();
@@ -16500,3 +16522,7 @@ mod promoted_stage_cache_tests {
             .is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/mirror_draw.rs"]
+mod mirror_draw_tests;
