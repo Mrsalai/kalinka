@@ -2320,6 +2320,11 @@ impl Module {
                     self.local_inputs();
                 }
             }
+            // Keep the original pressure and distance inputs to scheduling.
+            // Changing the overload in place does not move instructions.
+            if passes & IDIOMS != 0 {
+                self.retype_float_cbv_rows();
+            }
         } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | IDIOMS | WIDE | DOM_LOADS) != 0 {
             // Folding can remove the last call to an intrinsic. Its unused
             // declaration is invalid even when instruction DCE is disabled.
@@ -4325,6 +4330,94 @@ impl Module {
                 self.blocks[block].body.push(i);
             }
         }
+    }
+
+    /// CBV reads return four untyped dwords. Use the float overload only if
+    /// every used lane goes straight through a bitcast. Never change the row
+    /// expression, duplicate a load or reinterpret a mixed-use row.
+    fn retype_float_cbv_rows(&mut self) {
+        let Some(&cb) = self.func_ids.get("dx.op.cbufferLoadLegacy.i32") else {
+            return;
+        };
+        let float = self.float();
+        let mut remaining = self.instruction_uses();
+        for md in &self.mds {
+            if let MdDef::Value(_, V::Inst(i)) = *md {
+                remaining[i as usize] += 1;
+                if let Op::Cast(Cast::Bitcast, V::Inst(x)) = self.insts[i as usize].op {
+                    remaining[x as usize] += 1;
+                }
+            }
+        }
+        // Count only uses we cannot rewrite. A metadata reference to a
+        // cast also pins its source lane to the original representation.
+        let mut casts = Vec::new();
+        let mut lanes = Vec::new();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                let inst = &self.insts[id as usize];
+                match inst.op {
+                    Op::Cast(Cast::Bitcast, V::Inst(x))
+                        if inst.ty == float && matches!(self.insts[x as usize].op, Op::Extract(..)) =>
+                    {
+                        remaining[x as usize] -= 1;
+                        casts.push((id, x));
+                    }
+                    Op::Extract(V::Inst(row), _) => {
+                        if matches!(self.insts[row as usize].op, Op::Call(f, _) if f == cb) {
+                            lanes.push((id, row));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for &(x, row) in &lanes {
+            if remaining[x as usize] == 0 {
+                remaining[row as usize] -= 1;
+            }
+        }
+        lanes.retain(|&(_, row)| remaining[row as usize] == 0);
+        if lanes.is_empty() {
+            return;
+        }
+        let TypeDef::Func(_, params) = &self.types[self.funcs[cb as usize].ty.0 as usize] else {
+            unreachable!()
+        };
+        let params = params.clone();
+        let ret = self.named_struct("dx.types.CBufRet.f32", vec![float; 4]);
+        let ty = self.func_ty(ret, params);
+        let V::Func(f) = self.function(
+            "dx.op.cbufferLoadLegacy.f32",
+            ty,
+            Some(Attr::ReadOnly),
+            false,
+        ) else {
+            unreachable!()
+        };
+        if self.funcs[f as usize].ty != ty {
+            return;
+        }
+        for (x, row) in lanes {
+            let load = &mut self.insts[row as usize];
+            let Op::Call(callee, _) = &mut load.op else {
+                unreachable!()
+            };
+            *callee = f;
+            load.ty = ret;
+            self.insts[x as usize].ty = float;
+        }
+        let mut repl = vec![None; self.insts.len()];
+        for (cast, x) in casts {
+            if self.insts[x as usize].ty == float {
+                repl[cast as usize] = Some(V::Inst(x));
+            }
+        }
+        self.rewrite_values(&repl);
+        for blk in &mut self.blocks {
+            blk.body.retain(|&i| repl[i as usize].is_none());
+        }
+        self.drop_unused_functions();
     }
 
     /// VGPRs carry float bits through chains of selects and phis, including
@@ -14138,6 +14231,52 @@ mod tests {
                 assert_eq!(s.m.int_value(opcode), Some(der));
                 assert_eq!(input, f);
             }
+        }
+    }
+
+    #[test]
+    fn float_cbv_overload_preserves_dynamic_rows_and_mixed_uses() {
+        for case in 0..5 {
+            let mixed = case != 0;
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let h = s.root_cbv_handle(0);
+            let two = s.m.i32(2);
+            let ptr = s.m.global("host_zero", s.t.i32, 3);
+            let unknown = s.m.load(b, ptr);
+            let row = s.m.bin(b, Bin::Add, two, unknown);
+            let first = s.op(
+                b,
+                "cbufferLoadLegacy.i32",
+                Attr::ReadOnly,
+                s.t.cbuf_ret,
+                59,
+                &[h, row],
+            );
+            let x = s.m.extract(b, first, 0);
+            let y = s.m.cast(b, Cast::Bitcast, x, s.t.f32);
+            let out = s.m.global("out", s.t.f32, 3);
+            s.m.store(b, out, y);
+            match case {
+                1 => s.m.store(b, ptr, x),
+                2 => {
+                    let other = s.m.extract(b, first, 1);
+                    s.m.store(b, ptr, other);
+                }
+                3 => { s.m.md_value(x); }
+                4 => { s.m.md_value(y); }
+                _ => {}
+            }
+            s.m.terminate(b, Term::Ret);
+            s.m.retype_float_cbv_rows();
+            let op = if mixed {
+                "dx.op.cbufferLoadLegacy.i32"
+            } else {
+                "dx.op.cbufferLoadLegacy.f32"
+            };
+            assert_eq!(s.m.call_args(first, op).unwrap()[2], row);
+            assert_eq!(s.m.type_of(x), if mixed { s.t.i32 } else { s.t.f32 });
+            assert_eq!(s.m.blocks[b].body.iter().any(|&i| V::Inst(i) == y), mixed);
         }
     }
 
