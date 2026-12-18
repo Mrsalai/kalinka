@@ -19,6 +19,9 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Why the swap chain made last presents SDR though Windows HDR is on
+/// ([`swap_chain_sdr`]).
+static SWAP_CHAIN_SDR: AtomicU8 = AtomicU8::new(0);
 /// Setting override from `settings.ini` (`0` = unset, `1` = off, `2` = on).
 static HDR_ASKED: AtomicU8 = AtomicU8::new(0);
 
@@ -50,14 +53,72 @@ pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
 }
 
+/// Whether the swap chain refused the HDR10 colour space for a 10-bit picture:
+/// the title is then told SDR when it next asks (`larp_hle` display
+/// `try_enable_hdr`). A picture that is not 10-bit is only reported: the title
+/// picks its picture from that answer, so SDR then would keep it SDR. The
+/// title also asks before the first swap chain.
+pub fn hdr_refused() -> bool {
+    swap_chain_sdr() == Some(NoHdr10::Refused)
+}
+
+/// Why the swap chain made last presents SDR though Windows HDR is on
+/// (`None`: it does not, or none was made yet).
+fn swap_chain_sdr() -> Option<NoHdr10> {
+    match SWAP_CHAIN_SDR.load(Ordering::Relaxed) {
+        1 => Some(NoHdr10::NotTenBit),
+        2 => Some(NoHdr10::Refused),
+        _ => None,
+    }
+}
+
+/// [`SWAP_CHAIN_SDR`] after a swap chain: 0 HDR10 or no HDR display, 1 not a
+/// 10-bit picture, 2 HDR10 refused. A refusal holds over the SDR pictures the
+/// title then makes, as it was told SDR; only a 10-bit picture asks again.
+fn swap_chain_sdr_after(before: u8, display: bool, want_hdr: bool, ok: bool) -> u8 {
+    match (display, want_hdr, ok) {
+        (false, ..) | (true, true, true) => 0,
+        (true, true, false) => 2,
+        (true, false, _) if before == 2 => 2,
+        (true, false, _) => 1,
+    }
+}
+
+/// Why HDR10 output is not active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoHdr10 {
+    /// Not opted in.
+    NotAsked,
+    /// The display could not be queried through DXGI.
+    NoDisplay,
+    /// Windows HDR was off on the display at the game's start.
+    WindowsHdrOff,
+    /// The title's picture is not 10-bit.
+    NotTenBit,
+    /// The swap chain refused the HDR10 colour space.
+    Refused,
+}
+
 /// Status string for the in-game F10 settings menu.
 pub fn status() -> String {
-    if hdr_active() {
-        format!("Active: HDR10 (paper white {:.0} nits).", paper_white())
-    } else if hdr_enabled() {
-        "Requested, but Windows HDR is off on this display (running SDR).".into()
-    } else {
-        String::new()
+    let why = display_query().err().or_else(swap_chain_sdr);
+    status_text(hdr_active(), why, paper_white())
+}
+
+/// The status text for HDR10 being `active`, or not for `why` (`None`: no
+/// swap chain yet).
+fn status_text(active: bool, why: Option<NoHdr10>, paper_white: f32) -> String {
+    if active {
+        return format!("Active: HDR10 (paper white {paper_white:.0} nits).");
+    }
+    match why {
+        None | Some(NoHdr10::NotAsked) => String::new(),
+        Some(NoHdr10::NoDisplay) => "Requested, but the display could not be queried (running SDR).".into(),
+        Some(NoHdr10::WindowsHdrOff) => {
+            "Windows HDR was off when the game started; restart after turning it on.".into()
+        }
+        Some(NoHdr10::NotTenBit) => "Windows HDR is on, but the game's picture is not 10-bit (running SDR).".into(),
+        Some(NoHdr10::Refused) => "Windows HDR is on, but the swap chain refused HDR10 (running SDR).".into(),
     }
 }
 
@@ -182,14 +243,19 @@ fn metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
 /// HDR10 is opted in and the Windows display is in HDR mode.
 pub fn display_info() -> Option<[f32; 3]> {
-    static INFO: OnceLock<Option<[f32; 3]>> = OnceLock::new();
+    display_query().ok()
+}
+
+/// [`display_info`], or why there is none.
+fn display_query() -> Result<[f32; 3], NoHdr10> {
+    static INFO: OnceLock<Result<[f32; 3], NoHdr10>> = OnceLock::new();
     *INFO.get_or_init(|| {
         if !hdr_enabled() {
-            return None;
+            return Err(NoHdr10::NotAsked);
         }
         let Some(d) = output_desc() else {
             tracing::warn!("HDR: could not query DXGI output; falling back to SDR");
-            return None;
+            return Err(NoHdr10::NoDisplay);
         };
         tracing::info!(
             color_space = d.ColorSpace.0,
@@ -203,7 +269,7 @@ pub fn display_info() -> Option<[f32; 3]> {
                 color_space = d.ColorSpace.0,
                 "HDR: Windows display is not in HDR mode; falling back to SDR"
             );
-            return None;
+            return Err(NoHdr10::WindowsHdrOff);
         }
         let override_max = std::env::var("LARP_HDR_MAX_NITS")
             .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
@@ -229,7 +295,7 @@ pub fn display_info() -> Option<[f32; 3]> {
             max = m;
             max_full = max_full.min(m);
         }
-        Some([min, max, max_full])
+        Ok([min, max, max_full])
     })
 }
 
@@ -244,6 +310,8 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     };
     let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
     HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
+    let before = SWAP_CHAIN_SDR.load(Ordering::Relaxed);
+    SWAP_CHAIN_SDR.store(swap_chain_sdr_after(before, display_info().is_some(), want_hdr, ok), Ordering::Relaxed);
     if want_hdr {
         if ok {
             if let (Some(info), Ok(sc4)) = (display_info(), swap_chain.cast::<IDXGISwapChain4>()) {
@@ -303,6 +371,32 @@ mod tests {
             assert_eq!(channel, 594);
         }
         assert_eq!(pq_word([0, 0, 0], 203.0), 3 << 30);
+    }
+
+    #[test]
+    fn a_refusal_holds_until_a_ten_bit_picture_asks_again() {
+        // Refused, then the SDR picture the title makes once told SDR.
+        assert_eq!(swap_chain_sdr_after(0, true, true, false), 2);
+        assert_eq!(swap_chain_sdr_after(2, true, false, true), 2);
+        // A 10-bit picture that is accepted clears it; one never refused is only reported.
+        assert_eq!(swap_chain_sdr_after(2, true, true, true), 0);
+        assert_eq!(swap_chain_sdr_after(0, true, false, true), 1);
+        assert_eq!(swap_chain_sdr_after(2, false, false, true), 0);
+    }
+
+    #[test]
+    fn hdr_status_says_why_hdr10_is_not_active() {
+        assert_eq!(status_text(true, None, 203.0), "Active: HDR10 (paper white 203 nits).");
+        assert_eq!(status_text(false, None, 203.0), "");
+        assert_eq!(status_text(false, Some(NoHdr10::NotAsked), 203.0), "");
+        for (why, says) in [
+            (NoHdr10::NoDisplay, "could not be queried"),
+            (NoHdr10::WindowsHdrOff, "was off when the game started"),
+            (NoHdr10::NotTenBit, "not 10-bit"),
+            (NoHdr10::Refused, "refused HDR10"),
+        ] {
+            assert!(status_text(false, Some(why), 203.0).contains(says), "{why:?}");
+        }
     }
 
     #[test]
