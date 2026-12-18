@@ -18,9 +18,10 @@
 //! boundary before it makes the renderer's resources again
 //! (`larp_game::settings::When::Reset`).
 //!
-//! The same way, once the world draws, the HDR black level is given one
-//! step off for a frame and then back, so the title's HDR picture takes its
-//! HDR settings at a start where it would not (`hdr_step`).
+//! The same way, at the world's first frame and again two seconds later,
+//! the HDR black level is given one step off for a frame and then back, so
+//! the title's HDR picture takes its HDR settings at a start where it would
+//! not (`hdr_step`).
 //!
 //! An option the title takes only at its start (the output size) is given
 //! at the launch by its environment variable and is in neither the file nor
@@ -1281,7 +1282,7 @@ pub unsafe fn updating(manager: usize) {
 pub unsafe fn asking(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
-    if HDR_STEP.load(Ordering::Acquire) != STEP_DONE {
+    if hdr_step_due() {
         // SAFETY: the caller's.
         unsafe { hdr_step(manager) };
     }
@@ -1400,6 +1401,32 @@ const STEP_BACK: u8 = 2;
 const STEP_DONE: u8 = 3;
 /// The black level the step went from.
 static STEP_FROM: AtomicU32 = AtomicU32::new(0);
+/// Which of [`HDR_STEP_AFTER`] the step waits for.
+static HDR_ROUND: AtomicU8 = AtomicU8::new(0);
+/// How long the world has drawn before each step: from its first frame, so
+/// a picture that missed its HDR settings takes them as the world appears,
+/// not visibly seconds later; then once more after two seconds, should the
+/// first have come before the picture took settings. A step the picture
+/// already had shows only as one frame one black level step off.
+const HDR_STEP_AFTER: [std::time::Duration; 2] =
+    [std::time::Duration::ZERO, std::time::Duration::from_secs(2)];
+
+/// Whether [`hdr_step`] has a step to take: one under way, or the next
+/// round after a finished one.
+fn hdr_step_due() -> bool {
+    HDR_STEP.load(Ordering::Acquire) != STEP_DONE || next_hdr_round()
+}
+
+/// After a finished step, the next round of [`HDR_STEP_AFTER`], if any.
+fn next_hdr_round() -> bool {
+    let next = HDR_ROUND.load(Ordering::Relaxed) + 1;
+    if usize::from(next) >= HDR_STEP_AFTER.len() {
+        return false;
+    }
+    HDR_ROUND.store(next, Ordering::Relaxed);
+    HDR_STEP.store(STEP_WAITING, Ordering::Release);
+    true
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum PendingHdrStep {
@@ -1469,8 +1496,9 @@ fn hdr_startup(available: bool, active: bool) -> HdrStartup {
 /// Startup workaround for intermittent dim HDR. The display query is cached,
 /// but the title sometimes misses its first HDR settings apply. Replace this
 /// step once the renderer's initialization or listener ordering is understood.
-/// Setting unchanged values has no effect. After two seconds of world draws,
-/// change black level for one frame, then restore it even if HDR goes inactive.
+/// Setting unchanged values has no effect. After each of [`HDR_STEP_AFTER`]
+/// of world draws, change black level for one frame, then restore it even if
+/// HDR goes inactive.
 /// `LARP_HDR_REFRESH=0` disables the workaround for diagnosis.
 ///
 /// # Safety
@@ -1490,7 +1518,11 @@ unsafe fn hdr_step(manager: usize) {
                 return;
             }
             HdrStartup::Wait => return,
-            HdrStartup::Ready if !world_drawn() => return,
+            HdrStartup::Ready
+                if !world_drawn(HDR_STEP_AFTER[usize::from(HDR_ROUND.load(Ordering::Relaxed))]) =>
+            {
+                return;
+            }
             HdrStartup::Ready => {}
         }
     }
@@ -1584,9 +1616,9 @@ fn black_level_at() -> Option<usize> {
     })
 }
 
-/// Whether the title has drawn its world for two seconds without a break.
-fn world_drawn() -> bool {
-    larp_gpu::world_drawn_for().is_some_and(|t| t >= std::time::Duration::from_secs(2))
+/// Whether the title has drawn its world for `after` without a break.
+fn world_drawn(after: std::time::Duration) -> bool {
+    larp_gpu::world_drawn_for().is_some_and(|t| t >= after)
 }
 
 /// The calling thread, for the log.
@@ -1659,6 +1691,24 @@ mod tests {
         assert_eq!(hdr_startup(false, false), HdrStartup::Unavailable);
         assert_eq!(hdr_startup(true, false), HdrStartup::Wait);
         assert_eq!(hdr_startup(true, true), HdrStartup::Ready);
+    }
+
+    #[test]
+    fn hdr_refresh_comes_as_the_world_appears_and_again_later() {
+        // A step seconds into the world shows as the picture changing brightness.
+        assert_eq!(HDR_STEP_AFTER[0], std::time::Duration::ZERO);
+        assert!(HDR_STEP_AFTER.windows(2).all(|w| w[0] < w[1]));
+        // A finished step waits for the next round, and after the last one stays done.
+        HDR_ROUND.store(0, Ordering::Relaxed);
+        for _ in 1..HDR_STEP_AFTER.len() {
+            HDR_STEP.store(STEP_DONE, Ordering::Release);
+            assert!(hdr_step_due());
+            assert_eq!(HDR_STEP.load(Ordering::Acquire), STEP_WAITING);
+        }
+        HDR_STEP.store(STEP_DONE, Ordering::Release);
+        assert!(!hdr_step_due());
+        HDR_ROUND.store(0, Ordering::Relaxed);
+        HDR_STEP.store(STEP_WAITING, Ordering::Release);
     }
 
     #[test]
