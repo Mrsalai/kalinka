@@ -1,4 +1,7 @@
 export default {
+  "Auto uses the surround mix when Windows has the output set to more than two channels. Choose Speakers or Headphones if Auto picks wrong.": "يستخدم الوضع التلقائي المزج المحيطي عندما يكون المخرج مضبوطًا في Windows على أكثر من قناتين. اختر السماعات أو سماعات الرأس إذا أخطأ الوضع التلقائي.",
+  "Game default": "الوضع الافتراضي للعبة",
+  "Headphones": "سماعات الرأس",
   "Settings profile": "ملف إعدادات شخصي",
   "Manage profiles": "إدارة الملفات الشخصية",
   "Choose the settings to use next time you play.": "اختر الإعدادات التي ستستخدمها في المرة القادمة التي تلعب فيها.",
@@ -13,6 +16,8 @@ export default {
   "Changes save automatically to the selected profile.": "تُحفظ التغييرات تلقائيًا في الملف الشخصي المحدد.",
   "Delete “{0}” and return to the default settings?": "هل تريد حذف «{0}» والعودة إلى الإعدادات الافتراضية؟",
   "Profile exported.": "تم تصدير الملف الشخصي.",
+  "Speaker mix": "مزج السماعات",
+  "Speakers (surround)": "سماعات (صوت محيطي)",
   "Use a profile name of 1 to 40 characters.": "استخدم اسمًا يتراوح طوله بين حرف واحد و40 حرفًا.",
   "A profile with that name already exists.": "يوجد ملف شخصي بهذا الاسم بالفعل.",
   "Choose a valid profile JSON file up to 256 KiB.": "اختر ملف JSON صالحًا لملف شخصي لا يتجاوز حجمه 256 KiB.",

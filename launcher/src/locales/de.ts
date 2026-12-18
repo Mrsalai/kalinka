@@ -1,4 +1,7 @@
 export default {
+  "Auto uses the surround mix when Windows has the output set to more than two channels. Choose Speakers or Headphones if Auto picks wrong.": "Auto nutzt den Surround-Mix, wenn die Ausgabe in Windows auf mehr als zwei Kanäle eingestellt ist. Wähle Lautsprecher oder Kopfhörer, falls Auto falsch liegt.",
+  "Game default": "Spielstandard",
+  "Headphones": "Kopfhörer",
   "Settings profile": "Einstellungsprofil",
   "Manage profiles": "Profile verwalten",
   "Choose the settings to use next time you play.": "Wähle die Einstellungen für den nächsten Spielstart.",
@@ -13,6 +16,8 @@ export default {
   "Changes save automatically to the selected profile.": "Änderungen werden automatisch im ausgewählten Profil gespeichert.",
   "Delete “{0}” and return to the default settings?": "„{0}“ löschen und die Standardeinstellungen wiederherstellen?",
   "Profile exported.": "Profil exportiert.",
+  "Speaker mix": "Lautsprecher-Mix",
+  "Speakers (surround)": "Lautsprecher (Surround)",
   "Use a profile name of 1 to 40 characters.": "Der Profilname muss 1 bis 40 Zeichen lang sein.",
   "A profile with that name already exists.": "Ein Profil mit diesem Namen ist bereits vorhanden.",
   "Choose a valid profile JSON file up to 256 KiB.": "Wähle eine gültige JSON-Profildatei mit höchstens 256 KiB.",

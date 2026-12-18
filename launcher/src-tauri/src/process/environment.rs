@@ -85,6 +85,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_PERF_OVERLAY",
     "LARP_HIDE_PIPELINE_BANNER",
     "LARP_GAME_LANGUAGE",
+    "LARP_SPEAKER_MIX",
     "LARP_ULTRAWIDE",
     "LARP_MODS_DIR",
     "LARP_NO_TEARING",
@@ -439,6 +440,10 @@ pub(super) fn build(
     }
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
+    }
+    // Auto is the layer's own default, so it is left unset.
+    if matches!(launch.speaker_mix.as_str(), "speakers" | "headphones" | "game") {
+        child.env("LARP_SPEAKER_MIX", &launch.speaker_mix);
     }
     if kind == Kind::Play && launch.rain_fix {
         child.env("LARP_RAIN_FIX", "1");

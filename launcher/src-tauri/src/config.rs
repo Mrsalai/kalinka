@@ -99,6 +99,8 @@ pub struct LaunchOptions {
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
     pub game_language: String,
+    /// Which mix the game is asked for: auto, speakers, headphones or game.
+    pub speaker_mix: String,
     pub ultrawide: bool,
     pub disable_native_mods: bool,
     pub allow_tearing: bool,
@@ -130,6 +132,7 @@ impl LaunchOptions {
             ultimate_edition: defaults.ultimate_edition,
             vice_city_pack: defaults.vice_city_pack,
             game_language: defaults.game_language,
+            speaker_mix: defaults.speaker_mix,
             disable_native_mods: defaults.disable_native_mods,
             auto_minimize: defaults.auto_minimize,
             gpu_crash_diagnostics: defaults.gpu_crash_diagnostics,
@@ -146,6 +149,7 @@ impl LaunchOptions {
             ultimate_edition: local.ultimate_edition,
             vice_city_pack: local.vice_city_pack,
             game_language: local.game_language.clone(),
+            speaker_mix: local.speaker_mix.clone(),
             disable_native_mods: local.disable_native_mods,
             auto_minimize: local.auto_minimize,
             gpu_crash_diagnostics: local.gpu_crash_diagnostics,
@@ -176,6 +180,7 @@ impl Default for LaunchOptions {
             hide_pipeline_banner: false,
             auto_minimize: true,
             game_language: "auto".into(),
+            speaker_mix: "auto".into(),
             ultrawide: false,
             disable_native_mods: false,
             allow_tearing: true,
@@ -220,6 +225,8 @@ fn default_language() -> String {
 pub const SUPPORTED_LANGUAGES: &[&str] = &[
     "auto", "ar", "en", "zh-CN", "zh-TW", "es", "pt-BR", "fr", "de", "ru", "it", "pl", "tr", "ja", "ko",
 ];
+
+pub const SPEAKER_MIXES: &[&str] = &["auto", "speakers", "headphones", "game"];
 
 pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
     "auto", "en-US", "fr-FR", "de-DE", "it-IT", "es-ES", "es-MX", "pt-BR", "pt-PT", "ru-RU",
@@ -334,6 +341,10 @@ impl Config {
                     config.launch.game_language = "auto".into();
                     dirty = true;
                 }
+                if !SPEAKER_MIXES.contains(&config.launch.speaker_mix.as_str()) {
+                    config.launch.speaker_mix = "auto".into();
+                    dirty = true;
+                }
                 if config.migrate_profiles() || dirty {
                     let _ = config.save(base);
                 }
@@ -407,6 +418,10 @@ impl Config {
         ensure!(
             SUPPORTED_GAME_LANGUAGES.contains(&options.game_language.as_str()),
             "Choose a supported game language"
+        );
+        ensure!(
+            SPEAKER_MIXES.contains(&options.speaker_mix.as_str()),
+            "Choose a supported speaker mix"
         );
         ensure!(
             options.mip_bias.is_none_or(f32::is_finite),

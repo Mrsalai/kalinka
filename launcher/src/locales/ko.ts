@@ -1,6 +1,9 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Auto uses the surround mix when Windows has the output set to more than two channels. Choose Speakers or Headphones if Auto picks wrong.": "자동은 Windows에서 출력이 2채널보다 많게 설정된 경우 서라운드 믹스를 사용합니다. 자동이 맞지 않으면 스피커 또는 헤드폰을 선택하세요.",
+  "Game default": "게임 기본값",
+  "Headphones": "헤드폰",
   "Settings profile": "설정 프로필",
   "Manage profiles": "프로필 관리",
   "Choose the settings to use next time you play.": "다음에 게임을 시작할 때 사용할 설정을 선택하세요.",
@@ -15,6 +18,8 @@ export default {
   "Changes save automatically to the selected profile.": "변경 사항은 선택한 프로필에 자동으로 저장됩니다.",
   "Delete “{0}” and return to the default settings?": "‘{0}’ 프로필을 삭제하고 기본 설정으로 돌아갈까요?",
   "Profile exported.": "프로필을 내보냈습니다.",
+  "Speaker mix": "스피커 믹스",
+  "Speakers (surround)": "스피커 (서라운드)",
   "Use a profile name of 1 to 40 characters.": "프로필 이름은 1자에서 40자 사이로 입력하세요.",
   "A profile with that name already exists.": "같은 이름의 프로필이 이미 있습니다.",
   "Choose a valid profile JSON file up to 256 KiB.": "256 KiB 이하의 유효한 프로필 JSON 파일을 선택하세요.",

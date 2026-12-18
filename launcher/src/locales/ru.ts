@@ -1,5 +1,8 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Auto uses the surround mix when Windows has the output set to more than two channels. Choose Speakers or Headphones if Auto picks wrong.": "Авто использует объёмный микс, когда выход в Windows настроен более чем на два канала. Выберите «Динамики» или «Наушники», если Авто ошибается.",
+  "Game default": "По умолчанию в игре",
+  "Headphones": "Наушники",
   "Settings profile": "Профиль настроек",
   "Manage profiles": "Управление профилями",
   "Choose the settings to use next time you play.": "Выберите настройки для следующего запуска игры.",
@@ -14,6 +17,8 @@ export default {
   "Changes save automatically to the selected profile.": "Изменения автоматически сохраняются в выбранном профиле.",
   "Delete “{0}” and return to the default settings?": "Удалить профиль «{0}» и вернуться к настройкам по умолчанию?",
   "Profile exported.": "Профиль экспортирован.",
+  "Speaker mix": "Микс для динамиков",
+  "Speakers (surround)": "Динамики (объёмный звук)",
   "Use a profile name of 1 to 40 characters.": "Название профиля должно содержать от 1 до 40 символов.",
   "A profile with that name already exists.": "Профиль с таким названием уже существует.",
   "Choose a valid profile JSON file up to 256 KiB.": "Выберите корректный файл профиля в формате JSON размером до 256 КиБ.",

@@ -55,6 +55,7 @@ export interface LaunchOptions {
   hidePipelineBanner: boolean
   autoMinimize: boolean
   gameLanguage: string
+  speakerMix: 'auto' | 'speakers' | 'headphones' | 'game'
   ultrawide: boolean
   disableNativeMods: boolean
   allowTearing: boolean

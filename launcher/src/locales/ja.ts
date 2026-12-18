@@ -1,6 +1,9 @@
 // Full Japanese (ja) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Auto uses the surround mix when Windows has the output set to more than two channels. Choose Speakers or Headphones if Auto picks wrong.": "自動では、Windows で出力が 2 チャンネルより多く設定されている場合にサラウンドミックスを使います。自動の判定が合わない場合は、スピーカーまたはヘッドホンを選んでください。",
+  "Game default": "ゲームの既定",
+  "Headphones": "ヘッドホン",
   "Settings profile": "設定プロファイル",
   "Manage profiles": "プロファイルを管理",
   "Choose the settings to use next time you play.": "次回のプレイで使用する設定を選択します。",
@@ -15,6 +18,8 @@ export default {
   "Changes save automatically to the selected profile.": "変更は選択中のプロファイルに自動保存されます。",
   "Delete “{0}” and return to the default settings?": "「{0}」を削除して既定の設定に戻しますか？",
   "Profile exported.": "プロファイルをエクスポートしました。",
+  "Speaker mix": "スピーカーミックス",
+  "Speakers (surround)": "スピーカー (サラウンド)",
   "Use a profile name of 1 to 40 characters.": "プロファイル名は1～40文字で入力してください。",
   "A profile with that name already exists.": "同じ名前のプロファイルが既にあります。",
   "Choose a valid profile JSON file up to 256 KiB.": "256 KiB 以下の有効なプロファイル JSON ファイルを選択してください。",

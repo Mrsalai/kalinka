@@ -1,5 +1,8 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Auto uses the surround mix when Windows has the output set to more than two channels. Choose Speakers or Headphones if Auto picks wrong.": "当 Windows 中的输出设置为两个以上声道时，自动会使用环绕声混音。如果自动判断有误，请选择扬声器或耳机。",
+  "Game default": "游戏默认",
+  "Headphones": "耳机",
   "Settings profile": "设置方案",
   "Manage profiles": "管理方案",
   "Choose the settings to use next time you play.": "选择下次启动游戏时使用的设置。",
@@ -14,6 +17,8 @@ export default {
   "Changes save automatically to the selected profile.": "更改会自动保存到当前选中的方案。",
   "Delete “{0}” and return to the default settings?": "要删除“{0}”并恢复默认设置吗？",
   "Profile exported.": "方案已导出。",
+  "Speaker mix": "扬声器混音",
+  "Speakers (surround)": "扬声器（环绕声）",
   "Use a profile name of 1 to 40 characters.": "方案名称应为 1 到 40 个字符。",
   "A profile with that name already exists.": "已存在同名方案。",
   "Choose a valid profile JSON file up to 256 KiB.": "请选择不超过 256 KiB 的有效 JSON 方案文件。",

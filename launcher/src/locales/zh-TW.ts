@@ -1,6 +1,9 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Auto uses the surround mix when Windows has the output set to more than two channels. Choose Speakers or Headphones if Auto picks wrong.": "當 Windows 中的輸出設定為兩個以上聲道時，自動會使用環繞聲混音。如果自動判斷有誤，請選擇喇叭或耳機。",
+  "Game default": "遊戲預設",
+  "Headphones": "耳機",
   "Settings profile": "設定檔",
   "Manage profiles": "管理設定檔",
   "Choose the settings to use next time you play.": "選擇下次啟動遊戲時要使用的設定。",
@@ -15,6 +18,8 @@ export default {
   "Changes save automatically to the selected profile.": "變更會自動儲存至目前選取的設定檔。",
   "Delete “{0}” and return to the default settings?": "要刪除「{0}」並還原預設設定嗎？",
   "Profile exported.": "已匯出設定檔。",
+  "Speaker mix": "喇叭混音",
+  "Speakers (surround)": "喇叭（環繞聲）",
   "Use a profile name of 1 to 40 characters.": "設定檔名稱須為 1 到 40 個字元。",
   "A profile with that name already exists.": "已有同名的設定檔。",
   "Choose a valid profile JSON file up to 256 KiB.": "請選擇不超過 256 KiB 的有效 JSON 設定檔。",

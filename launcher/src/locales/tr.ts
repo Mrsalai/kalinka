@@ -1,4 +1,7 @@
 export default {
+  "Auto uses the surround mix when Windows has the output set to more than two channels. Choose Speakers or Headphones if Auto picks wrong.": "Otomatik, Windows'ta çıkış ikiden fazla kanala ayarlıysa surround miksini kullanır. Otomatik yanlış seçerse Hoparlörler veya Kulaklık seçin.",
+  "Game default": "Oyun varsayılanı",
+  "Headphones": "Kulaklık",
   "Settings profile": "Ayar profili",
   "Manage profiles": "Profilleri yönet",
   "Choose the settings to use next time you play.": "Bir sonraki oyun oturumunda kullanılacak ayarları seç.",
@@ -13,6 +16,8 @@ export default {
   "Changes save automatically to the selected profile.": "Değişiklikler seçili profile otomatik olarak kaydedilir.",
   "Delete “{0}” and return to the default settings?": "“{0}” profili silinsin ve varsayılan ayarlara dönülsün mü?",
   "Profile exported.": "Profil dışa aktarıldı.",
+  "Speaker mix": "Hoparlör miksi",
+  "Speakers (surround)": "Hoparlörler (surround)",
   "Use a profile name of 1 to 40 characters.": "Profil adı 1 ile 40 karakter arasında olmalıdır.",
   "A profile with that name already exists.": "Bu adda bir profil zaten var.",
   "Choose a valid profile JSON file up to 256 KiB.": "En fazla 256 KiB boyutunda geçerli bir JSON profil dosyası seç.",

@@ -200,6 +200,18 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'speakerMix',
+    label: 'Speaker mix',
+    description: 'Auto uses the surround mix when Windows has the output set to more than two channels. Choose Speakers or Headphones if Auto picks wrong.',
+    control: 'select',
+    choices: [
+      ['auto', 'Auto'],
+      ['speakers', 'Speakers (surround)'],
+      ['headphones', 'Headphones'],
+      ['game', 'Game default'],
+    ],
+  },
+  {
     key: 'autoMinimize',
     label: 'Minimize Launcher While Playing',
     description: 'Restores the launcher when you quit the game.',
@@ -533,7 +545,7 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix']
+export const gameTabLaunchFields: string[] = ['gameLanguage', 'speakerMix', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */

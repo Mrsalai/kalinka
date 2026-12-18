@@ -1,6 +1,9 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Auto uses the surround mix when Windows has the output set to more than two channels. Choose Speakers or Headphones if Auto picks wrong.": "Auto utilise le mixage surround lorsque la sortie est réglée sur plus de deux canaux dans Windows. Choisissez Haut-parleurs ou Casque si Auto se trompe.",
+  "Game default": "Par défaut du jeu",
+  "Headphones": "Casque",
   "Settings profile": "Profil de réglages",
   "Manage profiles": "Gérer les profils",
   "Choose the settings to use next time you play.": "Choisissez les réglages à utiliser au prochain lancement du jeu.",
@@ -15,6 +18,8 @@ export default {
   "Changes save automatically to the selected profile.": "Les modifications sont automatiquement enregistrées dans le profil sélectionné.",
   "Delete “{0}” and return to the default settings?": "Supprimer « {0} » et rétablir les réglages par défaut ?",
   "Profile exported.": "Profil exporté.",
+  "Speaker mix": "Mixage des haut-parleurs",
+  "Speakers (surround)": "Haut-parleurs (surround)",
   "Use a profile name of 1 to 40 characters.": "Le nom du profil doit comporter de 1 à 40 caractères.",
   "A profile with that name already exists.": "Un profil porte déjà ce nom.",
   "Choose a valid profile JSON file up to 256 KiB.": "Choisissez un fichier de profil JSON valide de 256 Kio maximum.",
