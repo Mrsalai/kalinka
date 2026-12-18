@@ -258,6 +258,19 @@ pub(super) fn lookup(request: &Request) -> Lookup {
     lookup_with_limit(request, budget())
 }
 
+/// Whether a read of a file needs no reading, as its result is kept. Only
+/// asks: a hit may be gone by the time the read is served.
+pub(super) fn holds(request: &Request) -> bool {
+    if request.options != ZLIB || request.source.is_null() {
+        return false;
+    }
+    // SAFETY: the request holds its file.
+    let file = unsafe { &*request.source.cast::<super::Instance<super::File>>() };
+    let source = Source::File { generation: file.state.generation, offset: request.offset, bytes: request.source_size };
+    let key = Key { source, size: request.destination_size };
+    shard(&key).lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some()
+}
+
 fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
     if request.options != ZLIB && request.options != (ZLIB | MEMORY_SOURCE) {
         return Lookup::Direct;

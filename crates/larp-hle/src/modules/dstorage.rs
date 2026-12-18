@@ -36,6 +36,7 @@ use windows_sys::Win32::System::Threading::{
     THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
 };
 
+mod ahead;
 mod inflate_cache;
 mod scratch;
 mod stats;
@@ -312,6 +313,8 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// The file as DirectStorage has it open ([`ahead`]), from its first read on.
+    direct: OnceLock<Option<larp_gpu::dstor::ahead::Source>>,
 }
 
 impl File {
@@ -326,6 +329,7 @@ impl File {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id,
+            direct: OnceLock::new(),
         }
     }
 
@@ -1161,6 +1165,7 @@ impl Lanes {
         };
         // Reuse the lane's allocation across batches (larpcity/larp #1984).
         let mut batch = lane.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
+        ahead::start(&batch.commands);
         tracing::trace!(commands = batch.commands.len(), "dstorage: submit");
         for command in batch.commands.drain(..) {
             let seq = self.next_seq;
@@ -1408,6 +1413,7 @@ impl QueuedRequest {
     /// before status completion is published).
     fn release_file(&mut self) {
         if let Some(file) = self.request.file_source() {
+            ahead::forget(&self.request);
             self.request.source = std::ptr::null();
             release(file);
         }
@@ -2150,6 +2156,9 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
+        return Ok(());
+    }
+    if ahead::take(request, out) {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
