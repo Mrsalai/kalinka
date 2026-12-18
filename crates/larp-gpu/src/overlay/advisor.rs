@@ -42,6 +42,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use larp_core::locale;
+
 use super::{Band, Panel, Row, Span, Tone};
 use crate::console::Console;
 
@@ -492,41 +494,57 @@ impl Diagnosis {
             Diagnosis::Measuring => "measuring...".into(),
             Diagnosis::VramFull { usage, fix } => {
                 let fix = match fix {
-                    VramFix::NeuralRendering => "turn off NR or Texture detail",
-                    VramFix::RayReconstruction => "lower Texture detail or RR",
-                    VramFix::TextureDetail => "lower Texture detail or DLSS",
+                    VramFix::NeuralRendering => locale::tr("turn off NR or Texture detail"),
+                    VramFix::RayReconstruction => locale::tr("lower Texture detail or RR"),
+                    VramFix::TextureDetail => locale::tr("lower Texture detail or DLSS"),
                 };
                 match usage {
-                    Some(u) => format!("VRAM FULL ({:.1}/{:.1} GB) - {fix}", gb(u.used), gb(u.budget)),
-                    None => format!("VRAM FULL - {fix}"),
+                    Some(u) => format!(
+                        "{} ({:.1}/{:.1} GB) - {fix}",
+                        locale::tr("VRAM FULL"),
+                        gb(u.used),
+                        gb(u.budget)
+                    ),
+                    None => format!("{} - {fix}", locale::tr("VRAM FULL")),
                 }
             }
             Diagnosis::LowMemory { left, shared: false } => {
-                format!("LOW MEMORY ({:.1} GB left) - close background apps", gb(left))
+                format!(
+                    "{} ({:.1} GB) - {}",
+                    locale::tr("LOW MEMORY"),
+                    gb(left),
+                    locale::tr("close background apps")
+                )
             }
             Diagnosis::LowMemory { left, shared: true } => {
-                format!("LOW MEMORY ({:.1} GB shared GPU left) - close background apps", gb(left))
+                format!(
+                    "{} ({:.1} GB, {}) - {}",
+                    locale::tr("LOW MEMORY"),
+                    gb(left),
+                    locale::tr("shared GPU"),
+                    locale::tr("close background apps")
+                )
             }
-            Diagnosis::CompilingShaders { left } => format!("Preparing pipelines ({left} left)"),
+            Diagnosis::CompilingShaders { left } => locale::tf("Preparing pipelines ({} left)", left),
             Diagnosis::FrameCap { cap } if cap >= HIGHEST_CAP => {
-                format!("Capped at {cap} FPS (F10 -> Frame-rate cap)")
+                locale::tf("Capped at {} FPS (F10 -> Frame-rate cap)", cap)
             }
-            Diagnosis::FrameCap { cap } => format!("FPS cap ({cap} FPS) - raise cap in F10"),
+            Diagnosis::FrameCap { cap } => locale::tf("FPS cap ({} FPS) - raise cap in F10", cap),
             Diagnosis::GpuBound { busy, fix } => {
                 let fix = match fix {
-                    GpuFix::NeuralRendering => "turn off Neural Rendering or lower DLSS mode",
-                    GpuFix::FrameGeneration => "enable Frame Gen or lower DLSS mode",
-                    GpuFix::Resolution => "lower DLSS mode or resolution",
+                    GpuFix::NeuralRendering => locale::tr("turn off Neural Rendering or lower DLSS mode"),
+                    GpuFix::FrameGeneration => locale::tr("enable Frame Gen or lower DLSS mode"),
+                    GpuFix::Resolution => locale::tr("lower DLSS mode or resolution"),
                 };
-                format!("GPU ({busy:.0}% busy) - {fix}")
+                format!("{} ({busy:.0}%) - {fix}", locale::tr("GPU busy"))
             }
             Diagnosis::CpuBound { busy, frame_generation } => {
                 let fix = if frame_generation {
-                    "close background apps (graphics won't help)"
+                    locale::tr("close background apps (graphics won't help)")
                 } else {
-                    "enable Frame Gen (lower graphics won't help)"
+                    locale::tr("enable Frame Gen (lower graphics won't help)")
                 };
-                format!("CPU (GPU {busy:.0}% busy) - {fix}")
+                format!("{} ({busy:.0}%) - {fix}", locale::tr("CPU bound"))
             }
         }
     }
@@ -536,15 +554,27 @@ impl Diagnosis {
     pub fn short(&self) -> String {
         match *self {
             Diagnosis::Measuring => "-".into(),
-            Diagnosis::VramFull { usage: Some(u), .. } => format!("VRAM {:.1}/{:.1} GB", gb(u.used), gb(u.budget)),
-            Diagnosis::VramFull { usage: None, .. } => "VRAM full".into(),
-            Diagnosis::LowMemory { left, shared: false } => format!("RAM {:.1} GB left", gb(left)),
-            Diagnosis::LowMemory { left, shared: true } => format!("shared {:.1} GB left", gb(left)),
-            Diagnosis::CompilingShaders { left } if left > 999_999 => "999k+ pipelines left".into(),
-            Diagnosis::CompilingShaders { left } => format!("{left} pipelines left"),
-            Diagnosis::FrameCap { cap } => format!("FPS cap {cap}"),
-            Diagnosis::GpuBound { busy, .. } => format!("GPU {busy:.0}% busy"),
-            Diagnosis::CpuBound { busy, .. } => format!("CPU (GPU {busy:.0}%)"),
+            Diagnosis::VramFull { usage: Some(u), .. } => {
+                format!("{} {:.1}/{:.1} GB", locale::tr("VRAM"), gb(u.used), gb(u.budget))
+            }
+            Diagnosis::VramFull { usage: None, .. } => {
+                format!("{} {}", locale::tr("VRAM"), locale::tr("full"))
+            }
+            Diagnosis::LowMemory { left, shared: false } => {
+                format!("{} {:.1} GB", locale::tr("RAM"), gb(left))
+            }
+            Diagnosis::LowMemory { left, shared: true } => {
+                format!("{} {:.1} GB", locale::tr("shared"), gb(left))
+            }
+            Diagnosis::CompilingShaders { left } if left > 999_999 => {
+                locale::tr("999k+ pipelines left").into()
+            }
+            Diagnosis::CompilingShaders { left } => locale::tf("{} pipelines left", left),
+            Diagnosis::FrameCap { cap } => locale::tf("FPS cap {}", cap),
+            Diagnosis::GpuBound { busy, .. } => locale::tf("GPU {}% busy", format!("{busy:.0}")),
+            Diagnosis::CpuBound { busy, .. } => {
+                locale::tf("CPU (GPU {}%)", format!("{busy:.0}"))
+            }
         }
     }
 
@@ -553,19 +583,25 @@ impl Diagnosis {
         Some(match *self {
             Diagnosis::Measuring => return None,
             Diagnosis::VramFull { fix, .. } => match fix {
-                VramFix::NeuralRendering => "off NR or lower Texture detail",
-                VramFix::RayReconstruction => "lower Texture detail or off RR",
-                VramFix::TextureDetail => "lower Texture detail or DLSS",
+                VramFix::NeuralRendering => locale::tr("off NR or lower Texture detail"),
+                VramFix::RayReconstruction => locale::tr("lower Texture detail or off RR"),
+                VramFix::TextureDetail => locale::tr("lower Texture detail or DLSS"),
             },
-            Diagnosis::LowMemory { .. } => "close background apps",
-            Diagnosis::CompilingShaders { .. } => "clears by itself",
-            Diagnosis::FrameCap { cap } if cap >= HIGHEST_CAP => "no higher cap in F10",
-            Diagnosis::FrameCap { .. } => "raise the cap in F10",
-            Diagnosis::GpuBound { fix: GpuFix::NeuralRendering, .. } => "turn off Neural Rendering",
-            Diagnosis::GpuBound { fix: GpuFix::FrameGeneration, .. } => "enable Frame Gen",
-            Diagnosis::GpuBound { fix: GpuFix::Resolution, .. } => "lower DLSS or resolution",
-            Diagnosis::CpuBound { frame_generation: false, .. } => "Frame Gen; graphics won't help",
-            Diagnosis::CpuBound { frame_generation: true, .. } => "close background apps",
+            Diagnosis::LowMemory { .. } => locale::tr("close background apps"),
+            Diagnosis::CompilingShaders { .. } => locale::tr("clears by itself"),
+            Diagnosis::FrameCap { cap } if cap >= HIGHEST_CAP => locale::tr("no higher cap in F10"),
+            Diagnosis::FrameCap { .. } => locale::tr("raise the cap in F10"),
+            Diagnosis::GpuBound { fix: GpuFix::NeuralRendering, .. } => {
+                locale::tr("turn off Neural Rendering")
+            }
+            Diagnosis::GpuBound { fix: GpuFix::FrameGeneration, .. } => locale::tr("enable Frame Gen"),
+            Diagnosis::GpuBound { fix: GpuFix::Resolution, .. } => {
+                locale::tr("lower DLSS or resolution")
+            }
+            Diagnosis::CpuBound { frame_generation: false, .. } => {
+                locale::tr("Frame Gen; graphics won't help")
+            }
+            Diagnosis::CpuBound { frame_generation: true, .. } => locale::tr("close background apps"),
         })
     }
 

@@ -2412,30 +2412,32 @@ impl ProgressWindow {
     }
 
     fn tick(&mut self, now: ProgressCounts, waiting: u64, of: u64, listing: bool) -> ProgressText {
+        use larp_core::locale;
+
         let current = now.since(self.previous);
         self.previous = now;
         if waiting == 0 {
             self.last = Activity::default();
             if of == 0 || listing {
-                return ProgressText { headline: "Checking shader cache...", detail: None, meter: false };
+                return ProgressText { headline: locale::tr("Checking shader cache..."), detail: None, meter: false };
             }
-            return ProgressText { headline: "Finishing startup...", detail: None, meter: true };
+            return ProgressText { headline: locale::tr("Finishing startup..."), detail: None, meter: true };
         }
         let loading = current.loading || self.last.loading;
         let work = current.work.max(self.last.work);
         self.last = current;
         let (headline, detail) = if loading {
             let detail = match work {
-                ProgressWork::Compiling => Some("Compiling missing shaders..."),
-                ProgressWork::Building => Some("Building pipelines..."),
+                ProgressWork::Compiling => Some(locale::tr("Compiling missing shaders...")),
+                ProgressWork::Building => Some(locale::tr("Building pipelines...")),
                 _ => None,
             };
-            ("Loading shaders from cache...", detail)
+            (locale::tr("Loading shaders from cache..."), detail)
         } else {
             let headline = match work {
-                ProgressWork::Compiling => "Compiling shaders...",
-                ProgressWork::Building => "Building pipelines...",
-                ProgressWork::Preparing | ProgressWork::Unknown => "Preparing pipelines...",
+                ProgressWork::Compiling => locale::tr("Compiling shaders..."),
+                ProgressWork::Building => locale::tr("Building pipelines..."),
+                ProgressWork::Preparing | ProgressWork::Unknown => locale::tr("Preparing pipelines..."),
             };
             (headline, None)
         };
@@ -2540,7 +2542,7 @@ fn progress_panel(text: ProgressText, made: u64, of: u64, pressure: Option<Press
         panel.rows.push(Row {
             band: Band::Plain,
             spans: vec![
-                Span { column: 0, text: "Pipelines".into(), tone: Tone::Text },
+                Span { column: 0, text: larp_core::locale::tr("Pipelines").into(), tone: Tone::Text },
                 Span { column: COLUMNS.saturating_sub(count.len() as u16), text: count, tone: Tone::Value },
             ],
         });
@@ -2551,15 +2553,15 @@ fn progress_panel(text: ProgressText, made: u64, of: u64, pressure: Option<Press
     }
     if let Some(Pressure { resource, slots }) = pressure {
         let resource = match resource {
-            super::MemoryLimit::Commit => "Windows commit",
-            super::MemoryLimit::Ram => "available RAM",
+            super::MemoryLimit::Commit => larp_core::locale::tr("Windows commit"),
+            super::MemoryLimit::Ram => larp_core::locale::tr("available RAM"),
         };
-        let workers = if slots == 1 { "worker" } else { "workers" };
+        let workers = if slots == 1 { larp_core::locale::tr("worker") } else { larp_core::locale::tr("workers") };
         panel.rows.push(Row {
             band: Band::Plain,
             spans: vec![Span {
                 column: 0,
-                text: format!("Low {resource} - up to {slots} {workers}"),
+                text: format!("{}: {} · {} {}", larp_core::locale::tr("Low"), resource, slots, workers),
                 tone: Tone::Value,
             }],
         });

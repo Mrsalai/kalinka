@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
+use larp_core::locale;
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
 
@@ -92,20 +93,24 @@ impl Opt {
 
     fn text(&self, pick: Pick) -> String {
         match pick {
-            None if self.def.target == Target::FirstPersonFov => "Game default".to_owned(),
-            Some(i) if self.def.target == Target::FirstPersonFov => format!("{} deg", self.def.choices[i].text),
-            Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
-                "Game Default (TAAU)".to_owned()
+            None if self.def.target == Target::FirstPersonFov => locale::tr("Game default").to_owned(),
+            Some(i) if self.def.target == Target::FirstPersonFov => {
+                locale::tf("{} deg", locale::tr(self.def.choices[i].text))
             }
-            Some(i) => self.def.choices[i].text.to_owned(),
+            Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
+                locale::tr("Game Default (TAAU)").to_owned()
+            }
+            Some(i) => locale::tr(self.def.choices[i].text).to_owned(),
             None if self.def.target == Target::UpscalerScale => {
                 let scale = larp_gpu::dlss::default_scale(crate::console::current());
-                format!("default ({})", self.number(f64::from(scale)))
+                locale::tf("default ({})", self.number(f64::from(scale)))
             }
-            None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
+            None if let Some(ours) = self.def.target.layer_default() => {
+                locale::tf("default ({})", locale::tr(ours))
+            }
             None => match self.title {
-                Some(v) => format!("title ({})", self.number(v)),
-                None => "title".to_owned(),
+                Some(v) => locale::tf("title ({})", self.number(v)),
+                None => locale::tr("title").to_owned(),
             },
         }
     }
@@ -113,7 +118,7 @@ impl Opt {
     /// A number as its choice's text if one has it.
     fn number(&self, v: f64) -> String {
         if let Some(c) = self.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
-            return c.text.to_owned();
+            return locale::tr(c.text).to_owned();
         }
         if let Target::OutputSize { .. } = self.def.target {
             let (w, h) = size_of(v);
@@ -385,17 +390,17 @@ fn ours(target: Target, value: Option<f64>) {
 fn ours_status(def: &Setting) -> String {
     if matches!(def.key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white") {
         if !larp_gpu::hdr::hdr_active() {
-            return "No effect while HDR10 is inactive.".into();
+            return locale::tr("No effect while HDR10 is inactive.").into();
         }
         if def.key == "hdr_peak_brightness"
             && let Some([_, peak, _]) = larp_gpu::hdr::display_info()
         {
-            return format!("HDR10 display peak used by the game is {peak:.0} nits.");
+            return locale::tf("HDR10 display peak used by the game is {} nits.", format!("{peak:.0}"));
         }
     }
     match def.target {
         Target::RainFix if !RAIN_HOOK.load(Ordering::Relaxed) => {
-            "Rain Fix unavailable. Requires the weather hook for build 1.0.2.1.".into()
+            locale::tr("Rain Fix unavailable. Requires the weather hook for build 1.0.2.1.").into()
         }
         Target::RainFix => String::new(),
         Target::Reflex => larp_gpu::reflex::status(),
@@ -416,7 +421,7 @@ fn ours_status(def: &Setting) -> String {
             if crate::mouselook::pad_screens_supported() {
                 String::new()
             } else {
-                "Stick response inactive on this build. Your choices are saved.".into()
+                locale::tr("Stick response inactive on this build. Your choices are saved.").into()
             }
         }
         Target::FirstPerson

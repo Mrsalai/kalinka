@@ -2,6 +2,7 @@
 //! headers, with `;` or `#` comments. Kept as its lines, so that a value
 //! changed from the menu replaces its one line and every comment stays.
 
+use larp_core::locale;
 use larp_game::settings::{Page, SETTINGS, Setting, When};
 
 pub(super) struct File {
@@ -142,9 +143,11 @@ pub(super) fn values(setting: &Setting) -> String {
 /// When a change takes effect, as the file's comments and the menu say it.
 pub(super) fn when(when: When) -> String {
     match when {
-        When::Now => "Takes effect at once.".into(),
-        When::Reset => "Takes effect at once: the title makes its renderer's resources again.".into(),
-        When::Start(why) => format!("Takes effect at the next start ({why})."),
+        When::Now => locale::tr("Takes effect at once.").into(),
+        When::Reset => {
+            locale::tr("Takes effect at once: the title makes its renderer's resources again.").into()
+        }
+        When::Start(why) => locale::tf("Takes effect at the next start ({}).", why),
     }
 }
 

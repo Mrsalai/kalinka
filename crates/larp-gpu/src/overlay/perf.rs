@@ -611,6 +611,10 @@ mod sampler {
 
     /// A row of a label at the left and its value at the right.
     fn line(label: &str, value: impl Into<String>, tone: Tone) -> Row {
+        let label = match larp_core::locale::tr_any(label) {
+            Some(translated) => translated,
+            None => label,
+        };
         Row {
             band: Band::Plain,
             spans: vec![span(0, label, Tone::Dim), right(value, tone)],

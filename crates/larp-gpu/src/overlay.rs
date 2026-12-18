@@ -682,33 +682,42 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         fill(one, one, width.saturating_sub(one), (one + stripe).min(height), p.accent);
     }
     for (column, top, big, text, colour) in texts {
-        for (i, c) in text.chars().enumerate() {
-            let column = column + i as u32 * big;
-            if column + big > u32::from(panel.columns) {
+        let mut column = column;
+        for c in text.chars() {
+            // A letter takes one cell, a character of a wide script two.
+            let glyph = (c != ' ').then(|| font::glyph(c));
+            let cells = glyph.as_ref().map_or(1, |g| g.cells) * big;
+            if column + cells > u32::from(panel.columns) {
                 break;
             }
-            if c == ' ' {
+            let Some(glyph) = glyph else {
+                column += cells;
                 continue;
-            }
-            let glyph = font::glyph(c);
-            let left = look.margin + column * CELL_W + big;
+            };
+            // The glyph sits in the middle of the cells it takes.
+            let left = look.margin
+                + column * CELL_W
+                + (cells * CELL_W).saturating_sub(glyph.width as u32) / 2 * big;
             // The picture's pixels for one of the glyph's.
             let k = look.scale * big as f32;
             let (x0, y0) = (px(left), px(top));
             // Sampling below uses the rounded origin. Rounding the far
             // edge separately can lose the final partial column or row.
-            let x1 = (x0 + (glyph[0].len() as f32 * k).ceil() as u32).min(width);
-            let y1 = (y0 + (GLYPH_H as f32 * k).ceil() as u32).min(height);
+            let x1 = (x0 + (glyph.width as f32 * k).ceil() as u32).min(width);
+            let y1 = (y0 + (glyph.height as f32 * k).ceil() as u32).min(height);
             for y in y0..y1 {
                 let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
                 for x in x0..x1 {
                     let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
                     let mut cover = 0.0f32;
-                    for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
+                    for gy in (v0 as usize)..glyph.height.min(v1.ceil() as usize) {
                         let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
-                        for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
-                            if glyph[gy][gx] {
-                                cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                        for gx in (u0 as usize)..glyph.width.min(u1.ceil() as usize) {
+                            let alpha = glyph.mask[gy * glyph.width + gx];
+                            if alpha > 0 {
+                                cover += tall
+                                    * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32))
+                                    * (f32::from(alpha) / 255.0);
                             }
                         }
                     }
@@ -722,12 +731,50 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                     }
                 }
             }
+            column += cells;
         }
     }
-    Picture {
+    let picture = Picture {
         width,
         height,
         pixels,
+    };
+    if let Ok(dir) = std::env::var("LARP_OVERLAY_DUMP") {
+        dump(&picture, &dir);
+    }
+    picture
+}
+
+/// Writes the panel as `overlay.bmp` in the folder `LARP_OVERLAY_DUMP`
+/// names, a few times and no more: so the overlay's text can be looked at
+/// without a screen.
+fn dump(picture: &Picture, dir: &str) {
+    use std::sync::atomic::AtomicU32;
+
+    static WRITTEN: AtomicU32 = AtomicU32::new(0);
+    if WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 60 {
+        return;
+    }
+    let (width, height) = (picture.width, picture.height);
+    let mut out = Vec::with_capacity(54 + picture.pixels.len() * 4);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&((54 + picture.pixels.len() * 4) as u32).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    // Top-down: the first row in the file is the top of the panel.
+    out.extend_from_slice(&(-(height as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&((picture.pixels.len() * 4) as u32).to_le_bytes());
+    out.extend_from_slice(&[0; 16]);
+    for pixel in &picture.pixels {
+        out.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+    }
+    if let Err(e) = std::fs::write(std::path::Path::new(dir).join("overlay.bmp"), out) {
+        tracing::warn!(error = %e, "overlay dump: cannot write");
     }
 }
 

@@ -19573,9 +19573,9 @@ pub fn display_mode_status() -> String {
         return String::new();
     }
     if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-        "now: borderless fullscreen".to_owned()
+        larp_core::locale::tr("now: borderless fullscreen").to_owned()
     } else {
-        "now: windowed".to_owned()
+        larp_core::locale::tr("now: windowed").to_owned()
     }
 }
 
