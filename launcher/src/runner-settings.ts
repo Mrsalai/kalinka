@@ -51,7 +51,7 @@ function protonPicker(options: LinuxOptions): string {
   if (options.runner !== 'proton' || !versions?.length) return ''
   const current = options.proton || ''
   const known = versions.some(version => version.path === current)
-  const custom = !known ? `<option value="${esc(current)}" selected>${esc(
+  const custom = !known ? `<option value="${esc(current)}" selected${current ? ' data-proton-custom' : ''}>${esc(
     current ? t('Custom path') : t('Detected automatically'))}</option>` : ''
   return `<div class="setting-row" data-row-key="runner-proton-pick">
     <div class="setting-info"><label class="setting-label" for="runner-proton-pick">${tx('Proton version')}</label></div>

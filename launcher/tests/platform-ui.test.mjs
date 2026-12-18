@@ -385,6 +385,6 @@ test('Proton version picker lists detected Proton installs and keeps custom path
   assert.match(picked, /<option value="\/p\/GE-Proton11-16" selected>GE-Proton11-16<\/option>/)
   assert.doesNotMatch(picked, /Detected automatically|Custom path/)
   assert.match(render({ runner: 'proton', proton: '' }), /<option value="" selected>Detected automatically<\/option>/)
-  assert.match(render({ runner: 'proton', proton: '/custom/p' }), /<option value="\/custom\/p" selected>Custom path<\/option>/)
+  assert.match(render({ runner: 'proton', proton: '/custom/p' }), /<option value="\/custom\/p" selected data-proton-custom>Custom path<\/option>/)
   assert.equal(render({ runner: 'wine', wine: '/wine' }), '')
 })

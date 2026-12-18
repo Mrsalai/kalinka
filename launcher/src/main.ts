@@ -233,7 +233,6 @@ function wireEvents(): void {
         showProfileEditor('create')
       }
     } else if (target.dataset.protonPick !== undefined) {
-      if (!target.value) return
       const input = el<HTMLInputElement>('runner-proton')
       if (input) input.value = target.value
       void editRunner('proton', target.value).catch(error => setNotice(error, true))
