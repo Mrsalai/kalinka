@@ -5,7 +5,7 @@ use std::ffi::{c_char, c_void};
 use windows::core::GUID;
 
 /// A COM object of DirectStorage's, called by its functions' numbers.
-pub(crate) struct Object(*mut c_void);
+pub(crate) struct Object(pub(super) *mut c_void);
 
 // SAFETY: DirectStorage's factory, queues and files are free-threaded.
 unsafe impl Send for Object {}
@@ -17,7 +17,7 @@ impl Object {
     ///
     /// # Safety
     /// `F` is that function's type.
-    unsafe fn f<F: Copy>(&self, n: usize) -> F {
+    pub(super) unsafe fn f<F: Copy>(&self, n: usize) -> F {
         const { assert!(size_of::<F>() == size_of::<usize>()) };
         // SAFETY: a COM object: its first word is its table.
         unsafe { (*self.0.cast::<*const usize>()).add(n).cast::<F>().read() }
@@ -77,8 +77,8 @@ impl std::fmt::Display for Support {
 
 /// A queue that reads files into textures of a device, unpacked on the card.
 pub(crate) struct Queue {
-    factory: Object,
-    queue: Object,
+    pub(super) factory: Object,
+    pub(super) queue: Object,
     failed: *mut c_void,
     pub support: Support,
 }
@@ -191,6 +191,30 @@ impl Queue {
         };
         // SAFETY: the queue copies the request; the caller keeps the file
         // and the resource until the signal.
+        unsafe { self.queue.f::<Enqueue>(3)(self.queue.0, &request) }
+    }
+
+    /// Enqueues `len` bytes at `offset` of `file`, as they are, to `to`.
+    pub(super) fn read_memory(&self, file: &Object, offset: u64, len: u32, to: *mut u8) {
+        type Enqueue = unsafe extern "system" fn(*mut c_void, *const Request);
+        let request = Request {
+            format: 0,
+            transform: 0,
+            reserved: [0; 6],
+            kinds: 0,
+            file: file.0,
+            offset,
+            packed: u64::from(len),
+            resource: to.cast(),
+            first: len,
+            count: 0,
+            rest: [0; 3],
+            size: u64::from(len),
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        // SAFETY: the queue copies the request; the caller keeps the file
+        // and the memory until what follows it is done.
         unsafe { self.queue.f::<Enqueue>(3)(self.queue.0, &request) }
     }
 

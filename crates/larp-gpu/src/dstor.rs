@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 
 use windows::core::GUID;
 
+pub mod ahead;
 mod queue;
 pub(crate) use queue::{Object, Queue, STAGING};
 
