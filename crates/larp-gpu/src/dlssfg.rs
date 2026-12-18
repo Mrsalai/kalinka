@@ -73,6 +73,10 @@
 //! asked of it again for the same picture, render size and flags; FSR
 //! steps aside meanwhile, and DLSS does not take over.
 
+mod direct;
+pub(crate) mod scheduler;
+mod scheduler_core;
+
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -293,6 +297,9 @@ fn unavailable_status(why: &str) -> String {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    if scheduler::enabled() {
+        return format!("Experimental direct NGX scheduler: {} generated requested; native/output cadence and latency are unmeasured. Restart without LARP_FRAME_SCHEDULER for stock mode.", asked());
+    }
     if crate::xefg::presents() {
         let cap_note = match crate::xefg::capped() {
             Some((req, cap)) => format!(" ({req}x requested; Intel caps XeSS FG at {cap}x on non-Intel GPUs — 3x/4x require Intel Arc)"),
@@ -368,7 +375,7 @@ fn wanted() -> (Generator, u32) {
 
 /// Whether DLSS Frame Generation through Streamline is currently requested.
 pub(crate) fn dlss_wanted() -> bool {
-    !crate::xefg::on() && {
+    !scheduler::enabled() && !crate::xefg::on() && {
         let (generator, count) = wanted();
         generator == Generator::Dlss && count != 0
     }
@@ -458,6 +465,10 @@ pub fn prepare() -> Vec<String> {
 /// there: Streamline with its frame generation, which it loads only on a
 /// card and driver that support it.
 fn available_dlss() -> Result<u32, String> {
+    if scheduler::enabled() {
+        if CAMERA_SOURCE.get().is_none() { return Err(NO_CAMERA_HOOK.to_owned()); }
+        return direct::supported();
+    }
     if !crate::streamline::active() {
         return Err(crate::streamline::status().unwrap_or_else(|| "Streamline is not set up".to_owned()));
     }
@@ -702,7 +713,7 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
 }
 
 fn wants_inputs() -> bool {
-    generated_each() != 0 || shared_inputs()
+    (scheduler::enabled() && asked() != 0) || generated_each() != 0 || shared_inputs()
 }
 
 fn shared_inputs() -> bool {
@@ -1445,6 +1456,19 @@ impl Presenting {
         record: impl FnOnce(&ID3D12GraphicsCommandList),
         submit: impl FnOnce(&Cadence) -> bool,
     ) -> bool {
+        self.run_using(host, record, submit, false)
+    }
+
+    fn run_picture(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+        self.run_using(host, record, |_| true, true)
+    }
+
+    fn run_using(
+        &mut self, host: &Host,
+        record: impl FnOnce(&ID3D12GraphicsCommandList),
+        submit: impl FnOnce(&Cadence) -> bool,
+        reads_title_picture: bool,
+    ) -> bool {
         let finished = self.reap();
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
@@ -1494,7 +1518,10 @@ impl Presenting {
         let Some(next) = next_signal(self.sent) else {
             crate::host::fail(format_args!("{:?} signal exhausted at {}", self.owner, self.sent));
         };
-        if let Err(error) = host.run_own(&own.list, &self.fence, next) {
+        let sent = if reads_title_picture {
+            host.run_own_over_picture(&own.list, &self.fence, next)
+        } else { host.run_own(&own.list, &self.fence, next) };
+        if let Err(error) = sent {
             crate::host::fail(format_args!("frame generation: a submitted list could not be tracked ({error})"));
         }
         self.sent = next;
@@ -1510,6 +1537,14 @@ impl Presenting {
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) -> Show {
+        self.show_owned(host, shown, false)
+    }
+
+    fn show_scheduled(&mut self, host: &Host, shown: Shown) -> Show {
+        self.show_owned(host, shown, true)
+    }
+
+    fn show_owned(&mut self, host: &Host, shown: Shown, scheduled: bool) -> Show {
         let Some(pictures) = self.pictures.clone() else { return Show::NotSubmitted };
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -1558,7 +1593,7 @@ impl Presenting {
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
-        }, |cadence| shown == Shown::Kept || cadence.permit(Instant::now(), false));
+        }, |cadence| scheduled || shown == Shown::Kept || cadence.permit(Instant::now(), false));
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));

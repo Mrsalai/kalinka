@@ -2738,7 +2738,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             tracing::info!(min = o1.WaveLaneCountMin, max, "host device: wave lanes");
         }
         if policy.vendor == crate::vendor::Vendor::Nvidia {
-            if usage.needs_streamline(crate::xefg::on()) {
+            if usage.needs_streamline(crate::xefg::on()) && !crate::dlssfg::scheduler::enabled() {
                 crate::streamline::init(&device);
             }
             #[cfg(feature = "aftermath")]
@@ -17842,6 +17842,16 @@ impl Host {
                 );
             }
         }
+        // The custom owner must quiesce outside the host/presenter lock before
+        // a resize or synchronous capture can take the raw swap chain back.
+        let photo = crate::capture::photo::claim_pending();
+        let diagnostic_capture = crate::capture::wanted(frame);
+        let read_now = diagnostic_capture || crate::capture::listed(frame) || photo.is_some();
+        let custom_scheduler = crate::dlssfg::scheduler::enabled();
+        if custom_scheduler {
+            if read_now { crate::dlssfg::scheduler::pause(); }
+            else { crate::dlssfg::scheduler::prepare(size, format); }
+        }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if WINDOW_LOST.load(Ordering::Acquire) {
             return None;
@@ -17855,7 +17865,7 @@ impl Host {
                 }
             };
         }
-        let p = presenter.as_mut()?;
+        let mut p = presenter.as_mut()?;
         // Issue #96: if the HWND was destroyed under the swap chain (session change, a close
         // that reached the title's own procedure), end the run instead of running on as a
         // headless zombie process; #267: through the title's ending, not `process::exit`.
@@ -17920,13 +17930,24 @@ impl Host {
         let texture = &shown.texture;
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let photo = crate::capture::photo::claim_pending();
-        let diagnostic_capture = crate::capture::wanted(frame);
-        let read_now = diagnostic_capture || crate::capture::listed(frame) || photo.is_some();
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        if custom_scheduler && !read_now {
+            let swap_chain = p.swap_chain.clone();
+            // No host-presenter lock while the producer records or the worker
+            // sleeps/presents. Its handoff owns the swap chain exclusively.
+            drop(presenter);
+            let host = crate::host::host()?;
+            if crate::dlssfg::scheduler::present(host, &swap_chain, shown, &laid, size, size, format) {
+                let mut meter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(p) = meter.as_mut() { p.meter.frame(p.hwnd); }
+                return Some(false);
+            }
+            presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+            p = presenter.as_mut()?;
+        }
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
+        let dlssfg_presented = !custom_scheduler && !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             p.meter.frame(p.hwnd);

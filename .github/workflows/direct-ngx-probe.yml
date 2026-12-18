@@ -1,0 +1,61 @@
+name: Direct NGX probe
+
+on:
+  push:
+    branches: ['feat/frame-buffer-integration']
+    paths:
+      - 'tools/direct-ngx-probe/**'
+      - '.github/workflows/direct-ngx-probe.yml'
+  pull_request:
+    paths:
+      - 'tools/direct-ngx-probe/**'
+      - '.github/workflows/direct-ngx-probe.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-policy-tests:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: tools/direct-ngx-probe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo +1.100.1 fmt --all -- --check
+      - name: Test portable policy and CLI
+        run: cargo +1.100.1 test --locked
+      - name: Lint probe
+        run: cargo +1.100.1 clippy --locked --all-targets -- -D warnings
+      - name: Build executable
+        run: cargo +1.100.1 build --locked --release
+      - name: Smoke-test help without loading NGX
+        run: cargo +1.100.1 run --locked --release -- --help
+      - name: Verify unsupported platforms fail without output
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set +e
+          target/release/direct-ngx-probe --ngx-core /not-installed/_nvngx.dll --model-dir /not-installed --output-dir "$RUNNER_TEMP/ngx-must-not-exist"
+          status=$?
+          set -e
+          test "$status" -eq 2
+          test ! -e "$RUNNER_TEMP/ngx-must-not-exist"
+      - name: Upload Windows probe only
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: direct-ngx-probe-windows
+          path: tools/direct-ngx-probe/target/release/direct-ngx-probe.exe
+          if-no-files-found: error
+
+# Hosted runners do not establish NVIDIA/DLSS support. No generation is run here;
+# actual output capture and GPU/driver validation require a separate hardware run.

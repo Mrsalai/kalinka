@@ -24,6 +24,12 @@ python3 third-party/frame-scheduler/tools/test_core.py --sanitize
 
 The sanitizer command is for supported Linux GCC/Clang environments. On Windows use `py -3` from a configured Clang/MSVC developer environment. This component has a separate build directory and does not build or run VODKA. See [API and experiment details](docs/CORE.md).
 
+## Integration capability gate
+
+See [VODKA presentation ownership and capability evidence](docs/VODKA-INTEGRATION.md). Static tracing establishes that the current DLSS route delegates generated-image presentation to Streamline and exposes no individual generated-output texture to the portable selector. Keep the stock pacer in control; do not add a second pacer at the host Present call. This does not certify a stock build or hardware behavior.
+
+A documented route around this wrapper limitation is the [direct NGX DLSS-FG backend](docs/DIRECT-NGX-DLSSG.md): caller-owned output textures and application-owned presentation, including explicit MFG count/index controls. It is an implementation candidate, not a working adapter yet.
+
 ## Integration gates — not completed
 
 1. Trace the Rust renderer's frame-generator backend and final presentation owner. Establish whether individual real/generated images can be retained and selected safely.

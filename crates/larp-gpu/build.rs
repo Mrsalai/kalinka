@@ -3,6 +3,8 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=d3d12ma");
+    println!("cargo:rerun-if-changed=frame_scheduler");
+    println!("cargo:rerun-if-changed=../../third-party/frame-scheduler/include");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -14,6 +16,8 @@ fn main() {
         // on machines with Visual C++ Redistributable < 14.40).
         .define("_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", None)
         .include("d3d12ma")
+        .include("../../third-party/frame-scheduler/include")
+        .file("frame_scheduler/bridge.cpp")
         .file("d3d12ma/D3D12MemAlloc.cpp")
         .file("d3d12ma/shim.cpp")
         .warnings(false);
