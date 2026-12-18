@@ -1536,6 +1536,10 @@ impl Guards {
 /// 286 with 20 ms, the frame rate after it unchanged; 50 ms cut as many
 /// but cost 1.4 fps.
 fn hot() -> Option<std::time::Duration> {
+    #[cfg(test)]
+    if HOT_OFF_HERE.with(|c| c.get()) {
+        return None;
+    }
     static HOT: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *HOT.get_or_init(|| {
         let given = std::env::var("LARP_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok());
@@ -1655,6 +1659,10 @@ static PUBLISHED: Bits = Bits::new();
 thread_local! {
     pub(crate) static LIGHT_REFRESH_HERE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    /// Hot blocks rest unguarded for 20 ms on Wine; a test that expects a
+    /// block guarded again straight after a write turns that off.
+    pub(crate) static HOT_OFF_HERE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 fn light_refresh() -> bool {
@@ -3891,6 +3899,7 @@ mod watch_tests {
     fn clean_guarded_and_concurrent_veh_unaliased_writes_do_not_race() {
         let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         LIGHT_REFRESH_HERE.set(Some(true));
+        HOT_OFF_HERE.set(true);
         let view = MappedView::new(3);
         let start = view.base;
         let end = start + view.len;
@@ -3959,6 +3968,7 @@ mod watch_tests {
         }
 
         LIGHT_REFRESH_HERE.set(None);
+        HOT_OFF_HERE.set(false);
     }
 
     #[test]
