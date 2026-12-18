@@ -979,6 +979,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
         return made.as_ref();
     }
+    if lazy_only() && super::skipped_shader(&p.shaders).is_some() {
+        return None;
+    }
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
@@ -1653,6 +1656,9 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) -> bool {
+    if lazy_only() {
+        return false;
+    }
     let observer = super::pso_observer();
     if !admit_preload(p, startup_active() && observer.is_some(), |key| {
         observer.is_some_and(|observer| (observer.defer)(key))
@@ -1680,6 +1686,30 @@ pub(super) fn lazy_pipelines() -> bool {
     *ON.get_or_init(|| {
         std::env::var("LARP_LAZY_PIPELINES")
             .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
+fn parse_lazy_only(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
+}
+
+/// `LARP_LAZY_ONLY=1`: skip all background startup and creation queueing,
+/// compiling each pipeline only when a draw or dispatch actually requests it ([`ready`]).
+fn lazy_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_lazy_only(std::env::var("LARP_LAZY_ONLY").ok().as_deref());
+        if on {
+            tracing::info!(
+                "pipelines (LARP_LAZY_ONLY): background startup queueing disabled; compiling only on first draw/dispatch"
+            );
+        }
+        on
     })
 }
 
@@ -1818,9 +1848,14 @@ fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
 /// startup workers and render-phase fence, without replaying every permutation.
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static START: std::sync::Once = std::sync::Once::new();
+    let lazy_only_on = lazy_only();
     let lazy = lazy_pipelines();
     let plan = predictions();
     START.call_once(|| {
+        if lazy_only_on {
+            end_startup();
+            return;
+        }
         // Listing can finish jobs before the progress thread even starts.
         let baseline = ProgressCounts::sample();
         let replay_drawn = lazy
@@ -1838,6 +1873,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    if lazy_only_on {
+        return p;
+    }
     if !p.computes() && prior_draws().contains(p.key()) {
         p.mark_preload_drawn();
     } else if plan.cuts {
@@ -1921,6 +1959,10 @@ fn select_lazy(
 /// creations do. Lazy replay uses exact mask history. Optional predictions
 /// add only bounded base keys before loading any shader containers.
 fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressCounts) {
+    if lazy_only() {
+        end_startup();
+        return;
+    }
     let listing = Listing::begin(&LISTING);
     set_worker_phase(&HOLD, true);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
@@ -4362,6 +4404,16 @@ mod tests {
         for tier in [TIER_NONE, TIER_NO_DEPTH_SHADOW, TIER_NO_DEPTH_OTHER] {
             assert!(!preload_on_creation(true, false, tier));
             assert!(preload_on_creation(false, false, tier));
+        }
+    }
+
+    #[test]
+    fn lazy_only_parses_truthy_words_only() {
+        for off in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("no"), Some("maybe")] {
+            assert!(!parse_lazy_only(off), "unexpectedly enabled for {off:?}");
+        }
+        for on in ["1", "true", "on", "yes", " TRUE ", " On "] {
+            assert!(parse_lazy_only(Some(on)), "unexpectedly disabled for {on:?}");
         }
     }
 
