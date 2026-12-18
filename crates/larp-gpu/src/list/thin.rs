@@ -105,7 +105,16 @@ static DEFERRING: AtomicBool = AtomicBool::new(true);
 static ADAPT: Mutex<Option<adapt::Adapt>> = Mutex::new(None);
 
 fn deferring() -> bool {
-    DEFERRING.load(Relaxed)
+    DEFERRING.load(Relaxed) && !direct()
+}
+
+/// Whether the title's threads record their host lists themselves, a chunk
+/// at a time (`LARP_DIRECT_LISTS=1`): no thread of ours comes after them, and
+/// a submission finds its lists recorded.
+fn direct() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    let set = *SET.get_or_init(|| std::env::var("LARP_DIRECT_LISTS").is_ok_and(|v| v.trim() == "1"));
+    crate::ab::new(crate::ab::What::Direct, set)
 }
 
 /// A frame the title presented (`crate::host`'s meter): with

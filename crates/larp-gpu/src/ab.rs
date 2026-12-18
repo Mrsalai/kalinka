@@ -32,9 +32,11 @@ pub(crate) enum What {
     Split,
     /// Submissions prepared and sent by a thread of ours (`crate::submitahead`).
     Ahead,
+    /// Host lists recorded by the title's own threads (`crate::list::thin`).
+    Direct,
 }
-const KINDS: usize = 3;
-const NAMES: [&str; KINDS] = ["bind", "split", "ahead"];
+const KINDS: usize = 4;
+const NAMES: [&str; KINDS] = ["bind", "split", "ahead", "direct"];
 
 fn asked() -> &'static [bool; KINDS] {
     static ASKED: OnceLock<[bool; KINDS]> = OnceLock::new();
@@ -171,7 +173,7 @@ mod tests {
 
     #[test]
     fn names_are_found_and_the_ways_cancel_a_drift() {
-        assert_eq!(parse(" Split,x"), [false, true, false]);
+        assert_eq!(parse(" Split,x"), [false, true, false, false]);
         assert_eq!(parse(""), [false; KINDS]);
         let at = |new: bool| (0..8).filter(|&n| way(n) == new).sum::<u64>();
         assert_eq!(at(true), at(false));
