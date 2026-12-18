@@ -8510,6 +8510,55 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
     wait.met().then_some([0; 2])
 }
 
+/// Records the stats of a value wait met via [`late_met_peek`] once it is
+/// actually consumed.
+pub(crate) fn record_late_met(marked: Option<bool>) {
+    LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
+    if let Some(m) = marked {
+        crate::queues::met_at(m);
+    }
+}
+
+/// Side-effect-free probe equivalent to [`late_met`] for lookahead coalescing:
+/// never settles the host or updates counters, and returns `None` whenever the
+/// write is unsure. Returns `(after, marked)` where `marked` indicates whether
+/// a per-list fence mark satisfied the wait earlier than the flight's tail.
+pub(crate) fn late_met_peek(wait: &crate::list::ValueWait) -> Option<([u64; 2], Option<bool>)> {
+    let (address, bytes) = wait.place();
+    let line = line();
+    if line.line.is_empty() && line.in_hand.is_empty() {
+        return None;
+    }
+    let mut flight = None;
+    let writes = line.in_hand.iter().map(|(at, what, n)| (None, at, what, n)).chain(line.line.iter().filter_map(|item| match item {
+        Late::Run(f) => {
+            flight = Some((f.queue, f.fence));
+            None
+        }
+        Late::Write(at, what, n, mark) => Some((flight.map(|(q, fence)| (q, fence, *mark)), at, what, n)),
+        Late::Signal(..) => None,
+    }));
+    for (by, at, what, n) in writes {
+        if *at >= address + bytes || address >= *at + *n {
+            continue;
+        }
+        if let crate::queue::Written::Value(v) = what
+            && *at == address
+            && *n >= bytes
+            && wait.holds_for(*v)
+        {
+            let mut after = [0; 2];
+            let marked = by.map(|(queue, fence, mark)| {
+                after[queue] = if mark == 0 { fence } else { mark.min(fence) };
+                mark != 0 && mark < fence
+            });
+            return Some((after, marked));
+        }
+        return None;
+    }
+    None
+}
+
 /// Settles the flights in the air, if any ([`Host::settle`]), for reason
 /// `why` (one of the `WHY_` places). Not from inside a submission.
 pub(crate) fn settle_now(why: usize) {
@@ -12318,10 +12367,12 @@ impl Host {
         Ok((marks, last))
     }
 
-    /// Latest fence value completed by the card on host queue `of`.
-    pub(crate) fn completed_fence(&self, of: usize) -> u64 {
+    /// Latest fence value completed by the card on host queue `of`, or `None`
+    /// if the device has been removed (`GetCompletedValue() == u64::MAX`).
+    pub(crate) fn completed_fence(&self, of: usize) -> Option<u64> {
         // SAFETY: a plain query.
-        unsafe { self.fences[of].GetCompletedValue() }
+        let v = unsafe { self.fences[of].GetCompletedValue() };
+        (v != u64::MAX).then_some(v)
     }
 
     /// Whether host queue `of` still has work signalled above `floor` that
