@@ -605,6 +605,9 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// The root parameter of the layer's constants (`crate::tonemap`), where
+    /// its replacement binds them.
+    pub(crate) layer_constants: Option<u32>,
     /// The stage fell back to the unreplaced translation after D3D12 refused
     /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
     pub(crate) fallback: bool,
@@ -1321,10 +1324,31 @@ impl HostPipeline {
                     && !stage_lean
                     && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
+                layer_constants: None,
                 fallback: stage_fallback,
                 lean: stage_lean,
                 plan: translated.plan(),
             };
+            // (a replacement that binds them, or a composite translated with the HDR tone
+            // mapping joined in, `larp_shader::emit::hdr_join`)
+            if (!stage_fallback
+                && !stage_lean
+                && crate::shader_replace::layer_constants(&shader.hash))
+                || u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::hdr_join::joined)
+            {
+                stage.layer_constants = Some(params.len() as u32);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Constants: D3D12_ROOT_CONSTANTS {
+                            ShaderRegister: crate::tonemap::LAYER_CONSTANTS_REGISTER,
+                            RegisterSpace: crate::tonemap::LAYER_CONSTANTS_SPACE,
+                            Num32BitValues: crate::tonemap::LAYER_CONSTANTS_DWORDS,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
             let dwords = t.user_data_dwords();
             if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
@@ -2602,6 +2626,7 @@ mod tests {
             walks_listed: false,
             heap_structures: false,
             quad: false,
+            layer_constants: None,
             fallback: false,
             lean: false,
             plan,

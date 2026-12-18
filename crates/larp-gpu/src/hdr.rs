@@ -21,10 +21,46 @@ use windows::core::Interface;
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Setting override from `settings.ini` (`0` = unset, `1` = off, `2` = on).
 static HDR_ASKED: AtomicU8 = AtomicU8::new(0);
+/// Display peak override from `settings.ini` (`hdr_max_nits`), as `f32` bits (`0` = unset).
+static HDR_MAX_ASKED: AtomicU32 = AtomicU32::new(0);
+/// Auto-toggle HDR setting (`0` = unset, `1` = off, `2` = on).
+static HDR_AUTO_ASKED: AtomicU8 = AtomicU8::new(0);
 
 /// Sets the HDR10 preference from `settings.ini` (before the first HDR query).
 pub fn ask_hdr(on: bool) {
     HDR_ASKED.store(if on { 2 } else { 1 }, Ordering::Release);
+}
+
+/// Sets the display peak override from `settings.ini` (nits; `None`: the display's own).
+pub fn ask_max_nits(nits: Option<f32>) {
+    let bits = nits
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .map(|n| n.clamp(200.0, 10_000.0).to_bits())
+        .unwrap_or(0);
+    HDR_MAX_ASKED.store(bits, Ordering::Release);
+}
+
+/// A display peak override given as text: `display`/`0` or a finite number of nits (200..=10000).
+pub fn parse_max_nits(text: &str) -> Option<f32> {
+    let t = text.trim().to_ascii_lowercase();
+    if t == "display" || t == "0" {
+        return None;
+    }
+    t.parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(200.0, 10_000.0))
+}
+
+/// Sets the Windows HDR auto-toggle preference from `settings.ini` (`hdr_auto`).
+pub fn ask_hdr_auto(on: bool) {
+    HDR_AUTO_ASKED.store(if on { 2 } else { 1 }, Ordering::Release);
+}
+
+/// Whether this run switches Windows HDR on/off for the game (`hdr_auto`, default on;
+/// `LARP_HDR_AUTO=0`/off turns it off). Ported from larp-frontier (GPL-3.0-or-later).
+pub fn hdr_auto_enabled() -> bool {
+    if let Ok(v) = std::env::var("LARP_HDR_AUTO") {
+        return !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no");
+    }
+    HDR_AUTO_ASKED.load(Ordering::Acquire) != 1
 }
 
 /// Whether HDR10 output was opted in via `LARP_HDR=1` or `settings.ini` (`hdr = on`).
@@ -205,11 +241,16 @@ pub fn display_info() -> Option<[f32; 3]> {
             );
             return None;
         }
+        let asked_max = match HDR_MAX_ASKED.load(Ordering::Acquire) {
+            0 => None,
+            bits => Some(f32::from_bits(bits)),
+        };
         let override_max = std::env::var("LARP_HDR_MAX_NITS")
             .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
-            .map(|n| n.clamp(200.0, 10_000.0));
+            .map(|n| n.clamp(200.0, 10_000.0))
+            .or(asked_max);
         let min = if d.MinLuminance > 0.0 && d.MinLuminance.is_finite() {
             d.MinLuminance
         } else {

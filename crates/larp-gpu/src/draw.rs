@@ -7757,6 +7757,13 @@ impl State {
                     self.scratch.values = v;
                 }
             }
+            // The layer's constants (`crate::tonemap`), where the stage's replacement binds them.
+            if let Some(param) = stage.layer_constants {
+                let values = crate::tonemap::constants();
+                crate::tonemap::DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // SAFETY: an open list; `values` covers the parameter.
+                unsafe { self.sent.constants(list, compute, param, &values) };
+            }
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];

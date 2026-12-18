@@ -137,6 +137,98 @@ impl Menu {
     }
 }
 
+/// Split `[picture]` only in F10. New settings stay on Picture unless routed here.
+fn picture_page(key: &str) -> usize {
+    match key {
+        key if key.starts_with("hdr") => HDR_FX_PAGE,
+        "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
+        | "aim_vignette" | "dark_edges" | "heat_haze" | "motion_blur" | "motion_blur_limit"
+        | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval" | "rain_fix"
+        | "panel_scale" | "perf_alerts" => HDR_FX_PAGE,
+        "left_stick_sensitivity" | "left_stick_curve" | "right_stick_sensitivity" | "right_stick_curve" => CONTROLS_PAGE,
+        _ => PICTURE_PAGE,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Action {
+    Select(Item),
+    Tab(usize),
+    Step(i32),
+    Press,
+    Fraction(f32),
+    Reset,
+    Scroll(f32),
+    Release,
+    Close(u32),
+}
+
+fn act(s: &mut State, action: Action, now: Instant) -> bool {
+    match action {
+        Action::Close(sources) => {
+            change::flush(s);
+            input::close(s, sources, now);
+        }
+        Action::Tab(page) => {
+            if s.menu.page == page {
+                return false;
+            }
+            s.menu.leave();
+            if !change::flush(s) {
+                return true;
+            }
+            s.menu.page = page;
+            s.menu.hover = None;
+        }
+        Action::Select(item) => {
+            if s.menu.selected() == Some(item) {
+                return false;
+            }
+            s.menu.leave();
+            // A setting that only shows with the new choice must not be
+            // edited when that choice was not saved.
+            if !change::flush(s) {
+                return true;
+            }
+            s.menu.positions[s.menu.page].item = Some(item);
+        }
+        Action::Scroll(to) => {
+            let Some(view) = &s.menu.shown else { return false };
+            let scroll = to.clamp(0.0, view.scroll_most());
+            if scroll == view.scroll {
+                return false;
+            }
+            s.menu.positions[s.menu.page].scroll = scroll;
+            s.menu.hover = None;
+        }
+        Action::Release => {
+            s.menu.drag = None;
+            let waiting = s.menu.pending.is_some();
+            change::flush(s);
+            return waiting;
+        }
+        _ => {
+            let Some(item) = s.menu.selected() else { return false };
+            return change::edit(s, item, action, now);
+        }
+    }
+    true
+}
+
+fn output() -> (u32, u32) {
+    super::RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).size
+}
+
+fn option<'a>(s: &'a State, key: &str) -> Option<&'a Opt> {
+    s.opts.iter().find(|o| o.def.key == key)
+}
+
+#[cfg(test)]
+pub(crate) fn first_binding_row() -> usize {
+    catalog::groups(Tab::KeyBindings).iter().flat_map(|g| g.items)
+        .position(|&item| item == Item::Control(Id::Bind(0))).unwrap()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Action {
     Select(Item),

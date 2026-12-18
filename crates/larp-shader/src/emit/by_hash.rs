@@ -1052,6 +1052,18 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(6);
         any = true;
     }
+    // the HDR tone mapping joined into the composite (`super::hdr_join`; tag 41, with the
+    // function's text). Ported from larp-frontier (GPL-3.0-or-later).
+    if super::hdr_join::composite(h) {
+        f.u64(41);
+        f.list(&super::hdr_join::digest(), |f, &b| f.u64(u64::from(b)));
+        any = true;
+    }
+    // the PQ blit's shoulder passed over where the tone mapping is on (tag 42)
+    if super::hdr_join::blit(h) {
+        f.u64(42);
+        any = true;
+    }
     any |= feed_water_fallback(&mut f, h);
     // (tag 7)
     any |= super::sites::feed(h, &mut f);

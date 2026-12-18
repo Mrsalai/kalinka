@@ -21,6 +21,11 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// The layer's constants (larp-gpu `tonemap`): `b13 space50`, 32 dwords.
+/// Ported from larp-frontier (GPL-3.0-or-later), crates/larp-shader/src/emit/shader.rs.
+pub const LAYER_CONSTANTS_REGISTER: u32 = 13;
+pub const LAYER_CONSTANTS_SPACE: u32 = 50;
+pub const LAYER_CONSTANTS_BYTES: u32 = 128;
 /// Where Tier-3 promoted 1-DWORD root descriptor table SRVs (dynamic-offset raw
 /// buffers and static-table textures/typed buffers) are bound: `t0..` in this space.
 pub const PROMOTED_TABLE_SRV_SPACE: u32 = 2;
@@ -394,6 +399,8 @@ pub(crate) struct Shader {
     pub cmp_samplers: u64,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
+    /// The handle of the layer's constants ([`Self::layer_constants_handle`]), once made.
+    pub layer_cbv: Option<V>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
     /// Tier-3 promoted 1-DWORD descriptor-table SRVs in [`PROMOTED_TABLE_SRV_SPACE`].
@@ -499,6 +506,7 @@ impl Shader {
             samplers: 0,
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
+            layer_cbv: None,
             root_srvs: Vec::new(),
             table_srvs: Vec::new(),
             table_samplers: Vec::new(),
@@ -672,6 +680,25 @@ impl Shader {
         );
         let h = self.annotate(block, h, 13, 65536);
         self.root_cbvs.push((slot, h));
+        h
+    }
+
+    /// The handle of the layer's constants, `b13 space50` (the HDR tone mapping's settings,
+    /// larp-gpu `tonemap`: a root parameter of 32-bit constants the host adds to the pipelines
+    /// of a program translated with [`super::hdr_join`]), made in the entry block.
+    /// Ported from larp-frontier (GPL-3.0-or-later), crates/larp-shader/src/emit/shader.rs.
+    pub fn layer_constants_handle(&mut self) -> V {
+        if let Some(h) = self.layer_cbv {
+            return h;
+        }
+        let r = self.m.i32(LAYER_CONSTANTS_REGISTER);
+        let bind = [r, r, self.m.i32(LAYER_CONSTANTS_SPACE), self.m.i8(2)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        let h = self.annotate(block, h, 13, LAYER_CONSTANTS_BYTES);
+        self.layer_cbv = Some(h);
         h
     }
 
@@ -1088,6 +1115,7 @@ impl Shader {
         if self.user_data > 0
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
+            || self.layer_cbv.is_some()
             || !self.root_srvs.is_empty()
             || !self.table_srvs.is_empty()
             || !self.table_samplers.is_empty()
@@ -1140,6 +1168,29 @@ impl Shader {
                     kind: 2,
                     space: ROOT_CBV_SPACE,
                     register: u32::from(slot),
+                    dxil_kind: 13,
+                });
+            }
+            if self.layer_cbv.is_some() {
+                let blob = self.m.array(LAYER_CONSTANTS_BYTES / 4, self.t.i32);
+                let ty = self.m.named_struct("LayerConstants", vec![blob]);
+                let p = self.m.ptr(ty);
+                let u = self.m.undef(p);
+                let ops = vec![
+                    Some(i32c(&mut self, cbv_list.len() as u32)),
+                    Some(self.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(&mut self, LAYER_CONSTANTS_SPACE)),
+                    Some(i32c(&mut self, LAYER_CONSTANTS_REGISTER)),
+                    Some(i32c(&mut self, 1)),
+                    Some(i32c(&mut self, LAYER_CONSTANTS_BYTES)),
+                    None,
+                ];
+                cbv_list.push(Some(self.m.md_node(ops)));
+                bindings.push(Binding {
+                    kind: 2,
+                    space: LAYER_CONSTANTS_SPACE,
+                    register: LAYER_CONSTANTS_REGISTER,
                     dxil_kind: 13,
                 });
             }

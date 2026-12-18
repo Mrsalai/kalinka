@@ -220,6 +220,8 @@ pub fn run(
     jobs: Option<usize>,
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
+    let cfg = larp_core::Config::load()?;
+    larp_hle::settings::prepare_screen_effects(&crate::translate::prepare::settings_path(&cfg, &paths));
     // As the layer does, with our replacements (`shader_replace`).
     shader_replace::open().map_err(anyhow::Error::msg)?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
