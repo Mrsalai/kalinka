@@ -96,6 +96,33 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DS_HAPTICS",
     "LARP_DS_TRIGGER_STRENGTH",
     "LARP_DS_LIGHTBAR",
+    "LARP_STEAM_CONTROLLER",
+    "LARP_STEAM_HAPTICS",
+    "LARP_STEAM_HAPTIC_INTENSITY",
+    "LARP_STEAM_GRIP_RUMBLE",
+    "LARP_STEAM_GRIP_RUMBLE_INTENSITY",
+    "LARP_STEAM_GYRO_LEFT_STICK",
+    "LARP_STEAM_GYRO_LEFT_GRIP",
+    "LARP_STEAM_GYRO_RIGHT_GRIP",
+    "LARP_STEAM_SHAKE_ACTION",
+    "LARP_STEAM_LEFT_ENABLED",
+    "LARP_STEAM_LEFT_MODE",
+    "LARP_STEAM_LEFT_ALGORITHM",
+    "LARP_STEAM_LEFT_SENSITIVITY",
+    "LARP_STEAM_LEFT_DEADZONE",
+    "LARP_STEAM_RIGHT_ENABLED",
+    "LARP_STEAM_RIGHT_SENSITIVITY",
+    "LARP_STEAM_GYRO_ENABLED",
+    "LARP_STEAM_GYRO_SENSITIVITY",
+    "LARP_STEAM_GYRO_DEADZONE",
+    "LARP_STEAM_GYRO_INVERT_X",
+    "LARP_STEAM_GYRO_INVERT_Y",
+    "LARP_STEAM_GYRO_RIGHT_PAD",
+    "LARP_STEAM_GYRO_RIGHT_STICK",
+    "LARP_STEAM_PADDLE_LEFT_TOP",
+    "LARP_STEAM_PADDLE_LEFT_BOTTOM",
+    "LARP_STEAM_PADDLE_RIGHT_TOP",
+    "LARP_STEAM_PADDLE_RIGHT_BOTTOM",
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
@@ -462,6 +489,38 @@ pub(super) fn build(
     if launch.ds_lightbar != "dynamic" && !launch.ds_lightbar.is_empty() {
         child.env("LARP_DS_LIGHTBAR", &launch.ds_lightbar);
     }
+
+    // Steam Controller settings are runtime-only and deliberately identical
+    // for shader preparation and Play. They must not fragment the pipeline cache.
+    child
+        .env("LARP_STEAM_CONTROLLER", if launch.steam_controller { "1" } else { "0" })
+        .env("LARP_STEAM_HAPTICS", if launch.steam_haptics { "1" } else { "0" })
+        .env("LARP_STEAM_HAPTIC_INTENSITY", launch.steam_haptic_intensity.clamp(-10, 100).to_string())
+        .env("LARP_STEAM_GRIP_RUMBLE", if launch.steam_grip_rumble { "1" } else { "0" })
+        .env("LARP_STEAM_GRIP_RUMBLE_INTENSITY", launch.steam_grip_rumble_intensity.clamp(0, 200).to_string())
+        .env("LARP_STEAM_LEFT_ENABLED", if launch.steam_left_enabled { "1" } else { "0" })
+        .env("LARP_STEAM_LEFT_MODE", &launch.steam_left_mode)
+        .env("LARP_STEAM_LEFT_ALGORITHM", &launch.steam_left_algorithm)
+        .env("LARP_STEAM_LEFT_SENSITIVITY", launch.steam_left_sensitivity.to_string())
+        .env("LARP_STEAM_LEFT_DEADZONE", launch.steam_left_deadzone.to_string())
+        .env("LARP_STEAM_RIGHT_ENABLED", if launch.steam_right_enabled { "1" } else { "0" })
+        .env("LARP_STEAM_RIGHT_SENSITIVITY", launch.steam_right_sensitivity.to_string())
+        .env("LARP_STEAM_GYRO_ENABLED", if launch.steam_gyro_enabled { "1" } else { "0" })
+        .env("LARP_STEAM_GYRO_SENSITIVITY", launch.steam_gyro_sensitivity.to_string())
+        .env("LARP_STEAM_GYRO_DEADZONE", launch.steam_gyro_deadzone.to_string())
+        .env("LARP_STEAM_GYRO_INVERT_X", if launch.steam_gyro_invert_x { "1" } else { "0" })
+        .env("LARP_STEAM_GYRO_INVERT_Y", if launch.steam_gyro_invert_y { "1" } else { "0" })
+        .env("LARP_STEAM_GYRO_RIGHT_PAD", if launch.steam_gyro_right_pad { "1" } else { "0" })
+        .env("LARP_STEAM_GYRO_RIGHT_STICK", if launch.steam_gyro_right_stick { "1" } else { "0" })
+        .env("LARP_STEAM_GYRO_LEFT_STICK", if launch.steam_gyro_left_stick { "1" } else { "0" })
+        .env("LARP_STEAM_GYRO_LEFT_GRIP", if launch.steam_gyro_left_grip { "1" } else { "0" })
+        .env("LARP_STEAM_GYRO_RIGHT_GRIP", if launch.steam_gyro_right_grip { "1" } else { "0" })
+        .env("LARP_STEAM_SHAKE_ACTION", &launch.steam_shake_action)
+        .env("LARP_STEAM_PADDLE_LEFT_TOP", &launch.steam_paddle_left_top)
+        .env("LARP_STEAM_PADDLE_LEFT_BOTTOM", &launch.steam_paddle_left_bottom)
+        .env("LARP_STEAM_PADDLE_RIGHT_TOP", &launch.steam_paddle_right_top)
+        .env("LARP_STEAM_PADDLE_RIGHT_BOTTOM", &launch.steam_paddle_right_bottom);
+
     if let Some(mb) = launch.kept_mips_mb {
         child.env("LARP_KEPT_MIPS_MB", mb.to_string());
     }
