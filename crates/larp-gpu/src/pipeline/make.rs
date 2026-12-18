@@ -979,6 +979,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
         return made.as_ref();
     }
+    // `start()` does not check `LARP_SKIP_PIPELINES` (normally `admit_preload()` in `queue()`
+    // filters skipped shaders before background queueing), so check here when `LARP_LAZY_ONLY=1`
+    // bypasses `queue()`.
     if lazy_only() && super::skipped_shader(&p.shaders).is_some() {
         return None;
     }
@@ -1656,11 +1659,8 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) -> bool {
-    if lazy_only() {
-        return false;
-    }
     let observer = super::pso_observer();
-    if !admit_preload(p, startup_active() && observer.is_some(), |key| {
+    if !admit_preload(p, lazy_only(), startup_active() && observer.is_some(), |key| {
         observer.is_some_and(|observer| (observer.defer)(key))
     }) {
         return false;
@@ -1671,8 +1671,8 @@ fn queue(p: &Arc<Pending>) -> bool {
 
 // Both creation and replay come through here, including each quad separately.
 // A draw always calls start(REQUESTED) independently, even during this check.
-fn admit_preload(p: &Pending, startup: bool, defer: impl FnOnce(u128) -> bool) -> bool {
-    if p.warmed.load(Ordering::Relaxed) || p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
+fn admit_preload(p: &Pending, lazy_only: bool, startup: bool, defer: impl FnOnce(u128) -> bool) -> bool {
+    if lazy_only || p.warmed.load(Ordering::Relaxed) || p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
         return false;
     }
     !(startup && p.asked.load(Ordering::Relaxed) == u64::MAX
@@ -4348,14 +4348,14 @@ mod tests {
         let suspect = u128::from_str_radix(base.key(), 16).unwrap();
         let defer = |key| key == suspect;
         for _ in 0..2 {
-            assert!(!admit_preload(&base, true, defer));
-            assert!(admit_preload(&quad, true, defer));
+            assert!(!admit_preload(&base, false, true, defer));
+            assert!(admit_preload(&quad, false, true, defer));
         }
-        assert!(admit_preload(&base, false, |_| unreachable!()));
+        assert!(admit_preload(&base, false, false, |_| unreachable!()));
         assert_eq!(base.pending_state(), None);
         assert!(base.made.get().is_none() && !base.warmed.load(Ordering::Relaxed));
         let mut queue = Queue::new();
-        assert!(!admit_preload(&base, true, |key| {
+        assert!(!admit_preload(&base, false, true, |key| {
             base.asked.store(0, Ordering::Relaxed);
             assert_eq!(queue.push(&base, REQUESTED), Some(true));
             defer(key)
@@ -4415,6 +4415,14 @@ mod tests {
         for on in ["1", "true", "on", "yes", " TRUE ", " On "] {
             assert!(parse_lazy_only(Some(on)), "unexpectedly disabled for {on:?}");
         }
+    }
+
+    #[test]
+    fn lazy_only_blocks_background_preload_admission() {
+        let p = Pending::new(vec![test_shader("compute", "0123456789abcdef")], None);
+        assert!(!admit_preload(&p, true, false, |_| false));
+        assert!(!admit_preload(&p, true, true, |_| false));
+        assert!(admit_preload(&p, false, false, |_| false));
     }
 
     #[test]
