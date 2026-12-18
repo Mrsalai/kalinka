@@ -575,13 +575,12 @@ fn reuse_enabled() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_COPY_SLAB_REUSE", "reuse freed copy-slab slots")
 }
 
+/// Binned copy slabs (producer and size) with per-bin Bind caps default on
+/// (f6426ea's segregated pools and measured copy-pool reduction);
+/// `LARP_COPY_SLAB_BINS=0` restores the unsegregated pools.
 fn bins_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_COPY_SLAB_BINS").is_ok_and(|v| v.trim() == "1");
-        tracing::info!(on, "perf: bin bump copy slabs by producer and size (LARP_COPY_SLAB_BINS)");
-        on
-    })
+    crate::perf_flags::env_bool(&ON, "LARP_COPY_SLAB_BINS", "bin bump copy slabs by producer and size")
 }
 
 pub(crate) fn log_mode() {
