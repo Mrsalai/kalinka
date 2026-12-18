@@ -1101,12 +1101,33 @@ fn names() -> BTreeMap<u32, Entry> {
         .map(|b| parse_names(&decode(&b)))
         .unwrap_or_default();
     names.extend(own);
+    // The built-in shares, where the lists gave none; then the user's own.
+    if let Some(list) = built_in_rarity(crate::runtime::title().id) {
+        for (id, r) in parse_rarity(list) {
+            let e = names.entry(id).or_default();
+            e.rarity = e.rarity.or(Some(r));
+        }
+    }
     if let Some(text) = path_of(RARITY_FILE).and_then(|p| std::fs::read(p).ok()) {
         for (id, r) in parse_rarity(&decode(&text)) {
             names.entry(id).or_default().rarity = Some(r);
         }
     }
     names
+}
+
+/// VODKA's own shares of players for some titles' achievements (public
+/// figures, the sources in each file's head), by title id.
+const BUILT_IN_RARITY: &[(u32, &str)] = &[(
+    0x7952_987A,
+    include_str!("achievements/titles/7952987A-rarity.txt"),
+)];
+
+fn built_in_rarity(title: u32) -> Option<&'static str> {
+    BUILT_IN_RARITY
+        .iter()
+        .find(|(id, _)| *id == title)
+        .map(|(_, list)| *list)
 }
 
 /// `achievements-rarity.txt`: `<id> <share>` lines (`12 3.5%`, `#`
@@ -6008,6 +6029,11 @@ mod tests {
         assert_eq!(share_text(350), "3.5%");
         assert_eq!(share_text(61), "0.61%");
         assert_eq!(share_text(5), "0.05%");
+        // The built-in table covers GTA VI's 55, each a share.
+        let built_in = parse_rarity(built_in_rarity(0x7952_987A).unwrap());
+        assert_eq!(built_in.len(), 55);
+        assert!(built_in.keys().copied().eq(1..=55));
+        assert!(built_in.values().all(|&r| r > 0 && r <= 10_000));
         let shares = BTreeMap::from([
             (
                 1,
