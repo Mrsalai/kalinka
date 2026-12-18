@@ -8,6 +8,7 @@ mod census;
 mod copyback;
 mod evidence;
 mod first_person_fov;
+mod compute;
 mod flush;
 mod matcb;
 mod heap_events;

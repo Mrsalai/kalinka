@@ -1,0 +1,299 @@
+//! The engine's compute binding flush `0248C2A0(context)`, replaced
+//! (`LARP_NATIVE_COMPUTE=1`).
+//!
+//! The flush looks at the context's dirty bits and states what changed:
+//! the pipeline, the view tables, the root views and the constants. Ours
+//! reads the same fields, in the engine's order ([`plan`]), and records it
+//! ([`flush_native`]). Tables with no memory yet are still filled by the
+//! engine's own function.
+//!
+//! `LARP_NATIVE_COMPUTE=check` runs the engine's functions instead and
+//! compares each call they make with the plan made just before.
+//!
+//! The context, in bytes: +0x10 the program; +0x12520 bits for graphics,
+//! +0x12528 for compute; +0x12780 the list's holder, the list at its +0x48;
+//! +0x32148 the pipeline and +0x32150 the root signature bound last;
+//! +0x32160 the four tables given, +0x479E0 the four bound; +0xDAC0 and
+//! +0xDB00 the root shader resource and unordered access views; +0x475A0 the
+//! constants. The program: +0xE8 the four tables' layouts, +0x108 their root
+//! slots (0xFF: none), +0x10E first slot and count of the constants, +0x110
+//! of the shader resource views, +0x112 of the unordered access views;
+//! +0x118 the root signature, +0x120 the pipeline.
+
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
+
+const FLUSH: usize = 0x248_C2A0;
+/// It begins with eight pushes; the first four (r15, r14, r13, r12).
+const ENTRY: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+
+/// The engine's functions and globals used.
+const OPEN_LIST: usize = 0x18_8430;
+const SEND_BARRIERS: usize = 0x4E3_4010;
+const TABLE_MEMORY: usize = 0x248_4AA0;
+const TABLE_FILL: usize = 0x4D9_EFC0;
+const TABLE_WINDOW: usize = 0x75E_73B0;
+
+static BASE: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// 1: ours; 2: the engine's, compared.
+static WAY: AtomicU8 = AtomicU8::new(0);
+
+/// # Safety
+/// `at` is readable for `T`.
+unsafe fn get<T: Copy>(at: usize) -> T {
+    unsafe { (at as *const T).read_unaligned() }
+}
+/// # Safety
+/// `at` is writable for `T`.
+unsafe fn put<T>(at: usize, value: T) {
+    unsafe { (at as *mut T).write_unaligned(value) }
+}
+
+fn engine(rva: usize) -> usize {
+    BASE.load(Relaxed) + rva
+}
+
+/// The open list of `context`, opened if it is not.
+unsafe fn list_of(context: usize) -> usize {
+    // SAFETY: the caller's context.
+    unsafe {
+        let list = get::<usize>(context + 0x1_27C8);
+        if list != 0 {
+            return list;
+        }
+        let open: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(OPEN_LIST));
+        open(context + 0x1_2780);
+        get(context + 0x1_27C8)
+    }
+}
+
+/// The list's method at byte `at` of its table.
+macro_rules! method {
+    ($list:expr, $at:expr, $($t:ty),*) => {{
+        let f: extern "system" fn(usize $(, $t)*) -> u64 = std::mem::transmute(get::<usize>(get::<usize>($list) + $at));
+        f
+    }};
+}
+
+const TABLES: u64 = 0x1011;
+const AGAIN: u64 = 1 << 17;
+const SRVS: u64 = 1 << 36;
+const UAVS: u64 = 1 << 37;
+const CONSTANTS: u64 = 1 << 38;
+
+/// What a table's root slot gets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Table {
+    /// Memory of its own, filled with the layout from the context's slots.
+    Filled,
+    /// The table at this address; `kept`: it was bound before.
+    At { handle: u64, kept: bool },
+}
+
+/// What a flush states, in the engine's order.
+#[derive(Default, Debug)]
+struct Plan {
+    pipeline: Option<usize>,
+    root_signature: Option<usize>,
+    /// By index: the root slot and the table.
+    tables: [Option<(u8, Table)>; 4],
+    bits: u64,
+}
+
+/// What the flush of `context` has to state now. Only reads.
+unsafe fn plan(context: usize) -> Plan {
+    // SAFETY: the context and its program, alive for the flush.
+    unsafe {
+        let program = get::<usize>(context + 0x10);
+        let pipeline = get::<usize>(program + 0x120);
+        let signature = get::<usize>(program + 0x118);
+        let changed = get::<usize>(context + 0x3_2148) != pipeline && get::<u64>(program + 0x50) >> 56 & 3 != 2;
+        let mut plan = Plan { pipeline: changed.then_some(pipeline), bits: get(context + 0x1_2528), ..Plan::default() };
+        if get::<usize>(context + 0x3_2150) != signature {
+            plan.root_signature = Some(signature);
+            // (The byte at +0x1252C.)
+            plan.bits |= 0x70 << 32;
+        }
+        if get::<u32>(program + 0x108) != u32::MAX {
+            for i in 0..4 {
+                let slot = get::<u8>(program + 0x108 + i);
+                if slot == 0xFF {
+                    continue;
+                }
+                let given = get::<u64>(context + 0x3_2160 + 8 * i);
+                let bound = get::<u64>(context + 0x4_79E0 + 8 * i);
+                plan.tables[i] = table(plan.bits >> i, given, bound, plan.bits & AGAIN != 0).map(|t| (slot, t));
+            }
+        }
+        plan
+    }
+}
+
+/// `bits`: the dirty bits from this table's on.
+fn table(bits: u64, given: u64, bound: u64, again: bool) -> Option<Table> {
+    if bits & TABLES == 0 && bound != 0 {
+        return again.then_some(Table::At { handle: bound, kept: true });
+    }
+    Some(if given == 0 { Table::Filled } else { Table::At { handle: given, kept: false } })
+}
+
+unsafe fn flush_native(context: usize) {
+    // SAFETY: as the engine's function: the context is this thread's, the
+    // program's numbers stay inside its arrays, and the methods are the
+    // list's own with their arguments.
+    unsafe {
+        let list = list_of(context);
+        let program = get::<usize>(context + 0x10);
+        let plan = plan(context);
+        if let Some(pipeline) = plan.pipeline {
+            put(context + 0x3_2148, pipeline);
+            // What the list keeps of its pipeline.
+            put(list + 0x544, get::<[u8; 32]>(pipeline + 0x10));
+            method!(list, 0xC8, usize)(list, pipeline);
+            put(context + 0x1_23B0, 0u64);
+            put(context + 0x1_2520, 0x3FF_FFFD_FFFFu64);
+        }
+        if let Some(signature) = plan.root_signature {
+            method!(list, 0x108, usize)(list, signature);
+            put(context + 0x3_2150, signature);
+        }
+        let barriers: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(SEND_BARRIERS));
+        barriers(context + 0x1_2780);
+        for (i, t) in plan.tables.iter().enumerate() {
+            let Some((slot, t)) = *t else { continue };
+            let handle = match t {
+                Table::At { handle, .. } => handle,
+                Table::Filled => {
+                    let layout = get::<usize>(program + 0xE8 + 8 * i);
+                    let memory: extern "system" fn(usize, *mut [u64; 4], u32) -> u64 = std::mem::transmute(engine(TABLE_MEMORY));
+                    let fill: extern "system" fn(usize, usize, u64) -> u64 = std::mem::transmute(engine(TABLE_FILL));
+                    let mut at = [0u64; 4];
+                    memory(context + 0x1_2780, &mut at, u32::from(get::<u16>(layout + 8)));
+                    fill(context, layout, at[0]);
+                    at[0].wrapping_add(get::<u64>(engine(TABLE_WINDOW)))
+                }
+            };
+            put(context + 0x4_79E0 + 8 * i, handle);
+            method!(list, 0x118, u32, u64)(list, u32::from(slot), handle);
+        }
+        for (bit, from, views, at) in [(SRVS, 0x110, 0xDAC0, 0x158), (UAVS, 0x112, 0xDB00, 0x168)] {
+            if plan.bits & bit == 0 {
+                continue;
+            }
+            let (first, count) = (get::<u8>(program + from), get::<u8>(program + from + 1));
+            for k in 0..usize::from(count) {
+                method!(list, at, u32, u64)(list, u32::from(first) + k as u32, get(context + views + 8 * k));
+            }
+        }
+        let (slot, count) = (get::<u8>(program + 0x10E), get::<u8>(program + 0x10F));
+        if plan.bits & CONSTANTS != 0 && count != 0 {
+            let values = context + 0x4_75A0;
+            method!(list, 0x138, u32, u32, usize, u32)(list, u32::from(slot), u32::from(count), values, 0);
+        }
+        put(context + 0x1_2528, 0u64);
+    }
+}
+
+extern "system" fn flush(context: usize) -> u64 {
+    // SAFETY: called as the engine calls its function.
+    unsafe {
+        if WAY.load(Relaxed) == 1 {
+            flush_native(context);
+            return 0;
+        }
+        let expected = calls(context, &plan(context));
+        larp_hle::listcalls::begin();
+        let original: extern "system" fn(usize) -> u64 = std::mem::transmute(ORIGINAL.load(Acquire));
+        let result = original(context);
+        compare(&expected, &larp_hle::listcalls::end());
+        result
+    }
+}
+
+use larp_hle::listcalls::Call;
+
+/// A filled table's address, not known before.
+const NEW: u64 = u64::MAX;
+
+/// The calls that state `plan`.
+unsafe fn calls(context: usize, plan: &Plan) -> Vec<Call> {
+    let mut out = Vec::new();
+    out.extend(plan.pipeline.map(|p| Call::Pipeline(p as u64)));
+    out.extend(plan.tables.iter().flatten().map(|&(slot, t)| {
+        Call::Table(u32::from(slot), if let Table::At { handle, .. } = t { handle } else { NEW })
+    }));
+    // SAFETY: as in `flush_native`.
+    unsafe {
+        let program = get::<usize>(context + 0x10);
+        for (bit, from, views) in [(SRVS, 0x110, 0xDAC0), (UAVS, 0x112, 0xDB00)] {
+            if plan.bits & bit != 0 {
+                let (first, count) = (get::<u8>(program + from), get::<u8>(program + from + 1));
+                out.extend((0..usize::from(count)).map(|k| Call::View(u32::from(first) + k as u32, get(context + views + 8 * k))));
+            }
+        }
+        let (slot, count) = (get::<u8>(program + 0x10E), get::<u8>(program + 0x10F));
+        if plan.bits & CONSTANTS != 0 && count != 0 {
+            let values = (0..usize::from(count)).map(|k| get::<u32>(context + 0x4_75A0 + 4 * k)).collect();
+            out.push(Call::Constants(u32::from(slot), values));
+        }
+    }
+    out
+}
+
+static CHECKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn same(a: &Call, b: &Call) -> bool {
+    a == b || matches!((a, b), (Call::Table(s, NEW), Call::Table(t, _)) if s == t)
+}
+
+fn compare(expected: &[Call], made: &[Call]) {
+    let good = expected.len() == made.len() && expected.iter().zip(made).all(|(a, b)| same(a, b));
+    let n = CHECKED[0].fetch_add(1, Relaxed) + 1;
+    CHECKED[1].fetch_add(made.len() as u64, Relaxed);
+    if !good && CHECKED[2].fetch_add(1, Relaxed) < 12 {
+        tracing::warn!("native compute: a flush differs: planned {expected:x?}, made {made:x?}");
+    }
+    if n.is_power_of_two() || n.is_multiple_of(500_000) {
+        tracing::info!(flushes = n, calls = CHECKED[1].load(Relaxed), differ = CHECKED[2].load(Relaxed), "native compute: compared");
+    }
+}
+
+/// Replaces it in the image at `base` if the run asked for it. Call before
+/// the title runs.
+pub fn install(hash: &str, base: usize) {
+    let way = match std::env::var("LARP_NATIVE_COMPUTE").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("check") => 2,
+        _ => return,
+    };
+    if !hash.eq_ignore_ascii_case(crate::flush::BUILD) || larp_hle::flushlog::on() {
+        tracing::warn!("native compute: off, another build or with the flush log");
+        return;
+    }
+    BASE.store(base, Relaxed);
+    WAY.store(way, Relaxed);
+    // SAFETY: an offset of this exact image, whose bytes are compared first;
+    // no title code runs yet.
+    match unsafe { larp_loader::detour(base + FLUSH, &ENTRY, &[], flush as *const () as usize, &ORIGINAL) } {
+        Ok(()) => tracing::info!("native compute: title+{FLUSH:#x} is {}", if way == 1 { "replaced" } else { "compared" }),
+        Err(e) => tracing::error!("native compute: title+{FLUSH:#x} not replaced: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_table_is_given_filled_kept_or_left() {
+        let at = |handle, kept| Some(Table::At { handle, kept });
+        assert_eq!(table(1, 5, 7, false), at(5, false), "marked: the one given");
+        assert_eq!(table(1, 0, 7, false), Some(Table::Filled), "marked, none given");
+        assert_eq!(table(0, 5, 0, false), at(5, false), "none bound yet");
+        assert_eq!(table(0, 5, 7, true), at(7, true), "bound again after another pipeline");
+        assert_eq!(table(0, 5, 7, false), None);
+        for i in 0..4 {
+            assert!(table((0x10 << i) >> i, 0, 7, false).is_some() && table((0x1000u64 << i) >> i, 0, 7, false).is_some());
+        }
+    }
+}
