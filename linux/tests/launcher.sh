@@ -7,7 +7,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 package="$scratch/Vodka & Games"
 game="$scratch/Title %1/game/game_scarlett_master.exe"
 mkdir -p "$package"/{linux,shader-replace} "$(dirname -- "$game")" "$scratch/bin" "$scratch/Proton"
-cp "$scripts"/{common,run,setup,build}.sh "$package/linux/"
+cp "$scripts"/{common,run,setup,build}.sh "$scripts"/fullscreen.py "$package/linux/"
 touch "$package/vodka.exe" "$game" "$scratch/Proton/proton"
 chmod +x "$scratch/Proton/proton"
 printf shader > "$package/shader-replace/0123456789abcdef.pixel.dxil"
@@ -163,6 +163,46 @@ STATUS=17 LARP_GAME_EXE="$game" bash "$run" || rc=$?
 [[ $rc == 17 ]]
 mapfile -d '' -t args < "$RECORD"
 [[ ${#args[@]} == 4 && ${args[3]} == --execute ]]
+
+# Play asks the compositor for real fullscreen, and only Play. A stub
+# interpreter records the helper call so no window manager is needed here.
+cat > "$scratch/bin/python3" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+printf '%s\0' "$@" > "$RECORD.fullscreen.part"
+mv -T -- "$RECORD.fullscreen.part" "$RECORD.fullscreen"
+STUB
+chmod +x "$scratch/bin/python3"
+wait_fullscreen() {
+    local waited=0
+    while [[ ! -e $RECORD.fullscreen ]]; do
+        sleep 0.1
+        waited=$((waited + 1))
+        ((waited < 50)) || { echo 'No fullscreen helper call was recorded.' >&2; exit 1; }
+    done
+}
+no_fullscreen() {
+    [[ -e $RECORD.fullscreen ]] || return 0
+    tr '\0' '\n' < "$RECORD.fullscreen" >&2
+    exit 1
+}
+env DISPLAY=:0 bash "$run" "$game"
+wait_fullscreen
+mapfile -d '' -t helper < "$RECORD.fullscreen"
+[[ ${helper[0]} == "$package/linux/fullscreen.py" ]]
+[[ " ${helper[*]} " == *' --launch-pid '* && " ${helper[*]} " == *' --quiet '* ]]
+[[ ${helper[-2]} == :0 && ${helper[-3]} == --display ]]
+rm -f "$RECORD.fullscreen"
+env -u DISPLAY bash "$run" "$game"
+no_fullscreen
+env VODKA_FULLSCREEN=0 DISPLAY=:0 bash "$run" "$game"
+no_fullscreen
+env VODKA_FULLSCREEN=0 DISPLAY=:0 bash "$run" --dry-run "$game"
+no_fullscreen
+env DISPLAY=:0 bash "$run" --prepare fast "$game"
+no_fullscreen
+env DISPLAY=:0 bash "$run" --config
+no_fullscreen
 
 # Every mode scans the executable's own directory and shares Play's cache,
 # prefix, working directory, shader pack, mounts and DLL overrides.

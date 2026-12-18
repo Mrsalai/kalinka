@@ -149,6 +149,17 @@ if ((print_env)); then
     printf '\n'
     exit 0
 fi
+# The title sizes its borderless window to the Windows work area, which skips
+# any desktop panel and leaves borders around the image. Ask the compositor for
+# real EWMH fullscreen while gameplay runs. Disable with VODKA_FULLSCREEN=0.
+if [[ $mode == play && ${VODKA_FULLSCREEN:-1} != 0 && -n ${DISPLAY:-} ]]; then
+    fullscreen_helper=$(dirname -- "${BASH_SOURCE[0]}")/fullscreen.py
+    fullscreen_python=${VODKA_PYTHON:-$(command -v python3 || true)}
+    if [[ -f $fullscreen_helper && -n $fullscreen_python ]]; then
+        "$fullscreen_python" "$fullscreen_helper" --parent $$ --launch-pid $$ \
+            --display "$DISPLAY" --quiet </dev/null >/dev/null 2>&1 &
+    fi
+fi
 mkdir -p -- "$data" "$cache" "$WINEPREFIX"
 cd -- "$data"
 exec "${cmd[@]}"

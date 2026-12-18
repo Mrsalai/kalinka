@@ -33,6 +33,7 @@ fn fake_package(command: &mut Command, root: &Path) {
     for (name, text) in [
         ("common.sh", common.as_str()),
         ("run.sh", include_str!("../../../../linux/run.sh")),
+        ("fullscreen.py", include_str!("../../../../linux/fullscreen.py")),
         ("setup.sh", include_str!("../../../../linux/setup.sh")),
     ] {
         fs::write(linux.join(name), text.replace("\r\n", "\n")).unwrap();
