@@ -114,6 +114,33 @@ pub struct LaunchOptions {
     pub ds_trigger_strength: String,
     pub ds_lightbar: String,
     pub ds_haptics: bool,
+    pub steam_controller: bool,
+    pub steam_haptics: bool,
+    pub steam_haptic_intensity: i16,
+    pub steam_grip_rumble: bool,
+    pub steam_grip_rumble_intensity: i16,
+    pub steam_left_enabled: bool,
+    pub steam_left_mode: String,
+    pub steam_left_algorithm: String,
+    pub steam_left_sensitivity: f32,
+    pub steam_left_deadzone: f32,
+    pub steam_right_enabled: bool,
+    pub steam_right_sensitivity: f32,
+    pub steam_gyro_enabled: bool,
+    pub steam_gyro_sensitivity: f32,
+    pub steam_gyro_deadzone: f32,
+    pub steam_gyro_invert_x: bool,
+    pub steam_gyro_invert_y: bool,
+    pub steam_gyro_right_pad: bool,
+    pub steam_gyro_right_stick: bool,
+    pub steam_gyro_left_stick: bool,
+    pub steam_gyro_left_grip: bool,
+    pub steam_gyro_right_grip: bool,
+    pub steam_shake_action: String,
+    pub steam_paddle_left_top: String,
+    pub steam_paddle_left_bottom: String,
+    pub steam_paddle_right_top: String,
+    pub steam_paddle_right_bottom: String,
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
@@ -189,6 +216,33 @@ impl Default for LaunchOptions {
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
+            steam_controller: false,
+            steam_haptics: false,
+            steam_haptic_intensity: 50,
+            steam_grip_rumble: true,
+            steam_grip_rumble_intensity: 100,
+            steam_left_enabled: true,
+            steam_left_mode: "dpad".into(),
+            steam_left_algorithm: "hybrid".into(),
+            steam_left_sensitivity: 1.0,
+            steam_left_deadzone: 0.10,
+            steam_right_enabled: true,
+            steam_right_sensitivity: 1400.0,
+            steam_gyro_enabled: true,
+            steam_gyro_sensitivity: 5.0,
+            steam_gyro_deadzone: 0.025,
+            steam_gyro_invert_x: false,
+            steam_gyro_invert_y: false,
+            steam_gyro_right_pad: true,
+            steam_gyro_right_stick: true,
+            steam_gyro_left_stick: false,
+            steam_gyro_left_grip: false,
+            steam_gyro_right_grip: false,
+            steam_shake_action: "none".into(),
+            steam_paddle_left_top: "none".into(),
+            steam_paddle_left_bottom: "none".into(),
+            steam_paddle_right_top: "none".into(),
+            steam_paddle_right_bottom: "none".into(),
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
@@ -416,6 +470,59 @@ impl Config {
             matches!(options.prepare_mode.as_str(), "full" | "balanced" | "fast"),
             "Choose a supported shader preparation mode"
         );
+        ensure!(
+            matches!(options.steam_left_mode.as_str(), "dpad" | "analog"),
+            "Choose a supported Steam Controller left touchpad mode"
+        );
+        ensure!(
+            matches!(options.steam_left_algorithm.as_str(), "hybrid" | "absolute"),
+            "Choose a supported Steam Controller analog algorithm"
+        );
+        ensure!(
+            options.steam_left_sensitivity.is_finite()
+                && (0.1..=3.0).contains(&options.steam_left_sensitivity),
+            "Steam left touchpad sensitivity must be between 0.1 and 3.0"
+        );
+        ensure!(
+            options.steam_left_deadzone.is_finite()
+                && (0.0..=0.5).contains(&options.steam_left_deadzone),
+            "Steam left touchpad dead zone must be between 0 and 0.5"
+        );
+        ensure!(
+            options.steam_right_sensitivity.is_finite()
+                && (100.0..=6000.0).contains(&options.steam_right_sensitivity),
+            "Steam right touchpad sensitivity must be between 100 and 6000"
+        );
+        ensure!(
+            options.steam_gyro_sensitivity.is_finite()
+                && (0.05..=5.0).contains(&options.steam_gyro_sensitivity),
+            "Steam gyro sensitivity must be between 0.05 and 5.0"
+        );
+        ensure!(
+            options.steam_gyro_deadzone.is_finite()
+                && (0.0..=0.5).contains(&options.steam_gyro_deadzone),
+            "Steam gyro dead zone must be between 0 and 0.5"
+        );
+        ensure!((0..=200).contains(&options.steam_grip_rumble_intensity),
+            "Steam grip rumble intensity must be between 0 and 200");
+        ensure!(
+            (-10..=100).contains(&options.steam_haptic_intensity)
+                && options.steam_haptic_intensity % 10 == 0,
+            "Steam trackpad haptic intensity must be between -10 and 100 in 10-point steps"
+        );
+        ensure!(matches!(options.steam_shake_action.as_str(), "none" | "gyro" | "a" | "b" | "x" | "y" | "lb" | "rb" | "view" | "menu" | "ls" | "rs"),
+            "Choose a supported Steam Controller shake action");
+        for action in [
+            options.steam_paddle_left_top.as_str(),
+            options.steam_paddle_left_bottom.as_str(),
+            options.steam_paddle_right_top.as_str(),
+            options.steam_paddle_right_bottom.as_str(),
+        ] {
+            ensure!(
+                matches!(action, "none" | "gyro" | "a" | "b" | "x" | "y" | "lb" | "rb" | "view" | "menu" | "ls" | "rs"),
+                "Choose a supported Steam Controller paddle action"
+            );
+        }
         ensure!(
             matches!(options.subrender_workers, 0 | 5..=8),
             "Choose Auto to match your CPU or select 5 to 8 rendering threads."
@@ -814,6 +921,42 @@ mod tests {
             Config::load(dir.path()).unwrap().theme.colors["accent"],
             "#333333"
         );
+    }
+
+    #[test]
+    fn steam_controller_options_default_for_old_configs_and_round_trip() {
+        let mut config: Config =
+            serde_json::from_str(r#"{"launch":{"lazyPipelines":true,"steamTriggerHaptics":true}}"#).unwrap();
+
+        // Missing Steam fields in an old config must not block startup.
+        assert!(!config.launch.steam_controller);
+        assert!(!config.launch.steam_haptics);
+        assert_eq!(config.launch.steam_haptic_intensity, 50);
+        assert!(config.launch.steam_left_enabled);
+        assert_eq!(config.launch.steam_left_mode, "dpad");
+        assert_eq!(config.launch.steam_left_algorithm, "hybrid");
+        assert_eq!(config.launch.steam_paddle_left_top, "none");
+
+        config.launch.steam_controller = true;
+        config.launch.steam_haptics = false;
+        config.launch.steam_haptic_intensity = 40;
+        config.launch.steam_left_mode = "analog".into();
+        config.launch.steam_paddle_left_top = "gyro".into();
+        config.launch.steam_paddle_right_bottom = "a".into();
+        config.validate().unwrap();
+
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["launch"]["steamController"], true);
+        assert_eq!(saved["launch"]["steamHaptics"], false);
+        assert_eq!(saved["launch"].get("steamTriggerHaptics"), None);
+        assert_eq!(saved["launch"]["steamHapticIntensity"], 40);
+        assert_eq!(saved["launch"]["steamLeftEnabled"], true);
+        assert_eq!(saved["launch"]["steamLeftMode"], "analog");
+        let restored = serde_json::from_value::<Config>(saved).unwrap();
+        assert_eq!(restored, config);
+
+        config.launch.steam_left_sensitivity = f32::NAN;
+        assert!(config.validate().is_err());
     }
 
     #[cfg(windows)]
