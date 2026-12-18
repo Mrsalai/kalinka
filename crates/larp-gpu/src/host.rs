@@ -18567,7 +18567,12 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
-        Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        Some([
+            crate::cardmem::aegis_budget(own.Budget),
+            own.CurrentUsage,
+            shared.Budget,
+            shared.CurrentUsage,
+        ])
     }
 
     /// The host adapter's dedicated video memory in bytes (its physical
@@ -18600,7 +18605,9 @@ impl Host {
         let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
-        Some([all(&own), all(&shared)])
+        let mut own_all = all(&own);
+        own_all[0] = crate::cardmem::aegis_budget(own_all[0]);
+        Some([own_all, all(&shared)])
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
