@@ -1,5 +1,6 @@
-//! The engine's compute binding flush `0248C2A0(context)`, replaced
-//! (`LARP_NATIVE_COMPUTE=1`).
+//! The engine's compute producers, replaced (`LARP_NATIVE_COMPUTE=1`): the
+//! binding flush `0248C2A0(context)` and the direct dispatch
+//! `00056A20(context, x, y, z)`.
 //!
 //! The flush looks at the context's dirty bits and states what changed:
 //! the pipeline, the view tables, the root views and the constants. Ours
@@ -20,10 +21,11 @@
 //! of the shader resource views, +0x112 of the unordered access views;
 //! +0x118 the root signature, +0x120 the pipeline.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
 
 const FLUSH: usize = 0x248_C2A0;
-/// It begins with eight pushes; the first four (r15, r14, r13, r12).
+const DISPATCH: usize = 0x5_6A20;
+/// Both begin with eight pushes; the first four (r15, r14, r13, r12).
 const ENTRY: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
 
 /// The engine's functions and globals used.
@@ -32,9 +34,10 @@ const SEND_BARRIERS: usize = 0x4E3_4010;
 const TABLE_MEMORY: usize = 0x248_4AA0;
 const TABLE_FILL: usize = 0x4D9_EFC0;
 const TABLE_WINDOW: usize = 0x75E_73B0;
+const DISPATCH_BITS: usize = 0x615_C3A0;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 /// 1: ours; 2: the engine's, compared.
 static WAY: AtomicU8 = AtomicU8::new(0);
 
@@ -203,7 +206,7 @@ extern "system" fn flush(context: usize) -> u64 {
         }
         let expected = calls(context, &plan(context));
         larp_hle::listcalls::begin();
-        let original: extern "system" fn(usize) -> u64 = std::mem::transmute(ORIGINAL.load(Acquire));
+        let original: extern "system" fn(usize) -> u64 = std::mem::transmute(ORIGINAL[0].load(Acquire));
         let result = original(context);
         compare(&expected, &larp_hle::listcalls::end());
         result
@@ -258,7 +261,37 @@ fn compare(expected: &[Call], made: &[Call]) {
     }
 }
 
-/// Replaces it in the image at `base` if the run asked for it. Call before
+extern "system" fn dispatch(context: usize, x: u32, y: u32, z: u32) -> u64 {
+    // SAFETY: called as the engine calls its function.
+    unsafe {
+        let list = list_of(context);
+        // The bits collected at +0x20 join, what the mask leaves of them.
+        let mask = get::<[u64; 2]>(engine(DISPATCH_BITS));
+        let more = get::<u64>(context + 0x20);
+        let bits = get::<[u64; 2]>(context + 0x1_2520);
+        let bits = [bits[0] | more & mask[0], bits[1] | more & mask[1]];
+        put(context + 0x1_2520, bits);
+        put(context + 0x20, 0u64);
+        let hook = get::<usize>(context + 0x1_22C0);
+        if bits[1] & 0x300_0000_0000 != 0 && hook != 0 {
+            let busy = &*(get::<usize>(context + 0x1_2198) as *const AtomicU32);
+            busy.fetch_add(0x400_0000, std::sync::atomic::Ordering::SeqCst);
+            let f: extern "system" fn(usize, u64, u64) -> u64 = std::mem::transmute(hook);
+            f(context, bits[1], get(context + 0x1_22C8));
+            busy.fetch_sub(0x400_0000, std::sync::atomic::Ordering::SeqCst);
+        }
+        if get::<u64>(context + 0x1_2528) != 0 {
+            flush_native(context);
+        }
+        const BOTH: u64 = 0x70_0000_F0FF;
+        if bits[1] & BOTH != 0 {
+            put(context + 0x1_2520, get::<u64>(context + 0x1_2520) | BOTH);
+        }
+        method!(list, 0x70, u32, u32, u32)(list, x, y, z)
+    }
+}
+
+/// Replaces both in the image at `base` if the run asked for it. Call before
 /// the title runs.
 pub fn install(hash: &str, base: usize) {
     let way = match std::env::var("LARP_NATIVE_COMPUTE").as_deref().map(str::trim) {
@@ -272,11 +305,15 @@ pub fn install(hash: &str, base: usize) {
     }
     BASE.store(base, Relaxed);
     WAY.store(way, Relaxed);
-    // SAFETY: an offset of this exact image, whose bytes are compared first;
-    // no title code runs yet.
-    match unsafe { larp_loader::detour(base + FLUSH, &ENTRY, &[], flush as *const () as usize, &ORIGINAL) } {
-        Ok(()) => tracing::info!("native compute: title+{FLUSH:#x} is {}", if way == 1 { "replaced" } else { "compared" }),
-        Err(e) => tracing::error!("native compute: title+{FLUSH:#x} not replaced: {e}"),
+    let hooks = [(FLUSH, flush as *const () as usize), (DISPATCH, dispatch as *const () as usize)];
+    // (Compared, the engine's dispatch calls the flush itself.)
+    for (i, (at, hook)) in hooks.into_iter().enumerate().take(if way == 1 { 2 } else { 1 }) {
+        // SAFETY: offsets of this exact image, whose bytes are compared
+        // first; no title code runs yet.
+        match unsafe { larp_loader::detour(base + at, &ENTRY, &[], hook, &ORIGINAL[i]) } {
+            Ok(()) => tracing::info!("native compute: title+{at:#x} is {}", if way == 1 { "replaced" } else { "compared" }),
+            Err(e) => tracing::error!("native compute: title+{at:#x} not replaced: {e}"),
+        }
     }
 }
 
