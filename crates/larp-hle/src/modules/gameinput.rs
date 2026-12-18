@@ -51,6 +51,7 @@ pub(crate) fn f10_open() -> bool {
 mod script;
 mod sdl;
 mod stats;
+mod steam;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -1579,9 +1580,8 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency, plus the trigger motors when the
-            // DualSense hooks are on (their levels drive the trigger rumble
-            // fallback; larpcity/larp#1525).
+            // Independent trigger-rumble channels are advertised only when
+            // the native PlayStation trigger hooks can consume them.
             rumble_motors: if index == PAD {
                 if playstation::hooks_enabled() { 0xF } else { 0x3 }
             } else {
@@ -2505,9 +2505,8 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped. XInput has none; SDL drives them
-// (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
-// The title sends trigger levels in slot 0x50.
+// GameInput's four rumble channels expose low/high and independent L2/R2.
+// The L2/R2 channels are consumed only by the native PlayStation trigger path.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -2524,6 +2523,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    // PlayStation HID consumes the separate L2/R2 channels when enabled.
     if playstation::enabled() {
         playstation::set_levels(feedback, left_trigger, right_trigger);
     }
