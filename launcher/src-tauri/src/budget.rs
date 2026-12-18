@@ -165,7 +165,11 @@ fn measure(hw: &Hardware, config: &Config, values: &Values) -> ConfigFit {
     }
 
     let total = (hw.vram_bytes.unwrap_or_default() as f64 * 100.0 / 1_073_741_824.0).round() as u64;
-    let budget = (total * 88 + 50) / 100;
+    let mut budget = (total * 88 + 50) / 100;
+    if let Some(mb) = opt.card_budget.filter(|&mb| mb > 0) {
+        let limit = (mb.saturating_mul(100).saturating_add(512) / 1024).max(1);
+        budget = budget.min(limit);
+    }
     let over = budget > 0 && estimate >= budget;
     let tight = budget > 0 && estimate + TIGHT_MARGIN >= budget;
     let mut flagged_controls = Vec::new();
