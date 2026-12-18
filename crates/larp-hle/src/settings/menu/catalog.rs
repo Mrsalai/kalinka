@@ -390,6 +390,9 @@ options! {
             "How many textures can switch to a higher level of detail in one frame."),
         "manual_mip_bias" => row("Texture detail bias",
             "Negative values sharpen textures and positive values soften them.").reverse(),
+        "anisotropic_filtering" => row("Anisotropic filtering",
+            "Sharper textures seen at an angle, such as roads and floors. 16x raises the game's static samplers. \
+             Applies at the next start."),
         "decoration_resolution_shift" => row("Decoration texture resolution",
             "Resolution of decoration textures as a fraction of their full size.").reverse(),
         "small_cull_threshold" => row("Small object cutoff",

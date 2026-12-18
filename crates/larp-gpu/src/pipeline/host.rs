@@ -1665,8 +1665,11 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
-            for (n, s) in t.static_samplers.iter().enumerate() {
+            // The player's anisotropic filtering raises the title's samplers,
+            // not a replacement shader's (as #1578).
+            let static_samplers = super::samplers::applied(&t.static_samplers, translated.replaced);
+            places.extend(super::samplers::places(&host.device, &static_samplers));
+            for (n, s) in static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),

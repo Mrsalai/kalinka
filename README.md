@@ -120,6 +120,8 @@ reflex = on
 
 Game Default (TAAU) uses the game’s own upscaler. At 1920×1080 it renders at 1280×720. Existing `upscaler = off` settings keep this behavior.
 
+**Anisotropic filtering** (`anisotropic_filtering`) sharpens textures seen at a grazing angle, such as roads and ground. `auto` (default) keeps the game's own levels. `16x` raises the game's static anisotropic samplers to 16x, makes its repeating trilinear ones (surface textures with mips) 16x anisotropic, and costs a little GPU time. Replacement shaders keep their own samplers. It applies at the next start. Set it in **Settings → Advanced**, in F10, in `settings.ini` under `[picture]`, or with `LARP_ANISOTROPY`.
+
 `upscaler_mode` takes `native` (DLAA with DLSS), `ultra quality`, `quality`, `balanced`, `performance` or `ultra performance`.
 
 For Series S DLAA, select an output resolution up to 2560×1440, then choose DLSS and Native / DLAA. Auto works if it selects DLSS. Native mode is experimental on Series S and falls back to Quality if the memory checks fail.

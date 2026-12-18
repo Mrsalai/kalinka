@@ -63,6 +63,9 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// The anisotropy of the title's static samplers it raises
+    /// (`larp_gpu::ask_anisotropy`): its own by default, else 16.
+    Anisotropy,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
@@ -118,7 +121,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
-            Target::UpscalerScale => None,
+            Target::UpscalerScale | Target::Anisotropy => None,
             Target::Sharpening => Some("0.2"),
             Target::RayReconstruction => Some("off"),
             Target::NeuralRendering => Some("off"),
@@ -165,6 +168,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::Anisotropy
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -733,6 +737,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "anisotropic_filtering",
+        page: Page::Picture,
+        label: "Anisotropic filtering",
+        about: "Sharper textures seen at an angle (roads, floors). 16x raises the game's static samplers to 16x. Applied at the next start.",
+        target: Target::Anisotropy,
+        choices: &[c("16x", 16.0)],
+        when: When::Start("the game's samplers are made into pipelines with it at start"),
+        env: Some("LARP_ANISOTROPY"),
     },
     Setting {
         key: "depth_of_field",
