@@ -2851,12 +2851,15 @@ mod host {
     fn get_state_ex() -> Option<GetState> {
         static FOUND: std::sync::OnceLock<Option<GetState>> = std::sync::OnceLock::new();
         *FOUND.get_or_init(|| {
-            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+            use windows_sys::Win32::System::LibraryLoader::{
+                GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+            };
             let name: Vec<u16> = "xinput1_4.dll\0".encode_utf16().collect();
-            // SAFETY: a system DLL (already loaded for XInputGetState) and an
-            // export by ordinal, whose signature is XInputGetState's.
+            // SAFETY: the system's own DLL (from System32 only, never the
+            // search path) and an export by ordinal, whose signature is
+            // XInputGetState's.
             unsafe {
-                let module = LoadLibraryW(name.as_ptr());
+                let module = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
                 if module.is_null() {
                     return None;
                 }
@@ -2931,8 +2934,11 @@ mod host {
             let mut state = XINPUT_STATE::default();
             let asked = Instant::now();
             // SAFETY: room for the state.
+            // The guide button is read (and kept from the title) only when
+            // it shows the achievements page.
+            let guide = crate::achievements::guide_wanted();
             let failed = unsafe {
-                match get_state_ex() {
+                match get_state_ex().filter(|_| guide) {
                     Some(get) => get(slot as u32, &mut state),
                     None => XInputGetState(slot as u32, &mut state),
                 }
@@ -2945,10 +2951,12 @@ mod host {
             }
             // The guide button, which the title is not given, shows the
             // achievements page.
-            if state.Gamepad.wButtons & GUIDE != 0 {
-                crate::achievements::pad_button_held();
+            if guide {
+                if state.Gamepad.wButtons & GUIDE != 0 {
+                    crate::achievements::pad_button_held();
+                }
+                state.Gamepad.wButtons &= !GUIDE;
             }
-            state.Gamepad.wButtons &= !GUIDE;
             let down = u32::from(state.Gamepad.wButtons)
                 | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
                 | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);

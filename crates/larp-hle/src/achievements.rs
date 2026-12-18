@@ -26,7 +26,16 @@
 //!   language (`en` or `pl`), the notice, its sound, and the page's key.
 //!   Written with its defaults when there is none.
 //! - `achievements-names.txt`: names of the user's own, `<id>=<name>`, shown
-//!   in place of the numbers. VODKA ships no names, descriptions or icons.
+//!   in place of the numbers. VODKA ships GTA VI's names, descriptions,
+//!   points and grades (`achievements/titles/7952987A-*.txt`, the secret
+//!   ones masked on the page until revealed) and a snapshot of its shares of
+//!   players (`7952987A-rarity.txt`); no icons, and no audio files (the
+//!   sounds are synthesised at start, `synth`).
+//!
+//! Only for a title VODKA has a list of, or one the user made an
+//! `achievements.ini` for, unless `LARP_ACHIEVEMENTS` says otherwise
+//! ([`enabled`]); off, nothing is read, written, shown or taken from the
+//! title's input.
 //! - `achievement.wav`: played in place of the built-in chime, if present.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -598,6 +607,9 @@ fn progress() -> Progress {
 /// its progress is merged and, when something went up, written; an unlock
 /// shows a notice.
 pub(crate) fn noted_update(body: &[u8]) {
+    if !enabled() {
+        return;
+    }
     let Some(update) = parse_update(body) else {
         tracing::debug!(
             body_size = body.len(),
@@ -734,7 +746,7 @@ impl Default for Config {
             position: 1,
             accent: paint::rgb(0x6BBF3A),
             key: Some(VK_F4),
-            pad_button: true,
+            pad_button: false,
             reveal_key: None,
             style: NoticeStyle::Badge,
             rare_below: 1000,
@@ -768,7 +780,8 @@ accent = #6BBF3A
 key = F4
 ; The pad's own button (Xbox or PS) shows the page too: on or off. Windows opens
 ; the Game Bar on the Xbox button unless that is turned off in the Game Bar's settings.
-pad_button = on
+; Off (the default), the title keeps the guide button.
+pad_button = off
 ; On the page, a key that shows or hides the hidden achievements (off: none;
 ; a letter or digit types into the search instead).
 reveal_key = off
@@ -905,9 +918,48 @@ const NAMES_TEXT: &str = "\
 
 /// The settings, read once (the file and the names' file are written with
 /// their defaults when missing).
+/// Whether achievements are kept and shown for this title:
+/// `LARP_ACHIEVEMENTS=0` turns them off and `1` on for any title;
+/// otherwise they are on for a title VODKA has a list of, or one whose
+/// `achievements.ini` the user made. Off, nothing is read, written, shown
+/// or taken from the title's input.
+pub(crate) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        match std::env::var("LARP_ACHIEVEMENTS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("0" | "off" | "false") => false,
+            Some("1" | "on" | "true") => true,
+            _ => {
+                built_in_names(crate::runtime::title().id, Lang::En).is_some()
+                    || path_of(CONFIG_FILE).is_some_and(|p| p.is_file())
+            }
+        }
+    })
+}
+
+/// The settings when achievements are off: no notices, no sound, no keys.
+fn off_config() -> Config {
+    Config {
+        popup: false,
+        sound: false,
+        key: None,
+        pad_button: false,
+        reveal_key: None,
+        ..Config::default()
+    }
+}
+
 pub(crate) fn config() -> &'static Config {
     static CONFIG: OnceLock<Config> = OnceLock::new();
     CONFIG.get_or_init(|| {
+        if !enabled() {
+            tracing::info!("achievements: off for this title (LARP_ACHIEVEMENTS=1 turns them on)");
+            return off_config();
+        }
         let Some(path) = path_of(CONFIG_FILE) else {
             return Config::default();
         };
@@ -5182,6 +5234,12 @@ pub fn pad_button_held() {
 
 /// Whether the pad's own button is held now (seen within the last few
 /// reads), when it is to show the page.
+/// Whether the pad's guide button is read for the page (and so kept from
+/// the title): only with `pad_button = on`.
+pub fn guide_wanted() -> bool {
+    config().pad_button
+}
+
 pub(crate) fn pad_button_down() -> bool {
     let at = PAD_BUTTON_AT.load(Ordering::Relaxed);
     config().pad_button && at != 0 && clock().saturating_sub(at) < 60
@@ -5380,33 +5438,6 @@ fn notice(data: NoticeData, sound: bool) {
 
 // ------------------------------------------------------------ the sound
 
-/// The packets of an Ogg stream (of one logical stream), in order.
-fn ogg_packets(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let mut packets = Vec::new();
-    let mut packet = Vec::new();
-    let mut at = 0;
-    while at < bytes.len() {
-        let head = bytes.get(at..at + 27)?;
-        if &head[..4] != b"OggS" {
-            return None;
-        }
-        let count = usize::from(head[26]);
-        let lacing = bytes.get(at + 27..at + 27 + count)?;
-        let mut body = at + 27 + count;
-        for &len in lacing {
-            let len = usize::from(len);
-            packet.extend_from_slice(bytes.get(body..body + len)?);
-            body += len;
-            // A packet ends with a segment shorter than 255 bytes.
-            if len < 255 {
-                packets.push(std::mem::take(&mut packet));
-            }
-        }
-        at = body;
-    }
-    Some(packets)
-}
-
 /// A 16-bit WAV of `samples` (interleaved, -1 to 1).
 fn wav(rate: u32, channels: u16, samples: &[f32]) -> Vec<u8> {
     let data: Vec<u8> = samples
@@ -5430,35 +5461,10 @@ fn wav(rate: u32, channels: u16, samples: &[f32]) -> Vec<u8> {
     wav
 }
 
-/// An Ogg Opus file decoded into a 48 kHz WAV, for `PlaySoundW`; empty
-/// when it cannot be read.
-fn opus_wav(ogg: &[u8]) -> Vec<u8> {
-    let decoded = || -> Option<Vec<u8>> {
-        let packets = ogg_packets(ogg)?;
-        let head = packets.first().filter(|p| p.starts_with(b"OpusHead"))?;
-        let channels = usize::from(*head.get(9)?);
-        let skip = usize::from(u16::from_le_bytes([*head.get(10)?, *head.get(11)?]));
-        if !(1..=2).contains(&channels) {
-            return None;
-        }
-        let mut decoder = larp_opus::Decoder::new(48_000, channels).ok()?;
-        let mut pcm = Vec::new();
-        let mut frame = vec![0f32; 5760 * channels];
-        // After the head and the tags.
-        for packet in packets.iter().skip(2) {
-            let n = decoder.decode(packet, 5760, &mut frame).ok()?;
-            pcm.extend_from_slice(&frame[..n * channels]);
-        }
-        Some(wav(48_000, channels as u16, pcm.get(skip * channels..)?))
-    };
-    decoded().unwrap_or_default()
-}
-
-/// The notice's sound: a short chime of two bell notes, synthesised from
 /// sine partials for VODKA (Ogg Opus, 1.3 s).
 fn chime() -> &'static [u8] {
     static WAV: OnceLock<Vec<u8>> = OnceLock::new();
-    WAV.get_or_init(|| opus_wav(include_bytes!("achievements/chime.opus")))
+    WAV.get_or_init(|| synth(Kind::Common))
 }
 
 /// The last achievement's sound (every one unlocked): a rising arpeggio
@@ -5466,7 +5472,7 @@ fn chime() -> &'static [u8] {
 /// the chime).
 fn platinum_chime() -> &'static [u8] {
     static WAV: OnceLock<Vec<u8>> = OnceLock::new();
-    WAV.get_or_init(|| opus_wav(include_bytes!("achievements/platinum.opus")))
+    WAV.get_or_init(|| synth(Kind::Platinum))
 }
 
 // SAFETY (declaration): `PlaySoundW`'s signature as in Windows' `mmsystem.h`.
@@ -6499,14 +6505,13 @@ mod tests {
         let seconds = |wav: &[u8]| (wav.len() - 44) as f32 / 192_000.0;
         assert!(is_wav(chime()));
         assert!(
-            (1.1..1.4).contains(&seconds(chime())),
+            (1.5..3.0).contains(&seconds(chime())),
             "{}",
             seconds(chime())
         );
         assert!(is_wav(platinum_chime()));
-        assert!((3.0..3.4).contains(&seconds(platinum_chime())));
+        assert!((4.0..7.0).contains(&seconds(platinum_chime())));
         assert!(!is_wav(b"RIFF"));
-        assert!(opus_wav(b"OggS").is_empty());
     }
 
     /// Ctrl+A selects the whole search; a backspace clears it, a
