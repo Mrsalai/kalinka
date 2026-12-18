@@ -137,6 +137,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Where bytes lie, how lists are handed to threads, and what is counted.
     "LARP_TIMELINE",
     "LARP_NATIVE_COMPUTE",
+    "LARP_NATIVE_GRAPHICS",
     "LARP_AB",
     "LARP_AB_SECONDS",
     "LARP_CALL_MAP",

@@ -10,6 +10,7 @@ mod evidence;
 mod first_person_fov;
 mod compute;
 mod flush;
+mod graphics;
 mod matcb;
 mod heap_events;
 mod hooks;

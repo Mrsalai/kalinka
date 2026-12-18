@@ -52,21 +52,26 @@ static WAY: AtomicU8 = AtomicU8::new(0);
 
 /// # Safety
 /// `at` is readable for `T`.
-unsafe fn get<T: Copy>(at: usize) -> T {
+pub(crate) unsafe fn get<T: Copy>(at: usize) -> T {
     unsafe { (at as *const T).read_unaligned() }
 }
 /// # Safety
 /// `at` is writable for `T`.
-unsafe fn put<T>(at: usize, value: T) {
+pub(crate) unsafe fn put<T>(at: usize, value: T) {
     unsafe { (at as *mut T).write_unaligned(value) }
 }
 
-fn engine(rva: usize) -> usize {
+/// The image lies at `base`.
+pub(crate) fn based(base: usize) {
+    BASE.store(base, Relaxed);
+}
+
+pub(crate) fn engine(rva: usize) -> usize {
     BASE.load(Relaxed) + rva
 }
 
 /// The open list of `context`, opened if it is not.
-unsafe fn list_of(context: usize) -> usize {
+pub(crate) unsafe fn list_of(context: usize) -> usize {
     // SAFETY: the caller's context.
     unsafe {
         let list = get::<usize>(context + 0x1_27C8);
@@ -88,10 +93,47 @@ macro_rules! method {
 }
 
 const TABLES: u64 = 0x1011;
-const AGAIN: u64 = 1 << 17;
 const SRVS: u64 = 1 << 36;
 const UAVS: u64 = 1 << 37;
 const CONSTANTS: u64 = 1 << 38;
+
+/// Where one of the two kinds of binding keeps its state, and the list's
+/// methods it states it with. (Offsets in the context, then the program.)
+pub(crate) struct Side {
+    pub name: &'static str,
+    pub bound: usize,
+    pub srvs: usize,
+    pub uavs: usize,
+    pub constants: usize,
+    pub again: u64,
+    pub layouts: usize,
+    pub slots: usize,
+    pub constant_slot: usize,
+    pub srv_slots: usize,
+    pub uav_slots: usize,
+    /// Table, shader resource view, unordered access view, constants.
+    pub methods: [usize; 4],
+    /// A table whose layout has no entry is left unbound.
+    pub skips_empty: bool,
+}
+
+const COMPUTE: Side = Side {
+    name: "native compute",
+    bound: 0x4_79E0,
+    srvs: 0xDAC0,
+    uavs: 0xDB00,
+    constants: 0x4_75A0,
+    again: 1 << 17,
+    layouts: 0xE8,
+    slots: 0x108,
+    constant_slot: 0x10E,
+    srv_slots: 0x110,
+    uav_slots: 0x112,
+    methods: [0x118, 0x158, 0x168, 0x138],
+    skips_empty: false,
+};
+/// The tables given, for either kind.
+const GIVEN: usize = 0x3_2160;
 
 /// What a table's root slot gets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -107,9 +149,78 @@ enum Table {
 struct Plan {
     pipeline: Option<usize>,
     root_signature: Option<usize>,
-    /// By index: the root slot and the table.
+    binds: Binds,
+}
+
+/// The tables by index, each with its root slot, and the bits that say
+/// whether the views and constants are stated.
+#[derive(Default, Debug)]
+pub(crate) struct Binds {
     tables: [Option<(u8, Table)>; 4],
     bits: u64,
+}
+
+/// What `bits` of `context` say has to be bound for `program`. Only reads.
+pub(crate) unsafe fn binds(side: &Side, context: usize, program: usize, bits: u64) -> Binds {
+    let mut out = Binds { bits, ..Binds::default() };
+    // SAFETY: the context and its program, alive for the flush.
+    unsafe {
+        if get::<u32>(program + side.slots) == u32::MAX {
+            return out;
+        }
+        for i in 0..4 {
+            let slot = get::<u8>(program + side.slots + i);
+            if slot == 0xFF {
+                continue;
+            }
+            let t = table(bits >> i, get(context + GIVEN + 8 * i), get(context + side.bound + 8 * i), bits & side.again != 0);
+            let empty = || side.skips_empty && get::<u16>(get::<usize>(program + side.layouts + 8 * i) + 8) == 0;
+            out.tables[i] = t.filter(|t| *t != Table::Filled || !empty()).map(|t| (slot, t));
+        }
+    }
+    out
+}
+
+/// States `binds` on `list`.
+pub(crate) unsafe fn state(side: &Side, context: usize, program: usize, list: usize, binds: &Binds) {
+    // SAFETY: as the engine's function: the context is this thread's, the
+    // program's numbers stay inside its arrays, and the methods are the
+    // list's own with their arguments.
+    unsafe {
+        for (i, t) in binds.tables.iter().enumerate() {
+            let Some((slot, t)) = *t else { continue };
+            let handle = match t {
+                Table::At { handle, .. } => handle,
+                Table::Filled => {
+                    let layout = get::<usize>(program + side.layouts + 8 * i);
+                    let memory: extern "system" fn(usize, *mut [u64; 4], u32) -> u64 = std::mem::transmute(engine(TABLE_MEMORY));
+                    let fill: extern "system" fn(usize, usize, u64) -> u64 = std::mem::transmute(engine(TABLE_FILL));
+                    let mut at = [0u64; 4];
+                    memory(context + 0x1_2780, &mut at, u32::from(get::<u16>(layout + 8)));
+                    fill(context, layout, at[0]);
+                    at[0].wrapping_add(get::<u64>(engine(TABLE_WINDOW)))
+                }
+            };
+            put(context + side.bound + 8 * i, handle);
+            method!(list, side.methods[0], u32, u64)(list, u32::from(slot), handle);
+        }
+        for (bit, from, views, at) in
+            [(SRVS, side.srv_slots, side.srvs, side.methods[1]), (UAVS, side.uav_slots, side.uavs, side.methods[2])]
+        {
+            if binds.bits & bit == 0 {
+                continue;
+            }
+            let (first, count) = (get::<u8>(program + from), get::<u8>(program + from + 1));
+            for k in 0..usize::from(count) {
+                method!(list, at, u32, u64)(list, u32::from(first) + k as u32, get(context + views + 8 * k));
+            }
+        }
+        let (slot, count) = (get::<u8>(program + side.constant_slot), get::<u8>(program + side.constant_slot + 1));
+        if binds.bits & CONSTANTS != 0 && count != 0 {
+            let values = context + side.constants;
+            method!(list, side.methods[3], u32, u32, usize, u32)(list, u32::from(slot), u32::from(count), values, 0);
+        }
+    }
 }
 
 /// What the flush of `context` has to state now. Only reads.
@@ -120,23 +231,14 @@ unsafe fn plan(context: usize) -> Plan {
         let pipeline = get::<usize>(program + 0x120);
         let signature = get::<usize>(program + 0x118);
         let changed = get::<usize>(context + 0x3_2148) != pipeline && get::<u64>(program + 0x50) >> 56 & 3 != 2;
-        let mut plan = Plan { pipeline: changed.then_some(pipeline), bits: get(context + 0x1_2528), ..Plan::default() };
+        let mut plan = Plan { pipeline: changed.then_some(pipeline), ..Plan::default() };
+        let mut bits = get::<u64>(context + 0x1_2528);
         if get::<usize>(context + 0x3_2150) != signature {
             plan.root_signature = Some(signature);
             // (The byte at +0x1252C.)
-            plan.bits |= 0x70 << 32;
+            bits |= 0x70 << 32;
         }
-        if get::<u32>(program + 0x108) != u32::MAX {
-            for i in 0..4 {
-                let slot = get::<u8>(program + 0x108 + i);
-                if slot == 0xFF {
-                    continue;
-                }
-                let given = get::<u64>(context + 0x3_2160 + 8 * i);
-                let bound = get::<u64>(context + 0x4_79E0 + 8 * i);
-                plan.tables[i] = table(plan.bits >> i, given, bound, plan.bits & AGAIN != 0).map(|t| (slot, t));
-            }
-        }
+        plan.binds = binds(&COMPUTE, context, program, bits);
         plan
     }
 }
@@ -171,37 +273,7 @@ unsafe fn flush_native(context: usize) {
         }
         let barriers: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(SEND_BARRIERS));
         barriers(context + 0x1_2780);
-        for (i, t) in plan.tables.iter().enumerate() {
-            let Some((slot, t)) = *t else { continue };
-            let handle = match t {
-                Table::At { handle, .. } => handle,
-                Table::Filled => {
-                    let layout = get::<usize>(program + 0xE8 + 8 * i);
-                    let memory: extern "system" fn(usize, *mut [u64; 4], u32) -> u64 = std::mem::transmute(engine(TABLE_MEMORY));
-                    let fill: extern "system" fn(usize, usize, u64) -> u64 = std::mem::transmute(engine(TABLE_FILL));
-                    let mut at = [0u64; 4];
-                    memory(context + 0x1_2780, &mut at, u32::from(get::<u16>(layout + 8)));
-                    fill(context, layout, at[0]);
-                    at[0].wrapping_add(get::<u64>(engine(TABLE_WINDOW)))
-                }
-            };
-            put(context + 0x4_79E0 + 8 * i, handle);
-            method!(list, 0x118, u32, u64)(list, u32::from(slot), handle);
-        }
-        for (bit, from, views, at) in [(SRVS, 0x110, 0xDAC0, 0x158), (UAVS, 0x112, 0xDB00, 0x168)] {
-            if plan.bits & bit == 0 {
-                continue;
-            }
-            let (first, count) = (get::<u8>(program + from), get::<u8>(program + from + 1));
-            for k in 0..usize::from(count) {
-                method!(list, at, u32, u64)(list, u32::from(first) + k as u32, get(context + views + 8 * k));
-            }
-        }
-        let (slot, count) = (get::<u8>(program + 0x10E), get::<u8>(program + 0x10F));
-        if plan.bits & CONSTANTS != 0 && count != 0 {
-            let values = context + 0x4_75A0;
-            method!(list, 0x138, u32, u32, usize, u32)(list, u32::from(slot), u32::from(count), values, 0);
-        }
+        state(&COMPUTE, context, program, list, &plan.binds);
         put(context + 0x1_2528, 0u64);
     }
 }
@@ -213,11 +285,13 @@ extern "system" fn flush(context: usize) -> u64 {
             flush_native(context);
             return 0;
         }
-        let expected = calls(context, &plan(context));
+        let plan = plan(context);
+        let mut expected: Vec<_> = plan.pipeline.map(|p| Call::Pipeline(p as u64)).into_iter().collect();
+        calls(&COMPUTE, context, get(context + 0x10), &plan.binds, &mut expected);
         larp_hle::listcalls::begin();
         let original: extern "system" fn(usize) -> u64 = std::mem::transmute(ORIGINAL[0].load(Acquire));
         let result = original(context);
-        compare(&expected, &larp_hle::listcalls::end());
+        compare(&COMPUTE, &CHECKED, &expected, &larp_hle::listcalls::end());
         result
     }
 }
@@ -227,46 +301,43 @@ use larp_hle::listcalls::Call;
 /// A filled table's address, not known before.
 const NEW: u64 = u64::MAX;
 
-/// The calls that state `plan`.
-unsafe fn calls(context: usize, plan: &Plan) -> Vec<Call> {
-    let mut out = Vec::new();
-    out.extend(plan.pipeline.map(|p| Call::Pipeline(p as u64)));
-    out.extend(plan.tables.iter().flatten().map(|&(slot, t)| {
+/// Adds the calls that state `binds`.
+pub(crate) unsafe fn calls(side: &Side, context: usize, program: usize, binds: &Binds, out: &mut Vec<Call>) {
+    out.extend(binds.tables.iter().flatten().map(|&(slot, t)| {
         Call::Table(u32::from(slot), if let Table::At { handle, .. } = t { handle } else { NEW })
     }));
-    // SAFETY: as in `flush_native`.
+    // SAFETY: as in `state`.
     unsafe {
-        let program = get::<usize>(context + 0x10);
-        for (bit, from, views) in [(SRVS, 0x110, 0xDAC0), (UAVS, 0x112, 0xDB00)] {
-            if plan.bits & bit != 0 {
+        for (bit, from, views) in [(SRVS, side.srv_slots, side.srvs), (UAVS, side.uav_slots, side.uavs)] {
+            if binds.bits & bit != 0 {
                 let (first, count) = (get::<u8>(program + from), get::<u8>(program + from + 1));
                 out.extend((0..usize::from(count)).map(|k| Call::View(u32::from(first) + k as u32, get(context + views + 8 * k))));
             }
         }
-        let (slot, count) = (get::<u8>(program + 0x10E), get::<u8>(program + 0x10F));
-        if plan.bits & CONSTANTS != 0 && count != 0 {
-            let values = (0..usize::from(count)).map(|k| get::<u32>(context + 0x4_75A0 + 4 * k)).collect();
+        let (slot, count) = (get::<u8>(program + side.constant_slot), get::<u8>(program + side.constant_slot + 1));
+        if binds.bits & CONSTANTS != 0 && count != 0 {
+            let values = (0..usize::from(count)).map(|k| get::<u32>(context + side.constants + 4 * k)).collect();
             out.push(Call::Constants(u32::from(slot), values));
         }
     }
-    out
 }
 
-static CHECKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub(crate) type Counts = [AtomicU64; 3];
+static CHECKED: Counts = [const { AtomicU64::new(0) }; 3];
 
 fn same(a: &Call, b: &Call) -> bool {
     a == b || matches!((a, b), (Call::Table(s, NEW), Call::Table(t, _)) if s == t)
 }
 
-fn compare(expected: &[Call], made: &[Call]) {
+pub(crate) fn compare(side: &Side, counts: &Counts, expected: &[Call], made: &[Call]) {
     let good = expected.len() == made.len() && expected.iter().zip(made).all(|(a, b)| same(a, b));
-    let n = CHECKED[0].fetch_add(1, Relaxed) + 1;
-    CHECKED[1].fetch_add(made.len() as u64, Relaxed);
-    if !good && CHECKED[2].fetch_add(1, Relaxed) < 12 {
-        tracing::warn!("native compute: a flush differs: planned {expected:x?}, made {made:x?}");
+    let n = counts[0].fetch_add(1, Relaxed) + 1;
+    counts[1].fetch_add(made.len() as u64, Relaxed);
+    if !good && counts[2].fetch_add(1, Relaxed) < 12 {
+        tracing::warn!("{}: a flush differs: planned {expected:x?}, made {made:x?}", side.name);
     }
     if n.is_power_of_two() || n.is_multiple_of(500_000) {
-        tracing::info!(flushes = n, calls = CHECKED[1].load(Relaxed), differ = CHECKED[2].load(Relaxed), "native compute: compared");
+        tracing::info!(flushes = n, calls = counts[1].load(Relaxed), differ = counts[2].load(Relaxed), "{}: compared", side.name);
     }
 }
 

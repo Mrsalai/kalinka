@@ -1,0 +1,73 @@
+//! The engine's binding flush of draws `00032130(context, dirty bits)`,
+//! replaced (`LARP_NATIVE_GRAPHICS=1`): the view tables, root views and
+//! constants, as for compute (`crate::compute`) with the fields of draws.
+//! `=check` runs the engine's function and compares its calls.
+
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
+
+use crate::compute::{Counts, Side, binds, calls, compare, get, list_of, state};
+
+const TABLES: usize = 0x3_2130;
+const ENTRY: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+/// The program bound for draws, in the context.
+const PROGRAM: usize = 0x1_2328;
+
+const GRAPHICS: Side = Side {
+    name: "native graphics",
+    bound: 0x3_2180,
+    srvs: 0xDA40,
+    uavs: 0xDA80,
+    constants: 0x4_7A48,
+    again: 1 << 16,
+    layouts: 0x30,
+    slots: 0x50,
+    constant_slot: 0x56,
+    srv_slots: 0x58,
+    uav_slots: 0x5A,
+    methods: [0x120, 0x160, 0x170, 0x140],
+    skips_empty: true,
+};
+
+static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static WAY: AtomicU8 = AtomicU8::new(0);
+static CHECKED: Counts = [const { AtomicU64::new(0) }; 3];
+
+extern "system" fn tables(context: usize, bits: u64) {
+    // SAFETY: called as the engine calls its function.
+    unsafe {
+        let program = get::<usize>(context + PROGRAM);
+        let binds = binds(&GRAPHICS, context, program, bits);
+        if WAY.load(Relaxed) == 1 {
+            state(&GRAPHICS, context, program, list_of(context), &binds);
+            return;
+        }
+        let mut expected = Vec::new();
+        calls(&GRAPHICS, context, program, &binds, &mut expected);
+        larp_hle::listcalls::begin();
+        let original: extern "system" fn(usize, u64) = std::mem::transmute(ORIGINAL.load(Acquire));
+        original(context, bits);
+        compare(&GRAPHICS, &CHECKED, &expected, &larp_hle::listcalls::end());
+    }
+}
+
+/// Replaces it in the image at `base` if the run asked for it. Call before
+/// the title runs.
+pub fn install(hash: &str, base: usize) {
+    let way = match std::env::var("LARP_NATIVE_GRAPHICS").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("check") => 2,
+        _ => return,
+    };
+    if !hash.eq_ignore_ascii_case(crate::flush::BUILD) || larp_hle::flushlog::on() {
+        tracing::warn!("native graphics: off, another build or with the flush log");
+        return;
+    }
+    crate::compute::based(base);
+    WAY.store(way, Relaxed);
+    // SAFETY: an offset of this exact image, whose bytes are compared first;
+    // no title code runs yet.
+    match unsafe { larp_loader::detour(base + TABLES, &ENTRY, &[], tables as *const () as usize, &ORIGINAL) } {
+        Ok(()) => tracing::info!("native graphics: title+{TABLES:#x} is {}", if way == 1 { "replaced" } else { "compared" }),
+        Err(e) => tracing::error!("native graphics: title+{TABLES:#x} not replaced: {e}"),
+    }
+}
