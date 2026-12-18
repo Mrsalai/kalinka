@@ -299,6 +299,7 @@ dependencies = [
 name = "larp-hle"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "blake3",
  "larp-core",
  "larp-deflate",

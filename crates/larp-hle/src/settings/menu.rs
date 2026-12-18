@@ -16,6 +16,10 @@ use crate::modules::gameinput::mnk;
 use crate::vehicle::AutoCenterMode;
 
 use super::{Pick, QUEUED, State, file, save_choice, state};
+#[cfg(windows)]
+use crate::manual_gearbox::{
+    self as gearbox, Binding as GearBinding, Input as GearInput, Mode as GearMode,
+};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -67,6 +71,22 @@ const CONTROLS_PAGE: usize = 3;
 const PAGE_COUNT: usize = 4;
 const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "HDR & FX", "Untested", "Controls"];
 
+#[cfg(windows)]
+const PS_DEADZONE_STEPS: &[f32] = &[0.00, 0.05, 0.10, 0.12, 0.15, 0.18, 0.20, 0.25, 0.30, 0.35, 0.40];
+#[cfg(windows)]
+const WHEEL_ANTI_DZ_STEPS: &[f32] = &[0.00, 0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.14, 0.16, 0.20, 0.25, 0.30];
+#[cfg(windows)]
+const WHEEL_CURVE_STEPS: &[f32] = &[0.35, 0.40, 0.45, 0.50, 0.55, 0.58, 0.62, 0.68, 0.75, 0.85, 1.00, 1.15, 1.30];
+
+#[cfg(windows)]
+fn nearest_f32_idx(steps: &[f32], value: f32) -> usize {
+    steps
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| ((*a - value).abs()).total_cmp(&(*b - value).abs()))
+        .map_or(0, |(i, _)| i)
+}
+
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
     0.0060,
@@ -88,11 +108,34 @@ enum ControlRow {
     AutoPadLayout,
     PromptStyle,
     Bind(usize),
+    #[cfg(windows)]
+    ManualEnabled,
+    #[cfg(windows)]
+    ManualMode,
+    #[cfg(windows)]
+    ManualStart,
+    #[cfg(windows)]
+    ManualStopAndGo,
+    ManualNeutralBehavior,
+    ManualGauge,
+    #[cfg(windows)]
+    ManualSpeedUnit,
+    #[cfg(windows)]
+    ManualPsDeadzone,
+    #[cfg(windows)]
+    ManualWheelAntiDeadzone,
+    #[cfg(windows)]
+    ManualWheelCurve,
+    #[cfg(windows)]
+    ManualBind(GearBinding),
     ResetDefaults,
 }
 
 fn control_rows(s: &State) -> Vec<ControlRow> {
-    let mut rows: Vec<_> = on_page(s, CONTROLS_PAGE).into_iter().map(ControlRow::PadSetting).collect();
+    let mut rows: Vec<_> = on_page(s, CONTROLS_PAGE)
+        .into_iter()
+        .map(ControlRow::PadSetting)
+        .collect();
     rows.extend([
         ControlRow::AimSensitivity,
         ControlRow::StickSensitivity,
@@ -105,6 +148,29 @@ fn control_rows(s: &State) -> Vec<ControlRow> {
         ControlRow::AutoPadLayout,
         ControlRow::PromptStyle,
     ]);
+    #[cfg(windows)]
+    rows.extend([
+        ControlRow::ManualEnabled,
+        ControlRow::ManualMode,
+        ControlRow::ManualStart,
+        ControlRow::ManualStopAndGo,
+        ControlRow::ManualNeutralBehavior,
+        ControlRow::ManualGauge,
+        ControlRow::ManualSpeedUnit,
+        ControlRow::ManualPsDeadzone,
+        ControlRow::ManualWheelAntiDeadzone,
+        ControlRow::ManualWheelCurve,
+        ControlRow::ManualBind(GearBinding::ShiftUp),
+        ControlRow::ManualBind(GearBinding::ShiftDown),
+        ControlRow::ManualBind(GearBinding::Clutch),
+        ControlRow::ManualBind(GearBinding::Gear(1)),
+        ControlRow::ManualBind(GearBinding::Gear(2)),
+        ControlRow::ManualBind(GearBinding::Gear(3)),
+        ControlRow::ManualBind(GearBinding::Gear(4)),
+        ControlRow::ManualBind(GearBinding::Gear(5)),
+        ControlRow::ManualBind(GearBinding::Gear(6)),
+        ControlRow::ManualBind(GearBinding::Reverse),
+    ]);
     for i in 0..mnk::CONTROLS.len() {
         rows.push(ControlRow::Bind(i));
     }
@@ -115,7 +181,10 @@ fn control_rows(s: &State) -> Vec<ControlRow> {
 #[cfg(test)]
 pub(crate) fn first_binding_row() -> usize {
     let s = state();
-    control_rows(s.as_ref().unwrap()).iter().position(|r| matches!(r, ControlRow::Bind(0))).unwrap()
+    control_rows(s.as_ref().unwrap())
+        .iter()
+        .position(|r| matches!(r, ControlRow::Bind(0)))
+        .unwrap()
 }
 
 fn nearest_idx(steps: &[f32], cur: f32) -> usize {
@@ -126,20 +195,43 @@ fn nearest_idx(steps: &[f32], cur: f32) -> usize {
         .map_or(0, |(i, _)| i)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
+enum RebindTarget {
+    Mnk(usize),
+    #[cfg(windows)]
+    Manual(GearBinding),
+}
+
 struct Rebind {
-    control_idx: usize,
+    target: RebindTarget,
     /// Wait for the Enter/A press that started rebinding to be released first.
     wait_release: bool,
     /// A key already down when capture starts is not the player's next press.
     ignored: Vec<u8>,
+    /// A pad button already down when capture starts is not the next press.
+    ignored_pad: u32,
 }
 
 impl Rebind {
     fn next_key(&mut self, raw_vks: &[u8]) -> Option<u8> {
         self.ignored.retain(|key| raw_vks.contains(key));
-        let mut fresh = raw_vks.iter().copied().filter(|vk| *vk != 0 && !self.ignored.contains(vk));
-        fresh.clone().find(|&vk| !matches!(vk, 0x10..=0x12 | 0xA0..=0xA5)).or_else(|| fresh.next())
+        let mut fresh = raw_vks
+            .iter()
+            .copied()
+            .filter(|vk| *vk != 0 && !self.ignored.contains(vk));
+        fresh
+            .clone()
+            .find(|&vk| !matches!(vk, 0x10..=0x12 | 0xA0..=0xA5))
+            .or_else(|| fresh.next())
+    }
+
+    fn next_pad(&mut self, buttons: u32) -> Option<u32> {
+        const BUTTONS: [u32; 13] = [
+            0x4, 0x8, 0x10, 0x20, 0x2, 0x40, 0x80, 0x100, 0x200, 0x400, 0x800, 0x1000, 0x2000,
+        ];
+        self.ignored_pad &= buttons;
+        let fresh = buttons & !self.ignored_pad;
+        BUTTONS.into_iter().find(|bit| fresh & bit != 0)
     }
 }
 
@@ -179,12 +271,32 @@ pub(super) struct Menu {
 /// Split `[picture]` only in F10. New settings stay on Picture unless routed here.
 fn picture_page(key: &str) -> usize {
     match key {
-        "hdr" | "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white"
-        | "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
-        | "aim_vignette" | "dark_edges" | "heat_haze" | "motion_blur" | "motion_blur_limit"
-        | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval" | "rain_fix"
-        | "panel_scale" | "perf_alerts" => HDR_FX_PAGE,
-        "left_stick_sensitivity" | "left_stick_curve" | "right_stick_sensitivity" | "right_stick_curve" => CONTROLS_PAGE,
+        "hdr"
+        | "hdr_peak_brightness"
+        | "hdr_black_level"
+        | "hdr_brightness"
+        | "hdr_paper_white"
+        | "gamma"
+        | "first_person"
+        | "first_person_fov"
+        | "depth_of_field"
+        | "vignette"
+        | "aim_vignette"
+        | "dark_edges"
+        | "heat_haze"
+        | "motion_blur"
+        | "motion_blur_limit"
+        | "motion_blur_scale"
+        | "scaling_mode"
+        | "taa"
+        | "sync_interval"
+        | "rain_fix"
+        | "panel_scale"
+        | "perf_alerts" => HDR_FX_PAGE,
+        "left_stick_sensitivity"
+        | "left_stick_curve"
+        | "right_stick_sensitivity"
+        | "right_stick_curve" => CONTROLS_PAGE,
         _ => PICTURE_PAGE,
     }
 }
@@ -243,21 +355,48 @@ pub fn input(held: u32, anything: bool) -> bool {
 /// and `raw_vks` (currently held keyboard virtual keys for live key rebinding).
 /// Returns true if the title is to get no input from this poll.
 pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
-    input_with_pad_ids(held, anything, raw_vks, [0; BACK_PADS]).0
+    input_with_pad_ids(held, anything, raw_vks, 0, [0; BACK_PADS]).0
 }
 
 /// Return full capture and the individual closing presses still hidden
 /// from gameplay together, using the same poll and connection identities.
-pub(crate) fn input_with_pad_ids(held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> (bool, u32) {
+pub(crate) fn input_with_pad_ids(
+    held: u32,
+    anything: bool,
+    raw_vks: &[u8],
+    raw_pad_buttons: u32,
+    ids: [u64; BACK_PADS],
+) -> (bool, u32) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return (false, 0);
     };
-    let taken = poll_with_pad_ids(s, held, anything, raw_vks, ids);
-    (taken, s.menu.swallow.as_ref().map_or(0, |hold| hold.sources))
+    let taken = poll_with_pad_inputs(s, held, anything, raw_vks, raw_pad_buttons, ids);
+    (
+        taken,
+        s.menu.swallow.as_ref().map_or(0, |hold| hold.sources),
+    )
 }
 
-fn poll_with_pad_ids(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> bool {
+#[cfg(test)]
+fn poll_with_pad_ids(
+    s: &mut State,
+    held: u32,
+    anything: bool,
+    raw_vks: &[u8],
+    ids: [u64; BACK_PADS],
+) -> bool {
+    poll_with_pad_inputs(s, held, anything, raw_vks, 0, ids)
+}
+
+fn poll_with_pad_inputs(
+    s: &mut State,
+    held: u32,
+    anything: bool,
+    raw_vks: &[u8],
+    raw_pad_buttons: u32,
+    ids: [u64; BACK_PADS],
+) -> bool {
     // Retire a replaced connection permanently, even if it returns during grace.
     // Leave the navigation mask alone so uninterrupted B is still one Back edge.
     if let Some(hold) = &mut s.menu.swallow {
@@ -268,10 +407,21 @@ fn poll_with_pad_ids(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], i
         }
     }
     s.menu.back_ids = ids;
-    poll(s, held, anything, raw_vks)
+    poll_input(s, held, anything, raw_vks, raw_pad_buttons)
 }
 
+#[cfg(test)]
 fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+    poll_input(s, held, anything, raw_vks, 0)
+}
+
+fn poll_input(
+    s: &mut State,
+    held: u32,
+    anything: bool,
+    raw_vks: &[u8],
+    raw_pad_buttons: u32,
+) -> bool {
     // Switching between Escape and B without releasing both is still one
     // Back action, but a different button must not prolong the closing press.
     let escape_pressed = held & BACK != 0 && s.menu.held & BACK == 0;
@@ -294,7 +444,7 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         return true;
     }
 
-    // While listening for a rebind, capture the next keyboard key or Mouse1..Mouse5 click.
+    // While listening for a rebind, capture the next keyboard key or pad button.
     if s.menu.open
         && let Some(rb) = &mut s.menu.rebind
     {
@@ -307,40 +457,91 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             if held & CONFIRM == 0 {
                 rb.wait_release = false;
                 rb.ignored.extend_from_slice(raw_vks);
+                rb.ignored_pad = raw_pad_buttons;
                 mnk::set_capturing_rebind(true);
             }
             return true;
         }
-        let mouse = mnk::take_rebind_mouse_vk();
-        let key_vk = if escape_pressed { Some(0x1b) } else { mouse.or_else(|| rb.next_key(raw_vks)) };
-        if let Some(vk) = key_vk {
+        let target = rb.target;
+        let mouse = if matches!(target, RebindTarget::Mnk(_)) {
+            mnk::take_rebind_mouse_vk()
+        } else {
+            let _ = mnk::take_rebind_mouse_vk();
+            None
+        };
+        let key_vk = if escape_pressed {
+            Some(0x1b)
+        } else {
+            mouse.or_else(|| rb.next_key(raw_vks))
+        };
+        #[cfg(windows)]
+        let pad_button = if key_vk.is_none() && matches!(target, RebindTarget::Manual(_)) {
+            rb.next_pad(raw_pad_buttons)
+        } else {
+            None
+        };
+        if escape_pressed || key_vk.is_some() || {
+            #[cfg(windows)]
+            {
+                pad_button.is_some()
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        } {
             mnk::set_capturing_rebind(false);
-            let meta = mnk::CONTROLS[rb.control_idx];
             // The next poll uses rising edges against this poll's held mask.
             // The captured key cannot navigate or repeat until pressed again.
             s.menu.rebind = None;
             s.menu.repeat = None;
-            if vk == 0x1B /* Esc */ {
+            if escape_pressed || key_vk == Some(0x1B) {
                 s.menu.note = Some("Rebind cancelled.".to_owned());
-            } else if vk == 0x2E /* Delete */ {
-                s.menu.note = Some(match mnk::set_binding(meta.key, None) {
-                    Ok(path) => format!(
-                        "Cleared {} (saved {}).",
-                        meta.label,
-                        path.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")
-                    ),
-                    Err(e) => format!("Cleared {}, could not save ({e}).", meta.label),
-                });
             } else {
-                let name = mnk::vk_name(vk);
-                s.menu.note = Some(match mnk::set_binding(meta.key, Some(vk)) {
-                    Ok(path) => format!(
-                        "Bound {} -> {name} ({}).",
-                        meta.label,
-                        path.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")
-                    ),
-                    Err(e) => format!("Could not bind {} -> {name} ({e}).", meta.label),
-                });
+                match target {
+                    RebindTarget::Mnk(i) => {
+                        let meta = mnk::CONTROLS[i];
+                        let vk = key_vk.unwrap_or(0x2E);
+                        s.menu.note = Some(if vk == 0x2E {
+                            match mnk::set_binding(meta.key, None) {
+                                Ok(path) => {
+                                    format!("Cleared {} (saved {}).", meta.label, file_label(&path))
+                                }
+                                Err(e) => format!("Could not clear {} ({e}).", meta.label),
+                            }
+                        } else {
+                            let name = mnk::vk_name(vk);
+                            match mnk::set_binding(meta.key, Some(vk)) {
+                                Ok(path) => format!(
+                                    "Bound {} -> {name} ({}).",
+                                    meta.label,
+                                    file_label(&path)
+                                ),
+                                Err(e) => format!("Could not bind {} -> {name} ({e}).", meta.label),
+                            }
+                        });
+                    }
+                    #[cfg(windows)]
+                    RebindTarget::Manual(binding) => {
+                        let input = match (key_vk, pad_button) {
+                            (Some(0x2E), _) => GearInput::Unbound,
+                            (Some(vk), _) => GearInput::Key(vk),
+                            (None, Some(button)) => GearInput::Pad(button),
+                            _ => GearInput::Unbound,
+                        };
+                        let mut settings = gearbox::settings();
+                        settings.set_binding(binding, input);
+                        s.menu.note = Some(match gearbox::save_settings(settings) {
+                            Ok(path) => format!(
+                                "{} -> {} (saved {}).",
+                                gear_binding_label(binding),
+                                gear_input_label(input),
+                                file_label(&path)
+                            ),
+                            Err(e) => format!("Could not save manual gearbox binding ({e})."),
+                        });
+                    }
+                }
             }
             show(s);
         }
@@ -348,7 +549,10 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     }
 
     if pressed & FIRST_PERSON != 0
-        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
+        && let Some(o) = s
+            .opts
+            .iter()
+            .position(|o| o.def.target == Target::FirstPerson)
     {
         change(s, o, Some(usize::from(!crate::firstperson::on())));
         if s.menu.open {
@@ -416,6 +620,49 @@ fn close_with(s: &mut State, sources: u32) {
     overlay::hide();
 }
 
+fn file_label(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("settings.ini")
+        .to_owned()
+}
+
+#[cfg(windows)]
+fn gear_binding_label(binding: GearBinding) -> String {
+    match binding {
+        GearBinding::ShiftUp => "Shift up".to_owned(),
+        GearBinding::ShiftDown => "Shift down".to_owned(),
+        GearBinding::Clutch => "Clutch".to_owned(),
+        GearBinding::Gear(gear) => format!("H-pattern gear {gear}"),
+        GearBinding::Reverse => "H-pattern reverse".to_owned(),
+    }
+}
+
+#[cfg(windows)]
+fn gear_input_label(input: GearInput) -> String {
+    match input {
+        GearInput::Unbound => "unbound".to_owned(),
+        GearInput::Key(vk) => mnk::vk_name(vk),
+        GearInput::Pad(bit) => match bit {
+            0x4 => "A",
+            0x8 => "B",
+            0x10 => "X",
+            0x20 => "Y",
+            0x2 => "View",
+            0x40 => "D-pad Up",
+            0x80 => "D-pad Down",
+            0x100 => "D-pad Left",
+            0x200 => "D-pad Right",
+            0x400 => "LB",
+            0x800 => "RB",
+            0x1000 => "L3",
+            0x2000 => "R3",
+            _ => "invalid",
+        }
+        .to_owned(),
+    }
+}
+
 fn control_choice_count(row: ControlRow) -> usize {
     match row {
         ControlRow::AimSensitivity => AIM_SENS_STEPS.len(),
@@ -428,6 +675,22 @@ fn control_choice_count(row: ControlRow) -> usize {
         ControlRow::SprintMode => mnk::SprintMode::ALL.len(),
         ControlRow::VehicleAutoCenter => 3,
         ControlRow::PromptStyle => mnk::PromptMode::ALL.len(),
+        #[cfg(windows)]
+        ControlRow::ManualEnabled
+        | ControlRow::ManualMode
+        | ControlRow::ManualStart
+        | ControlRow::ManualStopAndGo
+        | ControlRow::ManualNeutralBehavior
+        | ControlRow::ManualGauge
+        | ControlRow::ManualSpeedUnit => 2,
+        #[cfg(windows)]
+        ControlRow::ManualPsDeadzone => PS_DEADZONE_STEPS.len(),
+        #[cfg(windows)]
+        ControlRow::ManualWheelAntiDeadzone => WHEEL_ANTI_DZ_STEPS.len(),
+        #[cfg(windows)]
+        ControlRow::ManualWheelCurve => WHEEL_CURVE_STEPS.len(),
+        #[cfg(windows)]
+        ControlRow::ManualBind(_) => 0,
         ControlRow::PadSetting(_) | ControlRow::Bind(_) | ControlRow::ResetDefaults => 0,
     }
 }
@@ -454,6 +717,26 @@ fn control_current_idx(row: ControlRow) -> usize {
             .iter()
             .position(|&m| m == mnk::prompt_mode())
             .unwrap_or(0),
+        #[cfg(windows)]
+        ControlRow::ManualEnabled => usize::from(gearbox::settings().enabled),
+        #[cfg(windows)]
+        ControlRow::ManualMode => usize::from(gearbox::settings().mode == GearMode::HPattern),
+        #[cfg(windows)]
+        ControlRow::ManualStart => usize::from(gearbox::settings().start_manual),
+        #[cfg(windows)]
+        ControlRow::ManualStopAndGo => usize::from(gearbox::settings().stop_and_go),
+        ControlRow::ManualNeutralBehavior => usize::from(gearbox::settings().neutral_behavior),
+        ControlRow::ManualGauge => usize::from(gearbox::settings().gauge_enabled),
+        #[cfg(windows)]
+        ControlRow::ManualSpeedUnit => usize::from(gearbox::settings().gauge_mph),
+        #[cfg(windows)]
+        ControlRow::ManualPsDeadzone => nearest_f32_idx(PS_DEADZONE_STEPS, gearbox::settings().ps_deadzone),
+        #[cfg(windows)]
+        ControlRow::ManualWheelAntiDeadzone => nearest_f32_idx(WHEEL_ANTI_DZ_STEPS, gearbox::settings().wheel_anti_deadzone),
+        #[cfg(windows)]
+        ControlRow::ManualWheelCurve => nearest_f32_idx(WHEEL_CURVE_STEPS, gearbox::settings().wheel_curve),
+        #[cfg(windows)]
+        ControlRow::ManualBind(_) => 0,
         ControlRow::PadSetting(_) | ControlRow::Bind(_) | ControlRow::ResetDefaults => 0,
     }
 }
@@ -464,15 +747,16 @@ fn control_choice_text(row: ControlRow, idx: usize) -> String {
             format!("{:.4}", AIM_SENS_STEPS[idx.min(AIM_SENS_STEPS.len() - 1)])
         }
         ControlRow::StickSensitivity => {
-            format!("{:.3}", STICK_SENS_STEPS[idx.min(STICK_SENS_STEPS.len() - 1)])
+            format!(
+                "{:.3}",
+                STICK_SENS_STEPS[idx.min(STICK_SENS_STEPS.len() - 1)]
+            )
         }
         ControlRow::InvertY
         | ControlRow::KeyboardDriving
         | ControlRow::NativeActions
         | ControlRow::AutoPadLayout
-        | ControlRow::WheelWeaponSwitch => {
-            if idx != 0 { "on" } else { "off" }.to_owned()
-        }
+        | ControlRow::WheelWeaponSwitch => if idx != 0 { "on" } else { "off" }.to_owned(),
         ControlRow::SprintMode => mnk::SprintMode::ALL
             .get(idx)
             .copied()
@@ -491,11 +775,126 @@ fn control_choice_text(row: ControlRow, idx: usize) -> String {
             .unwrap_or_default()
             .as_str()
             .to_owned(),
-        ControlRow::PadSetting(_) | ControlRow::Bind(_) | ControlRow::ResetDefaults => String::new(),
+        #[cfg(windows)]
+        ControlRow::ManualEnabled => {
+            if idx == 0 { "off" } else { "on" }.to_owned()
+        }
+        #[cfg(windows)]
+        ControlRow::ManualStart => if idx == 0 { "automatic" } else { "manual" }.to_owned(),
+        #[cfg(windows)]
+        ControlRow::ManualStopAndGo => if idx == 0 { "off" } else { "on" }.to_owned(),
+        ControlRow::ManualNeutralBehavior => if idx == 0 { "off" } else { "on" }.to_owned(),
+        ControlRow::ManualGauge => if idx == 0 { "off" } else { "on" }.to_owned(),
+        #[cfg(windows)]
+        ControlRow::ManualSpeedUnit => if idx == 0 { "km/h" } else { "mph" }.to_owned(),
+        #[cfg(windows)]
+        ControlRow::ManualPsDeadzone => {
+            format!("{:.0}%", PS_DEADZONE_STEPS[idx.min(PS_DEADZONE_STEPS.len() - 1)] * 100.0)
+        }
+        #[cfg(windows)]
+        ControlRow::ManualWheelAntiDeadzone => {
+            format!("{:.0}%", WHEEL_ANTI_DZ_STEPS[idx.min(WHEEL_ANTI_DZ_STEPS.len() - 1)] * 100.0)
+        }
+        #[cfg(windows)]
+        ControlRow::ManualWheelCurve => {
+            format!("{:.2}", WHEEL_CURVE_STEPS[idx.min(WHEEL_CURVE_STEPS.len() - 1)])
+        }
+        #[cfg(windows)]
+        ControlRow::ManualMode => if idx == 0 { "sequential" } else { "H-pattern" }.to_owned(),
+        #[cfg(windows)]
+        ControlRow::ManualBind(_) => String::new(),
+        ControlRow::PadSetting(_) | ControlRow::Bind(_) | ControlRow::ResetDefaults => {
+            String::new()
+        }
     }
 }
 
 fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
+    #[cfg(windows)]
+    if matches!(
+        row,
+        ControlRow::ManualEnabled
+            | ControlRow::ManualMode
+            | ControlRow::ManualStart
+            | ControlRow::ManualStopAndGo
+            | ControlRow::ManualNeutralBehavior
+            | ControlRow::ManualGauge
+            | ControlRow::ManualSpeedUnit
+            | ControlRow::ManualPsDeadzone
+            | ControlRow::ManualWheelAntiDeadzone
+            | ControlRow::ManualWheelCurve
+    ) {
+        let mut settings = gearbox::settings();
+        let message = match row {
+            ControlRow::ManualEnabled => {
+                settings.enabled = idx != 0;
+                "Manual gearbox"
+            }
+            ControlRow::ManualMode => {
+                settings.mode = if idx == 0 {
+                    GearMode::Sequential
+                } else {
+                    GearMode::HPattern
+                };
+                "Shift pattern"
+            }
+            ControlRow::ManualStart => {
+                settings.start_manual = idx != 0;
+                "Start in manual"
+            }
+            ControlRow::ManualStopAndGo => {
+                settings.stop_and_go = idx != 0;
+                "Stop & go brakes"
+            }
+            ControlRow::ManualNeutralBehavior => {
+                settings.neutral_behavior = idx != 0;
+                "Neutral behavior"
+            }
+            ControlRow::ManualGauge => {
+                settings.gauge_enabled = idx != 0;
+                "Speedometer gauge"
+            }
+            ControlRow::ManualSpeedUnit => {
+                settings.gauge_mph = idx != 0;
+                "Speed unit"
+            }
+            ControlRow::ManualPsDeadzone => {
+                settings.ps_deadzone = PS_DEADZONE_STEPS[idx.min(PS_DEADZONE_STEPS.len() - 1)];
+                "PS5 stick dead zone"
+            }
+            ControlRow::ManualWheelAntiDeadzone => {
+                settings.wheel_anti_deadzone =
+                    WHEEL_ANTI_DZ_STEPS[idx.min(WHEEL_ANTI_DZ_STEPS.len() - 1)];
+                "Wheel anti-deadzone"
+            }
+            ControlRow::ManualWheelCurve => {
+                settings.wheel_curve = WHEEL_CURVE_STEPS[idx.min(WHEEL_CURVE_STEPS.len() - 1)];
+                "Wheel steering curve"
+            }
+            _ => unreachable!(),
+        };
+        s.menu.note = Some(match gearbox::save_settings(settings) {
+            Ok(path) => {
+                let effect = if matches!(row, ControlRow::ManualEnabled)
+                    && settings.enabled
+                    && !gearbox::installed()
+                {
+                    " (restart required to install)"
+                } else if matches!(row, ControlRow::ManualStart) {
+                    " (next start)"
+                } else {
+                    ""
+                };
+                format!(
+                    "{message} -> {}{effect} (saved {}).",
+                    control_choice_text(row, idx),
+                    file_label(&path)
+                )
+            }
+            Err(error) => format!("Could not save manual-gearbox.ini ({error})."),
+        });
+        return;
+    }
     let file_label = |p: &std::path::Path| {
         p.file_name()
             .and_then(|n| n.to_str())
@@ -505,16 +904,22 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
     let res = match row {
         ControlRow::AimSensitivity => {
             let v = AIM_SENS_STEPS[idx.min(AIM_SENS_STEPS.len() - 1)];
-            mnk::set_aim_sensitivity(v).map(|p| format!("AimSensitivity -> {v:.4} ({})", file_label(&p)))
+            mnk::set_aim_sensitivity(v)
+                .map(|p| format!("AimSensitivity -> {v:.4} ({})", file_label(&p)))
         }
         ControlRow::StickSensitivity => {
             let v = STICK_SENS_STEPS[idx.min(STICK_SENS_STEPS.len() - 1)];
-            mnk::set_stick_sensitivity(v).map(|p| format!("Sensitivity -> {v:.3} ({})", file_label(&p)))
+            mnk::set_stick_sensitivity(v)
+                .map(|p| format!("Sensitivity -> {v:.3} ({})", file_label(&p)))
         }
         ControlRow::InvertY => {
             let on = idx != 0;
             mnk::set_invert_y(on).map(|p| {
-                format!("InvertY -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
+                format!(
+                    "InvertY -> {} ({})",
+                    if on { "on" } else { "off" },
+                    file_label(&p)
+                )
             })
         }
         ControlRow::SprintMode => {
@@ -525,7 +930,11 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
         ControlRow::KeyboardDriving => {
             let on = idx != 0;
             mnk::set_keyboard_driving(on).map(|p| {
-                format!("KeyboardDriving -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
+                format!(
+                    "KeyboardDriving -> {} ({})",
+                    if on { "on" } else { "off" },
+                    file_label(&p)
+                )
             })
         }
         ControlRow::VehicleAutoCenter => {
@@ -534,13 +943,22 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
                 1 => AutoCenterMode::Auto,
                 _ => AutoCenterMode::On,
             };
-            mnk::set_vehicle_auto_center_mode(mode)
-                .map(|p| format!("VehicleAutoCenter -> {} ({})", mode.as_str(), file_label(&p)))
+            mnk::set_vehicle_auto_center_mode(mode).map(|p| {
+                format!(
+                    "VehicleAutoCenter -> {} ({})",
+                    mode.as_str(),
+                    file_label(&p)
+                )
+            })
         }
         ControlRow::NativeActions => {
             let on = idx != 0;
             mnk::set_native_actions_enabled(on).map(|p| {
-                format!("NativeActions -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
+                format!(
+                    "NativeActions -> {} ({})",
+                    if on { "on" } else { "off" },
+                    file_label(&p)
+                )
             })
         }
         ControlRow::WheelWeaponSwitch => {
@@ -556,15 +974,35 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
         ControlRow::AutoPadLayout => {
             let on = idx != 0;
             mnk::set_auto_pad_layout(on).map(|p| {
-                format!("AutoPadLayout -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
+                format!(
+                    "AutoPadLayout -> {} ({})",
+                    if on { "on" } else { "off" },
+                    file_label(&p)
+                )
             })
         }
         ControlRow::PromptStyle => {
             let mode = mnk::PromptMode::ALL.get(idx).copied().unwrap_or_default();
             mnk::set_prompt_mode(mode).map(|p| {
-                format!("Prompts -> {} (next start, {})", mode.as_str(), file_label(&p))
+                format!(
+                    "Prompts -> {} (next start, {})",
+                    mode.as_str(),
+                    file_label(&p)
+                )
             })
         }
+        #[cfg(windows)]
+        ControlRow::ManualEnabled
+        | ControlRow::ManualMode
+        | ControlRow::ManualStart
+        | ControlRow::ManualStopAndGo
+        | ControlRow::ManualNeutralBehavior
+        | ControlRow::ManualGauge
+        | ControlRow::ManualSpeedUnit
+        | ControlRow::ManualPsDeadzone
+        | ControlRow::ManualWheelAntiDeadzone
+        | ControlRow::ManualWheelCurve
+        | ControlRow::ManualBind(_) => return,
         ControlRow::PadSetting(_) | ControlRow::Bind(_) | ControlRow::ResetDefaults => return,
     };
     s.menu.note = Some(match res {
@@ -632,20 +1070,39 @@ fn act_on_controls(s: &mut State, act: u32) {
             s.menu.edit = Some(index(s.opts[o].wanted));
             return;
         }
-        if !mnk::enabled() {
-            s.menu.note = Some("Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).".to_owned());
+        if matches!(row, ControlRow::Bind(_)) && !mnk::enabled() {
+            s.menu.note = Some(
+                "Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).".to_owned(),
+            );
             return;
         }
         match row {
             ControlRow::Bind(i) => {
-                s.menu.rebind = Some(Rebind { control_idx: i, wait_release: true, ignored: Vec::new() });
+                s.menu.rebind = Some(Rebind {
+                    target: RebindTarget::Mnk(i),
+                    wait_release: true,
+                    ignored: Vec::new(),
+                    ignored_pad: 0,
+                });
+                return;
+            }
+            #[cfg(windows)]
+            ControlRow::ManualBind(binding) => {
+                s.menu.rebind = Some(Rebind {
+                    target: RebindTarget::Manual(binding),
+                    wait_release: true,
+                    ignored: Vec::new(),
+                    ignored_pad: 0,
+                });
                 return;
             }
             ControlRow::ResetDefaults => {
                 s.menu.note = Some(match mnk::reset_defaults() {
                     Ok(p) => format!(
                         "Reset controls to defaults ({}).",
-                        p.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("bindings.ini")
                     ),
                     Err(e) => format!("Could not reset bindings.ini ({e})."),
                 });
@@ -747,13 +1204,22 @@ fn change(s: &mut State, o: usize, to: Pick) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
-            if w == When::Now { "at once, by the layer" } else { "at the title's frame reset, which the layer asks for" }
-                .to_owned()
+            if w == When::Now {
+                "at once, by the layer"
+            } else {
+                "at the title's frame reset, which the layer asks for"
+            }
+            .to_owned()
         }
         w @ (When::Now | When::Reset) => {
             opt.queued = Some(to);
             QUEUED.store(true, std::sync::atomic::Ordering::Release);
-            if w == When::Now { "at once" } else { "at once, by the title's frame reset" }.to_owned()
+            if w == When::Now {
+                "at once"
+            } else {
+                "at once, by the title's frame reset"
+            }
+            .to_owned()
         }
         When::Start(why) => format!("at the next start ({why})"),
     };
@@ -782,7 +1248,11 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
-    Span { column, text: text.into(), tone }
+    Span {
+        column,
+        text: text.into(),
+        tone,
+    }
 }
 
 fn row(band: Band, spans: Vec<Span>) -> Row {
@@ -804,7 +1274,11 @@ fn when_text(when: When) -> (&'static str, Tone) {
 fn title_bar(page: usize) -> Row {
     let mut title = vec![span(1, "Settings", Tone::Heading)];
     // Reserve two bracket columns per tab and one space after each.
-    let mut column = COLUMNS - PAGE_NAMES.iter().map(|name| name.len() as u16 + 3).sum::<u16>();
+    let mut column = COLUMNS
+        - PAGE_NAMES
+            .iter()
+            .map(|name| name.len() as u16 + 3)
+            .sum::<u16>();
     for (i, name) in PAGE_NAMES.iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
@@ -827,14 +1301,25 @@ const LIMITER_AT: u16 = 10;
 /// the title on every page, so opening F10 says what to change.
 fn limiter_row() -> Row {
     let (text, tone) = advisor::limiter();
-    row(Band::Plain, vec![span(1, "Limiter:", Tone::Dim), span(LIMITER_AT, text, tone)])
+    row(
+        Band::Plain,
+        vec![span(1, "Limiter:", Tone::Dim), span(LIMITER_AT, text, tone)],
+    )
 }
 
-fn control_row_view(s: &State, r: ControlRow) -> (&'static str, String, &'static str, &'static str) {
+fn control_row_view(
+    s: &State,
+    r: ControlRow,
+) -> (&'static str, String, &'static str, &'static str) {
     match r {
         ControlRow::PadSetting(o) => {
             let opt = &s.opts[o];
-            (opt.def.label, opt.text(opt.wanted), when_text(opt.when(s.live)).0, opt.def.about)
+            (
+                opt.def.label,
+                opt.text(opt.wanted),
+                when_text(opt.when(s.live)).0,
+                opt.def.about,
+            )
         }
         ControlRow::AimSensitivity => (
             "Aim sensitivity",
@@ -862,7 +1347,12 @@ fn control_row_view(s: &State, r: ControlRow) -> (&'static str, String, &'static
         ),
         ControlRow::KeyboardDriving => (
             "Keyboard driving",
-            if mnk::keyboard_driving_setting() { "on" } else { "off" }.to_owned(),
+            if mnk::keyboard_driving_setting() {
+                "on"
+            } else {
+                "off"
+            }
+            .to_owned(),
             "now",
             "W/S gas/brake or throttle, Shift/Ctrl lean or pitch, Space handbrake/boat jump, Q/E yaw, G gear. F5 toggles.",
         ),
@@ -874,24 +1364,43 @@ fn control_row_view(s: &State, r: ControlRow) -> (&'static str, String, &'static
                 AutoCenterMode::On => "on",
             }
             .to_owned(),
-            if crate::vehicle::auto_center_hook_active() { "now" } else { "next start" },
+            if crate::vehicle::auto_center_hook_active() {
+                "now"
+            } else {
+                "next start"
+            },
             "Vehicle follow camera: auto (1.5s mouse hold), off (never), or on (stock). F8 cycles live.",
         ),
         ControlRow::NativeActions => (
             "Native PC actions",
-            if mnk::native_actions_enabled() { "on" } else { "off" }.to_owned(),
+            if mnk::native_actions_enabled() {
+                "on"
+            } else {
+                "off"
+            }
+            .to_owned(),
             "now",
             "Direct PC native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim.",
         ),
         ControlRow::WheelWeaponSwitch => (
             "Wheel weapon switch",
-            if mnk::wheel_weapon_switch_enabled() { "on" } else { "off" }.to_owned(),
+            if mnk::wheel_weapon_switch_enabled() {
+                "on"
+            } else {
+                "off"
+            }
+            .to_owned(),
             "now",
             "Scroll wheel cycles weapons on foot and items inside Weapon Wheel (Map zoom and Menus unaffected).",
         ),
         ControlRow::AutoPadLayout => (
             "Automatic controller layout",
-            if mnk::auto_pad_layout_enabled() { "on" } else { "off" }.to_owned(),
+            if mnk::auto_pad_layout_enabled() {
+                "on"
+            } else {
+                "off"
+            }
+            .to_owned(),
             "now",
             "Adapt on-foot keys to the controller layout. Turn off to send the buttons you mapped.",
         ),
@@ -905,6 +1414,156 @@ fn control_row_view(s: &State, r: ControlRow) -> (&'static str, String, &'static
             let m = mnk::CONTROLS[i];
             (m.label, mnk::format_binding(m.key), "rebind", m.about)
         }
+        #[cfg(windows)]
+        ControlRow::ManualEnabled => {
+            let settings = gearbox::settings();
+            let value = if settings.enabled && !gearbox::installed() {
+                "on (restart)".to_owned()
+            } else if settings.enabled {
+                "on".to_owned()
+            } else {
+                "off".to_owned()
+            };
+            (
+                "Manual gearbox",
+                value,
+                if settings.enabled && !gearbox::installed() {
+                    "next start"
+                } else {
+                    "now"
+                },
+                "Installs a guarded in-memory hook for the supported game build. Off by default; enabling requires a restart.",
+            )
+        }
+        #[cfg(windows)]
+        ControlRow::ManualMode => (
+            "Shift pattern",
+            match gearbox::settings().mode {
+                GearMode::Sequential => "sequential",
+                GearMode::HPattern => "H-pattern",
+            }
+            .to_owned(),
+            if gearbox::installed() { "now" } else { "next start" },
+            "Sequential uses Shift up/down; H-pattern selects gear 1-6 and Reverse from assigned inputs.",
+        ),
+        #[cfg(windows)]
+        ControlRow::ManualStart => (
+            "Start in manual",
+            if gearbox::settings().start_manual {
+                "manual"
+            } else {
+                "automatic"
+            }
+            .to_owned(),
+            "next start",
+            "Initial transmission mode. Press both shift inputs together to switch while driving.",
+        ),
+        #[cfg(windows)]
+        ControlRow::ManualGauge => (
+            "Speedometer gauge",
+            if gearbox::settings().gauge_enabled {
+                "on"
+            } else {
+                "off"
+            }
+            .to_owned(),
+            if gearbox::installed() { "now" } else { "next start" },
+            "Minimal transparent bottom-right gear, speed and RPM gauge while driving.",
+        ),
+        #[cfg(windows)]
+        ControlRow::ManualSpeedUnit => (
+            "Speed unit",
+            if gearbox::settings().gauge_mph {
+                "mph"
+            } else {
+                "km/h"
+            }
+            .to_owned(),
+            if gearbox::installed() { "now" } else { "next start" },
+            "Speedometer unit displayed on the bottom-right gauge (km/h or mph).",
+        ),
+        #[cfg(windows)]
+        ControlRow::ManualNeutralBehavior => (
+            "Neutral behavior",
+            if gearbox::settings().neutral_behavior {
+                "on"
+            } else {
+                "off"
+            }
+            .to_owned(),
+            if gearbox::installed() { "now" } else { "next start" },
+            "On: true Neutral (H-pattern out of gate, R-N-1 sequential, R-N-D auto). Off: skips Neutral.",
+        ),
+        #[cfg(windows)]
+        ControlRow::ManualStopAndGo => (
+            "Stop & go brakes",
+            if gearbox::settings().stop_and_go {
+                "on"
+            } else {
+                "off"
+            }
+            .to_owned(),
+            if gearbox::installed() { "now" } else { "next start" },
+            "Off: brake only stops and never reverses; shift to R to drive backward. On: stock GTA brake-to-reverse.",
+        ),
+        #[cfg(windows)]
+        ControlRow::ManualPsDeadzone => (
+            "PS5 stick dead zone",
+            format!("{:.0}%", gearbox::settings().ps_deadzone * 100.0),
+            "now",
+            "Radial dead zone on DualSense sticks only. Does not affect the emulated Logitech G29 wheel.",
+        ),
+        #[cfg(windows)]
+        ControlRow::ManualWheelAntiDeadzone => (
+            "Wheel anti-deadzone",
+            format!("{:.0}%", gearbox::settings().wheel_anti_deadzone * 100.0),
+            "now",
+            "Inner steering kick on emulated G29 left_x only to clear GTA's built-in steering dead zone.",
+        ),
+        #[cfg(windows)]
+        ControlRow::ManualWheelCurve => (
+            "Wheel steering curve",
+            format!("{:.2}", gearbox::settings().wheel_curve),
+            "now",
+            "Inverse steering exponent on emulated G29 left_x (lower = faster center, 1.00 = linear). 0.58 suits 540 deg.",
+        ),
+        #[cfg(windows)]
+        ControlRow::ManualBind(binding) => (
+            match binding {
+                GearBinding::ShiftUp => "Shift up",
+                GearBinding::ShiftDown => "Shift down",
+                GearBinding::Clutch => "Clutch",
+                GearBinding::Gear(gear) => match gear {
+                    1 => "H-pattern gear 1",
+                    2 => "H-pattern gear 2",
+                    3 => "H-pattern gear 3",
+                    4 => "H-pattern gear 4",
+                    5 => "H-pattern gear 5",
+                    6 => "H-pattern gear 6",
+                    _ => "H-pattern gear",
+                },
+                GearBinding::Reverse => "H-pattern reverse",
+            },
+            gear_input_label(gearbox::settings().binding(binding)),
+            "rebind",
+            match binding {
+                GearBinding::ShiftUp => {
+                    "Sequential upshift (also shifts R to D in automatic). B is the default."
+                }
+                GearBinding::ShiftDown => {
+                    "Sequential downshift into R (also shifts D to R in automatic). X is the default."
+                }
+                GearBinding::Clutch => {
+                    "Optional clutch input (unbound by default so it does not conflict with LB)."
+                }
+                GearBinding::Gear(_) => {
+                    "Bind each H-pattern position to a distinct x360ce pad button or keyboard key."
+                }
+                GearBinding::Reverse => {
+                    "Dedicated H-pattern Reverse gate (R). Braking in 1st or D will not reverse."
+                }
+            },
+        ),
         ControlRow::ResetDefaults => (
             "Reset Mouse & Keyboard",
             "press Enter".to_owned(),
@@ -924,7 +1583,11 @@ fn show_controls(s: &State) {
     rows.push(row(
         Band::Plain,
         vec![
-            span(1, "Controller and Mouse & Keyboard (use Classic for mouse input).", Tone::Dim),
+            span(
+                1,
+                "Controller and Mouse & Keyboard (use Classic for mouse input).",
+                Tone::Dim,
+            ),
             span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
         ],
     ));
@@ -958,7 +1621,14 @@ fn show_controls(s: &State) {
             spans.push(span(VALUE_AT, value, Tone::Value));
             spans.push(span(WHEN_AT, when, when_tone));
         }
-        rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
+        rows.push(row(
+            if selected {
+                Band::Selected
+            } else {
+                Band::Plain
+            },
+            spans,
+        ));
     }
 
     rows.push(rule());
@@ -973,27 +1643,49 @@ fn show_controls(s: &State) {
         Some(&ControlRow::PadSetting(o)) => Some(&s.opts[o]),
         _ => None,
     };
-    let effect_text = if pad.is_some() {
+    let mut effect_text = if pad.is_some() {
         "Saved to settings.ini. Applies during gameplay. Menus always use the original stick response.".to_owned()
     } else if s.menu.rebind.is_some() {
-        "Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears.".to_owned()
+        "Press a keyboard key or virtual-pad button. Esc cancels; Delete clears.".to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
-        format!("Default: {}. Applies immediately and saves to bindings.ini.", mnk::CONTROLS[i].default_text)
+        format!(
+            "Default: {}. Applies immediately and saves to bindings.ini.",
+            mnk::CONTROLS[i].default_text
+        )
     } else {
         "Applies immediately and saves to bindings.ini. Hotkeys: F5 on-foot, F6 cursor, F8 auto-center, [/] sens.".to_owned()
     };
+    #[cfg(windows)]
+    if matches!(list.get(at), Some(ControlRow::ManualBind(_))) && s.menu.rebind.is_none() {
+        effect_text = "Keyboard keys can come from Logitech G HUB or another key mapper; pad bindings can come through x360ce.".to_owned();
+    }
     let mut effect = wrap(&effect_text, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
     for line in effect.into_iter().take(EFFECT_ROWS) {
         rows.push(row(
             Band::Plain,
-            vec![span(1, line, if s.menu.rebind.is_some() { Tone::Later } else { Tone::Now })],
+            vec![span(
+                1,
+                line,
+                if s.menu.rebind.is_some() {
+                    Tone::Later
+                } else {
+                    Tone::Now
+                },
+            )],
         ));
     }
 
     let status = s.menu.note.clone().unwrap_or_else(|| {
         if let Some(o) = pad {
             return super::ours_status(o.def);
+        }
+        #[cfg(windows)]
+        if matches!(list.get(at), Some(ControlRow::ManualEnabled | ControlRow::ManualMode | ControlRow::ManualStart | ControlRow::ManualStopAndGo | ControlRow::ManualNeutralBehavior | ControlRow::ManualGauge | ControlRow::ManualSpeedUnit | ControlRow::ManualPsDeadzone | ControlRow::ManualWheelAntiDeadzone | ControlRow::ManualWheelCurve | ControlRow::ManualBind(_))) {
+            return format!(
+                "File: manual-gearbox.ini{}",
+                if gearbox::installed() { " | hook installed for this run" } else { " | hook not installed" }
+            );
         }
         match mnk::bindings_path() {
             Some(p) => format!("File: {}", p.display()),
@@ -1017,14 +1709,17 @@ fn show_controls(s: &State) {
     rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
     rows.push(rule());
     let hints = if s.menu.rebind.is_some() {
-        "Press key or Mouse1-5   Esc cancel   Delete clear"
+        "Press key or virtual-pad button   Esc cancel   Delete clear"
     } else if s.menu.edit.is_some() {
         "Left/Right choose   A/Enter set   B/Esc cancel"
     } else {
         "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel { columns: COLUMNS, rows });
+    overlay::show(Panel {
+        columns: COLUMNS,
+        rows,
+    });
 }
 
 /// The panel for the menu as it stands, shown from the next present.
@@ -1067,7 +1762,11 @@ fn show(s: &mut State) {
             let edit = s.menu.edit.filter(|_| selected);
             rows.push(fov::row(opt, selected, edit));
             if selected || s.menu.edit.is_none() {
-                s.menu.slider = Some(previous.take().unwrap_or_else(|| fov::Slider::new(top + slot, o)));
+                s.menu.slider = Some(
+                    previous
+                        .take()
+                        .unwrap_or_else(|| fov::Slider::new(top + slot, o)),
+                );
             }
             continue;
         }
@@ -1144,7 +1843,10 @@ fn show(s: &mut State) {
     }
     let line = s.menu.note.clone().unwrap_or(state_line);
     rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
-    if s.menu.note.is_none() && s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
+    if s.menu.note.is_none()
+        && s.manager.is_none()
+        && selected.is_some_and(|o| o.def.target.in_block())
+    {
         let last = rows.len() - 1;
         rows[last] = row(
             Band::Plain,
@@ -1156,7 +1858,9 @@ fn show(s: &mut State) {
         );
     }
     rows.push(rule());
-    let hints = if s.menu.edit.is_some() && selected.is_some_and(|o| o.def.target == Target::FirstPersonFov) {
+    let hints = if s.menu.edit.is_some()
+        && selected.is_some_and(|o| o.def.target == Target::FirstPersonFov)
+    {
         "Left/Right adjust   Down reset   A/Enter save   B/Esc cancel"
     } else if s.menu.edit.is_some() {
         "Left/Right choose   A/Enter set   B/Esc cancel"
@@ -1179,7 +1883,10 @@ mod tests {
             path: Default::default(),
             file: file::File::parse(""),
             opts: Vec::new(),
-            menu: Menu { open: true, ..Menu::default() },
+            menu: Menu {
+                open: true,
+                ..Menu::default()
+            },
             manager: None,
             live: false,
             applied: false,
@@ -1196,10 +1903,14 @@ mod tests {
     fn picture_hdr_fx_and_controls_partition_the_visible_picture_settings() {
         let s = menu_with_options();
         let keys = |page| {
-            on_page(&s, page).into_iter().map(|i| s.opts[i].def.key).collect::<Vec<_>>()
+            on_page(&s, page)
+                .into_iter()
+                .map(|i| s.opts[i].def.key)
+                .collect::<Vec<_>>()
         };
         let visible = |page| {
-            larp_game::settings::SETTINGS.iter()
+            larp_game::settings::SETTINGS
+                .iter()
                 .filter(|def| def.page == page && !def.at_launch() && !def.ini_only())
                 .map(|def| def.key)
                 .collect::<Vec<_>>()
@@ -1214,9 +1925,15 @@ mod tests {
         assert_eq!(actual, expected);
         assert!(actual.windows(2).all(|pair| pair[0] != pair[1]));
         assert_eq!(keys(UNTESTED_PAGE), visible(Page::Untested));
-        assert_eq!(controls, [
-            "left_stick_sensitivity", "left_stick_curve", "right_stick_sensitivity", "right_stick_curve",
-        ]);
+        assert_eq!(
+            controls,
+            [
+                "left_stick_sensitivity",
+                "left_stick_curve",
+                "right_stick_sensitivity",
+                "right_stick_curve",
+            ]
+        );
 
         assert!(picture.starts_with(&["display_mode", "frame_rate", "upscaler", "upscaler_mode"]));
         assert!(!picture.iter().any(|key| key.starts_with("hdr")));
@@ -1224,13 +1941,30 @@ mod tests {
             assert!(picture[..VISIBLE].contains(&key), "{key}");
         }
         assert!(fx.starts_with(&[
-            "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white",
+            "hdr",
+            "hdr_peak_brightness",
+            "hdr_black_level",
+            "hdr_brightness",
+            "hdr_paper_white",
         ]));
         for key in [
-            "gamma", "first_person", "first_person_fov", "depth_of_field", "vignette",
-            "aim_vignette", "dark_edges", "heat_haze", "motion_blur", "motion_blur_limit",
-            "motion_blur_scale", "scaling_mode", "taa", "sync_interval", "rain_fix",
-            "panel_scale", "perf_alerts",
+            "gamma",
+            "first_person",
+            "first_person_fov",
+            "depth_of_field",
+            "vignette",
+            "aim_vignette",
+            "dark_edges",
+            "heat_haze",
+            "motion_blur",
+            "motion_blur_limit",
+            "motion_blur_scale",
+            "scaling_mode",
+            "taa",
+            "sync_interval",
+            "rain_fix",
+            "panel_scale",
+            "perf_alerts",
         ] {
             assert!(fx.contains(&key), "{key}");
         }
@@ -1331,12 +2065,21 @@ mod tests {
         const CHILD: &str = "LARP_TEST_PAD_MENU";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
                 .env(CHILD, "1")
                 .env("LARP_MNK", "0")
-                .output().unwrap();
+                .output()
+                .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             return;
         }
         assert!(!mnk::enabled());
@@ -1382,16 +2125,28 @@ mod tests {
                 assert!(s.opts[o].queued.is_none());
                 let saved = std::fs::read_to_string(&path).unwrap();
                 assert!(saved.contains("; keep") && saved.contains("perf_alerts = auto"));
-                assert_eq!(crate::settings::options(&path, &file::File::parse(&saved))[o].wanted, expected);
+                assert_eq!(
+                    crate::settings::options(&path, &file::File::parse(&saved))[o].wanted,
+                    expected
+                );
             }
             act_on(&mut s, DOWN);
         }
-        act_on(&mut s, CONFIRM);
-        assert!(s.menu.note.as_deref().unwrap().contains("Mouse & Keyboard inactive"));
-        let first = rows.iter().position(|row| matches!(row, ControlRow::Bind(0))).unwrap();
+        let first = rows
+            .iter()
+            .position(|row| matches!(row, ControlRow::Bind(0)))
+            .unwrap();
         while s.menu.cursor[CONTROLS_PAGE] < first {
             act_on(&mut s, DOWN);
         }
+        act_on(&mut s, CONFIRM);
+        assert!(
+            s.menu
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("Mouse & Keyboard inactive")
+        );
         assert_eq!(s.menu.top[CONTROLS_PAGE] + VISIBLE, first + 1);
         show(&mut s);
         assert!(matches!(rows.last(), Some(ControlRow::ResetDefaults)));
@@ -1401,7 +2156,12 @@ mod tests {
     #[test]
     fn automatic_pad_layout_is_one_switch_outside_the_action_list() {
         let rows = control_rows(&menu_with_options());
-        assert_eq!(rows.iter().filter(|r| matches!(r, ControlRow::AutoPadLayout)).count(), 1);
+        assert_eq!(
+            rows.iter()
+                .filter(|r| matches!(r, ControlRow::AutoPadLayout))
+                .count(),
+            1
+        );
         assert_eq!(control_choice_count(ControlRow::AutoPadLayout), 2);
         assert_eq!(control_choice_text(ControlRow::AutoPadLayout, 0), "off");
         assert_eq!(control_choice_text(ControlRow::AutoPadLayout, 1), "on");
@@ -1410,7 +2170,11 @@ mod tests {
 
     #[test]
     fn close_returns_gameplay_at_the_deadline_and_tracks_only_the_original_press() {
-        for (action, keys) in [(TOGGLE, &[0x79][..]), (BACK, &[0x1b][..]), (PAD_BACK, &[][..])] {
+        for (action, keys) in [
+            (TOGGLE, &[0x79][..]),
+            (BACK, &[0x1b][..]),
+            (PAD_BACK, &[][..]),
+        ] {
             let mut s = open_menu();
             // Controls accepts Back without a settings file or picture rows.
             s.menu.page = CONTROLS_PAGE;
@@ -1446,7 +2210,8 @@ mod tests {
         assert_eq!(sample(&[(7, false), (8, true)]).held, 0);
         assert_eq!(both.held, PAD_BACK | SCRIPT_BACK);
         assert_eq!(overlap.held, PAD_BACK | (PAD_BACK << 4));
-        let read = |s: &mut State, b: BackPads| poll_with_pad_ids(s, b.held, b.held != 0, &[], b.ids);
+        let read =
+            |s: &mut State, b: BackPads| poll_with_pad_ids(s, b.held, b.held != 0, &[], b.ids);
         for (first, next, last, taken) in [
             (hid, hid, hid, true),
             (hid, replaced, replaced, false),
@@ -1458,7 +2223,12 @@ mod tests {
             (script, both, host, false),
             (script_on_idle_pad, both, host, false),
             (both, script, script, true),
-            (host, host, back_sample(false, Some((2, true)), false, &[]), false),
+            (
+                host,
+                host,
+                back_sample(false, Some((2, true)), false, &[]),
+                false,
+            ),
             (both, hid, hid, false),
         ] {
             let mut s = open_menu();
@@ -1469,7 +2239,11 @@ mod tests {
             assert!(read(&mut s, next));
             s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
             assert!(!read(&mut s, last));
-            assert_eq!(s.menu.swallow.is_some(), taken, "{first:?} -> {next:?} -> {last:?}");
+            assert_eq!(
+                s.menu.swallow.is_some(),
+                taken,
+                "{first:?} -> {next:?} -> {last:?}"
+            );
         }
     }
 
@@ -1480,7 +2254,11 @@ mod tests {
 
     #[test]
     fn back_handoff_without_a_neutral_poll_keeps_only_the_grace_period() {
-        for (first, second) in [(BACK, PAD_BACK), (PAD_BACK, BACK), (PAD_BACK, PAD_BACK << 1)] {
+        for (first, second) in [
+            (BACK, PAD_BACK),
+            (PAD_BACK, BACK),
+            (PAD_BACK, PAD_BACK << 1),
+        ] {
             let mut s = open_menu();
             s.menu.page = CONTROLS_PAGE;
             assert!(poll_back(&mut s, first));
@@ -1494,7 +2272,11 @@ mod tests {
 
     #[test]
     fn back_handoff_during_overlap_waits_only_for_continuous_closing_presses() {
-        for (first, second) in [(BACK, PAD_BACK), (PAD_BACK, BACK), (PAD_BACK << 4, PAD_BACK << 1)] {
+        for (first, second) in [
+            (BACK, PAD_BACK),
+            (PAD_BACK, BACK),
+            (PAD_BACK << 4, PAD_BACK << 1),
+        ] {
             let mut s = open_menu();
             s.menu.page = CONTROLS_PAGE;
             assert!(poll_back(&mut s, first));
@@ -1549,7 +2331,12 @@ mod tests {
 
         // A trigger or mild drift contributes only to "anything". Larger
         // left-stick drift also contributes a menu direction.
-        for (held, keys) in [(0, &[][..]), (UP, &[][..]), (0, &b"W"[..]), (BACK, &[0x1b][..])] {
+        for (held, keys) in [
+            (0, &[][..]),
+            (UP, &[][..]),
+            (0, &b"W"[..]),
+            (BACK, &[0x1b][..]),
+        ] {
             let mut s = open_menu();
             assert!(poll(&mut s, TOGGLE | held, true, &[0x79]));
             assert!(poll(&mut s, held, true, keys));
@@ -1579,7 +2366,12 @@ mod tests {
     fn escape_cancels_even_when_confirm_releases_in_the_same_poll() {
         for confirm in [0, CONFIRM] {
             let mut s = open_menu();
-            s.menu.rebind = Some(Rebind { control_idx: 0, wait_release: true, ignored: Vec::new() });
+            s.menu.rebind = Some(Rebind {
+                target: RebindTarget::Mnk(0),
+                wait_release: true,
+                ignored: Vec::new(),
+                ignored_pad: 0,
+            });
             assert!(poll(&mut s, CONFIRM, true, &[0x0d]));
             assert!(poll(&mut s, confirm | BACK, true, &[0x1b]));
             assert!(s.menu.open && s.menu.rebind.is_none());
@@ -1604,7 +2396,11 @@ mod tests {
             let blocker = path.with_extension("ini.new");
             std::fs::create_dir(&blocker).unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
                 .env(CHILD, &root)
                 .env("LARP_MNK", "1")
                 .env("LARP_MNK_BINDINGS", &path)
@@ -1625,7 +2421,10 @@ mod tests {
         let root = std::path::PathBuf::from(root);
         let path = root.join("bindings.ini");
         assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
-        assert_eq!(std::env::var_os("LARP_MNK_BINDINGS").as_deref(), Some(path.as_os_str()));
+        assert_eq!(
+            std::env::var_os("LARP_MNK_BINDINGS").as_deref(),
+            Some(path.as_os_str())
+        );
         assert!(path.is_file() && path.with_extension("ini.new").is_dir());
         assert_eq!(mnk::bindings_path(), Some(path));
 
@@ -1643,7 +2442,10 @@ mod tests {
                 assert!(!s.menu.rebind.as_ref().unwrap().wait_release);
             }
             if click {
-                assert_eq!(mnk::window_message(std::ptr::null_mut(), WM_LBUTTONDOWN, 0, 0), Some(0));
+                assert_eq!(
+                    mnk::window_message(std::ptr::null_mut(), WM_LBUTTONDOWN, 0, 0),
+                    Some(0)
+                );
             }
             // K precedes Escape so ordinary first-key selection would try to save.
             assert!(poll(&mut s, BACK, true, &[b'W', b'K', 0x1b]));
@@ -1671,7 +2473,12 @@ mod tests {
     #[test]
     fn rebind_ignores_preexisting_keys_and_f10_can_always_close() {
         let mut s = open_menu();
-        s.menu.rebind = Some(Rebind { control_idx: 0, wait_release: true, ignored: Vec::new() });
+        s.menu.rebind = Some(Rebind {
+            target: RebindTarget::Mnk(0),
+            wait_release: true,
+            ignored: Vec::new(),
+            ignored_pad: 0,
+        });
         assert!(poll(&mut s, CONFIRM, true, &[0x0d, b'W']));
         assert!(poll(&mut s, 0, true, b"W"));
         let rb = s.menu.rebind.as_mut().unwrap();
@@ -1689,7 +2496,12 @@ mod tests {
         assert!(!s.menu.open);
         for wait_release in [false, true] {
             let mut s = open_menu();
-            s.menu.rebind = Some(Rebind { control_idx: 0, wait_release, ignored: Vec::new() });
+            s.menu.rebind = Some(Rebind {
+                target: RebindTarget::Mnk(0),
+                wait_release,
+                ignored: Vec::new(),
+                ignored_pad: 0,
+            });
             assert!(poll(&mut s, CONFIRM | TOGGLE, true, &[0x0d, 0x79]));
             assert!(!s.menu.open && s.menu.rebind.is_none());
             s.menu.swallow.as_mut().unwrap().deadline = Instant::now();
@@ -1697,6 +2509,19 @@ mod tests {
             assert_eq!(s.menu.swallow.as_ref().unwrap().sources, TOGGLE);
             assert!(!poll(&mut s, CONFIRM, true, &[0x0d]));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn manual_rebind_ignores_buttons_held_before_capture() {
+        let mut rebind = Rebind {
+            target: RebindTarget::Manual(GearBinding::Gear(1)),
+            wait_release: false,
+            ignored: Vec::new(),
+            ignored_pad: 0x4,
+        };
+        assert_eq!(rebind.next_pad(0x4), None);
+        assert_eq!(rebind.next_pad(0x4 | 0x20), Some(0x20));
     }
 
     #[test]
@@ -1708,7 +2533,11 @@ mod tests {
         const CHILD: &str = "LARP_TEST_REFLECTION_RESTART";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
                 .env(CHILD, "1")
                 .output()
                 .unwrap();
@@ -1745,7 +2574,8 @@ mod tests {
                 s.live = true;
                 s.menu.page = UNTESTED_PAGE;
                 let rows = on_page(s, UNTESTED_PAGE);
-                let row = rows.iter()
+                let row = rows
+                    .iter()
                     .position(|&i| s.opts[i].def.key == "reflection_quality")
                     .unwrap();
                 s.menu.cursor[UNTESTED_PAGE] = row;
@@ -1772,7 +2602,10 @@ mod tests {
         let mut guard = state();
         let s = guard.as_mut().unwrap();
         s.live = true;
-        for (key, when) in [("mirror_quality", When::Reset), ("particle_quality", When::Now)] {
+        for (key, when) in [
+            ("mirror_quality", When::Reset),
+            ("particle_quality", When::Now),
+        ] {
             let i = s.opts.iter().position(|o| o.def.key == key).unwrap();
             assert_eq!(s.opts[i].when(s.live), when);
             change(s, i, Some(1));
@@ -1813,20 +2646,34 @@ mod tests {
         const CHILD: &str = "LARP_TEST_F10_UPSCALER";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
                 .env(CHILD, "1")
-                .output().unwrap();
+                .output()
+                .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             return;
         }
         let mut s = open_menu();
-        s.path = std::env::temp_dir().join(format!("larp-upscaler-menu-{}.ini", std::process::id()));
+        s.path =
+            std::env::temp_dir().join(format!("larp-upscaler-menu-{}.ini", std::process::id()));
         let contents = "[picture]\nupscaler = off\nupscaler_mode = performance\n";
         std::fs::write(&s.path, contents).unwrap();
         s.file = file::File::parse(contents);
         s.opts = crate::settings::options(&s.path, &s.file);
-        let i = s.opts.iter().position(|o| o.def.target == Target::UpscalerScale).unwrap();
+        let i = s
+            .opts
+            .iter()
+            .position(|o| o.def.target == Target::UpscalerScale)
+            .unwrap();
         s.opts[i].env = None;
         let def = s.opts[i].def;
         assert!(on_page(&s, PICTURE_PAGE).contains(&i));
@@ -1851,10 +2698,20 @@ mod tests {
         for choice in [None, performance, None] {
             change(&mut s, i, choice);
             assert_eq!(s.opts[i].running, choice);
-            assert_eq!(s.opts[i].text(choice), if choice.is_some() { "performance" } else { "default (quality)" });
+            assert_eq!(
+                s.opts[i].text(choice),
+                if choice.is_some() {
+                    "performance"
+                } else {
+                    "default (quality)"
+                }
+            );
             let saved = std::fs::read_to_string(&s.path).unwrap();
             assert!(saved.contains("upscaler = off"));
-            assert_eq!(crate::settings::options(&s.path, &file::File::parse(&saved))[i].running, choice);
+            assert_eq!(
+                crate::settings::options(&s.path, &file::File::parse(&saved))[i].running,
+                choice
+            );
         }
         std::fs::remove_file(s.path).unwrap();
     }
@@ -1867,7 +2724,11 @@ mod tests {
         std::fs::write(&s.path, contents).unwrap();
         s.file = file::File::parse(contents);
         s.opts = crate::settings::options(&s.path, &s.file);
-        let i = s.opts.iter().position(|o| o.def.target == Target::RainFix).unwrap();
+        let i = s
+            .opts
+            .iter()
+            .position(|o| o.def.target == Target::RainFix)
+            .unwrap();
         assert!(on_page(&s, HDR_FX_PAGE).contains(&i));
         assert_eq!(s.opts[i].when(false), When::Now);
         assert_eq!(s.opts[i].written(), None);
@@ -1927,12 +2788,24 @@ mod tests {
     /// panel's rows for it, and each label fits before the value's column.
     #[test]
     fn the_screen_effects_help_fits_the_panel() {
-        for key in ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze"] {
-            let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).expect(key);
+        for key in [
+            "depth_of_field",
+            "vignette",
+            "aim_vignette",
+            "dark_edges",
+            "heat_haze",
+        ] {
+            let def = larp_game::settings::SETTINGS
+                .iter()
+                .find(|s| s.key == key)
+                .expect(key);
             let about = wrap(def.about, (COLUMNS - 2) as usize);
             assert!(about.len() <= ABOUT_ROWS, "{key}: {about:?}");
             assert!(def.about.starts_with("Experimental"), "{key}");
-            assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
+            assert!(
+                def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT),
+                "{key}"
+            );
         }
     }
 }

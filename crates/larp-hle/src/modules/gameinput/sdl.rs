@@ -58,10 +58,10 @@ const TRIGGER_DOWN: i16 = 16384;
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
-/// our bit for it. Touchpad click (20) maps to `VIEW` alongside Back (4),
-/// matching native PlayStation HID (`super::playstation`). Not given to the
-/// title: guide, paddles, misc.
-const BUTTONS: [(c_int, u32); 15] = [
+/// our bit for it. PlayStation Guide (5) -> F10 menu toggle and Touchpad
+/// click (20) -> F7 First-Person toggle are routed via `menu_held` instead of
+/// `VIEW`/title bits. Not given to the title: guide, touchpad, paddles, misc.
+const BUTTONS: [(c_int, u32); 14] = [
     (0, A), // south
     (1, B), // east
     (2, X), // west
@@ -76,8 +76,21 @@ const BUTTONS: [(c_int, u32); 15] = [
     (12, DOWN),
     (13, LEFT),
     (14, RIGHT),
-    (20, VIEW), // touchpad click
 ];
+
+const SDL_GAMEPAD_BUTTON_GUIDE: c_int = 5;
+const SDL_GAMEPAD_BUTTON_TOUCHPAD: c_int = 20;
+
+static PS_GUIDE_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PS_TOUCHPAD_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn ps_guide_held() -> bool {
+    PS_GUIDE_HELD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn ps_touchpad_held() -> bool {
+    PS_TOUCHPAD_HELD.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
 
@@ -557,10 +570,24 @@ impl Thread<'_> {
     /// The open pads' states into the snapshot.
     fn read(&mut self) {
         let mut changed = [None; PADS];
+        let mut guide_held = false;
+        let mut touchpad_held = false;
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
             };
+            let is_ps = is_playstation_name(&pad.name);
+            if is_ps {
+                // SAFETY: an open SDL gamepad handle.
+                unsafe {
+                    if (self.api.get_gamepad_button)(pad.gamepad, SDL_GAMEPAD_BUTTON_GUIDE) {
+                        guide_held = true;
+                    }
+                    if (self.api.get_gamepad_button)(pad.gamepad, SDL_GAMEPAD_BUTTON_TOUCHPAD) {
+                        touchpad_held = true;
+                    }
+                }
+            }
             let raw = Raw::read(&self.api, pad.gamepad);
             if raw != pad.raw {
                 pad.raw = raw;
@@ -570,10 +597,12 @@ impl Thread<'_> {
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
-                    is_playstation: is_playstation_name(&pad.name),
+                    is_playstation: is_ps,
                 });
             }
         }
+        PS_GUIDE_HELD.store(guide_held, std::sync::atomic::Ordering::Relaxed);
+        PS_TOUCHPAD_HELD.store(touchpad_held, std::sync::atomic::Ordering::Relaxed);
         if changed.iter().any(Option::is_some) {
             let mut snapshot = lock(&self.shared.pads);
             for (slot, pad) in changed.into_iter().enumerate() {
@@ -626,6 +655,8 @@ impl Thread<'_> {
 
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
+        PS_GUIDE_HELD.store(false, std::sync::atomic::Ordering::Relaxed);
+        PS_TOUCHPAD_HELD.store(false, std::sync::atomic::Ordering::Relaxed);
         for pad in self.pads.iter_mut().filter_map(Option::take) {
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
@@ -664,30 +695,21 @@ mod tests {
     }
 
     #[test]
-    fn touchpad_click_and_back_both_map_to_view() {
+    fn touchpad_click_and_guide_do_not_emit_view_or_title_bits() {
         const SDL_GAMEPAD_BUTTON_BACK: c_int = 4;
-        const SDL_GAMEPAD_BUTTON_TOUCHPAD: c_int = 20;
-
-        assert_eq!(buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD), VIEW);
+        assert_eq!(buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD), 0);
+        assert_eq!(buttons_from(|b| b == SDL_GAMEPAD_BUTTON_GUIDE), 0);
         assert_eq!(buttons_from(|b| b == SDL_GAMEPAD_BUTTON_BACK), VIEW);
         assert_eq!(
             buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD || b == SDL_GAMEPAD_BUTTON_BACK),
             VIEW
         );
-
-        let raw = Raw {
-            buttons: buttons_from(|b| b == SDL_GAMEPAD_BUTTON_TOUCHPAD),
-            axes: [0; AXES],
-        };
-        assert_eq!(raw.state().buttons, VIEW);
-        // XINPUT_GAMEPAD_BACK (0x0020) is reflected in edge-line `down()`.
-        assert_eq!(raw.down(), 0x0020);
     }
 
     #[test]
     fn unmapped_sdl_buttons_do_not_leak_bits() {
-        // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
-        assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
-        assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+        // Guide (5), Misc1 (15), Paddles (16..=19), Touchpad (20), Misc2+ (21..=25).
+        assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=25)), 0);
+        assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 4), A | MENU | VIEW);
     }
 }

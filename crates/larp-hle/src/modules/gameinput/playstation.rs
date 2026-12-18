@@ -800,7 +800,7 @@ fn hat(value: u8) -> u32 {
 /// (the PS button and the mute button have no console pad button). Both pads
 /// lay the three bytes out alike; the DualShock 4's Share is the
 /// DualSense's Create.
-const BUTTONS: [(usize, u8, u32); 11] = [
+const BUTTONS: [(usize, u8, u32); 10] = [
     (0, 0x10, X), // square
     (0, 0x20, A), // cross
     (0, 0x40, B), // circle
@@ -811,7 +811,7 @@ const BUTTONS: [(usize, u8, u32); 11] = [
     (1, 0x20, MENU), // options
     (1, 0x40, LEFT_STICK),
     (1, 0x80, RIGHT_STICK),
-    (2, 0x02, VIEW), // touchpad click
+    // Touchpad click (2, 0x02) -> F10 First Person toggle; PS button (2, 0x01) -> F10 menu toggle.
 ];
 
 /// Offsets of `(sticks, triggers, buttons)` inside a Sony HID input report.
@@ -824,6 +824,33 @@ fn report_offsets(pad: Sony, report_id: u8, bluetooth: bool) -> Option<(usize, u
         (Sony::DualShock4, 0x11, _) => Some((3, 10, 7)),
         _ => None,
     }
+}
+
+static PS_BUTTON_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TOUCHPAD_CLICK_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn ps_button_held() -> bool {
+    PS_BUTTON_HELD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn touchpad_click_held() -> bool {
+    TOUCHPAD_CLICK_HELD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Raw `(ps_button_held, touchpad_click_held)` bits for a Sony HID report.
+#[cfg(any(windows, test))]
+fn raw_ps_and_touchpad(pad: Sony, report: &[u8], bluetooth: bool) -> (bool, bool) {
+    let Some(&report_id) = report.first() else {
+        return (false, false);
+    };
+    let Some((_, _, buttons)) = report_offsets(pad, report_id, bluetooth) else {
+        return (false, false);
+    };
+    if report.len() < buttons + 3 {
+        return (false, false);
+    }
+    let bytes = &report[buttons..buttons + 3];
+    (bytes[2] & 0x01 != 0, bytes[2] & 0x02 != 0)
 }
 
 /// Raw `(create_or_share_held, touchpad_click_held)` bits for a Sony HID report.
@@ -1216,7 +1243,8 @@ mod host {
 
     use super::super::Motors;
     use super::{
-        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
+        CONNECTED_NOW, DONGLE, PS_BUTTON_HELD, PadState, RELEASING, SONY, Sony,
+        TOUCHPAD_CLICK_HELD, Triggers, apply_split_click, raw_ps_and_touchpad,
         clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
         release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
         sync_active_hooks, triggers,
@@ -1858,14 +1886,19 @@ mod host {
             let mut pulse_update: Option<Option<(u32, Instant)>> = None;
             let state = if dongle && dongle_empty(report) {
                 touchpad.reset();
+                PS_BUTTON_HELD.store(false, Ordering::Relaxed);
+                TOUCHPAD_CLICK_HELD.store(false, Ordering::Relaxed);
                 pulse_update = Some(None);
                 Some(None)
             } else {
-                parse(kind, report, bluetooth).map(|mut state| {
+                parse(kind, report, bluetooth).map(|state| {
+                    let (ps_held, tp_click_held) = raw_ps_and_touchpad(kind, report, bluetooth);
+                    PS_BUTTON_HELD.store(ps_held, Ordering::Relaxed);
+                    TOUCHPAD_CLICK_HELD.store(tp_click_held, Ordering::Relaxed);
                     if touchpad_mode != super::super::touchpad::TouchpadMode::Off {
                         let packets =
                             super::super::touchpad::parse_report(kind, report, bluetooth);
-                        let (create_held, click_held) = raw_clicks(kind, report, bluetooth);
+                        let (_create_held, click_held) = raw_clicks(kind, report, bluetooth);
                         let now = Instant::now();
                         let out = touchpad.update(
                             touchpad_mode,
@@ -1875,9 +1908,6 @@ mod host {
                             false, // VODKA: no F10 settings overlay
                             now,
                         );
-                        if out.click_as_menu {
-                            apply_split_click(&mut state, create_held);
-                        }
                         // VODKA: the map's touchpad pan and pinch zoom are not
                         // ported (VODKA's map hooks differ from LarpCity's
                         // `mapmouse`); on the map the touchpad does nothing.
@@ -1901,6 +1931,8 @@ mod host {
                 request = asked;
             }
         };
+        PS_BUTTON_HELD.store(false, Ordering::Relaxed);
+        TOUCHPAD_CLICK_HELD.store(false, Ordering::Relaxed);
         if RELEASING.load(Ordering::Acquire) {
             if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
                 pad.releasing = true;

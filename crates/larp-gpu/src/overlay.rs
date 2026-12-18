@@ -106,9 +106,11 @@ enum Place {
     /// In the middle of the top too, below the panel at [`Place::Top`]
     /// while that one shows (the startup progress bar is never covered).
     Alert = 3,
+    /// In the bottom right corner (the compact vehicle gauge).
+    BottomRight = 4,
 }
 
-const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Alert];
+const PLACES: [Place; 5] = [Place::Middle, Place::Corner, Place::Top, Place::Alert, Place::BottomRight];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -117,7 +119,7 @@ struct Slot {
     panel: Mutex<Option<(u64, Panel)>>,
 }
 
-static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
+static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -200,6 +202,16 @@ pub(crate) fn show_alert(panel: Panel) {
 /// Shows no advisor panel from the next present on.
 pub(crate) fn hide_alert() {
     take_away(Place::Alert);
+}
+
+/// Shows `panel` in the bottom right corner from the next present on.
+pub fn show_bottom_right(panel: Panel) {
+    put(Place::BottomRight, panel);
+}
+
+/// Shows no panel in the bottom right corner from the next present on.
+pub fn hide_bottom_right() {
+    take_away(Place::BottomRight);
 }
 
 /// Whether the settings menu shows (its panel in the middle).
@@ -915,7 +927,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * asked * steps).round() / steps).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
+    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1099,6 +1111,7 @@ mod copy {
             let visible = match place {
                 Place::Middle => menu,
                 Place::Alert => room.reserve_alert,
+                Place::BottomRight => !menu && shown(place),
                 _ => shown(place),
             };
             if !visible {
@@ -1111,7 +1124,7 @@ mod copy {
             match place {
                 Place::Corner => (room.corner_right, room.corner_bottom) = (x + w, y + h),
                 Place::Top => room.top_bottom = y + h,
-                Place::Middle | Place::Alert => {}
+                Place::Middle | Place::Alert | Place::BottomRight => {}
             }
             buffers.push(buffer);
         }
@@ -1170,7 +1183,7 @@ mod copy {
                 let s = scale(&d.source, output.width, output.height);
                 (s > 0).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top => corner_look(&d.source, output),
+            Place::Corner | Place::Top | Place::BottomRight => corner_look(&d.source, output),
             Place::Alert => {
                 let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, output.height));
                 fit_alert(&d.source, output, room, dpi, client_height)
@@ -1208,6 +1221,7 @@ mod copy {
             Place::Corner => (inset, corner_y(width, height, f.Width, f.Height, inset, room.reserve_alert)),
             Place::Top => ((width - f.Width) / 2, inset),
             Place::Alert => alert_at(width, height, room, f.Width, f.Height, inset).map(|(_, x, y)| (x, y))?,
+            Place::BottomRight => (width - f.Width - inset, height - f.Height - inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1252,12 +1266,13 @@ mod copy {
             assert_eq!(panel_scale(), 100);
             for (asked, kept) in [(50, 75), (75, 75), (125, 125), (200, 200), (900, 200), (100, 100)] {
                 ask_panel_scale(asked);
-                let [menu, corner, banner, alert] = PLACES.map(output);
+                let [menu, corner, banner, alert, bottom_right] = PLACES.map(output);
                 assert_eq!(corner.panel_percent, Some(kept));
                 assert_eq!(corner == original[1], kept == 100);
                 assert_eq!(menu, original[0]);
                 assert_eq!(banner, original[2]);
                 assert_eq!(alert, original[3]);
+                assert_eq!(bottom_right, original[4]);
             }
         }
 

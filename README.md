@@ -150,6 +150,12 @@ Use the top row of number keys. Release the number to keep that pressure, then r
 
 - **Live hotkeys:** `F5` Force On-Foot toggle · `F6` cursor lock/unlock · `F7` First-Person View · `F8` cycle vehicle camera auto-center (`auto` 1.5 s / `off` / `on`) · `[` / `]` live AimSensitivity · `F9` performance HUD · `F10` settings & live Controls · `Alt+Enter` borderless fullscreen toggle.
 
+### Manual gearbox (Windows)
+
+The optional Manual-6 integration is off by default. On the supported Xbox Series X 1.0.2.1 game build, enable **F10 → Controls → Manual gearbox** and restart; the hook validates the exact executable build before patching its mapped code. This changes gearbox behavior in memory only: it uses the game's own shift and engine logic, leaves the on-disk game executable untouched, and leaves reverse under the game's stock brake/reverse control. Disabling it in F10 prevents further manual input but takes effect fully after restart.
+
+The defaults use virtual-pad **B** / **X** for sequential shifts and **LB** for clutch. Choose **H-pattern** and bind each forward gear in **F10 → Controls** to a distinct x360ce virtual-pad button or keyboard key; use **Delete** to clear a binding. A Logitech G29 is not read directly. Map its shifter through x360ce, Logitech G HUB, or another input mapper, then bind the resulting pad button or key. Configuration is saved to `manual-gearbox.ini` beside the layer's settings file. H-pattern gear buttons select forward gears 1–6 only; reverse stays stock.
+
 ### Photo mode export
 
 Use the game's capture action in photo mode to save a full-size SDR PNG. The file is in the `screenshots` folder under Vodka's active data directory. Run `vodka.exe config` to see the directory, or set `LARP_DATA_DIR` to choose it. HDR10 captures are converted to SDR for the PNG.

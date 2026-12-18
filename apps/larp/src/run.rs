@@ -12,14 +12,16 @@ fn start_pgo_flusher() {
     unsafe extern "C" {
         fn __llvm_profile_write_file() -> i32;
     }
-    let _ = std::thread::Builder::new().name("pgo-flush".into()).spawn(|| {
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            // SAFETY: libclang_rt.profile is linked when built with -Cprofile-generate.
-            let rc = unsafe { __llvm_profile_write_file() };
-            tracing::info!(rc, "pgo: flushed llvm profile data");
-        }
-    });
+    let _ = std::thread::Builder::new()
+        .name("pgo-flush".into())
+        .spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                // SAFETY: libclang_rt.profile is linked when built with -Cprofile-generate.
+                let rc = unsafe { __llvm_profile_write_file() };
+                tracing::info!(rc, "pgo: flushed llvm profile data");
+            }
+        });
 }
 
 pub fn run(
@@ -34,9 +36,9 @@ pub fn run(
 ) -> Result<()> {
     #[cfg(feature = "pgo-flush")]
     start_pgo_flusher();
-    use std::sync::Arc;
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
+    use std::sync::Arc;
 
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
@@ -53,8 +55,12 @@ pub fn run(
     // supported image, and both ends of the table must be file-backed.
     if hash.as_str() == gi_ultra::BUILD {
         let start = prepared.info.rva_to_file_offset(gi_ultra::TABLE);
-        let end = prepared.info.rva_to_file_offset(gi_ultra::TABLE + gi_ultra::SIZE as u32 - 1);
-        let table = start.zip(end).and_then(|(lo, hi)| prepared.bytes.get_mut(lo as usize..=hi as usize));
+        let end = prepared
+            .info
+            .rva_to_file_offset(gi_ultra::TABLE + gi_ultra::SIZE as u32 - 1);
+        let table = start
+            .zip(end)
+            .and_then(|(lo, hi)| prepared.bytes.get_mut(lo as usize..=hi as usize));
         if table.is_some_and(gi_ultra::repair) {
             tracing::info!("reflections: restored finite Ultra GI ranges in the prepared image");
         } else {
@@ -72,7 +78,8 @@ pub fn run(
     let image = larp_loader::load(&prepared, &images)?;
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
-    if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
+    if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash)
+    {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
     }
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -244,7 +251,9 @@ pub fn run(
                             pick,
                         )
                     } {
-                        Ok(()) => println!("prompts        live auto (KBM / PlayStation / Xbox): hook placed"),
+                        Ok(()) => println!(
+                            "prompts        live auto (KBM / PlayStation / Xbox): hook placed"
+                        ),
                         Err(refused) => println!("prompts        live auto: {refused}"),
                     }
                 }
@@ -281,6 +290,20 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // The optional Manual-6 hook is installed only when enabled in F10 > Controls.
+    // SAFETY: the mapped title image has not started running; the hook validates its prologue.
+    #[cfg(windows)]
+    if hash.eq_ignore_ascii_case(larp_hle::manual_gearbox::SUPPORTED_BUILD_HASH) {
+        unsafe {
+            larp_hle::manual_gearbox::install(image.base());
+        }
+    } else {
+        tracing::warn!(
+            build_hash = %hash,
+            supported_hash = larp_hle::manual_gearbox::SUPPORTED_BUILD_HASH,
+            "manual gearbox not installed: unsupported game build"
+        );
+    }
     larp_loader::report_crashes();
     if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
         if larp_loader::enable_parachute_guard(&hash, image.base()) {
@@ -309,7 +332,8 @@ pub fn run(
     // SAFETY: this is the mapped image for this hash, before the title runs.
     unsafe { crate::hooks::range_allocator(&hash, image.base()) };
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20))
+        .map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
@@ -336,9 +360,18 @@ pub fn run(
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
-    crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
+    crate::hooks::install_instance_list_guard(
+        &hash,
+        image.base(),
+        image.info().size_of_image as usize,
+    );
     crate::weather::install(&hash, image.base());
-    crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
+    crate::rain::install(
+        &hash,
+        image.base(),
+        image.info().size_of_image as usize,
+        crate::weather::installed(),
+    );
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
@@ -357,7 +390,8 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // SAFETY: imports are bound; from here on we run title code.
-    let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
+    let main =
+        unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
@@ -382,19 +416,36 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
     const PREBUILD: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@";
     let imports = [
         (PREBUILD, bvh::prebuild as *const () as usize),
-        ("?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::build as *const () as usize),
-        ("?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::rehydrate as *const () as usize),
-        ("?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@", bvh::copy as *const () as usize),
+        (
+            "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@",
+            bvh::build as *const () as usize,
+        ),
+        (
+            "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@",
+            bvh::rehydrate as *const () as usize,
+        ),
+        (
+            "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@",
+            bvh::copy as *const () as usize,
+        ),
     ];
     // All four first: one missing, or bound to nothing (the prebuild's is called without host
     // ray tracing), leaves every slot as it was.
-    let bound = |symbol: &str| image.bound_import(DLL, symbol).is_some_and(|(_, at)| at != 0);
+    let bound = |symbol: &str| {
+        image
+            .bound_import(DLL, symbol)
+            .is_some_and(|(_, at)| at != 0)
+    };
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| !bound(symbol)) {
-        tracing::warn!("hook: none for the ray-tracing structure builder: no bound import {missing}");
+        tracing::warn!(
+            "hook: none for the ray-tracing structure builder: no bound import {missing}"
+        );
         return Ok(());
     }
     if !crate::hooks::bvh_memory(hash, image.base()) {
-        tracing::warn!("hook: none for the ray-tracing structure builder: its structure memory's functions are not detoured");
+        tracing::warn!(
+            "hook: none for the ray-tracing structure builder: its structure memory's functions are not detoured"
+        );
         return Ok(());
     }
     let mut console_prebuild = 0;
@@ -434,12 +485,21 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
         return Ok(false);
     };
     let imports = [
-        ("ffxCreateContext", dlss::create_context as *const () as usize),
-        ("ffxDestroyContext", dlss::destroy_context as *const () as usize),
+        (
+            "ffxCreateContext",
+            dlss::create_context as *const () as usize,
+        ),
+        (
+            "ffxDestroyContext",
+            dlss::destroy_context as *const () as usize,
+        ),
         ("ffxDispatch", dlss::dispatch as *const () as usize),
         ("ffxQuery", dlss::query as *const () as usize),
     ];
-    if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
+    if let Some((missing, _)) = imports
+        .iter()
+        .find(|(symbol, _)| image.bound_import(DLL, symbol).is_none())
+    {
         not_used(&format!("no import {missing}"));
         return Ok(false);
     }
@@ -498,9 +558,15 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
     // 16-34% reflective-scene GPU regressions (PR #930 A/B). Explicit opt-in
     // remains available via `LARP_TITLE_DENOISERS=0` or `=reflections`.
     let (why, lists): (&str, &[&[larp_game::CodePatch]]) = if setting == "0" {
-        ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
+        (
+            "LARP_TITLE_DENOISERS=0",
+            &[build.denoiser_filters, build.denoiser_histories],
+        )
     } else if setting.eq_ignore_ascii_case("reflections") {
-        ("LARP_TITLE_DENOISERS=reflections", &[build.denoiser_filters])
+        (
+            "LARP_TITLE_DENOISERS=reflections",
+            &[build.denoiser_filters],
+        )
     } else {
         ("", &[])
     };
@@ -510,7 +576,11 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
             // SAFETY: checked `expect` bytes inside the mapped title image before title threads start.
             match unsafe { larp_loader::patch(base + p.rva, p.expect, p.write) } {
                 Ok(()) => patched += 1,
-                Err(e) => tracing::warn!(patch = p.name, rva = format_args!("{:#x}", p.rva), "{why}: denoiser patch skipped: {e}"),
+                Err(e) => tracing::warn!(
+                    patch = p.name,
+                    rva = format_args!("{:#x}", p.rva),
+                    "{why}: denoiser patch skipped: {e}"
+                ),
             }
         }
     }
@@ -563,12 +633,8 @@ impl LateDlls {
             let new = {
                 let mut mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
                 let wanted = |dll: &str| title_dll(&self.host, dll) && image_named(dll).is_none();
-                let new = larp_loader::load_title_dll(
-                    file,
-                    &self.title_dir,
-                    &self.cache_dir,
-                    &wanted,
-                )?;
+                let new =
+                    larp_loader::load_title_dll(file, &self.title_dir, &self.cache_dir, &wanted)?;
                 let hle = larp_hle::HleResolver::new(self.host.clone());
                 let old = larp_loader::WithTitleDlls {
                     inner: &hle,

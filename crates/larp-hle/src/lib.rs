@@ -13,12 +13,14 @@
 
 pub mod firstperson;
 mod host;
+#[cfg(windows)]
+pub mod manual_gearbox;
 pub mod modules;
 pub mod mouselook;
 pub mod native_actions;
 pub mod population;
-mod registry;
 pub mod rainrange;
+mod registry;
 pub mod runtime;
 pub mod settings;
 // Ported from larpcity/larp v1.3.0 (#3179): rescues the title's spatial audio setup when the
@@ -27,42 +29,42 @@ pub mod spatial_fallback;
 pub mod vehicle;
 
 pub use host::HostPolicy;
-pub use registry::{HleExport, HleModule, registry};
 pub use larp_gpu::bvh;
 pub use larp_gpu::cardmem;
 pub use larp_gpu::cardzones;
-pub use larp_gpu::dlss;
-pub use larp_gpu::dlssfg;
-pub use larp_gpu::rr;
-pub use larp_gpu::ffx;
-pub use larp_gpu::fsr;
-pub use larp_gpu::xess;
-pub use larp_gpu::xefg;
-pub use larp_gpu::sharpen;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
-pub use larp_gpu::reflex;
-pub use larp_gpu::nvprofile;
-pub use modules::xmem::alias_pool_pages;
-pub use larp_gpu::title_wc_heap;
-pub use larp_gpu::wcdemand;
 pub use larp_gpu::descriptor::view_slot_freed;
 pub use larp_gpu::descriptor::view_slot_freeing;
+pub use larp_gpu::dlss;
+pub use larp_gpu::dlssfg;
+pub use larp_gpu::fence::wait_on_address;
+pub use larp_gpu::ffx;
+pub use larp_gpu::fsr;
 pub use larp_gpu::heapfeed;
+pub use larp_gpu::list::thin_drain;
 pub use larp_gpu::mips;
-pub use larp_gpu::slotfree;
-#[cfg(feature = "diagnostics")]
-pub use larp_gpu::tableslots;
-pub use larp_gpu::rootsize;
+pub use larp_gpu::nvprofile;
 pub use larp_gpu::pager;
 pub use larp_gpu::pieces;
+pub use larp_gpu::reflex;
+pub use larp_gpu::rootsize;
+pub use larp_gpu::rr;
+pub use larp_gpu::sharpen;
+pub use larp_gpu::slotfree;
 pub use larp_gpu::streamed;
 pub use larp_gpu::tablefill;
+#[cfg(feature = "diagnostics")]
+pub use larp_gpu::tableslots;
 pub use larp_gpu::texevents;
-pub use larp_gpu::fence::wait_on_address;
-pub use larp_gpu::list::thin_drain;
+pub use larp_gpu::title_wc_heap;
+pub use larp_gpu::wcdemand;
 pub use larp_gpu::wcheap;
+pub use larp_gpu::xefg;
+pub use larp_gpu::xess;
+pub use modules::xmem::alias_pool_pages;
+pub use registry::{HleExport, HleModule, registry};
 
 use larp_loader::{ImportResolver, Provenance, Resolution};
 use larp_pe::ImportSymbol;
@@ -75,7 +77,9 @@ pub(crate) fn abort_lost_return(site: &str) -> ! {
     let current = std::thread::current();
     let thread = current.name().unwrap_or("unnamed");
     tracing::error!(site, thread, "camera hook lost its return address");
-    larp_loader::log_crash(&format!("camera hook {site} lost its return address on thread {thread:?}"));
+    larp_loader::log_crash(&format!(
+        "camera hook {site} lost its return address on thread {thread:?}"
+    ));
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     std::process::abort()
