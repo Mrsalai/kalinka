@@ -34,7 +34,7 @@ const ENTRY: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
 
 /// The engine's functions and globals used.
 const OPEN_LIST: usize = 0x18_8430;
-const SEND_BARRIERS: usize = 0x4E3_4010;
+pub(crate) const SEND_BARRIERS: usize = 0x4E3_4010;
 const TABLE_MEMORY: usize = 0x248_4AA0;
 const TABLE_FILL: usize = 0x4D9_EFC0;
 const TABLE_WINDOW: usize = 0x75E_73B0;
@@ -91,6 +91,7 @@ macro_rules! method {
         f
     }};
 }
+pub(crate) use method;
 
 const TABLES: u64 = 0x1011;
 const SRVS: u64 = 1 << 36;
@@ -341,13 +342,12 @@ pub(crate) fn compare(side: &Side, counts: &Counts, expected: &[Call], made: &[C
     }
 }
 
-/// Before a dispatch of `context`: the bits collected, the engine's own hook,
-/// the flush. The open list.
-unsafe fn prepare(context: usize) -> usize {
+/// The bits collected at +0x20 of `context` join those of draws (`kind` 0)
+/// and compute (1), what the mask leaves of them; then the engine's own hook
+/// if those of `kind` ask for it. The bits of `kind` before the hook.
+pub(crate) unsafe fn collect(context: usize, kind: usize) -> u64 {
     // SAFETY: the context of this thread, its fields and its hook.
     unsafe {
-        let list = list_of(context);
-        // The bits collected at +0x20 join, what the mask leaves of them.
         let mask = get::<[u64; 2]>(engine(DISPATCH_BITS));
         let more = get::<u64>(context + 0x20);
         let bits = get::<[u64; 2]>(context + 0x1_2520);
@@ -355,18 +355,29 @@ unsafe fn prepare(context: usize) -> usize {
         put(context + 0x1_2520, bits);
         put(context + 0x20, 0u64);
         let hook = get::<usize>(context + 0x1_22C0);
-        if bits[1] & 0x300_0000_0000 != 0 && hook != 0 {
+        if bits[kind] & 0x300_0000_0000 != 0 && hook != 0 {
             let busy = &*(get::<usize>(context + 0x1_2198) as *const AtomicU32);
             busy.fetch_add(0x400_0000, std::sync::atomic::Ordering::SeqCst);
             let f: extern "system" fn(usize, u64, u64) -> u64 = std::mem::transmute(hook);
-            f(context, bits[1], get(context + 0x1_22C8));
+            f(context, bits[kind], get(context + 0x1_22C8));
             busy.fetch_sub(0x400_0000, std::sync::atomic::Ordering::SeqCst);
         }
+        bits[kind]
+    }
+}
+
+/// Before a dispatch of `context`: what [`collect`] does, then the flush.
+/// The open list.
+unsafe fn prepare(context: usize) -> usize {
+    // SAFETY: the context of this thread and its fields.
+    unsafe {
+        let list = list_of(context);
+        let bits = collect(context, 1);
         if get::<u64>(context + 0x1_2528) != 0 {
             flush_native(context);
         }
         const BOTH: u64 = 0x70_0000_F0FF;
-        if bits[1] & BOTH != 0 {
+        if bits & BOTH != 0 {
             put(context + 0x1_2520, get::<u64>(context + 0x1_2520) | BOTH);
         }
         list
@@ -381,20 +392,35 @@ extern "system" fn dispatch(context: usize, x: u32, y: u32, z: u32) -> u64 {
     }
 }
 
-/// One dispatch with its groups at `offset` of `arguments`, no count.
-unsafe fn execute(list: usize, arguments: usize, offset: u64) -> u64 {
-    // SAFETY: the list's `ExecuteIndirect` with the engine's signature.
-    unsafe { method!(list, 0x1E8, usize, u32, usize, u64, usize, u64)(list, get(engine(SIGNATURE)), 1, arguments, offset, 0, 0) }
+/// One command of `signature` with its arguments at `offset` of `arguments`,
+/// no count.
+pub(crate) unsafe fn execute(list: usize, signature: usize, arguments: usize, offset: u64) -> u64 {
+    // SAFETY: the list's `ExecuteIndirect` with one of the engine's signatures.
+    unsafe { method!(list, 0x1E8, usize, u32, usize, u64, usize, u64)(list, get(engine(signature)), 1, arguments, offset, 0, 0) }
 }
 
-/// `buffer`: +0x10 flags, +0x14 where it begins in its resource if one of
-/// 0x2040 is set, +0x20 the resource.
+/// The resource of a buffer object and `offset` in it: +0x10 flags, +0x14
+/// where it begins if one of 0x2040 is set, +0x20 the resource.
+pub(crate) unsafe fn arguments_of(buffer: usize, offset: u32) -> (usize, u64) {
+    // SAFETY: the buffer object passed by the engine.
+    unsafe {
+        let from = if get::<u16>(buffer + 0x10) & 0x2040 != 0 { get::<u32>(buffer + 0x14) } else { 0 };
+        (get(buffer + 0x20), u64::from(from.wrapping_add(offset)))
+    }
+}
+
+/// The resource over the frame's memory, and where `address` lies in it.
+pub(crate) unsafe fn arguments_at(address: u64) -> (usize, u64) {
+    // SAFETY: globals of this image.
+    unsafe { (get(engine(FRAME_BUFFER)), address.wrapping_sub(get(engine(FRAME_START)))) }
+}
+
 extern "system" fn indirect(context: usize, buffer: usize, offset: u32) -> u64 {
-    // SAFETY: as above, and the buffer object passed.
+    // SAFETY: called as the engine calls its function.
     unsafe {
         let list = prepare(context);
-        let from = if get::<u16>(buffer + 0x10) & 0x2040 != 0 { get::<u32>(buffer + 0x14) } else { 0 };
-        execute(list, get(buffer + 0x20), u64::from(from.wrapping_add(offset)))
+        let (resource, at) = arguments_of(buffer, offset);
+        execute(list, SIGNATURE, resource, at)
     }
 }
 
@@ -402,8 +428,8 @@ extern "system" fn indirect_at(context: usize, address: u64, offset: u32) -> u64
     // SAFETY: as above.
     unsafe {
         let list = prepare(context);
-        let at = address.wrapping_add(u64::from(offset)).wrapping_sub(get(engine(FRAME_START)));
-        execute(list, get(engine(FRAME_BUFFER)), at)
+        let (resource, at) = arguments_at(address.wrapping_add(u64::from(offset)));
+        execute(list, SIGNATURE, resource, at)
     }
 }
 
