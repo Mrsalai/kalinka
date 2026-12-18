@@ -191,6 +191,14 @@ pub fn installed() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
+/// Adds relative camera motion from a controller without moving the OS cursor.
+/// The mouse and controller share the same atomic accumulator and freshness checks.
+pub(crate) fn add_controller_delta(dx: i32, dy: i32) {
+    if installed() && CAPTURED.load(Ordering::Relaxed) {
+        RAW_DELTA.add(dx, dy, now_us());
+    }
+}
+
 /// Installs the look hook if mouse and keyboard is on (`bindings.ini`), its
 /// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
 /// before the title runs.
