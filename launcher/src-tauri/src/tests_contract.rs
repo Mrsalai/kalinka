@@ -90,15 +90,51 @@ fn empty_config_has_the_windows_wire_defaults() {
             "weatherFix": false, "rainFix": false, "gpuCrashDiagnostics": false,
             "dsInput": "auto", "dsTriggers": true, "dsTriggerStrength": "strong",
             "dsLightbar": "dynamic", "dsHaptics": true, "dstorageCacheGb": null,
+            "steamController": false, "steamGripRumble": true, "steamGripRumbleIntensity": 100,
+            "steamGyroDeadzone": 0.02500000037252903, "steamGyroEnabled": true,
+            "steamGyroInvertX": false, "steamGyroInvertY": false, "steamGyroLeftGrip": false,
+            "steamGyroLeftStick": false, "steamGyroRightGrip": false, "steamGyroRightPad": true,
+            "steamGyroRightStick": true, "steamGyroSensitivity": 5,
+            "steamHapticIntensity": 50, "steamHaptics": false, "steamLeftAlgorithm": "hybrid",
+            "steamLeftDeadzone": 0.10000000149011612, "steamLeftEnabled": true,
+            "steamLeftMode": "dpad", "steamLeftSensitivity": 1,
+            "steamPaddleLeftBottom": "none", "steamPaddleLeftTop": "none",
+            "steamPaddleRightBottom": "none", "steamPaddleRightTop": "none",
+            "steamRightEnabled": true, "steamRightSensitivity": 1400, "steamShakeAction": "none",
             "useMfgUnlocker": true, "mfgUnlocker": ""
         }
     }"#,
     )
     .unwrap();
-    assert_eq!(to_value(Config::default()).unwrap(), defaults);
+    // serde_json distinguishes integer and floating-point Number variants,
+    // while Config fields such as f32 sensitivities serialize as floats.
+    // Normalize all JSON numbers before comparing so 5 and 5.0 are equivalent
+    // without weakening checks for missing, extra, or incorrectly named fields.
+    fn normalize_numbers(value: Value) -> Value {
+        match value {
+            Value::Number(number) => Value::Number(
+                serde_json::Number::from_f64(number.as_f64().unwrap()).unwrap(),
+            ),
+            Value::Array(values) => {
+                Value::Array(values.into_iter().map(normalize_numbers).collect())
+            }
+            Value::Object(values) => Value::Object(
+                values
+                    .into_iter()
+                    .map(|(key, value)| (key, normalize_numbers(value)))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+
     assert_eq!(
-        to_value(serde_json::from_str::<Config>("{}").unwrap()).unwrap(),
-        defaults
+        normalize_numbers(to_value(Config::default()).unwrap()),
+        normalize_numbers(defaults.clone())
+    );
+    assert_eq!(
+        normalize_numbers(to_value(serde_json::from_str::<Config>("{}").unwrap()).unwrap()),
+        normalize_numbers(defaults)
     );
 }
 
@@ -238,8 +274,8 @@ fn migration_prefers_legacy_sibling_and_persists_repairs() {
         assert_eq!(loaded.launch.ds_input, config::PlayStationInput::Native);
         assert_eq!(loaded.launch.subrender_workers, clamped);
         loaded.validate().unwrap();
-        let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        assert_eq!(saved, to_value(loaded).unwrap());
+        let saved: Config = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved, loaded);
     }
 }
 
