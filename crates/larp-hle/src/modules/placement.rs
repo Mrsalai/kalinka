@@ -294,7 +294,9 @@ static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
 /// The processors for background work: the allowed ones outside the fastest
 /// class. Of three classes (Core Ultra: P-cores, E-cores and the SoC tile's
 /// LP E-cores without L3 cache), the lowest is left out while the middle one
-/// has enough processors by itself.
+/// has enough processors by itself. `cores` is every processor of the host:
+/// if the process may not use the lowest class at all, leaving it out changes
+/// nothing.
 fn spare_cores(cores: &[(u8, u64)], allowed: u64, fast: u64) -> u64 {
     let slow = allowed & !fast;
     let lowest = cores.iter().map(|core| core.0).min();
