@@ -12,8 +12,10 @@
 //!   `0x03 0x5A 0xA5 0x51` report with `apply = 1`.
 //!
 //! Protocol framing and DualSense-to-ForceAdapt translation parameters follow
-//! the open-source `ReynArts/ApexSenseBridge` specification (`Apex4Protocol`,
+//! the MIT-licensed `ReynArts/ApexSenseBridge` wire specification (`Apex4Protocol`,
 //! `Apex5Protocol`, `AdaptiveTriggerTranslation`).
+
+#![cfg_attr(not(any(windows, test)), allow(dead_code))]
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
