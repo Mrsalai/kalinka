@@ -267,7 +267,8 @@ pub fn host_rx_9000() -> bool {
 ///   and reuse dominating values exposed by late rewrites.
 ///   4096 coalescing contiguous raw SRV loads (`WIDE`) and Wave32 cooperative
 ///   interval scan loop rewriting.
-///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
+///   8192 raw SRV load reuse across write-free dominated blocks ("DOM_LOADS").
+///   32768 coalescing identical memory-only barriers ("MEMFENCE").
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -354,6 +355,21 @@ fn fast_fp_is_on_by_default_and_can_be_disabled() {
     assert_eq!(parse_shader_opt(Some("512")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("0")), 0);
     assert_eq!(parse_shader_opt(Some("511")) & FAST_FP, 0);
+}
+
+#[test]
+fn memfence_uses_a_distinct_shader_opt_bit() {
+    let memfence = bitcode::opt::MEMFENCE;
+
+    assert_eq!(memfence, 32768);
+    assert_ne!(memfence, CLASS_CONE_MUL);
+
+    for amd in [false, true] {
+        assert_ne!(shader_passes(None, None, amd) & memfence, 0);
+    }
+
+    assert_eq!(shader_passes(Some("16384"), None, false), CLASS_CONE_MUL);
+    assert_eq!(shader_passes(Some("32768"), None, false), memfence);
 }
 
 #[test]

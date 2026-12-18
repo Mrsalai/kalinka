@@ -95,10 +95,10 @@ pub const WIDE: u32 = 4096;
 /// Reuse raw SRV loads across blocks dominated by the original load, while
 /// every path preserves its memory.
 pub const DOM_LOADS: u32 = 8192;
-/// Coalesce memory-only barriers of disjoint classes when no effectful
+/// Remove repeated identical memory-only barriers when no effectful
 /// instruction separates them (a conservative first part of More Better's
 /// D2-5 MEMFENCE pass).
-pub const MEMFENCE: u32 = 16384;
+pub const MEMFENCE: u32 = 32768;
 /// The passes over the module.
 pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS | MEMFENCE;
@@ -2384,17 +2384,9 @@ impl Module {
         None
     }
 
-    fn set_barrier_mode(&mut self, inst_idx: u32, mode: u32) {
-        let value = self.i32(mode);
-        if let Op::Call(_, args) = &mut self.insts[inst_idx as usize].op
-            && args.len() > 1
-        {
-            args[1] = value;
-        }
-    }
 
-    /// A conservative backport of More Better D2-5: merge memory-only
-    /// barrier classes across pure ALU instructions, but never cross a memory
+    /// A conservative backport of More Better D2-5: remove repeated identical
+    /// memory-only barriers across pure ALU instructions, but never cross a memory
     /// access, atomic, output, discard, or another effectful call. Unlike the
     /// full D2 pass this deliberately does not infer which global memory
     /// classes are unused; that requires the richer D2 memory classifier.
@@ -2431,14 +2423,12 @@ impl Module {
                         let previous_sync = previous_mode & BARRIER_SYNC != 0;
                         let current_sync = mode & BARRIER_SYNC != 0;
 
-                        // Merge only when BOTH barriers are memory-only.
-                        if !previous_sync && !current_sync {
-                            let combined = previous_fence | fence;
-                            if combined != previous_mode {
-                                self.set_barrier_mode(body[previous_position], combined);
-                            }
+                        // Coalesce only identical memory-only modes. Combining
+                        // different DXIL memory classes with OR can form an
+                        // invalid barrier mode (for example, group + global).
+                        if !previous_sync && !current_sync && previous_fence == fence {
                             keep[position] = false;
-                            previous = Some((previous_position, combined));
+                            previous = Some((previous_position, previous_mode));
                             changed = true;
                             continue;
                         }
@@ -13751,7 +13741,7 @@ mod tests {
     }
 
     #[test]
-    fn memfence_merges_memory_only_barriers_across_pure_alu() {
+    fn memfence_merges_identical_memory_only_barriers_across_pure_alu() {
         let mut m = Module::default();
         let block = m.new_block();
 
@@ -13761,7 +13751,7 @@ mod tests {
         let b = m.i32(20);
         let _alu = m.bin(block, Bin::Add, a, b);
 
-        let second = append_test_barrier(&mut m, block, 0b0100);
+        let second = append_test_barrier(&mut m, block, 0b0010);
         m.terminate(block, Term::Ret);
 
         assert_ne!(MODULE & MEMFENCE, 0);
@@ -13770,12 +13760,24 @@ mod tests {
         let V::Inst(first_id) = first else { unreachable!() };
         let V::Inst(second_id) = second else { unreachable!() };
 
-        assert_eq!(m.barrier_mode(first_id), Some(0b0110));
+        assert_eq!(m.barrier_mode(first_id), Some(0b0010));
         assert!(!m.blocks[block].body.contains(&second_id));
-        assert_eq!(test_barrier_modes(&m, block), vec![0b0110]);
+        assert_eq!(test_barrier_modes(&m, block), vec![0b0010]);
         assert!(m.blocks[block].body.iter().any(|&id| {
             matches!(&m.insts[id as usize].op, Op::Bin(Bin::Add, _, _))
         }));
+    }
+
+    #[test]
+    fn memfence_keeps_distinct_memory_only_classes_separate() {
+        let mut m = Module::default();
+        let block = m.new_block();
+
+        append_test_barrier(&mut m, block, 0b0010);
+        append_test_barrier(&mut m, block, 0b0100);
+
+        assert!(!m.coalesce_memory_barriers());
+        assert_eq!(test_barrier_modes(&m, block), vec![0b0010, 0b0100]);
     }
 
     #[test]
@@ -13864,7 +13866,7 @@ mod tests {
                 _ => unreachable!(),
             }
 
-            append_test_barrier(&mut m, block, 0b0100);
+            append_test_barrier(&mut m, block, 0b0010);
 
             assert!(
                 !m.coalesce_memory_barriers(),
@@ -13872,7 +13874,7 @@ mod tests {
             );
             assert_eq!(
                 test_barrier_modes(&m, block),
-                vec![0b0010, 0b0100],
+                vec![0b0010, 0b0010],
                 "barrier lost across effect boundary {boundary}"
             );
         }
@@ -13885,14 +13887,14 @@ mod tests {
         let second_block = m.new_block();
 
         append_test_barrier(&mut m, first_block, 0b0010);
-        append_test_barrier(&mut m, second_block, 0b0100);
+        append_test_barrier(&mut m, second_block, 0b0010);
 
         m.terminate(first_block, Term::Br(second_block));
         m.terminate(second_block, Term::Ret);
 
         assert!(!m.coalesce_memory_barriers());
         assert_eq!(test_barrier_modes(&m, first_block), vec![0b0010]);
-        assert_eq!(test_barrier_modes(&m, second_block), vec![0b0100]);
+        assert_eq!(test_barrier_modes(&m, second_block), vec![0b0010]);
     }
     #[test]
     fn guarded_selects_fold_through_shared_arithmetic_in_either_arm() {
