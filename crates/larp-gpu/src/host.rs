@@ -12318,6 +12318,12 @@ impl Host {
         Ok((marks, last))
     }
 
+    /// Latest fence value completed by the card on host queue `of`.
+    pub(crate) fn completed_fence(&self, of: usize) -> u64 {
+        // SAFETY: a plain query.
+        unsafe { self.fences[of].GetCompletedValue() }
+    }
+
     /// Whether host queue `of` still has work signalled above `floor` that
     /// the card has not completed, checked without taking the `waited` or line locks.
     fn has_flights(&self, of: usize, floor: u64) -> bool {
