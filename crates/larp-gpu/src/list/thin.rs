@@ -2656,6 +2656,7 @@ macro_rules! plain {
             if Plain::$op as u64 == Plain::SET_PIPELINE as u64 {
                 crate::listcalls::made(|| crate::listcalls::Call::Pipeline([$(Word::word($a)),*][0]));
             }
+            crate::listcalls::made(|| crate::listcalls::Call::Other(stringify!($name), vec![$(Word::word($a)),*]));
             let f = front(this);
             $(Word::retain($a, f);)*
             f.put([Plain::$op as u64, $(Word::word($a)),*]);
@@ -2978,14 +2979,20 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
+    // SAFETY: the title passes them.
+    crate::listcalls::made(|| crate::listcalls::Call::Other("viewports", unsafe { crate::listcalls::words(items, count as usize) }));
     front(this).put_with(VIEWPORTS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
 }
 extern "system" fn scissors(this: This, count: u32, items: *const RECT) {
     let count = if items.is_null() { 0 } else { count };
+    // SAFETY: the title passes them.
+    crate::listcalls::made(|| crate::listcalls::Call::Other("scissors", unsafe { crate::listcalls::words(items, count as usize) }));
     front(this).put_with(SCISSORS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
 }
 extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
     let given = !factor.is_null();
+    // SAFETY: the title passes them.
+    crate::listcalls::made(|| crate::listcalls::Call::Other("blend_factor", unsafe { crate::listcalls::words(factor, 1) }));
     front(this).put_with(BLEND_FACTOR, &[u64::from(given)], &[bytes_of(factor, usize::from(given))]);
 }
 extern "system" fn heaps(this: This, count: u32, items: *const This) {
@@ -3062,10 +3069,14 @@ extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
 
 extern "system" fn index_buffer(this: This, view: *const IndexView) {
     let given = !view.is_null();
+    // SAFETY: the title passes them.
+    crate::listcalls::made(|| crate::listcalls::Call::Other("index_buffer", unsafe { crate::listcalls::words(view, 1) }));
     front(this).put_with(INDEX_BUFFER, &[u64::from(given)], &[bytes_of(view, usize::from(given))]);
 }
 extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *const VertexView) {
     let given = !views.is_null();
+    // SAFETY: the title passes them.
+    crate::listcalls::made(|| crate::listcalls::Call::Other("vertex_buffers", unsafe { crate::listcalls::words(views, count as usize) }));
     front(this).put_with(
         VERTEX_BUFFERS,
         &[u64::from(start) | u64::from(count) << 32, u64::from(given)],

@@ -331,6 +331,7 @@ fn same(a: &Call, b: &Call) -> bool {
 }
 
 pub(crate) fn compare(side: &Side, counts: &Counts, expected: &[Call], made: &[Call]) {
+    let made: &[Call] = &made.iter().filter(|c| !matches!(c, Call::Other(..))).cloned().collect::<Vec<_>>();
     let good = expected.len() == made.len() && expected.iter().zip(made).all(|(a, b)| same(a, b));
     let n = counts[0].fetch_add(1, Relaxed) + 1;
     counts[1].fetch_add(made.len() as u64, Relaxed);
