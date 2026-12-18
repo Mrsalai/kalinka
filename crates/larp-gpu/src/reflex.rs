@@ -176,6 +176,134 @@ fn reflex_with_xefg() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_REFLEX_WITH_XEFG").is_some_and(|v| v == "1"))
 }
 
+/// Opt-in tuning of what the driver is told and of the sleep before a tick.
+/// Each switch is read once per process; unset (or a value not understood)
+/// keeps the default: the driver's sleep before every tick, no frame limit,
+/// and the markers used to optimise.
+///
+/// - `LARP_REFLEX_SLEEP`: `late` skips the driver's sleep before a tick when
+///   the update thread's last period (tick start to tick start, the sleep
+///   included) took longer than the title's frame interval plus 1 ms, that
+///   is when it is already behind the title's clock (`late:<us>` gives the
+///   threshold in microseconds); `off` never calls the sleep (the markers are
+///   still given, as DLSS frame generation needs them). A diagnostic of
+///   whether the sleep is on the critical path of the late frames.
+/// - `LARP_REFLEX_MARKER_OPT=0`: the driver is not asked to use the latency
+///   markers for its runtime optimisations (`bUseMarkersToOptimize`,
+///   Streamline's `useMarkersToOptimize`, which its header says to leave
+///   off unless the Reflex team says otherwise). Here the simulation's
+///   markers stand around a tick that also waits for the render thread,
+///   and the submission's around the title's wait for its frame clock.
+/// - `LARP_REFLEX_LIMIT_US=<us>`: the driver's own frame limit
+///   (`minimumIntervalUs`, Streamline's `frameLimitUs`), e.g. 33333 for a
+///   title capped at 30, given only while the mode is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SleepPolicy {
+    /// The default: the driver's sleep before every tick.
+    Always,
+    /// Never sleep (markers still given).
+    Never,
+    /// Skip the sleep after a period longer than this many microseconds;
+    /// `None`: the title's frame interval plus [`LATE_MARGIN_US`].
+    Late(Option<u64>),
+}
+
+const LATE_MARGIN_US: u64 = 1_000;
+
+fn sleep_policy_asked(asked: Option<&str>) -> SleepPolicy {
+    let Some(asked) = asked.map(str::trim) else { return SleepPolicy::Always };
+    let lower = asked.to_ascii_lowercase();
+    match lower.as_str() {
+        "off" | "0" | "never" | "false" => SleepPolicy::Never,
+        "late" | "auto" => SleepPolicy::Late(None),
+        _ => match lower.strip_prefix("late:").map(|us| us.trim().parse::<u64>()) {
+            Some(Ok(us)) if (1_000..=1_000_000).contains(&us) => SleepPolicy::Late(Some(us)),
+            _ => SleepPolicy::Always,
+        },
+    }
+}
+
+fn sleep_policy() -> SleepPolicy {
+    static POLICY: OnceLock<SleepPolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| sleep_policy_asked(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref()))
+}
+
+fn marker_opt_asked(asked: Option<&str>) -> bool {
+    !matches!(asked.map(str::trim), Some("0" | "off" | "false" | "OFF" | "FALSE"))
+}
+
+/// Whether the driver is asked to use the markers for its optimisations
+/// (by default, yes).
+pub(crate) fn markers_to_optimize() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| marker_opt_asked(std::env::var("LARP_REFLEX_MARKER_OPT").ok().as_deref()))
+}
+
+fn limit_asked(asked: Option<&str>) -> u32 {
+    asked
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&us| us <= 1_000_000)
+        .unwrap_or(0)
+}
+
+/// The driver's frame limit in microseconds while the mode is on (by
+/// default 0, none).
+pub(crate) fn limit_us() -> u32 {
+    static US: OnceLock<u32> = OnceLock::new();
+    *US.get_or_init(|| limit_asked(std::env::var("LARP_REFLEX_LIMIT_US").ok().as_deref()))
+}
+
+/// Says once what the switches above ask, if anything.
+fn say_tuning() {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let (sleep, markers, limit) = (sleep_policy(), markers_to_optimize(), limit_us());
+    if (sleep != SleepPolicy::Always || !markers || limit != 0) && !SAID.swap(true, Relaxed) {
+        tracing::info!(
+            ?sleep,
+            markers_to_optimize = markers,
+            limit_us = limit,
+            "Reflex: tuning asked (LARP_REFLEX_SLEEP, LARP_REFLEX_MARKER_OPT, LARP_REFLEX_LIMIT_US)"
+        );
+    }
+}
+
+/// When the update thread last entered [`tick_begin`], in microseconds
+/// from [`epoch`] (0: never), and the sleeps skipped since the last line.
+static LAST_TICK_US: AtomicU64 = AtomicU64::new(0);
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// Whether a period of `period_us` (tick start to tick start) is late for
+/// `policy`, with the title's frame interval `interval_us`.
+fn late(policy: SleepPolicy, period_us: u64, interval_us: u64) -> bool {
+    match policy {
+        SleepPolicy::Always => false,
+        SleepPolicy::Never => true,
+        SleepPolicy::Late(Some(threshold)) => period_us > threshold,
+        SleepPolicy::Late(None) => interval_us != 0 && period_us > interval_us + LATE_MARGIN_US,
+    }
+}
+
+/// Whether the tick about to begin skips the driver's sleep. With
+/// [`SleepPolicy::Always`] (the default) nothing is timed.
+fn skip_sleep() -> bool {
+    let policy = sleep_policy();
+    if policy == SleepPolicy::Always {
+        return false;
+    }
+    let now = epoch().elapsed().as_micros() as u64 + 1;
+    let previous = LAST_TICK_US.swap(now, Relaxed);
+    if previous == 0 {
+        return policy == SleepPolicy::Never;
+    }
+    let interval_us = if policy == SleepPolicy::Late(None) { crate::frame::interval_us() } else { 0 };
+    late(policy, now.saturating_sub(previous), interval_us)
+}
+
 /// Where the calls go: Streamline's where it is set up
 /// (`crate::streamline`: DLSS frame generation needs Reflex to go through
 /// it), else NVAPI's.
@@ -244,6 +372,9 @@ fn give(wanted: u8) {
         return;
     }
     let on = wanted != Mode::Off as u8;
+    if on {
+        say_tuning();
+    }
     if crate::streamline::active() {
         // Through Streamline, whose markers DLSS-G needs whatever the mode:
         // they are given with the mode off too.
@@ -276,8 +407,8 @@ fn give(wanted: u8) {
                 version: version::<SleepMode>(),
                 low_latency: u8::from(on),
                 boost: u8::from(boost),
-                minimum_interval_us: 0,
-                use_markers: 1,
+                minimum_interval_us: if on { limit_us() } else { 0 },
+                use_markers: u8::from(markers_to_optimize()),
                 use_min_queue_time: 0,
                 reserved: [0; 30],
             };
@@ -441,7 +572,11 @@ pub fn tick_begin() {
     let Some(api) = api() else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
-    {
+    if skip_sleep() {
+        // Opt-in (`LARP_REFLEX_SLEEP`): the update thread is already behind
+        // the title's clock, so the tick begins at once.
+        SKIPPED.fetch_add(1, Relaxed);
+    } else {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let slept_ok = match api {
@@ -559,6 +694,15 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+    if sleep_policy() != SleepPolicy::Always {
+        let skipped = SKIPPED.swap(0, Relaxed);
+        tracing::info!(
+            skipped,
+            slept = sleeps,
+            policy = ?sleep_policy(),
+            "Reflex: sleeps skipped before a tick since the last line (LARP_REFLEX_SLEEP)"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -576,5 +720,39 @@ mod tests {
                 assert_eq!(effective(wanted, false, force, true), (wanted.max(Mode::On as u8), false));
             }
         }
+    }
+
+    #[test]
+    fn tuning_switches_are_off_by_default_and_parse_their_values() {
+        // Unset or not understood: the default.
+        for asked in [None, Some(""), Some("on"), Some("late:abc"), Some("late:5"), Some("late:2000000")] {
+            assert_eq!(sleep_policy_asked(asked), SleepPolicy::Always, "{asked:?}");
+        }
+        assert_eq!(sleep_policy_asked(Some("off")), SleepPolicy::Never);
+        assert_eq!(sleep_policy_asked(Some(" OFF ")), SleepPolicy::Never);
+        assert_eq!(sleep_policy_asked(Some("late")), SleepPolicy::Late(None));
+        assert_eq!(sleep_policy_asked(Some("late:34000")), SleepPolicy::Late(Some(34_000)));
+        assert!(marker_opt_asked(None));
+        assert!(marker_opt_asked(Some("1")));
+        assert!(!marker_opt_asked(Some("0")));
+        assert!(!marker_opt_asked(Some("off")));
+        assert_eq!(limit_asked(None), 0);
+        assert_eq!(limit_asked(Some("x")), 0);
+        assert_eq!(limit_asked(Some("33333")), 33_333);
+        assert_eq!(limit_asked(Some("2000000")), 0);
+    }
+
+    #[test]
+    fn a_period_is_late_only_past_its_threshold() {
+        let interval = 33_333;
+        assert!(!late(SleepPolicy::Always, 100_000, interval));
+        assert!(late(SleepPolicy::Never, 0, interval));
+        assert!(!late(SleepPolicy::Late(None), 33_400, interval));
+        assert!(!late(SleepPolicy::Late(None), 34_333, interval));
+        assert!(late(SleepPolicy::Late(None), 34_334, interval));
+        // No interval known yet: never late by the title's clock.
+        assert!(!late(SleepPolicy::Late(None), 100_000, 0));
+        assert!(!late(SleepPolicy::Late(Some(36_000)), 36_000, interval));
+        assert!(late(SleepPolicy::Late(Some(36_000)), 36_001, interval));
     }
 }

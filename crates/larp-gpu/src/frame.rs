@@ -186,6 +186,12 @@ pub(crate) extern "system" fn schedule(
     S_OK
 }
 
+/// The interval of the title's frame clock in microseconds, 0 before the
+/// clock starts (for `crate::reflex`'s opt-in `LARP_REFLEX_SLEEP=late`).
+pub(crate) fn interval_us() -> u64 {
+    clock().timer.as_ref().map_or(0, |c| c.interval.as_micros() as u64)
+}
+
 /// Frames begun so far (frame waits that ended).
 pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)

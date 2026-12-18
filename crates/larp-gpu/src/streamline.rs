@@ -961,8 +961,10 @@ pub(crate) fn reflex_mode(mode: u32) -> bool {
     let options = ReflexOptions {
         base: Base::new(Guid(0xf03af81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]), 1),
         mode,
-        frame_limit_us: 0,
-        use_markers_to_optimize: true,
+        // Opt-in (`crate::reflex`): `LARP_REFLEX_LIMIT_US`, only with the
+        // mode on, and `LARP_REFLEX_MARKER_OPT`; by default 0 and true.
+        frame_limit_us: if mode != 0 { crate::reflex::limit_us() } else { 0 },
+        use_markers_to_optimize: crate::reflex::markers_to_optimize(),
         virtual_key: 0,
         id_thread: 0,
     };
