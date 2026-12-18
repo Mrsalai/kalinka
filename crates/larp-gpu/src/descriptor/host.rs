@@ -1017,7 +1017,7 @@ impl HostHeap {
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts, shadow);
             #[cfg(feature = "diagnostics")]
-            crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
+            crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end], shadow.cpu);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
         }
@@ -2160,6 +2160,7 @@ impl HostHeap {
         let old = guard.take_kept(start, end, self.dynamic_base as usize, &self.kept_dynamic, &self.kept);
         guard.clear_range_count(start, end);
         drop(guard);
+        crate::shows::released(self.cpu(first).ptr, self.step as usize, end - start);
         for resource in old {
             resource.retire();
         }
@@ -2594,6 +2595,7 @@ impl HostHeap {
         self.publish_slot(to);
         self.set_shift(to, u32::from(self.slot_shift(from)));
         self.set_slot_shape(to, self.slot_shape(from));
+        crate::shows::copied(self.cpu(to).ptr, &[self.cpu(from).ptr]);
     }
 
     /// Copies `from_slots` directly from the CPU shadow into consecutive dynamic
@@ -2662,6 +2664,11 @@ impl HostHeap {
                         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                     );
                 }
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                let from: Vec<usize> = chunk.iter().map(|&f| self.cpu(f).ptr).collect();
+                crate::shows::copied(self.cpu(dst_base).ptr, &from);
             }
         }
     }
