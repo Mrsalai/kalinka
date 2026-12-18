@@ -53,7 +53,7 @@ fn fake_package(command: &mut Command, root: &Path) {
     ] {
         fs::write(&runner,r#"#!/bin/bash
 printf '%s\n' "$@" > "$RECORD"
-printf '%s\n' "$PWD" "$WINEPREFIX" "$LARP_FSR_PATH" "$LARP_FRAME_RATE" "$LARP_UPSCALER_SCALE" "$LARP_FRAME_GENERATION" "$VKD3D_CONFIG" "$LARP_PIPELINE_WORKERS" "$LARP_GAME_DIR" > "$RECORD.env"
+printf '%s\n' "$PWD" "$WINEPREFIX" "$LARP_FSR_PATH" "$LARP_FRAME_RATE" "$LARP_UPSCALER_SCALE" "$LARP_FRAME_GENERATION" "$VKD3D_CONFIG" "$LARP_PIPELINE_WORKERS" "$LARP_GAME_DIR" "${PROTON_ENABLE_WAYLAND-unset}" > "$RECORD.env"
 if [[ $2 == prepare-shaders && -f $RECORD.legacy ]]; then echo "unrecognized subcommand 'prepare-shaders'" >&2; exit 2; fi
 echo 'prepared 2/2 shaders (2 cached, 0 newly translated, 3 pipelines, 0 skipped)'
 "#).unwrap();
@@ -68,6 +68,8 @@ echo 'prepared 2/2 shaders (2 cached, 0 newly translated, 3 pipelines, 0 skipped
         .env("XDG_CACHE_HOME", "")
         .env("BASH_ENV", hook)
         .env("PATH", format!(":.:{}:/bin:/usr/bin", tool.display()))
+        .env("PROTON_ENABLE_WAYLAND", "0")
+        .env("WAYLAND_DISPLAY", "wayland-0")
         .env("PROTONPATH", root.join("GE Proton"))
         .env("RECORD", root.join("record"))
         .env("WINEPREFIX", root.join("inherited"))
@@ -77,6 +79,42 @@ echo 'prepared 2/2 shaders (2 cached, 0 newly translated, 3 pipelines, 0 skipped
         .env("VKD3D_CONFIG", "custom")
         .env("VODKA_RUNNER", "proton")
         .env_remove("VODKA_DEV_ROOT");
+}
+
+fn check_wayland_launch(root: &Path, runner: platform::Runner, enabled: bool, expected: &str) {
+    let mut c = Config::initial(&root.join(".config/vodka"));
+    c.paths.game_dir = root.join("日本 '$ test");
+    c.linux.wine_prefix = root.join("wine");
+    assert!(!c.linux.proton_wayland);
+    c.linux.runner = runner;
+    c.linux.proton_wayland = enabled;
+    let ctx = LaunchContext::new(&mut c, Kind::Play).unwrap();
+    let dir = c.paths.larp_exe.parent().unwrap();
+    let mut cmd = planned(&ctx, &c, dir, Kind::Play, false).unwrap();
+    assert!(cmd.output().unwrap().status.success());
+    let env = fs::read_to_string(root.join("record.env")).unwrap();
+    assert_eq!(env.lines().last(), Some(expected));
+    assert_eq!(c.linux.proton_wayland, enabled);
+}
+
+#[test]
+fn native_wayland_is_opt_in_and_only_overrides_proton() {
+    isolated(fake_package, |root| {
+        check_wayland_launch(root, platform::Runner::Proton, false, "0");
+        check_wayland_launch(root, platform::Runner::Proton, true, "1");
+        check_wayland_launch(root, platform::Runner::Wine, true, "0");
+    });
+}
+
+#[test]
+fn saved_wayland_preference_stays_inactive_without_a_display() {
+    isolated(
+        |cmd, root| {
+            fake_package(cmd, root);
+            cmd.env("WAYLAND_DISPLAY", "");
+        },
+        |root| check_wayland_launch(root, platform::Runner::Proton, true, "0"),
+    );
 }
 
 #[test]
@@ -245,9 +283,11 @@ fn migration_is_explicit_once_and_preserves_the_source() {
         assert_eq!(raw.paths.cache_dir, root.join("cache"));
         let mut chosen = c;
         chosen.paths.data_dir = root.join("custom-data");
+        chosen.linux.proton_wayland = true;
         chosen.save(&base).unwrap();
         let loaded = Config::load(&base).unwrap();
         assert_eq!(loaded.paths.data_dir, chosen.paths.data_dir);
+        assert!(loaded.linux.proton_wayland);
         assert!(!loaded.linux.automatic.contains_key("dataDir"));
     });
 }

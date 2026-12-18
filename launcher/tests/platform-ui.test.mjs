@@ -7,7 +7,7 @@ import { t } from '../src/i18n.ts'
 import { runtimePlan } from '../src/runtimePlan.ts'
 
 const names = [
-  'tx', 'esc', 'larpRootDir', 'openRuntimeFolder', 'updateMenu', 'checkForUpdates', 'showPreviousVersions',
+  'selectField', 'runnerPath', 'renderRunnerSetup', 'tx', 'esc', 'larpRootDir', 'openRuntimeFolder', 'updateMenu', 'checkForUpdates', 'showPreviousVersions',
   'installUpdate', 'runRunnerAction', 'runnerBlocked', 'editRunner', 'commitRunner', 'restoreRunnerField',
   'requiredSetupFailure', 'syncRunnerControls', 'firstRunReady', 'launchProcess', 'changedSettings', 'resetOverrides',
   'resetSetting', 'resetActiveSettingsTab', 'refreshPcChecks', 'saveConfig', 'settingValue', 'reviewLauncherImport',
@@ -223,6 +223,30 @@ test('N02 Changed counts and row/section resets use the shipped pins without cha
   assert.deepEqual((await launched(s)).pins, s.boot.platform.defaultPins)
   assert.equal(s.values.frame_generation, '2x')
   assert.equal(s.settingValue('frame_generation'), 'off')
+})
+
+test('Native Wayland appears only for Proton and follows the saved launch configuration', async () => {
+  const s = fixture()
+  s.formatChoiceLabel = value => value
+  assert.doesNotMatch(s.renderRunnerSetup(), /runner-protonWayland|XWayland/)
+  s.boot.platform.waylandAvailable = true
+  assert.match(s.renderRunnerSetup(), /bypassing XWayland/)
+  const field = control(s, { runnerField: 'protonWayland' })
+  s.document.getElementById = id => id === 'runner-protonWayland' ? field : undefined
+  assert.match(s.renderRunnerSetup(), /id="runner-protonWayland"[^]*?value="" selected/)
+  await s.editRunner('protonWayland', 'on')
+  assert.equal(field.value, 'on')
+  assert.equal((await launched(s)).protonWayland, true)
+  s.boot.platform.waylandAvailable = false
+  assert.doesNotMatch(s.renderRunnerSetup(), /runner-protonWayland|XWayland/)
+  assert.equal(s.config.linux.protonWayland, true)
+  s.boot.platform.waylandAvailable = true
+  await s.editRunner('runner', 'wine')
+  assert.doesNotMatch(s.renderRunnerSetup(), /runner-protonWayland/)
+  await s.editRunner('runner', 'proton')
+  assert.match(s.renderRunnerSetup(), /value="on" selected/)
+  await s.editRunner('protonWayland', '')
+  assert.equal(s.config.linux.protonWayland, false)
 })
 
 test('N06 busy transitions and failed saves keep the visible, checked and launched runner identical', async () => {
