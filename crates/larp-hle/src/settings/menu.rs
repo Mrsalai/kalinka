@@ -760,18 +760,40 @@ fn change(s: &mut State, o: usize, to: Pick) {
     );
 }
 
+/// How many of the overlay's cells `text` takes. The hand-made ASCII set is
+/// one cell a character; anything else is drawn by the host's font two
+/// cells wide, so a translation is measured in cells, not bytes or
+/// characters. English is unaffected: every ASCII character is one cell.
+fn cells(text: &str) -> usize {
+    text.chars().map(|c| usize::from(1 + usize::from(!c.is_ascii()))).sum()
+}
+
 fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = vec![String::new()];
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
     for word in text.split_whitespace() {
-        let line = lines.last_mut().expect("one line at least");
-        if !line.is_empty() && line.len() + 1 + word.len() > width {
-            lines.push(word.to_owned());
-        } else {
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(word);
+        if !line.is_empty() && cells(&line) + 1 + cells(word) > width {
+            lines.push(std::mem::take(&mut line));
         }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        for c in word.chars() {
+            // A run with no spaces to break at — Chinese — is filled a
+            // character at a time, so a line never runs past the width.
+            let c_cells = 1 + usize::from(!c.is_ascii());
+            if cells(&line) + c_cells > width && !line.trim().is_empty() {
+                lines.push(line.trim_end().to_owned());
+                line.clear();
+            }
+            line.push(c);
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
     }
     lines
 }
@@ -799,9 +821,9 @@ fn when_text(when: When) -> (&'static str, Tone) {
 fn title_bar(page: usize) -> Row {
     let mut title = vec![span(1, locale::tr("Settings"), Tone::Heading)];
     // Reserve two bracket columns per tab and one space after each, in
-    // characters: a translation's tabs may be wide.
+    // cells: a translation's tabs may be wide.
     let mut column =
-        COLUMNS - PAGE_NAMES.iter().map(|name| locale::tr(name).chars().count() as u16 + 3).sum::<u16>();
+        COLUMNS - PAGE_NAMES.iter().map(|name| cells(locale::tr(name)) as u16 + 3).sum::<u16>();
     for (i, name) in PAGE_NAMES.iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let name = locale::tr(name);
@@ -810,7 +832,7 @@ fn title_bar(page: usize) -> Row {
         } else {
             format!(" {name} ")
         };
-        let width = text.chars().count() as u16 + 1;
+        let width = cells(&text) as u16 + 1;
         title.push(span(column, text, tone));
         column += width;
     }
@@ -1007,16 +1029,20 @@ fn show_controls(s: &State) {
         }
     });
     let max_status = (COLUMNS - 2) as usize;
-    let status = if status.chars().count() > max_status {
-        let tail: String = status
-            .chars()
-            .rev()
-            .take(max_status - 3)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        format!("...{tail}")
+    let status = if cells(&status) > max_status {
+        // The tail is kept, measured in cells, with an ellipsis in front:
+        // a path is read from its end.
+        let mut tail = String::new();
+        let mut used = 3;
+        for c in status.chars().rev() {
+            let c_cells = 1 + usize::from(!c.is_ascii());
+            if used + c_cells > max_status {
+                break;
+            }
+            used += c_cells;
+            tail.push(c);
+        }
+        format!("...{}", tail.chars().rev().collect::<String>())
     } else {
         status
     };

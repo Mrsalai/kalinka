@@ -233,11 +233,17 @@ mod host {
     use windows_sys::Win32::Graphics::Gdi::{
         ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
         CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteDC,
-        DeleteObject, DIB_RGB_COLORS, FF_DONTCARE, FW_NORMAL, HBITMAP, HDC, HGDIOBJ, HFONT,
-        OUT_TT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
+        DeleteObject, DIB_RGB_COLORS, FF_DONTCARE, FW_NORMAL, GetGlyphIndicesW, HBITMAP, HDC, HGDIOBJ,
+        HFONT, OUT_TT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
     };
 
     use super::Drawn;
+
+    /// `GetGlyphIndicesW`'s flag: a character the font has no glyph for is
+    /// reported as `0xFFFF` rather than drawn as the font's own box.
+    const GGI_MARK_NONEXISTING_GLYPHS: u32 = 1;
+    /// What that call writes for such a character.
+    const NO_GLYPH: u16 = 0xFFFF;
 
     /// The bitmap's side: room for the tallest character of the faces
     /// asked for.
@@ -267,6 +273,10 @@ mod host {
         font: HFONT,
         bitmap: HBITMAP,
         bits: *mut u8,
+        /// What the context had selected before, so `Drop` can put them
+        /// back: an object still selected cannot be deleted.
+        old_font: HGDIOBJ,
+        old_bitmap: HGDIOBJ,
     }
 
     impl Raster {
@@ -317,22 +327,37 @@ mod host {
                         u32::from(DEFAULT_PITCH | FF_DONTCARE),
                         name.as_ptr(),
                     );
+                    // `CreateFontW` returns a handle for a name the system
+                    // does not have, having substituted one, so asking is
+                    // not a check; a face that has no glyph for the
+                    // character is caught in `draw` instead.
                     if !made.is_null() {
                         font = made;
                         break;
                     }
                 }
-                SelectObject(dc, font as HGDIOBJ);
-                SelectObject(dc, bitmap as HGDIOBJ);
+                let old_bitmap = SelectObject(dc, bitmap as HGDIOBJ);
+                let old_font = if font.is_null() {
+                    ptr::null_mut()
+                } else {
+                    SelectObject(dc, font as HGDIOBJ)
+                };
                 SetBkMode(dc, TRANSPARENT as i32);
                 SetTextColor(dc, 0x00FF_FFFF);
-                Self { dc, font, bitmap, bits: bits.cast() }
+                Self { dc, font, bitmap, bits: bits.cast(), old_font, old_bitmap }
             }
         }
 
         /// A raster that draws nothing: every glyph is a box.
         fn broken() -> Self {
-            Self { dc: ptr::null_mut(), font: ptr::null_mut(), bitmap: ptr::null_mut(), bits: ptr::null_mut() }
+            Self {
+                dc: ptr::null_mut(),
+                font: ptr::null_mut(),
+                bitmap: ptr::null_mut(),
+                bits: ptr::null_mut(),
+                old_font: ptr::null_mut(),
+                old_bitmap: ptr::null_mut(),
+            }
         }
 
         fn draw(&mut self, c: char) -> Option<Drawn> {
@@ -342,10 +367,24 @@ mod host {
             // SAFETY: the buffer is `SIDE * SIDE` 4-byte pixels of the
             // bitmap this device context has selected.
             unsafe {
-                ptr::write_bytes(self.bits, 0, (SIDE * SIDE * 4) as usize);
                 let mut wide = [0u16; 2];
                 let text = c.encode_utf16(&mut wide);
-                if TextOutW(self.dc, 0, 0, text.as_ptr(), text.len() as i32) == 0 {
+                let asked = text.len() as i32;
+                // A face without a glyph for `c` would draw its own box;
+                // ask first, so the caller's box is the one that shows.
+                let mut indexes = [0u16; 2];
+                let got = GetGlyphIndicesW(
+                    self.dc,
+                    text.as_ptr(),
+                    asked,
+                    indexes.as_mut_ptr(),
+                    GGI_MARK_NONEXISTING_GLYPHS,
+                );
+                if got != asked as u32 || indexes[..text.len()].contains(&NO_GLYPH) {
+                    return None;
+                }
+                ptr::write_bytes(self.bits, 0, (SIDE * SIDE * 4) as usize);
+                if TextOutW(self.dc, 0, 0, text.as_ptr(), asked) == 0 {
                     return None;
                 }
             }
@@ -395,8 +434,17 @@ mod host {
             if self.dc.is_null() {
                 return;
             }
-            // SAFETY: the handles are ours and not used after this.
+            // SAFETY: the handles are ours and not used after this. What
+            // the context had selected is put back first: deleting an
+            // object that is still selected in a context fails, and the
+            // handle would leak for the thread's life.
             unsafe {
+                if !self.old_bitmap.is_null() {
+                    SelectObject(self.dc, self.old_bitmap);
+                }
+                if !self.old_font.is_null() {
+                    SelectObject(self.dc, self.old_font);
+                }
                 if !self.bitmap.is_null() {
                     DeleteObject(self.bitmap as HGDIOBJ);
                 }

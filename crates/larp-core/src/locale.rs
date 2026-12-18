@@ -64,14 +64,31 @@ pub fn active() -> Option<&'static str> {
     CODE.get_or_init(code).as_deref()
 }
 
-/// The file a pack's code is read from.
+/// The file a pack's code is read from. A code names a file and nothing
+/// more, so `..`, a separator or a drive never reach the join: `zh-CN` and
+/// `pt_BR` pass, `../../secrets` is no pack.
 pub fn path(coded: &str) -> Option<PathBuf> {
+    if !is_code(coded) {
+        return None;
+    }
     let dir = std::env::var_os("LARP_LOCALE_DIR").map(PathBuf::from).or_else(|| {
         let exe = std::env::current_exe().ok()?;
         Some(exe.parent()?.join("locales"))
     })?;
     Some(dir.join(format!("{coded}.txt")))
 }
+
+/// Whether `coded` may be used as a pack's file stem: letters, digits,
+/// `-` and `_`, of a length a language tag fits in.
+fn is_code(coded: &str) -> bool {
+    (1..=16).contains(&coded.len())
+        && coded.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// A pack may not be larger than this. A language pack is a few tens of
+/// kilobytes; the file is read whole at the first lookup, so a file
+/// pointing at something else is passed over rather than read.
+const MAX_PACK: u64 = 1 << 20;
 
 /// The code `LARP_LOCALE` names; `auto` or nothing takes the system's UI
 /// language, and a code with no file behind it is no pack.
@@ -103,24 +120,37 @@ fn load() -> HashMap<&'static str, &'static str> {
     let Some(file) = path(&coded) else {
         return HashMap::new();
     };
+    let Ok(meta) = std::fs::metadata(&file) else {
+        return HashMap::new();
+    };
+    if meta.len() > MAX_PACK {
+        return HashMap::new();
+    }
     let Ok(text) = std::fs::read_to_string(&file) else {
         return HashMap::new();
     };
-    parse(&text)
+    // One leak for the whole file, not one a line: every key and value in
+    // the map points into this string, which lives as long as the
+    // process does.
+    let text: &'static str = Box::leak(text.into_boxed_str());
+    parse(text)
 }
 
 /// `English text = translation` a line, both sides trimmed; `#`, blank
 /// lines, and a line without `=` or with an empty side are passed over, so
 /// one bad line never costs the rest.
-fn parse(text: &str) -> HashMap<&'static str, &'static str> {
+///
+/// The split is at the first ` = `, or at the first `=` when a line has no
+/// spaced one, which keeps an English side's own `=` (`KeyboardDriving=1`)
+/// in the key. A key that itself carries ` = ` therefore has to be written
+/// with the bare `=`, as the packs in `locales/` are.
+fn parse<'a>(text: &'a str) -> HashMap<&'a str, &'a str> {
     let mut map = HashMap::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        // ` = ` first, so an English line's own `=` (`KeyboardDriving=1`)
-        // stays in the key; a line without the spaces still splits.
         let Some((from, to)) = line.split_once(" = ").or_else(|| line.split_once('=')) else {
             continue;
         };
@@ -128,8 +158,6 @@ fn parse(text: &str) -> HashMap<&'static str, &'static str> {
         if from.is_empty() || to.is_empty() {
             continue;
         }
-        let from: &'static str = Box::leak(from.to_owned().into_boxed_str());
-        let to: &'static str = Box::leak(to.to_owned().into_boxed_str());
         map.insert(from, to);
     }
     map
@@ -146,5 +174,24 @@ mod tests {
         assert_eq!(map.get("Window mode"), Some(&"窗口模式"));
         assert_eq!(map.get("Borderless"), Some(&"无边框"));
         assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn a_code_names_a_file_and_nothing_else() {
+        let name = super::path("zh-CN").and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+        assert_eq!(name.as_deref(), Some("zh-CN.txt"));
+        for bad in ["", "..", "../..", "../x", "a/b", "a\\b", "C:zh", "zh CN", "zh-CN-and-then-some-more"] {
+            assert!(super::path(bad).is_none(), "{bad} was taken as a code");
+        }
+    }
+
+    #[test]
+    fn a_key_and_its_value_point_into_the_file_once() {
+        let text = String::from("Window mode = 窗口模式\nBorderless = 无边框\n");
+        let map = parse(&text);
+        // The map borrows the text it was parsed from: no copy is kept, so
+        // the two sides are slices of that one string.
+        assert!(map.keys().all(|k| text.contains(*k)));
+        assert!(map.values().all(|v| text.contains(*v)));
     }
 }
