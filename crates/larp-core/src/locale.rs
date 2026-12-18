@@ -42,6 +42,22 @@ pub fn tf(template: &'static str, arg: impl std::fmt::Display) -> String {
     tr(template).replacen("{}", &arg.to_string(), 1)
 }
 
+/// A template with two `{}` holes, filled left to right; a translation may
+/// move them, or drop one.
+pub fn tf2(template: &'static str, a: impl std::fmt::Display, b: impl std::fmt::Display) -> String {
+    tf(template, a).replacen("{}", &b.to_string(), 1)
+}
+
+/// A template with three `{}` holes, filled left to right.
+pub fn tf3(
+    template: &'static str,
+    a: impl std::fmt::Display,
+    b: impl std::fmt::Display,
+    c: impl std::fmt::Display,
+) -> String {
+    tf2(template, a, b).replacen("{}", &c.to_string(), 1)
+}
+
 /// The code of the pack in use, for the log; `None` when the text is
 /// English.
 pub fn active() -> Option<&'static str> {

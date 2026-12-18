@@ -499,32 +499,23 @@ impl Diagnosis {
                     VramFix::TextureDetail => locale::tr("lower Texture detail or DLSS"),
                 };
                 match usage {
-                    Some(u) => format!(
-                        "{} ({:.1}/{:.1} GB) - {fix}",
-                        locale::tr("VRAM FULL"),
-                        gb(u.used),
-                        gb(u.budget)
+                    Some(u) => locale::tf3(
+                        "VRAM FULL ({}/{} GB) - {}",
+                        format!("{:.1}", gb(u.used)),
+                        format!("{:.1}", gb(u.budget)),
+                        fix,
                     ),
-                    None => format!("{} - {fix}", locale::tr("VRAM FULL")),
+                    None => locale::tf("VRAM FULL - {}", fix),
                 }
             }
-            Diagnosis::LowMemory { left, shared: false } => {
-                format!(
-                    "{} ({:.1} GB) - {}",
-                    locale::tr("LOW MEMORY"),
-                    gb(left),
-                    locale::tr("close background apps")
-                )
-            }
-            Diagnosis::LowMemory { left, shared: true } => {
-                format!(
-                    "{} ({:.1} GB, {}) - {}",
-                    locale::tr("LOW MEMORY"),
-                    gb(left),
-                    locale::tr("shared GPU"),
-                    locale::tr("close background apps")
-                )
-            }
+            Diagnosis::LowMemory { left, shared: false } => locale::tf(
+                "LOW MEMORY ({} GB left) - close background apps",
+                format!("{:.1}", gb(left)),
+            ),
+            Diagnosis::LowMemory { left, shared: true } => locale::tf(
+                "LOW MEMORY ({} GB shared GPU left) - close background apps",
+                format!("{:.1}", gb(left)),
+            ),
             Diagnosis::CompilingShaders { left } => locale::tf("Preparing pipelines ({} left)", left),
             Diagnosis::FrameCap { cap } if cap >= HIGHEST_CAP => {
                 locale::tf("Capped at {} FPS (F10 -> Frame-rate cap)", cap)
@@ -536,7 +527,7 @@ impl Diagnosis {
                     GpuFix::FrameGeneration => locale::tr("enable Frame Gen or lower DLSS mode"),
                     GpuFix::Resolution => locale::tr("lower DLSS mode or resolution"),
                 };
-                format!("{} ({busy:.0}%) - {fix}", locale::tr("GPU busy"))
+                locale::tf2("GPU ({}% busy) - {}", format!("{busy:.0}"), fix)
             }
             Diagnosis::CpuBound { busy, frame_generation } => {
                 let fix = if frame_generation {
@@ -544,7 +535,7 @@ impl Diagnosis {
                 } else {
                     locale::tr("enable Frame Gen (lower graphics won't help)")
                 };
-                format!("{} ({busy:.0}%) - {fix}", locale::tr("CPU bound"))
+                locale::tf2("CPU (GPU {}% busy) - {}", format!("{busy:.0}"), fix)
             }
         }
     }
@@ -554,17 +545,17 @@ impl Diagnosis {
     pub fn short(&self) -> String {
         match *self {
             Diagnosis::Measuring => "-".into(),
-            Diagnosis::VramFull { usage: Some(u), .. } => {
-                format!("{} {:.1}/{:.1} GB", locale::tr("VRAM"), gb(u.used), gb(u.budget))
-            }
-            Diagnosis::VramFull { usage: None, .. } => {
-                format!("{} {}", locale::tr("VRAM"), locale::tr("full"))
-            }
+            Diagnosis::VramFull { usage: Some(u), .. } => locale::tf2(
+                "VRAM {}/{} GB",
+                format!("{:.1}", gb(u.used)),
+                format!("{:.1}", gb(u.budget)),
+            ),
+            Diagnosis::VramFull { usage: None, .. } => locale::tr("VRAM full").into(),
             Diagnosis::LowMemory { left, shared: false } => {
-                format!("{} {:.1} GB", locale::tr("RAM"), gb(left))
+                locale::tf("RAM {} GB left", format!("{:.1}", gb(left)))
             }
             Diagnosis::LowMemory { left, shared: true } => {
-                format!("{} {:.1} GB", locale::tr("shared"), gb(left))
+                locale::tf("shared {} GB left", format!("{:.1}", gb(left)))
             }
             Diagnosis::CompilingShaders { left } if left > 999_999 => {
                 locale::tr("999k+ pipelines left").into()

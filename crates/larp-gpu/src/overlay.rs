@@ -697,7 +697,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             // The glyph sits in the middle of the cells it takes.
             let left = look.margin
                 + column * CELL_W
-                + (cells * CELL_W).saturating_sub(glyph.width as u32) / 2 * big;
+                + (cells * CELL_W).saturating_sub(glyph.width as u32 * big) / 2;
             // The picture's pixels for one of the glyph's.
             let k = look.scale * big as f32;
             let (x0, y0) = (px(left), px(top));
@@ -1546,6 +1546,32 @@ mod theme_tests {
             let i = (y * image.width + x) as usize;
             image.pixels[i] != blank.pixels[i]
         }));
+    }
+
+    #[test]
+    fn a_doubled_head_glyph_keeps_its_share_of_the_cells() {
+        // A head row's first span is drawn twice as large, and its cells are
+        // counted at that size too. The offset that centres a glyph has to
+        // grow with the cells exactly once, not twice.
+        let look = Look::corner(1.0);
+        let ink = |head: bool| {
+            let band = if head { Band::Head } else { Band::Plain };
+            let mut panel = Panel { columns: 8, rows: vec![Row { band, spans: vec![] }] };
+            let blank = raster(&panel, look);
+            panel.rows[0].spans.push(Span { column: 0, text: "H".into(), tone: Tone::Text });
+            let image = raster(&panel, look);
+            let left = (0..image.width)
+                .find(|&x| {
+                    (0..image.height).any(|y| {
+                        let i = (y * image.width + x) as usize;
+                        image.pixels[i] != blank.pixels[i]
+                    })
+                })
+                .expect("the glyph leaves ink");
+            i64::from(left) - i64::from(look.margin)
+        };
+        assert_eq!(ink(false), 1, "10 of 12 in one cell leaves one either side");
+        assert_eq!(ink(true), 2 * ink(false), "20 of 24 in two cells leaves two");
     }
 
     #[test]

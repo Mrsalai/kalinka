@@ -2561,7 +2561,7 @@ fn progress_panel(text: ProgressText, made: u64, of: u64, pressure: Option<Press
             band: Band::Plain,
             spans: vec![Span {
                 column: 0,
-                text: format!("{}: {} · {} {}", larp_core::locale::tr("Low"), resource, slots, workers),
+                text: larp_core::locale::tf3("Low {} - up to {} {}", resource, slots, workers),
                 tone: Tone::Value,
             }],
         });
