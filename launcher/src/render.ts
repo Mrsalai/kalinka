@@ -228,6 +228,35 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (state.config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
     return { disabled: true }
   }
+
+  const steam = state.config.launch
+  if (key.startsWith('steam') && key !== 'steamController' && !steam.steamController) {
+    return { disabled: true, offHint: t('Enable Steam Controller 2026 first.') }
+  }
+  if (key === 'steamHapticIntensity' && !steam.steamHaptics) {
+    return { disabled: true, offHint: t('Enable Trackpad Haptics to adjust intensity.') }
+  }
+  if (key === 'steamGripRumbleIntensity' && !steam.steamGripRumble) {
+    return { disabled: true, offHint: t('Enable Grip Rumble to adjust intensity.') }
+  }
+  if (['steamLeftMode', 'steamLeftAlgorithm', 'steamLeftSensitivity', 'steamLeftDeadzone'].includes(key)
+      && !steam.steamLeftEnabled) {
+    return { disabled: true, offHint: t('Enable the left touchpad to configure these options.') }
+  }
+  if (['steamLeftAlgorithm', 'steamLeftSensitivity'].includes(key) && steam.steamLeftMode !== 'analog') {
+    return { disabled: true, offHint: t('Select Analog Stick mode to configure these options.') }
+  }
+  if (key === 'steamRightSensitivity' && !steam.steamRightEnabled) {
+    return { disabled: true, offHint: t('Enable Right Touchpad Camera to adjust sensitivity.') }
+  }
+  if ([
+    'steamGyroSensitivity', 'steamGyroDeadzone', 'steamGyroInvertX', 'steamGyroInvertY',
+    'steamGyroRightPad', 'steamGyroRightStick', 'steamGyroLeftStick',
+    'steamGyroLeftGrip', 'steamGyroRightGrip',
+  ].includes(key) && !steam.steamGyroEnabled) {
+    return { disabled: true, offHint: t('Enable Gyroscope Camera to configure these options.') }
+  }
+
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
   const fgOff = fg === 'default' || fg === 'off'
