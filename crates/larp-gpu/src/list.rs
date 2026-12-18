@@ -1197,6 +1197,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         (spare, std::mem::take(&mut list.pristine))
     };
     with_state(this, |host, state| {
+        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset_for_recording(spare);
         crate::cardzones::own(host, crate::cardzones::START);
         if pristine {
