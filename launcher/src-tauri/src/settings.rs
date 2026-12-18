@@ -231,19 +231,38 @@ fn comment_only(line: &str) -> Option<String> {
     Some(format!("{leading}{}", &value[i..]))
 }
 
-pub(crate) fn valid_choice(def: &title::Setting, value: &str) -> bool {
-    value == DEFAULT || def.choices.iter().any(|choice| choice.text == value)
+/// The stored spelling of a saved value: `default` or a choice's name. A
+/// choice's plain number (`2` for `high`) is accepted too, since profiles
+/// saved while a setting listed bare numbers keep them after it gains names.
+pub(crate) fn choice_text(def: &title::Setting, value: &str) -> Option<&'static str> {
+    if value == DEFAULT {
+        return Some(DEFAULT);
+    }
+    def.choices
+        .iter()
+        .find(|choice| choice.text == value)
+        .or_else(|| {
+            def.choices
+                .iter()
+                .find(|choice| choice.value.to_string() == value)
+        })
+        .map(|choice| choice.text)
 }
 
 fn rewrite(text: &str, changes: &Values) -> Result<String> {
     let defs: HashMap<_, _> = launcher_settings().map(|def| (def.key, def)).collect();
-    for (key, value) in changes {
-        let def = defs
-            .get(key.as_str())
-            .with_context(|| format!("Unknown setting {key}"))?;
-        ensure!(!def.at_launch(), "{key} is a launch setting");
-        ensure!(valid_choice(def, value), "Invalid value for {}", def.label);
-    }
+    let changes = changes
+        .iter()
+        .map(|(key, value)| {
+            let def = defs
+                .get(key.as_str())
+                .with_context(|| format!("Unknown setting {key}"))?;
+            ensure!(!def.at_launch(), "{key} is a launch setting");
+            let text = choice_text(def, value)
+                .with_context(|| format!("Invalid value for {}", def.label))?;
+            Ok((key.clone(), text.to_owned()))
+        })
+        .collect::<Result<Values>>()?;
 
     let source = text.trim_start_matches('\u{feff}');
     let bom = &text[..text.len() - source.len()];
@@ -519,6 +538,26 @@ mod tests {
         }
         for invalid in ["69", "121", "90.5", "NaN"] {
             assert!(rewrite(text, &change(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn saved_numbers_resolve_to_their_named_levels() {
+        // A number names exactly one level and never another level's name.
+        for def in launcher_settings() {
+            for choice in def.choices {
+                let number = choice.value.to_string();
+                let text = choice_text(def, &number).unwrap();
+                let level = def.choices.iter().find(|c| c.text == text).unwrap();
+                assert_eq!(level.value, choice.value, "{} {number}", def.key);
+            }
+        }
+        let key = "directional_screen_space_shadow_quality";
+        let text = apply_profile("[untested]\n", &Values::from([(key.into(), "2".into())])).unwrap();
+        assert!(text.contains(&format!("{key} = high")), "{text}");
+        assert_eq!(parse(&text)[key], "high");
+        for bad in ["4", "2.0", "-1", "High", ""] {
+            assert!(apply_profile("", &Values::from([(key.into(), bad.into())])).is_err(), "{bad}");
         }
     }
 

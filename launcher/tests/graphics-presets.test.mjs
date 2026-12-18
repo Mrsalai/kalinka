@@ -4,7 +4,7 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
-import { defaultUpscalerMode, launchFields, outputSize, segmentedTitleControls } from '../src/controls.ts'
+import { advancedShadowFields, defaultUpscalerMode, launchFields, outputSize, segmentedTitleControls } from '../src/controls.ts'
 
 const source = modules.find(m => m.fileName === 'graphics-presets.ts')
 const names = ['runtimeInstallStatus', 'runtimePercent', 'drawRuntimeProgress', 'frameGenProvider', 'warnNeuralRendering', 'launchHook', 'selectedLaunchHook', 'unlockerRelevant', 'selectedFrameGenProvider', 'neuralRenderingWarning', 'settingValue', 'dlssFgStackState', 'renderPresetRow', 'graphicsSummary',
@@ -30,7 +30,7 @@ function fixture(arch = 'ampere') {
     values: { frame_rate: '40', motion_blur: 'on', depth_of_field: 'off', hdr: 'on', gamma: '10', panel_scale: '75%' },
     hdrSliderFields: [], writes: [], pendingSettingWrites: {}, packages: [], runtimesChecked: true,
     t, tx: t, listSeparator: () => ', ', esc: String, icons: {}, launchFields, consoleField: launchFields.find(f => f.key === 'console'),
-    isLaunchModified: () => false, defaultUpscalerMode, outputSize, segmentedTitleControls,
+    isLaunchModified: () => false, advancedShadowFields, defaultUpscalerMode, outputSize, segmentedTitleControls,
     isNvidiaGpu: () => arch !== 'rdna3', isBusyProcess: () => false, getFieldDimState: () => ({ disabled: false }),
     renderFitHint: () => '', renderResolutionSelectHtml: () => app.defaultResolutionLabel(),
     renderProfileSelect: () => '<select>',
@@ -357,6 +357,7 @@ test('experimental reset keeps curated Pro controls and targeted runtime install
     const app = fixture(arch)
     app.applyConsoleProfile('ps5-pro')
     app.values.lod_scale = '2'
+    app.values.directional_shadow_quality = 'ultra'
     assert.equal(app.experimentalOverrides().length, 1)
     app.resetExperimental()
     assert.equal(app.activeConsoleProfile(), 'ps5-pro')

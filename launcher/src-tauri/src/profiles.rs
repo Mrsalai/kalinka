@@ -234,7 +234,7 @@ fn read_profile(path: &Path) -> Result<ProfileFile> {
         };
         let value = serde_json::from_str::<String>(raw)
             .ok()
-            .filter(|v| settings::valid_choice(def, v))
+            .and_then(|v| settings::choice_text(def, &v).map(str::to_owned))
             .ok_or_else(|| {
                 field_error(
                     "invalid",
@@ -528,6 +528,44 @@ mod tests {
             assert!(edit(base, config.clone(), action).is_err());
             assert_eq!(Config::load(base).unwrap().active_profile, "Mine");
             assert_eq!(fs::read(settings::path(&dir)).unwrap(), applied);
+        }
+    }
+
+    #[test]
+    fn numbered_levels_from_older_profiles_import_and_switch_as_names() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut config = Config::default();
+        config.paths.data_dir = base.join("data");
+        config.save(base).unwrap();
+        let ini = settings::path(&crate::config::data_dir(&config.paths.data_dir).unwrap());
+        let file = base.join("Old.json");
+        let profile = |value: &str| {
+            format!(
+                r#"{{"name":"Old","launch":{{}},"settings":{{"directional_screen_space_shadow_quality":"{value}","shadow_soft_shadows":"1"}}}}"#
+            )
+        };
+        fs::write(&file, profile("2")).unwrap();
+        let imported = read_profile(&file).unwrap();
+        assert_eq!(imported.settings["directional_screen_space_shadow_quality"], "high");
+        assert_eq!(imported.settings["shadow_soft_shadows"], "medium");
+        let (config, values) = edit(base, config, Action::Import(file.clone())).unwrap();
+        assert_eq!(values["directional_screen_space_shadow_quality"], "high");
+        assert_eq!(values["shadow_soft_shadows"], "medium");
+
+        // A copy saved by the previous launcher keeps the number until it is selected.
+        let (mut config, _) = edit(base, config, Action::Select("Default".into())).unwrap();
+        config.profiles.get_mut("Old").unwrap().settings.insert(
+            "directional_screen_space_shadow_quality".into(),
+            "3".into(),
+        );
+        let (_, values) = edit(base, config, Action::Select("Old".into())).unwrap();
+        assert_eq!(values["directional_screen_space_shadow_quality"], "ultra");
+        assert!(fs::read_to_string(&ini).unwrap().contains("directional_screen_space_shadow_quality = ultra"));
+
+        for bad in ["4", "2.0", "-1", " 2", "high2"] {
+            fs::write(&file, profile(bad)).unwrap();
+            assert!(read_profile(&file).is_err(), "{bad}");
         }
     }
 
