@@ -1,6 +1,7 @@
-//! XeFG's interpolation on a compute queue of its own (the default;
-//! `LARP_XEFG_QUEUE=graphics` keeps it on the graphics queue): the command
-//! lists it records there.
+//! XeFG's interpolation on a compute queue (`LARP_XEFG_QUEUE=own` for its own
+//! HIGH-priority queue, `host` for the shared host compute queue; unset or
+//! `graphics` keeps the legacy graphics queue): the command lists it records
+//! there.
 //!
 //! XeFG records its interpolation (compute passes) on the queue it is made
 //! with, but it makes every command allocator and list DIRECT. A list's type
@@ -168,6 +169,16 @@ unsafe fn patch(slot: *mut usize, hook: usize, keep: &AtomicUsize) -> bool {
     true
 }
 
+/// Offset into XeFG's image of the first frame on the stack inside it:
+/// `start` is the image base, `end` its end. The nearest (innermost) caller
+/// in the image names the place that asked for the allocator or list.
+fn site_offset(frames: &[usize], start: usize, end: usize) -> Option<usize> {
+    if start >= end {
+        return None;
+    }
+    frames.iter().copied().find(|&f| (start..end).contains(&f)).map(|f| f - start)
+}
+
 /// The type for a call asking for `ty`: retyped when it comes from one of
 /// XeFG's known places (the first frame up inside its image).
 fn for_caller(ty: D3D12_COMMAND_LIST_TYPE) -> D3D12_COMMAND_LIST_TYPE {
@@ -176,11 +187,13 @@ fn for_caller(ty: D3D12_COMMAND_LIST_TYPE) -> D3D12_COMMAND_LIST_TYPE {
         return ty;
     }
     let (start, end) = (XESS.0.load(Ordering::Acquire), XESS.1.load(Ordering::Acquire));
-    let mut frames = [null_mut::<c_void>(); 16];
-    // SAFETY: a buffer of the length given.
-    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), null_mut()) };
-    let site = frames[..usize::from(n)].iter().map(|&f| f as usize).find(|f| (start..end).contains(f));
-    site.map_or(ty, |site| retyped(ty, site - start, SITES.get().copied().unwrap_or_default()))
+    let mut frames = [0usize; 16];
+    // SAFETY: a buffer of the length given, written as return addresses.
+    let n = unsafe {
+        RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr().cast(), null_mut())
+    };
+    site_offset(&frames[..usize::from(n)], start, end)
+        .map_or(ty, |site| retyped(ty, site, SITES.get().copied().unwrap_or_default()))
 }
 
 unsafe extern "system" fn allocator(this: *mut c_void, ty: D3D12_COMMAND_LIST_TYPE, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
@@ -218,7 +231,7 @@ unsafe extern "system" fn list1(
 
 #[cfg(test)]
 mod tests {
-    use super::{KNOWN, known, retyped};
+    use super::{KNOWN, known, retyped, site_offset};
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_DIRECT,
     };
@@ -239,5 +252,23 @@ mod tests {
         assert_eq!(known(0x69cb_0f4d, 0x015e_d000).map(|b| b.sites.len()), Some(3));
         assert!(known(0x69cb_0f4d, 0x015e_e000).is_none());
         assert!(known(0x69cb_0f4e, 0x015e_d000).is_none());
+    }
+
+    #[test]
+    fn the_nearest_caller_inside_xefgs_image_names_the_site() {
+        let start = 0x1000_0000usize;
+        let end = start + 0x015e_d000;
+        // Callers outside the image come first on the stack; the first frame
+        // inside it is the site, whatever deeper XeFG frames follow.
+        assert_eq!(site_offset(&[0x7ff0_1000, start + 0x20_a3e8, start + 0x20_0000], start, end), Some(0x20_a3e8));
+        assert_eq!(site_offset(&[start + 0x20_fb32, start + 0x20_a3e8], start, end), Some(0x20_fb32));
+        // Image start is inside, image end is not.
+        assert_eq!(site_offset(&[start], start, end), Some(0));
+        assert_eq!(site_offset(&[end], start, end), None);
+        // Nothing inside the image, or no frames: no site.
+        assert_eq!(site_offset(&[0x7ff0_1000, 0x7ff0_2000], start, end), None);
+        assert_eq!(site_offset(&[], start, end), None);
+        // An empty range matches nothing (the image base is not known yet).
+        assert_eq!(site_offset(&[start], start, start), None);
     }
 }

@@ -18095,6 +18095,7 @@ impl Host {
                 presented(p.swap_chain.Present(sync_interval, flags));
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {
+                    crate::xefg::order_graphics_after(&self.queues[crate::queues::GRAPHICS]);
                     crate::xefg::after_present();
                 }
                 if flown != 0 {
@@ -18189,7 +18190,11 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let compute = crate::xefg::queue_for(&self.device, &self.queues[crate::queues::COMPUTE]);
+            let compute = if crate::xefg::on() {
+                crate::xefg::queue_for(&self.device, &self.queues[crate::queues::COMPUTE])
+            } else {
+                None
+            };
             let shared = compute.is_some();
             let queue = compute.unwrap_or(&self.queues[crate::queues::GRAPHICS]);
             let swap_chain = if let Some(intel) =
