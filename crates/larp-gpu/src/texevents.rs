@@ -1025,18 +1025,29 @@ fn shown_bucket(handle: u64) -> usize {
     (handle.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 53) as usize
 }
 
+/// Called only while holding the `REGISTRY` mutex. Uses saturating arithmetic
+/// with a plain `Release` store (no concurrent writers) so buckets can never
+/// wrap in release builds.
 #[inline]
 fn shown_inc(tracked: bool, handle: u64) {
     if tracked {
-        SHOWN_COUNTS[shown_bucket(handle)].fetch_add(1, std::sync::atomic::Ordering::Release);
+        let slot = &SHOWN_COUNTS[shown_bucket(handle)];
+        let cur = slot.load(std::sync::atomic::Ordering::Relaxed);
+        slot.store(cur.saturating_add(1), std::sync::atomic::Ordering::Release);
     }
 }
 
+/// Called only while holding the `REGISTRY` mutex. Guards against release-mode
+/// underflow wrap while preserving the `debug_assert!` invariant check.
 #[inline]
 fn shown_dec(tracked: bool, handle: u64) {
     if tracked {
-        let prev = SHOWN_COUNTS[shown_bucket(handle)].fetch_sub(1, std::sync::atomic::Ordering::Release);
-        debug_assert!(prev > 0, "texevents: SHOWN_COUNTS underflow for handle {handle:#x}");
+        let slot = &SHOWN_COUNTS[shown_bucket(handle)];
+        let cur = slot.load(std::sync::atomic::Ordering::Relaxed);
+        debug_assert!(cur > 0, "texevents: SHOWN_COUNTS underflow for handle {handle:#x}");
+        if cur > 0 {
+            slot.store(cur - 1, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -6788,8 +6799,6 @@ mod registry_tests {
         // Simulate a second live binding while the previous lingering entry is still present
         // so release() takes the `r.lingering.insert(...).is_some()` replacement branch.
         super::with_registry(|r| {
-            let mut desc = [0; 16];
-            desc[10] = addr2;
             r.by_handle.insert(
                 handle,
                 Shown { address: u64::from(addr2), key: [0; 14], view: [0; 10], resolved: [0; 10] },
