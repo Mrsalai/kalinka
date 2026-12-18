@@ -281,6 +281,16 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    #[cfg(windows)]
+    {
+        larp_hle::manual_gearbox::load_settings(
+            larp_hle::runtime::title().settings_file().with_file_name("manual-gearbox.ini"),
+        );
+        if hash.eq_ignore_ascii_case(larp_hle::manual_gearbox::SUPPORTED_BUILD_HASH) {
+            // SAFETY: the image matches the verified build hash and title code has not started.
+            unsafe { larp_hle::manual_gearbox::install(image.base()) };
+        }
+    }
     larp_loader::report_crashes();
     if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
         if larp_loader::enable_parachute_guard(&hash, image.base()) {

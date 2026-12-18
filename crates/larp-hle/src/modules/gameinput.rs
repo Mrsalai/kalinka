@@ -1895,7 +1895,23 @@ impl Hub {
             Default::default()
         };
         let chord = host_pad.buttons & (VIEW | MENU) == (VIEW | MENU) && menu_chord(&pads, hid_ps_pad);
-        let (pad, keys) = hotkeys_and_menu(host_pad, keys, back, chord);
+        let (pad, mut keys) = hotkeys_and_menu(host_pad, keys, back, chord);
+        #[cfg(windows)]
+        let pad = pad.map(|mut pad| {
+            let mut raw_keys: Vec<u8> = keys.iter().map(|key| key.virtual_key).collect();
+            let (buttons, left_trigger, right_trigger) = crate::manual_gearbox::filter_input(
+                pad.buttons,
+                pad.left_trigger,
+                pad.right_trigger,
+                &mut raw_keys,
+                Instant::now(),
+            );
+            pad.buttons = buttons;
+            pad.left_trigger = left_trigger;
+            pad.right_trigger = right_trigger;
+            keys.retain(|key| raw_keys.contains(&key.virtual_key));
+            pad
+        });
         // A full push at 25% no longer clears pressed()'s threshold. Use
         // the original reading for prompt arbitration even with keys held.
         let pad_pressed = pad.is_some_and(|p| p.pressed());

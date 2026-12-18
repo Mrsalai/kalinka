@@ -48,6 +48,17 @@ pub type Before = unsafe extern "C" fn(*mut Regs);
 /// its `rax`, and the slot to write the real return address into.
 pub type After = unsafe extern "C" fn(u64, *mut u64);
 
+/// Reads the low `f32` of saved `xmm{n}` (`0..6`) from a [`Before`] hook's [`Regs`].
+///
+/// # Safety
+/// `regs` must be the pointer passed to a [`Before`] callback by this module's thunk.
+pub unsafe fn saved_xmm_f32(regs: *const Regs, n: usize) -> f32 {
+    assert!(n < 6, "the thunk saves xmm0-5 only");
+    // SAFETY: `before_thunk` allocates `0x88` bytes below `Regs` and stores
+    // `xmm0..5` at `[rsp + 0x20 + 0x10 * n]`, which is `regs - 0x68 + 0x10 * n`.
+    unsafe { ((regs as *const u8).sub(0x68).add(0x10 * n) as *const f32).read_unaligned() }
+}
+
 /// Whether `code` (5 bytes at address `site`) is `call target`.
 pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
     code.len() >= 5
@@ -213,4 +224,42 @@ pub fn after_stub(after: After) -> Result<usize> {
     NEAR.store(stub, Ordering::Relaxed);
     made.push((after as usize, stub));
     Ok(stub)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_xmm_f32_reads_thunk_slots() {
+        #[repr(C, align(16))]
+        struct Frame {
+            xmm_area: [u8; 0x88],
+            regs: Regs,
+        }
+        let mut frame = Frame {
+            xmm_area: [0u8; 0x88],
+            regs: Regs {
+                r11: 0,
+                r10: 0,
+                r9: 0,
+                r8: 0,
+                rdx: 0,
+                rcx: 0,
+                rax: 0,
+                flags: 0,
+                ret: 0,
+            },
+        };
+        let expected = [0.25f32, 0.5, 0.75, 1.0, -2.5, 42.125];
+        for (n, &val) in expected.iter().enumerate() {
+            let off = 0x20 + 0x10 * n;
+            frame.xmm_area[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        for (n, &val) in expected.iter().enumerate() {
+            // SAFETY: `frame` matches `before_thunk`'s stack layout (`0x88` bytes below `Regs`).
+            let got = unsafe { saved_xmm_f32(&raw const frame.regs, n) };
+            assert_eq!(got, val);
+        }
+    }
 }

@@ -13,6 +13,8 @@
 
 pub mod firstperson;
 mod host;
+#[cfg(windows)]
+pub mod manual_gearbox;
 pub mod modules;
 pub mod mouselook;
 pub mod native_actions;
