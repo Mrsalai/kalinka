@@ -6,7 +6,8 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 import {
-  dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys, percentageSlider, segmentedTitleControls,
+  dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys, percentageSlider,
+  segmentedTitleControls, steamControllerFields,
 } from '../src/controls.ts'
 import { LAUNCHER_LANGUAGES, setLanguage, t } from '../src/i18n.ts'
 import {
@@ -66,13 +67,14 @@ test('Game pairs the experimental rain toggle with its live F10 override', () =>
 
 const stickKeys = ['left_stick_sensitivity', 'left_stick_curve', 'right_stick_sensitivity', 'right_stick_curve']
 
-test('Controller lists each live stick setting exactly once after DualSense', () => {
+test('Controller includes DualSense, stick, and Steam Controller settings exactly once', () => {
   const sections = settingsSections(definitions)
-  assert.deepEqual(sections.find(s => s.id === 'controller').keys, [...dualsenseFields, ...stickKeys])
-  for (const key of stickKeys) {
+  const expected = [...dualsenseFields, ...stickKeys, ...steamControllerFields]
+  assert.deepEqual(sections.find(s => s.id === 'controller').keys, expected)
+  for (const key of expected) {
     assert.equal(sections.flatMap(s => s.keys).filter(k => k === key).length, 1, key)
-    assert.equal(regular.find(m => m[1] === key)[3], 'Now', key)
   }
+  for (const key of stickKeys) assert.equal(regular.find(m => m[1] === key)[3], 'Now', key)
 })
 
 test('both curve controls select Linear for missing and explicit linear values', () => {
