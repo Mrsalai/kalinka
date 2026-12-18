@@ -1,6 +1,8 @@
 //! The engine's compute producers, replaced (`LARP_NATIVE_COMPUTE=1`): the
-//! binding flush `0248C2A0(context)` and the direct dispatch
-//! `00056A20(context, x, y, z)`.
+//! binding flush `0248C2A0(context)` and the three functions that dispatch:
+//! `00056A20(context, x, y, z)`, `0248CA90(context, buffer, offset)` with the
+//! groups in a buffer object, and `0248CBE0(context, address, offset)` with
+//! them in the frame's memory.
 //!
 //! The flush looks at the context's dirty bits and states what changed:
 //! the pipeline, the view tables, the root views and the constants. Ours
@@ -25,7 +27,9 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::A
 
 const FLUSH: usize = 0x248_C2A0;
 const DISPATCH: usize = 0x5_6A20;
-/// Both begin with eight pushes; the first four (r15, r14, r13, r12).
+const INDIRECT: usize = 0x248_CA90;
+const INDIRECT_AT: usize = 0x248_CBE0;
+/// All begin with eight pushes; the first four (r15, r14, r13, r12).
 const ENTRY: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
 
 /// The engine's functions and globals used.
@@ -35,9 +39,14 @@ const TABLE_MEMORY: usize = 0x248_4AA0;
 const TABLE_FILL: usize = 0x4D9_EFC0;
 const TABLE_WINDOW: usize = 0x75E_73B0;
 const DISPATCH_BITS: usize = 0x615_C3A0;
+/// The signature of one dispatch; the resource over the frame's memory, and
+/// the address it begins at.
+const SIGNATURE: usize = 0x75E_75F0;
+const FRAME_BUFFER: usize = 0x75D_F108;
+const FRAME_START: usize = 0x75D_F140;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static ORIGINAL: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 /// 1: ours; 2: the engine's, compared.
 static WAY: AtomicU8 = AtomicU8::new(0);
 
@@ -261,8 +270,10 @@ fn compare(expected: &[Call], made: &[Call]) {
     }
 }
 
-extern "system" fn dispatch(context: usize, x: u32, y: u32, z: u32) -> u64 {
-    // SAFETY: called as the engine calls its function.
+/// Before a dispatch of `context`: the bits collected, the engine's own hook,
+/// the flush. The open list.
+unsafe fn prepare(context: usize) -> usize {
+    // SAFETY: the context of this thread, its fields and its hook.
     unsafe {
         let list = list_of(context);
         // The bits collected at +0x20 join, what the mask leaves of them.
@@ -287,11 +298,45 @@ extern "system" fn dispatch(context: usize, x: u32, y: u32, z: u32) -> u64 {
         if bits[1] & BOTH != 0 {
             put(context + 0x1_2520, get::<u64>(context + 0x1_2520) | BOTH);
         }
+        list
+    }
+}
+
+extern "system" fn dispatch(context: usize, x: u32, y: u32, z: u32) -> u64 {
+    // SAFETY: called as the engine calls its function.
+    unsafe {
+        let list = prepare(context);
         method!(list, 0x70, u32, u32, u32)(list, x, y, z)
     }
 }
 
-/// Replaces both in the image at `base` if the run asked for it. Call before
+/// One dispatch with its groups at `offset` of `arguments`, no count.
+unsafe fn execute(list: usize, arguments: usize, offset: u64) -> u64 {
+    // SAFETY: the list's `ExecuteIndirect` with the engine's signature.
+    unsafe { method!(list, 0x1E8, usize, u32, usize, u64, usize, u64)(list, get(engine(SIGNATURE)), 1, arguments, offset, 0, 0) }
+}
+
+/// `buffer`: +0x10 flags, +0x14 where it begins in its resource if one of
+/// 0x2040 is set, +0x20 the resource.
+extern "system" fn indirect(context: usize, buffer: usize, offset: u32) -> u64 {
+    // SAFETY: as above, and the buffer object passed.
+    unsafe {
+        let list = prepare(context);
+        let from = if get::<u16>(buffer + 0x10) & 0x2040 != 0 { get::<u32>(buffer + 0x14) } else { 0 };
+        execute(list, get(buffer + 0x20), u64::from(from.wrapping_add(offset)))
+    }
+}
+
+extern "system" fn indirect_at(context: usize, address: u64, offset: u32) -> u64 {
+    // SAFETY: as above.
+    unsafe {
+        let list = prepare(context);
+        let at = address.wrapping_add(u64::from(offset)).wrapping_sub(get(engine(FRAME_START)));
+        execute(list, get(engine(FRAME_BUFFER)), at)
+    }
+}
+
+/// Replaces all in the image at `base` if the run asked for it. Call before
 /// the title runs.
 pub fn install(hash: &str, base: usize) {
     let way = match std::env::var("LARP_NATIVE_COMPUTE").as_deref().map(str::trim) {
@@ -305,9 +350,14 @@ pub fn install(hash: &str, base: usize) {
     }
     BASE.store(base, Relaxed);
     WAY.store(way, Relaxed);
-    let hooks = [(FLUSH, flush as *const () as usize), (DISPATCH, dispatch as *const () as usize)];
-    // (Compared, the engine's dispatch calls the flush itself.)
-    for (i, (at, hook)) in hooks.into_iter().enumerate().take(if way == 1 { 2 } else { 1 }) {
+    let hooks = [
+        (FLUSH, flush as *const () as usize),
+        (DISPATCH, dispatch as *const () as usize),
+        (INDIRECT, indirect as *const () as usize),
+        (INDIRECT_AT, indirect_at as *const () as usize),
+    ];
+    // (Compared, the engine's dispatches call the flush themselves.)
+    for (i, (at, hook)) in hooks.into_iter().enumerate().take(if way == 1 { 4 } else { 1 }) {
         // SAFETY: offsets of this exact image, whose bytes are compared
         // first; no title code runs yet.
         match unsafe { larp_loader::detour(base + at, &ENTRY, &[], hook, &ORIGINAL[i]) } {
