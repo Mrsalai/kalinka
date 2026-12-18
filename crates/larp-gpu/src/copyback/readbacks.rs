@@ -540,7 +540,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         for c in copies {
             for &(from, to) in &c.ranges {
-                list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
+                list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, c.shadow.base_offset() + from as u64, (to - from) as u64);
             }
         }
     }

@@ -344,7 +344,7 @@ fn keep_small_for(
 
 /// Keeps `copy`, closed and sent ahead of submission `number` on the copy
 /// queue ([`COPY_LISTS`]).
-fn keep_copy(number: u64, (lease, list): Small, zeros: Vec<(ID3D12Resource, u64)>) {
+fn keep_copy(number: u64, (lease, list): Small, zeros: Vec<(ID3D12Resource, u64, u64)>) {
     if !zeros.is_empty() {
         // Like other copy destinations, release at completion even if the
         // list pool is never visited again.
@@ -420,7 +420,7 @@ mod copy_stream;
 /// Each drain resolves its own overlaps. Flush before a later drain of the
 /// same class can overwrite earlier bytes.
 struct CopyBatch<L = Small> {
-    zeros: Vec<(ID3D12Resource, u64)>,
+    zeros: Vec<(ID3D12Resource, u64, u64)>,
     open: Option<L>,
     counts: [u64; 2 * COPY_CLASSES],
     needs_tiles_wait: bool,
@@ -957,6 +957,7 @@ fn sweep() {
     crate::poolheap::trim_layouts();
     crate::heaps::trim_idle_card_spare();
     crate::ownedslab::sweep();
+    crate::subbuf::sweep();
     trim_idle_bind_spares();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -9889,7 +9890,7 @@ impl Host {
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
-                    at: 0,
+                    at: send.copy.base_offset(),
                     len: send.len,
                 })
                 .collect();
@@ -9935,7 +9936,7 @@ impl Host {
                 order_uav_inputs(&list, owned.iter().map(|send| &send.copy.buffer));
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.copy.base_offset(), &send.upload, send.offset, send.len);
                 }
                 if !ahead {
                     // Coalesced into the submission's `ExecuteCommandLists` batch:
@@ -10195,10 +10196,10 @@ impl Host {
         let (_, list) = batch.open.get_or_insert_with(|| {
             self.copy_list().unwrap_or_else(|| fail(format_args!("no list for copy slab clears")))
         });
-        for (dst, len) in &zeros {
+        for (dst, at, len) in &zeros {
             // SAFETY: the source is permanent. keep_copy retains every
             // destination through this submission, including abandoned copies.
-            unsafe { list.CopyBufferRegion(dst, 0, source, 0, *len) };
+            unsafe { list.CopyBufferRegion(dst, *at, source, 0, *len) };
         }
         batch.zeros = zeros;
         // Overlapping uploads must execute in a later ExecuteCommandLists.

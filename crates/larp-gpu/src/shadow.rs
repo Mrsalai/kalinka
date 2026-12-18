@@ -181,6 +181,12 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Starting byte offset inside `buffer` when sub-allocated via `crate::subbuf` (0 otherwise).
+    base_offset: u64,
+    /// Reserved slot size in bytes inside `buffer` when sub-allocated via `crate::subbuf` (0 otherwise).
+    slot_bytes: u64,
+    /// Retains the slot inside its shared 2 MiB arena until final drop (`crate::subbuf`).
+    subslot: Option<crate::subbuf::SubSlot>,
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
@@ -1949,18 +1955,18 @@ impl Drop for Shadow {
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_sub(self.vram_bytes(), Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(self.vram_bytes(), Ordering::Relaxed);
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
             if self.taken {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-                TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(self.vram_bytes(), Ordering::Relaxed);
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
@@ -2247,9 +2253,19 @@ impl Shadow {
         (self.start, self.len)
     }
 
+    /// Starting byte offset inside `buffer` when sub-allocated via `crate::subbuf`.
+    pub(crate) fn base_offset(&self) -> u64 {
+        self.base_offset
+    }
+
+    /// VRAM bytes accounted to this shadow (its `subbuf` slot size, or 64 KiB aligned length).
+    fn vram_bytes(&self) -> u64 {
+        if self.slot_bytes != 0 { self.slot_bytes } else { self.len.next_multiple_of(1 << 16) }
+    }
+
     /// The offset of a title address in the copy, if it lies in it.
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
-        address.checked_sub(self.start).filter(|&at| at < self.len)
+        address.checked_sub(self.start).filter(|&at| at < self.len).map(|at| self.base_offset + at)
     }
 
     /// Bytes from a title address to the buffer's end.
@@ -2259,10 +2275,16 @@ impl Shadow {
 
     /// Bytes from a title address to the end of the host buffer: a copy in
     /// the card's memory is made on 64 KiB ([`Shadow::owned_copy`],
-    /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
-    /// has room past the title's last byte.
+    /// [`Shadow::uploaded_copy`]) or inside a `subbuf` slot, so a view the
+    /// host wants on 256 bytes has room past the title's last byte.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        let width = if self.slot_bytes != 0 {
+            self.slot_bytes
+        } else if self.owned {
+            self.len.next_multiple_of(1 << 16)
+        } else {
+            self.len
+        };
         (self.start + width).saturating_sub(address)
     }
 
@@ -2314,9 +2336,9 @@ impl Shadow {
         self.window
     }
 
-    /// Offset of a title address from the buffer's start.
+    /// Offset of a title address from the host buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start
+        self.base_offset + (address - self.start)
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
@@ -2425,11 +2447,13 @@ impl Shadow {
     /// view made on it is bounded and typed by. Asked of the host once, a
     /// call into it otherwise at every view.
     pub(crate) fn host_shape(&self) -> (u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS) {
-        *self.host_shape.get_or_init(|| {
+        let (width, flags) = *self.host_shape.get_or_init(|| {
             // SAFETY: a live buffer.
             let d = unsafe { self.buffer.GetDesc() };
             (d.Width, d.Flags)
-        })
+        });
+        let bounded = if self.slot_bytes != 0 { self.base_offset + self.slot_bytes } else { width };
+        (bounded, flags)
     }
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
@@ -2489,6 +2513,9 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            base_offset: 0,
+            slot_bytes: 0,
+            subslot: None,
             place: crate::cardmem::placeline::Mark::new(),
         }
     }
@@ -2544,6 +2571,27 @@ impl Shadow {
             }
             buffer
         });
+        let in_poolheap = pooled.is_some();
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let readback = if taken { crate::copyback::readbacks::of(start as usize, len as usize) } else { None };
+        // Sub-allocate tiny non-readback, non-AliasPool `Taken` buffers into
+        // shared 1,536 B-aligned arenas (`crate::subbuf`) to avoid 64 KiB padding.
+        let mut subslot = None;
+        let mut base_offset = 0u64;
+        let mut slot_bytes = 0u64;
+        let pooled = if !in_poolheap && taken && readback.is_none() {
+            match crate::subbuf::alloc_taken(len) {
+                Some(alloc) => {
+                    base_offset = alloc.offset;
+                    slot_bytes = alloc.slot_bytes;
+                    subslot = Some(alloc.slot);
+                    Some(alloc.buffer)
+                }
+                None => None,
+            }
+        } else {
+            pooled
+        };
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
@@ -2556,24 +2604,30 @@ impl Shadow {
             Some(buffer) => buffer,
             None => host()?.owned_title_buffer(size, None)?,
         };
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
+        if subslot.is_none() {
+            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
+        }
         // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + base_offset;
         let mut shadow = Shadow::new_with_tracking(buffer, std::ptr::null_mut(), gpu, start, len, false);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.base_offset = base_offset;
+        shadow.slot_bytes = slot_bytes;
+        shadow.subslot = subslot;
+        shadow.taken = taken;
+        shadow.readback = readback;
+        let accounted = shadow.vram_bytes();
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        OWNED_LIVE[1].fetch_add(accounted, Ordering::Relaxed);
         if window {
             OWNED_LIVE[2].fetch_add(1, Ordering::Relaxed);
         }
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
-            TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
+            TAKEN_LIVE[1].fetch_add(accounted, Ordering::Relaxed);
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
@@ -2751,29 +2805,46 @@ impl Shadow {
         // `LARP_OBJECT_DIRECT=1` (opt-in, default off): in card memory the CPU
         // maps, written in place at first use and closes ([`objdirect`]); else, or where it
         // cannot be made, as before.
-        let direct = if crate::bufobj::direct_wanted() {
-            host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null())
+        let (buffer, object_direct, slab, base_offset, slot_bytes, subslot) = if crate::bufobj::direct_wanted() {
+            if let Some(alloc) = crate::subbuf::alloc_uploaded_direct(len) {
+                (
+                    alloc.buffer,
+                    Some(Box::new(objdirect::Direct::new(alloc.map))),
+                    None,
+                    alloc.offset,
+                    alloc.slot_bytes,
+                    Some(alloc.slot),
+                )
+            } else if let Some((buffer, map)) = host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null()) {
+                (buffer, Some(Box::new(objdirect::Direct::new(map))), None, 0, 0, None)
+            } else if let Some((buffer, placed)) = crate::ownedslab::shadow_buffer(size, false) {
+                (buffer, None, Some(placed), 0, 0, None)
+            } else {
+                (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None, 0, 0, None)
+            }
+        } else if let Some(alloc) = crate::subbuf::alloc_uploaded_default(len) {
+            (alloc.buffer, None, None, alloc.offset, alloc.slot_bytes, Some(alloc.slot))
+        } else if let Some((buffer, placed)) = crate::ownedslab::shadow_buffer(size, false) {
+            (buffer, None, Some(placed), 0, 0, None)
         } else {
-            None
+            (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None, 0, 0, None)
         };
-        let (buffer, object_direct, slab) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
-            None => match crate::ownedslab::shadow_buffer(size, false) {
-                Some((buffer, placed)) => (buffer, None, Some(placed)),
-                None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
-            },
-        };
-        crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+        if subslot.is_none() {
+            crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+        }
         // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + base_offset;
         let mut shadow = Shadow::new_with_tracking(buffer, std::ptr::null_mut(), gpu, start, len, false);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
         shadow.object_direct = object_direct;
         shadow.slab = slab;
+        shadow.base_offset = base_offset;
+        shadow.slot_bytes = slot_bytes;
+        shadow.subslot = subslot;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        UPLOADED_LIVE[1].fetch_add(shadow.vram_bytes(), Ordering::Relaxed);
         Some(shadow)
     }
 

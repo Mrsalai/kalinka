@@ -604,6 +604,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         copies_mapped_win_mb = mb(crate::shadow::MAPPED[0].load(Relaxed)),
         copies_slab_live_mb = mb(slab_live),
         copies_slab_kept_mb = mb(slab_kept),
+        subbuf_live_mb = mb(crate::subbuf::stats().0),
+        subbuf_kept_mb = mb(crate::subbuf::stats().1),
         rt_slabs = mb(rt.slabs),
         rt_leased = mb(rt.leased),
         rt_slab_count = rt.slab_count,

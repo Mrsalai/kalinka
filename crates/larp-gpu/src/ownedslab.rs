@@ -487,27 +487,44 @@ impl<H: Send + Sync> SlotTag<H> {
 }
 
 static ZERO_SOURCE: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
-static PENDING_ZEROS: Mutex<Vec<(ID3D12Resource, u64)>> = Mutex::new(Vec::new());
+static PENDING_ZEROS: Mutex<Vec<(ID3D12Resource, u64, u64)>> = Mutex::new(Vec::new());
 static ZEROS_WAITING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn zero_source() -> Option<&'static ID3D12Resource> {
     ZERO_SOURCE.get_or_init(|| crate::host::host()?.uav_buffer(crate::hostmem::Pool::Copies, LARGEST)).as_ref()
 }
 
-fn queue_zero<T>(pending: &Mutex<Vec<(T, u64)>>, waiting: &AtomicBool, needs_zero: bool, dst: &T, size: u64)
+fn queue_zero<T>(pending: &Mutex<Vec<(T, u64, u64)>>, waiting: &AtomicBool, needs_zero: bool, dst: &T, dst_offset: u64, size: u64)
 where T: Clone {
     if needs_zero {
         let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
-        queue.push((dst.clone(), size));
+        queue.push((dst.clone(), dst_offset, size));
         waiting.store(true, Release);
     }
+}
+
+/// Zero-cost check whether the 1 MiB `ZERO_SOURCE` buffer is still usable
+/// without eagerly allocating it before any reused slot needs clearing.
+pub(crate) fn zero_source_ok() -> bool {
+    !matches!(ZERO_SOURCE.get(), Some(None))
+}
+
+/// Queues a sub-range zero fill `[offset, offset + size)` into a shared `subbuf` arena.
+/// Returns `false` if `zero_source()` cannot be created (caller must not hand out unzeroed memory).
+pub(crate) fn queue_sub_zero(dst: &ID3D12Resource, offset: u64, size: u64) -> bool {
+    debug_assert!(size <= LARGEST);
+    if zero_source().is_none() {
+        return false;
+    }
+    queue_zero(&PENDING_ZEROS, &ZEROS_WAITING, true, dst, offset, size);
+    true
 }
 
 pub(crate) fn zeros_waiting() -> bool {
     ZEROS_WAITING.load(Acquire)
 }
 
-pub(crate) fn take_pending_zeros() -> Vec<(ID3D12Resource, u64)> {
+pub(crate) fn take_pending_zeros() -> Vec<(ID3D12Resource, u64, u64)> {
     let mut queue = PENDING_ZEROS.lock().unwrap_or_else(|e| e.into_inner());
     ZEROS_WAITING.store(false, Release);
     std::mem::take(&mut *queue)
@@ -636,7 +653,7 @@ fn reuse_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Placed)> {
         return None;
     }
     // Clear only the resource width. Padding to the next slot is inaccessible.
-    queue_zero(&PENDING_ZEROS, &ZEROS_WAITING, needs_zero, &buffer, size);
+    queue_zero(&PENDING_ZEROS, &ZEROS_WAITING, needs_zero, &buffer, 0, size);
     crate::host::note_buffer("unordered access", &buffer, size);
     Some((buffer, Placed { book: None, bytes: 0 }))
 }
@@ -755,16 +772,16 @@ mod tests {
         drop(first);
         let tail = slot(slabs, PoolKind::Owned, 2 * ALIGN);
         assert_eq!((tail.heap_id, tail.offset), (id, 2 * ALIGN));
-        queue_zero(&pending, &waiting, tail.needs_zero, &tail.offset, tail.bytes);
+        queue_zero(&pending, &waiting, tail.needs_zero, &tail.offset, 0, tail.bytes);
         assert!(!waiting.load(Acquire));
         // A failed zero-source allocation disables reuse, including holes
         // large enough for the request.
         assert!(slabs.allocate(PoolKind::Owned, ALIGN, 4 * ALIGN, false, |_| false, |_| unreachable!()).is_none());
         let reused = slot(slabs, PoolKind::Owned, ALIGN);
         assert_eq!((reused.heap_id, reused.offset), (id, 0));
-        queue_zero(&pending, &waiting, reused.needs_zero, &reused.offset, reused.bytes);
+        queue_zero(&pending, &waiting, reused.needs_zero, &reused.offset, 0, reused.bytes);
         assert!(waiting.load(Acquire));
-        assert_eq!(*pending.lock().unwrap(), [(0, ALIGN)]);
+        assert_eq!(*pending.lock().unwrap(), [(0, 0, ALIGN)]);
         let split = slot(slabs, PoolKind::Owned, ALIGN);
         assert_eq!((split.heap_id, split.offset, split.needs_zero), (id, ALIGN, true));
     }
