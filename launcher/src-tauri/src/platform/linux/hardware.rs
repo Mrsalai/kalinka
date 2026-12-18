@@ -67,17 +67,27 @@ fn card_kind(device: &Path, vendor: Option<u32>, slot: &str) -> Kind {
     match vendor {
         Some(0x10de) => Kind::Discrete,
         Some(0x1002) => {
+            // An APU exposes the northbridge voltage node (`in1_input`). A
+            // card whose hwmon exists without it is only a *likely* discrete
+            // card: some APU firmwares/kernels omit the node, so calling it
+            // Discrete would let an APU win the memory-leader fallback on a
+            // hybrid box. Leave it Unknown unless hwmon has a discrete-only
+            // signal (a fan or power cap node); an Unknown card is still
+            // picked when it is the only non-integrated candidate.
             let Ok(entries) = fs::read_dir(device.join("hwmon")) else {
                 return Kind::Unknown;
             };
-            let mut any = false;
+            let mut discrete = false;
             for entry in entries.flatten() {
-                any = true;
-                if entry.path().join("in1_input").is_file() {
+                let hwmon = entry.path();
+                if hwmon.join("in1_input").is_file() {
                     return Kind::Integrated;
                 }
+                if ["fan1_input", "power1_cap", "pwm1"].iter().any(|f| hwmon.join(f).is_file()) {
+                    discrete = true;
+                }
             }
-            if any { Kind::Discrete } else { Kind::Unknown }
+            if discrete { Kind::Discrete } else { Kind::Unknown }
         }
         Some(0x8086) if !slot.is_empty() => {
             if slot.eq_ignore_ascii_case("0000:00:02.0") {
@@ -105,7 +115,13 @@ fn primary(cards: &[Card]) -> Option<usize> {
         return Some(only);
     }
     let candidates: Vec<usize> = if discrete.is_empty() {
-        (0..cards.len()).collect()
+        let non_integrated: Vec<usize> = (0..cards.len())
+            .filter(|&i| cards[i].kind != Kind::Integrated)
+            .collect();
+        match non_integrated[..] {
+            [only] => return Some(only),
+            _ => return None,
+        }
     } else {
         discrete
     };
@@ -358,6 +374,24 @@ fn hybrid_amdgpu_prefers_the_discrete_card_even_with_a_larger_apu_carve_out() {
         hw.additional_adapters[0].driver_version.as_deref(),
         Some("card0 kernel amdgpu 6.12.0")
     );
+}
+
+#[test]
+fn hybrid_amd_without_the_apu_voltage_node_still_prefers_the_discrete_card() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    const GIB: usize = 1024 * 1024 * 1024;
+    // APU whose hwmon lacks in1_input, and a dGPU whose hwmon has a fan node.
+    amdgpu(root, "card0", "13C0", "0000:7c:00.0", Some(24 * GIB), false);
+    amdgpu(root, "card1", "7550", "0000:03:00.0", Some(16 * GIB), false);
+    let fan = root.join("sys/class/drm/card1/device/hwmon/hwmon0/fan1_input");
+    fs::write(fan, "1200\n").unwrap();
+    let mut hw = empty();
+    assert_eq!(describe(&mut hw, root, ""), 2);
+    assert_eq!(hw.gpu.unwrap(), "card1 PCI 1002:7550");
+    assert_eq!(hw.vram_bytes, Some(16 * GIB));
+    assert_eq!(hw.additional_adapters.len(), 1);
+    assert_eq!(hw.additional_adapters[0].gpu, "card0 PCI 1002:13C0");
 }
 
 #[test]

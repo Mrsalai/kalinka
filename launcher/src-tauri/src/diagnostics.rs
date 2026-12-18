@@ -219,7 +219,7 @@ fn gpu_lines(hw: &hardware::Hardware, scrub: Option<&Redactor>) -> Vec<String> {
             "Additional GPU",
             &card.gpu,
             &hardware::architecture(Some(&card.gpu)),
-            Some(card.vram_bytes),
+            (card.vram_bytes > 0).then_some(card.vram_bytes),
             card.driver_version.as_deref(),
         ));
     }
