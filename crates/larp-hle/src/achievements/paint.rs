@@ -21,11 +21,29 @@ pub(crate) type Rgb = [u8; 3];
 /// semibold, 700 bold).
 pub(crate) type Font = (&'static str, u32, i32);
 
-/// The system's typeface.
+/// The system's typeface (Windows 10's).
 pub(crate) const FACE: &str = "Segoe UI";
 
+/// Whether Windows 11's variable Segoe UI is there: true semibold and
+/// bold, and cuts drawn for small and for large text.
+fn variable_face() -> bool {
+    static THERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *THERE.get_or_init(|| {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        std::path::Path::new(&root).join("Fonts").join("SegUIVar.ttf").is_file()
+    })
+}
+
 pub(crate) fn font(px: f32, weight: i32) -> Font {
-    (FACE, px.round().max(6.0) as u32, weight)
+    let px = px.round().max(6.0) as u32;
+    let face = if !variable_face() {
+        FACE
+    } else if px >= 20 {
+        "Segoe UI Variable Display"
+    } else {
+        "Segoe UI Variable Text"
+    };
+    (face, px, weight)
 }
 
 pub(crate) fn rgb(hex: u32) -> Rgb {
