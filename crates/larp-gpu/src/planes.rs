@@ -12,9 +12,13 @@
 //!
 //! The window's back buffer has the first plane's resolution. Later planes
 //! are sampled over the full buffer and blended in the order the title
-//! gives them, so a 4K interface scales to a 1080p scene. The interface is
+//! gives them, so a 4K interface scales to a 1080p scene. A plane larger
+//! than the buffer is area filtered (`fetch` in the shader): a bilinear
+//! sample reads only some of the texels under each pixel, and the
+//! interface's small text and thin lines then alias. The interface is
 //! premultiplied by its alpha when drawn into its cleared target, so the
-//! composition uses blend factors one and one minus source alpha.
+//! composition uses blend factors one and one minus source alpha, and an
+//! average of its texels is premultiplied too.
 //!
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture, and the order under an HDR output mode, where `frame_end`
@@ -49,8 +53,38 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+// A plane read at `uv`: sampled where it is no larger than the target, else
+// each target pixel the average of the plane's texels under its footprint,
+// each weighted by how much of it is covered (an area filter, as in larp
+// frontier's planes and Gimzzy larp 3.0.0's `area`). At most 8x8 texels.
+float4 fetch(Texture2D<float4> t, float2 uv) {
+    uint w, h;
+    t.GetDimensions(w, h);
+    float2 size = float2(w, h);
+    float2 step = float2(abs(ddx(uv.x)), abs(ddy(uv.y))) * size;
+    [branch] if (step.x <= 1.01 && step.y <= 1.01) {
+        return t.SampleLevel(stretch, uv, 0.0);
+    }
+    float2 lo = uv * size - 0.5 * step;
+    float2 hi = lo + step;
+    int2 first = int2(floor(lo));
+    int2 last = min(int2(ceil(hi)) - 1, first + 7);
+    int2 most = int2(w, h) - 1;
+    float4 sum = 0.0;
+    float total = 0.0;
+    [loop] for (int y = first.y; y <= last.y; ++y) {
+        float wy = max(min(hi.y, y + 1.0) - max(lo.y, float(y)), 0.0);
+        [loop] for (int x = first.x; x <= last.x; ++x) {
+            float wx = max(min(hi.x, x + 1.0) - max(lo.x, float(x)), 0.0);
+            float k = wx * wy;
+            sum += k * t.Load(int3(clamp(int2(x, y), int2(0, 0), most), 0));
+            total += k;
+        }
+    }
+    return sum / max(total, 1e-6);
+}
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+    float4 col = fetch(plane, c.uv);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
         float alpha = saturate(col.a);
@@ -298,4 +332,15 @@ pub(crate) fn record(
         list.DrawInstanced(3, 1, 0, 0);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::core::s;
+
+    #[test]
+    fn plane_shaders_compile() {
+        crate::host::compile(super::SOURCE, s!("corner"), s!("vs_5_1")).expect("plane vertex shader");
+        crate::host::compile(super::SOURCE, s!("texel"), s!("ps_5_1")).expect("plane pixel shader");
+    }
 }
