@@ -10,6 +10,7 @@ mod evidence;
 mod first_person_fov;
 mod compute;
 mod draws;
+mod drawstate;
 mod flush;
 mod graphics;
 mod matcb;
