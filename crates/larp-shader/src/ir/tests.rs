@@ -347,27 +347,27 @@ fn a_pair_among_fillers(fillers: u32) -> Program {
 
 #[test]
 fn a_pair_too_many_for_the_codes_left_leaves_the_others_moved_one_by_one() {
-    // 236 fillers: the pair, its two lanes and the fillers take all 240 codes
-    let fits = a_pair_among_fillers(236);
+    // 237 fillers: the pair, its two lanes and the fillers take all the codes
+    let fits = a_pair_among_fillers(237);
     assert_eq!(
         instructions(&fits, "s_mov_b64").len(),
         2,
         "the pair still fits"
     );
     // one more: the pair and every lane no longer fit together, every lane alone does
-    let tight = a_pair_among_fillers(237);
+    let tight = a_pair_among_fillers(238);
     assert!(instructions(&tight, "s_mov_b64").is_empty());
     // (the pair's four sites, s30's two and two per filler)
     assert_eq!(
         instructions(&tight, "s_mov_b32").len(),
-        6 + 2 * 237,
+        6 + 2 * 238,
         "every parked scalar moves alone"
     );
     // two more: not every lane alone either, so the program stays as it is
-    let full = a_pair_among_fillers(239);
+    let full = a_pair_among_fillers(240);
     assert!(instructions(&full, "s_mov_b64").is_empty());
     assert!(instructions(&full, "s_mov_b32").is_empty());
-    assert_eq!(instructions(&full, "v_writelane_b32").len(), 3 + 239);
+    assert_eq!(instructions(&full, "v_writelane_b32").len(), 3 + 240);
 }
 
 /// `pairs` lane pairs that move together on their own (s[40:41] into two lanes of v11.. and

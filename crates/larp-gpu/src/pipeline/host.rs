@@ -1911,7 +1911,7 @@ impl HostPipeline {
                 rects: RectMode::None,
                 state: String::new(),
                 samples: g.samples.Count.max(1),
-                sample_mask: g.sample_mask,
+                sample_mask: sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
@@ -2064,7 +2064,7 @@ impl HostPipeline {
                 RectMode::None
             },
             samples: g.samples.Count.max(1),
-            sample_mask: g.sample_mask,
+            sample_mask: sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,

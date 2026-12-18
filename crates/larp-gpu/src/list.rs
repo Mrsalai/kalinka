@@ -1824,7 +1824,10 @@ fn read_back(
     let host = crate::host::host().ok_or("no host")?;
     let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an unknown format")?;
     // The title's buffer holds every row at its own pitch.
-    let bytes = pitch * (rows - 1) + row;
+    let bytes = pitch
+        .checked_mul(rows.saturating_sub(1))
+        .and_then(|offset| offset.checked_add(row))
+        .ok_or("a footprint whose rows overflow")?;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     // A buffer object of `crate::bufobj`'s class there leaves it: the texels
     // go to title memory.
@@ -2341,7 +2344,14 @@ extern "system" fn resolve_queries(
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
-        if offset + at.len() as u64 * 8 > size {
+        let Some(end) = at
+            .len()
+            .checked_mul(8)
+            .and_then(|bytes| offset.checked_add(bytes as u64))
+        else {
+            return;
+        };
+        if end > size {
             return;
         }
         if let Some(list) = recording_host(this) {
@@ -2361,7 +2371,13 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    let Some(end) = u64::from(count)
+        .checked_mul(bytes)
+        .and_then(|bytes| offset.checked_add(bytes))
+    else {
+        return;
+    };
+    if end > size {
         return;
     }
     for i in 0..u64::from(count) {

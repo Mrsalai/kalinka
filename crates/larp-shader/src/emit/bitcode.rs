@@ -773,7 +773,12 @@ impl Module {
                 let TypeDef::Int(bits) = self.types[self.type_of(*x).0 as usize] else {
                     return None;
                 };
-                let hi = if bits >= 32 { 4_294_967_296.0f32 } else { ((1u64 << bits) - 1) as f32 };
+                let hi = match bits {
+                    64 => 18_446_744_073_709_551_616.0f32,
+                    32 => 4_294_967_296.0f32,
+                    b if b < 32 => ((1u64 << b) - 1) as f32,
+                    _ => return None,
+                };
                 let lo = if let V::Inst(xi) = *x
                     && let Op::Bin(Bin::Or, oa, ob) = self.insts[xi as usize].op
                     && (self.int_k(oa).is_some_and(|(_, k)| k != 0)
@@ -789,7 +794,12 @@ impl Module {
                 let TypeDef::Int(bits) = self.types[self.type_of(*x).0 as usize] else {
                     return None;
                 };
-                let hi = if bits >= 32 { 2_147_483_648.0f32 } else { (1u64 << (bits - 1)) as f32 };
+                let hi = match bits {
+                    64 => 9_223_372_036_854_775_808.0f32,
+                    32 => 2_147_483_648.0f32,
+                    b if b > 0 && b < 32 => (1u64 << (b - 1)) as f32,
+                    _ => return None,
+                };
                 Some((-hi, hi))
             }
             Op::Select(_, t, f) if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) => {
@@ -2227,7 +2237,7 @@ impl Module {
         for (name, nodes) in &self.named {
             w.record_bytes(4, &[], name.as_bytes());
             r.clear();
-            r.extend(nodes.iter().map(|m| u64::from(m.0)));
+            r.extend(nodes.iter().map(|m| u64::from(m.0) + 1));
             w.record(10, &r);
         }
         w.exit();

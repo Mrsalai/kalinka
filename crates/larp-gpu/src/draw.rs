@@ -13154,28 +13154,45 @@ impl State {
             }
             let v = self.vertex[slot as usize];
             let stride = u64::from(v.stride);
-            let from = v.address + u64::from(first) * stride;
+            let checked = u64::from(first)
+                .checked_mul(stride)
+                .and_then(|off| v.address.checked_add(off))
+                .and_then(|from| {
+                    let end = u64::from(first)
+                        .checked_add(u64::from(count))?
+                        .checked_mul(stride)?
+                        .checked_add(v.address)?;
+                    let rect_bytes = rects.checked_mul(3)?.checked_mul(stride)?;
+                    Some((from, end, rect_bytes))
+                });
+            let Some((from, end, rect_bytes)) = checked else {
+                once!(slot, "rectangles: vertex range overflows, not drawn");
+                return false;
+            };
+            let Some(scratch_bytes) = rects.checked_mul(6).and_then(|n| n.checked_mul(stride)) else {
+                return false;
+            };
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
-                || crate::shadow::find(from, rects * 3 * stride).is_none()
+                || end > u64::from(v.size)
+                || crate::shadow::find(from, rect_bytes).is_none()
             {
                 once!(slot, "rectangles: vertices outside their buffer, not drawn");
                 return false;
             }
             // Vertices in memory the GPU owns: title memory there holds
             // nothing (said once, counted).
-            if crate::regions::touches_owned(from as usize, (rects * 3 * stride) as usize) {
-                crate::regions::refused(crate::regions::Refused::Rects, from as usize, (rects * 3 * stride) as usize);
+            if crate::regions::touches_owned(from as usize, rect_bytes as usize) {
+                crate::regions::refused(crate::regions::Refused::Rects, from as usize, rect_bytes as usize);
                 return false;
             }
-            let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
+            let Some((gpu, to)) = list.scratch(scratch_bytes) else {
                 return false;
             };
             // A piece's address is not memory: its system copy is read
             // (`crate::pieces`).
             let address = from;
-            let from = crate::pieces::readable(from, rects * 3 * stride, crate::pieces::Reader::Rects);
+            let from = crate::pieces::readable(from, rect_bytes, crate::pieces::Reader::Rects);
             // No live piece behind a piece's address: nothing to read.
             if crate::pieces::holds(from, 1) {
                 once!(slot, "rectangles: vertices at a piece's address with no piece, not drawn");
@@ -13189,8 +13206,11 @@ impl State {
             let (from, to, stride) = (from as usize, to as usize, stride as usize);
             let n = rects as usize;
             let inputs = p.inputs.clone();
+            let (Some(start), Some(end)) = (usize::try_from(start).ok(), usize::try_from(end).ok()) else {
+                return false;
+            };
             list.defer_host_read(from as *const u8, n * 3 * stride, move || {
-                let elements = inputs[usize::from(start)..usize::from(end)].iter().map(|e| (e.offset, e.format));
+                let elements = inputs[start..end].iter().map(|e| (e.offset, e.format));
                 // The vertices are read in place, at submission: no change
                 // of mapping under the read (see
                 // `crate::watch::title_memory_reading`).
@@ -13219,7 +13239,7 @@ impl State {
             });
             let view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: gpu,
-                SizeInBytes: (rects * 6 * stride as u64) as u32,
+                SizeInBytes: scratch_bytes as u32,
                 StrideInBytes: v.stride,
             };
             // SAFETY: an open list; the view names live scratch memory.

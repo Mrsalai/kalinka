@@ -553,8 +553,10 @@ unsafe fn keep(memory: &InMemory) {
             }
         }
         if !redrawn.is_empty() {
-            let own: &'static [u8] = own_movie(original);
-            let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
+            let mut looks: Vec<(Option<Style>, &[u8])> = Vec::new();
+            if let Some(own) = own_movie(original) {
+                looks.push((None, own));
+            }
             looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
             let driving = OnceCell::new();
             for &(base, base_movie) in &looks {
@@ -580,17 +582,18 @@ unsafe fn keep(memory: &InMemory) {
 
 /// The title's own icon movie, kept for as long as it runs: once for each
 /// distinct movie.
-fn own_movie(original: &[u8]) -> &'static [u8] {
+fn own_movie(original: &[u8]) -> Option<&'static [u8]> {
     static OWN: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
     let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(&movie) = own.iter().find(|&&movie| movie == original) {
-        return movie;
+        return Some(movie);
+    }
+    if own.len() >= MOST_DRAWN {
+        return None;
     }
     let movie: &'static [u8] = Box::leak(original.into());
-    if own.len() < MOST_DRAWN {
-        own.push(movie);
-    }
-    movie
+    own.push(movie);
+    Some(movie)
 }
 
 /// The copies served of the movie the store keeps at `memory`, one per look

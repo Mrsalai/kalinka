@@ -3563,10 +3563,11 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    let start = u64::from(buffer.FirstElement)
+        .checked_mul(element)
+        .and_then(|offset| base.checked_add(offset))?;
+    let size = u64::from(buffer.NumElements).checked_mul(element)?;
+    Some((start, size))
 }
 
 /// The title memory the host slot of buffer view `view` is made on
