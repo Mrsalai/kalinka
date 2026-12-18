@@ -133,6 +133,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
     "LARP_PIPELINE_HOLD_PRIORITY",
+    // Startup input helper; reads draw counts only, never pipeline contents.
+    "LARP_AUTO_PASS",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
