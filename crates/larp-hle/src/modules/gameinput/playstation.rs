@@ -172,6 +172,21 @@ pub(super) fn env_flag(name: &str) -> bool {
 /// threads when pads connect or disconnect after launch).
 static CONNECTED_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether a Flydigi ForceAdapt pad is currently connected via its vendor HID
+/// interface (`super::flydigi`).
+static FLYDIGI_CONNECTED_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Called by [`super::flydigi`] when a Flydigi ForceAdapt controller connects
+/// or disconnects so adaptive trigger hooks and R2 vehicle notch activate live.
+#[cfg(windows)]
+pub(super) fn set_flydigi_connected(connected: bool) {
+    use std::sync::atomic::Ordering;
+    let prev = FLYDIGI_CONNECTED_NOW.swap(connected, Ordering::AcqRel);
+    if prev != connected {
+        sync_active_hooks();
+    }
+}
+
 /// Set when the process is exiting so every open pad sends a trigger release
 /// (`0x05`) and motor stop `(0, 0)` before termination.
 static RELEASING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -209,7 +224,9 @@ pub(super) fn enabled() -> bool {
         TriggerSetting::Auto => {
             #[cfg(windows)]
             {
-                mode() != Mode::Off && CONNECTED_NOW.load(Ordering::Acquire)
+                mode() != Mode::Off
+                    && (CONNECTED_NOW.load(Ordering::Acquire)
+                        || FLYDIGI_CONNECTED_NOW.load(Ordering::Acquire))
             }
             #[cfg(not(windows))]
             {

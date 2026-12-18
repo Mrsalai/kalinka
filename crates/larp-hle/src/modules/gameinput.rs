@@ -34,6 +34,7 @@ use crate::{HleExport, HleModule};
 mod feedback;
 mod haptics;
 pub(crate) mod menumouse;
+mod flydigi;
 pub mod mnk;
 pub mod playstation;
 mod ps5_trigger;
@@ -198,6 +199,7 @@ pub fn install_dualsense_triggers() {
     #[cfg(windows)]
     {
         playstation::install_hook();
+        flydigi::start();
         haptics::install();
     }
 }
@@ -221,6 +223,7 @@ pub fn shutdown() {
     #[cfg(windows)]
     {
         haptics::stop();
+        flydigi::stop();
         playstation::stop_rumble();
     }
 }
@@ -2784,6 +2787,9 @@ mod host {
                 });
             });
             if !CONNECTED[slot].load(Ordering::Relaxed) {
+                if let Some(fd_pad) = super::flydigi::pad_for_slot(slot) {
+                    return Some((fd_pad, 0));
+                }
                 return None;
             }
             let mut state = XINPUT_STATE::default();
@@ -2794,6 +2800,9 @@ mod host {
             if failed {
                 CONNECTED[slot].store(false, Ordering::Relaxed);
                 self.packets.gone(slot);
+                if let Some(fd_pad) = super::flydigi::pad_for_slot(slot) {
+                    return Some((fd_pad, 0));
+                }
                 return None;
             }
             let down = u32::from(state.Gamepad.wButtons)
@@ -2810,11 +2819,14 @@ mod host {
 
         fn rumbler(&self) -> Rumbler {
             Box::new(|slot, request| {
+                let (low, high) = request.speeds();
+                if super::flydigi::rumble_slot(slot, low, high) {
+                    return;
+                }
                 // Every slot is asked to rumble; XInput is slow on an empty one.
                 if !CONNECTED[slot].load(Ordering::Relaxed) {
                     return;
                 }
-                let (low, high) = request.speeds();
                 let speeds = XINPUT_VIBRATION {
                     wLeftMotorSpeed: low,
                     wRightMotorSpeed: high,
