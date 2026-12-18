@@ -20,7 +20,10 @@
 //!   host structure's (a pass of ours; an instance naming no host structure gets mask 0 and no
 //!   structure, and is counted). An update needs the structure it updates; without one it is
 //!   a full build, counted. Its scratch is the range of the title's scratch buffer the call
-//!   names ([`title_scratch`]);
+//!   names ([`title_scratch`]); where that range cannot serve the build, the layer's own
+//!   (a range of the call's layer scratch, as a rehydrate's) or a refusal, counted, as the
+//!   player chooses ([`BuildMemory`]: by default the layer's while the card's memory has room
+//!   for it);
 //! - **rehydrate**: a full build from the call's geometry descriptions (the build does not
 //!   read the dehydrated bytes; diagnostics builds count their leaves' opaque bits), with
 //!   scratch of the layer's own (the title gives a rehydrate none);
@@ -932,9 +935,10 @@ const C_LARGER: usize = 44;
 const C_UNPLACED: usize = 45;
 const C_FREED_NEITHER: usize = 46;
 const C_ASIDE: usize = 47;
-/// Builds refused for their scratch ([`title_scratch`]): the description names none, the
-/// address is in no memory the card owns, the range is smaller than the host's need, the host
-/// address is not on 256 bytes.
+/// Builds whose range of the title's scratch is unusable ([`title_scratch`]; given the layer's
+/// or refused, as [`BuildMemory`] says): the description names none, the address is in no
+/// memory the card owns, the range is smaller than the host's need, the host address is not on
+/// 256 bytes.
 const C_SCRATCH_NONE: usize = 48;
 const C_SCRATCH_NOT_OWNED: usize = 49;
 const C_SCRATCH_SHORT: usize = 50;
@@ -944,14 +948,107 @@ const C_SCRATCH_UNALIGNED: usize = 51;
 const C_UPDATE_RESIZED: usize = 52;
 /// Compaction requests made as full-size clones for NVIDIA under Wine.
 const C_COMPACT_WHOLE: usize = 53;
+/// Builds and updates whose title scratch fell short at the recheck (a refit recorded as a full
+/// build), and builds refused because their title scratch was unusable and the layer's could
+/// not be given ([`BuildMemory`], [`layer_scratch`]; their instances get mask 0).
+const C_BUILD_SCRATCH_SHORT: usize = 54;
+const C_UPDATE_SCRATCH_SHORT: usize = 55;
+const C_SCRATCH_REFUSED: usize = 56;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 54;
+const C_REFUSED: usize = 57;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
 const C_PREBUILD_ZERO: usize = C_REFUSED + Refusal::ALL.len();
 static C: [AtomicU64; C_PREBUILD_ZERO + Refusal::ALL.len()] = [const { AtomicU64::new(0) }; C_PREBUILD_ZERO + Refusal::ALL.len()];
+
+/// What a build gets whose range of the title's scratch cannot serve it ([`title_scratch`]),
+/// the player's choice (`larp_game` settings `rt_build_memory`, `LARP_RT_BUILD_MEMORY`), read
+/// at every build call: the layer's own scratch ([`layer_scratch`]) or a refusal, counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildMemory {
+    /// The layer's, while the card's use with it stays under the layer's target
+    /// (`crate::cardmem::may_grow_unseen`): a small card near its budget refuses instead.
+    Auto = 0,
+    /// Refused, as the title's own range is all there is.
+    TitleOnly = 1,
+    /// The layer's, whatever the card's memory.
+    TitleAndLayer = 2,
+}
+
+impl BuildMemory {
+    /// From the setting's value: 0 auto (also `None`, its default), 1 title only, 2 title + layer.
+    fn from_setting(value: Option<u32>) -> BuildMemory {
+        match value {
+            Some(1) => BuildMemory::TitleOnly,
+            Some(2) => BuildMemory::TitleAndLayer,
+            _ => BuildMemory::Auto,
+        }
+    }
+
+    /// The setting's text for it.
+    fn setting(self) -> &'static str {
+        match self {
+            BuildMemory::Auto => "auto",
+            BuildMemory::TitleOnly => "title only",
+            BuildMemory::TitleAndLayer => "title + layer",
+        }
+    }
+}
+
+/// The asked [`BuildMemory`], as its setting's value.
+static BUILD_MEMORY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(BuildMemory::Auto as u8);
+
+fn asked_build_memory() -> BuildMemory {
+    BuildMemory::from_setting(Some(u32::from(BUILD_MEMORY.load(Ordering::Relaxed))))
+}
+
+/// The player's choice of [`BuildMemory`] (the setting's value; `None` its default, auto), from
+/// any thread; taken at the next build call.
+pub fn ask_build_memory(value: Option<u32>) {
+    let mode = BuildMemory::from_setting(value);
+    if BUILD_MEMORY.swap(mode as u8, Ordering::Relaxed) != mode as u8 {
+        tracing::info!("host ray tracing: build memory {}", mode.setting());
+    }
+}
+
+/// Whether builds whose title scratch cannot serve them may have `bytes` of the layer's
+/// ([`layer_scratch`]) under `mode`; `may_grow` is the card's memory check of the layer's
+/// budget (`crate::cardmem::may_grow_unseen`), asked only for auto.
+fn layer_scratch_allowed(mode: BuildMemory, bytes: u64, may_grow: impl FnOnce(u64) -> bool) -> bool {
+    match mode {
+        BuildMemory::TitleOnly => false,
+        BuildMemory::TitleAndLayer => true,
+        BuildMemory::Auto => may_grow(bytes),
+    }
+}
+
+/// Whether a build whose range of the title's scratch intake ([`built`]) found unusable
+/// ([`title_scratch`]) is refused there, counted: under [`BuildMemory::TitleOnly`], as the
+/// title's range is all there is. Else it goes on, to take the layer's at recording if `mode`
+/// allows ([`ListAccess::recheck_scratch`]).
+fn refused_at_intake(mode: BuildMemory) -> bool {
+    let refused = mode == BuildMemory::TitleOnly;
+    if refused {
+        C[C_SCRATCH_REFUSED].fetch_add(1, Ordering::Relaxed);
+    }
+    refused
+}
+
+/// Whether a build whose title scratch cannot serve it at recording gets `need` bytes of the
+/// layer's: a range, on 256 bytes, of the one buffer of the call's layer scratch, placed at
+/// publication as a rehydrate's ([`publish_builds`]) and made after the builds are recorded, so
+/// it is sized to the builds that take it. Else ([`layer_scratch_allowed`]) the build is
+/// refused, counted, and this list's claim of `dest` given back (no write of it will be).
+fn layer_scratch(access: &mut ListAccess, dest: u64, mode: BuildMemory, need: u64, may_grow: impl FnOnce(u64) -> bool) -> bool {
+    if layer_scratch_allowed(mode, need.max(1).next_multiple_of(256), may_grow) {
+        return true;
+    }
+    C[C_SCRATCH_REFUSED].fetch_add(1, Ordering::Relaxed);
+    access.release(dest);
+    false
+}
 
 /// Per program of the site table (`larp_shader::emit::sites::program`): its structure
 /// views bound to a host top level, to the empty one, its dispatches dropped before the host
@@ -991,7 +1088,8 @@ fn count(hash: &str, what: usize) {
         }
     }
 }
-/// Bytes of the layer's own scratch (a rehydrate call's builds) of one call, the most.
+/// Bytes of the layer's own scratch of one call, the most: a rehydrate call's builds, or a
+/// build call's whose title scratch cannot serve them ([`layer_scratch`]).
 static SCRATCH_MOST: AtomicU64 = AtomicU64::new(0);
 
 /// Why a structure gets no host structure. Those [`header`] and [`describe`] find (a format, a
@@ -1356,14 +1454,22 @@ impl ListAccess {
         true
     }
 
-    /// A rejected job in a mixed batch will never write, even on replay.
-    /// Release just its claim, keeping any other writes to this address.
-    fn recheck_scratch(&mut self, dest: u64, gpu: u64, range: u64, need: u64) -> Option<u64> {
-        if checked_title_scratch(gpu, range, need).is_some() {
-            return Some(gpu);
+    /// A build's scratch at recording, for `need` (a refit recorded as a full build can need
+    /// more than intake checked): its range of the title's (`title`, [`title_scratch`]; `None`
+    /// when intake found it unusable) while that still serves, `Some(Some(gpu))`; else the
+    /// layer's, `Some(None)`, or refused, `None` ([`layer_scratch`], as `memory` says). A
+    /// rejected job in a mixed batch will never write, even on replay: just its claim is
+    /// given back, keeping any other writes to this address.
+    fn recheck_scratch(
+        &mut self, dest: u64, title: Option<(u64, u64)>, need: u64, memory: BuildMemory,
+        may_grow: impl FnOnce(u64) -> bool,
+    ) -> Option<Option<u64>> {
+        if let Some((gpu, range)) = title
+            && checked_title_scratch(gpu, range, need).is_some()
+        {
+            return Some(Some(gpu));
         }
-        self.release(dest);
-        None
+        layer_scratch(self, dest, memory, need, may_grow).then_some(None)
     }
 
     /// Gives back one of this list's claims of `dest`: a job that will never
@@ -1613,19 +1719,65 @@ mod generation_tests {
     }
 
     #[test]
-    fn rejected_title_scratch_preserves_submitted_and_unrelated_pending_builds() {
+    fn unusable_title_scratch_is_none_so_the_layer_scratch_serves() {
+        assert!(super::title_scratch(0, &[], 256).is_none());
+        assert_eq!(super::checked_title_scratch(0x1001, 1024, 256), None);
+        assert_eq!(super::checked_title_scratch(0x1000, 512, 1024), None);
+        assert_eq!(super::checked_title_scratch(0x1000, 1024, 1024), Some((0x1000, 1024)));
+    }
+
+    #[test]
+    fn build_memory_follows_the_setting_and_auto_asks_the_card() {
+        use super::{BuildMemory, layer_scratch_allowed};
+        assert_eq!(BuildMemory::from_setting(None), BuildMemory::Auto);
+        assert_eq!(BuildMemory::from_setting(Some(0)), BuildMemory::Auto);
+        assert_eq!(BuildMemory::from_setting(Some(1)), BuildMemory::TitleOnly);
+        assert_eq!(BuildMemory::from_setting(Some(2)), BuildMemory::TitleAndLayer);
+        assert_eq!(BuildMemory::from_setting(Some(9)), BuildMemory::Auto);
+        // Title only never takes the layer's; title + layer always; auto as the card allows.
+        let never = |_: u64| -> bool { panic!("only auto asks the card") };
+        assert!(!layer_scratch_allowed(BuildMemory::TitleOnly, 1 << 20, never));
+        assert!(layer_scratch_allowed(BuildMemory::TitleAndLayer, u64::MAX, never));
+        let room = 64 << 20;
+        let card = |bytes: u64| bytes <= room;
+        assert!(layer_scratch_allowed(BuildMemory::Auto, room, card));
+        assert!(!layer_scratch_allowed(BuildMemory::Auto, room + 256, card));
+        // The value stored is the setting's.
+        for mode in [BuildMemory::Auto, BuildMemory::TitleOnly, BuildMemory::TitleAndLayer] {
+            assert_eq!(BuildMemory::from_setting(Some(mode as u32)), mode);
+        }
+    }
+
+    #[test]
+    fn title_only_refuses_unusable_title_scratch_at_intake_counted() {
+        use super::{BuildMemory, C, C_SCRATCH_REFUSED, refused_at_intake};
+        use std::sync::atomic::Ordering;
+        let refused = || C[C_SCRATCH_REFUSED].load(Ordering::Relaxed);
+        let before = refused();
+        assert!(refused_at_intake(BuildMemory::TitleOnly));
+        // (other tests only add to it)
+        assert!(refused() > before);
+        // Auto and title + layer go on, to the layer's at recording.
+        assert!(!refused_at_intake(BuildMemory::Auto));
+        assert!(!refused_at_intake(BuildMemory::TitleAndLayer));
+    }
+
+    #[test]
+    fn unusable_title_scratch_takes_exactly_its_need_of_the_layers_or_is_refused_and_preserves_other_builds() {
+        use super::{BuildMemory, layer_scratch};
         let mut v = Versions::<u64>::new();
         let standing = v.record_on(4096, false, 1);
         let (submission, _) = v.submit(&standing, false).unwrap();
         let pending = v.record_on(2048, true, 2);
         let mut access = ListAccess::new(3);
-        let (dest, other) = (0x7100, 0x7200);
+        let (dest, other) = (0x7300, 0x7400);
         assert!(access.write(&mut COPY_ACCESS.lock().unwrap(), other));
+        // Title only asks nothing of the card and refuses, at intake (none usable) and at the
+        // recheck: the initial refit fits, but recording now requires a full build.
+        let never = |_: u64| -> bool { panic!("only auto asks the card") };
         let mut prepare = |scratch: Option<(u64, u64)>| {
-            let (gpu, range) = scratch?;
             assert!(access.write(&mut COPY_ACCESS.lock().unwrap(), dest));
-            // The initial refit fits, but recording now requires a full build.
-            access.recheck_scratch(dest, gpu, range, 1024)?;
+            access.recheck_scratch(dest, scratch, 1024, BuildMemory::TitleOnly, never)??;
             Some(v.record_on(1024, true, 3))
         };
         assert!(prepare(super::title_scratch(0, &[], 256).map(|(gpu, range, _)| (gpu, range))).is_none());
@@ -1637,7 +1789,26 @@ mod generation_tests {
         assert!(Arc::ptr_eq(v.latest().unwrap(), &pending));
         assert_eq!(v.pending.len(), 1);
         assert!(v.publish(&standing, submission));
-        assert_eq!(super::checked_title_scratch(0x1000, 1024, 1024), Some((0x1000, 1024)));
+        // A title range that still serves is the build's, whatever the mode, asking nothing.
+        assert!(access.write(&mut COPY_ACCESS.lock().unwrap(), dest));
+        assert_eq!(access.recheck_scratch(dest, Some((0x1000, 1024)), 1024, BuildMemory::TitleOnly, never), Some(Some(0x1000)));
+        // One that no longer serves gives the layer's under title + layer; the claim stands.
+        assert_eq!(access.recheck_scratch(dest, Some((0x1000, 512)), 1024, BuildMemory::TitleAndLayer, never), Some(None));
+        assert!(COPY_ACCESS.lock().unwrap().contains_key(&dest));
+        access.release(dest);
+        // Auto asks the card for the build's own need on 256 bytes, no more; refused when it
+        // has no room.
+        assert!(access.write(&mut COPY_ACCESS.lock().unwrap(), dest));
+        assert!(!layer_scratch(&mut access, dest, BuildMemory::Auto, 1000, |bytes| {
+            assert_eq!(bytes, 1024);
+            false
+        }));
+        assert!(!COPY_ACCESS.lock().unwrap().contains_key(&dest));
+        // Given: the claim stands.
+        assert!(access.write(&mut COPY_ACCESS.lock().unwrap(), dest));
+        assert!(layer_scratch(&mut access, dest, BuildMemory::Auto, 0, |bytes| bytes == 256));
+        assert!(layer_scratch(&mut access, dest, BuildMemory::TitleAndLayer, 1 << 30, never));
+        assert!(COPY_ACCESS.lock().unwrap().contains_key(&dest));
     }
 
     #[test]
@@ -2887,7 +3058,10 @@ impl Drop for CountedBytes {
     }
 }
 
-/// Current backing and leased bytes, title copy counters and cumulative prebuilt copy results.
+/// Current backing and leased bytes, title copy counters and cumulative prebuilt copy results,
+/// plus builds whose range of the title's scratch could not serve, by cause, and of them those
+/// refused for want of the layer's ([`layer_scratch`]); cumulative where no ray-tracing report
+/// (diagnostics builds) takes the counts.
 pub(crate) struct RtMemory {
     pub slabs: u64,
     pub leased: u64,
@@ -2905,6 +3079,9 @@ pub(crate) struct RtMemory {
     pub compacted_from: u64,
     pub compacted_to: u64,
     pub compactions_abandoned: u64,
+    /// None named, not memory the card owns, shorter than the host's need, not on 256 bytes.
+    pub scratch_unusable: [u64; 4],
+    pub scratch_refused: u64,
 }
 
 pub(crate) fn memory() -> RtMemory {
@@ -2927,6 +3104,8 @@ pub(crate) fn memory() -> RtMemory {
         compacted_from: get(&COMPACTED_FROM),
         compacted_to: get(&COMPACTED_TO),
         compactions_abandoned: get(&ABANDONED),
+        scratch_unusable: [C_SCRATCH_NONE, C_SCRATCH_NOT_OWNED, C_SCRATCH_SHORT, C_SCRATCH_UNALIGNED].map(|i| get(&C[i])),
+        scratch_refused: get(&C[C_SCRATCH_REFUSED]),
     }
 }
 
@@ -3732,8 +3911,9 @@ struct Job {
     /// Decided atomically with the write claim, before taking a snapshot.
     reuse_slab: bool,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
-    /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
-    /// and the layer's own is used.
+    /// ([`title_scratch`]), and its buffer's copy. `None` for a rehydrate's (the title gives a
+    /// rehydrate no scratch) and for a build's whose range cannot serve it: the layer's own is
+    /// used (for a build, [`ListAccess::recheck_scratch`]).
     scratch: Option<(u64, u64, ID3D12Resource)>,
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
@@ -3753,7 +3933,8 @@ struct Job {
 /// Each structure is built at its destination, in the block of the title's structure memory
 /// it lies in, when its host size fits the range the title gave it ([`placed`], decided here,
 /// where no lock of the layer is held: the arena's entries take a lock of the title's), with
-/// the scratch the title gave it ([`title_scratch`]).
+/// the scratch the title gave it ([`title_scratch`]), or the layer's where that cannot serve
+/// ([`BuildMemory`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let count = u64::from(count.min(4096));
     if off() {
@@ -3769,6 +3950,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
     let keep_compaction = crate::vendor::policy().keep_blas_compaction;
+    let memory = asked_build_memory();
     let mut jobs = Vec::new();
     for i in 0..count {
         let d = descs as u64 + i * 80;
@@ -3802,10 +3984,17 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let scratch_need = job.scratch_size(standing.is_some());
-            let Some(scratch) = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need) else { continue };
+            // A title range that cannot serve the host's build (none, unowned, misaligned or
+            // shorter than the host's prebuild asks): `None`, the layer's scratch at recording
+            // ([`ListAccess::recheck_scratch`]) so the structure is still built, unless the
+            // player keeps builds to the title's ([`refused_at_intake`]).
+            let scratch = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need);
+            if scratch.is_none() && refused_at_intake(memory) {
+                continue;
+            }
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
             job.placement = placement;
-            job.scratch = Some(scratch);
+            job.scratch = scratch;
             jobs.push(job);
         }
     }
@@ -3842,8 +4031,9 @@ fn checked_title_scratch(gpu: u64, range: u64, need: u64) -> Option<(u64, u64)> 
 /// owns (`gbuf_new_rw_transient`: the alias pool or the write-combined heap), whose copy is a
 /// buffer in the card's memory with unordered access that nothing copies in or out
 /// (`crate::shadow`, `owned_copy`), kept by the list it is used on; between batches that
-/// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
-/// counted, when missing, unowned, misaligned or too short.
+/// reuse the buffer the title puts an unordered access barrier, as on the console. `None`,
+/// counted, when missing, unowned, misaligned or too short: the build takes the layer's or is
+/// refused ([`BuildMemory`]).
 fn title_scratch(at: u64, all: &[u64], need: u64) -> Option<(u64, u64, ID3D12Resource)> {
     if at == 0 {
         C[C_SCRATCH_NONE].fetch_add(1, Ordering::Relaxed);
@@ -3854,7 +4044,7 @@ fn title_scratch(at: u64, all: &[u64], need: u64) -> Option<(u64, u64, ID3D12Res
         SAID.call_once(|| {
             tracing::warn!(
                 at = format_args!("{at:#x}"),
-                "host ray tracing: a build's scratch is not in memory the card owns; refused"
+                "host ray tracing: a build's scratch is not in memory the card owns; the layer's scratch or refused (rt_build_memory)"
             );
         });
         C[C_SCRATCH_NOT_OWNED].fetch_add(1, Ordering::Relaxed);
@@ -5516,7 +5706,8 @@ struct AcceptedBuild<'p> {
     dest: u64,
     /// The build of the generation it was sized against (`None`: none stood).
     previous: Option<u64>,
-    /// The title's scratch; `None`: a range of the layer's, placed at publication.
+    /// The scratch as a card address, the title's; `None`: a range of the layer's scratch of
+    /// the call, placed at publication (a rehydrate's, or [`layer_scratch`]).
     title_scratch: Option<u64>,
     need: u64,
     post: Option<&'p Arc<PostBuild>>,
@@ -5788,9 +5979,10 @@ fn record_jobs(
     // around the builds (several builds may share one block resource).
     let mut build_resources: Vec<ID3D12Resource> = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
-    // offset in it, for a rehydrate).
+    // offset in it: a rehydrate's, or a build's the title's cannot serve, [`layer_scratch`]).
     let mut build_memory = Vec::new();
     let mut scratch_len = 0u64;
+    let memory = asked_build_memory();
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     // An incompatible refit can revert to a full build, so count the original
@@ -5851,14 +6043,26 @@ fn record_jobs(
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
             }
             let need = job.scratch_size(updating);
-            // The title's scratch (a host address), or `None`: a range of
-            // the layer's buffer, its offset given at publication.
-            let title_scratch = match job.scratch {
-                Some((gpu, range, _)) => {
-                    let Some(at) = access.recheck_scratch(job.dest, gpu, range, need) else { continue };
-                    Some(at)
+            // The title's scratch (a host address), or `None`: a range of the layer's buffer,
+            // its offset given at publication (a rehydrate's; a build's whose title range intake
+            // found unusable or, a refit recorded as a full build, no longer serves, as
+            // [`BuildMemory`] allows: [`ListAccess::recheck_scratch`]). Refused, its claim
+            // given back.
+            let title_scratch = if rehydrate {
+                None
+            } else {
+                let title = job.scratch.as_ref().map(|&(gpu, range, _)| (gpu, range));
+                let scratch = access.recheck_scratch(job.dest, title, need, memory, crate::cardmem::may_grow_unseen);
+                if title.is_some() && !matches!(scratch, Some(Some(_))) {
+                    C[if updating { C_UPDATE_SCRATCH_SHORT } else { C_BUILD_SCRATCH_SHORT }]
+                        .fetch_add(1, Ordering::Relaxed);
                 }
-                None => None,
+                let Some(at) = scratch else { continue };
+                if at.is_none() {
+                    // The layer's: no inter-build wait on the title's buffer for it.
+                    job.scratch = None;
+                }
+                at
             };
             let instances = next_indexed(&tables, &mut table_cursor, k);
             if job.top {
@@ -6052,7 +6256,9 @@ fn record_jobs(
     if descs.is_empty() {
         return finish_preparation();
     }
-    // The layer's scratch, for a rehydrate call's builds.
+    // The layer's scratch, for a rehydrate call's builds and a build call's the title's cannot
+    // serve ([`layer_scratch`]): exactly their ranges. Without it (no memory at all) the call's
+    // builds are cancelled whole, as the recording is dropped.
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
     let scratch = if scratch_len == 0 {
         None
@@ -6160,7 +6366,9 @@ fn record_jobs(
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
         // Materialize the inter-build waits only if ranges overlap or
-        // the build level changes. Every title scratch came from COPIES.
+        // the build level changes. Every title scratch came from COPIES; a
+        // build given the layer's has none ([`ListAccess::recheck_scratch`]),
+        // and the layer's buffer is among the destinations.
         let inter_build = std::cell::OnceCell::new();
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
         for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
@@ -8031,11 +8239,13 @@ pub(crate) fn report(frames: f64) {
          {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \
          (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
          copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}; structures alive \
-         {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
+         {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates, builds the title's cannot serve) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
          of other memory; no buffer {:.2}, not one of our lists {:.2}; rehydrated leaves' opaque bit against \
          their geometry's flag, per frame (since the start): structures read {}, leaves {}, opaque {}, differing \
          {} of which leaf opaque and geometry not {} and geometry opaque and leaf not {}, naming no geometry {}; \
-         structures not read: unreadable {}, in a buffer the card owns {}, decoder dispatches saved per frame {:.2}",
+         structures not read: unreadable {}, in a buffer the card owns {}, decoder dispatches saved per frame {:.2}; \
+         per frame: builds {:.2} and updates {:.2} whose title scratch fell short at the recheck, builds refused \
+         for want of scratch {:.2} (rt_build_memory {})",
         tier / 10,
         tier % 10,
         per(C_BUILDS),
@@ -8072,6 +8282,10 @@ pub(crate) fn report(frames: f64) {
         lp(L_UNREADABLE),
         lp(L_TAKEN),
         DECODES_REUSED.swap(0, Ordering::Relaxed) as f64 / frames,
+        per(C_BUILD_SCRATCH_SHORT),
+        per(C_UPDATE_SCRATCH_SHORT),
+        per(C_SCRATCH_REFUSED),
+        asked_build_memory().setting(),
     );
     {
         let (leases, leased, slabs, slab_bytes, own) = slab_counts();
@@ -8187,9 +8401,9 @@ pub(crate) fn report(frames: f64) {
              builds and copies refused: the host's size larger than the range the title gave {:.2} (must be 0), at an \
              address in no range the title handed out {:.2}; frees of an address neither a range of the arena nor \
              a block {:.2}; structure buffers kept aside for meeting streamed memory's range {:.2}, met it when it \
-             was reserved {} (must be 0); the title's failed allocations {}; builds refused for their scratch in \
-             the title's buffer: none named {:.2}, not memory the card owns {:.2}, smaller than the host's need \
-             {:.2}, a host address not on 256 bytes {:.2} (all must be 0)",
+             was reserved {} (must be 0); the title's failed allocations {}; builds whose range of the title's \
+             scratch could not serve (given the layer's, or refused: rt_build_memory): none named {:.2}, not memory \
+             the card owns {:.2}, smaller than the host's need {:.2}, a host address not on 256 bytes {:.2}",
             mb(arena_bytes),
             mb(other_bytes),
             per(C_BLOCKS_MADE),

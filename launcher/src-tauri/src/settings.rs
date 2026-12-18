@@ -27,8 +27,9 @@ pub struct Definition {
     launch_only: bool,
 }
 
+/// Every option, the ones F10 leaves out ([`title::Setting::ini_only`]) among them.
 fn launcher_settings() -> impl Iterator<Item = &'static title::Setting> {
-    SETTINGS.iter().filter(|def| !def.ini_only())
+    SETTINGS.iter()
 }
 
 pub fn definitions() -> Vec<Definition> {

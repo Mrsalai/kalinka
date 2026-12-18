@@ -299,12 +299,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the title's sizes, by its text (`2560x1440`).
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
-        // option's own values.
-        Target::TextureDetail | Target::FirstPerson => match text.trim() {
+        // The levels down, 0 to 2 (0 or 1 for a switch), the ray-tracing
+        // build memory's 0 to 2, or one of the option's own values.
+        Target::TextureDetail | Target::FirstPerson | Target::RtBuildMemory => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
-            "2" if s.target == Target::TextureDetail => Some(2.0),
+            "2" if s.target != Target::FirstPerson => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr => {
@@ -389,6 +389,7 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::RtBuildMemory => larp_gpu::ask_rt_build_memory(value.map(|v| v as u32)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
@@ -462,6 +463,7 @@ fn ours_status(def: &Setting) -> String {
         }
         Target::FirstPerson
         | Target::FirstPersonFov
+        | Target::RtBuildMemory
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
@@ -883,6 +885,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::RtBuildMemory
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -929,6 +932,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::RtBuildMemory
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1885,6 +1889,23 @@ mod tests {
         load(path.clone());
         assert_eq!(advisor::mode(), Mode::Auto);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rt_build_memory_reads_from_the_file() {
+        let def = SETTINGS.iter().find(|d| d.target == Target::RtBuildMemory).unwrap();
+        // Not in F10's template: set by the launcher, by hand or by LARP_RT_BUILD_MEMORY.
+        assert!(!file::default_text().contains("rt_build_memory"));
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(parse(def, "Auto"), Some(Some(0)));
+        assert_eq!(parse(def, "title only"), Some(Some(1)));
+        assert_eq!(parse(def, "Title + Layer"), Some(Some(2)));
+        assert_eq!(parse(def, "2"), Some(Some(2)));
+        assert_eq!(parse(def, "layer"), None);
+        let mut opts = options(Path::new("settings.ini"), &file::File::parse("[picture]\nrt_build_memory = title only\n"));
+        let opt = opts.iter_mut().find(|o| o.def.target == Target::RtBuildMemory).unwrap();
+        opt.env = None;
+        assert_eq!(opt.written(), Some(1.0));
     }
 
     #[test]

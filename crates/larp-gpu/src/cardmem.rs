@@ -646,6 +646,11 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         compacted_from_mb = mb(rt.compacted_from),
         compacted_to_mb = mb(rt.compacted_to),
         compactions_abandoned = rt.compactions_abandoned,
+        rt_scratch_none = rt.scratch_unusable[0],
+        rt_scratch_not_owned = rt.scratch_unusable[1],
+        rt_scratch_short = rt.scratch_unusable[2],
+        rt_scratch_unaligned = rt.scratch_unusable[3],
+        rt_scratch_refused = rt.scratch_refused,
         "card memory summary"
     );
     // LARP_LOG_STREAM_PRESSURE=1 adds placement counters to the regular
@@ -678,6 +683,24 @@ pub fn texture_drop_status() -> String {
 /// Published and in-flight slab capacity are counted once in reserved().
 pub(crate) fn may_grow(bytes: u64) -> bool {
     may_grow_after(look(), crate::texheap::bytes().map(|[heaps, _]| heaps), crate::ownedslab::reserved(), bytes)
+}
+
+/// [`may_grow`] for memory no gauge of it sees until the next look (the ray-tracing
+/// builds' own scratch, `crate::rt`): what it allows is counted with the copies
+/// [`may_place`] allows since the look, so asks between two looks add up.
+pub(crate) fn may_grow_unseen(bytes: u64) -> bool {
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut look);
+    let heaps = crate::texheap::bytes().map(|[heaps, _]| heaps);
+    grant_growth(&mut look, heaps, crate::ownedslab::reserved(), bytes)
+}
+
+fn grant_growth(l: &mut Look, heaps: Option<u64>, slabs: u64, bytes: u64) -> bool {
+    let allowed = may_grow_after(*l, heaps, slabs, bytes);
+    if allowed && l.figures.is_some() {
+        l.placed += bytes;
+    }
+    allowed
 }
 
 fn may_grow_after(l: Look, heaps: Option<u64>, slabs: u64, bytes: u64) -> bool {
@@ -1004,6 +1027,22 @@ mod tests {
         assert!(!may_grow_after(l, heaps, 0, room - grown));
         assert!(may_grow_after(l, heaps, 0, room - grown - 1));
         assert!(may_grow_after(Look::default(), heaps, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn unseen_growth_granted_since_the_look_adds_up() {
+        let f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 6 * GIB };
+        let half = (f.target() - f.used) / 2;
+        let mut l = Look { figures: Some(f), ..Look::default() };
+        assert!(grant_growth(&mut l, None, 0, half));
+        assert!(grant_growth(&mut l, None, 0, half));
+        assert!(!grant_growth(&mut l, None, 0, 1 << 20));
+        assert_eq!(l.placed, 2 * half);
+        // Copy placements see it too; with no figures nothing is counted.
+        assert!(!may_grow_after(l, None, 0, 1 << 20));
+        let mut blind = Look::default();
+        assert!(grant_growth(&mut blind, None, 0, u64::MAX));
+        assert_eq!(blind.placed, 0);
     }
 
     #[test]
