@@ -306,8 +306,9 @@ fn f32_low(word: u64) -> f32 {
 #[cfg(windows)]
 fn pad_triggers() -> (f32, f32) {
     use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+    // SAFETY: XINPUT_STATE is plain data for XInputGetState to fill.
     let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
-    // SAFETY: a plain out struct.
+    // SAFETY: state outlives the call, and slot 0 is a valid index.
     if unsafe { XInputGetState(0, &mut state) } != 0 {
         return (0.0, 0.0);
     }
@@ -329,8 +330,9 @@ fn find_pad() -> Option<windows::Gaming::Input::Gamepad> {
     use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
     let slots = (0..4u32)
         .filter(|&s| {
+            // SAFETY: XINPUT_STATE is plain data for XInputGetState to fill.
             let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
-            // SAFETY: a plain out struct.
+            // SAFETY: state outlives the call, and s is a slot index.
             unsafe { XInputGetState(s, &mut state) == 0 }
         })
         .collect::<Vec<_>>();
@@ -352,6 +354,7 @@ fn output_loop() {
         .checked_sub(LOOK_FOR_PAD)
         .unwrap_or_else(Instant::now);
     let mut said_none = false;
+    let mut vib_failed = false;
     let off = GamepadVibration {
         LeftMotor: 0.0,
         RightMotor: 0.0,
@@ -406,12 +409,23 @@ fn output_loop() {
             // The title's Vibration & Haptics Strength is 0: nothing moves.
             (0.0, 0.0, 0.0, 0.0)
         };
-        let _ = p.SetVibration(GamepadVibration {
+        let vib = p.SetVibration(GamepadVibration {
             LeftMotor: f64::from(low.clamp(0.0, 1.0)),
             RightMotor: f64::from(high.clamp(0.0, 1.0)),
             LeftTrigger: f64::from(lt.clamp(0.0, 1.0)),
             RightTrigger: f64::from(rt.clamp(0.0, 1.0)),
         });
+        if vib.is_err() && !vib_failed {
+            vib_failed = true;
+            // The grips left XInput for this output, so say so once if
+            // the pad stops accepting vibration instead of silently
+            // leaving the motors still.
+            tracing::warn!(
+                "impulse triggers: SetVibration failed; the pad's motors may stay still"
+            );
+        } else if vib.is_ok() {
+            vib_failed = false;
+        }
     }
 }
 

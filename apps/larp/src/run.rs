@@ -274,8 +274,13 @@ pub fn run(
     // levels and the vehicle feedback read on the script update, out
     // through Windows.Gaming.Input while exactly one Xbox pad is
     // connected (`LARP_IMPULSE_TRIGGERS=0` turns it off).
+    if larp_hle::impulse::enabled() {
+        // The script-update hook exists only to feed the impulse output,
+        // so with the feature off no hook is installed at all.
+        // SAFETY: the mapped title image; no title thread runs yet.
+        unsafe { larp_hle::scripthook::install(&hash, image.base()) };
+    }
     // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::scripthook::install(&hash, image.base()) };
     unsafe { larp_hle::impulse::install(&hash, image.base()) };
     struct PadReleaseGuard;
     impl Drop for PadReleaseGuard {
