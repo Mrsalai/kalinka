@@ -100,6 +100,7 @@ pub mod object;
 pub mod overlay;
 mod perf_flags;
 pub mod pipeline;
+pub mod present_queue;
 mod primitive;
 pub mod query;
 pub mod queue;

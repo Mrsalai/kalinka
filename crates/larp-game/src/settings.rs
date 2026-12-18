@@ -60,6 +60,14 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// Presents in the air at once (`larp_gpu::present_queue`): 0 no limit
+    /// (default), 1 to 4. Like the console/PC "pre-rendered frames": a lower
+    /// number cuts the delay between the pad and the screen at low frame
+    /// rates, at the cost of GPU headroom.
+    PrerenderFrames,
+    /// A present over [`Target::PrerenderFrames`] is dropped instead of held:
+    /// 0 off (default), 1 on.
+    DropExtraFrames,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -129,6 +137,8 @@ impl Target {
             Target::FrameWarpReach => Some("1.9"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::PrerenderFrames => Some("off"),
+            Target::DropExtraFrames => Some("off"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
@@ -164,6 +174,8 @@ impl Target {
             | Target::NeuralRenderingScale
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::PrerenderFrames
+            | Target::DropExtraFrames
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::FirstPersonFov
@@ -395,6 +407,10 @@ const PANEL_SCALES: &[Choice] = &[
 /// `perf_alerts`, in the order the launcher and F10 offer them.
 const PERF_ALERTS: &[Choice] = &[c("auto", 1.0), c("always", 2.0), c("off", 0.0)];
 
+/// The `frame_rate` choice that means no cap: the title's limiter and clock
+/// step stay sane (1 ms), and no host runs the game that fast.
+pub const UNCAPPED_FRAME_RATE: u32 = 1000;
+
 const STICK_SCALES: &[Choice] = &[
     c("25%", 0.25),
     c("50%", 0.50),
@@ -581,9 +597,36 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0), c("120", 120.0)],
+        choices: &[
+            c("20", 20.0),
+            c("30", 30.0),
+            c("40", 40.0),
+            c("60", 60.0),
+            c("120", 120.0),
+            c("uncapped", UNCAPPED_FRAME_RATE as f64),
+        ],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
+    },
+    Setting {
+        key: "prerender_frames",
+        page: Page::Picture,
+        label: "Pre-rendered frames",
+        about: "How many frames may be ahead of what is on the screen (1-4). Lower cuts the delay between pad and picture; higher can smooth a GPU working at its limit. May add input delay.",
+        target: Target::PrerenderFrames,
+        choices: &[c("off", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
+        when: When::Now,
+        env: Some("LARP_PRERENDER_FRAMES"),
+    },
+    Setting {
+        key: "drop_extra_frames",
+        page: Page::Picture,
+        label: "Drop extra frames",
+        about: "When more frames than the Pre-rendered frames limit are waiting, show nothing for the extra ones instead of holding them: the picture skips ahead and no delay builds up, but frames are lost.",
+        target: Target::DropExtraFrames,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_DROP_EXTRA_FRAMES"),
     },
     Setting {
         key: "upscaler",

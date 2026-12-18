@@ -202,6 +202,12 @@ options! {
             .when(|v| v("frame_generation") > 0.0),
         "reflex" => row("NVIDIA Reflex",
             "Makes the game react faster to your input. Boost also keeps the GPU clock high, which uses more power."),
+        "prerender_frames" => row("Pre-rendered frames",
+            "How many frames may be ahead of what is on the screen (1-4). Lower cuts the delay between pad and \
+             picture; higher can smooth a GPU working at its limit. May add input delay."),
+        "drop_extra_frames" => row("Drop extra frames",
+            "When more frames than the Pre-rendered frames limit are waiting, show nothing for the extra ones \
+             instead of holding them: the picture skips ahead and no delay builds up, but frames are lost."),
         "frame_warp" => row("Reflex Frame Warp",
             "Experimental. Shifts each frame to your latest aim. Needs an RTX GPU and an upscaler. Works with DLSS \
              frame generation or with frame generation off."),

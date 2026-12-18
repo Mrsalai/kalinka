@@ -8053,6 +8053,8 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
 const WHY_SYNC: usize = 2;
+/// A present held for the pre-rendered frames limit (`crate::present_queue`).
+const WHY_PRERENDER: usize = 3;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
@@ -18887,13 +18889,26 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
+            let limit = crate::present_queue::prerender();
+            let drop_extra = crate::present_queue::drop_extra();
             let slot = if late() && !read_now {
                 let mut finished = FINISHED.load(Ordering::Acquire);
-                let limit = present_max_inflight();
+                let env_limit = present_max_inflight();
+                let pre = crate::present_queue::prerender() as usize;
+                let limit = if pre != 0 { pre } else { env_limit };
+                if drop_extra && pre != 0 {
+                    let in_air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count();
+                    if in_air >= pre {
+                        // Over the limit: this frame is not shown at all.
+                        p.meter.frame(p.hwnd);
+                        return Some(false);
+                    }
+                }
                 while let Some(oldest) = oldest_excess_flight(&p.ahead, finished, limit) {
                     // The relay publishes FINISHED before waking us. relay_wait
                     // accounts the GPU wait without draining unrelated flights.
-                    relay_wait(WHY_MOST, |_| FINISHED.load(Ordering::Acquire) >= oldest);
+                    let why = if pre != 0 { WHY_PRERENDER } else { WHY_MOST };
+                    relay_wait(why, |_| FINISHED.load(Ordering::Acquire) >= oldest);
                     finished = FINISHED.load(Ordering::Acquire);
                 }
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
