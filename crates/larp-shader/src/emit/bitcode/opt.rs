@@ -13727,6 +13727,173 @@ mod tests {
             .collect()
     }
 
+    fn append_test_barrier(m: &mut Module, block: usize, mode: u32) -> V {
+        let i32t = m.int(32);
+        let void = m.void();
+        let ty = m.func_ty(void, vec![i32t, i32t]);
+        let barrier = m.function(
+            "dx.op.barrier",
+            ty,
+            Some(Attr::NoDuplicate),
+            false,
+        );
+        let opcode = m.i32(80);
+        let mode = m.i32(mode);
+        m.call(block, barrier, vec![opcode, mode])
+    }
+
+    fn test_barrier_modes(m: &Module, block: usize) -> Vec<u32> {
+        m.blocks[block]
+            .body
+            .iter()
+            .filter_map(|&id| m.barrier_mode(id))
+            .collect()
+    }
+
+    #[test]
+    fn memfence_merges_memory_only_barriers_across_pure_alu() {
+        let mut m = Module::default();
+        let block = m.new_block();
+
+        let first = append_test_barrier(&mut m, block, 0b0010);
+
+        let a = m.i32(10);
+        let b = m.i32(20);
+        let _alu = m.bin(block, Bin::Add, a, b);
+
+        let second = append_test_barrier(&mut m, block, 0b0100);
+        m.terminate(block, Term::Ret);
+
+        assert_ne!(MODULE & MEMFENCE, 0);
+        m.optimise(MEMFENCE);
+
+        let V::Inst(first_id) = first else { unreachable!() };
+        let V::Inst(second_id) = second else { unreachable!() };
+
+        assert_eq!(m.barrier_mode(first_id), Some(0b0110));
+        assert!(!m.blocks[block].body.contains(&second_id));
+        assert_eq!(test_barrier_modes(&m, block), vec![0b0110]);
+        assert!(m.blocks[block].body.iter().any(|&id| {
+            matches!(&m.insts[id as usize].op, Op::Bin(Bin::Add, _, _))
+        }));
+    }
+
+    #[test]
+    fn memfence_never_merges_execution_sync_barriers() {
+        let mut m = Module::default();
+        let block = m.new_block();
+
+        append_test_barrier(&mut m, block, 0b0011);
+        append_test_barrier(&mut m, block, 0b0101);
+
+        assert!(!m.coalesce_memory_barriers());
+        assert_eq!(test_barrier_modes(&m, block), vec![0b0011, 0b0101]);
+    }
+
+    #[test]
+    fn memfence_removes_only_covered_memory_barriers_after_execution_sync() {
+        let mut covered = Module::default();
+        let block = covered.new_block();
+
+        append_test_barrier(&mut covered, block, 0b0011);
+
+        let a = covered.i32(10);
+        let b = covered.i32(20);
+        covered.bin(block, Bin::Add, a, b);
+
+        append_test_barrier(&mut covered, block, 0b0010);
+
+        assert!(covered.coalesce_memory_barriers());
+        assert_eq!(test_barrier_modes(&covered, block), vec![0b0011]);
+
+        let mut uncovered = Module::default();
+        let block = uncovered.new_block();
+
+        append_test_barrier(&mut uncovered, block, 0b0011);
+        append_test_barrier(&mut uncovered, block, 0b0100);
+
+        assert!(!uncovered.coalesce_memory_barriers());
+        assert_eq!(
+            test_barrier_modes(&uncovered, block),
+            vec![0b0011, 0b0100]
+        );
+    }
+
+    #[test]
+    fn memfence_respects_memory_and_effectful_call_boundaries() {
+        for boundary in 0..5 {
+            let mut m = Module::default();
+            let block = m.new_block();
+
+            let i32t = m.int(32);
+            let void = m.void();
+            let ptr = m.global("memory", i32t, 3);
+            let zero = m.i32(0);
+            let one = m.i32(1);
+
+            append_test_barrier(&mut m, block, 0b0010);
+
+            match boundary {
+                0 => {
+                    let _load = m.load(block, ptr);
+                }
+                1 => {
+                    m.store(block, ptr, one);
+                }
+                2 => {
+                    let _atomic = m.atomic(
+                        block,
+                        crate::emit::bitcode::Rmw::Add,
+                        ptr,
+                        one,
+                    );
+                }
+                3 => {
+                    let _exchange = m.cmpxchg(block, ptr, zero, one);
+                }
+                4 => {
+                    let ty = m.func_ty(void, vec![]);
+                    let effect = m.function(
+                        "test.side_effect",
+                        ty,
+                        Some(Attr::NoUnwind),
+                        false,
+                    );
+                    m.call(block, effect, vec![]);
+                }
+                _ => unreachable!(),
+            }
+
+            append_test_barrier(&mut m, block, 0b0100);
+
+            assert!(
+                !m.coalesce_memory_barriers(),
+                "barrier incorrectly crossed effect boundary {boundary}"
+            );
+            assert_eq!(
+                test_barrier_modes(&m, block),
+                vec![0b0010, 0b0100],
+                "barrier lost across effect boundary {boundary}"
+            );
+        }
+    }
+
+    #[test]
+    fn memfence_never_coalesces_across_basic_blocks() {
+        let mut m = Module::default();
+        let first_block = m.new_block();
+        let second_block = m.new_block();
+
+        append_test_barrier(&mut m, first_block, 0b0010);
+        append_test_barrier(&mut m, second_block, 0b0100);
+
+        m.terminate(first_block, Term::Br(second_block));
+        m.terminate(second_block, Term::Ret);
+
+        assert!(!m.coalesce_memory_barriers());
+        assert_eq!(test_barrier_modes(&m, first_block), vec![0b0010]);
+        assert_eq!(test_barrier_modes(&m, second_block), vec![0b0100]);
+    }
     #[test]
     fn guarded_selects_fold_through_shared_arithmetic_in_either_arm() {
         for holds in [true, false] {
