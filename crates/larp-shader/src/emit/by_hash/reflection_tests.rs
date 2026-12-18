@@ -853,3 +853,69 @@ fn a_group_filters_its_tile() {
         }
     }
 }
+
+/// The haze reconstruction's rules (CS_ReconstructRaymarchClassifiedNoAlpha 982f3cccd5c04294,
+/// ...Full d9978c76c746d809), kept in this file because a test module of its own would have to be
+/// declared in `by_hash.rs`, which is part of the translator's sources: declaring one there would
+/// change every program's cache key, not only these two.
+mod haze {
+    use super::super::{code_rules_for, lds_rule};
+
+    const INLINE_0: u32 = 128;
+    const INLINE_HALF: u32 = 240;
+    const INLINE_1: u32 = 242;
+    const V_ADD_F32: u32 = 3;
+    const V_FMAC_F32: u32 = 0x2b;
+
+    /// Each program: the length and key of its code, the place of the v_cndmask_b32 that
+    /// chooses the history's share, and each replaced VOP2 word as (place, operation, vdst,
+    /// vsrc1): the deviation goes into vsrc1, the result into the title's own register.
+    const PROGRAMS: [(usize, u64, usize, &[(usize, u32, u32, u32)]); 2] = [
+        (16640, 0xf0be_87b0_bd37_d69e, 0x26ec, &[
+            (0x25c4, V_ADD_F32, 46, 27), (0x25c8, V_FMAC_F32, 30, 27), (0x25dc, V_FMAC_F32, 40, 26),
+            (0x25f8, V_ADD_F32, 41, 28), (0x25fc, V_FMAC_F32, 38, 28), (0x261c, V_ADD_F32, 41, 26),
+            (0x269c, V_ADD_F32, 28, 21), (0x26a4, V_FMAC_F32, 39, 21), (0x26ac, V_ADD_F32, 29, 20),
+            (0x26bc, V_FMAC_F32, 42, 20), (0x26c8, V_ADD_F32, 34, 22), (0x26d4, V_FMAC_F32, 43, 22),
+        ]),
+        (18368, 0xdff4_546b_752d_2394, 0x2b40, &[
+            (0x2a24, V_ADD_F32, 73, 34), (0x2a28, V_FMAC_F32, 70, 34), (0x2a54, V_ADD_F32, 73, 35),
+            (0x2a60, V_FMAC_F32, 71, 35), (0x2a74, V_ADD_F32, 73, 30), (0x2a90, V_FMAC_F32, 72, 30),
+            (0x2af4, V_ADD_F32, 67, 28), (0x2b00, V_FMAC_F32, 75, 28), (0x2b04, V_ADD_F32, 35, 26),
+            (0x2b1c, V_ADD_F32, 66, 27), (0x2b20, V_FMAC_F32, 74, 27), (0x2b24, V_FMAC_F32, 69, 26),
+        ]),
+    ];
+
+    #[test]
+    fn haze_rules_bound_six_channels_by_one_deviation_and_halve_the_share_of_old_texels() {
+        for (len, fnv, share, words) in PROGRAMS {
+            assert_eq!(lds_rule(len, fnv), None);
+            let (mut below, mut above, mut halved, mut seen) = (Vec::new(), Vec::new(), 0, Vec::new());
+            for rule in code_rules_for(len, fnv) {
+                assert!(rule.every_host);
+                assert_eq!((rule.from % 4, rule.to, rule.words.len()), (0, rule.from + 4, 1));
+                assert!(rule.to <= len && !seen.contains(&rule.from));
+                seen.push(rule.from);
+                let word = rule.words[0];
+                if rule.from == share + 4 {
+                    // The second dword of the v_cndmask_b32: src0 only, 0.5 for 1.0.
+                    assert_eq!(word & 0x1ff, INLINE_HALF);
+                    halved += 1;
+                    continue;
+                }
+                let &(_, op, vdst, vsrc1) = words
+                    .iter()
+                    .find(|w| w.0 == rule.from)
+                    .unwrap_or_else(|| panic!("{:#x}: a rule at no expected place", rule.from));
+                // A whole VOP2 word: the operation, both registers and the new constant.
+                let src0 = if op == V_ADD_F32 { INLINE_0 } else { INLINE_1 };
+                assert_eq!(word, (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0, "{:#x}", rule.from);
+                if op == V_ADD_F32 { below.push(vsrc1) } else { above.push(vsrc1) }
+            }
+            below.sort_unstable();
+            above.sort_unstable();
+            assert_eq!((below.len(), halved, seen.len()), (6, 1, words.len() + 1));
+            assert_eq!(below, above, "the same six deviations on both sides");
+            assert_eq!(code_rules_for(len + 4, fnv).count() + code_rules_for(len, fnv ^ 1).count(), 0);
+        }
+    }
+}

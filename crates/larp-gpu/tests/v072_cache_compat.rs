@@ -115,7 +115,7 @@ fn translation_inputs() {
     pin(
         "per-program rules",
         rules,
-        "898772a691410a2ce5cb5b6f1a71c9db34112bf012cab12c413baccec665b071",
+        "3573854736d2c2cc34665fa6ed82f9a0d68a048293078ea4a18ca777f6183b80",
     );
 }
 
