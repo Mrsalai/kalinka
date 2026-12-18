@@ -860,6 +860,8 @@ export default {
   "Minigame Right-Stick Controls": "Comandi della levetta destra nei minigiochi",
   "Minimize": "Riduci a icona",
   "Minimize Launcher While Playing": "Riduci il launcher a icona durante il gioco",
+  "Close Launcher After Game Starts": "Chiudi il launcher all'avvio del gioco",
+  "Exits the launcher once the game window appears, freeing its GPU memory. Game output goes to logs/game.log. Takes priority over Minimize.": "Chiude il launcher quando compare la finestra del gioco, liberando la sua memoria GPU. L'output del gioco va in logs/game.log. Ha la precedenza su Riduci a icona.",
   "Minimize window": "Riduci finestra a icona",
   "Mirror quality": "Qualità degli specchi",
   "Missing": "Mancante",

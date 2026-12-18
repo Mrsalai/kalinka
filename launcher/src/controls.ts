@@ -206,6 +206,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'closeAfterStart',
+    label: 'Close Launcher After Game Starts',
+    description: 'Exits the launcher once the game window appears, freeing its GPU memory. Game output goes to logs/game.log. Takes priority over Minimize.',
+    control: 'toggle',
+  },
+  {
     key: 'skipIntro',
     label: 'Skip Intro Movies',
     description: '',
@@ -533,7 +539,7 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix']
+export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'closeAfterStart', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */

@@ -841,6 +841,8 @@ export default {
   "Minigame Right-Stick Controls": "Mini oyunlarda sağ çubuk kontrolleri",
   "Minimize": "Simge durumuna küçült",
   "Minimize Launcher While Playing": "Oyun sırasında başlatıcıyı simge durumuna küçült",
+  "Close Launcher After Game Starts": "Oyun başladıktan sonra başlatıcıyı kapat",
+  "Exits the launcher once the game window appears, freeing its GPU memory. Game output goes to logs/game.log. Takes priority over Minimize.": "Oyun penceresi açılınca başlatıcıyı kapatır ve GPU belleğini boşaltır. Oyun çıktısı logs/game.log dosyasına yazılır. Simge durumuna küçültmeden önceliklidir.",
   "Minimize window": "Pencereyi simge durumuna küçült",
   "Mirror quality": "Ayna kalitesi",
   "Missing": "Eksik",

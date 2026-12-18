@@ -860,6 +860,8 @@ export default {
   "Minigame Right-Stick Controls": "Prawy drążek w minigrach",
   "Minimize": "Minimalizuj",
   "Minimize Launcher While Playing": "Minimalizuj launcher podczas gry",
+  "Close Launcher After Game Starts": "Zamknij launcher po uruchomieniu gry",
+  "Exits the launcher once the game window appears, freeing its GPU memory. Game output goes to logs/game.log. Takes priority over Minimize.": "Zamyka launcher, gdy pojawi się okno gry, zwalniając jego pamięć GPU. Wyjście gry trafia do logs/game.log. Ma pierwszeństwo przed minimalizacją.",
   "Minimize window": "Minimalizuj okno",
   "Mirror quality": "Jakość obrazu w lustrach",
   "Missing": "Brak",

@@ -87,7 +87,7 @@ impl Runner {
         Ok(Operation(self.clone()))
     }
 
-    fn check_cancelled(&self) -> Result<()> {
+    pub(super) fn check_cancelled(&self) -> Result<()> {
         ensure!(!self.active.lock().unwrap().cancelled, Cancelled);
         Ok(())
     }
@@ -136,6 +136,7 @@ impl Runner {
             .create(true)
             .append(true)
             .open(logs.join("launcher.log"))?;
+        let game_log = handoff::enabled(&config, kind).then(|| handoff::log_path(base));
         let mut output = Output {
             installation,
             app,
@@ -154,7 +155,15 @@ impl Runner {
             for line in crate::diagnostics::startup_gpu_lines(&hardware) {
                 output.note(line);
             }
-            let result = runner.run(&ctx, first, &config, &root, nvidia, &mut output);
+            let result = runner.run(
+                &ctx,
+                first,
+                &config,
+                &root,
+                nvidia,
+                game_log.as_deref(),
+                &mut output,
+            );
             if kind == Kind::Play
                 && config.launch.auto_minimize
                 && let Some(window) = output.app.get_webview_window("main")
@@ -258,6 +267,7 @@ impl Runner {
         config: &Config,
         root: &Path,
         nvidia: bool,
+        game_log: Option<&Path>,
         output: &mut Output,
     ) -> Result<RunReport> {
         let kind = output.status.kind;
@@ -292,6 +302,9 @@ impl Runner {
             }
             Kind::Profile => {}
         };
+        if let Some(log) = game_log {
+            return self.hand_off(first, output, log);
+        }
         let report = self.execute(
             first,
             output,

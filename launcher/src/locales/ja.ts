@@ -764,6 +764,8 @@ export default {
   "Minigame Right-Stick Controls": "ミニゲームの右スティック操作",
   "Minimize": "最小化",
   "Minimize Launcher While Playing": "プレイ中はランチャーを最小化",
+  "Close Launcher After Game Starts": "ゲーム起動後にランチャーを閉じる",
+  "Exits the launcher once the game window appears, freeing its GPU memory. Game output goes to logs/game.log. Takes priority over Minimize.": "ゲームウィンドウが表示されたらランチャーを終了し、GPU メモリを解放します。ゲームの出力は logs/game.log に保存されます。最小化より優先されます。",
   "Minimize window": "ウィンドウを最小化",
   "Mirror quality": "鏡の品質",
   "Missing": "不足",

@@ -919,6 +919,8 @@ export default {
   "Minigame Right-Stick Controls": "미니게임 우스틱 조작",
   "Minimize": "최소화",
   "Minimize Launcher While Playing": "플레이 중 런처 최소화",
+  "Close Launcher After Game Starts": "게임 시작 후 런처 닫기",
+  "Exits the launcher once the game window appears, freeing its GPU memory. Game output goes to logs/game.log. Takes priority over Minimize.": "게임 창이 나타나면 런처를 종료해 GPU 메모리를 확보합니다. 게임 출력은 logs/game.log에 기록됩니다. 최소화보다 우선합니다.",
   "Minimize window": "창 최소화",
   "Minimizes the launcher window when the game starts and restores it on exit. Also prevents the launcher window from interfering with NVIDIA Instant Replay.": "게임이 시작되면 런처 창을 자동으로 최소화하고 종료 시 복원합니다. 런처 창이 NVIDIA 즉시 리플레이(ShadowPlay)와 간섭하는 현상도 방지합니다.",
   "Mirror quality": "거울 품질",

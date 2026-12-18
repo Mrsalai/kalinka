@@ -953,6 +953,8 @@ export default {
   "Minigame Right-Stick Controls": "Commandes du joystick droit dans les mini-jeux",
   "Minimize": "Réduire",
   "Minimize Launcher While Playing": "Réduire le lanceur en jeu",
+  "Close Launcher After Game Starts": "Fermer le lanceur après le démarrage du jeu",
+  "Exits the launcher once the game window appears, freeing its GPU memory. Game output goes to logs/game.log. Takes priority over Minimize.": "Quitte le lanceur dès que la fenêtre du jeu apparaît, ce qui libère sa mémoire GPU. La sortie du jeu est écrite dans logs/game.log. Prioritaire sur Réduire.",
   "Minimize window": "Réduire la fenêtre",
   "Minimizes the launcher window when the game starts and restores it on exit. Also prevents the launcher window from interfering with NVIDIA Instant Replay.": "Réduit le lanceur au lancement du jeu et le restaure à la fermeture. Évite aussi les conflits avec NVIDIA Instant Replay.",
   "Mirror quality": "Qualité des miroirs",

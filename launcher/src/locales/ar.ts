@@ -841,6 +841,8 @@ export default {
   "Minigame Right-Stick Controls": "التحكم بالعصا اليمنى في الألعاب المصغّرة",
   "Minimize": "تصغير",
   "Minimize Launcher While Playing": "تصغير المشغّل أثناء اللعب",
+  "Close Launcher After Game Starts": "إغلاق المشغّل بعد بدء اللعبة",
+  "Exits the launcher once the game window appears, freeing its GPU memory. Game output goes to logs/game.log. Takes priority over Minimize.": "يُغلق المشغّل عند ظهور نافذة اللعبة لتحرير ذاكرة GPU. تُكتب مخرجات اللعبة في logs/game.log. له الأولوية على التصغير.",
   "Minimize window": "تصغير النافذة",
   "Mirror quality": "جودة المرايا",
   "Missing": "غير موجود",

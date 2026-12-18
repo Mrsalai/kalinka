@@ -929,6 +929,8 @@ export default {
   "Minigame Right-Stick Controls": "小遊戲右搖桿操作",
   "Minimize": "最小化",
   "Minimize Launcher While Playing": "遊玩時自動最小化啟動器",
+  "Close Launcher After Game Starts": "遊戲啟動後關閉啟動器",
+  "Exits the launcher once the game window appears, freeing its GPU memory. Game output goes to logs/game.log. Takes priority over Minimize.": "遊戲視窗出現後結束啟動器，釋放其顯示記憶體。遊戲輸出寫入 logs/game.log。優先於最小化。",
   "Minimize window": "最小化視窗",
   "Minimizes the launcher window when the game starts and restores it on exit. Also prevents the launcher window from interfering with NVIDIA Instant Replay.": "遊戲啟動時最小化啟動器視窗並在結束時恢復，亦可避免干擾 NVIDIA 即時重播錄影。",
   "Mirror quality": "鏡子畫質",

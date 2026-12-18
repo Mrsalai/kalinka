@@ -934,6 +934,8 @@ export default {
   "Minigame Right-Stick Controls": "Правый стик в мини-играх",
   "Minimize": "Свернуть",
   "Minimize Launcher While Playing": "Сворачивать лаунчер во время игры",
+  "Close Launcher After Game Starts": "Закрывать лаунчер после запуска игры",
+  "Exits the launcher once the game window appears, freeing its GPU memory. Game output goes to logs/game.log. Takes priority over Minimize.": "Закрывает лаунчер, когда появляется окно игры, освобождая видеопамять. Вывод игры пишется в logs/game.log. Имеет приоритет над сворачиванием.",
   "Minimize window": "Свернуть окно",
   "Minimizes the launcher window when the game starts and restores it on exit. Also prevents the launcher window from interfering with NVIDIA Instant Replay.": "Сворачивает лаунчер при запуске игры и разворачивает его по выходе. Это также позволяет избежать конфликта с NVIDIA Instant Replay.",
   "Mip bias must be a finite number": "Смещение MIP-уровня должно быть конечным числом",
