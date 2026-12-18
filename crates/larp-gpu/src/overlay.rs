@@ -106,9 +106,17 @@ enum Place {
     /// In the middle of the top too, below the panel at [`Place::Top`]
     /// while that one shows (the startup progress bar is never covered).
     Alert = 3,
+    /// The top right corner: a short notice (an achievement unlocked,
+    /// `larp_hle::achievements`).
+    Toast = 4,
+    /// The middle, under the menu: a page of its own (the achievements).
+    Board = 5,
 }
 
-const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Alert];
+/// In the order they are copied: the board first, so that the menu, in the
+/// same place, is drawn over it; then corner and top before the advisor's;
+/// then the toast notice on top.
+const PLACES: [Place; 6] = [Place::Board, Place::Middle, Place::Corner, Place::Top, Place::Alert, Place::Toast];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -117,7 +125,7 @@ struct Slot {
     panel: Mutex<Option<(u64, Panel)>>,
 }
 
-static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
+static SLOTS: [Slot; 6] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 6];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -128,9 +136,46 @@ static NUMBER: AtomicU64 = AtomicU64::new(0);
 fn put(place: Place, panel: Panel) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+    *PAINTED[place as usize].lock().unwrap_or_else(|e| e.into_inner()) = None;
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
     mark_shown(place);
 }
+
+/// A picture painted for one output, in place of a panel of text: RGB rows
+/// top to bottom, and which of its pixels are drawn (`None`: all of them).
+/// A pixel not drawn leaves the frame's own, so a picture can have any
+/// shape (a notice with round ends); there is no blending.
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<[u8; 3]>,
+    pub mask: Option<Vec<bool>>,
+}
+
+/// Paints the picture for an output `width` x `height`; `None` if it does
+/// not fit. Called on the presenting thread when the picture is shown or
+/// the output changes.
+pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<Image> + Send + Sync>;
+
+/// A place's painted picture, in place of its panel, with its number.
+static PAINTED: [Mutex<Option<(u64, Painter)>>; 6] = [const { Mutex::new(None) }; 6];
+
+fn put_painted(place: Place, painter: Painter) {
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+    *PAINTED[place as usize].lock().unwrap_or_else(|e| e.into_inner()) = Some((number, painter));
+    mark_shown(place);
+}
+
+/// How far the notice is from its place as it slides in and out: right of
+/// it in pixels of the output in a corner; in the middle of the top or the
+/// bottom, up or down by that many 1120ths of its height and inset (1120,
+/// the most the notice slides, takes it out of sight). What passes the
+/// output's edge is cut.
+static TOAST_SLIDE: AtomicU32 = AtomicU32::new(0);
+
+/// Where the notice is: 0 the top right corner, 1 the middle of the top,
+/// 2 the middle of the bottom, 3 the bottom right corner.
+static TOAST_ANCHOR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 fn mark_shown(place: Place) {
     let slot = &SLOTS[place as usize];
@@ -202,8 +247,40 @@ pub(crate) fn hide_alert() {
     take_away(Place::Alert);
 }
 
+/// Shows no notice from the next present on.
+pub fn hide_toast() {
+    take_away(Place::Toast);
+}
+
+/// Shows the notice `painter` paints from the next present on, in place of
+/// the one shown.
+pub fn show_toast_painted(painter: Painter) {
+    put_painted(Place::Toast, painter);
+}
+
+/// Moves the notice `pixels` right of its place (0: in place).
+pub fn slide_toast(pixels: u32) {
+    TOAST_SLIDE.store(pixels, Ordering::Relaxed);
+}
+
+/// Where notices are shown: 0 the top right corner, 1 the middle of the
+/// top, 2 the middle of the bottom, 3 the bottom right corner.
+pub fn set_toast_anchor(anchor: u8) {
+    TOAST_ANCHOR.store(anchor.min(3), Ordering::Relaxed);
+}
+
+/// Shows the page `painter` paints in the middle, under the menu.
+pub fn show_board_painted(painter: Painter) {
+    put_painted(Place::Board, painter);
+}
+
+/// Shows no page in the middle's own place from the next present on.
+pub fn hide_board() {
+    take_away(Place::Board);
+}
+
 /// Whether the settings menu shows (its panel in the middle).
-pub(crate) fn menu_shown() -> bool {
+pub fn menu_shown() -> bool {
     SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire)
 }
 
@@ -899,6 +976,54 @@ mod copy {
         buffer: ID3D12Resource,
         footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         inset: u32,
+        /// For a picture of some shape: the boxes of it to copy,
+        /// `(left, top, right, bottom)`; `None`: all of it.
+        boxes: Option<std::sync::Arc<Vec<(u32, u32, u32, u32)>>>,
+    }
+
+    struct DrawnPainted {
+        output: Output,
+        panel: Option<Prepared>,
+        number: u64,
+    }
+
+    /// The boxes covering the drawn pixels of a `width`-wide mask: each
+    /// row's runs, rows with the same runs one after another joined.
+    pub(super) fn boxes(width: u32, mask: &[bool]) -> Vec<(u32, u32, u32, u32)> {
+        let mut out: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut last: Vec<(u32, u32)> = Vec::new();
+        let mut open: Vec<usize> = Vec::new();
+        for (y, row) in mask.chunks_exact(width as usize).enumerate() {
+            let y = y as u32;
+            let mut runs = Vec::new();
+            let mut x = 0;
+            while x < width {
+                if row[x as usize] {
+                    let from = x;
+                    while x < width && row[x as usize] {
+                        x += 1;
+                    }
+                    runs.push((from, x));
+                } else {
+                    x += 1;
+                }
+            }
+            if runs == last {
+                for &i in &open {
+                    out[i].3 = y + 1;
+                }
+            } else {
+                open = runs
+                    .iter()
+                    .map(|&(a, b)| {
+                        out.push((a, y, b, y + 1));
+                        out.len() - 1
+                    })
+                    .collect();
+                last = runs;
+            }
+        }
+        out
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -915,7 +1040,8 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * asked * steps).round() / steps).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
+    static DRAWN: [Mutex<Option<Drawn>>; 6] = [const { Mutex::new(None) }; 6];
+    static DRAWN_PAINTED: [Mutex<Option<DrawnPainted>>; 6] = [const { Mutex::new(None) }; 6];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1061,7 +1187,7 @@ mod copy {
         };
         // SAFETY: the new mapped buffer holds pitch bytes for each row.
         unsafe { encode_with_white(picture, texel, data, pitch as usize, output.pq_white) };
-        Some(Prepared { buffer, footprint, inset })
+        Some(Prepared { buffer, footprint, inset, boxes: None })
     }
 
     pub(super) fn prepare_corner(panel: &Panel, output: Output) -> Option<Prepared> {
@@ -1111,7 +1237,7 @@ mod copy {
             match place {
                 Place::Corner => (room.corner_right, room.corner_bottom) = (x + w, y + h),
                 Place::Top => room.top_bottom = y + h,
-                Place::Middle | Place::Alert => {}
+                Place::Middle | Place::Alert | Place::Board | Place::Toast => {}
             }
             buffers.push(buffer);
         }
@@ -1133,6 +1259,31 @@ mod copy {
             let ready = perf::drawn(output)?;
             return record_prepared(list, back, width, height, place, room, &ready);
         }
+        let painted = super::PAINTED[place as usize].lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((number, painter)) = painted {
+            let mut drawn_painted = DRAWN_PAINTED[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+            if drawn_painted.as_ref().is_some_and(|d| d.output != output) {
+                *drawn_painted = None;
+            }
+            let d = drawn_painted.get_or_insert_with(|| DrawnPainted { output, panel: None, number: 0 });
+            if number != d.number {
+                d.number = number;
+                d.panel = None;
+                let image = painter(width, height)?;
+                if image.width == 0 || image.pixels.len() != (image.width * image.height) as usize {
+                    return None;
+                }
+                let picture = Picture { width: image.width, height: image.height, pixels: image.pixels };
+                let inset = if place == Place::Toast { (28 * height).div_ceil(1080) } else { 0 };
+                let mut prepared = prepare(host, &picture, output, texel, inset)?;
+                prepared.boxes = image
+                    .mask
+                    .filter(|m| m.len() == picture.pixels.len())
+                    .map(|m| std::sync::Arc::new(boxes(picture.width, &m)));
+                d.panel = Some(prepared);
+            }
+            return record_prepared(list, back, width, height, place, room, d.panel.as_ref()?);
+        }
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let d = fit_panel(&mut drawn, place, output, room, |number| changed_panel(place, number))?;
         if d.panel.is_none() {
@@ -1141,7 +1292,7 @@ mod copy {
             // next present.
             let look = d.look?;
             let picture = raster(&d.source, look);
-            let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
+            let inset = if matches!(place, Place::Middle | Place::Board) { 0 } else { look.px(CORNER_INSET) };
             d.panel = Some(prepare(host, &picture, output, texel, inset)?);
         }
         record_prepared(list, back, width, height, place, room, d.panel.as_ref()?)
@@ -1166,11 +1317,11 @@ mod copy {
         }
         let d = drawn.as_mut()?;
         let look = match place {
-            Place::Middle => {
+            Place::Middle | Place::Board => {
                 let s = scale(&d.source, output.width, output.height);
                 (s > 0).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top => corner_look(&d.source, output),
+            Place::Corner | Place::Top | Place::Toast => corner_look(&d.source, output),
             Place::Alert => {
                 let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, output.height));
                 fit_alert(&d.source, output, room, dpi, client_height)
@@ -1197,18 +1348,46 @@ mod copy {
         room: Room,
         panel: &Prepared,
     ) -> Option<(ID3D12Resource, [u32; 4])> {
-        let Prepared { buffer, footprint, inset } = panel;
+        let Prepared { buffer, footprint, inset, boxes } = panel;
         let inset = *inset;
         let f = footprint.Footprint;
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
         let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Middle | Place::Board => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => (inset, corner_y(width, height, f.Width, f.Height, inset, room.reserve_alert)),
             Place::Top => ((width - f.Width) / 2, inset),
             Place::Alert => alert_at(width, height, room, f.Width, f.Height, inset).map(|(_, x, y)| (x, y))?,
+            Place::Toast => (0, 0),
         };
+        let (x, y) = (i64::from(x), i64::from(y));
+        let (x, y) = if place == Place::Toast {
+            use std::sync::atomic::Ordering::Relaxed;
+            let right = i64::from(width - f.Width - inset);
+            let middle = i64::from((width - f.Width) / 2);
+            let (top, bottom) = (i64::from(inset), i64::from(height - f.Height - inset));
+            let slide = i64::from(super::TOAST_SLIDE.load(Relaxed)).min(1120);
+            // In the middle it slides from above or below, by its height.
+            let off = (i64::from(f.Height + inset) * slide + 1119) / 1120;
+            match super::TOAST_ANCHOR.load(Relaxed) {
+                1 => (middle, top - off),
+                2 => (middle, bottom + off),
+                3 => (right + slide, bottom),
+                _ => (right + slide, top),
+            }
+        } else {
+            (x, y)
+        };
+        // What of it is inside the output (a notice sliding in), in its own
+        // pixels.
+        let (cut_left, cut_top) = ((-x).max(0), (-y).max(0));
+        let (room_w, room_h) = (i64::from(width) - x, i64::from(height) - y);
+        if room_w <= 0 || room_h <= 0 {
+            return None;
+        }
+        let whole = [(0, 0, f.Width, f.Height)];
+        let boxes: &[(u32, u32, u32, u32)] = boxes.as_deref().map_or(&whole, |b| b.as_slice());
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -1221,11 +1400,33 @@ mod copy {
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
         };
-        // SAFETY: an open list; the back buffer is a copy destination and
-        // holds the footprint at (x, y); the caller keeps the buffer until
-        // the list has run.
-        unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some((buffer.clone(), [x, y, f.Width, f.Height]))
+        let clamp = |v: u32, lo: i64, hi: i64| i64::from(v).clamp(lo, hi.max(lo)) as u32;
+        for &(left, top, right, bottom) in boxes {
+            let (left, right) = (clamp(left, cut_left, room_w), clamp(right, cut_left, room_w));
+            let (top, bottom) = (clamp(top, cut_top, room_h), clamp(bottom, cut_top, room_h));
+            if left >= right || top >= bottom {
+                continue;
+            }
+            let part = D3D12_BOX { left, top, front: 0, right, bottom, back: 1 };
+            let (to_x, to_y) = ((x + i64::from(left)) as u32, (y + i64::from(top)) as u32);
+            // SAFETY: an open list; the back buffer is a copy destination
+            // and holds the box at (to_x, to_y) (the box is cut to the
+            // output on every side); the caller keeps the buffer until the
+            // list has run.
+            unsafe { list.CopyTextureRegion(&to, to_x, to_y, 0, &from, Some(&part)) };
+        }
+        Some((buffer.clone(), [x.max(0) as u32, y.max(0) as u32, f.Width, f.Height]))
+    }
+
+    #[cfg(test)]
+    mod boxes_tests {
+        #[test]
+        fn rows_alike_are_joined() {
+            // A 4 x 4 mask: a full row, two rows of two runs, a full row.
+            let m = |s: &str| s.bytes().map(|b| b == b'#').collect::<Vec<bool>>();
+            let mask = m(concat!("####", "#..#", "#..#", ".##."));
+            assert_eq!(super::boxes(4, &mask), vec![(0, 0, 4, 1), (0, 1, 1, 3), (3, 1, 4, 3), (1, 3, 3, 4)]);
+        }
     }
 
     #[cfg(test)]
@@ -1252,12 +1453,14 @@ mod copy {
             assert_eq!(panel_scale(), 100);
             for (asked, kept) in [(50, 75), (75, 75), (125, 125), (200, 200), (900, 200), (100, 100)] {
                 ask_panel_scale(asked);
-                let [menu, corner, banner, alert] = PLACES.map(output);
+                let [board, menu, corner, banner, alert, toast] = PLACES.map(output);
                 assert_eq!(corner.panel_percent, Some(kept));
-                assert_eq!(corner == original[1], kept == 100);
-                assert_eq!(menu, original[0]);
-                assert_eq!(banner, original[2]);
-                assert_eq!(alert, original[3]);
+                assert_eq!(corner == original[2], kept == 100);
+                assert_eq!(board, original[0]);
+                assert_eq!(menu, original[1]);
+                assert_eq!(banner, original[3]);
+                assert_eq!(alert, original[4]);
+                assert_eq!(toast, original[5]);
             }
         }
 

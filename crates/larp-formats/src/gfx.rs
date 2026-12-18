@@ -8,6 +8,9 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+mod picture;
+pub use picture::{At, Layer, Matrix, Paint, Picture, Piece};
+
 /// Tag codes of the SWF tag stream.
 const END: u16 = 0;
 const SHOW_FRAME: u16 = 1;
