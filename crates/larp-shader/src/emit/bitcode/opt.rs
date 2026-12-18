@@ -19414,13 +19414,27 @@ mod pr3145_tests {
     }
 }
 
-/// `LARP_CSE_LOCAL`: bit 0 handles, bit 1 lane booleans ([`Module::cse_local_extra`]).
+/// `LARP_CSE_LOCAL`: bit 0 handles, bit 1 lane booleans ([`Module::cse_local_extra`]), for
+/// every program, or with `@<hash>[,<hash>..]` after the kind only for those programs.
 pub(crate) fn cse_local_mode() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("LARP_CSE_LOCAL").ok().as_deref().map(str::trim) {
-        Some("handles") => 1,
-        Some("bools") => 2,
-        Some("both") => 3,
-        _ => 0,
-    })
+    static MODE: std::sync::OnceLock<(u8, Option<Vec<u64>>)> = std::sync::OnceLock::new();
+    let (mode, only) = MODE.get_or_init(|| {
+        let v = std::env::var("LARP_CSE_LOCAL").unwrap_or_default();
+        let (kind, hashes) = v.trim().split_once('@').unwrap_or((v.trim(), ""));
+        let mode = match kind {
+            "handles" => 1,
+            "bools" => 2,
+            "both" => 3,
+            _ => 0,
+        };
+        let only: Vec<u64> = hashes
+            .split(',')
+            .filter_map(|h| u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok())
+            .collect();
+        (mode, (!only.is_empty()).then_some(only))
+    });
+    match only {
+        Some(hs) if !hs.contains(&crate::emit::by_hash::current_hash()) => 0,
+        _ => *mode,
+    }
 }
