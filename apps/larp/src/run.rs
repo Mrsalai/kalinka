@@ -293,6 +293,7 @@ pub fn run(
     larp_hle::producers::start(image.base(), image.info().size_of_image as usize);
     larp_hle::ledger::start(image.base(), image.info().size_of_image as usize);
     larp_hle::callmap::start(image.base(), image.info().size_of_image as usize);
+    larp_hle::listcost::start(image.base(), image.info().size_of_image as usize);
     larp_hle::flushlog::start(image.base(), image.info().size_of_image as usize);
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());

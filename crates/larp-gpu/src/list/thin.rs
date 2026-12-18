@@ -93,6 +93,7 @@ pub(crate) fn on() -> bool {
 }
 
 mod adapt;
+mod carry;
 mod trace;
 use trace::RecordingTrace;
 
@@ -249,6 +250,17 @@ pub(super) struct Front {
     handed_any: bool,
     closed: bool,
     submitted: bool,
+    /// The render phase last written into the stream (`crate::listcost`).
+    phase: u32,
+    /// The parts of the list before [`Self::recording`], in order ([`Self::cut`]).
+    earlier: Vec<Arc<Recording>>,
+    /// Draws and dispatches a part may have before the list is cut (0: it is not).
+    most: u32,
+    /// Those of the part being written.
+    runs: u32,
+    /// Queries begun and not ended: they end in the list they began in.
+    queries: u32,
+    carry: carry::Carry,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
     /// list closed): kept until the next reset, as without the deferral.
     unrecorded: Vec<Vec<u8>>,
@@ -289,10 +301,10 @@ impl Front {
     /// Lets go of the recording there is: one never submitted is not run
     /// any further (its calls are passed over).
     fn leave(&mut self) {
-        if let Some(recording) = self.recording.take()
-            && !self.submitted
-        {
-            recording.abandoned.store(true, Release);
+        for recording in self.earlier.drain(..).chain(self.recording.take()) {
+            if !self.submitted {
+                recording.abandoned.store(true, Release);
+            }
         }
         // Only this unfinished chunk is still ours. Handed-off chunks move
         // out of self.words and their uploads belong to the translator.
@@ -304,6 +316,11 @@ impl Front {
         }
         self.words.clear();
         self.clear_refs();
+    }
+
+    /// The list's recordings, in order.
+    fn parts(&self) -> impl Iterator<Item = &Arc<Recording>> {
+        self.earlier.iter().chain(&self.recording)
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -319,8 +336,86 @@ impl Front {
         self.handed_any = false;
         self.closed = false;
         self.submitted = false;
+        self.phase = crate::listcost::NONE;
+        (self.most, self.runs, self.queries) = (split(), 0, 0);
+        self.carry.clear();
+        if self.most != 0 && !pipeline.is_null() {
+            self.carry.note(&[Plain::SET_PIPELINE as u64 | 1 << 16, pipeline as u64]);
+        }
         self.retain(pipeline);
         self.put([RESET, pipeline as u64]);
+    }
+
+    /// The render phase recorded now, if it is another than the stream's
+    /// last. Not a call: it asks for no translation.
+    #[inline]
+    fn mark_phase(&mut self) {
+        if let Some(id) = crate::listcost::marker(self.phase) {
+            self.phase = id;
+            self.words.extend_from_slice(&[PHASE | 1 << 16, u64::from(id)]);
+        }
+    }
+
+    /// After a call of kind `op` (`kind`: a query's) was written, with what
+    /// it names held by this part: cuts the list where the part has enough
+    /// draws. Behind a barrier of the title's if one comes soon: what the
+    /// part wrote is then ready for the next one by the title's own word.
+    #[inline]
+    fn may_cut(&mut self, op: u64, kind: u64) {
+        if self.most == 0 {
+            return;
+        }
+        if runs(op) {
+            self.runs += 1;
+            if self.runs >= self.most + self.most / 2 && self.queries == 0 {
+                self.cut();
+            }
+        } else if matches!(op, BARRIER | BARRIER_GROUPS) {
+            if self.runs >= self.most && self.queries == 0 {
+                self.cut();
+            }
+        } else if op == Plain::BEGIN_QUERY as u64 {
+            self.queries += 1;
+        } else if op == Plain::END_QUERY as u64 && kind != u64::from(crate::query::TIMESTAMP) {
+            self.queries = self.queries.saturating_sub(1);
+        } else if op == UPLOAD {
+            // Its block lives as long as the part that takes it.
+            self.most = 0;
+        }
+    }
+
+    /// Ends the part being written and goes on in another, with the state set
+    /// so far. The parts are translated each by its own thread and submitted
+    /// in order, as if the title had closed a list here and opened another.
+    #[cold]
+    fn cut(&mut self) {
+        let Some(recording) = self.recording.clone() else { return };
+        self.words.push(CLOSE);
+        self.hand_over();
+        // (The part keeps what it names; the next one names it anew.)
+        self.retained.clear();
+        let mut next = Recording::new(recording.kind);
+        next.cost = recording.cost.as_deref().map(crate::listcost::Cost::again);
+        self.earlier.push(recording);
+        self.recording = Some(Arc::new(next));
+        // (State alone is no work: the part before has seen to all of it.)
+        (self.has_work, self.handed_any, self.runs) = (false, false, 0);
+        self.phase = crate::listcost::NONE;
+        self.words.extend_from_slice(&[RESET | 1 << 16, 0]);
+        let mut carry = std::mem::take(&mut self.carry);
+        let state = carry.state();
+        for (op, w) in commands(state) {
+            if op == Plain::SET_PIPELINE as u64 {
+                self.retain(w[0] as This);
+            } else if op == HEAPS {
+                for &heap in &w[1..] {
+                    self.retain(heap as This);
+                }
+            }
+        }
+        self.words.extend_from_slice(state);
+        self.carry = carry;
+        LISTS_CUT.fetch_add(1, Relaxed);
     }
 
     #[inline]
@@ -329,13 +424,19 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.mark_phase();
         self.has_work |= !is_pure_state_op(command[0]);
         // Include the header in the same append. Only the following words count as arguments.
+        let op = command[0];
         command[0] |= (N as u64 - 1) << 16;
         self.words.extend_from_slice(&command);
+        if self.most != 0 && carry::stays(op) {
+            self.carry.note(&command);
+        }
         if self.words.len() >= chunk() {
             self.hand_over();
         }
+        self.may_cut(op, if N > 2 { command[2] } else { 0 });
     }
 
     /// [`Self::put`] of some words and then the bytes of some things.
@@ -343,6 +444,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.mark_phase();
         self.has_work |= !is_pure_state_op(op);
         let at = self.words.len();
         self.words.push(0);
@@ -357,9 +459,13 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
+        if self.most != 0 && carry::stays(op) {
+            self.carry.note(&self.words[at..]);
+        }
         if self.words.len() >= chunk() {
             self.hand_over();
         }
+        self.may_cut(op, 0);
     }
 
     fn hand_over(&mut self) {
@@ -1268,6 +1374,43 @@ fn trace_us() -> u64 {
 }
 
 
+/// Draws and dispatches after which a title list goes on in another list of
+/// ours, so two threads can translate it (`LARP_LIST_SPLIT=<calls>`, 0: never).
+fn split() -> u32 {
+    #[cfg(test)]
+    if let Some(n) = SPLIT_HERE.get() {
+        return n;
+    }
+    static CALLS: OnceLock<u32> = OnceLock::new();
+    *CALLS.get_or_init(|| {
+        let calls = std::env::var("LARP_LIST_SPLIT").ok().and_then(|raw| raw.trim().parse().ok()).unwrap_or(0);
+        if calls != 0 {
+            tracing::info!(calls, "deferred lists: long lists are cut and translated in parts");
+        }
+        calls
+    })
+}
+#[cfg(test)]
+thread_local! {
+    static SPLIT_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+/// Cuts made, for the flush log.
+static LISTS_CUT: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn take_cuts() -> u64 {
+    LISTS_CUT.swap(0, Relaxed)
+}
+
+/// Whether `op` is a draw or a dispatch.
+const fn runs(op: u64) -> bool {
+    op == Plain::DRAW as u64
+        || op == Plain::DRAW_INDEXED as u64
+        || op == Plain::DISPATCH as u64
+        || op == Plain::DISPATCH_X as u64
+        || op == Plain::DISPATCH_MESH as u64
+        || op == Plain::DISPATCH_MESH_X as u64
+        || op == Plain::EXECUTE_INDIRECT as u64
+}
+
 /// Maximum cached back-lists per host list type (`[0]` direct, `[1]` compute):
 /// `BACKS_MOST * 2 <= 96` total (NOT Whiskey's 512) so idle lists never hoard
 /// `Pool::Bind` / allocator VRAM.
@@ -1287,6 +1430,7 @@ static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::
 /// are made on.
 pub(crate) struct Recording {
     kind: u32,
+    cost: Option<Arc<crate::listcost::Cost>>,
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
@@ -1401,6 +1545,7 @@ impl Recording {
     fn new(kind: u32) -> Self {
         Recording {
             kind,
+            cost: crate::listcost::opened(),
             inner: Mutex::new(Inner {
                 trace: (trace_us() != 0).then(Arc::<RecordingTrace>::default),
                 ..Inner::default()
@@ -1939,6 +2084,8 @@ pub(crate) fn for_external(this: This) -> This {
     let recording = {
         let mut front = locked_front(this);
         front.hand_over();
+        // What is recorded there is named by this list of ours from now on.
+        front.most = 0;
         front.recording.clone()
     };
     let Some(recording) = recording else { return std::ptr::null() };
@@ -1952,10 +2099,10 @@ pub(crate) fn submitted_as(this: This) -> This {
     if !is_front(this) {
         return this;
     }
-    match &locked_front(this).recording {
-        Some(recording) => recording.back(),
-        None => this,
-    }
+    let mut front = locked_front(this);
+    // (Named now: the list is not cut after it.)
+    front.most = 0;
+    front.recording.as_ref().map_or(this, |r| r.back())
 }
 
 fn largest_first() -> bool {
@@ -2158,12 +2305,12 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
     // batch (including large recordings near the end of `lists`).
     if prioritize && lists.len() > 1 {
         for &l in lists {
-            if is_front(l)
-                && let Some(r) = &locked_front(l).recording
-                && !r.done()
-            {
-                priority.get_or_insert_with(Submission::begin);
-                r.required.store(true, Release);
+            if is_front(l) {
+                let front = locked_front(l);
+                for r in front.parts().filter(|r| !r.done()) {
+                    priority.get_or_insert_with(Submission::begin);
+                    r.required.store(true, Release);
+                }
             }
         }
     }
@@ -2175,18 +2322,20 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
         }
         let mut front = locked_front(l);
         // Workers may take work while this loop closes the rest of the batch.
-        if prioritize && let Some(r) = &front.recording && !r.done() {
-            priority.get_or_insert_with(Submission::begin);
-            r.required.store(true, Release);
+        if prioritize {
+            for r in front.parts().filter(|r| !r.done()) {
+                priority.get_or_insert_with(Submission::begin);
+                r.required.store(true, Release);
+            }
         }
         front.close();
         front.submitted = true;
-        if let Some(recording) = front.recording.clone() {
+        for recording in front.parts() {
             if !recording.done() {
                 pending.push(recording.clone());
             }
             out.push(std::ptr::null());
-            slots.push(Some(recording));
+            slots.push(Some(recording.clone()));
         }
     }
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
@@ -2276,6 +2425,10 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
         }
     }
     drop(priority);
+    if crate::listcost::on() {
+        let costs: Vec<_> = slots.iter().flatten().filter_map(|r| r.cost.clone()).collect();
+        crate::listcost::submitted(thin_t0, &costs, name_of);
+    }
     let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
         trace::last_done(&slots, thin_t0)
     } else {
@@ -2495,6 +2648,7 @@ macro_rules! plain {
         mod plain_op {
             $(pub(super) const $op: u64 = super::Plain::$op as u64;)*
         }
+        const PLAIN_NAMES: &[&str] = &[$(stringify!($name)),*];
         /// Whether `op` was one of them; made on `list`.
         #[inline]
         fn run_plain(op: u64, list: This, w: &[u64]) -> bool {
@@ -2567,8 +2721,21 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
+/// The render phase recorded from here on (only with `crate::listcost`).
+const PHASE: u64 = after(22);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
+
+/// A call's name, for reports.
+fn name_of(op: u64) -> &'static str {
+    const OTHER: [&str; 19] = [
+        "reset", "close", "upload", "barrier", "barrier_groups", "viewports", "scissors", "blend_factor", "heaps",
+        "compute_constants", "graphics_constants", "index_buffer", "vertex_buffers", "targets", "clear_rtv",
+        "clear_dsv", "copy_texture", "table", "root_view",
+    ];
+    let op = op as usize;
+    PLAIN_NAMES.get(op).or_else(|| OTHER.get(op.wrapping_sub(Plain::END as usize))).copied().unwrap_or("?")
+}
 
 /// Only translation that can be discarded with a fresh, unshared back.
 /// RESET's initial pipeline is just stored. SET_PIPELINE logs first use,
@@ -3010,7 +3177,12 @@ fn at_slice<T>(w: &[u64], from: usize, count: usize) -> &[T] {
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
 fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
-    let mut progress = Progress { calls: 0, skip: recording.abandoned.load(Acquire), counts: ChunkCounts::default() };
+    let mut progress = Progress {
+        calls: 0,
+        skip: recording.abandoned.load(Acquire),
+        counts: ChunkCounts::default(),
+        meter: recording.cost.as_deref().map(crate::listcost::Meter::begin),
+    };
     let mut commands = commands(stream);
     let mut closed = false;
     // SAFETY: `list` is always a non-thin back `List` owned exclusively by
@@ -3019,15 +3191,19 @@ fn translate(list: This, stream: &[u64], recording: &Recording) -> (u64, bool) {
     while let Some((op, w)) = translate_run(unsafe { super::recording(list) }, &mut commands, recording, &mut progress) {
         closed |= translate_call(list, op, w, recording);
     }
+    if let Some(m) = progress.meter {
+        m.end(closed);
+    }
     (progress.calls, closed)
 }
 
 /// What [`translate`] keeps over a chunk.
-struct Progress {
+struct Progress<'a> {
     calls: u64,
     /// The recording was let go of: its calls are passed over.
     skip: bool,
     counts: ChunkCounts,
+    meter: Option<crate::listcost::Meter<'a>>,
 }
 
 /// State, draws and dispatches, up to the next call that needs the list
@@ -3037,9 +3213,16 @@ fn translate_run<'a>(
     back: &mut Recorded,
     commands: &mut impl Iterator<Item = (u64, &'a [u64])>,
     recording: &Recording,
-    Progress { calls, skip, counts }: &mut Progress,
+    Progress { calls, skip, counts, meter }: &mut Progress<'_>,
 ) -> Option<(u64, &'a [u64])> {
     for (op, w) in commands {
+        if let Some(m) = meter {
+            if op == PHASE {
+                m.phase(word(w, 0) as u32);
+                continue;
+            }
+            m.call(op);
+        }
         *calls += 1;
         if *calls % 64 == 0 {
             *skip = recording.abandoned.load(Acquire);
@@ -4768,6 +4951,125 @@ mod elision_tests {
         let last = Arc::downgrade(locked_front(this).recording.as_ref().unwrap());
         drop(list); // unfinished recording
         assert!(last.upgrade().is_none());
+        assert_eq!(object::add_ref(&pipeline), 1);
+        object::release(&pipeline);
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+
+    /// A front cut after `most` draws whose parts are not translated, but
+    /// kept to be looked at.
+    fn front(most: u32) -> Front {
+        SPLIT_HERE.set(Some(most));
+        let mut f = Front::default();
+        f.begin(2, std::ptr::null());
+        SPLIT_HERE.set(None);
+        held(&f.recording.as_ref().unwrap().inner).scheduled = true;
+        f
+    }
+    /// The calls of each part, once the list is closed.
+    fn parts(f: &mut Front) -> Vec<Vec<u64>> {
+        f.close();
+        let of = |r: &Arc<Recording>| {
+            let inner = held(&r.inner);
+            inner.chunks.iter().flat_map(|c| commands(c).map(|(op, _)| op).collect::<Vec<_>>()).collect()
+        };
+        f.parts().map(of).collect()
+    }
+    const RUN: u64 = Plain::DISPATCH as u64;
+
+    /// Parts cut on this thread would go to the translators' queue: a part
+    /// counts as on it already once it is made.
+    fn hold(f: &Front) {
+        held(&f.recording.as_ref().unwrap().inner).scheduled = true;
+    }
+
+    #[test]
+    fn a_long_list_goes_on_with_its_state_behind_the_titles_barrier() {
+        let mut f = front(4);
+        f.put([Plain::COMPUTE_VIEW as u64, 3, 0x1000]);
+        f.put([TABLE, 1 | 2 | 1 << 32, 0x2000, 7]);
+        for i in 0..5 {
+            f.put([Plain::COMPUTE_CONSTANT as u64, 2, i, 0]);
+            f.put([RUN, 1, 1, 1]);
+            hold(&f);
+        }
+        assert!(f.earlier.is_empty(), "no barrier yet");
+        f.put([BARRIER_GROUPS, 0, 0]);
+        hold(&f);
+        assert_eq!(f.earlier.len(), 1);
+        for _ in 0..6 {
+            f.put([RUN, 1, 1, 1]);
+            hold(&f);
+        }
+        assert_eq!(f.earlier.len(), 2, "no barrier came: cut at half as many again");
+        f.put([RUN, 1, 1, 1]);
+        let parts = parts(&mut f);
+        let state = [Plain::COMPUTE_VIEW as u64, TABLE, Plain::COMPUTE_CONSTANT as u64];
+        for (i, p) in parts.iter().enumerate() {
+            assert_eq!((p[0], *p.last().unwrap()), (RESET, CLOSE), "part {i}");
+            if i != 0 {
+                assert_eq!(p[1..4], state, "part {i}");
+            }
+        }
+        let count = |p: &Vec<u64>| p.iter().filter(|&&op| op == RUN).count();
+        assert_eq!(parts.iter().map(count).collect::<Vec<_>>(), [5, 6, 1]);
+    }
+
+    #[test]
+    fn a_query_and_an_upload_block_stay_in_one_part() {
+        let mut f = front(2);
+        f.put([Plain::BEGIN_QUERY as u64, 0, 0, 0]);
+        for _ in 0..9 {
+            f.put([RUN, 1, 1, 1]);
+        }
+        f.put([Plain::END_QUERY as u64, 0, u64::from(crate::query::TIMESTAMP), 1]);
+        f.put([BARRIER_GROUPS, 0, 0]);
+        assert!(f.earlier.is_empty(), "the query is open");
+        f.put([Plain::END_QUERY as u64, 0, 0, 0]);
+        f.put([BARRIER_GROUPS, 0, 0]);
+        hold(&f);
+        assert_eq!(f.earlier.len(), 1);
+        f.may_cut(UPLOAD, 0);
+        for _ in 0..9 {
+            f.put([RUN, 1, 1, 1]);
+        }
+        assert_eq!(f.earlier.len(), 1);
+        // Cut behind its last draw, a part with state alone is left out.
+        let mut f = front(2);
+        f.put([Plain::COMPUTE_VIEW as u64, 3, 0x1000]);
+        for _ in 0..3 {
+            f.put([RUN, 1, 1, 1]);
+        }
+        assert_eq!(f.earlier.len(), 1);
+        f.close();
+        assert!(f.recording.as_ref().unwrap().done() || larp_tracy::ON || crate::cardzones::times());
+    }
+
+    #[test]
+    fn what_a_call_names_is_held_by_the_part_that_has_it() {
+        // A pipeline's header with slots that count and delete nothing.
+        static HEADER: Table<3> = Table(object::missing_table::<{ object::PIPELINE }, 3>());
+        let pipeline = Object::new(&HEADER);
+        let mut f = front(1);
+        let this: This = &pipeline;
+        for _ in 0..3 {
+            f.retain(this);
+            f.put([Plain::SET_PIPELINE as u64, this as u64]);
+            f.put([RUN, 1, 1, 1]);
+            hold(&f);
+            f.put([BARRIER_GROUPS, 0, 0]);
+            hold(&f);
+        }
+        assert!(f.earlier.len() >= 2);
+        // One hold by each part, the one being written included, and this one.
+        assert_eq!(object::add_ref(&pipeline) as usize, f.earlier.len() + 1 + 1);
+        object::release(&pipeline);
+        f.close();
+        drop(f);
         assert_eq!(object::add_ref(&pipeline), 1);
         object::release(&pipeline);
     }

@@ -3400,6 +3400,11 @@ pub(crate) fn thin_frame(now: std::time::Instant) {
     thin::frame(now);
 }
 
+/// Title lists cut in parts since the last call ([`thin`]).
+pub(crate) fn take_cuts() -> u64 {
+    thin::take_cuts()
+}
+
 /// The lists to run for a submission of the title's `lists`: with calls
 /// written down, the lists of ours they were translated into (waited for).
 pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {

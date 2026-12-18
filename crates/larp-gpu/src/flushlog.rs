@@ -381,6 +381,7 @@ fn report(frames: u64, seconds: f64) {
         " [scratch: made {:.2} in {:.2} ms, freed {:.2}, alive {} MB, spare {} MB]",
         made as f64 / frames as f64, us as f64 / 1000.0 / frames as f64, freed as f64 / frames as f64, alive >> 20, spare >> 20
     );
+    let _ = write!(line, " [lists cut {:.1}]", crate::list::take_cuts() as f64 / frames as f64);
     crate::slotwords::report(frames);
     crate::nativebuf::report(frames);
     crate::texload::report(frames);

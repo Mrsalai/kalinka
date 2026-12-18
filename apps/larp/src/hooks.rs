@@ -1272,16 +1272,17 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     let record = || larp_hle::modules::placement::with_recording_priority(|| original(phase));
-    let traced = larp_hle::producers::on();
-    if !larp_tracy::ON && !traced {
+    let (traced, costed) = (larp_hle::producers::on(), larp_hle::listcost::on());
+    if !larp_tracy::ON && !traced && !costed {
         return record();
     }
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
-    if traced {
-        let before = larp_hle::producers::phase(Some(id));
+    if traced || costed {
+        let before = (larp_hle::producers::phase(Some(id)), larp_hle::listcost::phase(Some(id)));
         let result = record();
-        larp_hle::producers::phase(before);
+        larp_hle::producers::phase(before.0);
+        larp_hle::listcost::phase(before.1);
         return result;
     }
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
@@ -1296,7 +1297,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
     let priority = larp_hle::modules::placement::recording_priority_enabled();
-    if !larp_tracy::ON && !priority && !larp_hle::producers::on() {
+    if !larp_tracy::ON && !priority && !larp_hle::producers::on() && !larp_hle::listcost::on() {
         return;
     }
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
