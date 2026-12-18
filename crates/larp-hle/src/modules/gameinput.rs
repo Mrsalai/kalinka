@@ -32,9 +32,9 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 mod feedback;
+mod flydigi;
 mod haptics;
 pub(crate) mod menumouse;
-mod flydigi;
 pub mod mnk;
 pub mod playstation;
 mod ps5_trigger;
@@ -2787,7 +2787,8 @@ mod host {
                 });
             });
             if !CONNECTED[slot].load(Ordering::Relaxed) {
-                if let Some(fd_pad) = super::flydigi::pad_for_slot(slot) {
+                let any_xinput = CONNECTED.iter().any(|c| c.load(Ordering::Relaxed));
+                if let Some(fd_pad) = super::flydigi::pad_for_slot(slot, any_xinput) {
                     return Some((fd_pad, 0));
                 }
                 return None;
@@ -2800,7 +2801,8 @@ mod host {
             if failed {
                 CONNECTED[slot].store(false, Ordering::Relaxed);
                 self.packets.gone(slot);
-                if let Some(fd_pad) = super::flydigi::pad_for_slot(slot) {
+                let any_xinput = CONNECTED.iter().any(|c| c.load(Ordering::Relaxed));
+                if let Some(fd_pad) = super::flydigi::pad_for_slot(slot, any_xinput) {
                     return Some((fd_pad, 0));
                 }
                 return None;

@@ -174,6 +174,7 @@ static CONNECTED_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 
 /// Whether a Flydigi ForceAdapt pad is currently connected via its vendor HID
 /// interface (`super::flydigi`).
+#[cfg(windows)]
 static FLYDIGI_CONNECTED_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Called by [`super::flydigi`] when a Flydigi ForceAdapt controller connects

@@ -15,9 +15,12 @@
 //! the open-source `ReynArts/ApexSenseBridge` specification (`Apex4Protocol`,
 //! `Apex5Protocol`, `AdaptiveTriggerTranslation`).
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
+#[cfg(not(any(windows, test)))]
+use super::PadState;
+#[cfg(any(windows, test))]
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
@@ -104,8 +107,34 @@ impl ForceTriggerCommand {
     }
 }
 
+/// Parses USB (`vid_XXXX&pid_YYYY`) or Bluetooth (`vid&0002XXXX_pid&YYYY`)
+/// vendor and product IDs from a Windows HID device path string.
+#[cfg(any(windows, test))]
+pub(crate) fn path_vid_pid(path: &str) -> Option<(u16, u16)> {
+    let lower = path.to_ascii_lowercase();
+    let hex = |key: &str| -> Option<u16> {
+        let at = lower.find(key)? + key.len();
+        u16::from_str_radix(lower.get(at..at + 4)?, 16).ok()
+    };
+    let vid = hex("vid_").or_else(|| hex("vid&0002"))?;
+    let pid = hex("pid_").or_else(|| hex("pid&"))?;
+    Some((vid, pid))
+}
+
+/// Fast path-string pre-filter matching only supported Flydigi VID/PIDs so
+/// HID scanning never calls `CreateFileW` on unrelated devices.
+#[cfg(any(windows, test))]
+pub(crate) fn is_flydigi_hid_path(path: &str) -> bool {
+    let Some((vid, pid)) = path_vid_pid(path) else {
+        return false;
+    };
+    (vid == APEX4_VID && pid == APEX4_PID)
+        || (vid == FLYDIGI_V2_VID && (pid >> 12) == FLYDIGI_V2_CONTROLLER_FAMILY)
+}
+
 /// Classifies a HID interface as a supported Flydigi ForceAdapt vendor
 /// endpoint (`Apex4V1` in DInput mode or `Apex5V2` for Apex 5 / Vader 5 Pro).
+#[cfg(any(windows, test))]
 pub(crate) const fn classify_flydigi_interface(
     vid: u16,
     pid: u16,
@@ -115,10 +144,7 @@ pub(crate) const fn classify_flydigi_interface(
     if usage_page != FLYDIGI_VENDOR_USAGE_PAGE {
         return None;
     }
-    if vid == APEX4_VID
-        && pid == APEX4_PID
-        && output_report_len >= APEX4_MIN_OUTPUT_REPORT_LEN
-    {
+    if vid == APEX4_VID && pid == APEX4_PID && output_report_len >= APEX4_MIN_OUTPUT_REPORT_LEN {
         return Some(FlydigiProtocol::Apex4V1);
     }
     if vid == FLYDIGI_V2_VID
@@ -310,6 +336,7 @@ pub(crate) fn translate_dualsense(side: TriggerSide, effect: [u8; 11]) -> ForceT
 /// The `apply` byte (`report[3]`) is kept at `0` because setting it to `1`
 /// stalls the Apex 4 firmware main loop for ~1 second over the 2.4 GHz dongle;
 /// live effects apply and release immediately with `apply = 0`.
+#[cfg(any(windows, test))]
 pub(crate) fn build_apex4_report(cmd: ForceTriggerCommand, output_report_len: usize) -> Vec<u8> {
     let mut report = vec![0u8; output_report_len.max(APEX4_FORCE_TRIGGER_REPORT_LEN)];
     report[0] = APEX4_CMD_REPORT_ID;
@@ -327,6 +354,11 @@ pub(crate) fn build_apex4_report(cmd: ForceTriggerCommand, output_report_len: us
 
 /// Builds a 32-byte Flydigi V2 (`VID 0x37D7`, Apex 5 / Vader 5 Pro)
 /// ForceAdapt HID output report, zero-padded to `output_report_len`.
+///
+/// V2 firmware (`0x03 0x5A 0xA5 0x51`) activates live RAM trigger parameters
+/// when `report[5] = 1` (unlike V1's `0x05 0xA0` framing); this does not write
+/// non-volatile EEPROM/flash.
+#[cfg(any(windows, test))]
 pub(crate) fn build_apex5_report(cmd: ForceTriggerCommand, output_report_len: usize) -> Vec<u8> {
     let mut report = vec![0u8; output_report_len.max(APEX5_FORCE_TRIGGER_REPORT_LEN)];
     report[0] = APEX5_CMD_REPORT_ID;
@@ -345,6 +377,7 @@ pub(crate) fn build_apex5_report(cmd: ForceTriggerCommand, output_report_len: us
 }
 
 /// Builds a ForceAdapt HID output report for the detected Flydigi protocol.
+#[cfg(any(windows, test))]
 pub(crate) fn build_report(
     protocol: FlydigiProtocol,
     cmd: ForceTriggerCommand,
@@ -357,6 +390,7 @@ pub(crate) fn build_report(
 }
 
 /// Builds a Flydigi V1 (Apex 4) rumble HID output report (`0x05 0x0F low high`).
+#[cfg(any(windows, test))]
 pub(crate) fn build_apex4_rumble_report(low: u8, high: u8, output_report_len: usize) -> Vec<u8> {
     let mut report = vec![0u8; output_report_len.max(4)];
     report[0] = APEX4_CMD_REPORT_ID;
@@ -368,6 +402,7 @@ pub(crate) fn build_apex4_rumble_report(low: u8, high: u8, output_report_len: us
 
 /// Builds a Flydigi V2 (Apex 5 / Vader 5 Pro) rumble HID output report
 /// (`0x03 0x5A 0xA5 0x12 6 low high`).
+#[cfg(any(windows, test))]
 pub(crate) fn build_apex5_rumble_report(low: u8, high: u8, output_report_len: usize) -> Vec<u8> {
     let mut report = vec![0u8; output_report_len.max(APEX5_FORCE_TRIGGER_REPORT_LEN)];
     report[0] = APEX5_CMD_REPORT_ID;
@@ -380,6 +415,7 @@ pub(crate) fn build_apex5_rumble_report(low: u8, high: u8, output_report_len: us
     report
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn build_rumble_report(
     protocol: FlydigiProtocol,
     low: u8,
@@ -506,6 +542,7 @@ pub(crate) fn parse_v2_input_report(data: &[u8]) -> Option<PadState> {
     })
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn parse_input_report(protocol: FlydigiProtocol, data: &[u8]) -> Option<PadState> {
     match protocol {
         FlydigiProtocol::Apex4V1 => parse_v1_input_report(data),
@@ -513,23 +550,57 @@ pub(crate) fn parse_input_report(protocol: FlydigiProtocol, data: &[u8]) -> Opti
     }
 }
 
+#[cfg(windows)]
 static STARTED: AtomicBool = AtomicBool::new(false);
-static STOPPING: AtomicBool = AtomicBool::new(false);
-static LATEST_PAD: Mutex<Option<PadState>> = Mutex::new(None);
+#[cfg(windows)]
+static STOP_STATE: Mutex<bool> = Mutex::new(false);
+#[cfg(windows)]
+static STOP_WAKE: Condvar = Condvar::new();
+#[cfg(windows)]
+static WORKER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+#[cfg(any(windows, test))]
+static LATEST_PAD: Mutex<Option<(FlydigiProtocol, PadState)>> = Mutex::new(None);
+#[cfg(any(windows, test))]
 static ASSIGNED_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// Packed `(low_u8 << 8) | high_u8` wanted rumble speeds for the connected Flydigi pad.
+#[cfg(any(windows, test))]
 static WANTED_RUMBLE: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(windows)]
+fn is_stopping() -> bool {
+    *STOP_STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Sleeps up to `dur`, waking immediately if [`stop`] is called.
+#[cfg(windows)]
+fn sleep_or_stop(dur: std::time::Duration) {
+    let guard = STOP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if !*guard {
+        let _ = STOP_WAKE.wait_timeout(guard, dur);
+    }
+}
 
 /// Returns the connected Flydigi DInput controller's latest [`PadState`] for
 /// `slot` (claiming the first free slot not taken by XInput or PlayStation HID).
-pub(super) fn pad_for_slot(slot: usize) -> Option<PadState> {
-    let pad = *LATEST_PAD.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pad) = pad else {
+///
+/// For V2 pads (`VID 0x37D7`) that may also expose XInput alongside their
+/// vendor ForceAdapt endpoint, skips claiming a duplicate virtual slot while an
+/// XInput controller is already active.
+#[cfg(any(windows, test))]
+pub(super) fn pad_for_slot(slot: usize, any_xinput: bool) -> Option<PadState> {
+    let entry = *LATEST_PAD.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((protocol, pad)) = entry else {
         if ASSIGNED_SLOT.load(Ordering::Relaxed) == slot {
             ASSIGNED_SLOT.store(usize::MAX, Ordering::Relaxed);
         }
         return None;
     };
+    if protocol == FlydigiProtocol::Apex5V2 && any_xinput {
+        if ASSIGNED_SLOT.load(Ordering::Relaxed) == slot {
+            ASSIGNED_SLOT.store(usize::MAX, Ordering::Relaxed);
+        }
+        return None;
+    }
     let current = ASSIGNED_SLOT.load(Ordering::Relaxed);
     if current == slot {
         return Some(pad);
@@ -544,8 +615,14 @@ pub(super) fn pad_for_slot(slot: usize) -> Option<PadState> {
     None
 }
 
+#[cfg(not(any(windows, test)))]
+pub(super) fn pad_for_slot(_slot: usize, _any_xinput: bool) -> Option<PadState> {
+    None
+}
+
 /// Queues rumble speeds if `slot` belongs to the connected Flydigi DInput pad.
 /// Returns `true` if handled so the caller skips `XInputSetState`.
+#[cfg(any(windows, test))]
 pub(super) fn rumble_slot(slot: usize, low: u16, high: u16) -> bool {
     if ASSIGNED_SLOT.load(Ordering::Acquire) != slot {
         return false;
@@ -555,32 +632,53 @@ pub(super) fn rumble_slot(slot: usize, low: u16, high: u16) -> bool {
     true
 }
 
-/// Starts the background Flydigi Apex 4 HID adaptive-trigger bridge thread on
-/// Windows (unless `LARP_DS_TRIGGERS=0`).
+#[cfg(not(any(windows, test)))]
+pub(super) fn rumble_slot(_slot: usize, _low: u16, _high: u16) -> bool {
+    false
+}
+
+/// Starts the background Flydigi HID input, rumble, and ForceAdapt bridge
+/// thread on Windows. Path pre-filtering avoids opening unrelated HID devices;
+/// `LARP_DS_TRIGGERS=0` disables only adaptive trigger effects while keeping
+/// 1000 Hz DInput and rumble active.
 pub(super) fn start() {
     #[cfg(windows)]
     {
-        if !super::playstation::hooks_enabled() {
-            return;
-        }
         if STARTED.swap(true, Ordering::AcqRel) {
             return;
         }
-        STOPPING.store(false, Ordering::Release);
-        if let Err(e) = std::thread::Builder::new()
+        *STOP_STATE.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        match std::thread::Builder::new()
             .name("larp-flydigi".into())
             .spawn(win::run_loop)
         {
-            tracing::warn!(error = %e, "flydigi: could not start adaptive-trigger thread");
-            STARTED.store(false, Ordering::Release);
+            Ok(handle) => {
+                *WORKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "flydigi: could not start bridge thread");
+                STARTED.store(false, Ordering::Release);
+            }
         }
     }
 }
 
 /// Signals the Flydigi bridge thread to release both adaptive triggers to
-/// `Normal` and shut down cleanly.
+/// `Normal` and stop rumble, wakes any pending sleep, and joins the worker
+/// thread before returning.
 pub(super) fn stop() {
-    STOPPING.store(true, Ordering::Release);
+    #[cfg(windows)]
+    {
+        {
+            let mut stopping = STOP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            *stopping = true;
+            STOP_WAKE.notify_all();
+        }
+        if let Some(handle) = WORKER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+        STARTED.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(windows)]
@@ -603,8 +701,9 @@ mod win {
 
     use super::{
         APEX4_PID, APEX4_VID, ASSIGNED_SLOT, FLYDIGI_VENDOR_USAGE_PAGE, FlydigiProtocol,
-        ForceTriggerCommand, LATEST_PAD, STOPPING, TriggerSide, WANTED_RUMBLE, build_report,
-        build_rumble_report, classify_flydigi_interface, parse_input_report, translate_dualsense,
+        ForceTriggerCommand, LATEST_PAD, TriggerSide, WANTED_RUMBLE, build_report,
+        build_rumble_report, classify_flydigi_interface, is_flydigi_hid_path, is_stopping,
+        parse_input_report, sleep_or_stop, translate_dualsense,
     };
 
     const SCAN_INTERVAL: Duration = Duration::from_secs(1);
@@ -686,7 +785,7 @@ mod win {
                     return;
                 }
                 let mut buf = vec![0u8; input_len.max(64)];
-                while !done.load(Ordering::Acquire) && !STOPPING.load(Ordering::Acquire) {
+                while !done.load(Ordering::Acquire) && !is_stopping() {
                     let mut read = 0u32;
                     // SAFETY: live read handle and valid buffer.
                     let ok = unsafe {
@@ -698,11 +797,12 @@ mod win {
                             std::ptr::null_mut(),
                         )
                     };
-                    if ok == 0 {
+                    if ok == 0 || done.load(Ordering::Acquire) || is_stopping() {
                         break;
                     }
                     if let Some(pad) = parse_input_report(protocol, &buf[..read as usize]) {
-                        *LATEST_PAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(pad);
+                        *LATEST_PAD.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((protocol, pad));
                     }
                 }
                 // SAFETY: owned valid Win32 HID file handle.
@@ -713,6 +813,9 @@ mod win {
     fn open_flydigi() -> Option<OpenFlydigi> {
         static DEGRADED_WARNED: AtomicBool = AtomicBool::new(false);
         for path in super::super::playstation::hid_paths() {
+            if !is_flydigi_hid_path(&String::from_utf16_lossy(&path)) {
+                continue;
+            }
             let mut name = path;
             name.push(0);
             // SAFETY: NUL-terminated Win32 HID interface path; shared open so
@@ -785,9 +888,9 @@ mod win {
     }
 
     pub(super) fn run_loop() {
-        while !STOPPING.load(Ordering::Acquire) {
+        while !is_stopping() {
             let Some(dev) = open_flydigi() else {
-                std::thread::sleep(SCAN_INTERVAL);
+                sleep_or_stop(SCAN_INTERVAL);
                 continue;
             };
             tracing::info!(
@@ -797,7 +900,8 @@ mod win {
                 "flydigi: native DInput gamepad, rumble, and ForceAdapt adaptive triggers connected"
             );
             super::super::playstation::set_flydigi_connected(true);
-            *LATEST_PAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(super::PadState::default());
+            *LATEST_PAD.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((dev.protocol, super::PadState::default()));
 
             let reader_done = Arc::new(AtomicBool::new(false));
             spawn_input_reader(
@@ -815,10 +919,19 @@ mod win {
             // Ensure triggers and motors start clean on connect.
             release_triggers_and_rumble(&dev);
 
-            while !STOPPING.load(Ordering::Acquire) {
-                let wanted = super::super::playstation::triggers();
-                let next_left = translate_dualsense(TriggerSide::Left, wanted.left);
-                let next_right = translate_dualsense(TriggerSide::Right, wanted.right);
+            while !is_stopping() {
+                let (next_left, next_right) = if super::super::playstation::enabled() {
+                    let wanted = super::super::playstation::triggers();
+                    (
+                        translate_dualsense(TriggerSide::Left, wanted.left),
+                        translate_dualsense(TriggerSide::Right, wanted.right),
+                    )
+                } else {
+                    (
+                        ForceTriggerCommand::normal(TriggerSide::Left),
+                        ForceTriggerCommand::normal(TriggerSide::Right),
+                    )
+                };
                 let next_rumble = WANTED_RUMBLE.load(Ordering::Acquire);
 
                 let mut disconnected = false;
@@ -867,11 +980,11 @@ mod win {
                     );
                     break;
                 }
-                std::thread::sleep(POLL_INTERVAL);
+                sleep_or_stop(POLL_INTERVAL);
             }
 
             reader_done.store(true, Ordering::Release);
-            if STOPPING.load(Ordering::Acquire) {
+            if is_stopping() {
                 release_triggers_and_rumble(&dev);
             }
             *LATEST_PAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -887,6 +1000,61 @@ mod win {
 mod tests {
     use super::*;
     use crate::modules::gameinput::ps5_trigger::{Trigger, encode};
+
+    #[test]
+    fn hid_path_prefilter_matches_only_flydigi_vid_pid() {
+        // Supported Apex 4 V1 (USB & BT, mixed case)
+        assert!(is_flydigi_hid_path(
+            r"\\?\hid#vid_04b4&pid_2412&mi_00#7&1234&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        ));
+        assert!(is_flydigi_hid_path(
+            r"\\?\HID#VID_04B4&PID_2412&Col02#8&abcd#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        ));
+        // Supported V2 family (0x37D7, PID 0x2xxx)
+        assert!(is_flydigi_hid_path(
+            r"\\?\hid#vid_37d7&pid_2501&mi_01#7&5678#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+        ));
+        assert!(is_flydigi_hid_path(
+            r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&000237d7_pid&2501#8&1#{4d1e55b2}"
+        ));
+        // Unrelated devices MUST be rejected before CreateFileW is ever called.
+        assert!(!is_flydigi_hid_path(
+            r"\\?\hid#vid_054c&pid_0ce6#7&1234#{4d1e55b2}"
+        ));
+        assert!(!is_flydigi_hid_path(
+            r"\\?\hid#vid_045e&pid_028e#7&1234#{4d1e55b2}"
+        ));
+        assert!(!is_flydigi_hid_path(
+            r"\\?\hid#vid_046d&pid_c547#7&1234#{4d1e55b2}"
+        ));
+        assert!(!is_flydigi_hid_path(
+            r"\\?\hid#vid_37d7&pid_1001#7&1234#{4d1e55b2}"
+        ));
+        assert!(!is_flydigi_hid_path(
+            r"\\?\hid#vid_04b4&pid_9999#7&1234#{4d1e55b2}"
+        ));
+    }
+
+    #[test]
+    fn v2_pad_does_not_duplicate_when_xinput_is_active() {
+        let state = PadState {
+            buttons: A,
+            ..PadState::default()
+        };
+        *LATEST_PAD.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((FlydigiProtocol::Apex5V2, state));
+        ASSIGNED_SLOT.store(usize::MAX, Ordering::Release);
+        assert_eq!(pad_for_slot(1, true), None);
+        assert_eq!(pad_for_slot(0, false), Some(state));
+        // Apex 4 V1 (DInput-only) still claims a free slot even when another XInput pad is present.
+        *LATEST_PAD.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((FlydigiProtocol::Apex4V1, state));
+        ASSIGNED_SLOT.store(usize::MAX, Ordering::Release);
+        assert_eq!(pad_for_slot(1, true), Some(state));
+        // Clean up global test state.
+        *LATEST_PAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        ASSIGNED_SLOT.store(usize::MAX, Ordering::Release);
+    }
 
     #[test]
     fn flydigi_interface_classifier_matches_apex4_v1_and_apex5_v2() {
@@ -922,7 +1090,11 @@ mod tests {
         // Weapon break (zones 2..6, strength 8) -> SniperBreak
         let weapon = translate_dualsense(
             TriggerSide::Right,
-            encode(Trigger::Weapon { start: 2, end: 6, strength: 8 }),
+            encode(Trigger::Weapon {
+                start: 2,
+                end: 6,
+                strength: 8,
+            }),
         );
         assert_eq!(weapon.mode, TriggerMode::SniperBreak);
         assert_eq!(weapon.side, TriggerSide::Right);
@@ -933,7 +1105,10 @@ mod tests {
         // Feedback (from zone 5, strength 4) -> Race resistance
         let fb = translate_dualsense(
             TriggerSide::Left,
-            encode(Trigger::Feedback { position: 5, strength: 4 }),
+            encode(Trigger::Feedback {
+                position: 5,
+                strength: 4,
+            }),
         );
         assert_eq!(fb.mode, TriggerMode::Race);
         assert_eq!(fb.params[0], 96); // (5*192+5)/10 = 96
@@ -942,7 +1117,11 @@ mod tests {
         // Vibration (zone 4, amp 8, 30 Hz) -> RecoilRattle
         let vib = translate_dualsense(
             TriggerSide::Right,
-            encode(Trigger::Vibration { position: 4, amplitude: 8, frequency: 30 }),
+            encode(Trigger::Vibration {
+                position: 4,
+                amplitude: 8,
+                frequency: 30,
+            }),
         );
         assert_eq!(vib.mode, TriggerMode::RecoilRattle);
         assert_eq!(vib.params[0], 77); // (4*192+5)/10 = 77
@@ -960,7 +1139,10 @@ mod tests {
         };
         let pkt = build_apex4_report(cmd, 64);
         assert_eq!(pkt.len(), 64);
-        assert_eq!(&pkt[..11], &[0x05, 0xA0, 0x01, 0x00, 2, 3, 38, 77, 64, 0, 0]);
+        assert_eq!(
+            &pkt[..11],
+            &[0x05, 0xA0, 0x01, 0x00, 2, 3, 38, 77, 64, 0, 0]
+        );
         assert!(pkt[11..].iter().all(|&b| b == 0));
 
         // Race with start == 0 clears matchInput byte (report[8]).
