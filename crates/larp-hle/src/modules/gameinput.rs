@@ -40,6 +40,9 @@ mod ps5_trigger;
 pub(crate) mod sticks;
 mod taps;
 mod touchpad;
+// VIBRATION (`LARP_VIBRATION_*`): the rumble strengths and switches, from
+// Darner (its F1 menu and `controls.ini`; here the environment).
+pub(crate) mod vibration;
 pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 pub(crate) use mnk::aim_settings;
@@ -195,6 +198,9 @@ pub fn xinput_connected() -> bool {
 /// dynamic light bar and USB PadHaptics hooks (ported from larpcity/larp
 /// #1525/#1380/#1672). Call once the title is mapped, before it runs.
 pub fn install_dualsense_triggers() {
+    // The `LARP_VIBRATION_*` rows apply to every pad's rumble; read them
+    // once, before the title can ask for any.
+    vibration::sync_from_env();
     #[cfg(windows)]
     {
         playstation::install_hook();
@@ -222,7 +228,14 @@ pub fn shutdown() {
     {
         haptics::stop();
         playstation::stop_rumble();
+        crate::impulse::stop();
     }
+}
+
+/// Whether the title's Vibration & Haptics Strength lets rumble through
+/// (`false` at 0): the impulse output mutes with it, like every other rumble.
+pub(crate) fn rumble_enabled() -> bool {
+    Feedback::current().enabled()
 }
 
 pub(crate) fn note_input(input: LastInput) {
@@ -1581,9 +1594,14 @@ impl Device {
             supported_input: kind(index),
             // Low and high frequency, plus the trigger motors when the
             // DualSense hooks are on (their levels drive the trigger rumble
-            // fallback; larpcity/larp#1525).
+            // fallback; larpcity/larp#1525) or Xbox impulse triggers are on
+            // (`crate::impulse`).
             rumble_motors: if index == PAD {
-                if playstation::hooks_enabled() { 0xF } else { 0x3 }
+                if playstation::hooks_enabled() || crate::impulse::enabled() {
+                    0xF
+                } else {
+                    0x3
+                }
             } else {
                 0
             },
@@ -2505,9 +2523,9 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped. XInput has none; SDL drives them
-// (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
-// The title sends trigger levels in slot 0x50.
+// The title sends trigger levels in slot 0x50. XInput has no trigger motors:
+// they go to DualSense adaptive triggers (`playstation`) and to an Xbox pad's
+// impulse triggers (`crate::impulse`, through Windows.Gaming.Input).
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -2524,9 +2542,13 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    // VIBRATION: the game's rumble at the rows' strengths, or none.
+    let [low, high, left_trigger, right_trigger] =
+        vibration::game_levels([low, high, left_trigger, right_trigger]);
     if playstation::enabled() {
         playstation::set_levels(feedback, left_trigger, right_trigger);
     }
+    crate::impulse::title_triggers(device.index, left_trigger, right_trigger);
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
@@ -2815,6 +2837,13 @@ mod host {
                     return;
                 }
                 let (low, high) = request.speeds();
+                if slot == 0 {
+                    crate::impulse::grip(low, high);
+                }
+                if crate::impulse::takes_slot(slot) {
+                    // The impulse output sets all four motors of this pad.
+                    return;
+                }
                 let speeds = XINPUT_VIBRATION {
                     wLeftMotorSpeed: low,
                     wRightMotorSpeed: high,

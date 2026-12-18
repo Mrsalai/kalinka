@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Launcher, controls and captures
+- Xbox pads' trigger motors now rumble: the game's own trigger levels reach the pad, and at the wheel so does feedback made from the player's vehicle (braking hum and ABS pulses, launch spin, drifts, upshift pulses, a damaged engine, impacts and landings), ported from Darner and okone1995/ImpulseTriggersVI (github.com/okone1995/ImpulseTriggersVI). On by default while exactly one Xbox pad is connected over USB or the Xbox wireless adapter; `LARP_IMPULSE_TRIGGERS=0` turns it off and `LARP_IMPULSE_TEST=1` cycles every motor to check the pad. The `LARP_VIBRATION_*` rows set the grip and trigger strengths and switch each feedback case; PlayStation triggers keep their own settings.
+
 ## 0.7.7 - Shareable profiles, Photo Mode PNGs and GPU-specific shader caching
 
 **Upgrade from v0.7.6.** Keep the cache and allow one shader translation pass, pipeline preparation and a startup manifest refresh. VSH5 translations use new keys. Compatible driver PSO blobs remain reusable. With matching verified GPU profiles, future releases can keep unchanged shader outputs warm. Water replacements, pixel discard cleanup and Radeon translation changes can require new pipelines.

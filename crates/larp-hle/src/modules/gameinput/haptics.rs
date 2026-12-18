@@ -857,7 +857,9 @@ mod player {
                 // rather than add latency ahead of the next haptic sound.
                 if got > 0 && applied.allows() {
                     let data = render.GetBuffer(got as u32)?;
-                    let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+                    // VIBRATION: the grips' strength, none with Game rumble off.
+                    let gain = f32::from_bits(GAIN.load(Ordering::Relaxed))
+                        * crate::modules::gameinput::vibration::haptics_scale();
                     let out = &mut mixed[..got * channels];
                     interleave(&frames[..got], gain, channels, out);
                     if float {

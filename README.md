@@ -34,6 +34,7 @@ New installations follow the Windows display language. Choose **Settings → Gam
 With multiple controllers connected, Auto checks for duplicate input from remapping software. This can delay PlayStation buttons and triggers by about 16 ms. Two simultaneous button presses on different controllers can look like a duplicate.
 
 If a PlayStation controller does not respond, install **SDL3** under **Runtimes** and choose **SDL** under **Settings → Controls → DualSense Controller → PlayStation input**. Restart the game. **Native** gives the controller priority and pauses other controllers while it reports input. **Auto** respects your existing environment overrides. Switching input modes keeps your saved trigger and vibration preferences.
+On an Xbox pad, the trigger motors follow the game's trigger rumble and, at the wheel, feedback from your vehicle (braking and ABS pulses, launch spin, drifts, upshifts, a damaged engine, impacts and landings). It is on by default while exactly one pad is connected over USB or the Xbox wireless adapter: `LARP_IMPULSE_TRIGGERS=0` turns it off and `LARP_IMPULSE_TEST=1` cycles every motor to check the pad. The `LARP_VIBRATION_*` environment rows set the grip and trigger strengths and switch each feedback case.
 
 If the mouse pointer stays visible while you use a controller, try setting `LARP_HIDE_PAD_CURSOR=1`. You can also edit `bindings.ini` during play. The game reloads saved changes automatically.
 

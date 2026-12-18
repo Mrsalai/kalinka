@@ -270,6 +270,13 @@ pub fn run(
     // USB haptics (ported from larpcity/larp #1525/#1380/#1672): hooks into
     // the title before it runs, and their release when `run` returns.
     larp_hle::modules::gameinput::install_dualsense_triggers();
+    // Xbox impulse triggers (ported from Darner): the title's trigger
+    // levels and the vehicle feedback read on the script update, out
+    // through Windows.Gaming.Input while exactly one Xbox pad is
+    // connected (`LARP_IMPULSE_TRIGGERS=0` turns it off).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::scripthook::install(&hash, image.base()) };
+    unsafe { larp_hle::impulse::install(&hash, image.base()) };
     struct PadReleaseGuard;
     impl Drop for PadReleaseGuard {
         fn drop(&mut self) {
