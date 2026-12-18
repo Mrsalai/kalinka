@@ -48,6 +48,10 @@ pub(crate) const NAMES_FILE: &str = "achievements-names.txt";
 pub(crate) const SOUND_FILE: &str = "achievement.wav";
 /// The user's own sound for the last achievement (all of them unlocked).
 pub(crate) const PLATINUM_SOUND_FILE: &str = "achievement-platinum.wav";
+/// The user's sound for a rare (or gold) one.
+pub(crate) const RARE_SOUND_FILE: &str = "achievement-rare.wav";
+/// The share of players who have each achievement (`<id> <share>%`).
+pub(crate) const RARITY_FILE: &str = "achievements-rarity.txt";
 
 /// The largest body read; the title's updates are under 200 bytes.
 pub(crate) const MAX_BODY: usize = 64 << 10;
@@ -387,8 +391,8 @@ pub(crate) type Progress = BTreeMap<u32, Got>;
 /// What a raise did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Raised {
-    /// It went up, below 100.
-    Progress(u32, u8),
+    /// It went up, below 100: to, and from.
+    Progress(u32, u8, u8),
     /// It reached 100.
     Unlocked(u32),
 }
@@ -397,7 +401,8 @@ pub(crate) enum Raised {
 /// reaches 100; what changed. A new id past [`MAX_IDS`] is not kept.
 fn raise(kept: &mut Progress, id: u32, percent: u8, now: u64) -> Option<Raised> {
     let percent = percent.min(100);
-    if percent <= kept.get(&id).map_or(0, |g| g.percent) {
+    let before = kept.get(&id).map_or(0, |g| g.percent);
+    if percent <= before {
         return None;
     }
     if !kept.contains_key(&id) && kept.len() >= MAX_IDS {
@@ -409,7 +414,7 @@ fn raise(kept: &mut Progress, id: u32, percent: u8, now: u64) -> Option<Raised> 
         at.when = now;
         Some(Raised::Unlocked(id))
     } else {
-        Some(Raised::Progress(id, percent))
+        Some(Raised::Progress(id, percent, before))
     }
 }
 
@@ -624,7 +629,7 @@ pub(crate) fn noted_update(body: &[u8]) {
     for r in raised {
         match r {
             Raised::Unlocked(id) => tracing::info!(id, "achievement unlocked"),
-            Raised::Progress(id, percent) => tracing::info!(id, percent, "achievement progress"),
+            Raised::Progress(id, percent, _) => tracing::info!(id, percent, "achievement progress"),
         }
         send(r);
     }
@@ -685,6 +690,34 @@ pub(crate) struct Config {
     pub(crate) pad_button: bool,
     /// On the page, the key that shows the hidden achievements.
     pub(crate) reveal_key: Option<u8>,
+    /// The notices' look.
+    pub(crate) style: NoticeStyle,
+    /// Under this share of players (hundredths of a percent) an achievement is
+    /// rare: its own notice, sound and mark.
+    pub(crate) rare_below: u16,
+    /// Whether the share of players shows (when it is known).
+    pub(crate) rarity: bool,
+    /// Whether the page starts sorted by rarity.
+    pub(crate) sort_rarity: bool,
+    /// Quiet short notices as one in progress passes a quarter, a half and
+    /// three quarters.
+    pub(crate) progress_popup: bool,
+}
+
+/// The rare threshold of the settings read last, for the page's filter.
+static RARE_BELOW: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1000);
+
+fn rare_below() -> u16 {
+    RARE_BELOW.load(Ordering::Relaxed)
+}
+
+/// How notices look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoticeStyle {
+    /// A coloured bar by the achievement's kind, with a round badge.
+    Badge,
+    /// A dark card with a picture (as #501 first drew it).
+    Card,
 }
 
 const VK_F4: u8 = 0x73;
@@ -702,6 +735,11 @@ impl Default for Config {
             key: Some(VK_F4),
             pad_button: true,
             reveal_key: None,
+            style: NoticeStyle::Badge,
+            rare_below: 1000,
+            rarity: true,
+            sort_rarity: false,
+            progress_popup: false,
         }
     }
 }
@@ -733,6 +771,20 @@ pad_button = on
 ; On the page, a key that shows or hides the hidden achievements (off: none;
 ; a letter or digit types into the search instead).
 reveal_key = off
+; How notices look: badge (a bar coloured by the kind: common, rare, silver, gold,
+; platinum, with a round badge) or card (a dark card with the picture).
+popup_style = badge
+; Under this share of players (in percent) an achievement is rare: its own notice,
+; sound (achievement-rare.wav if present) and a diamond on the page. The shares
+; come from achievements-rarity.txt beside this file (lines like \"13 0.2%\").
+rare_below = 10
+; Show the share of players who have each achievement: on or off.
+rarity = on
+; How the page lists each part: default (by date and progress) or rarity (the rarest
+; first). F3 or the pad's right stick switches it on the page.
+sort = default
+; A short quiet notice as an achievement in progress passes 25%, 50% and 75%: on or off.
+progress_popup = off
 ";
 
 fn switch(value: &str) -> Option<bool> {
@@ -806,6 +858,25 @@ pub(crate) fn parse_config(text: &str) -> (Config, Vec<String>) {
             "key" => key_setting(value).map(|k| c.key = k).is_some(),
             "pad_button" => switch(value).map(|v| c.pad_button = v).is_some(),
             "reveal_key" => key_setting(value).map(|k| c.reveal_key = k).is_some(),
+            "popup_style" => match value.to_ascii_lowercase().as_str() {
+                "badge" | "xbox" => Some(NoticeStyle::Badge),
+                "card" | "playstation" => Some(NoticeStyle::Card),
+                _ => None,
+            }
+            .map(|v| c.style = v)
+            .is_some(),
+            "rare_below" => rarity_of(&format!("{}%", value.trim_end_matches('%')))
+                .map(|v| c.rare_below = v)
+                .is_some(),
+            "rarity" => switch(value).map(|v| c.rarity = v).is_some(),
+            "sort" => match value.to_ascii_lowercase().as_str() {
+                "default" | "date" => Some(false),
+                "rarity" | "rare" => Some(true),
+                _ => None,
+            }
+            .map(|v| c.sort_rarity = v)
+            .is_some(),
+            "progress_popup" => switch(value).map(|v| c.progress_popup = v).is_some(),
             _ => false,
         };
         if !ok {
@@ -864,9 +935,21 @@ pub(crate) fn config() -> &'static Config {
             tracing::warn!(path = %path.display(), line, "achievements: setting not understood, ignored");
         }
         tracing::info!(?config, "achievements: settings");
+        RARE_BELOW.store(config.rare_below, Ordering::Relaxed);
+        BY_RARITY.store(config.sort_rarity, Ordering::Relaxed);
         larp_gpu::overlay::set_toast_anchor(config.position);
         config
     })
+}
+
+/// An achievement's grade, as a console's trophies have them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Grade {
+    #[default]
+    Bronze,
+    Silver,
+    Gold,
+    Platinum,
 }
 
 /// One achievement as the user named it.
@@ -879,10 +962,45 @@ pub(crate) struct Entry {
     pub(crate) secret: bool,
     /// How many it takes, to show its progress as a count.
     pub(crate) goal: Option<u32>,
+    /// Its grade, when the list gives one.
+    pub(crate) grade: Option<Grade>,
+    /// How many players have it, in hundredths of a percent (4300: 43 %),
+    /// when known (`~43%` in the list or `achievements-rarity.txt`).
+    pub(crate) rarity: Option<u16>,
+    /// Marked rare by hand (`rare`), whatever its share.
+    pub(crate) rare: bool,
+    /// It can be missed for good (`missable`).
+    pub(crate) missable: bool,
+}
+
+impl Entry {
+    /// Whether it is rare: marked so, or held by fewer players than
+    /// `threshold` hundredths of a percent.
+    pub(crate) fn is_rare(&self, threshold: u16) -> bool {
+        self.rare || self.rarity.is_some_and(|r| r < threshold)
+    }
+}
+
+/// A share of players, `~43%`, `43%`, `0.25%` or `<1%`, in hundredths
+/// of a percent.
+fn rarity_of(field: &str) -> Option<u16> {
+    let t = field.trim().trim_start_matches('~');
+    let (under, t) = match t.strip_prefix('<') {
+        Some(rest) => (true, rest.trim()),
+        None => (false, t),
+    };
+    let pct: f32 = t.strip_suffix('%')?.trim().replace(',', ".").parse().ok()?;
+    if !(0.0..=100.0).contains(&pct) {
+        return None;
+    }
+    let hundredths = (pct * 100.0).round() as u16;
+    Some(if under { hundredths.saturating_sub(1).max(1) } else { hundredths })
 }
 
 /// The user's names: `<id>=<name> | <description> | <points> | secret`
-/// lines (`#` and `;` comments); only the name is needed.
+/// lines (`#` and `;` comments); only the name is needed. Further fields,
+/// in any order: `/<goal>`, a grade (`bronze`, `silver`, `gold`,
+/// `platinum`), a share of players (`~43%`), `rare` and `missable`.
 pub(crate) fn parse_names(text: &str) -> BTreeMap<u32, Entry> {
     text.trim_start_matches('\u{FEFF}')
         .lines()
@@ -904,11 +1022,19 @@ pub(crate) fn parse_names(text: &str) -> BTreeMap<u32, Entry> {
                     e.goal = Some(goal).filter(|&g| g > 0);
                 } else if let Ok(points) = f.parse() {
                     e.points = Some(points);
-                } else if matches!(
-                    f.to_lowercase().as_str(),
-                    "secret" | "hidden" | "ukryte" | "ukryty" | "tajne"
-                ) {
-                    e.secret = true;
+                } else if let Some(r) = rarity_of(f) {
+                    e.rarity = Some(r);
+                } else {
+                    match f.to_lowercase().as_str() {
+                        "secret" | "hidden" | "ukryte" | "ukryty" | "tajne" => e.secret = true,
+                        "bronze" | "brąz" => e.grade = Some(Grade::Bronze),
+                        "silver" | "srebro" => e.grade = Some(Grade::Silver),
+                        "gold" | "złoto" => e.grade = Some(Grade::Gold),
+                        "platinum" | "platyna" => e.grade = Some(Grade::Platinum),
+                        "rare" | "rzadkie" => e.rare = true,
+                        "missable" | "do przegapienia" => e.missable = true,
+                        _ => {}
+                    }
                 }
             }
             (!e.name.is_empty() || !e.detail.is_empty()).then_some((id, e))
@@ -968,7 +1094,31 @@ fn names() -> BTreeMap<u32, Entry> {
         .map(|b| parse_names(&decode(&b)))
         .unwrap_or_default();
     names.extend(own);
+    if let Some(text) = path_of(RARITY_FILE).and_then(|p| std::fs::read(p).ok()) {
+        for (id, r) in parse_rarity(&decode(&text)) {
+            names.entry(id).or_default().rarity = Some(r);
+        }
+    }
     names
+}
+
+/// `achievements-rarity.txt`: `<id> <share>` lines (`12 3.5%`, `#`
+/// comments), the share of players who have each, for the rarity shown.
+pub(crate) fn parse_rarity(text: &str) -> BTreeMap<u32, u16> {
+    text.trim_start_matches('\u{FEFF}')
+        .lines()
+        .filter_map(|line| {
+            let t = line.trim();
+            if t.starts_with(['#', ';']) {
+                return None;
+            }
+            let mut parts = t.split(|c: char| c.is_whitespace() || c == '=' || c == '\t');
+            let id = parts.next()?.trim().parse().ok()?;
+            let share = parts.find(|p| !p.is_empty())?;
+            let share = if share.ends_with('%') { share.to_owned() } else { format!("{share}%") };
+            Some((id, rarity_of(&share)?))
+        })
+        .collect()
 }
 
 // ------------------------------------------------------------ the words
@@ -997,7 +1147,7 @@ struct Words {
     kept: &'static str,
     nothing: &'static str,
     names_hint: &'static str,
-    filters: [&'static str; 3],
+    filters: [&'static str; 4],
     find: &'static str,
     type_key: &'static str,
     space: &'static str,
@@ -1015,6 +1165,25 @@ struct Words {
     clear: &'static str,
     no_match: &'static str,
     months: [&'static str; 12],
+    /// The badge notices' captions, by kind.
+    kind_common: &'static str,
+    kind_secret: &'static str,
+    kind_rare: &'static str,
+    kind_silver: &'static str,
+    kind_gold: &'static str,
+    kind_platinum: &'static str,
+    /// After a share: "3% of players have it".
+    of_players: &'static str,
+    missable: &'static str,
+    /// The page's header figures.
+    stat_points: &'static str,
+    stat_count: &'static str,
+    stat_progress: &'static str,
+    locked: &'static str,
+    in_progress: &'static str,
+    /// The sort switch's two states.
+    sort_default: &'static str,
+    sort_rarity: &'static str,
 }
 
 const EN: Words = Words {
@@ -1041,7 +1210,7 @@ const EN: Words = Words {
     kept: "Kept on this PC only (achievements.txt). No account, no network.",
     nothing: "Nothing unlocked yet.",
     names_hint: "Names and descriptions: achievements-names.txt (12=Name | Description | 20)",
-    filters: ["All", "Unlocked", "Locked"],
+    filters: ["All", "Unlocked", "Locked", "Rare"],
     find: "search",
     type_key: "type",
     space: "Space",
@@ -1060,6 +1229,21 @@ const EN: Words = Words {
     months: [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ],
+    kind_common: "Achievement unlocked",
+    kind_secret: "Secret achievement unlocked",
+    kind_rare: "Rare achievement unlocked",
+    kind_silver: "Silver achievement unlocked",
+    kind_gold: "Gold achievement unlocked",
+    kind_platinum: "Platinum achievement unlocked",
+    of_players: "of players unlocked this",
+    missable: "Missable",
+    stat_points: "Points",
+    stat_count: "Achievements",
+    stat_progress: "Overall progress",
+    locked: "Locked",
+    in_progress: "In progress",
+    sort_default: "By date",
+    sort_rarity: "Rarest first",
 };
 
 const PL: Words = Words {
@@ -1086,7 +1270,7 @@ const PL: Words = Words {
     kept: "Zapisane tylko na tym PC (achievements.txt). Bez konta i sieci.",
     nothing: "Nic jeszcze nie odblokowano.",
     names_hint: "Nazwy i opisy: achievements-names.txt (12=Nazwa | Opis | 20)",
-    filters: ["Wszystkie", "Zdobyte", "Niezdobyte"],
+    filters: ["Wszystkie", "Zdobyte", "Niezdobyte", "Rzadkie"],
     find: "szukaj",
     type_key: "wpisz",
     space: "Spacja",
@@ -1105,6 +1289,21 @@ const PL: Words = Words {
     months: [
         "sty", "lut", "mar", "kwi", "maj", "cze", "lip", "sie", "wrz", "paź", "lis", "gru",
     ],
+    kind_common: "Osiągnięcie odblokowane",
+    kind_secret: "Ukryte osiągnięcie odblokowane",
+    kind_rare: "Rzadkie osiągnięcie odblokowane",
+    kind_silver: "Srebrne osiągnięcie odblokowane",
+    kind_gold: "Złote osiągnięcie odblokowane",
+    kind_platinum: "Platynowe osiągnięcie odblokowane",
+    of_players: "graczy ma to osiągnięcie",
+    missable: "Do przegapienia",
+    stat_points: "Punkty",
+    stat_count: "Osiągnięcia",
+    stat_progress: "Postęp",
+    locked: "Zablokowane",
+    in_progress: "W toku",
+    sort_default: "Wg daty",
+    sort_rarity: "Najrzadsze",
 };
 
 fn words(lang: Lang) -> &'static Words {
@@ -1284,6 +1483,8 @@ fn rounded_mask(w: u32, h: u32, r: f32) -> Vec<bool> {
 enum Notice {
     One(u32),
     Many(usize),
+    /// One in progress passed a quarter: its id and percentage.
+    Progress(u32, u8),
 }
 
 /// What a notice shows, gathered when it is made.
@@ -1297,6 +1498,16 @@ struct NoticeData {
     icon: Option<Arc<paint::Icon>>,
     /// The last one: every achievement is unlocked now.
     platinum: bool,
+}
+
+impl NoticeData {
+    fn kind(&self) -> Kind {
+        match self.notice {
+            Notice::One(_) => Kind::of(self.entry.as_ref(), self.platinum, self.config.rare_below),
+            Notice::Many(_) => Kind::Common,
+            Notice::Progress(..) => Kind::Progress,
+        }
+    }
 }
 
 /// The platinum notice's colour.
@@ -1338,6 +1549,11 @@ fn paint_notice(n: &NoticeData, _w: u32, h: u32) -> Option<larp_gpu::overlay::Im
             format!("{}: {}", opener(&n.config), w.see_all),
             None,
         ),
+        Notice::Progress(id, pct) => {
+            let entry = n.entry.clone().unwrap_or_default();
+            let name = if entry.name.is_empty() { format!("#{id}") } else { entry.name };
+            (format!("{}: {}", w.in_progress, progress_text(*pct, entry.goal)), name, None)
+        }
     };
     let caption = if n.platinum {
         w.platinum.to_owned()
@@ -1417,6 +1633,636 @@ fn paint_notice(n: &NoticeData, _w: u32, h: u32) -> Option<larp_gpu::overlay::Im
         pixels: c.finish(),
         mask: Some(rounded_mask(cw, ch, radius)),
     })
+}
+
+/// What a notice is for, which picks its colours, caption and sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Common,
+    Secret,
+    Rare,
+    Silver,
+    Gold,
+    Platinum,
+    /// Not an unlock: one in progress passed a quarter (quiet, short).
+    Progress,
+}
+
+impl Kind {
+    /// The kind of an unlock of `entry`: platinum (the set's last, or so
+    /// graded), gold, rare (by its share), silver, secret, else common.
+    fn of(entry: Option<&Entry>, platinum: bool, rare_below: u16) -> Kind {
+        let e = entry.cloned().unwrap_or_default();
+        if platinum || e.grade == Some(Grade::Platinum) {
+            Kind::Platinum
+        } else if e.grade == Some(Grade::Gold) {
+            Kind::Gold
+        } else if e.is_rare(rare_below) {
+            Kind::Rare
+        } else if e.grade == Some(Grade::Silver) {
+            Kind::Silver
+        } else if e.secret {
+            Kind::Secret
+        } else {
+            Kind::Common
+        }
+    }
+
+    /// The bar's colours, top and bottom.
+    fn bar(self) -> (paint::Rgb, paint::Rgb) {
+        match self {
+            Kind::Common => ([0x22, 0x84, 0x30], [0x10, 0x4e, 0x1a]),
+            Kind::Secret => ([0x62, 0x44, 0x96], [0x35, 0x22, 0x5c]),
+            Kind::Rare => ([0x13, 0x78, 0x96], [0x08, 0x44, 0x58]),
+            Kind::Silver => ([0x5e, 0x6b, 0x7c], [0x34, 0x3c, 0x48]),
+            Kind::Gold => ([0xa4, 0x74, 0x14], [0x5a, 0x3c, 0x06]),
+            Kind::Platinum => ([0x1c, 0x74, 0x52], [0x0b, 0x3e, 0x2a]),
+            Kind::Progress => ([0x33, 0x4a, 0x40], [0x1c, 0x2a, 0x24]),
+        }
+    }
+
+    /// The sound's kind: 0 the chime, 1 the rare one, 2 the platinum one.
+    fn sound(self) -> usize {
+        match self {
+            Kind::Platinum => 2,
+            Kind::Rare | Kind::Gold => 1,
+            _ => 0,
+        }
+    }
+
+    /// How much longer than the set time its notice stays.
+    fn longer(self) -> u32 {
+        match self {
+            Kind::Platinum => 2,
+            Kind::Rare | Kind::Gold => 1,
+            _ => 0,
+        }
+    }
+
+    fn caption(self, w: &Words) -> &'static str {
+        match self {
+            Kind::Common => w.kind_common,
+            Kind::Secret => w.kind_secret,
+            Kind::Rare => w.kind_rare,
+            Kind::Silver => w.kind_silver,
+            Kind::Gold => w.kind_gold,
+            Kind::Platinum => w.kind_platinum,
+            Kind::Progress => w.in_progress,
+        }
+    }
+}
+
+/// A grade's metal, light and dark, for a badge's rim.
+fn metal(grade: Grade) -> (paint::Rgb, paint::Rgb) {
+    match grade {
+        Grade::Bronze => ([0xf0, 0xbc, 0x90], [0x8c, 0x52, 0x2a]),
+        Grade::Silver => ([0xf4, 0xf6, 0xfa], [0x86, 0x90, 0xa0]),
+        Grade::Gold => ([0xff, 0xe6, 0x96], [0xae, 0x78, 0x12]),
+        Grade::Platinum => ([0xfa, 0xfc, 0xff], [0x9c, 0xb6, 0xcc]),
+    }
+}
+
+/// A share of players as text, to a hundredth: `43%`, `3.5%`, `0.61%`.
+fn share_text(hundredths: u16) -> String {
+    let whole = hundredths / 100;
+    match hundredths % 100 {
+        0 => format!("{whole}%"),
+        part if part % 10 == 0 => format!("{whole}.{}%", part / 10),
+        part => format!("{whole}.{part:02}%"),
+    }
+}
+
+/// A round badge of radius `r` at `(cx, cy)`: a metal rim for `grade`, an
+/// inside shaded from `inside`, and the achievement's picture, or an
+/// emblem for its kind (a trophy, a gem when rare, a star in a wreath for
+/// the platinum).
+#[allow(clippy::too_many_arguments)]
+fn paint_badge(
+    c: &mut paint::Canvas,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    kind: Kind,
+    grade: Grade,
+    inside: (paint::Rgb, paint::Rgb),
+    icon: Option<&paint::Icon>,
+) {
+    let (light, dark) = metal(grade);
+    c.disc_shaded(cx, cy, r, light, dark);
+    let rim = (r * 0.11).max(2.0);
+    let ri = r - rim;
+    let (top, bottom) = inside;
+    c.disc_shaded(
+        cx,
+        cy,
+        ri,
+        paint::mix(top, [0, 0, 0], 0.25),
+        paint::mix(bottom, [0, 0, 0], 0.45),
+    );
+    if let Some(icon) = icon {
+        c.icon(cx - ri, cy - ri, 2.0 * ri, ri, icon, false);
+        return;
+    }
+    match kind {
+        Kind::Platinum => {
+            c.laurel(cx, cy, ri * 0.74, [0x7c, 0xd0, 0x7c]);
+            c.compass(cx, cy - ri * 0.08, ri * 0.56, light, paint::mix(dark, top, 0.4));
+        }
+        Kind::Rare => {
+            c.diamond(cx, cy, ri * 0.5, [0x8c, 0xea, 0xff], [0xe6, 0xfb, 0xff]);
+        }
+        _ => {
+            let under = paint::mix(top, [0, 0, 0], 0.35);
+            c.trophy(cx, cy, ri * 1.0, light, under);
+        }
+    }
+}
+
+/// The badge notice: a bar coloured by the kind, a round badge over its
+/// left end, the caption, the name and a line of figures (points, the
+/// count, the share of players); and where its bar's edge is, for the
+/// light to run along.
+/// A badge notice as painted, and where its parts are.
+struct BadgeArt {
+    image: larp_gpu::overlay::Image,
+    /// Where the bar's edge is, for the light to run along.
+    edge: Vec<(usize, f32, f32)>,
+    /// The badge's middle and radius.
+    cx: f32,
+    cy: f32,
+    r: f32,
+    /// The bar, and how round its ends are.
+    bar: (f32, f32, f32, f32),
+    bar_r: f32,
+}
+
+/// `text`: 0 no words (the bar alone), 1 the caption, the name and the
+/// figures, 2 the description and the share of players.
+fn paint_badge_notice(n: &NoticeData, h: u32, text: u8) -> Option<BadgeArt> {
+    let k = scale(h);
+    let w = words(n.config.lang);
+    let entry = n.entry.clone().unwrap_or_default();
+    let kind = n.kind();
+    let grade = if kind == Kind::Platinum {
+        Grade::Platinum
+    } else {
+        entry.grade.unwrap_or(match kind {
+            Kind::Gold => Grade::Gold,
+            Kind::Silver => Grade::Silver,
+            _ => Grade::Bronze,
+        })
+    };
+    let (caption, name) = match &n.notice {
+        Notice::One(id) => (
+            kind.caption(w).to_owned(),
+            if entry.name.is_empty() { format!("#{id}") } else { entry.name.clone() },
+        ),
+        Notice::Many(count) => (
+            credited(n.config.lang, *count),
+            format!("{}: {}", opener(&n.config), w.see_all),
+        ),
+        Notice::Progress(id, pct) => (
+            format!("{}: {}", w.in_progress, progress_text(*pct, entry.goal)),
+            if entry.name.is_empty() { format!("#{id}") } else { entry.name.clone() },
+        ),
+    };
+    let caption_f = paint::font(19.0 * k, 400);
+    let name_f = paint::font(27.0 * k, 700);
+    let meta_f = paint::font(15.0 * k, 600);
+    // The figures under the name.
+    let mut meta: Vec<String> = Vec::new();
+    if let (Notice::One(_), Some(p)) = (&n.notice, entry.points) {
+        meta.push(format!("{p}"));
+    }
+    meta.push(count_text(n.done, n.config.total));
+    let share = match n.notice {
+        Notice::One(_) if n.config.rarity => entry.rarity.map(|r| format!("{} {}", share_text(r), w.of_players)),
+        _ => None,
+    };
+    let height = (112.0 * k).round();
+    let r = 54.0 * k;
+    let (cx, cy) = (r + 2.0 * k, height / 2.0);
+    let (bar_y0, bar_y1) = (cy - 42.0 * k, cy + 42.0 * k);
+    let bar_r = (bar_y1 - bar_y0) / 2.0;
+    let text_x = cx + r + 20.0 * k;
+    let coin = 9.0 * k;
+    let width = {
+        let mut m = paint::Canvas::new(8, 8)?;
+        let mut meta_w = 0.0;
+        for t in &meta {
+            meta_w += m.width(t, meta_f) + 2.0 * coin + 18.0 * k;
+        }
+        if let Some(sh) = &share {
+            meta_w += m.width(sh, meta_f) + 24.0 * k;
+        }
+        // The second page's description too: both pages share the bar.
+        let detail_w = match n.notice {
+            Notice::One(_) => m.width(&entry.detail, paint::font(21.0 * k, 600)),
+            _ => 0.0,
+        };
+        let body = m
+            .width(&caption, caption_f)
+            .max(m.width(&name, name_f))
+            .max(meta_w)
+            .max(detail_w);
+        (text_x + body + bar_r + 8.0 * k).clamp(560.0 * k, 960.0 * k).round()
+    };
+    let (cw, ch) = (width as u32, height as u32);
+    let mut c = paint::Canvas::new(cw, ch)?;
+    // Under the mask's cut only: the page behind shows elsewhere.
+    c.fill([0, 0, 0]);
+    let (top, bottom) = kind.bar();
+    let bar = (cx, bar_y0, width - 1.0, bar_y1);
+    c.rounded_shaded(bar, bar_r, top, bottom);
+    // A sheen across the bar, and a soft light from the badge.
+    let (bx0, by0, bx1, by1) = bar;
+    c.shape_alpha(bar, [255, 255, 255], 0.07, |x, y| {
+        let band = ((x - 0.45 * (y - by0)) - (text_x + 170.0 * k)).abs() - 70.0 * k;
+        paint::rounded_distance(bx0, by0, bx1, by1, bar_r, x, y).max(band)
+    });
+    c.shape_alpha((bx0, by0, cx + 3.0 * r, by1), paint::mix(top, [255, 255, 255], 0.5), 0.18, |x, y| {
+        let d = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt() - 2.2 * r;
+        paint::rounded_distance(bx0, by0, bx1, by1, bar_r, x, y).max(d)
+    });
+    paint_badge(&mut c, cx, cy, r, kind, grade, (top, bottom), n.icon.as_deref());
+    let dim = [0xd8, 0xe4, 0xdc];
+    let meta_y = bar_y1 - 25.0 * k;
+    if text == 2 {
+        // The second page: what it is for, and how many have it.
+        let detail_f = paint::font(21.0 * k, 600);
+        let room = width - bar_r - 6.0 * k - text_x;
+        let detail = c.fitted(&entry.detail, detail_f, room);
+        c.text(text_x, bar_y0 + 14.0 * k, &detail, detail_f, WHITE);
+        let mut x = text_x;
+        let line = share.clone().unwrap_or_else(|| count_text(n.done, n.config.total));
+        if share.is_some() && entry.is_rare(n.config.rare_below) {
+            c.diamond(x + 8.0 * k, meta_y + 10.0 * k, 8.0 * k, [0x9c, 0xee, 0xff], top);
+            x += 22.0 * k;
+        }
+        let line = c.fitted(&line, meta_f, width - bar_r - x);
+        c.text(x, meta_y - 4.0 * k, &line, meta_f, dim);
+    }
+    // The words.
+    if text == 1 {
+    c.text(text_x, bar_y0 + 7.0 * k, &caption, caption_f, [0xe4, 0xf0, 0xe8]);
+    let room = width - bar_r - 6.0 * k - text_x;
+    let name = c.fitted(&name, name_f, room);
+    c.text(text_x, bar_y0 + 28.0 * k, &name, name_f, WHITE);
+    let mut x = text_x;
+    for (i, t) in meta.iter().enumerate() {
+        if i == 0 && matches!(n.notice, Notice::One(_)) && entry.points.is_some() {
+            // The points, after a coin.
+            c.disc(x + coin, meta_y + 10.0 * k, coin, WHITE);
+            let g = paint::font(12.0 * k, 800);
+            let gw = c.width("G", g);
+            c.text(x + coin - gw / 2.0, meta_y + 2.5 * k, "G", g, bottom);
+            x += 2.0 * coin + 5.0 * k;
+        } else {
+            // The count, after a small trophy.
+            c.trophy(x + coin, meta_y + 10.0 * k, 2.0 * coin, dim, top);
+            x += 2.0 * coin + 5.0 * k;
+        }
+        c.text(x, meta_y, t, meta_f, dim);
+        x += c.width(t, meta_f) + 18.0 * k;
+    }
+    if let Some(sh) = &share {
+        if entry.is_rare(n.config.rare_below) {
+            c.diamond(x + 8.0 * k, meta_y + 10.0 * k, 8.0 * k, [0x9c, 0xee, 0xff], top);
+            x += 22.0 * k;
+        }
+        let sh = c.fitted(sh, meta_f, width - bar_r - x);
+        c.text(x, meta_y, &sh, meta_f, dim);
+    }
+    }
+    // What shows: the bar and the badge.
+    let mask: Vec<bool> = (0..ch)
+        .flat_map(|y| (0..cw).map(move |x| (x as f32 + 0.5, y as f32 + 0.5)))
+        .map(|(x, y)| {
+            paint::rounded_distance(bx0, by0, bx1, by1, bar_r, x, y) < 0.5
+                || ((x - cx).powi(2) + (y - cy).powi(2)).sqrt() < r + 0.5
+        })
+        .collect();
+    let (ox, oy) = (bx0.floor() as u32, by0.floor() as u32);
+    let (ew, eh) = ((bx1 - bx0).floor() as u32, (by1 - by0).floor() as u32);
+    let edge = edge_pixels(ew, eh, bar_r, 6.0 * k)
+        .into_iter()
+        .filter_map(|(i, along, near)| {
+            let (x, y) = (i as u32 % ew + ox, i as u32 / ew + oy);
+            // Not over the badge.
+            let over = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt() < r;
+            (x < cw && y < ch && !over).then_some(((y * cw + x) as usize, along, near))
+        })
+        .collect();
+    Some(BadgeArt {
+        image: larp_gpu::overlay::Image {
+            width: cw,
+            height: ch,
+            pixels: c.finish(),
+            mask: Some(mask),
+        },
+        edge,
+        cx,
+        cy,
+        r,
+        bar,
+        bar_r,
+    })
+}
+
+// ------------------------------------------------------------ the badge's motion
+
+/// How the badge notice moves, by kind: how long the badge takes to form
+/// (its sound swells over it, then strikes as the bar opens), and whether
+/// it turns as it forms.
+fn intro_of(kind: Kind) -> (f32, bool) {
+    match kind {
+        Kind::Platinum => (1.3, true),
+        Kind::Gold => (0.9, true),
+        Kind::Rare => (0.75, true),
+        _ => (0.45, false),
+    }
+}
+
+/// Where the badge notice is at one moment.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Frame {
+    /// The dot it grows from, as a part of the badge's radius (0: none).
+    dot: f32,
+    /// The badge's size (0: none) and how far it has faded in over the dot.
+    badge: f32,
+    badge_shown: f32,
+    /// How far it is turned, in radians.
+    spin: f32,
+    /// How far the bar is open (0 to 1), how much of the words show, and
+    /// how far the second page has come in over the first.
+    open: f32,
+    words: f32,
+    page: f32,
+    /// The flash as the badge lands (1 at once, then fading).
+    flash: f32,
+    /// The light along the bar and the glints (once all is open).
+    lit: bool,
+}
+
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+fn ease_in(t: f32) -> f32 {
+    t.clamp(0.0, 1.0).powi(3)
+}
+
+/// Out past the end and back, as a thing set down with a bounce.
+fn ease_back(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0) - 1.0;
+    let s = 1.70158;
+    1.0 + t * t * ((s + 1.0) * t + s)
+}
+
+/// How long the notice shows, all told.
+fn badge_total(intro: f32, hold: f32) -> f32 {
+    intro + 0.6 + hold + 1.15
+}
+
+/// The notice `t` seconds in, `intro` its badge's time (with `spin`),
+/// `hold` how long it stays open, `two` whether it has a second page.
+fn frame_at(t: f32, intro: f32, spin: bool, hold: f32, two: bool) -> Frame {
+    let mut f = Frame::default();
+    let grow = 0.45 * intro;
+    // In: the dot, then the badge over it.
+    f.dot = 0.55 * ease_out(t / grow);
+    if t >= grow {
+        let u = (t - grow) / (intro - grow);
+        f.badge = 0.55 + 0.45 * ease_back(u);
+        f.badge_shown = (u * 3.0).clamp(0.0, 1.0);
+        if spin {
+            f.spin = -2.4 * (1.0 - ease_out(u));
+        }
+    }
+    if t >= intro {
+        f.flash = (-(t - intro) * 5.0).exp();
+    }
+    f.open = ease_out((t - intro) / 0.5);
+    f.words = ((t - intro - 0.3) / 0.3).clamp(0.0, 1.0);
+    let open_at = intro + 0.6;
+    if two {
+        f.page = ((t - open_at - hold * 0.55) / 0.35).clamp(0.0, 1.0);
+    }
+    // Out: the words, the bar, then the badge back into the dot.
+    let end = open_at + hold;
+    if t >= end {
+        f.words = 1.0 - ((t - end) / 0.25).clamp(0.0, 1.0);
+        f.open = 1.0 - ease_in((t - end - 0.2) / 0.4);
+        let u = ((t - end - 0.6) / 0.3).clamp(0.0, 1.0);
+        f.badge *= 1.0 - u;
+        f.badge_shown *= 1.0 - u;
+        f.dot = 0.55 * (1.0 - ((t - end - 0.8) / 0.35).clamp(0.0, 1.0));
+        f.flash = 0.0;
+    }
+    f.lit = f.open >= 1.0 && f.words > 0.0;
+    f
+}
+
+/// A pixel of `image` at `(x, y)` (a fraction of a pixel too), clamped to
+/// its edge.
+fn sample(image: &larp_gpu::overlay::Image, x: f32, y: f32) -> [f32; 3] {
+    let (w, h) = (image.width as i32, image.height as i32);
+    let (x, y) = (x - 0.5, y - 0.5);
+    let (x0, y0) = (x.floor(), y.floor());
+    let (tx, ty) = (x - x0, y - y0);
+    let at = |x: i32, y: i32| image.pixels[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
+    let (x0, y0) = (x0 as i32, y0 as i32);
+    let mut out = [0f32; 3];
+    for (p, wgt) in [
+        (at(x0, y0), (1.0 - tx) * (1.0 - ty)),
+        (at(x0 + 1, y0), tx * (1.0 - ty)),
+        (at(x0, y0 + 1), (1.0 - tx) * ty),
+        (at(x0 + 1, y0 + 1), tx * ty),
+    ] {
+        for c in 0..3 {
+            out[c] += f32::from(p[c]) * wgt;
+        }
+    }
+    out
+}
+
+/// The badge notice at frame `f`: the pages `a` (the first) and `b` (the
+/// second, if any) over `bare` (the bar without words), the light at
+/// `phase` with `heads` lights, glints by `clock` (seconds), all kept in
+/// the middle of the picture as the bar opens.
+#[allow(clippy::too_many_arguments)]
+fn compose(
+    a: &BadgeArt,
+    b: Option<&BadgeArt>,
+    bare: &BadgeArt,
+    f: &Frame,
+    dot: paint::Rgb,
+    phase: f32,
+    heads: u32,
+    clock: f32,
+    k: f32,
+) -> larp_gpu::overlay::Image {
+    let (w, h) = (a.image.width, a.image.height);
+    let (cx, cy, r) = (a.cx, a.cy, a.r);
+    let (bx0, by0, bx1, by1) = a.bar;
+    let right = cx + 0.5 * r + (bx1 - cx - 0.5 * r) * f.open;
+    let radius = a.bar_r.min((right - bx0) / 2.0).max(0.0);
+    let round = f.badge.max(f.dot);
+    let left_shown = cx - r * round;
+    let right_shown = if f.open > 0.0 { right } else { cx + r * round };
+    let shift = ((w as f32 - (left_shown + right_shown)) / 2.0).round().max(0.0);
+    let (sin, cos) = f.spin.sin_cos();
+    let mut pixels = vec![[0u8; 3]; (w * h) as usize];
+    let mut mask = vec![false; (w * h) as usize];
+    let page = |x: usize| -> [f32; 3] {
+        let base = bare.image.pixels[x];
+        let one = a.image.pixels[x];
+        let two = b.map_or(one, |b| b.image.pixels[x]);
+        let mut out = [0f32; 3];
+        for c in 0..3 {
+            let words = f32::from(one[c]) + (f32::from(two[c]) - f32::from(one[c])) * f.page;
+            out[c] = f32::from(base[c]) + (words - f32::from(base[c])) * f.words;
+        }
+        out
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let (px, py) = (x as f32 + 0.5 - shift, y as f32 + 0.5);
+            let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+            let rgb: Option<[f32; 3]> = if f.badge > 0.0 && d < r * f.badge {
+                let (dx, dy) = ((px - cx) / f.badge, (py - cy) / f.badge);
+                let (ux, uy) = (dx * cos + dy * sin, -dx * sin + dy * cos);
+                let mut c = sample(&a.image, cx + ux, cy + uy);
+                for (n, v) in c.iter_mut().enumerate() {
+                    let under = f32::from(dot[n]);
+                    *v = under + (*v - under) * f.badge_shown;
+                    *v += (255.0 - *v) * f.flash * 0.55;
+                }
+                Some(c)
+            } else if f.dot > 0.0 && d < r * f.dot {
+                let light = 0.3 * (1.0 - d / (r * f.dot));
+                Some(dot.map(|v| f32::from(v) + (255.0 - f32::from(v)) * light))
+            } else if f.open > 0.0
+                && px >= 0.0
+                && paint::rounded_distance(bx0, by0, right, by1, radius, px, py) < 0.0
+            {
+                Some(page((y * w) as usize + px as usize))
+            } else {
+                None
+            };
+            if let Some(c) = rgb {
+                let i = (y * w + x) as usize;
+                pixels[i] = c.map(|v| v.round().clamp(0.0, 255.0) as u8);
+                mask[i] = true;
+            }
+        }
+    }
+    if f.lit && shift == 0.0 {
+        with_light(&mut pixels, &a.edge, phase, heads);
+        // Glints: a few small stars that come and go along the bar's edges.
+        for n in 0..3u32 {
+            let slot = (clock * 1.4 + n as f32 * 0.37).floor() as u32;
+            let life = (clock * 1.4 + n as f32 * 0.37).fract();
+            let mut seed = slot.wrapping_mul(2_654_435_761).wrapping_add(n * 97);
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed % 10_000) as f32 / 10_000.0
+            };
+            let gx = cx + r + 20.0 * k + next() * (bx1 - a.bar_r - cx - r - 20.0 * k);
+            let gy = if next() < 0.5 { by0 + 2.0 * k } else { by1 - 2.0 * k };
+            let size = 7.0 * k * (std::f32::consts::PI * life).sin();
+            let (x0, x1) = ((gx - size).max(0.0) as u32, ((gx + size) as u32).min(w - 1));
+            let (y0, y1) = ((gy - size).max(0.0) as u32, ((gy + size) as u32).min(h - 1));
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let i = (y * w + x) as usize;
+                    if !mask[i] {
+                        continue;
+                    }
+                    let (dx, dy) = ((x as f32 + 0.5 - gx).abs(), (y as f32 + 0.5 - gy).abs());
+                    // A cross that thins to its tips, and a round middle.
+                    let arm = (1.0 - (dx.min(dy) / (1.2 * k)).min(1.0)) * (1.0 - dx.max(dy) / size.max(0.1)).max(0.0);
+                    let core = (1.0 - (dx * dx + dy * dy).sqrt() / (size * 0.35).max(0.1)).max(0.0);
+                    let a = arm.max(core).min(1.0);
+                    for c in pixels[i].iter_mut() {
+                        *c = (f32::from(*c) + (255.0 - f32::from(*c)) * a).round() as u8;
+                    }
+                }
+            }
+        }
+    }
+    larp_gpu::overlay::Image {
+        width: w,
+        height: h,
+        pixels,
+        mask: Some(mask),
+    }
+}
+
+/// Shows a badge notice: the dot, the badge forming (and turning, for the
+/// rarer kinds) as its sound swells, the bar opening as it strikes, the
+/// words, a second page with the description, and all of it back into
+/// the dot.
+fn badge_notice(data: NoticeData, sound: bool, kind: Kind) {
+    if sound && data.config.sound && kind != Kind::Progress {
+        play_badge_sound(kind);
+    }
+    let (intro, spin) = intro_of(kind);
+    let hold = if kind == Kind::Progress { 3.0 } else { (data.config.seconds + kind.longer()) as f32 };
+    let two = matches!(data.notice, Notice::One(_))
+        && data.entry.as_ref().is_some_and(|e| !e.detail.is_empty());
+    let heads = if kind == Kind::Platinum { 2 } else { 1 };
+    let dot = paint::mix(kind.bar().0, [255, 255, 255], 0.1);
+    let total = badge_total(intro, hold);
+    type Arts = (u32, BadgeArt, Option<BadgeArt>, BadgeArt);
+    let arts: Arc<Mutex<Option<Arts>>> = Arc::new(Mutex::new(None));
+    let clock = Arc::new(AtomicU64::new(0));
+    let painter: larp_gpu::overlay::Painter = {
+        let clock = clock.clone();
+        std::sync::Arc::new(move |_w, h| {
+            let mut arts = arts.lock().unwrap_or_else(PoisonError::into_inner);
+            if arts.as_ref().is_none_or(|(at, ..)| *at != h) {
+                let a = paint_badge_notice(&data, h, 1)?;
+                let b = if two { paint_badge_notice(&data, h, 2) } else { None };
+                let bare = paint_badge_notice(&data, h, 0)?;
+                *arts = Some((h, a, b, bare));
+            }
+            let (_, a, b, bare) = arts.as_ref()?;
+            let t = f32::from_bits(clock.load(Ordering::Relaxed) as u32);
+            let f = frame_at(t, intro, spin, hold, two);
+            Some(compose(a, b.as_ref(), bare, &f, dot, (t / 1.8).rem_euclid(1.0), heads, t, scale(h)))
+        })
+    };
+    larp_gpu::overlay::slide_toast(0);
+    let start = std::time::Instant::now();
+    loop {
+        let t = start.elapsed().as_secs_f32();
+        if t >= total {
+            break;
+        }
+        clock.store(u64::from(t.to_bits()), Ordering::Relaxed);
+        larp_gpu::overlay::show_toast_painted(painter.clone());
+        // Smoothly while it moves, less often while it holds.
+        let still = t > intro + 0.7 && t < intro + 0.6 + hold - 0.1;
+        std::thread::sleep(Duration::from_millis(if still { 33 } else { 16 }));
+    }
+    larp_gpu::overlay::hide_toast();
+    larp_gpu::overlay::slide_toast(0);
+}
+
+/// The notice in its style, with where its light runs.
+fn paint_any_notice(n: &NoticeData, w: u32, h: u32) -> Option<(larp_gpu::overlay::Image, Vec<(usize, f32, f32)>)> {
+    match n.config.style {
+        NoticeStyle::Badge => paint_badge_notice(n, h, 1).map(|a| (a.image, a.edge)),
+        NoticeStyle::Card => {
+            let image = paint_notice(n, w, h)?;
+            let k = scale(h);
+            let edge = edge_pixels(image.width, image.height, NOTICE_RADIUS * k, 7.0 * k);
+            Some((image, edge))
+        }
+    }
 }
 
 /// The pixels near a card's edge (corners rounded by `r`), for a light to
@@ -1563,6 +2409,7 @@ impl Item {
     fn height(&self) -> f32 {
         match self {
             Item::Heading(..) => 46.0,
+            Item::One { .. } => 124.0,
             _ => 90.0,
         }
     }
@@ -1584,6 +2431,18 @@ impl Item {
             }
             _ => None,
         }
+    }
+}
+
+/// Whether the page lists each part by rarity (the rarest first) instead
+/// of by date and progress (`sort = rarity`; F3 or the right stick).
+static BY_RARITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `list` by rarity (the rarest first, those of no known share last) when
+/// the page is so sorted.
+fn by_rarity(list: &mut [(u32, Got)], names: &BTreeMap<u32, Entry>) {
+    if BY_RARITY.load(Ordering::Relaxed) {
+        list.sort_by_key(|&(id, _)| (names.get(&id).and_then(|e| e.rarity).unwrap_or(u16::MAX), id));
     }
 }
 
@@ -1615,11 +2474,16 @@ fn items(
         .map(|(&id, &g)| (id, g))
         .collect();
     going.sort_by_key(|&(id, g)| (std::cmp::Reverse(g.percent), id));
-    let untouched: Vec<u32> = names
+    let mut untouched: Vec<u32> = names
         .keys()
         .copied()
         .filter(|&id| !secret(id) && got.get(&id).is_none_or(|g| g.percent == 0))
         .collect();
+    by_rarity(&mut done, names);
+    by_rarity(&mut going, names);
+    if BY_RARITY.load(Ordering::Relaxed) {
+        untouched.sort_by_key(|&id| (names.get(&id).and_then(|e| e.rarity).unwrap_or(u16::MAX), id));
+    }
     let hidden: Vec<u32> = names
         .keys()
         .copied()
@@ -1677,26 +2541,29 @@ enum Filter {
     All,
     Unlocked,
     Locked,
+    /// Only the rare ones (by their share of players), of every part.
+    Rare,
 }
 
 impl Filter {
-    const ALL: [Filter; 3] = [Filter::All, Filter::Unlocked, Filter::Locked];
+    const ALL: [Filter; 4] = [Filter::All, Filter::Unlocked, Filter::Locked, Filter::Rare];
 
     fn next(self) -> Filter {
         match self {
             Filter::All => Filter::Unlocked,
             Filter::Unlocked => Filter::Locked,
-            Filter::Locked => Filter::All,
+            Filter::Locked => Filter::Rare,
+            Filter::Rare => Filter::All,
         }
     }
 
     fn prev(self) -> Filter {
-        self.next().next()
+        self.next().next().next()
     }
 
     fn keeps(self, section: Section) -> bool {
         match self {
-            Filter::All => true,
+            Filter::All | Filter::Rare => true,
             Filter::Unlocked => section == Section::Unlocked,
             Filter::Locked => section != Section::Unlocked,
         }
@@ -1729,6 +2596,8 @@ fn narrowed(items: Vec<Item>, filter: Filter, query: &str) -> Vec<Item> {
     if filter == Filter::All && query.is_empty() {
         return items;
     }
+    let rare_only = filter == Filter::Rare;
+    let all_of_part = query.is_empty() && !rare_only;
     let mut out: Vec<Item> = Vec::new();
     let mut keep = true;
     for item in items {
@@ -1736,14 +2605,17 @@ fn narrowed(items: Vec<Item>, filter: Filter, query: &str) -> Vec<Item> {
             Item::Heading(section, n) => {
                 keep = filter.keeps(section);
                 if keep {
-                    out.push(Item::Heading(section, if query.is_empty() { n } else { 0 }));
+                    out.push(Item::Heading(section, if all_of_part { n } else { 0 }));
                 }
             }
             _ if !keep => {}
-            _ if query.is_empty() => out.push(item),
+            _ if all_of_part => out.push(item),
             Item::One { ref entry, .. } => {
                 let hit = entry.as_ref().is_some_and(|e| {
-                    folded(&e.name).contains(&query) || folded(&e.detail).contains(&query)
+                    (query.is_empty()
+                        || folded(&e.name).contains(&query)
+                        || folded(&e.detail).contains(&query))
+                        && (!rare_only || e.is_rare(rare_below()))
                 });
                 if hit {
                     if let Some(Item::Heading(_, n)) = out
@@ -2456,6 +3328,8 @@ fn magnifier(c: &mut paint::Canvas, cx: f32, cy: f32, size: f32, rgb: paint::Rgb
 static SEARCH_SPOT: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
 
 static TAB_SPOTS: Mutex<Vec<(f32, f32, Filter)>> = Mutex::new(Vec::new());
+/// Where the sort switch is, across (at 1080 rows).
+static SORT_SPOT: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
 
 /// A "?" in a tile, for what is not to be seen yet.
 fn question(c: &mut paint::Canvas, cx: f32, cy: f32, k: f32) {
@@ -2532,81 +3406,87 @@ fn paint_item(
     }
     match item {
         Item::One { id, got, entry } => {
+            let e = entry.clone().unwrap_or_default();
+            // The picture: the user's, else a tile in the kind's colours
+            // with its badge; greyed while locked.
+            let big = ch - 16.0 * k;
+            let (px0, py0) = (8.0 * k, y + 8.0 * k);
+            let kind = Kind::of(Some(&e), false, d.config.rare_below);
             match d.icons.get(id) {
-                Some(icon) => {
-                    c.icon(tx, ty, tile, 8.0 * k, icon, !open);
-                    if !open {
-                        let (bx, by) = (tx + tile - 12.0 * k, ty + tile - 12.0 * k);
-                        c.disc(bx, by, 11.0 * k, GLYPH_DARK);
-                        c.lock(bx, by, 13.0 * k, NAME_LOCKED, GLYPH_DARK);
-                    }
-                }
+                Some(icon) => c.icon(px0, py0, big, 8.0 * k, icon, !open),
                 None => {
-                    c.rounded(tx, ty, tx + tile, ty + tile, 8.0 * k, tile_rgb);
-                    if open {
-                        c.trophy(cx, cy, tile * 0.62, WHITE, tile_rgb);
-                    } else {
-                        c.lock(cx, cy, tile * 0.62, SUBTLE, tile_rgb);
-                    }
+                    let (top, bottom) = if open { kind.bar() } else { ([0x3a, 0x3c, 0x42], [0x24, 0x25, 0x2a]) };
+                    c.rounded_shaded((px0, py0, px0 + big, py0 + big), 8.0 * k, top, bottom);
+                    let grade = e.grade.unwrap_or(Grade::Bronze);
+                    let grade = if open { grade } else { Grade::Silver };
+                    paint_badge(c, px0 + big / 2.0, py0 + big / 2.0, big * 0.36, kind, grade, (top, bottom), None);
                 }
             }
-            let e = entry.clone().unwrap_or_default();
-            let name = if e.name.is_empty() {
-                format!("#{id}")
-            } else {
-                e.name
-            };
-            let bar = !open && got.percent > 0;
-            let (name_y, detail_y) = if bar {
-                (y + 9.0 * k, y + 36.0 * k)
-            } else {
-                (y + 16.0 * k, y + 45.0 * k)
-            };
+            if !open {
+                let (bx, by) = (px0 + big - 14.0 * k, py0 + big - 14.0 * k);
+                c.disc(bx, by, 12.0 * k, GLYPH_DARK);
+                c.lock(bx, by, 14.0 * k, NAME_LOCKED, GLYPH_DARK);
+            }
+            let text_x = px0 + big + 18.0 * k;
+            let name = if e.name.is_empty() { format!("#{id}") } else { e.name.clone() };
+            // The points at the top right, after a coin and a gem if rare.
             let mut name_room = right - text_x;
+            let points_f = paint::font(18.0 * k, 700);
             if let Some(p) = e.points {
-                let t = format!("{p} {}", words.points);
-                c.text_right(
-                    right,
-                    name_y + 3.0 * k,
-                    &t,
-                    detail_f,
-                    if open { WHITE } else { MUTED },
-                );
-                name_room -= c.width(&t, detail_f) + 16.0 * k;
+                let t = format!("{p}");
+                let tw = c.width(&t, points_f);
+                let top_y = y + 10.0 * k;
+                c.text_right(right, top_y, &t, points_f, WHITE);
+                let mut x = right - tw - 6.0 * k;
+                c.disc(x - 9.0 * k, top_y + 12.0 * k, 9.0 * k, WHITE);
+                let g = paint::font(12.0 * k, 800);
+                let gw = c.width("G", g);
+                c.text(x - 9.0 * k - gw / 2.0, top_y + 4.5 * k, "G", g, CARD);
+                x -= 24.0 * k;
+                if e.is_rare(d.config.rare_below) {
+                    c.diamond(x - 9.0 * k, top_y + 12.0 * k, 9.0 * k, [0x9c, 0xee, 0xff], bg);
+                    x -= 24.0 * k;
+                }
+                name_room = x - text_x - 12.0 * k;
             }
             let name = c.fitted(&name, name_f, name_room);
-            c.text(
-                text_x,
-                name_y,
-                &name,
-                name_f,
-                if open { WHITE } else { NAME_LOCKED },
-            );
-            let mut detail_room = right - text_x;
-            if open {
-                let when = if got.when > 0 {
-                    format!(
-                        "{} {}",
-                        words.unlocked_on,
-                        when_text(got.when, d.offset, d.config.lang)
-                    )
+            c.text(text_x, y + 9.0 * k, &name, name_f, if open { WHITE } else { NAME_LOCKED });
+            let detail = c.fitted(&e.detail, detail_f, right - text_x);
+            c.text(text_x, y + 35.0 * k, &detail, detail_f, if open { [0xd6, 0xd6, 0xdc] } else { MUTED });
+            if d.config.rarity && let Some(r) = e.rarity {
+                let t = format!("{} {}", share_text(r), words.of_players);
+                c.text(text_x, y + 57.0 * k, &t, status_f, SUBTLE);
+            }
+            // What it is at: unlocked when, how far, or locked; and a
+            // warning when it can be missed.
+            let status = if open {
+                if got.when > 0 {
+                    format!("{} {}", words.unlocked_on, when_text(got.when, d.offset, d.config.lang))
                 } else {
                     words.unlocked_on.trim_end_matches(':').to_owned()
-                };
-                c.text_right(right, detail_y + 1.0 * k, &when, status_f, MUTED);
-                detail_room -= c.width(&when, status_f) + 24.0 * k;
+                }
+            } else if got.percent > 0 {
+                format!("{}: {}", words.in_progress, progress_text(got.percent, e.goal))
+            } else {
+                words.locked.to_owned()
+            };
+            let sy = y + 79.0 * k;
+            c.text(text_x, sy, &status, status_f, if open { WHITE } else { MUTED });
+            if e.missable && !open {
+                let mf = paint::font(13.0 * k, 700);
+                let mx = text_x + c.width(&status, status_f) + 14.0 * k;
+                let mw = c.width(words.missable, mf) + 18.0 * k;
+                c.rounded(mx, sy + 1.0 * k, mx + mw, sy + 21.0 * k, 10.0 * k, [0xc2, 0x6a, 0x10]);
+                c.text(mx + 9.0 * k, sy + 3.0 * k, words.missable, mf, WHITE);
             }
-            let detail = c.fitted(&e.detail, detail_f, detail_room);
-            c.text(text_x, detail_y, &detail, detail_f, MUTED);
-            if bar {
-                let pct = progress_text(got.percent, e.goal);
-                let pct_w = c.width("100%", status_f).max(c.width(&pct, status_f));
-                let bar_w = (right - text_x - pct_w - 14.0 * k).max(40.0 * k);
-                let (by, bt) = (y + 67.0 * k, 6.0 * k);
-                c.rounded(text_x, by, text_x + bar_w, by + bt, bt / 2.0, TRACK);
-                let fill = (bar_w * f32::from(got.percent) / 100.0).max(bt);
+            // The bar under it all: whole when unlocked, the share done when
+            // in progress.
+            let (by, bt) = (y + ch - 13.0 * k, 4.0 * k);
+            let part = if open { 1.0 } else { f32::from(got.percent) / 100.0 };
+            if part > 0.0 {
+                c.rounded(text_x, by, right, by + bt, bt / 2.0, TRACK);
+                let fill = ((right - text_x) * part).max(bt);
                 c.rounded(text_x, by, text_x + fill, by + bt, bt / 2.0, accent);
-                c.text_right(right, by - 7.0 * k, &pct, status_f, WHITE);
             }
         }
         Item::Fold(n, _) => {
@@ -2694,49 +3574,92 @@ fn paint_board(d: &BoardData, w: u32, h: u32) -> Option<larp_gpu::overlay::Image
     c.fill(PAGE);
     let pad = PAD * k;
 
-    // The header.
+    // The header: shaded into the accent at its foot; the set's last one
+    // (the platinum) on a card at the left, the figures at the right.
     let done = d.got.values().filter(|g| g.unlocked()).count();
-    let title_f = paint::font(38.0 * k, 600);
-    let small_f = paint::font(17.0 * k, 400);
-    c.text(pad, 24.0 * k, words.page, title_f, WHITE);
-    c.text(pad + 2.0 * k, 76.0 * k, words.kept, small_f, SUBTLE);
-    let count = if d.config.total > 0 {
-        format!("{done}/{}", d.config.total)
-    } else {
-        format!("{done}")
-    };
-    c.text_right(bw - pad, 24.0 * k, &count, title_f, WHITE);
-    let mut sub = Vec::new();
-    if d.config.total > 0 {
-        sub.push(format!("{}%", percent_of_total(done, d.config.total)));
-    }
+    let head_h = 124.0 * k;
+    c.rounded_shaded((0.0, 0.0, bw, head_h), 0.0, PAGE, paint::mix(PAGE, accent, 0.3));
+    c.rect(0.0, head_h - 1.0 * k, bw, head_h, paint::mix(PAGE, accent, 0.55));
     let (have, all): (u32, u32) = d.names.iter().fold((0, 0), |(have, all), (id, e)| {
         let p = e.points.unwrap_or(0);
         let open = d.got.get(id).is_some_and(|g| g.unlocked());
         (have + if open { p } else { 0 }, all + p)
     });
-    // The points with the notice's star coin, then what is left of them.
-    let mut right = bw - pad;
-    if all > 0 {
-        let t = format!("{have}/{all} {}", words.points);
-        c.text_right(right, 76.0 * k, &t, small_f, MUTED);
-        right -= c.width(&t, small_f) + 6.0 * k;
-        // On the middle of the digits beside it.
-        let cy = 89.0 * k;
-        c.disc(right - 8.0 * k, cy, 8.0 * k, accent);
-        c.star(right - 8.0 * k, cy, 5.0 * k, PILL);
-        right -= 16.0 * k;
-        if !sub.is_empty() {
-            sub.push(String::new());
+    let top_one = d
+        .names
+        .iter()
+        .find(|(_, e)| e.grade == Some(Grade::Platinum))
+        .map(|(id, e)| (*id, e.clone()));
+    let (hx0, hy0, hx1, hy1) = (pad, 16.0 * k, pad + 470.0 * k, head_h - 16.0 * k);
+    c.rounded(hx0, hy0, hx1, hy1, 10.0 * k, paint::mix(accent, PAGE, 0.25));
+    c.rounded_shaded(
+        (hx0 + 2.0 * k, hy0 + 2.0 * k, hx1 - 2.0 * k, hy1 - 2.0 * k),
+        8.0 * k,
+        paint::mix(PAGE, accent, 0.18),
+        PAGE,
+    );
+    let br = (hy1 - hy0) / 2.0 - 8.0 * k;
+    let (bcx, bcy) = (hx0 + 14.0 * k + br, (hy0 + hy1) / 2.0);
+    let head_f = paint::font(21.0 * k, 700);
+    let line_f = paint::font(17.0 * k, 400);
+    let tx = bcx + br + 18.0 * k;
+    match &top_one {
+        Some((id, e)) => {
+            let open = d.got.get(id).is_some_and(|g| g.unlocked());
+            let (top, bottom) = if open { Kind::Platinum.bar() } else { ([0x3a, 0x3c, 0x42], [0x24, 0x25, 0x2a]) };
+            paint_badge(&mut c, bcx, bcy, br, Kind::Platinum, if open { Grade::Platinum } else { Grade::Silver }, (top, bottom), d.icons.get(id).map(|i| &**i));
+            let name = c.fitted(&e.name, head_f, hx1 - tx - 12.0 * k);
+            c.text(tx, bcy - 28.0 * k, &name, head_f, WHITE);
+            let line = match d.got.get(id).filter(|g| g.unlocked()) {
+                Some(g) if g.when > 0 => format!("{} {}", words.unlocked_on, when_text(g.when, d.offset, d.config.lang)),
+                Some(_) => words.unlocked_on.trim_end_matches(':').to_owned(),
+                None => format!("{} · {}", words.locked, count_text(done, d.config.total)),
+            };
+            let line = c.fitted(&line, line_f, hx1 - tx - 12.0 * k);
+            c.text(tx, bcy + 4.0 * k, &line, line_f, MUTED);
+        }
+        None => {
+            paint_badge(&mut c, bcx, bcy, br, Kind::Common, Grade::Bronze, Kind::Common.bar(), None);
+            c.text(tx, bcy - 28.0 * k, words.page, head_f, WHITE);
+            let kept = c.fitted(words.kept, line_f, hx1 - tx - 12.0 * k);
+            c.text(tx, bcy + 4.0 * k, &kept, line_f, MUTED);
         }
     }
-    c.text_right(right, 76.0 * k, &sub.join("  ·  "), small_f, MUTED);
-    let (bar_y, bar_t) = (112.0 * k, 8.0 * k);
-    c.rounded(pad, bar_y, bw - pad, bar_y + bar_t, bar_t / 2.0, TRACK);
-    if d.config.total > 0 && done > 0 {
-        let part = done.min(d.config.total as usize) as f32 / d.config.total as f32;
-        let fill = ((bw - 2.0 * pad) * part).max(bar_t);
-        c.rounded(pad, bar_y, pad + fill, bar_y + bar_t, bar_t / 2.0, accent);
+    let small_f = paint::font(17.0 * k, 400);
+    // The figures: points, how many, and the share of the set.
+    let label_f = paint::font(18.0 * k, 700);
+    let value_f = paint::font(30.0 * k, 400);
+    let count = if d.config.total > 0 { format!("{done}/{}", d.config.total) } else { format!("{done}") };
+    let mut figures: Vec<(&str, String, u8)> = Vec::new();
+    if all > 0 {
+        figures.push((words.stat_points, format!("{have}/{all}"), 1));
+    }
+    figures.push((words.stat_count, count, 2));
+    if d.config.total > 0 {
+        figures.push((words.stat_progress, format!("{}%", percent_of_total(done, d.config.total)), 0));
+    }
+    let col = 230.0 * k;
+    let mut x = (bw - pad - col * figures.len() as f32).max(hx1 + 40.0 * k);
+    for (label, value, mark) in &figures {
+        c.text(x, hy0 + 8.0 * k, label, label_f, WHITE);
+        let vy = hy0 + 38.0 * k;
+        let mut vx = x;
+        match mark {
+            1 => {
+                c.disc(vx + 12.0 * k, vy + 20.0 * k, 12.0 * k, WHITE);
+                let g = paint::font(16.0 * k, 800);
+                let gw = c.width("G", g);
+                c.text(vx + 12.0 * k - gw / 2.0, vy + 9.5 * k, "G", g, PAGE);
+                vx += 32.0 * k;
+            }
+            2 => {
+                c.trophy(vx + 12.0 * k, vy + 20.0 * k, 26.0 * k, WHITE, PAGE);
+                vx += 32.0 * k;
+            }
+            _ => {}
+        }
+        c.text(vx, vy, value, value_f, WHITE);
+        x += col;
     }
 
     // The filters, then the search, over the list.
@@ -2755,7 +3678,12 @@ fn paint_board(d: &BoardData, w: u32, h: u32) -> Option<larp_gpu::overlay::Image
     }
     x += 6.0 * k;
     let total = (d.config.total as usize).max(done);
-    let counts = [total, done, total - done];
+    let rare = d
+        .names
+        .values()
+        .filter(|e| e.is_rare(d.config.rare_below))
+        .count();
+    let counts = [total, done, total - done, rare];
     let tab_f = paint::font(16.0 * k, 600);
     let mut spots = Vec::new();
     for (i, filter) in Filter::ALL.into_iter().enumerate() {
@@ -2777,6 +3705,23 @@ fn paint_board(d: &BoardData, w: u32, h: u32) -> Option<larp_gpu::overlay::Image
         x += tw + 10.0 * k;
     }
     *TAB_SPOTS.lock().unwrap_or_else(PoisonError::into_inner) = spots;
+    // The sort switch: its state, after two arrows.
+    {
+        let by_rarity = BY_RARITY.load(Ordering::Relaxed);
+        let label = if by_rarity { words.sort_rarity } else { words.sort_default };
+        let tw = c.width(label, tab_f) + 52.0 * k;
+        let x0 = x + 6.0 * k;
+        c.rounded(x0, tabs_y, x0 + tw, tabs_y + tab_h, tab_h / 2.0, if by_rarity { paint::mix(TRACK, accent, 0.35) } else { TRACK });
+        let (ax, ay) = (x0 + 20.0 * k, tabs_y + tab_h / 2.0);
+        let t = 2.0 * k;
+        c.line((ax - 4.0 * k, ay - 8.0 * k), (ax - 4.0 * k, ay + 8.0 * k), t, MUTED);
+        c.line((ax - 4.0 * k, ay - 8.0 * k), (ax - 8.0 * k, ay - 3.0 * k), t, MUTED);
+        c.line((ax + 4.0 * k, ay - 8.0 * k), (ax + 4.0 * k, ay + 8.0 * k), t, MUTED);
+        c.line((ax + 4.0 * k, ay + 8.0 * k), (ax + 8.0 * k, ay + 3.0 * k), t, MUTED);
+        c.text(x0 + 36.0 * k, tabs_y + 9.0 * k, label, tab_f, if by_rarity { WHITE } else { MUTED });
+        *SORT_SPOT.lock().unwrap_or_else(PoisonError::into_inner) = (x0 / k, (x0 + tw) / k);
+        x = x0 + tw + 10.0 * k;
+    }
     // A pad's button for the keyboard, beside the search.
     let opener = glyphs(d.device, &d.config).search;
     let opener_w = if opener.is_empty() { 0.0 } else { 40.0 * k };
@@ -3481,6 +4426,8 @@ pub(crate) const NAV_ERASE: u32 = 2048;
 /// The on-screen keyboard's capitals, and done.
 pub(crate) const NAV_CAPS: u32 = 4096;
 pub(crate) const NAV_MENU: u32 = 8192;
+/// Sorts the page by rarity, or back.
+pub(crate) const NAV_SORT: u32 = 16384;
 
 /// The actions held now (a poll's, from the pads and the keyboard), while
 /// the page shows: up and down choose a card (repeating while held), the
@@ -3546,6 +4493,11 @@ pub(crate) fn board_input(held: u32) {
                 b.focus = false;
             }
             b.search.clear();
+            let filter = b.filter;
+            b.narrow(filter);
+        }
+        if acts & NAV_SORT != 0 {
+            BY_RARITY.fetch_xor(true, Ordering::Relaxed);
             let filter = b.filter;
             b.narrow(filter);
         }
@@ -3716,6 +4668,15 @@ fn board_pointer(nx: f32, ny: f32, click: bool) {
             }
             b.focus = false;
             b.all = false;
+            let (sl, sr) = *SORT_SPOT.lock().unwrap_or_else(PoisonError::into_inner);
+            if (sl..sr).contains(&x) {
+                BY_RARITY.fetch_xor(true, Ordering::Relaxed);
+                let filter = b.filter;
+                b.narrow(filter);
+                drop(b);
+                show_board();
+                return;
+            }
             let tab = TAB_SPOTS
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -3972,6 +4933,32 @@ fn worker(events: Receiver<Raised>) {
             })
             .collect();
         let config = config();
+        // A quarter passed by one or two in progress (not a save's many).
+        let quarters: Vec<(u32, u8)> = batch
+            .iter()
+            .filter_map(|r| match *r {
+                Raised::Progress(id, to, from) if to / 25 > from / 25 && from > 0 => Some((id, to)),
+                _ => None,
+            })
+            .collect();
+        if config.popup && config.progress_popup && unlocked.is_empty() && (1..=2).contains(&quarters.len()) {
+            let names = names();
+            let done = progress().values().filter(|g| g.unlocked()).count();
+            for (id, to) in quarters {
+                notice(
+                    NoticeData {
+                        notice: Notice::Progress(id, to),
+                        config: config.clone(),
+                        done,
+                        entry: names.get(&id).cloned(),
+                        icon: None,
+                        platinum: false,
+                    },
+                    false,
+                );
+            }
+            continue;
+        }
         if unlocked.is_empty() || !config.popup {
             continue;
         }
@@ -4018,10 +5005,15 @@ fn worker(events: Receiver<Raised>) {
 /// Shows a notice for its time, with its sound if `sound`: it slides in
 /// from the right, holds, and slides out.
 fn notice(data: NoticeData, sound: bool) {
-    if sound && data.config.sound {
-        play_sound(data.platinum);
+    let kind = data.kind();
+    if data.config.style == NoticeStyle::Badge {
+        return badge_notice(data, sound, kind);
     }
-    let seconds = data.config.seconds;
+    if sound && data.config.sound {
+        play_sound(if data.platinum { 2 } else { kind.sound() });
+    }
+    let seconds = data.config.seconds
+        + if data.config.style == NoticeStyle::Badge { kind.longer() } else { 0 };
     let heads = if data.platinum { 2 } else { 1 };
     let start = std::time::Instant::now();
     // The card is painted once for the output's height; each frame only
@@ -4034,9 +5026,7 @@ fn notice(data: NoticeData, sound: bool) {
         std::sync::Arc::new(move |w, h| {
             let mut card = card.lock().unwrap_or_else(PoisonError::into_inner);
             if card.as_ref().is_none_or(|(at, ..)| *at != h) {
-                let image = paint_notice(&data, w, h)?;
-                let k = scale(h);
-                let edge = edge_pixels(image.width, image.height, NOTICE_RADIUS * k, 7.0 * k);
+                let (image, edge) = paint_any_notice(&data, w, h)?;
                 *card = Some((h, image, edge));
             }
             let (_, image, edge) = card.as_ref()?;
@@ -4188,16 +5178,203 @@ fn is_wav(bytes: &[u8]) -> bool {
     bytes.len() > 44 && bytes.len() <= 8 << 20 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE"
 }
 
-/// The notice's sound: the user's own `achievement.wav` (for the last one
-/// `achievement-platinum.wav`) if there is one, else the built-in one.
-fn sound(platinum: bool) -> &'static [u8] {
-    static SOUNDS: [OnceLock<Option<Vec<u8>>>; 2] = [OnceLock::new(), OnceLock::new()];
-    let (file, built_in): (_, fn() -> &'static [u8]) = if platinum {
-        (PLATINUM_SOUND_FILE, platinum_chime)
-    } else {
-        (SOUND_FILE, chime)
+/// A rare (or gold) one's sound: three bell notes rising quickly, with a
+/// shimmer over the last, synthesised here from sine partials (1.9 s).
+fn rare_chime() -> &'static [u8] {
+    static WAV: OnceLock<Vec<u8>> = OnceLock::new();
+    WAV.get_or_init(|| {
+        const RATE: f32 = 48_000.0;
+        let len = (RATE * 1.9) as usize;
+        let mut out = vec![0f32; len];
+        // E6, G#6, B6, then E7 softly.
+        for (n, (freq, at, gain)) in [(1318.5f32, 0.0f32, 0.8f32), (1661.2, 0.11, 0.8), (1975.5, 0.22, 0.9), (2637.0, 0.34, 0.35)]
+            .into_iter()
+            .enumerate()
+        {
+            let start = (at * RATE) as usize;
+            for (i, v) in out[start..].iter_mut().enumerate() {
+                let t = i as f32 / RATE;
+                let attack = (t / 0.004).min(1.0);
+                let decay = (-t * if n == 3 { 2.2 } else { 3.2 }).exp();
+                let mut s = 0.0;
+                for (m, g) in [(1.0f32, 1.0f32), (2.0, 0.32), (2.76, 0.18), (5.4, 0.06)] {
+                    s += g * (std::f32::consts::TAU * freq * m * t).sin() * (-t * m * 1.4).exp().max(0.0);
+                }
+                *v += s * attack * decay * gain;
+            }
+        }
+        let peak = out.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-3);
+        let samples: Vec<f32> = out.iter().map(|v| v / peak * 0.5).collect();
+        wav(48_000, 1, &samples)
+    })
+}
+
+/// The badge notices' sounds, made here for each kind: a swell over the
+/// badge's forming (`intro_of`), then a strike as the bar opens: a low
+/// thump and a chord of bells that rings out in a little room. Nothing is
+/// taken from elsewhere.
+fn synth(kind: Kind) -> Vec<u8> {
+    const RATE: f32 = 48_000.0;
+    let (intro, _) = intro_of(kind);
+    // The chord (Hz), how fast it rings out, how far apart its notes come,
+    // the thump's strength and the swell's.
+    let (notes, decay, stagger, thump, swell, length): (&[f32], f32, f32, f32, f32, f32) = match kind {
+        Kind::Platinum => (&[293.7, 440.0, 587.3, 740.0, 880.0, 1174.7, 1480.0], 0.9, 0.0, 1.0, 1.0, 6.0),
+        Kind::Gold => (&[329.6, 493.9, 659.3, 830.6, 987.8, 1318.5], 1.2, 0.0, 0.75, 0.75, 4.5),
+        Kind::Rare => (&[987.8, 1244.5, 1480.0, 1975.5, 2489.0], 1.7, 0.07, 0.45, 0.5, 3.6),
+        Kind::Silver => (&[784.0, 1046.5, 1568.0], 2.2, 0.0, 0.3, 0.25, 2.8),
+        Kind::Secret => (&[880.0, 1046.5, 1318.5], 2.0, 0.12, 0.25, 0.35, 2.9),
+        Kind::Common | Kind::Progress => (&[880.0, 1318.5], 2.6, 0.09, 0.2, 0.0, 2.2),
     };
-    SOUNDS[usize::from(platinum)]
+    let len = (RATE * length) as usize;
+    let mut left = vec![0f32; len];
+    let mut right = vec![0f32; len];
+    let mut seed = 0x2545_F491u32;
+    let mut noise = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        (seed as f32 / u32::MAX as f32) * 2.0 - 1.0
+    };
+    let strike = (intro * RATE) as usize;
+    // The swell: noise through a filter that opens as it rises.
+    if swell > 0.0 {
+        let (mut l, mut l2) = (0f32, 0f32);
+        for i in 0..strike.min(len) {
+            let t = i as f32 / strike as f32;
+            let cut = 250.0 * (40.0f32).powf(t);
+            let a = 1.0 - (-std::f32::consts::TAU * cut / RATE).exp();
+            let n = noise();
+            l += a * (n - l);
+            l2 += a * (l - l2);
+            let v = l2 * t.powi(2) * 0.9 * swell;
+            // A rising tone under it.
+            let tone = (std::f32::consts::TAU * (220.0 + 440.0 * t * t) * i as f32 / RATE).sin() * 0.08 * swell * t.powi(3);
+            left[i] += v + tone;
+            right[i] += -v * 0.6 + l * 0.2 * t * t * swell + tone;
+        }
+    }
+    // The strike: a low thump falling in pitch, with a click.
+    if thump > 0.0 {
+        let mut phase = 0f32;
+        for i in strike..len {
+            let t = (i - strike) as f32 / RATE;
+            let f = 42.0 + 50.0 * (-t * 12.0).exp();
+            phase += std::f32::consts::TAU * f / RATE;
+            let v = phase.sin() * (-t * 3.5).exp() * 0.9 * thump + noise() * (-t * 90.0).exp() * 0.25 * thump;
+            left[i] += v;
+            right[i] += v;
+        }
+    }
+    // The bells, each a little apart in time and in the two ears.
+    for (n, &freq) in notes.iter().enumerate() {
+        let at = strike + (n as f32 * stagger * RATE) as usize;
+        let gain = 0.32 / (notes.len() as f32).sqrt() * if n == 0 && notes.len() > 4 { 1.4 } else { 1.0 };
+        let pan = if notes.len() > 1 { n as f32 / (notes.len() - 1) as f32 - 0.5 } else { 0.0 };
+        for i in at..len {
+            let t = (i - at) as f32 / RATE;
+            let attack = (t / 0.006).min(1.0);
+            let mut v = 0.0;
+            for (m, g) in [(1.0f32, 1.0f32), (2.0, 0.28), (3.01, 0.12), (4.2, 0.05)] {
+                v += g * (std::f32::consts::TAU * freq * m * t).sin() * (-t * decay * m.sqrt()).exp();
+            }
+            // A slow shimmer on the high ones.
+            v *= 1.0 + 0.12 * (std::f32::consts::TAU * 5.5 * t).sin() * (freq / 1500.0).min(1.0);
+            let v = v * attack * gain;
+            left[i] += v * (0.5 - pan * 0.6);
+            right[i] += v * (0.5 + pan * 0.6);
+        }
+    }
+    // A small room: four combs and an all-pass per side, set apart.
+    let room = |dry: &[f32], delays: [usize; 4]| -> Vec<f32> {
+        let mut out = dry.to_vec();
+        let mut wet = vec![0f32; dry.len()];
+        for d in delays {
+            let mut buf = vec![0f32; dry.len()];
+            for i in 0..dry.len() {
+                let back = if i >= d { buf[i - d] } else { 0.0 };
+                buf[i] = dry[i] + back * 0.78;
+                wet[i] += buf[i] * 0.06;
+            }
+        }
+        let ap = 556;
+        let mut y = vec![0f32; dry.len()];
+        for i in 0..dry.len() {
+            let x_d = if i >= ap { wet[i - ap] } else { 0.0 };
+            let y_d = if i >= ap { y[i - ap] } else { 0.0 };
+            y[i] = -0.5 * wet[i] + x_d + 0.5 * y_d;
+        }
+        for (o, w) in out.iter_mut().zip(y) {
+            *o += w;
+        }
+        out
+    };
+    let left = room(&left, [1557, 1617, 1491, 1422]);
+    let right = room(&right, [1277, 1356, 1188, 1116]);
+    let peak = left.iter().chain(&right).fold(0f32, |m, v| m.max(v.abs())).max(1e-3);
+    // A short fade at the end.
+    let fade = (RATE * 0.3) as usize;
+    let samples: Vec<f32> = (0..len)
+        .flat_map(|i| {
+            let end = ((len - i) as f32 / fade as f32).min(1.0);
+            [left[i] / peak * 0.6 * end, right[i] / peak * 0.6 * end]
+        })
+        .collect();
+    wav(48_000, 2, &samples)
+}
+
+/// A badge notice's sound: the user's own file for its kind
+/// (`achievement.wav`, `achievement-rare.wav` for rare and gold,
+/// `achievement-platinum.wav`) if there is one, else the one made here.
+fn badge_sound(kind: Kind) -> &'static [u8] {
+    static SOUNDS: [OnceLock<Vec<u8>>; 6] = [const { OnceLock::new() }; 6];
+    let (slot, file) = match kind {
+        Kind::Common => (0, SOUND_FILE),
+        Kind::Secret => (1, SOUND_FILE),
+        Kind::Rare => (2, RARE_SOUND_FILE),
+        Kind::Silver => (3, SOUND_FILE),
+        Kind::Gold => (4, RARE_SOUND_FILE),
+        Kind::Platinum | Kind::Progress => (5, PLATINUM_SOUND_FILE),
+    };
+    SOUNDS[slot].get_or_init(|| {
+        path_of(file)
+            .and_then(|p| std::fs::read(p).ok())
+            .filter(|b| is_wav(b))
+            .unwrap_or_else(|| synth(kind))
+    })
+}
+
+fn play_badge_sound(kind: Kind) {
+    const SND_ASYNC: u32 = 0x0001;
+    const SND_NODEFAULT: u32 = 0x0002;
+    const SND_MEMORY: u32 = 0x0004;
+    let sound = badge_sound(kind);
+    if !is_wav(sound) {
+        return;
+    }
+    // SAFETY: a WAV in memory that lives as long as the process.
+    unsafe {
+        PlaySoundW(
+            sound.as_ptr().cast(),
+            0,
+            SND_ASYNC | SND_NODEFAULT | SND_MEMORY,
+        )
+    };
+}
+
+/// The notice's sound (0: an unlock, 1: a rare or gold one, 2: the
+/// platinum one): the user's own `achievement.wav`,
+/// `achievement-rare.wav` or `achievement-platinum.wav` if there is one,
+/// else the built-in one.
+fn sound(which: usize) -> &'static [u8] {
+    static SOUNDS: [OnceLock<Option<Vec<u8>>>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    let which = which.min(2);
+    let (file, built_in): (_, fn() -> &'static [u8]) = match which {
+        2 => (PLATINUM_SOUND_FILE, platinum_chime),
+        1 => (RARE_SOUND_FILE, rare_chime),
+        _ => (SOUND_FILE, chime),
+    };
+    SOUNDS[which]
         .get_or_init(|| {
             let path = path_of(file)?;
             let bytes = std::fs::read(&path).ok()?;
@@ -4213,11 +5390,11 @@ fn sound(platinum: bool) -> &'static [u8] {
         .unwrap_or_else(built_in)
 }
 
-fn play_sound(platinum: bool) {
+fn play_sound(which: usize) {
     const SND_ASYNC: u32 = 0x0001;
     const SND_NODEFAULT: u32 = 0x0002;
     const SND_MEMORY: u32 = 0x0004;
-    let sound = sound(platinum);
+    let sound = sound(which);
     if !is_wav(sound) {
         return;
     }
@@ -4331,7 +5508,7 @@ mod tests {
         let mut kept = Progress::new();
         assert_eq!(
             merge(&mut kept, &u(&[(1, 40), (2, 100)]), 1000),
-            vec![Raised::Progress(1, 40), Raised::Unlocked(2)]
+            vec![Raised::Progress(1, 40, 0), Raised::Unlocked(2)]
         );
         // A loaded save reports them again: nothing changes, nothing unlocks twice.
         assert_eq!(merge(&mut kept, &u(&[(1, 30), (2, 100)]), 2000), vec![]);
@@ -4469,6 +5646,7 @@ mod tests {
                 points: Some(20),
                 secret: false,
                 goal: None,
+                ..Entry::default()
             }
         );
         assert_eq!(
@@ -4479,10 +5657,31 @@ mod tests {
                 points: Some(5),
                 secret: true,
                 goal: Some(100),
+                ..Entry::default()
             }
         );
         assert_eq!(names[&9].detail, "Sam opis");
         assert_eq!(progress_text(59, Some(100)), "59/100");
+        let tagged = parse_names(
+            "27=Calm | Meditate. | 10 | bronze | ~5% | missable\n\
+             13=Long | All. | 100 | gold | <1% \n55=Top | | 0 | platinum | rare\n2=Easy | | 20 | 86%\n",
+        );
+        assert_eq!(tagged[&27].grade, Some(Grade::Bronze));
+        assert_eq!(tagged[&27].rarity, Some(500));
+        assert!(tagged[&27].missable && tagged[&27].is_rare(1000));
+        assert_eq!(tagged[&13].rarity, Some(99));
+        assert_eq!(tagged[&13].grade, Some(Grade::Gold));
+        assert!(tagged[&55].is_rare(1000) && tagged[&55].rarity.is_none());
+        assert!(!tagged[&2].is_rare(1000));
+        assert_eq!(tagged[&2].points, Some(20));
+        assert_eq!(
+            parse_rarity("# share\n1 100%\n13\t0.2\n15 = 3.5%  # note\n55 0.61%\nbad\n"),
+            BTreeMap::from([(1, 10000), (13, 20), (15, 350), (55, 61)])
+        );
+        assert_eq!(share_text(4300), "43%");
+        assert_eq!(share_text(350), "3.5%");
+        assert_eq!(share_text(61), "0.61%");
+        assert_eq!(share_text(5), "0.05%");
         assert_eq!(progress_text(12, Some(8)), "1/8");
         assert_eq!(progress_text(59, Some(250)), "~148/250");
         assert_eq!(progress_text(59, None), "59%");
@@ -4639,7 +5838,9 @@ mod tests {
         );
         let shown = names_of(&narrowed(all(all_shown(&names)), Filter::All, "tajn"));
         assert_eq!(shown, ["Hidden 3", "8", "41", "42"]);
-        assert_eq!(Filter::Locked.next(), Filter::All);
+        assert_eq!(Filter::Locked.next(), Filter::Rare);
+        assert_eq!(Filter::Rare.next(), Filter::All);
+        assert_eq!(Filter::All.prev(), Filter::Rare);
     }
 
     fn board_of(items: Vec<Item>, hidden: Hidden, selected: usize, size: (f32, f32)) -> Board {
@@ -5222,6 +6423,98 @@ mod tests {
                 image.height,
                 &shown(&image),
             );
+        }
+        // The badge notices, one of each kind, in English.
+        {
+            let en = parse_names(built_in_names(0x7952_987A, Lang::En).unwrap());
+            let config = Config {
+                lang: Lang::En,
+                total: 55,
+                style: NoticeStyle::Badge,
+                ..config.clone()
+            };
+            let with = |id: u32, share: u16| {
+                let mut e = en.get(&id).cloned().unwrap_or_default();
+                e.rarity = Some(share);
+                Some(e)
+            };
+            for (name, id, share, done, platinum) in [
+                ("badge-common", 19, 4300, 2, false),
+                ("badge-secret", 1, 9952, 1, false),
+                ("badge-rare", 27, 872, 14, false),
+                ("badge-silver", 39, 1200, 20, false),
+                ("badge-gold", 13, 63, 54, false),
+                ("badge-platinum", 55, 61, 55, true),
+            ] {
+                let data = NoticeData {
+                    notice: Notice::One(id),
+                    config: config.clone(),
+                    done,
+                    entry: with(id, share),
+                    icon: None,
+                    platinum,
+                };
+                let BadgeArt { mut image, edge, .. } = paint_badge_notice(&data, h, 1).unwrap();
+                with_light(&mut image.pixels, &edge, 0.12, if platinum { 2 } else { 1 });
+                png(&dir.join(format!("{name}.png")), image.width, image.height, &shown(&image));
+                let page2 = paint_badge_notice(&data, h, 2).unwrap().image;
+                png(&dir.join(format!("{name}-2.png")), page2.width, page2.height, &shown(&page2));
+            }
+        }
+        // With VODKA_ACHIEVEMENTS_PREVIEW_MOTION set, each kind's notice as
+        // raw frames (RGB, 30 a second, `<kind>.rgb` with its size in
+        // `<kind>.txt`) and its sound (`<kind>.wav`), for a video.
+        if std::env::var_os("VODKA_ACHIEVEMENTS_PREVIEW_MOTION").is_some() {
+            let en = parse_names(built_in_names(0x7952_987A, Lang::En).unwrap());
+            let config = Config {
+                lang: Lang::En,
+                total: 55,
+                style: NoticeStyle::Badge,
+                seconds: 5,
+                ..config.clone()
+            };
+            let h = 1080;
+            for (name, kind, id, share, done, platinum) in [
+                ("common", Kind::Common, 19, 4300, 2, false),
+                ("secret", Kind::Secret, 1, 9952, 1, false),
+                ("rare", Kind::Rare, 27, 872, 14, false),
+                ("silver", Kind::Silver, 39, 1200, 20, false),
+                ("gold", Kind::Gold, 13, 63, 54, false),
+                ("platinum", Kind::Platinum, 55, 61, 55, true),
+            ] {
+                let mut e = en.get(&id).cloned().unwrap_or_default();
+                e.rarity = Some(share);
+                let data = NoticeData {
+                    notice: Notice::One(id),
+                    config: config.clone(),
+                    done,
+                    entry: Some(e),
+                    icon: None,
+                    platinum,
+                };
+                assert_eq!(Kind::of(data.entry.as_ref(), platinum, config.rare_below), kind);
+                let a = paint_badge_notice(&data, h, 1).unwrap();
+                let b = paint_badge_notice(&data, h, 2);
+                let bare = paint_badge_notice(&data, h, 0).unwrap();
+                let (intro, spin) = intro_of(kind);
+                let hold = (config.seconds + kind.longer()) as f32;
+                let total = badge_total(intro, hold) + 0.4;
+                let dot = paint::mix(kind.bar().0, [255, 255, 255], 0.1);
+                let mut raw = Vec::new();
+                let frames = (total * 30.0) as u32;
+                for i in 0..frames {
+                    let t = i as f32 / 30.0;
+                    let f = frame_at(t, intro, spin, hold, b.is_some());
+                    let image = compose(&a, b.as_ref(), &bare, &f, dot, (t / 1.8).rem_euclid(1.0), if platinum { 2 } else { 1 }, t, 1.0);
+                    for (j, p) in image.pixels.iter().enumerate() {
+                        let shown = image.mask.as_ref().is_none_or(|m| m[j]);
+                        raw.extend_from_slice(if shown { p } else { &[18, 20, 26] });
+                    }
+                }
+                std::fs::write(dir.join(format!("{name}.rgb")), raw).unwrap();
+                std::fs::write(dir.join(format!("{name}.txt")), format!("{}x{} {frames}", a.image.width, a.image.height)).unwrap();
+                std::fs::write(dir.join(format!("{name}.wav")), synth(kind)).unwrap();
+            }
         }
         // The page from the files in VODKA_ACHIEVEMENTS_PREVIEW_FROM (a title's
         // data folder), if given; else the sample.

@@ -242,6 +242,114 @@ impl Canvas {
         });
     }
 
+    /// A shape by its signed distance, put over what is there by `alpha`.
+    pub(crate) fn shape_alpha(
+        &mut self,
+        (x0, y0, x1, y1): (f32, f32, f32, f32),
+        rgb: Rgb,
+        alpha: f32,
+        d: impl Fn(f32, f32) -> f32,
+    ) {
+        let (w, h) = (self.w, self.h);
+        let px = self.px();
+        let ys = (y0.floor() - 1.0).max(0.0) as u32..((y1.ceil() + 1.0).max(0.0) as u32).min(h);
+        for y in ys {
+            for x in (x0.floor() - 1.0).max(0.0) as u32..((x1.ceil() + 1.0).max(0.0) as u32).min(w)
+            {
+                let a = (0.5 - d(x as f32 + 0.5, y as f32 + 0.5)).clamp(0.0, 1.0) * alpha;
+                if a > 0.0 {
+                    Self::put(px, w, x, y, rgb, a);
+                }
+            }
+        }
+    }
+
+    /// A rectangle with corners rounded by `r`, shaded from `top` at its
+    /// top to `bottom` at its bottom.
+    pub(crate) fn rounded_shaded(
+        &mut self,
+        (x0, y0, x1, y1): (f32, f32, f32, f32),
+        r: f32,
+        top: Rgb,
+        bottom: Rgb,
+    ) {
+        let rows = (y1 - y0).ceil().max(1.0) as u32;
+        for i in 0..rows {
+            let (a, b) = (y0 + i as f32, (y0 + i as f32 + 1.0).min(y1));
+            let rgb = mix(top, bottom, i as f32 / rows.max(2) as f32);
+            self.shape((x0, a, x1, b), rgb, |x, y| {
+                rounded_distance(x0, y0, x1, y1, r, x, y).max((a - y).max(y - b))
+            });
+        }
+    }
+
+    /// A disc shaded from `top` to `bottom` (light from above).
+    pub(crate) fn disc_shaded(&mut self, cx: f32, cy: f32, r: f32, top: Rgb, bottom: Rgb) {
+        self.rounded_shaded((cx - r, cy - r, cx + r, cy + r), r, top, bottom);
+    }
+
+    /// A rhombus (a cut gem from above) of half-height `r`.
+    pub(crate) fn diamond(&mut self, cx: f32, cy: f32, r: f32, rgb: Rgb, facet: Rgb) {
+        let w = r * 0.86;
+        let crown = cy - r * 0.35;
+        let outline = [(cx - w, crown), (cx - w * 0.55, cy - r), (cx + w * 0.55, cy - r), (cx + w, crown), (cx, cy + r)];
+        self.shape((cx - w, cy - r, cx + w, cy + r), rgb, |x, y| polygon_distance(&outline, x, y));
+        // The table's facets: a lighter band across the crown, and the
+        // lines down to the point.
+        let t = (r * 0.07).max(1.0);
+        self.line((cx - w, crown), (cx + w, crown), t, facet);
+        self.line((cx - w * 0.55, cy - r), (cx - w * 0.2, crown), t, facet);
+        self.line((cx + w * 0.55, cy - r), (cx + w * 0.2, crown), t, facet);
+        self.line((cx - w * 0.2, crown), (cx, cy + r), t, facet);
+        self.line((cx + w * 0.2, crown), (cx, cy + r), t, facet);
+    }
+
+    /// A four-pointed star (a compass star) of outer radius `r`, with a
+    /// smaller one turned between its points.
+    pub(crate) fn compass(&mut self, cx: f32, cy: f32, r: f32, rgb: Rgb, back: Rgb) {
+        let star = |r: f32, turn: f32, thin: f32| -> Vec<(f32, f32)> {
+            (0..8)
+                .map(|i| {
+                    let a = std::f32::consts::FRAC_PI_4 * i as f32 + turn;
+                    let rr = if i % 2 == 0 { r } else { r * thin };
+                    (cx + rr * a.cos(), cy + rr * a.sin())
+                })
+                .collect()
+        };
+        let back_points = star(r * 0.72, std::f32::consts::FRAC_PI_4 - std::f32::consts::FRAC_PI_2, 0.3);
+        self.shape((cx - r, cy - r, cx + r, cy + r), back, |x, y| polygon_distance(&back_points, x, y));
+        let front = star(r, -std::f32::consts::FRAC_PI_2, 0.28);
+        self.shape((cx - r, cy - r, cx + r, cy + r), rgb, |x, y| polygon_distance(&front, x, y));
+        self.disc(cx, cy, r * 0.16, mix(rgb, [255, 255, 255], 0.5));
+    }
+
+    /// A laurel wreath round the lower part of a circle of radius `r`:
+    /// leaves up either side, from below to about level with the middle,
+    /// each leaning out of the circle.
+    pub(crate) fn laurel(&mut self, cx: f32, cy: f32, r: f32, rgb: Rgb) {
+        let (half_l, half_w) = (r * 0.2, r * 0.085);
+        let dark = mix(rgb, [0, 0, 0], 0.25);
+        for side in [-1.0f32, 1.0] {
+            for i in 0..6 {
+                // From near the bottom (80 degrees) up past the middle.
+                let a = (80.0 - i as f32 * 19.0).to_radians();
+                let (x, y) = (cx + side * r * a.cos(), cy + r * a.sin());
+                // Up along the circle, turned out by a third of a right angle.
+                let (tx, ty) = (side * a.sin(), -a.cos());
+                let (nx, ny) = (side * a.cos(), a.sin());
+                let tilt: f32 = 0.5;
+                let (ux, uy) = (tx * tilt.cos() + nx * tilt.sin(), ty * tilt.cos() + ny * tilt.sin());
+                let (lx, ly) = (x + ux * half_l * 0.6, y + uy * half_l * 0.6);
+                let shade = if i % 2 == 0 { rgb } else { dark };
+                self.shape((lx - half_l, ly - half_l, lx + half_l, ly + half_l), shade, |px, py| {
+                    let (dx, dy) = (px - lx, py - ly);
+                    let (u, v) = (dx * ux + dy * uy, -dx * uy + dy * ux);
+                    (((u / half_l).powi(2) + (v / half_w).powi(2)).sqrt() - 1.0) * half_w
+                });
+            }
+        }
+    }
+
     /// A padlock `s` high with its middle at `(cx, cy)`.
     pub(crate) fn lock(&mut self, cx: f32, cy: f32, s: f32, rgb: Rgb, _under: Rgb) {
         let t = (s * 0.11).max(1.0);

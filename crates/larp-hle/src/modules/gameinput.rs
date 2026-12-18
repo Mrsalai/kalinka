@@ -416,7 +416,7 @@ fn achievements_input(
     static DRAIN: AtomicBool = AtomicBool::new(false);
     // Backspace is the search's (`WM_CHAR`), and so is a space once
     // something is typed.
-    const KEYS: [(u8, u32); 8] = [
+    const KEYS: [(u8, u32); 9] = [
         (0x26, page::NAV_UP),
         (0x28, page::NAV_DOWN),
         (0x21, page::NAV_PAGE_UP),
@@ -425,8 +425,9 @@ fn achievements_input(
         (0x20, page::NAV_CONFIRM),
         (0x1B, page::NAV_BACK),
         (0x09, page::NAV_FILTER),
+        (0x72, page::NAV_SORT),
     ];
-    const BUTTONS: [(u32, u32); 12] = [
+    const BUTTONS: [(u32, u32); 13] = [
         (UP, page::NAV_UP),
         (DOWN, page::NAV_DOWN),
         (LEFT, page::NAV_LEFT),
@@ -439,6 +440,7 @@ fn achievements_input(
         (Y, page::NAV_SEARCH),
         (LEFT_STICK, page::NAV_CAPS),
         (MENU, page::NAV_MENU),
+        (RIGHT_STICK, page::NAV_SORT),
     ];
     let page_key = page::page_key();
     let reveal_key = page::reveal_key();
