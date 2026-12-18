@@ -1902,6 +1902,7 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    hud: &mut crate::final_hud::Candidate,
 ) -> bool {
     let arrival = Instant::now();
     crate::framewarp::finish_direct(host);
@@ -1911,6 +1912,7 @@ pub(crate) fn present(
     }
     let target = wanted();
     let next = selected(target);
+    if next == Some(Generator::Fsr) { crate::final_hud::switching_generator(); }
     // Resolve the old owner before starting another. Both inactive sides
     // keep draining even on the selected generator's zero-count route.
     if next != Some(Generator::Dlss) && running() == Some(Generator::Dlss) {
@@ -1935,7 +1937,7 @@ pub(crate) fn present(
         return false;
     }
     if target.0 == Generator::Dlss {
-        return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
+        return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1, hud);
     }
     let mut presenting = held(&PRESENTING);
     tracing::trace!(?arrival, acquired = ?Instant::now(), "FSR title presenter lock");
@@ -2187,6 +2189,12 @@ static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 // per byte. F10 can read a single snapshot without another SDK call or lock.
 static SL_PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn steady_triple() -> bool {
+    SL_PRESENTS.load(Relaxed) == 0x0303_0303_0303_0303
+        && generated_each() == 2
+        && running() == Some(Generator::Dlss)
+}
+
 // Streamline reports the preceding present. Clear the old history on a
 // reset and discard the reset present itself when its count arrives.
 fn continuous_interval(skip_previous: &AtomicBool, reset: bool) -> bool {
@@ -2233,17 +2241,8 @@ fn streamline_off() {
     tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
 }
 
-/// The HUD-less picture for Streamline where the title's picture is
-/// stretched to the window: a render target of the window's size and
-/// format, in [`PICTURE_REST`] between uses, made again when either changes.
-fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
-    let made = &mut side.stretched;
-    if let Some((t, w, f)) = made.as_ref()
-        && *w == window
-        && *f == format.0
-    {
-        return Some(t.clone());
-    }
+/// A full-size shader-readable target for the presenter's graphics queue.
+pub(crate) fn present_target(window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(window[0]),
@@ -2255,7 +2254,21 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
         Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         ..Default::default()
     };
-    let t = texture(&desc, PICTURE_REST)?;
+    texture(&desc, PICTURE_REST)
+}
+
+/// The HUD-less picture for Streamline where the title's picture is
+/// stretched to the window: a render target of the window's size and
+/// format, in [`PICTURE_REST`] between uses, made again when either changes.
+fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+    let made = &mut side.stretched;
+    if let Some((t, w, f)) = made.as_ref()
+        && *w == window
+        && *f == format.0
+    {
+        return Some(t.clone());
+    }
+    let t = present_target(window, format)?;
     // The one made before may still be read by lists in flight.
     if let Some((old, _, _)) = made.replace((t.clone(), window, format.0)) {
         side.retire(Box::new(old));
@@ -2291,6 +2304,7 @@ fn streamline_frame(
     format: DXGI_FORMAT,
     plain: bool,
     count: u32,
+    hud: &mut crate::final_hud::Candidate,
 ) -> bool {
     let _zone = larp_tracy::zone!("frame generation: Streamline's inputs");
     if running() != Some(Generator::Dlss) {
@@ -2699,6 +2713,21 @@ fn streamline_frame(
                 ),
             }
         }
+    }
+    if crate::final_hud::split() {
+        let can_delay = focused && !focus_regained && !changed && count == 2 && !stretch;
+        // A single camera cut can produce a solitary real frame between
+        // 3x groups. A sustained 1x or a re-arm goes back to normal.
+        static SINGLE: AtomicU32 = AtomicU32::new(0);
+        let isolated = if presented == 3 {
+            SINGLE.store(0, Relaxed);
+            true
+        } else {
+            presented == 1 && !continuous && SINGLE.fetch_add(1, Relaxed) == 0
+        };
+        hud.cut = reset || !continuous;
+        hud.accepted = can_delay && active_count == 2 && has_hudless && status == 0 && isolated
+            && !crate::overlay::shown() && !crate::framewarp::active();
     }
     false
 }

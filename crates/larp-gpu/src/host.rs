@@ -17925,8 +17925,9 @@ impl Host {
         let read_now = diagnostic_capture || crate::capture::listed(frame) || photo.is_some();
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
+        let mut hud = crate::final_hud::Candidate::default();
         let dlssfg_t0 = std::time::Instant::now();
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
+        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, &mut hud);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             p.meter.frame(p.hwnd);
@@ -17975,7 +17976,6 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
                 *state = next;
             };
-            to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
             // Experimental native Frame Warp: runs strictly on the HUDless 3D
             // scene before `planes::record` and `overlay::record` composite the
             // HUD/UI unwarped on top.
@@ -18001,14 +18001,46 @@ impl Host {
                 None
             };
             let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+            // The exact HDR pair is drawn directly into the swap chain in one
+            // pass. The untouched scene is a separate SRV, never the target.
+            // Keep COPY_SOURCE when a provider or a diagnostic reads it as such.
+            let paired = crate::final_hud::split() && size == [3840, 2160]
+                && !xefg && !read_now && !crate::framewarp::active() && crate::hdr::hdr_active()
+                && format == DXGI_FORMAT_R10G10B10A2_UNORM
+                && matches!(over.as_slice(), [(ui, _, 3840, 2160)] if ui.texture.as_raw() != texture.as_raw());
+            let paper_white = crate::hdr::paper_white();
+            let staged = match over.as_slice() {
+                [(ui, _, _, _)] if paired && hud.accepted && crate::final_hud::eligible(&self.device, &ui.texture) && sl_warped.is_none() && direct_warped.is_none() => {
+                    crate::final_hud::stage(list, frame, ui, &ui.texture, paper_white, true, hud.cut)
+                }
+                _ => None,
+            };
+            let final_ui = staged.as_ref().is_some_and(|s| s.separate());
+            let pair = match over.as_slice() {
+                [(ui, viewed, _, _)]
+                    if !final_ui && paired
+                        && !cfg!(feature = "diagnostics") && sl_warped.is_none() && direct_warped.is_none() =>
+                {
+                    crate::planes::hdr_pair(&self.device, texture, format, &ui.texture, *viewed)
+                }
+                _ => None,
+            };
+            let access = if pair.is_some() {
+                crate::barriers::ACCESS_SHADER_RESOURCE
+            } else {
+                crate::barriers::ACCESS_COPY_SOURCE
+            };
+            let (mut read, mut unread) = crate::barriers::bracket(shown, access);
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
                 read.extend(there);
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            list.CopyResource(&back, copy_src);
+            if pair.is_none() {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                list.CopyResource(&back, copy_src);
+            }
             if let Some(ref w) = sl_warped {
                 copy.hold(Box::new(w.clone()));
             }
@@ -18017,7 +18049,10 @@ impl Host {
                     copy.hold(Box::new(inputs));
                 }
             }
-            if drawn {
+            if let Some(pair) = &pair {
+                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                pair.record(&self.device, list, self.rtv(0, Some(&back), None), size, paper_white);
+            } else if drawn && !final_ui {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 for plane in &over {
                     crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
@@ -18089,6 +18124,7 @@ impl Host {
                 if xefg {
                     crate::xefg::before_present();
                 }
+                crate::final_hud::publish(&self.queues[crate::queues::GRAPHICS], frame, staged);
                 let (sync_interval, flags) = present_params();
                 let present_t0 = std::time::Instant::now();
                 presented(p.swap_chain.Present(sync_interval, flags));
@@ -18135,7 +18171,8 @@ impl Host {
             // Intel's XeSS frame generation swap chain when requested (`LARP_XESS_FG=2..4`);
             // otherwise Streamline's factory proxy, else our plain swap chain.
             if !crate::xefg::on() {
-                if let Some(proxy) = crate::streamline::upgrade_factory(&factory) {
+                let final_factory = crate::final_hud::factory(&factory, hwnd, &self.device);
+                if let Some(proxy) = crate::streamline::upgrade_factory(final_factory.as_ref().unwrap_or(&factory)) {
                     factory = proxy;
                 }
             }

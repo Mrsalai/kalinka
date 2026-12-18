@@ -578,20 +578,41 @@ fn backbuffer_budget(
     target: Option<crate::mods::UltrawideTarget>,
 ) {
     let sites = c.backbuffer_budget;
+    // A separate native UI plane and its two buffers must be selected
+    // together. Never change the layout owned by the ultrawide module.
+    let requested = larp_gpu::final_hud::requested();
+    let split = requested && target.is_none();
     let early = budget_now(larp_hle::settings::output_size(), target.is_some())
-        .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h, None)));
+        .map(|(w, h)| {
+            let ui = split_ui_budget((w, h), split, None);
+            ((w, h), ui, patch_backbuffer_budget(&sites, base, w, h, ui))
+        });
     // The first settings apply settles any pending resolution. Patch each
     // site once and only certify the actual output for Series S DLAA.
     larp_hle::settings::on_output(move |w, h| {
         let ((w, h), ui) = backbuffer_target((w, h), target, larp_ultrawide::settle);
+        let ui = split_ui_budget((w, h), split, ui);
         let ready = match early {
-            Some((size, patched)) => patched && size == (w, h),
+            Some((size, reserved, patched)) => patched && size == (w, h) && reserved == ui,
             None => patch_backbuffer_budget(&sites, base, w, h, ui),
         };
+        let active = ready && split && (w, h) == larp_gpu::final_hud::UHD && ui == Some((w, h));
+        larp_gpu::final_hud::commit_split(active);
+        if requested {
+            tracing::info!(width = w, height = h, ?ui, ready, active, "DLSS HUD: native plane reservation");
+        }
         if enlarged && ready {
             larp_hle::dlss::render_pools_ready(w, h);
         }
     });
+}
+
+fn split_ui_budget(
+    output: (u32, u32),
+    enabled: bool,
+    original: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    original.or_else(|| (enabled && output == larp_gpu::final_hud::UHD).then_some(output))
 }
 
 /// Even a listed mode can be superseded by the Ultrawide toggle.
@@ -648,7 +669,7 @@ fn patch_backbuffer_budget(
             Err(e) => tracing::warn!("hook: back-buffer budget at title+{rva:#x} not patched: {e}"),
         }
     }
-    tracing::info!(ultrawide_ui = ?ui, "hook: back-buffer block of {size:#x} bytes for a {w}x{h} output, {patched} of 2 budgets patched");
+    tracing::info!(ui_extent = ?ui, "hook: back-buffer block of {size:#x} bytes for a {w}x{h} output, {patched} of 2 budgets patched");
     patched == sites.len()
 }
 
@@ -3516,7 +3537,20 @@ mod range_allocator_tests {
 
 #[cfg(test)]
 mod backbuffer_budget_tests {
-    use super::{backbuffer_budget_for, backbuffer_target, budget_now};
+    use super::{backbuffer_budget_for, backbuffer_target, budget_now, split_ui_budget};
+
+    #[test]
+    fn split_uhd_has_two_matching_pairs_and_preserves_other_layouts() {
+        let uhd = (3840, 2160);
+        let ui = split_ui_budget(uhd, true, None);
+        assert_eq!(ui, Some(uhd));
+        assert_eq!(backbuffer_budget_for(uhd.0, uhd.1, ui), Some(128 << 20));
+        assert_eq!(split_ui_budget(uhd, false, None), None);
+        assert_eq!(split_ui_budget((2560, 1440), true, None), None);
+        assert_eq!(split_ui_budget((0, 0), true, None), None);
+        let special = Some((5120, 2160));
+        assert_eq!(split_ui_budget(uhd, true, special), special);
+    }
     use crate::mods::UltrawideTarget;
 
     #[test]

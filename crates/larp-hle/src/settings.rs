@@ -1202,13 +1202,44 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
                 f(run.0, run.1);
             }
         }
-        match *run {
+        set_plane_layout(block, *run, larp_gpu::final_hud::split());
+    }
+}
+
+/// # Safety
+/// `block` must be a writable title settings block as in `ui_layout`.
+unsafe fn set_plane_layout(block: *mut u8, size: (u32, u32), split_uhd: bool) {
+    // SAFETY: all three fields belong to the title's video settings.
+    unsafe {
+        match size {
             (0, _) | (_, 0) => {}
-            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            larp_gpu::final_hud::UHD if !split_uhd => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);
                 write(block, 0x640, Kind::U32, 2160.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn native_uhd_ui_plane_is_gated_by_the_reserved_budget() {
+    let mut data = vec![0u8; BLOCK_SIZE];
+    let p = data.as_mut_ptr();
+    // SAFETY: simulated settings block, all offsets within BLOCK_SIZE.
+    unsafe {
+        for (size, ready, on) in [
+            ((3840, 2160), true, 1.0),
+            ((3840, 2160), false, 0.0),
+            ((1920, 1080), false, 1.0),
+            ((3840, 2160), true, 1.0),
+        ] {
+            set_plane_layout(p, size, ready);
+            assert_eq!(read(p, 0x638, Kind::Bool), on);
+            if on == 1.0 {
+                assert_eq!(read(p, 0x63C, Kind::U32), 3840.0);
+                assert_eq!(read(p, 0x640, Kind::U32), 2160.0);
             }
         }
     }
