@@ -70,6 +70,8 @@ export function runtimePlan(packages: Package[], gpu: Hardware | undefined, sele
   const fg = provider(selected.generator)
   const wanted = new Set(agility ? ['agility', 'sdl'] : ['sdl'])
   if (up !== 'off') wanted.add(up)
+  // On Intel the default picks XeSS where it is installed, else FSR (`larp_gpu::dlss` `resolve_upscaler`).
+  if (selected.upscaler === 'default' && target === 'intel') wanted.add('xess')
   if (up === 'dlss') {
     if (selected.rr === 'on') wanted.add('dlss-rr')
     if (selected.int8) wanted.add('dlss-int8')

@@ -284,6 +284,12 @@ impl HostPolicy {
         self.order_rt_position_copies && copied
     }
 
+    /// The upscaler's default picks XeSS (where it is ready and DLSS is not)
+    /// only on Intel's own cards (`dlss` `resolve_upscaler`).
+    pub(crate) fn default_prefers_xess(&self) -> bool {
+        self.vendor == Vendor::Intel
+    }
+
     fn log(&self) {
         let quirks = [
             (self.shadow_od, "shadow-od"),
@@ -749,6 +755,13 @@ mod tests {
             let family = GpuFamily::detect(Vendor::Amd, id, "");
             assert_eq!(family == Rdna2, emit::rdna2_device(id), "{id:#06x}");
             assert_eq!(family == Rdna4, matches!(id, 0x7550 | 0x7590), "{id:#06x}");
+        }
+    }
+
+    #[test]
+    fn only_intel_puts_xess_first_in_the_default_upscaler() {
+        for pci in [AMD, NVIDIA, 0x8086, 0x1234] {
+            assert_eq!(defaults(pci, 0, false).default_prefers_xess(), pci == 0x8086);
         }
     }
 
