@@ -697,8 +697,9 @@ pub(crate) struct Config {
     pub(crate) rare_below: u16,
     /// Whether the share of players shows (when it is known).
     pub(crate) rarity: bool,
-    /// Whether the page starts sorted by rarity.
-    pub(crate) sort_rarity: bool,
+    /// How the page starts sorted: 0 by date, 1 the rarest first, 2 the
+    /// most held first.
+    pub(crate) sort: u8,
     /// Quiet short notices as one in progress passes a quarter, a half and
     /// three quarters.
     pub(crate) progress_popup: bool,
@@ -738,7 +739,7 @@ impl Default for Config {
             style: NoticeStyle::Badge,
             rare_below: 1000,
             rarity: true,
-            sort_rarity: false,
+            sort: 0,
             progress_popup: false,
         }
     }
@@ -780,8 +781,9 @@ popup_style = badge
 rare_below = 10
 ; Show the share of players who have each achievement: on or off.
 rarity = on
-; How the page lists each part: default (by date and progress) or rarity (the rarest
-; first). F3 or the pad's right stick switches it on the page.
+; How the page lists each part: default (by date and progress), rarest (the rarest
+; first) or common (the most held first). F3, the pad's right stick or a click on
+; the switch go round them on the page.
 sort = default
 ; A short quiet notice as an achievement in progress passes 25%, 50% and 75%: on or off.
 progress_popup = off
@@ -870,11 +872,12 @@ pub(crate) fn parse_config(text: &str) -> (Config, Vec<String>) {
                 .is_some(),
             "rarity" => switch(value).map(|v| c.rarity = v).is_some(),
             "sort" => match value.to_ascii_lowercase().as_str() {
-                "default" | "date" => Some(false),
-                "rarity" | "rare" => Some(true),
+                "default" | "date" => Some(0),
+                "rarest" | "rarity" | "rare" => Some(1),
+                "common" | "commonest" | "most" => Some(2),
                 _ => None,
             }
-            .map(|v| c.sort_rarity = v)
+            .map(|v| c.sort = v)
             .is_some(),
             "progress_popup" => switch(value).map(|v| c.progress_popup = v).is_some(),
             _ => false,
@@ -936,7 +939,7 @@ pub(crate) fn config() -> &'static Config {
         }
         tracing::info!(?config, "achievements: settings");
         RARE_BELOW.store(config.rare_below, Ordering::Relaxed);
-        BY_RARITY.store(config.sort_rarity, Ordering::Relaxed);
+        SORT.store(config.sort, Ordering::Relaxed);
         larp_gpu::overlay::set_toast_anchor(config.position);
         config
     })
@@ -1184,6 +1187,7 @@ struct Words {
     /// The sort switch's two states.
     sort_default: &'static str,
     sort_rarity: &'static str,
+    sort_common: &'static str,
 }
 
 const EN: Words = Words {
@@ -1244,6 +1248,7 @@ const EN: Words = Words {
     in_progress: "In progress",
     sort_default: "By date",
     sort_rarity: "Rarest first",
+    sort_common: "Most earned first",
 };
 
 const PL: Words = Words {
@@ -1304,6 +1309,7 @@ const PL: Words = Words {
     in_progress: "W toku",
     sort_default: "Wg daty",
     sort_rarity: "Najrzadsze",
+    sort_common: "Najczęstsze",
 };
 
 fn words(lang: Lang) -> &'static Words {
@@ -2434,15 +2440,35 @@ impl Item {
     }
 }
 
-/// Whether the page lists each part by rarity (the rarest first) instead
-/// of by date and progress (`sort = rarity`; F3 or the right stick).
-static BY_RARITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How the page orders each part: 0 by date and progress, 1 the rarest
+/// first, 2 the most held first (`sort`; F3, the right stick or a click
+/// go round them).
+static SORT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// `list` by rarity (the rarest first, those of no known share last) when
-/// the page is so sorted.
+/// The next way to sort, round the three.
+fn next_sort() {
+    let _ = SORT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| Some((s + 1) % 3));
+}
+
+/// The key `id` sorts by, by rarity (those of no known share last either
+/// way), or `None` when the page is by date.
+fn rarity_key(id: u32, names: &BTreeMap<u32, Entry>, sort: u8) -> Option<(u32, u32)> {
+    let share = names.get(&id).and_then(|e| e.rarity);
+    match sort {
+        1 => Some((u32::from(share.unwrap_or(u16::MAX)), id)),
+        2 => Some((share.map_or(u32::MAX, |s| 10_000 - u32::from(s)), id)),
+        _ => None,
+    }
+}
+
+/// `list` by rarity when the page is so sorted.
 fn by_rarity(list: &mut [(u32, Got)], names: &BTreeMap<u32, Entry>) {
-    if BY_RARITY.load(Ordering::Relaxed) {
-        list.sort_by_key(|&(id, _)| (names.get(&id).and_then(|e| e.rarity).unwrap_or(u16::MAX), id));
+    by_rarity_as(list, names, SORT.load(Ordering::Relaxed));
+}
+
+fn by_rarity_as(list: &mut [(u32, Got)], names: &BTreeMap<u32, Entry>, sort: u8) {
+    if sort != 0 {
+        list.sort_by_key(|&(id, _)| rarity_key(id, names, sort));
     }
 }
 
@@ -2481,8 +2507,9 @@ fn items(
         .collect();
     by_rarity(&mut done, names);
     by_rarity(&mut going, names);
-    if BY_RARITY.load(Ordering::Relaxed) {
-        untouched.sort_by_key(|&id| (names.get(&id).and_then(|e| e.rarity).unwrap_or(u16::MAX), id));
+    let sort = SORT.load(Ordering::Relaxed);
+    if sort != 0 {
+        untouched.sort_by_key(|&id| rarity_key(id, names, sort));
     }
     let hidden: Vec<u32> = names
         .keys()
@@ -3707,8 +3734,13 @@ fn paint_board(d: &BoardData, w: u32, h: u32) -> Option<larp_gpu::overlay::Image
     *TAB_SPOTS.lock().unwrap_or_else(PoisonError::into_inner) = spots;
     // The sort switch: its state, after two arrows.
     {
-        let by_rarity = BY_RARITY.load(Ordering::Relaxed);
-        let label = if by_rarity { words.sort_rarity } else { words.sort_default };
+        let sort = SORT.load(Ordering::Relaxed);
+        let by_rarity = sort != 0;
+        let label = match sort {
+            1 => words.sort_rarity,
+            2 => words.sort_common,
+            _ => words.sort_default,
+        };
         let tw = c.width(label, tab_f) + 52.0 * k;
         let x0 = x + 6.0 * k;
         c.rounded(x0, tabs_y, x0 + tw, tabs_y + tab_h, tab_h / 2.0, if by_rarity { paint::mix(TRACK, accent, 0.35) } else { TRACK });
@@ -4497,7 +4529,7 @@ pub(crate) fn board_input(held: u32) {
             b.narrow(filter);
         }
         if acts & NAV_SORT != 0 {
-            BY_RARITY.fetch_xor(true, Ordering::Relaxed);
+            next_sort();
             let filter = b.filter;
             b.narrow(filter);
         }
@@ -4670,7 +4702,7 @@ fn board_pointer(nx: f32, ny: f32, click: bool) {
             b.all = false;
             let (sl, sr) = *SORT_SPOT.lock().unwrap_or_else(PoisonError::into_inner);
             if (sl..sr).contains(&x) {
-                BY_RARITY.fetch_xor(true, Ordering::Relaxed);
+                next_sort();
                 let filter = b.filter;
                 b.narrow(filter);
                 drop(b);
@@ -5682,6 +5714,19 @@ mod tests {
         assert_eq!(share_text(350), "3.5%");
         assert_eq!(share_text(61), "0.61%");
         assert_eq!(share_text(5), "0.05%");
+        let shares = BTreeMap::from([
+            (1, Entry { rarity: Some(9952), ..Entry::default() }),
+            (13, Entry { rarity: Some(63), ..Entry::default() }),
+            (7, Entry::default()),
+        ]);
+        let order = |sort: u8| {
+            let mut ids = vec![(1, Got::default()), (13, Got::default()), (7, Got::default())];
+            by_rarity_as(&mut ids, &shares, sort);
+            ids.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+        };
+        assert_eq!(order(1), vec![13, 1, 7]);
+        assert_eq!(order(2), vec![1, 13, 7]);
+        assert_eq!(order(0), vec![1, 13, 7]);
         assert_eq!(progress_text(12, Some(8)), "1/8");
         assert_eq!(progress_text(59, Some(250)), "~148/250");
         assert_eq!(progress_text(59, None), "59%");
