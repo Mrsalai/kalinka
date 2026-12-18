@@ -760,6 +760,11 @@ impl FileId {
         self.path.rsplit(['/', '\\']).next().filter(|name| !name.is_empty())
     }
 
+    /// Its path as the title gave it (lower case), size and time.
+    pub(super) fn named(&self) -> (&str, u64, u64) {
+        (&self.path, self.size, self.time)
+    }
+
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
         let path: Box<str> = path.to_lowercase().into();

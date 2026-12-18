@@ -358,6 +358,11 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     E_NOTIMPL
 }
 
+/// The tables the title calls through (`crate::callmap`).
+pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
+    vec![("device", FUNCTIONS.0.as_ptr(), 160)]
+}
+
 /// IUnknown 3, object methods 4, device methods 76 (0x18-0x290), then the
 /// methods `ID3D12Device1` to `ID3D12Device8` add, in order: 3, 1, 3, 6, 9,
 /// 1, 2, 9 (0x298-0x3a0, the console's own among them), then those of

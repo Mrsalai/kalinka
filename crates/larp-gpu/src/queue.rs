@@ -867,6 +867,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         let made;
         let mut batch = None;
         let lists = if crate::list::thin_on() {
+            crate::stacksample::join(crate::stacksample::SUBMIT);
+            let _wait = crate::flushlog::span(crate::flushlog::Span::SubmitWait);
             made = if !this.is_null() && lists.len() > 1 && pipeline_enabled() {
                 let mut call = ThinBatch { host, queue: queue(this), order: None, sent: 0 };
                 let translated = call.translate(lists);
@@ -888,6 +890,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
+            let _rest = crate::flushlog::span(crate::flushlog::Span::SubmitRest);
             let (sent, order) = batch.map_or((0, None), |call| (call.sent, call.order));
             let _order = order.or_else(|| guest_order(this));
             submit_cut(this, lists, sent);
@@ -1386,6 +1389,11 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
         i += 1;
     }
     f
+}
+
+/// The tables the title calls through (`crate::callmap`).
+pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
+    vec![("queue", FUNCTIONS.0.as_ptr(), 38), ("queue-newer", NEWER_FUNCTIONS.0.as_ptr(), 38)]
 }
 
 static FUNCTIONS: Table<38> = Table(queue_table(false));

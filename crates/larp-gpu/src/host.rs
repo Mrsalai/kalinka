@@ -4975,6 +4975,29 @@ const SCRATCH_FIRST: u64 = 256 << 10;
 const SPARE_MOST: u64 = 64 << 20;
 const SPARE_MOST_TIGHT: u64 = 32 << 20;
 
+/// `LARP_SCRATCH_KEEP_MB`: the most bytes of scratch chunks kept for reuse,
+/// in place of [`SPARE_MOST`] and [`SPARE_MOST_TIGHT`]. What stays unused is
+/// still let go by the trim.
+fn scratch_keep() -> Option<u64> {
+    static MOST: OnceLock<Option<u64>> = OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("LARP_SCRATCH_KEEP_MB").ok()?.trim().parse::<u64>().ok().map(|mb| mb.min(1024) << 20))
+}
+
+/// Scratch chunks made and freed since last asked, and the bytes of all
+/// alive now (`crate::flushlog`).
+static CHUNKS_MADE: AtomicU64 = AtomicU64::new(0);
+static CHUNKS_FREED: AtomicU64 = AtomicU64::new(0);
+static CHUNKS_US: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn scratch_figures() -> (u64, u64, u64, u64, u64) {
+    (
+        CHUNKS_MADE.swap(0, Ordering::Relaxed),
+        CHUNKS_FREED.swap(0, Ordering::Relaxed),
+        CHUNKS_US.swap(0, Ordering::Relaxed),
+        ALIVE[2].load(Ordering::Relaxed),
+        SPARE_CARD_BYTES.load(Ordering::Relaxed),
+    )
+}
+
 /// Initial slab size for `HostList::card_constants` (`256 KiB`), avoiding a
 /// permanent 1 MiB per-list allocation for lists with a few constant copies.
 const CARD_CONST_FIRST: u64 = 256 << 10;
@@ -5222,6 +5245,7 @@ impl<T> Spare<T> {
     fn with_budget(is_card: fn(&T) -> bool, tight: bool) -> Self {
         // Preallocate both stacks so returns never grow them under the lock.
         let cap = if tight { SPARE_MOST_TIGHT } else { SPARE_MOST };
+        let cap = if cfg!(test) { cap } else { scratch_keep().unwrap_or(cap) };
         Spare {
             first: Vec::with_capacity((cap / SCRATCH_FIRST) as usize),
             full: Vec::with_capacity((cap / SCRATCH_CHUNK) as usize),
@@ -5437,6 +5461,44 @@ fn trim_bind_on_worker(pressure: TrimPressure) {
 static SPARE: std::sync::LazyLock<Mutex<Spare<Chunk>>> =
     std::sync::LazyLock::new(|| Mutex::new(Spare::with_budget(|c: &Chunk| c.card, crate::cardmem::tight_budget())));
 
+/// The buffer of `crate::slotwords`' twin: as scratch memory, for the run.
+pub(crate) fn twin_buffer(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let host = host()?;
+    // `LARP_TWIN_MEMORY=card`: card memory the CPU writes across the bus. Else the PC's own
+    // memory, cached for the CPU, which the card reads across the bus: the writes are small
+    // and spread out, the reads a few bytes a draw.
+    let (buffer, data) = if std::env::var("LARP_TWIN_MEMORY").is_ok_and(|v| v.trim() == "card") {
+        scratch_buffer(host, size)?
+    } else {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: plain creation and mapping of a buffer the CPU caches.
+        unsafe {
+            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer).ok()?;
+            buffer.as_ref()?.Map(0, None, Some(&mut data)).ok()?;
+        }
+        (buffer?, data.cast())
+    };
+    name(&buffer, || "slot numbers".into());
+    Some((buffer, data))
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     let spare = {
@@ -5454,7 +5516,10 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
+    let since = std::time::Instant::now();
     let (buffer, data) = scratch_buffer(host, size)?;
+    CHUNKS_US.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    CHUNKS_MADE.fetch_add(1, Ordering::Relaxed);
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5478,7 +5543,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 /// without the pool.
 fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if !chunks.is_empty() {
-        let cap = if crate::cardmem::tight_budget() { SPARE_MOST_TIGHT } else { SPARE_MOST };
+        let cap = scratch_keep().unwrap_or(if crate::cardmem::tight_budget() { SPARE_MOST_TIGHT } else { SPARE_MOST });
         SPARE.lock().unwrap_or_else(|e| e.into_inner()).cap = cap;
         give_chunks_to(chunks, &SPARE, &ALIVE);
     }
@@ -5496,6 +5561,7 @@ fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: 
         }
     }
     if !chunks.is_empty() {
+        CHUNKS_FREED.fetch_add(chunks.len() as u64, Ordering::Relaxed);
         alive[1].fetch_sub(chunks.len() as u64, Ordering::Relaxed);
         // Match the atomic counter's wrapping arithmetic even for rejected sizes.
         let released = chunks.iter().fold(0u64, |sum, c| sum.wrapping_add(c.1));
@@ -11287,11 +11353,7 @@ impl Host {
                 |s| std::sync::Arc::as_ptr(&s.hosted) as usize,
                 || {
                     let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
-                    let state = if hosted.ready() {
-                        hosted.rest()
-                    } else {
-                        D3D12_RESOURCE_STATE_COPY_DEST
-                    };
+                    let state = if hosted.ready() { hosted.rest() } else { hosted.first() };
                     Some(Seen {
                         hosted: hosted.clone(),
                         texture,
@@ -14097,6 +14159,11 @@ impl Host {
                         continue;
                     }
                     crate::bufobj::lock_event(object);
+                    // Written by the title in card memory itself: its bytes are there
+                    // (`crate::nativebuf`).
+                    if object.native() != 0 {
+                        continue;
+                    }
                     if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
                         crate::bufobj::sent_at_submission(object.len as u64);
                     }
@@ -16074,7 +16141,10 @@ impl HostList {
     /// (Or at the list's close, on the recording thread, for a table's
     /// constant view whose source is in the transient pool:
     /// `crate::fillclose`.)
+    #[track_caller]
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize, from: StepFrom) -> FillDisposition {
+        crate::nativebuf::filled_from(src as u64, len, std::panic::Location::caller());
+        crate::ledger::copied(src as usize, len, std::panic::Location::caller());
         // A piece's address is not memory: its system copy is read
         // (`crate::pieces`).
         let original = src;
@@ -17629,6 +17699,7 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 /// [`read_into`] with no count of reads inside buffers the GPU owns: for
 /// the one reader that is meant to read them, the upload of a taken
 /// buffer's bytes to its copy on the card (`crate::shadow`).
+#[track_caller]
 pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
     #[cfg(feature = "diagnostics")]
     crate::regions::read_any(src as usize, dst.len());
@@ -17637,15 +17708,22 @@ pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
+#[track_caller]
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     read_to(src, dst, len, true)
 }
 
 /// [`read`]; in place ([`crate::safecopy`]) only with `in_place` (the
 /// destination is memory of ours) and where the source is known readable.
+#[track_caller]
 fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    crate::ledger::copied(src as usize, len, std::panic::Location::caller());
+    // Bytes the title writes in card memory itself are read there.
+    if crate::nativebuf::read(src as usize, dst, len) {
+        return true;
+    }
     // In place, with no call into the system (`crate::safecopy`), where
     // the source is known readable; else the kernel, as before.
     if in_place && crate::safecopy::read(src, dst, len) {

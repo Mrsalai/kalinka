@@ -127,6 +127,21 @@ extern "system" fn create(buf: usize, init: usize) -> u64 {
     }
     // SAFETY: as above.
     let ok = unsafe { create_buffer(buf, init) };
+    if ok && larp_hle::ledger::on() {
+        // SAFETY: as above.
+        let (count, stride, bind, flags, memory) = unsafe {
+            (get::<u32>(buf + 8), get::<u16>(buf + 0xC), get::<u16>(buf + 0xE), get::<u8>(buf + 0x10), get::<u64>(buf + 0x18))
+        };
+        let size = u64::from(count) * u64::from(stride & 0xFFF);
+        larp_hle::ledger::made("engine buffer", memory, size, || {
+            let from = match (allocates, data) {
+                (true, true) => "its own memory, filled once",
+                (true, false) => "its own memory",
+                (false, _) => "memory it is given",
+            };
+            format!("bind {bind:#x}, memory {flags:#x}, {from}")
+        });
+    }
     if wcheap {
         if ok {
             // SAFETY: as above.
@@ -394,7 +409,13 @@ extern "system" fn lock(lock: usize) -> u64 {
     let ok = unsafe { lock_resource(lock) };
     if ok && WCHEAP_LOCKS.load(Ordering::Relaxed) {
         // SAFETY: as above.
-        larp_hle::wcheap::locked(unsafe { crate::hooks::lock_at(lock as *const u8) });
+        let seen = unsafe { crate::hooks::lock_at(lock as *const u8) };
+        larp_hle::wcheap::locked(seen);
+        // A buffer the title writes in card memory itself: its pointer there.
+        if let Some(at) = larp_hle::nativebuf::lock(&seen) {
+            // SAFETY: the lock's pointer, as the title's function sets it.
+            unsafe { put::<u64>(lock, at as u64) };
+        }
     }
     u64::from(ok)
 }

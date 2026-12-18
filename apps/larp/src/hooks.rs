@@ -1272,11 +1272,18 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     let record = || larp_hle::modules::placement::with_recording_priority(|| original(phase));
-    if !larp_tracy::ON {
+    let traced = larp_hle::producers::on();
+    if !larp_tracy::ON && !traced {
         return record();
     }
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
+    if traced {
+        let before = larp_hle::producers::phase(Some(id));
+        let result = record();
+        larp_hle::producers::phase(before);
+        return result;
+    }
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
@@ -1289,13 +1296,14 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
     let priority = larp_hle::modules::placement::recording_priority_enabled();
-    if !larp_tracy::ON && !priority {
+    if !larp_tracy::ON && !priority && !larp_hle::producers::on() {
         return;
     }
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
         tracing::warn!(priority, "hook: no render phase hook for this build");
         return;
     };
+    PHASE_ID.store(phases.id, Ordering::Relaxed);
     if larp_tracy::ON {
         name_phases(phases);
     }
@@ -1675,7 +1683,15 @@ fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
     // nothing, and `rax` is passed back as it comes.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Acquire)) };
+    let since = larp_hle::flushlog::on().then(std::time::Instant::now);
     let result = original(block, layout, table);
+    if let Some(since) = since.filter(|_| N == 0) {
+        let ns = since.elapsed().as_nanos() as u64;
+        // SAFETY: the fill's own arguments, right after it, on its thread.
+        unsafe { larp_hle::flushlog::filled(block, layout, table, ns) };
+    }
+    // SAFETY: as above.
+    unsafe { larp_hle::slotwords::filled((N == 0).then_some(block), layout, table) };
     larp_hle::tablefill::filled(table, layout);
     result
 }

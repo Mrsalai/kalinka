@@ -256,6 +256,10 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
         None
     };
     let taken = candidate && left.is_none();
+    // (The GPU kind of a buffer the CPU writes often.)
+    if taken && (c.mem_flags >> 3) & 3 == 1 && crate::nativebuf::on() {
+        often().insert(start);
+    }
     c.registered = Some((start, len, taken));
     // A buffer object of `crate::bufobj` (the API's creation is its
     // registration). A taken buffer is left out of that class for its
@@ -514,6 +518,20 @@ fn is_taken(resource: &Resource) -> bool {
         && crate::regions::in_taken(resource.memory, resource.len)
 }
 
+/// Taken buffers the title made for its CPU to write often, by their start.
+static OFTEN: std::sync::RwLock<std::collections::BTreeSet<usize>> =
+    std::sync::RwLock::new(std::collections::BTreeSet::new());
+
+fn often() -> std::sync::RwLockWriteGuard<'static, std::collections::BTreeSet<usize>> {
+    OFTEN.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the buffer at `start` is the card's and written often by the CPU
+/// too (`crate::nativebuf`).
+pub(crate) fn written_often(start: usize) -> bool {
+    crate::nativebuf::on() && OFTEN.read().unwrap_or_else(|e| e.into_inner()).contains(&start)
+}
+
 /// Read locks on taken buffers since the start (must be 0).
 static READ_LOCKS_TAKEN: AtomicU64 = AtomicU64::new(0);
 
@@ -766,12 +784,30 @@ pub fn unlocking(lock: Lock) {
     // title memory, whether the lock's opening was seen or not; before its
     // first use nothing does.
     if let Some(object) = lock_object(&lock) {
+        // Written in card memory by the title itself: nothing goes up.
+        if crate::nativebuf::unlocked(&object, lock.ptr) {
+            crate::bufobj::lock_closing(&object);
+            crate::bufobj::closed(&object, crate::bufobj::Closed::Sent);
+            return;
+        }
         crate::bufobj::lock_closing(&object);
         let how = crate::shadow::object_written(&object);
         crate::bufobj::closed(&object, how);
         return;
     }
     let Some(resource) = lock.resource else { return };
+    // A taken buffer written in card memory by the title itself: nothing
+    // goes up, and the lock ends where it was opened.
+    if let Some(ptr) = crate::nativebuf::taken_unlocked(&resource, lock.ptr) {
+        let mut open = open();
+        if let Some(entry) = open.get_mut(&ptr) {
+            entry.openers -= 1;
+            if entry.openers == 0 {
+                open.remove(&ptr);
+            }
+        }
+        return;
+    }
     if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
     }
@@ -935,6 +971,7 @@ pub fn released(memory: usize, cpu_kind: u8) {
         return;
     }
     if crate::regions::untake(memory) {
+        often().remove(&memory);
         crate::shadow::let_go_taken(memory as u64);
         #[cfg(feature = "diagnostics")]
         counts::add(counts::TAKEN_RELEASED, 1);
@@ -978,6 +1015,7 @@ fn stale_takes(resource: &Resource) -> Option<usize> {
         // A readback object's entry goes with its take, as at its release.
         crate::copyback::readbacks::released(start);
         crate::regions::untake(start);
+        often().remove(&start);
         crate::shadow::let_go_taken(start as u64);
         if STALE_TAKES.fetch_add(1, Relaxed) == 0 {
             tracing::warn!(

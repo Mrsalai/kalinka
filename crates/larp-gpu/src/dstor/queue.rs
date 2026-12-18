@@ -1,0 +1,208 @@
+//! The queue that reads files into textures (dstorage.h's structures).
+
+use std::ffi::{c_char, c_void};
+
+use windows::core::GUID;
+
+/// A COM object of DirectStorage's, called by its functions' numbers.
+pub(crate) struct Object(*mut c_void);
+
+// SAFETY: DirectStorage's factory, queues and files are free-threaded.
+unsafe impl Send for Object {}
+// SAFETY: as above.
+unsafe impl Sync for Object {}
+
+impl Object {
+    /// The object's function `n`.
+    ///
+    /// # Safety
+    /// `F` is that function's type.
+    unsafe fn f<F: Copy>(&self, n: usize) -> F {
+        const { assert!(size_of::<F>() == size_of::<usize>()) };
+        // SAFETY: a COM object: its first word is its table.
+        unsafe { (*self.0.cast::<*const usize>()).add(n).cast::<F>().read() }
+    }
+}
+
+impl Drop for Object {
+    fn drop(&mut self) {
+        type Release = unsafe extern "system" fn(*mut c_void) -> u32;
+        // SAFETY: our one reference.
+        unsafe { self.f::<Release>(2)(self.0) };
+    }
+}
+
+/// `DSTORAGE_REQUEST` for a file range unpacked into subresources.
+#[repr(C)]
+struct Request {
+    format: u8,
+    transform: u8,
+    reserved: [u8; 6],
+    /// Bit 0 the source's type (0: a file), bits 1-7 the destination's.
+    kinds: u64,
+    file: *mut c_void,
+    offset: u64,
+    packed: u64,
+    resource: *mut c_void,
+    first: u32,
+    count: u32,
+    rest: [u64; 3],
+    size: u64,
+    tag: u64,
+    name: *const c_char,
+}
+const _: () = assert!(size_of::<Request>() == 104);
+
+#[repr(C)]
+struct QueueDesc {
+    source: u64,
+    capacity: u16,
+    priority: i8,
+    name: *const c_char,
+    device: *mut c_void,
+}
+
+/// What `IDStorageQueue2::GetCompressionSupport` says of GDeflate.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Support(u32);
+
+impl std::fmt::Display for Support {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names =
+            [(1, "the driver's own"), (2, "a compute shader"), (4, "the CPU"), (8, "compute queue"), (16, "copy queue")];
+        let said: Vec<_> = names.iter().filter(|n| self.0 & n.0 != 0).map(|n| n.1).collect();
+        f.write_str(&said.join(", "))
+    }
+}
+
+/// A queue that reads files into textures of a device, unpacked on the card.
+pub(crate) struct Queue {
+    factory: Object,
+    queue: Object,
+    failed: *mut c_void,
+    pub support: Support,
+}
+
+// SAFETY: as [`Object`]; the event's handle is the queue's.
+unsafe impl Send for Queue {}
+// SAFETY: as above.
+unsafe impl Sync for Queue {}
+
+/// Bytes of each staging buffer: what one request can unpack at most, and
+/// what unpacking on the card works through at once.
+pub(crate) const STAGING: u32 = 128 << 20;
+
+impl Queue {
+    pub(crate) fn new(device: *mut c_void) -> Result<Queue, String> {
+        type Factory = unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> i32;
+        type Create = unsafe extern "system" fn(*mut c_void, *const QueueDesc, *const GUID, *mut *mut c_void) -> i32;
+        type Staging = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+        type Query = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
+        type Event = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
+        type Supports = unsafe extern "system" fn(*mut c_void, u8) -> u32;
+        const FACTORY: GUID = GUID::from_u128(0x6924ea0c_c3cd_4826_b10a_f64f4ed927c1);
+        const QUEUE: GUID = GUID::from_u128(0xcfdbd83f_9e06_4fda_8ea5_69042137f49b);
+        const QUEUE2: GUID = GUID::from_u128(0xb1c9d643_3a49_44a2_b46f_653649470d18);
+        let library = super::library()?;
+        let check = |hr: i32, what: &str| if hr < 0 { Err(format!("{what}: {hr:#010x}")) } else { Ok(()) };
+        let mut out = std::ptr::null_mut();
+        // SAFETY: dstorage.h's functions and structures.
+        unsafe {
+            // `DSTORAGE_CONFIGURATION`: no telemetry, the rest as the
+            // library has it.
+            let configuration: [i32; 7] = [0, 0, 0, 0, 1, 0, 0];
+            check((library.configure)(configuration.as_ptr().cast()), "configuration")?;
+            check(std::mem::transmute::<usize, Factory>(library.factory)(&FACTORY, &mut out), "factory")?;
+            let factory = Object(out);
+            check(factory.f::<Staging>(7)(factory.0, STAGING), "staging buffer")?;
+            let desc = QueueDesc { source: 0, capacity: 0x2000, priority: 0, name: c"textures".as_ptr(), device };
+            check(factory.f::<Create>(3)(factory.0, &desc, &QUEUE, &mut out), "queue")?;
+            let queue = Object(out);
+            let failed = queue.f::<Event>(9)(queue.0);
+            let mut support = Support(0);
+            if queue.f::<Query>(0)(queue.0, &QUEUE2, &mut out) >= 0 {
+                let queue2 = Object(out);
+                support = Support(queue2.f::<Supports>(13)(queue2.0, 1));
+            }
+            Ok(Queue { factory, queue, failed, support })
+        }
+    }
+
+    pub(crate) fn open(&self, path: &std::path::Path) -> Result<Object, String> {
+        use std::os::windows::ffi::OsStrExt;
+        type Open = unsafe extern "system" fn(*mut c_void, *const u16, *const GUID, *mut *mut c_void) -> i32;
+        const FILE: GUID = GUID::from_u128(0x5de95e7b_955a_4868_a73c_243b29f4b8da);
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut out = std::ptr::null_mut();
+        // SAFETY: a terminated path and an output.
+        let hr = unsafe { self.factory.f::<Open>(4)(self.factory.0, wide.as_ptr(), &FILE, &mut out) };
+        if hr < 0 { Err(format!("{}: {hr:#010x}", path.display())) } else { Ok(Object(out)) }
+    }
+
+    /// Reads the GDeflate stream at `offset` of `file` into `count`
+    /// subresources of `resource` from `first` on, which are in the COMMON
+    /// state and stay unused until the signal after it. Blocks while the
+    /// queue is full.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read(
+        &self,
+        file: &Object,
+        offset: u64,
+        packed: u32,
+        size: u32,
+        resource: *mut c_void,
+        first: u32,
+        count: u32,
+    ) {
+        type Enqueue = unsafe extern "system" fn(*mut c_void, *const Request);
+        const SUBRESOURCES_RANGE: u64 = 5;
+        let request = Request {
+            format: super::GDEFLATE,
+            transform: 0,
+            reserved: [0; 6],
+            kinds: SUBRESOURCES_RANGE << 1,
+            file: file.0,
+            offset,
+            packed: u64::from(packed),
+            resource,
+            first,
+            count,
+            rest: [0; 3],
+            size: u64::from(size),
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        // SAFETY: the queue copies the request; the caller keeps the file
+        // and the resource until the signal.
+        unsafe { self.queue.f::<Enqueue>(3)(self.queue.0, &request) }
+    }
+
+    /// Signals `fence` with `value` once everything enqueued before is done.
+    pub(crate) fn signal(&self, fence: *mut c_void, value: u64) {
+        type Signal = unsafe extern "system" fn(*mut c_void, *mut c_void, u64);
+        // SAFETY: a live fence.
+        unsafe { self.queue.f::<Signal>(5)(self.queue.0, fence, value) }
+    }
+
+    /// Starts what was enqueued.
+    pub(crate) fn submit(&self) {
+        type Submit = unsafe extern "system" fn(*mut c_void);
+        // SAFETY: the queue.
+        unsafe { self.queue.f::<Submit>(6)(self.queue.0) }
+    }
+
+    /// Requests that failed since the last ask, and the first one's error.
+    pub(crate) fn failures(&self) -> Option<(u32, i32)> {
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        type Retrieve = unsafe extern "system" fn(*mut c_void, *mut u64);
+        // SAFETY: the queue's event; a record is far smaller than the room.
+        unsafe {
+            if WaitForSingleObject(self.failed, 0) != 0 {
+                return None;
+            }
+            let mut record = [0u64; 256];
+            self.queue.f::<Retrieve>(10)(self.queue.0, record.as_mut_ptr());
+            Some((record[0] as u32, record[1] as i32))
+        }
+    }
+}

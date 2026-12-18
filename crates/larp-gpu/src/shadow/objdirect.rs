@@ -47,11 +47,35 @@ pub(super) struct Direct {
     /// Held while bytes are written in place (and by the check), so two
     /// closes write in turn. Taken with `OWNED_SENDS` held, in that order only.
     lock: Mutex<()>,
+    /// Its place, if cut from a heap of `crate::nativebuf`.
+    _range: Option<crate::nativebuf::Range>,
 }
 
 impl Direct {
     pub(super) fn new(map: *mut u8) -> Direct {
-        Direct { map: map as usize, marks: [AtomicU64::new(0), AtomicU64::new(0)], lock: Mutex::new(()) }
+        Direct { map: map as usize, marks: [AtomicU64::new(0), AtomicU64::new(0)], lock: Mutex::new(()), _range: None }
+    }
+
+    pub(super) fn placed(map: *mut u8, range: crate::nativebuf::Range) -> Direct {
+        Direct { _range: Some(range), ..Direct::new(map) }
+    }
+
+    /// Where the CPU maps the copy, with no upload of it waiting or not yet
+    /// run, which would land on what is written there from now on.
+    pub(super) fn settled(&self) -> Option<usize> {
+        let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let copy = self.marks[0].load(Relaxed);
+        (copy != PENDING && copy <= crate::host::finished()).then_some(self.map)
+    }
+
+    /// Whether a submission in flight is the first to see the newest write.
+    pub(super) fn in_flight(&self) -> bool {
+        !crate::heapfeed::direct_may_write(0, self.marks[1].load(Relaxed), crate::host::finished(), crate::heapfeed::direct_cut())
+    }
+
+    /// The title wrote in place: the next submission is the first to see it.
+    pub(super) fn written(&self) {
+        self.marks[1].fetch_max(crate::heapfeed::direct_cut() + 1, Relaxed);
     }
 
     /// Called under OWNED_SENDS. A queued fallback must also take this

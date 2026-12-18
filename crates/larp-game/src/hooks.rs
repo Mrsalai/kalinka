@@ -1339,7 +1339,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         default_compare: 0x10_A330,
     }),
-    constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
+    constant_alignments: &[
+        0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D,
+        // Filled by a callback (`04E51A90`, `04E32330`), and those that get
+        // a raw view as well (`04D9F200`, `04EECB40`).
+        0x4E5_1AC5, 0x4E3_2365, 0x4D9_F223, 0x4EE_CB63,
+    ],
     pieces: Some(Pieces {
         create: Function {
             rva: 0x006_DC20,

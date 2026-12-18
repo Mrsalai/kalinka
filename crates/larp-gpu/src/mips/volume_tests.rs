@@ -55,7 +55,7 @@ fn request(r: &mut Record, first: u32) -> &mut Change {
 fn enqueue(r: &mut Record, new: (u32, u32)) -> &mut Change {
     let first = new.0;
     let shape = crate::texevents::handle_shape(&r.key, first).unwrap();
-    r.changes.push_back(Change {
+    r.changes.push_back(Change { packed: None, opened: std::time::Instant::now(),
         id: r.next_change,
         first,
         new,

@@ -83,6 +83,14 @@ codegen-units = 1
 [profile.diag]
 inherits = "release"
 
+# The producer trace's build: optimized, without the whole-program link, so
+# that a change to the tracer is built in seconds. Its speed means nothing.
+[profile.trace]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
 # The profiling build: release code generation plus the `tracy` feature
 # (`cargo build --profile tracy -p larp --features tracy`), in its own
 # folder beside release and diag.

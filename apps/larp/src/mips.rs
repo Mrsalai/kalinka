@@ -230,6 +230,34 @@ impl At {
             layer::not_read(u64::from(size));
         }
     }
+    /// Loads the open change of `handle` from the texture pack of the
+    /// texinfo's archive (`larp_gpu::texload`); false: the title reads.
+    fn load_packed(&self, handle: u64, texinfo: usize) -> bool {
+        use std::sync::Arc;
+        static PACKS: [OnceLock<Option<Arc<larp_gpu::texload::Open>>>; 256] = [const { OnceLock::new() }; 256];
+        if !larp_gpu::texload::on() {
+            return false;
+        }
+        // SAFETY: the title's texinfo; `tex_mip_file_object_q(file index)`
+        // gives its archive, whose first field is the storage file.
+        let (index, position) = unsafe {
+            // (The smallest levels lie at the texture's start.)
+            let last = self.class(texinfo).entries().wrapping_sub(1);
+            (get::<u8>(texinfo + 4), self.call2(self.m.calls.file_offset, texinfo as u64, u64::from(last)))
+        };
+        let known = &PACKS[usize::from(index)];
+        if known.get().is_none() {
+            // SAFETY: as above.
+            let found = unsafe {
+                let archive = self.call1(self.m.calls.file_object, u64::from(index)) as usize;
+                larp_hle::modules::dstorage::texture_pack_of(if archive == 0 { 0 } else { get::<usize>(archive) })
+            };
+            // (Not open yet: the title reads, and the next load asks again.)
+            let Some(found) = found else { return false };
+            let _ = known.set(found);
+        }
+        known.get().and_then(Option::as_ref).is_some_and(|open| layer::load_packed(handle, open, position))
+    }
     fn take_storage(&self, texture: u64, from: u64) {
         // SAFETY: `tex_take_storage_or_release_deferred_q(texture, from)`.
         unsafe { self.call2(self.m.calls.take_storage, texture, from) };
@@ -613,6 +641,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
     let t = at();
     let job = job as usize;
     let mut counter: i32 = 0;
+    larp_gpu::texload::job_begins();
     // SAFETY: the title's job, its ring and entries, its lists; under the
     // title's lock.
     unsafe {
@@ -726,7 +755,8 @@ extern "system" fn residency_update(job: u64) -> u64 {
         put::<usize>(last, job);
         put::<usize>(tail, job);
         let seq = t.call0(t.m.calls.issued_seq);
-        put::<u64>(job + 0x58, seq);
+        // (All ones until the levels that come from the texture packs are in.)
+        larp_gpu::texload::job_issued(job + 0x58, seq);
         seq
     }
 }
@@ -795,7 +825,10 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
         let first = class.first(entry.wanted());
         let bytes = u32::from(class.pages(first)) << 12;
         // 0x1443C4BD8
-        t.read_for(handle, layer::wants_reads(handle), texinfo, first, 0, 0, bytes);
+        let wants = layer::wants_reads(handle);
+        if !(wants && t.load_packed(handle, texinfo)) {
+            t.read_for(handle, wants, texinfo, first, 0, 0, bytes);
+        }
         layer::issued(handle);
         return;
     }
@@ -814,6 +847,10 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
     };
     // The layer may have the new level set on the card: then no read.
     let wants = layer::wants_reads(handle);
+    if wants && t.load_packed(handle, texinfo) {
+        layer::issued(handle);
+        return;
+    }
     // 0x1443C4962
     let next = class.first(held + 1);
     let start = if held == 0 { 0 } else { class.offset(next) };

@@ -3366,6 +3366,11 @@ const fn list_table(newer: bool) -> [*const (); 160] {
     f
 }
 
+/// The tables the title calls through (`crate::callmap`).
+pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
+    vec![("list-older", LIST_FUNCTIONS.0.as_ptr(), 160), ("list-newer", NEWER_LIST_FUNCTIONS.0.as_ptr(), 160), ("list-older-thin", THIN_FUNCTIONS.0.as_ptr(), 160), ("list-newer-thin", NEWER_THIN_FUNCTIONS.0.as_ptr(), 160)]
+}
+
 /// Every slot up to the limit exists and logs, for the methods newer
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));

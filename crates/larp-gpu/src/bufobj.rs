@@ -171,6 +171,11 @@ pub(crate) struct Object {
     /// Its copy was made (its first use).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     used: AtomicBool,
+    /// Written by the title directly in card memory (`crate::nativebuf`): asked
+    /// for, where the CPU maps it (0: not), and its copy, held meanwhile.
+    native_wanted: AtomicBool,
+    native: std::sync::atomic::AtomicUsize,
+    native_copy: crate::nativebuf::Held,
     /// The title's frames above the creation.
     #[cfg(feature = "diagnostics")]
     chain: [u64; crate::writers::DEPTH],
@@ -206,6 +211,9 @@ impl Object {
             by_api,
             borrowed,
             used: AtomicBool::new(false),
+            native_wanted: AtomicBool::new(false),
+            native: std::sync::atomic::AtomicUsize::new(0),
+            native_copy: Default::default(),
             #[cfg(feature = "diagnostics")]
             chain: crate::writers::title_chain(),
             #[cfg(feature = "diagnostics")]
@@ -223,6 +231,50 @@ impl Object {
         self.open.load(Relaxed) > 0
     }
 
+    pub(crate) fn locks_open(&self) -> u32 {
+        self.open.load(Relaxed)
+    }
+
+    /// Its next copy is made where the CPU can write it (`crate::nativebuf`).
+    pub(crate) fn want_native(&self) {
+        self.native_wanted.store(true, Relaxed);
+    }
+
+    pub(crate) fn wants_native(&self) -> bool {
+        self.native_wanted.load(Relaxed)
+    }
+
+    /// Where the title writes it in card memory (0: it does not).
+    #[inline]
+    pub(crate) fn native(&self) -> usize {
+        self.native.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set_native(&self, map: usize, copy: Arc<crate::shadow::Shadow>) {
+        *self.native_copy.lock().unwrap_or_else(|e| e.into_inner()) = Some(copy);
+        self.native.store(map, std::sync::atomic::Ordering::Release);
+    }
+
+    /// [`Object::native`] with the copy held, for a read of it.
+    pub(crate) fn native_held(&self) -> Option<(usize, Arc<crate::shadow::Shadow>)> {
+        let copy = self.native_copy.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        Some(self.native()).filter(|&n| n != 0).zip(Some(copy))
+    }
+
+    pub(crate) fn with_copy<T>(&self, f: impl FnOnce(&Arc<crate::shadow::Shadow>) -> T) -> Option<T> {
+        self.native_copy.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(f)
+    }
+
+    /// The title's writes go to its own memory again, or the object is gone.
+    fn end_native(&self, put_back: bool) {
+        let copy = self.native_copy.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let native = self.native.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if native != 0 {
+            crate::nativebuf::ended(self, native, put_back);
+        }
+        drop(copy);
+    }
+
     /// It leaves the class for `why` (the first reason only): counted, said
     /// once per reason and creation chain, and the staged views over it are
     /// made again at their next use (`crate::descriptor::stage`), whose
@@ -232,6 +284,7 @@ impl Object {
             return;
         }
         add(LEFT + why as usize - 1, 1);
+        self.end_native(true);
         crate::descriptor::stage::changed(self.start as u64, (self.start + self.len) as u64);
         #[cfg(feature = "diagnostics")]
         {
@@ -363,6 +416,7 @@ pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
     add(CREATED_BYTES + object.heap as usize, object.len as u64);
     add(if object.by_api { BY_API } else { AT_RETURN }, 1);
     add(STALE, stale.len() as u64);
+    stale.iter().for_each(|o| o.end_native(false));
     // (An object used inside its creation keeps the hash of what went up.)
     #[cfg(feature = "diagnostics")]
     if !object.used.load(Relaxed) {
@@ -382,6 +436,7 @@ pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
     let over: Vec<usize> = meeting(&map, start, start + len).map(|o| o.start).collect();
     let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
     add(STALE, stale.len() as u64);
+    stale.iter().for_each(|o| o.end_native(false));
     stale
 }
 
@@ -430,6 +485,7 @@ pub(crate) fn released(start: usize) -> Option<Arc<Object>> {
     }
     let gone = map.remove(&start)?;
     drop(map);
+    gone.end_native(false);
     add(RELEASED, 1);
     Some(gone)
 }
@@ -447,6 +503,7 @@ pub(crate) fn released_borrowed(start: usize) -> Option<Arc<Object>> {
     }
     let gone = map.remove(&start)?;
     drop(map);
+    gone.end_native(false);
     add(BORROWED_RELEASED, 1);
     Some(gone)
 }

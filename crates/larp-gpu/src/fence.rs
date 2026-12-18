@@ -474,6 +474,11 @@ extern "system" fn gpu_address(this: This) -> u64 {
     (&raw const fence(this).value) as u64
 }
 
+/// The tables the title calls through (`crate::callmap`).
+pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
+    vec![("fence", FUNCTIONS.0.as_ptr(), 24)]
+}
+
 /// IUnknown 3, object 4, device child 1, fence 3, fence 1 (2, a console
 /// one among them).
 static FUNCTIONS: Table<24> = {

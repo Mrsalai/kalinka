@@ -3016,6 +3016,7 @@ fn committed(
         tracing::warn!(?desc, "no size for this resource");
         return E_INVALIDARG;
     };
+    entered("committed", 0, &desc);
     tracing::trace!(
         dimension = desc.dimension,
         size = info.size,
@@ -3084,6 +3085,17 @@ pub(crate) extern "system" fn create_committed3(
     committed(heap, heap_flags, desc, layout, clear, casts, iid, out)
 }
 
+/// The title made a resource object (`crate::ledger`).
+fn entered(kind: &'static str, address: u64, desc: &ResourceDesc) {
+    if crate::ledger::on() {
+        let size = footprint(desc).map_or(0, |i| i.size);
+        crate::ledger::made(kind, address, size, || {
+            let what = ["unknown", "buffer", "1D", "2D", "3D"].get(desc.dimension as usize).copied().unwrap_or("?");
+            format!("{what}, format {}, flags {:#x}", desc.format, desc.flags)
+        });
+    }
+}
+
 /// Device method 0x428, one of the `ID3D12Device9` to `ID3D12Device11`
 /// additions. From the title's call: a resource at a virtual
 /// address the title mapped itself, `(address, desc1, initial barrier
@@ -3110,6 +3122,7 @@ pub(crate) extern "system" fn create_at_address(
     if crate::mips::is_handle(address) {
         return at_handle(address, desc, layout, clear, iid, out);
     }
+    entered("placed", address, &desc);
     // A texture object of the title's in the streaming arena: in a
     // resource's chunk, where a loaded texture's object is at its handle,
     // it is counted (`crate::mips::arena_texture`).
@@ -3425,13 +3438,15 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
 }
 
 /// A host texture for a texture the title placed in memory, with the
-/// resource description `desc` (words), made in the copy destination state.
-pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
-    const COPY_DEST: u32 = 0x400;
+/// resource description `desc` (words), made in the legacy state `state`.
+pub(crate) fn placed_host_texture(
+    desc: &[u32; 14],
+    state: u32,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let mut bytes = 0;
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _)| (t, bytes))
+    host_texture(&d, state, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _)| (t, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a

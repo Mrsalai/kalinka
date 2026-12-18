@@ -2683,6 +2683,15 @@ impl Shadow {
         });
         let taken = !window && crate::regions::in_taken(start as usize, len as usize);
         let readback = taken.then(|| crate::copyback::readbacks::of(start as usize, len as usize)).flatten();
+        // One the CPU writes as well, often: where it can, with the bytes
+        // title memory has so far (`crate::nativebuf`).
+        let mut direct = None;
+        let often = !window && pooled.is_none() && crate::wcheap::written_often(start as usize);
+        let pooled = pooled.or_else(|| {
+            let (buffer, map, range) = often.then(|| crate::nativebuf::mapped(size)).flatten()?;
+            direct = Some(Box::new(objdirect::Direct::placed(map, range)));
+            Some(buffer)
+        });
         // Pool aliases keep their own placement. Readback copies use
         // resource-relative ranges starting at zero.
         let mut shadow = if pooled.is_none() && taken
@@ -2708,6 +2717,7 @@ impl Shadow {
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let mut shadow = Self::new_with_tracking(buffer, std::ptr::null_mut(), gpu, start, len, false);
             shadow.slab = slab;
+            shadow.object_direct = direct;
             shadow
         };
         *shadow.watched.get_mut() = NOT_WATCHED;
@@ -2716,6 +2726,7 @@ impl Shadow {
         shadow.taken = taken;
         shadow.readback = readback;
         let width = shadow.copy_width();
+        shadow.native_fill();
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(width, Ordering::Relaxed);
         if window {
@@ -2732,6 +2743,22 @@ impl Shadow {
             "host copy: of memory the GPU owns, made in the card's memory"
         );
         Some(shadow)
+    }
+
+    /// A taken buffer's copy the title writes in place
+    /// (`crate::nativebuf`): all of it from title memory. Only where no
+    /// submission has the copy yet, or the title wrote title memory.
+    fn native_fill(&self) {
+        let Some(direct) = self.object_direct.as_deref().filter(|_| self.uploaded.is_none()) else { return };
+        let Some(map) = direct.settled() else { return };
+        // SAFETY: the copy is mapped whole, and lives while it is borrowed.
+        let into = unsafe { std::slice::from_raw_parts_mut(map as *mut u8, self.len as usize) };
+        if !crate::host::read_title(self.start as *const u8, into) {
+            into.fill(0);
+        }
+        // SAFETY: a fence.
+        unsafe { std::arch::x86_64::_mm_sfence() };
+        direct.written();
     }
 
     /// Whether the memory is the GPU's (`crate::regions::owned`): the
@@ -2900,7 +2927,8 @@ impl Shadow {
         // The opt-in in-place writer requires a private mapping based at
         // zero. Never give objdirect a mapping of the entire shared slab.
         let in_place = crate::bufobj::direct_wanted();
-        let mut shadow = if !in_place && len <= crate::directslab::MAX_PAYLOAD
+        let native = object.wants_native();
+        let mut shadow = if !in_place && !native && len <= crate::directslab::MAX_PAYLOAD
             && crate::regions::pool_at(object.start).is_none()
             && let Some(slice) = crate::directslab::alloc(
                 crate::directslab::PoolKind::Uploaded,
@@ -2911,13 +2939,19 @@ impl Shadow {
             Self::direct_copy(start, len, slice)
         } else {
             let size = len.next_multiple_of(1 << 16);
-            let direct = if in_place {
-                host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null())
+            let placed = if native { crate::nativebuf::mapped(size) } else { None };
+            let direct = if let Some((buffer, map, range)) = placed {
+                Some((buffer, objdirect::Direct::placed(map, range)))
+            } else if in_place {
+                host()?
+                    .card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+                    .filter(|(_, map)| !map.is_null())
+                    .map(|(buffer, map)| (buffer, objdirect::Direct::new(map)))
             } else {
                 None
             };
             let (buffer, object_direct, slab) = match direct {
-                Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
+                Some((buffer, direct)) => (buffer, Some(Box::new(direct)), None),
                 None => match crate::ownedslab::shadow_buffer(size, false) {
                     Some((buffer, placed)) => (buffer, None, Some(placed)),
                     None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
@@ -4636,6 +4670,65 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
     }
 }
 
+/// The copy of `object` that the title writes itself from now on
+/// (`crate::nativebuf`) and where the CPU maps it: made now if it has none,
+/// with the bytes its memory has. None if it has one the CPU cannot write,
+/// or an upload of it is still to land.
+pub(crate) fn native_copy(object: &Arc<crate::bufobj::Object>) -> Option<(usize, Arc<Shadow>)> {
+    let of_it = |c: &Arc<Shadow>| c.uploaded.as_ref().is_some_and(|o| Arc::ptr_eq(o, object));
+    let mut copy = find(object.start as u64, object.len as u64).filter(of_it)?;
+    if copy.object_direct.is_none() {
+        // Its copy was made before its first lock, where the CPU cannot write. The title's
+        // memory has all its bytes still: another copy takes them, and the lists that read
+        // the old one keep it.
+        forget_copy(object, &copy);
+        copy = find(object.start as u64, object.len as u64).filter(of_it)?;
+    }
+    let map = copy.object_direct.as_deref()?.settled()?;
+    Some((map, copy))
+}
+
+/// `object`'s entry has no copy again if it has `copy` still, and the views
+/// over it are made again at their next use.
+fn forget_copy(object: &Arc<crate::bufobj::Object>, copy: &Arc<Shadow>) {
+    let start = object.start as u64;
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = buffers_mut();
+        map.range_mut((start, 0)..=(start, usize::MAX))
+            .filter(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
+            .filter_map(|(_, e)| e.shadow.take_if(|s| Arc::ptr_eq(s, copy)))
+            .collect()
+    };
+    if !gone.is_empty() {
+        crate::descriptor::stage::changed(start, start + object.len as u64);
+    }
+    gone.into_iter().for_each(crate::host::retire);
+}
+
+/// The copy of the taken buffer `[start, start + len)` the title writes in
+/// place, and where the CPU maps it: made now if `make` and it has none.
+pub(crate) fn native_taken(start: usize, len: usize, make: bool) -> Option<(usize, Arc<Shadow>)> {
+    let copy = if make {
+        find(start as u64, len as u64)?
+    } else {
+        let map = buffers();
+        map.range((start as u64, 0)..=(start as u64, usize::MAX)).map(|(_, e)| e).find(|e| e.taken)?.shadow.clone()?
+    };
+    let map = copy.object_direct.as_deref().filter(|_| copy.taken && copy.start == start as u64)?.settled()?;
+    Some((map, copy))
+}
+
+/// Whether a submission in flight may read what was last written there.
+pub(crate) fn native_in_flight(copy: &Arc<Shadow>) -> bool {
+    copy.object_direct.as_deref().is_some_and(objdirect::Direct::in_flight)
+}
+
+pub(crate) fn native_written(copy: &Arc<Shadow>) {
+    if let Some(direct) = copy.object_direct.as_deref() {
+        direct.written();
+    }
+}
+
 /// A write lock on the buffer object `object` (`crate::bufobj`) closed:
 /// the whole object goes up from title memory to its copy, ordered before
 /// the next submission ([`owned_sends`]); before its first use nothing
@@ -4865,6 +4958,11 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: Arc<Shadow>, why: Upload) {
+    // Written in place by the title, but for a lock from before it was.
+    if shadow.taken && shadow.object_direct.is_some() {
+        shadow.native_fill();
+        return;
+    }
     // `LARP_OBJECT_DIRECT`: a close's bytes written in place where the marks
     // allow it (falls through to the queued upload otherwise).
     if matches!(why, Upload::Written)
@@ -5762,6 +5860,13 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
             // (read here: a close may have said so since the plan) and a
             // buffer object: their bytes go up once, ahead of the next
             // submission, reserved before another thread can find the copy.
+            let native = copy.taken && copy.object_direct.is_some();
+            if native && entry.upload {
+                // Written in title memory since the copy was filled: no
+                // list has it yet.
+                copy.native_fill();
+                entry.upload = false;
+            }
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
             // Reserve the first mapped write before publishing the copy.
             // A close will serialize on its own lock, and the submission

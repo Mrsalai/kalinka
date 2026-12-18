@@ -21,6 +21,7 @@ mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod settings;
+pub mod texpack;
 // Ported from larpcity/larp v1.3.0 (#3179): rescues the title's spatial audio setup when the
 // default endpoint refuses it, which otherwise leaves the game silent.
 pub mod spatial_fallback;
@@ -57,6 +58,12 @@ pub use larp_gpu::tableslots;
 pub use larp_gpu::rootsize;
 pub use larp_gpu::pager;
 pub use larp_gpu::pieces;
+pub use larp_gpu::producers;
+pub use larp_gpu::ledger;
+pub use larp_gpu::callmap;
+pub use larp_gpu::flushlog;
+pub use larp_gpu::slotwords;
+pub use larp_gpu::nativebuf;
 pub use larp_gpu::streamed;
 pub use larp_gpu::tablefill;
 pub use larp_gpu::texevents;

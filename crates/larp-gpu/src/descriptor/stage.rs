@@ -251,6 +251,23 @@ fn numbered(index: u32) -> Option<usize> {
     index.checked_sub(heap.base).filter(|&n| n < heap.slots).map(|n| n as usize)
 }
 
+/// Whether slots `a` and `b` show the same view of per-frame memory: each
+/// binding thread has its own slot for one. For slots a live list names.
+pub(crate) fn same_framed(a: u32, b: u32) -> bool {
+    let of = |index: u32| {
+        let heap = heap()?;
+        let n = numbered_in(heap.base, heap.slots, index)?;
+        let framed = heap.framed.get(n)?.load(Acquire).cast_const();
+        (!framed.is_null()).then(|| live_ref(framed)).filter(|f| f.index == index)
+    };
+    of(a).zip(of(b)).is_some_and(|(a, b)| a.view == b.view)
+}
+
+#[inline]
+pub(crate) fn in_region(index: u32) -> bool {
+    REGION.get().is_some_and(|r| numbered_in(r.base, r.slots, index).is_some())
+}
+
 #[inline]
 pub(crate) fn numbered_in(base: u32, slots: u32, index: u32) -> Option<usize> {
     index.checked_sub(base).filter(|&n| n < slots).map(|n| n as usize)

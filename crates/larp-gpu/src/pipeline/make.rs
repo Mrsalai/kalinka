@@ -2225,7 +2225,8 @@ pub fn wait_until_all_made() {
     feeder();
     set_worker_phase(&AT_PHASES, true);
     sync_driver_compiler_priority(true);
-    while phases_pending(&LISTING, &WAITING) {
+    // (And until the texture packs are made, in the one start that makes them.)
+    while phases_pending(&LISTING, &WAITING) || crate::dstor::packing::active() {
         std::thread::sleep(Duration::from_millis(50));
     }
     set_worker_phase(&AT_PHASES, false);
@@ -2520,7 +2521,11 @@ fn progress(baseline: ProgressCounts) {
             stall.check(waiting, finished, Instant::now(), || report_stall(waiting, finished));
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && !phases_pending(&LISTING, &WAITING) && since.elapsed() >= HOLD_EMPTY {
+                if hold
+                    && !phases_pending(&LISTING, &WAITING)
+                    && !crate::dstor::packing::active()
+                    && since.elapsed() >= HOLD_EMPTY
+                {
                     end_startup();
                     sync_driver_compiler_priority(false);
                     super::blobs::startup_drained();
@@ -2555,10 +2560,19 @@ fn progress(baseline: ProgressCounts) {
             } else {
                 None
             };
-            let state = (text, made, of, pressure);
+            let packing = crate::dstor::packing::progress();
+            let text = match packing {
+                Some(_) if waiting == 0 => ProgressText { headline: "Preparing textures (only once)...", ..text },
+                _ => text,
+            };
+            let state = (text, made, of, pressure, packing);
             if visible && shown != Some(state) {
                 shown = Some(state);
-                crate::overlay::show_progress(progress_panel(text, made, of, pressure));
+                let mut notice = progress_panel(text, made, of, pressure);
+                if let Some((done, of)) = packing.filter(|p| p.1 != 0) {
+                    packing_progress(&mut notice, done, of);
+                }
+                crate::overlay::show_progress(notice);
             } else if !visible && shown.take().is_some() {
                 crate::overlay::hide_top();
             }
@@ -2568,6 +2582,15 @@ fn progress(baseline: ProgressCounts) {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         end_startup();
     }
+}
+
+/// The texture packs, in megabytes of the archives done, of all: in the
+/// line under the headline, and as the bar where no pipelines have it.
+fn packing_progress(notice: &mut larp_overlay::Notice, packed: u64, of: u64) {
+    let larp_overlay::Notice::Progress { detail, done, .. } = notice else { return };
+    let packed = packed.min(of);
+    *detail = Some(format!("Textures {:.1} / {:.1} GB", packed as f64 / 1e3, of as f64 / 1e3));
+    done.get_or_insert((packed, of));
 }
 
 fn progress_panel(text: ProgressText, made: u64, of: u64, pressure: Option<Pressure>) -> larp_overlay::Notice {

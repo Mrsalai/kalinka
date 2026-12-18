@@ -2368,6 +2368,11 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
     FED.get()
 }
 
+/// Where the fed heap starts in title memory, once its card buffer is made.
+pub(crate) fn start() -> Option<u64> {
+    (RANGE[1].load(Ordering::Acquire) != 0).then(|| RANGE[0].load(Ordering::Acquire))
+}
+
 /// The card buffer, with the title range it is of (start, bytes), once it
 /// is made. Lock-free: `fill` initializes [`FED`] and `RANGE[0]` before
 /// releasing `RANGE[1]`.

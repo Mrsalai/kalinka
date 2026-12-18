@@ -1827,6 +1827,7 @@ fn start() {
         let lifetime = WorkerLifetime;
         let worker = move || {
             let _lifetime = lifetime;
+            crate::stacksample::join(crate::stacksample::TRANSLATE);
             TRANSLATOR.set(true);
             let slot = i.min(MOST_THREADS - 1);
             SHARD.set(slot);
@@ -2482,6 +2483,9 @@ macro_rules! plain {
         #[repr(u64)]
         enum Plain { $($op),* , END }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
+            if crate::producers::on() {
+                crate::producers::call(stringify!($name), this, &[$(Word::word($a)),*]);
+            }
             let f = front(this);
             $(Word::retain($a, f);)*
             f.put([Plain::$op as u64, $(Word::word($a)),*]);
@@ -2888,6 +2892,9 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
     if handle == 0 || color.is_null() {
         return;
     }
+    if crate::producers::on() {
+        crate::producers::call("clear_rtv", this, &[]);
+    }
     let count = if rects.is_null() { 0 } else { count };
     let view = record(handle);
     front(this).put_with(
@@ -2908,6 +2915,9 @@ extern "system" fn clear_dsv(
     if handle == 0 {
         return;
     }
+    if crate::producers::on() {
+        crate::producers::call("clear_dsv", this, &[]);
+    }
     let count = if rects.is_null() { 0 } else { count };
     let view = record(handle);
     front(this).put_with(
@@ -2927,6 +2937,9 @@ extern "system" fn copy_texture_region(
 ) {
     if dst.is_null() || src.is_null() {
         return;
+    }
+    if crate::producers::on() {
+        crate::producers::call("copy_texture_region", this, &[]);
     }
     let f = front(this);
     // SAFETY: checked non-null; the title passes copy locations.

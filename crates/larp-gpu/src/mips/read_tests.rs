@@ -20,6 +20,8 @@ fn open_volume() -> u64 {
         found: false,
         found_hashes: None,
         hashes: Hashes::new(),
+        packed: None,
+        opened: std::time::Instant::now(),
     };
     let r = Record {
         range: Range {

@@ -385,6 +385,11 @@ struct Change {
     found_hashes: Option<Arc<Hashes>>,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
+    /// With `crate::texload::compares`: the pack, and where the texture its
+    /// reads are compared with starts.
+    packed: Option<(Arc<crate::texload::Open>, u64)>,
+    /// When it was opened (`crate::texload::landed_after`).
+    opened: std::time::Instant,
 }
 
 /// A handle's record.
@@ -822,6 +827,8 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         found,
         found_hashes,
         hashes: Hashes::new(),
+        packed: None,
+        opened: std::time::Instant::now(),
     });
 }
 
@@ -1038,6 +1045,168 @@ pub fn wants_reads(handle: u64) -> bool {
 pub fn not_read(len: u64) {
     add(READS_SAVED, 1);
     add(READ_BYTES_SAVED, len);
+}
+
+/// Loads the levels of the handle's open change from a texture pack, with no
+/// read of the title's (`crate::texload`): `position` is where the texture
+/// starts in its unpacked archive. False: not taken, the title reads.
+pub fn load_packed(handle: u64, open: &Arc<crate::texload::Open>, position: u64) -> bool {
+    use crate::texload::{Job, old_way};
+    let Some(texture) = crate::texload::texture(open, position) else {
+        old_way("not in the pack");
+        return false;
+    };
+    if !crate::texload::ready() {
+        return false;
+    }
+    let record = &texture.record;
+    let job = with_mips(|m| {
+        let r = mip_record(m, handle).map_err(|_| "no such handle")?;
+        if r.range.cpu_read {
+            return Err("read by the CPU");
+        }
+        let behind = r.changes.len() > 1;
+        let shown = r.shown.as_ref().map(|(base, ..)| *base);
+        let c = r.changes.back_mut().filter(|c| !c.issued).ok_or("no change open")?;
+        if crate::texload::compares() {
+            c.packed = Some((open.clone(), position));
+            return Err("compared");
+        }
+        let (Some(shape), Some(hosted)) = (&c.shape, &c.hosted) else { return Err("no texture") };
+        let d = &shape.layout().desc;
+        let round = |v: u32| v.next_multiple_of(d.block);
+        if (round(d.width), round(d.height), d.mips) != (round(record.width()), round(record.height()), record.mips()) {
+            return Err("another description");
+        }
+        // A handle whose earlier levels never came gets them all.
+        let mut new = c.new;
+        if new.1 < d.mips && !behind && shown.is_none_or(|base| base > new.1) {
+            new = (c.first, d.mips);
+        }
+        let mut units = Vec::new();
+        let mut pieces = Vec::new();
+        for unit in open.pack.units_of(texture) {
+            let levels = record.levels_of(u32::from(unit.entry));
+            if levels.end <= new.0 || levels.start >= new.1 {
+                continue;
+            }
+            let sub = |level| subresource(shape, hosted, level, u32::from(unit.slice));
+            let (Some(first), Some(last)) = (sub(levels.start), sub(levels.end - 1)) else {
+                return Err("levels not in the texture");
+            };
+            if levels.start < new.0 || levels.end > new.1 || last - first + 1 != levels.len() as u32 {
+                return Err("levels cut elsewhere");
+            }
+            units.push((*unit, first, levels.len() as u32));
+            pieces.extend(levels.map(|level| (level, u32::from(unit.slice))));
+        }
+        let (_, slices) = subresource_grid(hosted.desc());
+        if units.is_empty() || pieces.len() as u32 != (new.1 - new.0) * slices {
+            return Err("levels missing");
+        }
+        c.open += 1;
+        Ok(Job {
+            handle,
+            id: c.id,
+            new,
+            hosted: hosted.clone(),
+            pack: open.clone(),
+            units,
+            pieces,
+            asked: std::time::Instant::now(),
+            ticket: crate::texload::ticket(),
+        })
+    });
+    match job {
+        Ok(job) => {
+            crate::texload::give(job);
+            true
+        }
+        Err(why) => {
+            old_way(why);
+            false
+        }
+    }
+}
+
+/// The levels of `job` are in its texture, after `ops`; or they are not
+/// (`landed` false) and the change ends without them.
+pub(crate) fn packed_landed(job: crate::texload::Job, ops: Vec<Op>, landed: bool) {
+    let mut pending = None;
+    with_mips(|m| {
+        let Ok(r) = record_in(&mut m.slots, job.handle) else { return };
+        // Queued under the handles' lock, before a completion it allows.
+        queue(ops);
+        let Some(c) = r.changes.iter_mut().find(|c| c.id == job.id) else { return };
+        if landed {
+            let (_, slices) = subresource_grid(job.hosted.desc());
+            record_pieces(c, job.new, slices, job.pieces);
+        }
+        c.open -= 1;
+        pending = advance_ready(&mut m.store, job.handle, r);
+    });
+    confirm_allocations(pending);
+    // The title may take the levels as read from here on.
+    drop(job.ticket);
+}
+
+/// The upload of a pack's unit: `count` subresources from `first` on, laid
+/// out in `bytes` one after the other.
+pub(crate) fn upload_packed(hosted: &Arc<Hosted>, bytes: &[u8], first: u32, count: u32) -> Option<Op> {
+    let mut end = 0u64;
+    let mut copies = Vec::with_capacity(count as usize);
+    for sub in first..first + count {
+        let (mut f, .., n) = footprint(hosted.desc(), sub)?;
+        f.Offset = end.next_multiple_of(PLACEMENT);
+        end = f.Offset + n;
+        copies.push((sub, f));
+    }
+    if end > bytes.len() as u64 {
+        return None;
+    }
+    let (buffer, at, data) = crate::texevents::upload_memory(bytes.len() as u64)?;
+    // SAFETY: the upload memory holds as many bytes.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+    copies.iter_mut().for_each(|c| c.1.Offset += at);
+    Some(Op::Upload { into: hosted.clone(), buffer, copies })
+}
+
+/// With `crate::texload::compares`: the pieces a read of the title's
+/// brought, by their hashes, against the pack's units.
+fn compare_packed(open: &crate::texload::Open, position: u64, hosted: &Hosted, hashes: &[((u32, u32), u64)]) {
+    let Some(texture) = crate::texload::texture(open, position) else { return };
+    let record = &texture.record;
+    let mut held: Option<((u8, u16), Result<Vec<u8>, String>)> = None;
+    for &((level, slice), hash) in hashes {
+        let unit = open
+            .pack
+            .units_of(texture)
+            .iter()
+            .find(|u| u32::from(u.slice) == slice && record.levels_of(u32::from(u.entry)).contains(&level));
+        let Some(unit) = unit else {
+            crate::texload::compared(false, || format!("level {level} slice {slice} of {record:x?} is in no unit"));
+            continue;
+        };
+        if held.as_ref().is_none_or(|h| h.0 != (unit.entry, unit.slice)) {
+            held = Some(((unit.entry, unit.slice), crate::texload::unpack(open, unit)));
+        }
+        let levels = record.levels_of(u32::from(unit.entry));
+        let place = larp_formats::texpack::places(record, levels.clone()).map(|p| p.0[(level - levels.start) as usize]);
+        let (Some((_, Ok(bytes))), Some(p)) = (&held, place) else {
+            crate::texload::compared(false, || format!("level {level} of {record:x?} is not unpacked"));
+            continue;
+        };
+        let f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: p.offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Depth: p.depth, RowPitch: p.row_pitch, ..Default::default() },
+        };
+        // SAFETY: the unit holds the level where its places say.
+        let mine = unsafe { piece_hash(bytes.as_ptr(), &f, p.rows, u64::from(p.row_bytes)) };
+        crate::texload::compared(mine == hash, || {
+            let d = hosted.desc();
+            format!("level {level} slice {slice} of {record:x?}, {}x{} on the card", d.Width, d.Height)
+        });
+    }
 }
 
 /// The destination of one read of the handle's open change: real memory of
@@ -1483,7 +1652,15 @@ pub fn landed(into: Destination, ok: bool) {
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true);
+            let packed = with_mips_read(|m| {
+                let r = mip_record_ref(m?, handle).ok()?;
+                r.changes.iter().find(|c| c.id == id)?.packed.clone()
+            });
+            let hashes = kept_check() || packed.is_some();
+            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, hashes, true);
+            if let Some((open, position)) = packed {
+                compare_packed(&open, position, &hosted, &d.hashes);
+            }
             if d.upload.is_some() || !d.gpu.is_empty() {
                 made_ahead(&hosted);
             }
@@ -2481,6 +2658,9 @@ fn complete(
     c: Change,
     show: impl FnOnce(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Vec<Op>),
 ) {
+    if !c.found && c.new.0 < c.new.1 {
+        crate::texload::landed_after(c.opened.elapsed());
+    }
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     if hosted.unmade() {
         if c.found && let Some(name) = c.name {

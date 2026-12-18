@@ -8,6 +8,8 @@ mod census;
 mod copyback;
 mod evidence;
 mod first_person_fov;
+mod flush;
+mod matcb;
 mod heap_events;
 mod hooks;
 mod inspect;
@@ -233,6 +235,18 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+    /// Untile and pack a game folder's textures for DirectStorage, once.
+    PrepareTextures {
+        game: PathBuf,
+        /// Where the packs go (about a tenth more than the archives).
+        #[arg(long)]
+        out: PathBuf,
+        /// Only archives whose path holds this.
+        #[arg(long, default_value = "")]
+        only: String,
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -407,6 +421,22 @@ fn main() -> Result<()> {
             shader_manifest::run(paths, out, check, jobs, validation_cache)
         }
         Command::ShaderKey { diff, require_equal } => shader_manifest::key(diff, require_equal),
+        Command::PrepareTextures { game, out, only, jobs } => {
+            let s = larp_hle::texpack::run(&game, &out, &only, jobs, false).map_err(anyhow::Error::msg)?;
+            println!(
+                "{} archives, {} packed before; {} textures, {} left out; {} MB made of {} MB",
+                s.archives,
+                s.kept,
+                s.textures,
+                s.left_out,
+                s.packed_bytes / 1_000_000,
+                s.source_bytes / 1_000_000
+            );
+            match s.stopped {
+                Some(why) => anyhow::bail!("stopped: {why}"),
+                None => Ok(()),
+            }
+        }
         Command::PrepareShaders {
             paths,
             console,

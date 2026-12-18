@@ -290,6 +290,10 @@ pub fn run(
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    larp_hle::producers::start(image.base(), image.info().size_of_image as usize);
+    larp_hle::ledger::start(image.base(), image.info().size_of_image as usize);
+    larp_hle::callmap::start(image.base(), image.info().size_of_image as usize);
+    larp_hle::flushlog::start(image.base(), image.info().size_of_image as usize);
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
@@ -313,6 +317,9 @@ pub fn run(
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
+    crate::flush::install(&hash, image.base());
+    crate::flush::install_ledger(&hash, image.base());
+    crate::matcb::install(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     let rr_at_start = dlss(&hash, &image)?;
     // The upscaler is optional. The GPU is required for CPU-addressed
@@ -323,6 +330,8 @@ pub fn run(
         launch.device_ready()?;
     }
     crate::translate::activate_startup_journal(temp.with_file_name("crashes.log"))?;
+    // Once: the title's textures for DirectStorage, with the pipelines' preparation.
+    larp_hle::texpack::start(title_dir.to_path_buf());
     apply_denoiser_patches(&hash, image.base(), rr_at_start);
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());

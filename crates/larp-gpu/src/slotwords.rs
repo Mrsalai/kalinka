@@ -1,0 +1,710 @@
+//! The native side of binding, beside the original (`LARP_SLOT_WORDS=1`,
+//! with `LARP_FLUSH_LOG`): a twin of the title's view heap with one 32-bit
+//! number per descriptor slot, the number a shader finds the view by.
+//!
+//! The title's fill has just taken each entry's view object from the
+//! context's slots. The number is worked out from the same object, once,
+//! and stored at the entry's slot of the twin. A draw's table at slot
+//! `first` is then the twin from `first` on, with nothing to read, decode
+//! or allocate at the draw.
+//!
+//! The twin lies in card memory the CPU writes, under one raw view that
+//! never changes, and in the PC's memory with what each number is.
+//! `LARP_NATIVE_BIND=compute|all` binds from it where every entry a stage
+//! reads has a number and nothing left to do ([`Why`] counts the others,
+//! which go the old way). `LARP_NATIVE_CHECK=1` makes the old lists too,
+//! binds those and compares. [`compare`] holds each list `crate::draw`
+//! makes of a transient table against the twin, by kind.
+
+use std::fmt::Write;
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::time::Instant;
+
+use larp_shader::emit::{BYTES_IN_HEAP, CONSTANTS_IN_HEAP};
+
+use crate::descriptor::DecodedRecord;
+use crate::descriptor::host::HostHeap;
+
+/// What a number is, in both lists; the last four only natively.
+const KINDS: [&str; 9] =
+    ["null", "bytes", "constants", "view", "own slot", "null constants", "view not made", "constants elsewhere", "not filled"];
+pub(crate) const NULL: usize = 0;
+pub(crate) const BYTES: usize = 1;
+pub(crate) const CONSTANTS: usize = 2;
+pub(crate) const VIEW: usize = 3;
+const OWN: usize = 4;
+pub(crate) const NULL_CONSTANTS: usize = 5;
+const NOT_MADE: usize = 6;
+pub(crate) const ELSEWHERE: usize = 7;
+const NOT_FILLED: usize = 8;
+
+static SAME: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static OTHER: [[AtomicU64; 5]; 9] = [const { [const { AtomicU64::new(0) }; 5] }; 9];
+static DEFERRED: AtomicU64 = AtomicU64::new(0);
+static OWED: AtomicU64 = AtomicU64::new(0);
+static LISTS: AtomicU64 = AtomicU64::new(0);
+/// Uses of a table by a stage: the table's list itself, or a list of the stage's own.
+static USES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Fills, their entries and their time.
+static FILLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static SAID: AtomicU64 = AtomicU64::new(0);
+
+/// The bound view heap's host side, its first slot's address and the twin:
+/// known from the first table compared.
+static HOST: AtomicUsize = AtomicUsize::new(0);
+static START: AtomicU64 = AtomicU64::new(0);
+static TWIN: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+
+#[inline]
+pub fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SLOT_WORDS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Which binds go by the twin: `[compute, graphics]`.
+fn switches() -> [bool; 2] {
+    static ON: OnceLock<[bool; 2]> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_NATIVE_BIND").as_deref().map(str::trim) {
+        Ok("compute") => [true, false],
+        Ok("all") => [true, true],
+        _ => [false, false],
+    })
+}
+
+#[inline]
+pub(crate) fn binds(compute: bool) -> bool {
+    switches()[usize::from(!compute)]
+}
+
+/// Puts `word` at slot `index` of the twin, for an entry found at a bind.
+pub(crate) fn put(index: u32, word: u32) {
+    let (Some(at), Some(card)) = (TWIN.get().and_then(|t| t.get(index as usize)), CARD.get().and_then(Option::as_ref)) else { return };
+    let slot = at.load(Acquire);
+    if slot as u32 != word {
+        // SAFETY: an entry of the mapped twin and of its second half.
+        unsafe {
+            (card.data as *mut u32).add(index as usize).write_volatile(word);
+            (card.data as *mut u32).add(card.slots + index as usize).write_volatile(word);
+        }
+        at.store(slot & !0xFFFF_FFFF | u64::from(word), Release);
+    }
+}
+
+/// The slot of a raw view of `len` bytes at `offset` of `buffer`, the card's
+/// copy of a buffer object of the title's, which its constants are read
+/// through by every list. The slot holds the buffer, so its address names
+/// no other while the slot stands; none past [`CONSTANT_SLOTS`].
+pub(crate) fn constants_slot(host: &HostHeap, buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, offset: u64, len: u64) -> Option<u32> {
+    static MADE: std::sync::RwLock<Option<std::collections::HashMap<(usize, u64, u64), u32>>> = std::sync::RwLock::new(None);
+    let key = (windows::core::Interface::as_raw(buffer) as usize, offset, len);
+    if let Some(&slot) = MADE.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
+        return Some(slot);
+    }
+    let mut made = MADE.write().unwrap_or_else(|e| e.into_inner());
+    let made = made.get_or_insert_default();
+    if let Some(&slot) = made.get(&key) {
+        return Some(slot);
+    }
+    if made.len() >= CONSTANT_SLOTS {
+        return None;
+    }
+    let slot = host.dynamic(1)?;
+    host.raw_at(slot, buffer, offset, len);
+    made.insert(key, slot);
+    CONSTANTS_MADE.store(made.len() as u64, Relaxed);
+    Some(slot)
+}
+const CONSTANT_SLOTS: usize = 4096;
+static CONSTANTS_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the old lists are made beside and compared (`LARP_NATIVE_CHECK=1`).
+#[inline]
+pub(crate) fn checks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_NATIVE_CHECK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether the title's fills are to tell ([`filled`], [`global_filled`]).
+#[inline]
+pub fn fills() -> bool {
+    on() || switches()[0]
+}
+
+/// Why a stage's tables were not bound from the twin.
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+pub(crate) enum Why {
+    NoTwin,
+    Persistent,
+    Halves,
+    Reach,
+    OwnBytes,
+    NotMade,
+    Outside,
+    FirstUse,
+    NotReady,
+    NoEntry,
+    NoHold,
+}
+const WHYS: [&str; 11] = [
+    "no twin", "table nothing described", "halves of a view", "read past the table", "bytes read as a view", "no number", "slot of no kept view",
+    "first use in the list", "work left to do", "no entry", "no hold of the fed heap",
+];
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+static LEFT: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// Entries the old list had otherwise as the title wrote them again after it.
+static REWRITTEN: AtomicU64 = AtomicU64::new(0);
+/// Numbers found again after their view changed.
+static AGAIN: AtomicU64 = AtomicU64::new(0);
+static CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn took(left: Option<Why>) {
+    match left {
+        None => count_here(1, 0, 0),
+        Some(why) => _ = LEFT[why as usize].fetch_add(1, Relaxed),
+    }
+}
+
+/// The twin in the card's memory: its mapping, the slot of the view over it
+/// and the slot of a raw view that reads zeros, both never let go.
+struct Card {
+    data: usize,
+    /// Its slots; the numbers with their shifts ([`packed`]) lie behind them.
+    slots: usize,
+    view: u32,
+    shifted: u32,
+    zeros: u32,
+}
+static CARD: OnceLock<Option<Card>> = OnceLock::new();
+
+/// Entries that keep a stage from the twin, by why and by the memory behind
+/// the view (with [`checks`]): which of the title's memory has to be told of
+/// where it is written, not asked about at a draw.
+static HELD: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+pub(crate) fn held(why: Why, group: u32, texture: bool, handle: u64) {
+    use crate::{bufobj, regions, shadow};
+    if !checks() {
+        return;
+    }
+    let range = match crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) {
+        Some(DecodedRecord::Staged(r)) => crate::descriptor::view_of_record(&r).as_ref().and_then(crate::descriptor::host::buffer_range),
+        Some(DecodedRecord::Constant(address, size)) => Some((address, u64::from(size))),
+        None => None,
+    };
+    let what = match range {
+        _ if texture => "texture".into(),
+        None => "no range".into(),
+        Some((at, len)) => {
+            let (a, l) = (at as usize, len as usize);
+            let place = if regions::in_graphics_heap(a, a + l) {
+                "graphics heap".into()
+            } else if regions::owned(a, l) {
+                "GPU's own".into()
+            } else if regions::in_wc_heap(a, l) {
+                "write-combined heap".into()
+            } else if regions::in_coherent(a, l) {
+                "coherent".into()
+            } else {
+                format!("elsewhere, {:#x}", a >> 28 << 28)
+            };
+            let object = match bufobj::holding(a) {
+                Some(o) if o.in_class() => "object the CPU writes",
+                Some(_) => "object that left the class",
+                None => "no object",
+            };
+            let copy = match shadow::find(at, len) {
+                Some(s) if s.uploaded() => "sent at its unlock",
+                Some(s) if s.writes_stay() => "card's own",
+                Some(s) if s.only_held() => "only held",
+                Some(_) => "mirrored, asked about at each use",
+                None => "no copy",
+            };
+            format!("{place}, {object}, {copy}")
+        }
+    };
+    let key = format!("{}: {} {what}", WHYS[why as usize], ["read", "write", "constants"][group.min(2) as usize]);
+    *HELD.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().entry(key).or_insert(0) += 1;
+}
+
+/// Entries a stage reads that have no number, by table, entry, kind and what
+/// the record is (with [`checks`]).
+static WITHOUT: Mutex<Option<std::collections::HashMap<(u32, u32, usize, u32, u32), (u64, [u64; 4])>>> = Mutex::new(None);
+pub(crate) fn without(table: Option<u32>, k: u32, kind: usize, handle: u64) {
+    if checks() {
+        let r = crate::descriptor::record_words(handle);
+        let key = (table.unwrap_or(u32::MAX), if table.is_some() { k } else { 0 }, kind, (r[1] >> 30) as u32 & 3, (r[2] >> 32) as u32);
+        let key = (key.0, key.1, key.2, key.3, if key.4 >= 0xFFFF_0000 { key.4 } else { 0 });
+        let mut all = WITHOUT.lock().unwrap_or_else(|e| e.into_inner());
+        all.get_or_insert_default().entry(key).or_insert((0, r)).0 += 1;
+    }
+}
+/// Makes the twin for `host`'s heap, whose slot `first` is at `table`.
+/// The title's heap has `slots` slots, more than the host's mirror of it.
+pub(crate) fn make(host: &HostHeap, table: u64, first: u32, slots: u32) {
+    static MAKING: std::sync::Once = std::sync::Once::new();
+    MAKING.call_once(|| {
+        let card = crate::host::twin_buffer(u64::from(slots) * 8).and_then(|(buffer, data)| {
+            let (view, shifted, zeros) = (host.dynamic(1)?, host.dynamic(1)?, host.dynamic(1)?);
+            host.raw_at(shifted, &buffer, u64::from(slots) * 4, u64::from(slots) * 4);
+            host.raw_at(view, &buffer, 0, u64::from(slots) * 4);
+            host.null_raw_at(zeros);
+            // (The view's slot holds the buffer; it lives as long as the run.)
+            std::mem::forget(buffer);
+            Some(Card { data: data as usize, slots: slots as usize, view, shifted, zeros })
+        });
+        tracing::info!(slots, card = card.is_some(), binds = ?switches(), checks = checks(), "slot numbers: the twin of the view heap is made");
+        let _ = CARD.set(card);
+        let _ = TWIN.set((0..slots).map(|_| AtomicU64::new(0)).collect());
+        START.store(table - u64::from(first) * 32, Relaxed);
+        HOST.store(std::ptr::from_ref(host) as usize, Release);
+        let card = CARD.get().and_then(Option::as_ref);
+        let _ = FIXED.set(Fixed {
+            host: std::ptr::from_ref(host) as usize,
+            start: table - u64::from(first) * 32,
+            null: host.title_null(),
+            data: card.map_or(0, |c| c.data),
+            slots: card.map_or(0, |c| c.slots),
+            twin: TWIN.get().map_or(&[], |t| t),
+        });
+    });
+}
+
+/// The slot of the view over the twin, if it is `host`'s; `shifts`: for a
+/// shader that reads the views' shifts in the numbers.
+#[inline]
+pub(crate) fn view(host: &HostHeap, shifts: bool) -> Option<u32> {
+    if HOST.load(Acquire) != std::ptr::from_ref(host) as usize {
+        return None;
+    }
+    CARD.get()?.as_ref().map(|c| if shifts { c.shifted } else { c.view })
+}
+
+/// What the twin says of a slot.
+pub(crate) struct Entry {
+    pub(crate) kind: usize,
+    pub(crate) word: u32,
+    pub(crate) texture: bool,
+    /// Of per-frame memory, which the card's buffer alone holds.
+    pub(crate) framed: bool,
+    /// 0: shader resource, 1: unordered access, 2: constants.
+    pub(crate) group: u32,
+}
+
+const STAMP: u32 = 40;
+fn pack(kind: usize, word: u32, flags: u64, group: usize, moved: u64) -> u64 {
+    moved << STAMP | (group as u64) << 37 | flags | (kind as u64 + 1) << 32 | u64::from(word)
+}
+fn kind_of(slot: u64) -> usize {
+    ((slot >> 32 & 15) as usize).checked_sub(1).unwrap_or(NOT_FILLED)
+}
+
+/// Slot `index`, whose record is at `handle`, with `moved` the count of
+/// staged views moved (`stage::moved`) read before. A number taken under an
+/// older count is asked for again, and stored where it is another now: a
+/// list that read the one before holds that view, which shows the same.
+#[inline]
+pub(crate) fn entry(host: &HostHeap, index: u32, handle: u64, moved: u64, live: &crate::descriptor::stage::Live) -> Option<Entry> {
+    let at = TWIN.get()?.get(index as usize)?;
+    let mut slot = at.load(Acquire);
+    if kind_of(slot) == NOT_MADE || kind_of(slot) == VIEW && slot >> STAMP != moved & 0xFF_FFFF {
+        let record = crate::descriptor::record_words(handle);
+        let (mut kind, mut word, mut flags) = number(host, record);
+        // A view found by its record's words only, made now if none has been.
+        if kind == NOT_MADE
+            && let Some(DecodedRecord::Staged(r)) = crate::descriptor::record_from_words(record)
+            && let crate::descriptor::stage::Got::Staged(taken) = crate::descriptor::stage::take(&r, live)
+        {
+            let framed = !taken.is_texture()
+                && crate::descriptor::host::buffer_range(taken.view()).is_some_and(|(at, len)| crate::heapfeed::holds(at, len));
+            (kind, word) = (VIEW, taken.index());
+            flags = if taken.is_texture() { TEXTURE } else { 0 } | if framed { FRAMED } else { 0 };
+        }
+        let now = pack(kind, word, flags, (slot >> 37 & 3) as usize, moved);
+        if word != slot as u32 || kind != kind_of(slot) {
+            AGAIN.fetch_add(1, Relaxed);
+            let card = CARD.get()?.as_ref()?;
+            // SAFETY: an entry of the mapped twin and of its second half.
+            unsafe {
+                (card.data as *mut u32).add(index as usize).write_volatile(word);
+                (card.data as *mut u32).add(card.slots + index as usize).write_volatile(packed(host, kind, word));
+            }
+        }
+        at.store(now, Release);
+        slot = now;
+    }
+    let (kind, word) = (kind_of(slot), slot as u32);
+    Some(Entry { kind, word, texture: slot & TEXTURE != 0, framed: slot & FRAMED != 0, group: (slot >> 37 & 3) as u32 })
+}
+
+/// The list the old way made for a table bound from slot `first` of the
+/// twin, over the entries the stage names (`bits`).
+pub(crate) fn check(host: &HostHeap, shifts: bool, first: Option<u32>, words: &[u32], bits: &[u64]) {
+    for (at, &word) in words.iter().enumerate() {
+        if bits.get(at / 64).is_none_or(|b| b & 1 << (at % 64) == 0) {
+            continue;
+        }
+        CHECKED[0].fetch_add(1, Relaxed);
+        let slot = first.and_then(|f| TWIN.get()?.get(f as usize + at)).map_or(0, |s| s.load(Acquire));
+        let same = match kind_of(slot) {
+            // Any raw view that reads zeros will do: each list has its own.
+            // (And a view of nothing: each has its own null view of the same shape.)
+            NULL_CONSTANTS => word & (BYTES_IN_HEAP | CONSTANTS_IN_HEAP) == 0
+                && (!crate::descriptor::stage::in_region(word) || host.slot_shape(word) == host.slot_shape(slot as u32)),
+            // A slot of its own a list, over a copy of the same bytes.
+            ELSEWHERE => word & (BYTES_IN_HEAP | CONSTANTS_IN_HEAP) == 0 && !crate::descriptor::stage::in_region(word),
+            kind if shifts => packed(host, kind, slot as u32) == word || {
+                let pack = 3 << larp_shader::emit::SHIFT_PACK_SHIFT;
+                kind == VIEW && packed(host, kind, slot as u32) & pack == word & pack && crate::descriptor::stage::same_framed(slot as u32, word & !pack)
+            },
+            VIEW => slot as u32 == word || crate::descriptor::stage::same_framed(slot as u32, word),
+            _ => slot as u32 == word,
+        };
+        if same {
+            continue;
+        }
+        // The console reads an entry when the card runs the draw: what the table holds by
+        // then counts, where the old list has what it held when the draw was translated.
+        if let Some(first) = first
+            && matches!(kind_of(slot), VIEW | BYTES | CONSTANTS | NULL_CONSTANTS | NULL)
+        {
+            let record = crate::descriptor::record_words(START.load(Relaxed) + (u64::from(first) + at as u64) * 32);
+            let (kind, now, _) = number(host, record);
+            let found = || match crate::descriptor::record_from_words(record) {
+                Some(DecodedRecord::Staged(r)) => crate::descriptor::stage::quick(&r).map(|q| q.index),
+                _ => None,
+            };
+            if kind != NOT_MADE && now == slot as u32 || found() == Some(slot as u32) {
+                REWRITTEN.fetch_add(1, Relaxed);
+                continue;
+            }
+        }
+        if CHECKED[1].fetch_add(1, Relaxed) < 24 {
+            let record = first.map_or([0; 4], |f| crate::descriptor::record_words(START.load(Relaxed) + (u64::from(f) + at as u64) * 32));
+            let staged = match crate::descriptor::record_from_words(record) {
+                Some(DecodedRecord::Staged(r)) => Some(r),
+                _ => None,
+            };
+            let view = staged.as_ref().and_then(crate::descriptor::view_of_record);
+            let quick = staged.as_ref().and_then(crate::descriptor::stage::quick).map(|q| (q.index, q.carried));
+            tracing::warn!(
+                "native bind: entry {at} of slot {first:?}: native {} {:#x}, list {word:#x}; framed {} stamp {:#x} of {:#x}, quick {quick:x?}, shapes {} {}, record {record:x?}, view {view:x?}",
+                KINDS[kind_of(slot)], slot as u32, slot & FRAMED != 0, slot >> STAMP, crate::descriptor::stage::moved() & 0xFF_FFFF,
+                host.slot_shape(slot as u32), host.slot_shape(word & 0x0FFF_FFFF)
+            );
+        }
+    }
+}
+
+/// What a number says beside its kind: the view is of a texture; of
+/// per-frame memory in the fed heap.
+const TEXTURE: u64 = 1 << 36;
+const FRAMED: u64 = 1 << 39;
+
+/// A number as a shader reads it that takes a view's shift in its upper bits
+/// (`HostShader::packed_shifts`).
+fn packed(host: &HostHeap, kind: usize, word: u32) -> u32 {
+    let sh = if kind == VIEW { host.slot_shift(word) } else { 0 };
+    if (1..16).contains(&sh) { word | u32::from(sh >> 2) << larp_shader::emit::SHIFT_PACK_SHIFT } else { word }
+}
+
+/// The number of the view in a record's 32 bytes, its kind and what else it
+/// says ([`TEXTURE`], [`FRAMED`]).
+fn number(host: &HostHeap, record: [u64; 4]) -> (usize, u32, u64) {
+    let (kind, word) = match crate::descriptor::record_from_words(record) {
+        None => (NULL, host.title_null()),
+        Some(DecodedRecord::Staged(r)) => {
+            if let Some((at, len)) = crate::descriptor::stage::carried_bytes(&r)
+                && let Some(units) = host.heap_view(at, len)
+                && crate::heapfeed::holds(at, u64::from(len))
+            {
+                return (BYTES, BYTES_IN_HEAP | units, 0);
+            }
+            match crate::descriptor::stage::quick(&r) {
+                // (A slot carried in the record is of a view of per-frame memory, which lies
+                // in the fed heap: the card's buffer is the only copy of it.)
+                Some(q) => return (VIEW, q.index, if q.texture { TEXTURE } else { 0 } | if q.carried { FRAMED } else { 0 }),
+                None => match nothing(host, &r) {
+                    Some(slot) => (NULL_CONSTANTS, slot),
+                    None => (NOT_MADE, host.title_null()),
+                },
+            }
+        }
+        Some(DecodedRecord::Constant(address, size)) if address == 0 || size == 0 => {
+            match CARD.get().and_then(Option::as_ref) {
+                Some(card) => (NULL_CONSTANTS, card.zeros),
+                None => (ELSEWHERE, host.title_null()),
+            }
+        }
+        Some(DecodedRecord::Constant(address, size)) => {
+            match host.heap_view(address, size).filter(|_| crate::heapfeed::holds(address, u64::from(size))) {
+                Some(units) => (CONSTANTS, CONSTANTS_IN_HEAP | units),
+                None => (ELSEWHERE, host.title_null()),
+            }
+        }
+    };
+    (kind, word, 0)
+}
+
+/// The title's fill of a draw's table by `layout` is done (`04D9EFD0`, and
+/// `04EEC8E0` of async compute).
+///
+/// # Safety
+/// The fill's own arguments, on its thread, right after it. `block`: the
+/// context's table block, or none for the fill that has no slots there.
+pub unsafe fn filled(block: Option<u64>, layout: u64, table: u64) {
+    if fills() && layout != 0 {
+        // SAFETY: as here; the counts this fill reads.
+        unsafe { store(block.map(|b| b - crate::flushlog::BLOCK), layout, table, [&[11], &[13], &[15]]) };
+    }
+}
+
+/// The title's fill of a global block's table (`04FD29E0(context, object)`)
+/// is done, or an entry of it was put in place after (`04E31B30`, without
+/// the context). The title keeps a table a block for each half of the
+/// frames, so what the card may still read is never written.
+///
+/// # Safety
+/// The function's own arguments, on its thread, right after it.
+pub unsafe fn global_filled(context: Option<u64>, object: u64) {
+    if !fills() || object == 0 {
+        return;
+    }
+    // SAFETY: a table object of the title's: its layout and its table.
+    unsafe {
+        let (layout, table) = (((object + 8) as *const u64).read() & !3, ((object + 16) as *const u64).read());
+        if layout != 0 && table != 0 {
+            store(context, layout, table, [&[10, 11], &[12, 13], &[15]]);
+            GLOBALS.fetch_add(1, Relaxed);
+        }
+    }
+}
+static GLOBALS: AtomicU64 = AtomicU64::new(0);
+
+/// The numbers of the table at `table`, from the views in `context`'s slots
+/// (or, without it, from the records in the table), into the twin. `runs`:
+/// where the layout counts its entries, by group.
+unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]) {
+    let Some(f) = FIXED.get().filter(|f| table >= f.start) else { return };
+    let since = timed().then(Instant::now);
+    // SAFETY: the title's one view heap, whose host side lives as long as it.
+    let host = unsafe { &*(f.host as *const HostHeap) };
+    // Before any number is read: one found after a view moved is asked for again.
+    let moved = crate::descriptor::stage::moved();
+    let first = ((table - f.start) / 32) as usize;
+    // SAFETY: the layout the fill has just read: its slots.
+    let all = usize::from(unsafe { ((layout + 8) as *const u16).read_unaligned() }).min(1024);
+    if first + all > f.twin.len() {
+        return;
+    }
+    let twin = &f.twin[first..first + all];
+    let mut words: smallvec::SmallVec<[u32; 64]> = smallvec::smallvec![f.null; all];
+    let mut shifted = words.clone();
+    let mut at = layout + crate::flushlog::ENTRIES;
+    let mut entries = 0;
+    for (group, counts) in runs.into_iter().enumerate() {
+        // SAFETY: as above, its counts.
+        let count: u32 = counts.iter().map(|c| u32::from(unsafe { ((layout + c) as *const u8).read() })).sum();
+        for _ in 0..count {
+            // SAFETY: as above, its entries.
+            let entry = unsafe { (at as *const u32).read_unaligned() };
+            at += 4;
+            entries += 1;
+            let k = (entry >> 16 & 0x3FF) as usize;
+            if k >= all {
+                continue;
+            }
+            // SAFETY: the context's slots as the fill read them; where one is empty, the null
+            // record the fill wrote into the table.
+            let record = unsafe {
+                match context.map(|c| crate::flushlog::record_of(c, group, entry)) {
+                    Some((record, object)) if object != 0 && record != 0 => (record as *const [u64; 4]).read_unaligned(),
+                    _ => crate::descriptor::record_words(table + k as u64 * 32),
+                }
+            };
+            let (kind, word, flags) = number(host, record);
+            (words[k], shifted[k]) = (word, packed(host, kind, word));
+            twin[k].store(pack(kind, word, flags, group, moved), Release);
+        }
+    }
+    if f.data != 0 {
+        // SAFETY: room for the table's slots in the mapped twin. The title fills a table's
+        // slots again only once the card is done with them.
+        unsafe {
+            std::ptr::copy_nonoverlapping(words.as_ptr(), (f.data as *mut u32).add(first), all);
+            std::ptr::copy_nonoverlapping(shifted.as_ptr(), (f.data as *mut u32).add(f.slots + first), all);
+        }
+    }
+    count_here(0, entries, since.map_or(0, |s| s.elapsed().as_nanos() as u64));
+}
+
+/// What every fill reads and nothing writes once made, on lines of its own:
+/// beside the counters each read would fetch a line another thread wrote.
+#[repr(align(128))]
+struct Fixed {
+    host: usize,
+    start: u64,
+    null: u32,
+    data: usize,
+    slots: usize,
+    twin: &'static [AtomicU64],
+}
+static FIXED: OnceLock<Fixed> = OnceLock::new();
+
+/// Whether each fill is timed (with the comparisons, or `LARP_NATIVE_TIME=1`).
+fn timed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() || checks() || std::env::var("LARP_NATIVE_TIME").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Counts a fill (`which` 0: its entries and its time) or a stage bound (1),
+/// a thread for itself; told to the others now and then.
+fn count_here(which: usize, entries: u64, ns: u64) {
+    thread_local!(static MINE: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) });
+    let mut m = MINE.get();
+    if which == 0 {
+        (m[0], m[1], m[2]) = (m[0] + 1, m[1] + entries, m[2] + ns);
+    } else {
+        m[3] += 1;
+    }
+    if m[0] + m[3] >= 512 {
+        (0..3).for_each(|i| _ = FILLS[i].fetch_add(m[i], Relaxed));
+        TAKEN.fetch_add(m[3], Relaxed);
+        m = [0; 4];
+    }
+    MINE.set(m);
+}
+
+/// The slot of a view of nothing, one for each kind the title made, never let
+/// go: such a view shows nothing that could change.
+fn nothing(host: &HostHeap, r: &crate::descriptor::Record) -> Option<u32> {
+    static MADE: Mutex<Vec<((u32, u32), Option<u32>)>> = Mutex::new(Vec::new());
+    let key = (r.i, r.generation);
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, slot)) = made.iter().find(|m| m.0 == key) {
+        return *slot;
+    }
+    let view = crate::descriptor::view_of_record(r);
+    let empty = view.as_ref().filter(|v| match v {
+        crate::descriptor::View::Placed(_, _, desc) => desc[10] == 0 && desc[11] == 0,
+        v => crate::descriptor::stage::of_nothing(v),
+    });
+    let slot = empty.and_then(|v| host.dynamic(1).inspect(|&slot| host.make_null_for(slot, v)));
+    // (Only what is empty is kept here: few records, asked for often.)
+    if slot.is_some() {
+        tracing::info!("slot numbers: a view of nothing, record {:#x} {:#x}, has slot {slot:?} for the run", r.i, r.generation);
+        made.push((key, slot));
+    }
+    slot
+}
+
+/// The list made of the transient table at `table`, slot `first` of the view
+/// heap of `slots` slots: `entries` gives each entry's place in the table,
+/// its number, whether it was put off and whether work is owed for it at
+/// the next use.
+pub(crate) fn compare(
+    host: &HostHeap,
+    (table, first, slots): (u64, u32, u32),
+    layout: u64,
+    entries: impl Iterator<Item = (u32, u32, bool, bool)>,
+) {
+    let Some(twin) = TWIN.get() else {
+        make(host, table, first, slots);
+        return;
+    };
+    if HOST.load(Relaxed) != std::ptr::from_ref(host) as usize {
+        return;
+    }
+    LISTS.fetch_add(1, Relaxed);
+    for (k, word, deferred, owed) in entries {
+        if deferred {
+            DEFERRED.fetch_add(1, Relaxed);
+            continue;
+        }
+        OWED.fetch_add(u64::from(owed), Relaxed);
+        let had = twin.get((first + k) as usize).map_or(0, |s| s.load(Acquire));
+        let (kind, native) = (kind_of(had), had as u32);
+        if kind < NULL_CONSTANTS && native == word {
+            SAME[kind].fetch_add(1, Relaxed);
+            continue;
+        }
+        let is = if word == host.title_null() {
+            NULL
+        } else if word & BYTES_IN_HEAP != 0 {
+            BYTES
+        } else if word & CONSTANTS_IN_HEAP != 0 {
+            CONSTANTS
+        } else if crate::descriptor::stage::in_region(word) {
+            VIEW
+        } else {
+            OWN
+        };
+        OTHER[kind][is].fetch_add(1, Relaxed);
+        if kind < NULL_CONSTANTS && SAID.fetch_add(1, Relaxed) < 24 {
+            tracing::info!(
+                "slot numbers: differ at table {table:#x} layout {layout:#x} entry {k}: native {} {native:#x}, list {} {word:#x}",
+                KINDS[kind], KINDS[is]
+            );
+        }
+    }
+}
+
+/// A stage read a table through the table's own list, or through a copy.
+#[inline]
+pub(crate) fn used(shared: bool) {
+    if on() {
+        USES[usize::from(!shared)].fetch_add(1, Relaxed);
+    }
+}
+
+pub(crate) fn report(frames: u64) {
+    let per = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / frames as f64;
+    if switches()[0] {
+        let mut line = format!("bound natively {:.0}; the old way:", per(&TAKEN));
+        for (n, why) in LEFT.iter().zip(WHYS) {
+            let _ = write!(line, " [{why}] {:.0}", per(n));
+        }
+        let _ = write!(line, "; entries checked {:.0}, wrong {:.3}, rewritten since {:.1}; numbers found again {:.1}; global tables filled {:.1}; constant buffers with a slot {}", per(&CHECKED[0]), per(&CHECKED[1]), per(&REWRITTEN), per(&AGAIN), per(&GLOBALS), CONSTANTS_MADE.load(Relaxed));
+        if let Some(all) = HELD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let mut all: Vec<_> = all.into_iter().collect();
+            all.sort_by_key(|a| std::cmp::Reverse(a.1));
+            let top: String = all.iter().take(22).map(|(k, n)| format!(" [{:.0} {k}]", *n as f64 / frames as f64)).collect();
+            tracing::info!("native bind, what holds stages per frame:{top}");
+        }
+        if let Some(all) = WITHOUT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let mut all: Vec<_> = all.into_iter().collect();
+            all.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
+            let mut top = String::new();
+            for ((table, k, kind, tag, carried), (n, r)) in all.iter().take(14) {
+                let table = if *table == u32::MAX { "a draw's".into() } else { table.to_string() };
+                let _ = write!(top, " [table {table} entry {k}: {} {:.0}, record kind {tag} carries {carried:#x}, {r:x?}]", KINDS[*kind], *n as f64 / frames as f64);
+            }
+            tracing::info!("native bind, entries without a number per frame:{top}");
+        }
+        if !on() {
+            let _ = write!(line, "; fills {:.0}, entries {:.0} in {:.2} ms", per(&FILLS[0]), per(&FILLS[1]), per(&FILLS[2]) / 1e6);
+        }
+        tracing::info!("native bind, stages per frame over {frames} frames: {line}");
+    }
+    if !on() {
+        return;
+    }
+    let mut line = format!(
+        "fills {:.0}, entries {:.0} in {:.2} ms; lists compared {:.0}; same:",
+        per(&FILLS[0]), per(&FILLS[1]), per(&FILLS[2]) / 1e6, per(&LISTS)
+    );
+    for (n, k) in SAME.iter().zip(KINDS).take(5) {
+        let _ = write!(line, " {k} {:.1}", per(n));
+    }
+    line.push_str("; not the same (native, list):");
+    for (row, k) in OTHER.iter().zip(KINDS) {
+        for (n, is) in row.iter().zip(KINDS) {
+            let n = per(n);
+            if n > 0.0 {
+                let _ = write!(line, " [{k}, {is}] {n:.2}");
+            }
+        }
+    }
+    let _ = write!(line, "; put off {:.1}; work owed {:.1}; uses of the table's list {:.0}, of a stage's own {:.0}", per(&DEFERRED), per(&OWED), per(&USES[0]), per(&USES[1]));
+    tracing::info!("slot numbers, per frame over {frames} frames: {line}");
+}
