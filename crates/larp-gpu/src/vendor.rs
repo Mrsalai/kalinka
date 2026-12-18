@@ -103,7 +103,8 @@ impl TranslatorPolicy {
             // cut in spill (heaviest 65 compute programs: 85 KB -> 2.8 KB, RX 6800 driver).
             loop_exit: switch("LARP_LOOP_EXIT", native_amd && family == GpuFamily::Rdna2),
             // Aintor, vodka-rdna #196 (RDNA 3); with loop_exit, 2.8 KB -> 256 B on RDNA 2.
-            loop_tails: switch("LARP_LOOP_TAILS", native_amd),
+            // Default on RDNA 2 only: that is where it was measured (RDNA 3/4 unmeasured).
+            loop_tails: switch("LARP_LOOP_TAILS", native_amd && family == GpuFamily::Rdna2),
             // Per-program profiles and fast float math measured on an RX 6800 (RDNA 2 only).
             rdna2_tuning: switch("LARP_RDNA2_TUNING", native_amd && family == GpuFamily::Rdna2),
             uniform_first_lane: enabled("LARP_UNIFORM_FIRST_LANE"),
@@ -874,7 +875,7 @@ mod tests {
         let facts = TranslatorPolicy::resolve(false, true, GpuFamily::Rdna2, |_| Err(VarError::NotPresent));
         assert!(facts.join_edges && facts.loop_exit && facts.loop_tails && facts.rdna2_tuning);
         let facts = TranslatorPolicy::resolve(false, true, GpuFamily::Rdna3, |_| Err(VarError::NotPresent));
-        assert!(facts.loop_tails && !facts.loop_exit && !facts.rdna2_tuning);
+        assert!(!facts.loop_tails && !facts.loop_exit && !facts.rdna2_tuning);
         assert_eq!(GpuFamily::detect(Vendor::Amd, 0x73f0, ""), GpuFamily::Rdna3);
         assert_eq!(
             TranslationProfile::ALL.map(TranslationProfile::name),
@@ -891,9 +892,9 @@ mod tests {
                     if name == "LARP_JOIN_EDGES" { Ok(setting.into()) } else { Err(VarError::NotPresent) }
                 }).translator;
                 assert_eq!(facts.join_edges, setting == "1" || (setting == "bad" && vendor == Vendor::Amd && !wine));
-                // 0x744c is RDNA 3: tails on native AMD, the loop exit only on RDNA 2.
+                // 0x744c is RDNA 3: loop tails and exit are RDNA 2 defaults only.
                 assert!(!facts.loop_exit && !facts.uniform_first_lane);
-                assert_eq!(facts.loop_tails, vendor == Vendor::Amd && !wine);
+                assert!(!facts.loop_tails);
             }
         }
     }
@@ -915,7 +916,7 @@ mod tests {
             assert_eq!(simulated.facts.wine, fixture.wine);
             use TranslationProfile::*;
             assert_eq!(simulated.facts.join_edges, matches!(profile, Amd | AmdRdna2 | AmdRdna4));
-            assert_eq!(simulated.facts.loop_tails, matches!(profile, Amd | AmdRdna2 | AmdRdna4));
+            assert_eq!(simulated.facts.loop_tails, profile == AmdRdna2);
             assert_eq!(simulated.facts.loop_exit, profile == AmdRdna2);
             assert_eq!(simulated.facts.rdna2_tuning, profile == AmdRdna2);
             assert!(!simulated.facts.uniform_first_lane);

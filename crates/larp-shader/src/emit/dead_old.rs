@@ -666,3 +666,42 @@ fn operand_regs(p: &Program, inst: &crate::ir::Inst) -> Vec<Reg> {
     }
     regs
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{accumulates, crosses, partial};
+    use crate::gfx10::Fields;
+
+    fn plain() -> Fields {
+        Fields::Sopp { imm: 0 }
+    }
+
+    #[test]
+    fn accumulating_writes_read_their_old_value() {
+        for name in ["v_mac_f32", "v_fmac_f32", "v_pk_fmac_f16", "v_dot2c_f32_f16", "v_dot4c_i32_i8"] {
+            assert!(accumulates(name), "{name}");
+        }
+        for name in ["v_fma_f32", "v_add_f32", "v_mul_f32", "v_mad_u32_u24"] {
+            assert!(!accumulates(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn cross_lane_reads_keep_the_old_value() {
+        for name in ["v_readlane_b32", "v_readfirstlane_b32", "v_writelane_b32", "v_permlane16_b32", "v_swizzle_b32", "v_movrel_b32", "v_dpp8_b32", "v_mov_fed_b32"] {
+            assert!(crosses(name, &plain()), "{name}");
+        }
+        assert!(!crosses("v_add_f32", &plain()));
+        assert!(!crosses("v_mul_f32", &plain()));
+    }
+
+    #[test]
+    fn partial_writes_keep_the_old_value() {
+        for name in ["v_add_f16", "v_mul_i16", "v_cvt_u16_f32", "v_load_d16_b32", "v_cvt_f16_f32"] {
+            assert!(partial(name, &plain()), "{name}");
+        }
+        for name in ["v_add_f32", "v_pk_fmac_f16", "v_cvt_f32_f16"] {
+            assert!(!partial(name, &plain()), "{name}");
+        }
+    }
+}

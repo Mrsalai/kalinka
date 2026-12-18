@@ -66,7 +66,7 @@ program and tracing the live values back to the translator's IR:
 | switch | default | what | source |
 |---|---|---|---|
 | `LARP_JOIN_EDGES` | native AMD (unchanged) | leave empty edge blocks out | cool_fox (upstream larp), Aintor vodka-rdna #164 |
-| `LARP_LOOP_TAILS` | native AMD (new) | copy a join reached from several places inside a loop into each predecessor; growth capped at +25 %, all or nothing | Aintor, vodka-rdna #196 |
+| `LARP_LOOP_TAILS` | RDNA 2 (new) | copy a join reached from several places inside a loop into each predecessor; growth capped at +25 %, all or nothing | Aintor, vodka-rdna #196 |
 | `LARP_LOOP_EXIT` | RDNA 2 (new) | a loop that reaches its limit leaves through its own exit, not the shared return | Aintor, vodka-rdna #159 |
 | per-program profiles | RDNA 2 table (new) | CSE / sink / rematerialization variant per program, picked by census | profiles from nerofrizzy's Whiskey; RDNA 2 picks measured here |
 | `LARP_DEAD_OLD` | RDNA 2, four programs (new) | drop the old value of a guarded write whose kept lanes nothing reads | new here |

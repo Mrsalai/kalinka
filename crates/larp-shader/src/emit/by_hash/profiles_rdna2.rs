@@ -1,3 +1,5 @@
+// The entries of `by_hash::PROFILES_RDNA2`: not in `crate::sources()`; each program's cache
+// key takes its profile (`crate::emit::rules_for`, tag 12).
 // RDNA 2 (gfx103x) per-shader optimization profiles, checked before `PROFILES` on RDNA 2 hosts
 // unless `LARP_SHADER_PROFILES` names the program. Picked by compiling every profile of the
 // heaviest compute programs with the installed Radeon driver on an RX 6800 (fast float math on)
