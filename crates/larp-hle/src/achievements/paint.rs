@@ -30,7 +30,10 @@ fn variable_face() -> bool {
     static THERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *THERE.get_or_init(|| {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-        std::path::Path::new(&root).join("Fonts").join("SegUIVar.ttf").is_file()
+        std::path::Path::new(&root)
+            .join("Fonts")
+            .join("SegUIVar.ttf")
+            .is_file()
     })
 }
 
@@ -310,8 +313,16 @@ impl Canvas {
     pub(crate) fn diamond(&mut self, cx: f32, cy: f32, r: f32, rgb: Rgb, facet: Rgb) {
         let w = r * 0.86;
         let crown = cy - r * 0.35;
-        let outline = [(cx - w, crown), (cx - w * 0.55, cy - r), (cx + w * 0.55, cy - r), (cx + w, crown), (cx, cy + r)];
-        self.shape((cx - w, cy - r, cx + w, cy + r), rgb, |x, y| polygon_distance(&outline, x, y));
+        let outline = [
+            (cx - w, crown),
+            (cx - w * 0.55, cy - r),
+            (cx + w * 0.55, cy - r),
+            (cx + w, crown),
+            (cx, cy + r),
+        ];
+        self.shape((cx - w, cy - r, cx + w, cy + r), rgb, |x, y| {
+            polygon_distance(&outline, x, y)
+        });
         // The table's facets: a lighter band across the crown, and the
         // lines down to the point.
         let t = (r * 0.07).max(1.0);
@@ -334,10 +345,18 @@ impl Canvas {
                 })
                 .collect()
         };
-        let back_points = star(r * 0.72, std::f32::consts::FRAC_PI_4 - std::f32::consts::FRAC_PI_2, 0.3);
-        self.shape((cx - r, cy - r, cx + r, cy + r), back, |x, y| polygon_distance(&back_points, x, y));
+        let back_points = star(
+            r * 0.72,
+            std::f32::consts::FRAC_PI_4 - std::f32::consts::FRAC_PI_2,
+            0.3,
+        );
+        self.shape((cx - r, cy - r, cx + r, cy + r), back, |x, y| {
+            polygon_distance(&back_points, x, y)
+        });
         let front = star(r, -std::f32::consts::FRAC_PI_2, 0.28);
-        self.shape((cx - r, cy - r, cx + r, cy + r), rgb, |x, y| polygon_distance(&front, x, y));
+        self.shape((cx - r, cy - r, cx + r, cy + r), rgb, |x, y| {
+            polygon_distance(&front, x, y)
+        });
         self.disc(cx, cy, r * 0.16, mix(rgb, [255, 255, 255], 0.5));
     }
 
@@ -356,14 +375,21 @@ impl Canvas {
                 let (tx, ty) = (side * a.sin(), -a.cos());
                 let (nx, ny) = (side * a.cos(), a.sin());
                 let tilt: f32 = 0.5;
-                let (ux, uy) = (tx * tilt.cos() + nx * tilt.sin(), ty * tilt.cos() + ny * tilt.sin());
+                let (ux, uy) = (
+                    tx * tilt.cos() + nx * tilt.sin(),
+                    ty * tilt.cos() + ny * tilt.sin(),
+                );
                 let (lx, ly) = (x + ux * half_l * 0.6, y + uy * half_l * 0.6);
                 let shade = if i % 2 == 0 { rgb } else { dark };
-                self.shape((lx - half_l, ly - half_l, lx + half_l, ly + half_l), shade, |px, py| {
-                    let (dx, dy) = (px - lx, py - ly);
-                    let (u, v) = (dx * ux + dy * uy, -dx * uy + dy * ux);
-                    (((u / half_l).powi(2) + (v / half_w).powi(2)).sqrt() - 1.0) * half_w
-                });
+                self.shape(
+                    (lx - half_l, ly - half_l, lx + half_l, ly + half_l),
+                    shade,
+                    |px, py| {
+                        let (dx, dy) = (px - lx, py - ly);
+                        let (u, v) = (dx * ux + dy * uy, -dx * uy + dy * ux);
+                        (((u / half_l).powi(2) + (v / half_w).powi(2)).sqrt() - 1.0) * half_w
+                    },
+                );
             }
         }
     }
