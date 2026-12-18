@@ -2653,6 +2653,9 @@ macro_rules! plain {
             if crate::producers::on() {
                 crate::producers::call(stringify!($name), this, &[$(Word::word($a)),*]);
             }
+            if Plain::$op as u64 == Plain::SET_PIPELINE as u64 {
+                crate::listcalls::made(|| crate::listcalls::Call::Pipeline([$(Word::word($a)),*][0]));
+            }
             let f = front(this);
             $(Word::retain($a, f);)*
             f.put([Plain::$op as u64, $(Word::word($a)),*]);
@@ -2998,6 +3001,8 @@ extern "system" fn heaps(this: This, count: u32, items: *const This) {
 }
 fn constants(this: This, op: u64, slot: u32, count: u32, values: *const u32, offset: u32) {
     let count = if values.is_null() { 0 } else { count };
+    // SAFETY: the title passes `count` values.
+    crate::listcalls::made(|| crate::listcalls::Call::Constants(slot, (0..count as usize).map(|k| unsafe { *values.add(k) }).collect()));
     front(this).put_with(
         op,
         &[u64::from(slot) | u64::from(offset) << 32, u64::from(count)],
@@ -3014,6 +3019,7 @@ extern "system" fn graphics_constants(this: This, slot: u32, count: u32, values:
 /// A table bound: with the layout of the fill this thread made just before
 /// (`crate::tablefill::noted`, taken now: it is this thread's).
 fn bind_table(this: This, compute: bool, slot: u32, handle: u64) {
+    crate::listcalls::made(|| crate::listcalls::Call::Table(slot, handle));
     let noted = crate::tablefill::noted(handle);
     front(this).put([
         TABLE,
@@ -3032,6 +3038,7 @@ extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
 /// A root shader resource or unordered access view: with the size the
 /// engine's setter stored on this thread (`crate::rootsize`, taken now).
 fn root_view(this: This, compute: bool, uav: bool, slot: u32, address: u64) {
+    crate::listcalls::made(|| crate::listcalls::Call::View(slot, address));
     let size = state::root_size(compute, uav, slot, address);
     front(this).put([
         ROOT_VIEW,

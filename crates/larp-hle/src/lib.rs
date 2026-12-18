@@ -62,6 +62,7 @@ pub use larp_gpu::producers;
 pub use larp_gpu::ledger;
 pub use larp_gpu::callmap;
 pub use larp_gpu::listcost;
+pub use larp_gpu::listcalls;
 pub use larp_gpu::flushlog;
 pub use larp_gpu::slotwords;
 pub use larp_gpu::nativebuf;
