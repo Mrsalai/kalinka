@@ -70,9 +70,11 @@ program and tracing the live values back to the translator's IR:
 | `LARP_LOOP_EXIT` | RDNA 2 (new) | a loop that reaches its limit leaves through its own exit, not the shared return | Aintor, vodka-rdna #159 |
 | per-program profiles | RDNA 2 table (new) | CSE / sink / rematerialization variant per program, picked by census | profiles from nerofrizzy's Whiskey; RDNA 2 picks measured here |
 | `LARP_DEAD_OLD` | RDNA 2, four programs (new) | drop the old value of a guarded write whose kept lanes nothing reads | new here |
+| `LARP_CSE_LOCAL` | `bools` on RDNA 2 (new) | keep i1 `and`/`or`/`xor` block-local instead of sharing them across blocks (the AMD driver miscompiles the cross-block form of `5a51983c7d66607b`; the two forms are equivalent SSA) | new here |
 | `LARP_AMD_FAST_FP` | on for RDNA 2 (new) | fast float math, as NVIDIA and RDNA 4 already have | VGLALALA vodka-rdna #76 (RDNA 4) |
 
-`=0` turns each one off and `=1` turns it on for any GPU. `LARP_SHADER_PROFILES` still wins over the
+`=0` turns each one off and `=1` turns it on for any GPU (for `LARP_CSE_LOCAL`, `0`/`off`/`none`
+turns the `bools` default off). `LARP_SHADER_PROFILES` still wins over the
 RDNA 2 table. Every switch is part of the shader cache key.
 
 Semantics: join edges and loop tails move no instruction across a lane boundary. The loop exit only
