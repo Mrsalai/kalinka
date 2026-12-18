@@ -73,5 +73,6 @@ pub fn install(hash: &str, base: usize) {
     crate::drawstate::install(base, way);
     if way == 1 {
         crate::draws::install(base);
+        crate::listsync::install(base);
     }
 }

@@ -13,6 +13,7 @@ mod draws;
 mod drawstate;
 mod flush;
 mod graphics;
+mod listsync;
 mod matcb;
 mod heap_events;
 mod hooks;

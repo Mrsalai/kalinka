@@ -70,6 +70,15 @@ pub(crate) fn engine(rva: usize) -> usize {
     BASE.load(Relaxed) + rva
 }
 
+/// Opens a list for `holder`, at its +0x48.
+pub(crate) unsafe fn open_list(holder: usize) {
+    // SAFETY: the engine's function with the holder of a context's list.
+    unsafe {
+        let open: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(OPEN_LIST));
+        open(holder);
+    }
+}
+
 /// The open list of `context`, opened if it is not.
 pub(crate) unsafe fn list_of(context: usize) -> usize {
     // SAFETY: the caller's context.
@@ -78,8 +87,7 @@ pub(crate) unsafe fn list_of(context: usize) -> usize {
         if list != 0 {
             return list;
         }
-        let open: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(OPEN_LIST));
-        open(context + 0x1_2780);
+        open_list(context + 0x1_2780);
         get(context + 0x1_27C8)
     }
 }
