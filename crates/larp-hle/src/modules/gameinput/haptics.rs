@@ -297,10 +297,10 @@ unsafe fn take(group: usize, feedback: super::Feedback) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut()
-            && feedback.allows()
-        {
-            ring.push(left, right);
+        if feedback.allows() {
+            if let Some(ring) = lock().as_mut() {
+                ring.push(left, right);
+            }
         }
     }
 }
@@ -411,7 +411,7 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
             if let Some(ring) = lock().as_mut() {
                 ring.clear();
             }
-        }
+                }
         HapticsSetting::ForceOn => {
             LIVE_DISABLED.store(false, Ordering::Release);
             if PLAYER_STARTED.load(Ordering::Acquire) {
@@ -433,7 +433,7 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
                 if let Some(ring) = lock().as_mut() {
                     ring.clear();
                 }
-            }
+                        }
         }
     }
     true
