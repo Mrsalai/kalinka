@@ -477,6 +477,7 @@ const GLOBALS: &[(&str, &str, &str, Class)] = &[
     ),
     ("emit/by_hash.rs", "sun_tile_pack", "ON", EnvCache("LARP_SUN_TILE_PACK")),
     ("emit/by_hash.rs", "dead_old_of", "SET", EnvCache("LARP_DEAD_OLD")),
+    ("emit/bitcode/opt.rs", "cse_local_mode", "MODE", EnvCache("LARP_CSE_LOCAL")),
     (
         "emit/by_hash.rs",
         "water_taps_enabled",

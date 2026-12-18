@@ -1827,6 +1827,26 @@ impl Module {
             && args.get(2).is_some_and(|&idx| self.int_k(idx).is_some())
     }
 
+    /// `LARP_CSE_LOCAL` (test switch, 12/18): kinds of pure values kept block-local in every
+    /// profile: `handles` (binding handles and their annotations), `bools` (and/or/xor of
+    /// lane bits), `both`. Unset: none.
+    fn cse_local_extra(&self, i: u32) -> bool {
+        let mode = cse_local_mode();
+        if mode == 0 {
+            return false;
+        }
+        match &self.insts[i as usize].op {
+            Op::Call(f, _) if mode & 1 != 0 => {
+                let name = self.funcs[*f as usize].name.as_str();
+                name == "dx.op.createHandleFromBinding" || name == "dx.op.annotateHandle"
+            }
+            Op::Bin(Bin::And | Bin::Or | Bin::Xor, _, _) if mode & 2 != 0 => {
+                matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Int(1))
+            }
+            _ => false,
+        }
+    }
+
     fn is_pressure_local_op(&self, i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Call(f, args) => {
@@ -7242,7 +7262,7 @@ impl Module {
                         consts: &self.consts,
                         fast_fp: self.fast_fp,
                     };
-                    let keep_local = match cfg.cse {
+                    let keep_local = self.cse_local_extra(i) || match cfg.cse {
                         CseScope::AllCrossBlock => false,
                         CseScope::NoFixedCrossBlock => {
                             class == Effect::Reads || self.is_host_table_or_extract(i)
@@ -19392,4 +19412,15 @@ mod pr3145_tests {
         assert_eq!(rlfs.len(), 1, "uniform waveReadLaneFirst should fold, divergent must stay");
         assert_eq!(rlfs[0], rlf_div);
     }
+}
+
+/// `LARP_CSE_LOCAL`: bit 0 handles, bit 1 lane booleans ([`Module::cse_local_extra`]).
+pub(crate) fn cse_local_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_CSE_LOCAL").ok().as_deref().map(str::trim) {
+        Some("handles") => 1,
+        Some("bools") => 2,
+        Some("both") => 3,
+        _ => 0,
+    })
 }
