@@ -472,8 +472,11 @@ fn several_discrete_cards_without_a_unique_memory_leader_are_all_listed() {
 fn probe() -> (Hardware, Inventory) {
     let mut hardware = empty_hardware();
     let root = Path::new("/");
-    let mut inventory = describe(&mut hardware, root, "");
-    if inventory.has_nvidia {
+    // With several DRM cards `vendor_id` is only filled after one is singled
+    // out, so an NVIDIA card next to another vendor is only known from the
+    // loaded driver.
+    let mut nvidia = String::new();
+    if Path::new("/proc/driver/nvidia/version").exists() {
         let mut cmd = std::process::Command::new("/usr/bin/nvidia-smi");
         cmd.args([
             "--query-gpu=pci.bus_id,name,memory.total",
@@ -492,10 +495,11 @@ fn probe() -> (Hardware, Inventory) {
             if let Ok(out) = child.wait_with_output()
                 && out.status.success()
             {
-                inventory = describe(&mut hardware, root, &String::from_utf8_lossy(&out.stdout));
+                nvidia = String::from_utf8_lossy(&out.stdout).into_owned();
             }
         }
     }
+    let inventory = describe(&mut hardware, root, &nvidia);
     if let Ok(kernel) = fs::read_to_string("/proc/sys/kernel/osrelease") {
         hardware
             .os
