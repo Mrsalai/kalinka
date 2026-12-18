@@ -1958,6 +1958,28 @@ fn resolve_bundle_entries(
     true
 }
 
+/// [`resolve_bundle_entries`] with the records read for `bundle.entries`
+/// (one per entry, or none): each entry is given its own record, also after
+/// an entity mask stand-in ([`EntityMaskSlots`]) that needs none.
+fn resolve_bundle_records(
+    bundle: &crate::pipeline::host::BundlePlan,
+    slots: &mut [u32],
+    shifts_out: &mut u32,
+    steady_out: &mut bool,
+    records: &[[u64; 4]],
+    masks: Option<EntityMaskSlots>,
+    mut resolve: impl FnMut(u8, u32, u8, &mut bool, Option<[u64; 4]>) -> Option<(u32, u32)>,
+) -> bool {
+    let mut pre_read = records.iter().copied();
+    resolve_bundle_entries(bundle, slots, shifts_out, steady_out, |table_slot, entry, encoded_shape, steady| {
+        let pre = pre_read.next();
+        if let Some(slot) = masks.and_then(|m| m.slot(table_slot, entry)) {
+            return Some((slot, 0));
+        }
+        resolve(table_slot, entry, encoded_shape, steady, pre)
+    })
+}
+
 /// The arguments one stage resolved, to be cached if every one was steady.
 /// `args` uses `MaybeUninit` so a stage cache miss avoids zero-filling 384
 /// bytes of stack memory on every draw.
@@ -4339,6 +4361,253 @@ fn table_constants(
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
     Ok(Some(Constants::At(buffer.to_owned(), offset, None)))
+}
+
+// Entity masks under the title's own upscaler (TAAU).
+//
+// With FidelityFX/DLSS the title's TAA2 EntityMask pass writes an
+// output-sized mask pair, and the post-processing passes (the Gaussian
+// pyramid's analysis and synthesis, the masked LUT composite) read that
+// pair. With TAAU the TAA2U resolve writes a render-sized pair instead
+// (`larp_shader::emit::TAAU_ENTITY_MASKS`, its stores mapped onto those
+// texels by the translator), and the post-processing passes still bind
+// the output-sized pair, which nothing writes in this mode: on the host
+// it stays empty, and the masked objects (the shop's weapons) vanish.
+// These passes sample with normalized coordinates, so the render-sized
+// pair can stand in for it.
+//
+// The binding is by identity: the title keeps both pairs as long-lived
+// targets, so the resolve's pair stays the producer until the upscaler
+// changes ([`forget_entity_masks`], at the title's frame reset) or one of
+// its textures is released. Nothing here depends on which frame a list
+// is recorded in: the title records a frame's post-processing on other
+// threads, at times before the resolve of the same frame, and the GPU
+// runs them after it in submission order.
+//
+// The passes do not read the resolve's pair itself: the title releases it
+// (to UNDEFINED) in a list it submits between the composite and the blur,
+// so the blur would read a texture whose contents the title has given up.
+// The layer copies the pair into textures of its own ([`MaskCopies`]) at
+// `TAA2:CS_TAA2_CopyEntityMask`, the title's own read of the pair right
+// after the resolve, where the list's barriers have it in a read layout,
+// and the passes read the copies.
+
+/// The pair the resolve writes, and its output size.
+struct EntityMasks {
+    masks: [usize; 2],
+    /// The host copies seen with them: a texture made again at the same
+    /// address is another texture.
+    copies: [std::sync::Weak<crate::resource::HostTexture>; 2],
+    /// The resolve's colour output: the size of the pair it stands in for.
+    output: (u64, u32),
+}
+
+static ENTITY_MASKS: std::sync::Mutex<Option<EntityMasks>> = std::sync::Mutex::new(None);
+
+/// The upscaler may change (`crate::dlss::resetting`): until the resolve
+/// runs again, nothing stands in for the post-processing's pair.
+pub(crate) fn forget_entity_masks() {
+    ENTITY_MASKS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // Lists that still name the copies hold them.
+    MASK_COPIES.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+
+/// `TAA2:CS_TAA2_CopyEntityMask`: reads the resolve's pair (s1+0, s1+8)
+/// after the resolve, behind the title's barrier into a read layout. A
+/// stage notes it once (`crate::pipeline::host::Stage::copies_entity_masks`).
+pub(crate) const ENTITY_MASK_COPY: &str = "b96b3ab77f910800";
+
+/// The layer's copies of the resolve's pair, which the post-processing
+/// passes read in its place. Made at the first copy with TAAU on (two
+/// render-sized textures), again for a pair of another size or format, and
+/// let go with the upscaler ([`forget_entity_masks`]).
+struct MaskCopies {
+    /// Resting in the common state ([`crate::resource::HostTexture::rest`]).
+    textures: [Arc<crate::resource::HostTexture>; 2],
+    /// The sources' width, height and format.
+    made: [(u64, u32, DXGI_FORMAT); 2],
+    /// The host copies of the pair last copied: until the next copy, the
+    /// pair the copies show.
+    from: [std::sync::Weak<crate::resource::HostTexture>; 2],
+}
+
+static MASK_COPIES: std::sync::Mutex<Option<MaskCopies>> = std::sync::Mutex::new(None);
+
+/// Whether a copy reads a title texture in host layout `layout` (the
+/// list's at that point, [`HostList::layout_of_now`]) with no barrier of the
+/// layer's: a read layout entered with shader-resource access, which the
+/// layer's barriers widen with copy-source access and the copy's sync
+/// (`crate::barriers` `side`). Not the common layouts, whose access is the
+/// title's barrier's alone, nor UNDEFINED (no contents).
+fn mask_copy_reads(layout: Option<u32>) -> bool {
+    use crate::barriers::{ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, LAYOUT_COMMON, holds};
+    layout.is_some_and(|l| !matches!(l, LAYOUT_COMMON | 18 | 24) && holds(l, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE))
+}
+
+#[test]
+fn mask_copies_read_only_a_read_layout() {
+    use crate::barriers::{LAYOUT_COMMON, LAYOUT_COPY_DEST, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS};
+    // GENERIC_READ (the title's SHADER_RESOURCE on the host) and its
+    // direct and compute queue forms.
+    for layout in [1, 19, 25] {
+        assert!(mask_copy_reads(Some(layout)), "{layout}");
+    }
+    // The resolve's, the title's release's, the common ones, and
+    // SHADER_RESOURCE (no copy access), or none known.
+    for layout in [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED, LAYOUT_COMMON, 18, 24, 6, LAYOUT_COPY_DEST] {
+        assert!(!mask_copy_reads(Some(layout)), "{layout}");
+    }
+    assert!(!mask_copy_reads(None));
+}
+
+/// A texture of the layer's own like `source` (a mask of the resolve's
+/// pair), resting in the common state.
+fn mask_copy_texture(source: &ID3D12Resource) -> Option<Arc<crate::resource::HostTexture>> {
+    let host = crate::host::host()?;
+    // SAFETY: a live texture.
+    let mut desc = unsafe { source.GetDesc() };
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    desc.Alignment = 0;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a texture.
+    let result = unsafe {
+        host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+    };
+    if let Err(e) = result {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(%e, width = desc.Width, height = desc.Height, format = desc.Format.0,
+                "TAAU entity masks: a copy of the resolved pair could not be made (said once)");
+        });
+        return None;
+    }
+    let made = made?;
+    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &made);
+    Some(Arc::new(crate::resource::HostTexture::own(made, D3D12_RESOURCE_STATE_COMMON.0 as u32)))
+}
+
+/// `larp_shader::emit::TAAU_RESOLVE` as pipelines name their programs.
+pub(crate) const TAAU_RESOLVE: &str = "22f4971293b8fdcc";
+
+/// The passes that read the output-sized pair: Gaussian pyramid analysis
+/// and synthesis with entity mask, and `PS_CompositeNMBMaskedLUTs`. Where
+/// they bind it is found by its size and format, not assumed. A stage
+/// notes it once (`crate::pipeline::host::Stage::entity_masks`).
+pub(crate) const MASK_CONSUMERS: [&str; 3] = ["e74dbeaae430a85e", "f28ad0bf8b158acc", "31d25b75128c30a0"];
+
+/// The two formats of the pair, in the resolve's order (R8G8B8A8_UNORM,
+/// R8G8_UNORM).
+const MASK_FORMATS: [u32; 2] = [28, 49];
+
+type MaskDesc = (u64, u32, u32, u32, u32);
+
+/// Which of the producer's pair `x`, a texture a consumer reads, stands
+/// for: one of the output size, one mip, in that mask's format. The pair
+/// is at most the output size (equal at a render scale of 1).
+fn mask_stand_in(producer: [MaskDesc; 2], output: (u64, u32), x: MaskDesc) -> Option<usize> {
+    let (ow, oh) = output;
+    let fits = producer.iter().zip(MASK_FORMATS).all(|(&(w, h, d, m, f), format)| {
+        w > 0 && h > 0 && w <= ow && h <= oh && (d, m, f) == (1, 1, format)
+    });
+    if !fits || producer[0].0 != producer[1].0 || producer[0].1 != producer[1].1 {
+        return None;
+    }
+    MASK_FORMATS.iter().position(|&f| x == (ow, oh, 1, 1, f))
+}
+
+/// Of the views a consumer reads that [`mask_stand_in`] matched (by mask:
+/// table root parameter, entry, texture, view words), the pair that plays
+/// the masks' role: exactly one view of each mask, in one table, the second
+/// two descriptors after the first, as every consumer binds them (the blur
+/// at s0+0/s0+16, the composite at s1+88/s1+104). Anything else (a scene
+/// or other input of the same size and format, more than one candidate)
+/// is left alone.
+fn mask_role<T: Copy>(found: &[Vec<(u8, u32, usize, T)>; 2]) -> Option<[(u8, u32, usize, T); 2]> {
+    let ([a], [b]) = (found[0].as_slice(), found[1].as_slice()) else {
+        return None;
+    };
+    (a.0 == b.0 && a.1.checked_add(2) == Some(b.1)).then_some([*a, *b])
+}
+
+#[test]
+fn mask_role_needs_one_adjacent_pair() {
+    let v = |slot, entry| (slot, entry, 0x10 * entry as usize, ());
+    assert!(mask_role(&[vec![v(0, 0)], vec![v(0, 2)]]).is_some());
+    assert!(mask_role(&[vec![v(1, 11)], vec![v(1, 13)]]).is_some());
+    // An SDR scene input in the first mask's format makes it ambiguous.
+    assert!(mask_role(&[vec![v(1, 11), v(1, 38)], vec![v(1, 13)]]).is_none());
+    assert!(mask_role(&[vec![v(1, 11)], vec![]]).is_none());
+    assert!(mask_role(&[vec![v(1, 11)], vec![v(0, 13)]]).is_none());
+    assert!(mask_role(&[vec![v(1, 11)], vec![v(1, 12)]]).is_none());
+    assert!(mask_role(&[vec![v(1, 13)], vec![v(1, 11)]]).is_none());
+}
+
+#[test]
+fn mask_stand_in_needs_a_scaled_pair_and_an_output_sized_view() {
+    let a = (1706, 960, 1, 1, 28);
+    let b = (1706, 960, 1, 1, 49);
+    let out = (2560, 1440);
+    assert_eq!(mask_stand_in([a, b], out, (2560, 1440, 1, 1, 28)), Some(0));
+    assert_eq!(mask_stand_in([a, b], out, (2560, 1440, 1, 1, 49)), Some(1));
+    // Other textures the passes read: the scene, the LUTs, other sizes.
+    assert_eq!(mask_stand_in([a, b], out, (2560, 1440, 1, 1, 10)), None);
+    assert_eq!(mask_stand_in([a, b], out, (1706, 960, 1, 1, 28)), None);
+    assert_eq!(mask_stand_in([a, b], out, (2560, 1440, 1, 2, 28)), None);
+    // Any ratio, one axis alone (1.5x, 2x, 3x, dynamic resolution).
+    for (w, h) in [(1280, 720), (853, 480), (2560, 1080), (2559, 1440)] {
+        let p = [(w, h, 1, 1, 28), (w, h, 1, 1, 49)];
+        assert_eq!(mask_stand_in(p, out, (2560, 1440, 1, 1, 49)), Some(1));
+    }
+    // A render scale of 1: the resolve's pair is still the one written.
+    let n = [(2560, 1440, 1, 1, 28), (2560, 1440, 1, 1, 49)];
+    assert_eq!(mask_stand_in(n, out, (2560, 1440, 1, 1, 28)), Some(0));
+    // A pair that is not the resolve's: swapped, mismatched or larger.
+    assert_eq!(mask_stand_in([b, a], out, (2560, 1440, 1, 1, 28)), None);
+    assert_eq!(mask_stand_in([a, (1280, 720, 1, 1, 49)], out, (2560, 1440, 1, 1, 28)), None);
+    let big = [(3840, 2160, 1, 1, 28), (3840, 2160, 1, 1, 49)];
+    assert_eq!(mask_stand_in(big, out, (2560, 1440, 1, 1, 28)), None);
+}
+
+/// A consumer draw's stand-in views: (table root parameter, entry, slot).
+#[derive(Clone, Copy, Default)]
+struct EntityMaskSlots {
+    swaps: [(u8, u32, u32); 4],
+    len: usize,
+}
+
+impl EntityMaskSlots {
+    fn push(&mut self, table: u8, entry: u32, slot: u32) -> bool {
+        let Some(s) = self.swaps.get_mut(self.len) else {
+            return false;
+        };
+        *s = (table, entry, slot);
+        self.len += 1;
+        true
+    }
+
+    fn slot(&self, table: u8, entry: u32) -> Option<u32> {
+        self.swaps[..self.len].iter().find(|s| (s.0, s.1) == (table, entry)).map(|s| s.2)
+    }
+}
+
+#[test]
+fn entity_mask_slots_answer_only_their_entries() {
+    let mut m = EntityMaskSlots::default();
+    assert!(m.push(1, 11, 22));
+    assert!(m.push(1, 13, 33));
+    assert_eq!(m.slot(1, 11), Some(22));
+    assert_eq!(m.slot(1, 13), Some(33));
+    assert_eq!(m.slot(1, 12), None);
+    assert_eq!(m.slot(0, 11), None);
+    assert!(m.push(0, 0, 1) && m.push(0, 2, 2));
+    assert!(!m.push(0, 4, 3));
+}
+
+#[test]
+fn taau_resolve_names_the_translator_hash() {
+    assert_eq!(TAAU_RESOLVE, format!("{:016x}", larp_shader::emit::TAAU_RESOLVE));
 }
 
 /// Diagnostics: the hash of the program of `pipeline` translated as `t`.
@@ -7390,7 +7659,8 @@ impl State {
                 + stage.promoted_table_srvs.len()
                 + usize::from(stage.promoted_bundle.is_some())
                 + stage.promoted_cbvs.len();
-            let stage_cache_eligible = promoted_cache_on
+            // An entity mask consumer's views are chosen at each draw, never cached.
+            let stage_cache_eligible = promoted_cache_on && !stage.entity_masks
                 && promoted_read_only
                 && promoted_total_args > 0
                 && promoted_total_args <= PROMOTED_STAGE_MAX_ARGS
@@ -7499,6 +7769,15 @@ impl State {
                         self.staged_memo.observe_move(moved);
                         self.prepare_table_srv_cache(refresh_key, stage_seq, moved);
                     }
+                    let masks = if stage.entity_masks
+                        && (!stage.promoted_table_srvs.is_empty() || stage.promoted_bundle.is_some())
+                    {
+                        let table = stage.promoted_table_srvs.iter().map(|&(_, slot, entry, _, _)| (slot, entry));
+                        let bundle = stage.promoted_bundle.iter().flat_map(|b| &b.entries).map(|&(_, _, slot, entry, _)| (slot, entry));
+                        self.entity_mask_slots(list, heap, host, heap_key, compute, table.chain(bundle))
+                    } else {
+                        None
+                    };
                     let mut seen_synced = true;
                     if !stage.promoted_table_srvs.is_empty() {
                         let mut tsrv_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; PROMOTED_BATCH];
@@ -7531,6 +7810,12 @@ impl State {
                         for (idx, &(shift_idx, table_slot, entry, encoded_shape, param)) in
                             stage.promoted_table_srvs.iter().enumerate()
                         {
+                            if let Some(slot) = masks.and_then(|m| m.slot(table_slot, entry)) {
+                                let handle = host.gpu_handle(slot);
+                                // SAFETY: list-owned SRV in the currently bound heap.
+                                unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
+                                continue;
+                            }
                             let mut steady = true;
                             let pre_read = (idx < 32 && tsrv_valid & (1u32 << idx) != 0).then(|| tsrv_records[idx]);
                             let Some((handle, bias)) = self
@@ -7578,6 +7863,7 @@ impl State {
                             compute,
                             bundle,
                             ResourceType::Srv,
+                            masks,
                             &mut promoted_srv_shifts,
                             &mut seen_synced,
                             &mut steady,
@@ -7669,6 +7955,7 @@ impl State {
                             compute,
                             uav_bundle,
                             ResourceType::Uav,
+                            None,
                             &mut promoted_srv_shifts,
                             &mut uav_synced,
                             &mut unused_steady,
@@ -8661,6 +8948,12 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        if p.stages.iter().any(|s| s.taau_resolve) {
+            self.note_entity_masks();
+        }
+        if p.stages.iter().any(|s| s.copies_entity_masks) {
+            self.copy_entity_masks(list);
+        }
         self.observe_rr_dispatch(p);
         let asked = [x, y, z];
         let groups = if threads { groups_of(p, asked) } else { asked };
@@ -9616,6 +9909,210 @@ impl State {
             View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
             _ => None,
         }
+    }
+
+    /// After the TAAU resolve's bind: its mask pair and output size become
+    /// the producer ([`EntityMasks`]). A resolve that binds null mask views
+    /// (the title does on some frames) leaves the last pair standing: its
+    /// liveness is checked by the host copies at each consumer draw.
+    fn note_entity_masks(&self) {
+        let get = |(slot, index): (u8, u32)| self.resolve_table_resource(true, slot, index * 8);
+        let [a, b] = larp_shader::emit::TAAU_ENTITY_MASKS.map(get);
+        let pin = crate::resource::held_texture;
+        let Some(hc) = get(larp_shader::emit::TAAU_RESOLVED_COLOR).and_then(pin) else {
+            return;
+        };
+        let (Some(a), Some(b)) = (a.filter(|&a| a != 0), b.filter(|&b| b != 0)) else {
+            return;
+        };
+        let (Some(ha), Some(hb)) = (pin(a), pin(b)) else {
+            return;
+        };
+        let copy = |h: &crate::resource::Held| crate::resource::host_copy_made(h.get());
+        let (Some(ca), Some(cb)) = (copy(&ha), copy(&hb)) else {
+            return;
+        };
+        let (ow, oh, ..) = hc.description();
+        let mut noted = ENTITY_MASKS.lock().unwrap_or_else(|e| e.into_inner());
+        let same = noted.as_ref().is_some_and(|n| {
+            n.masks == [a, b]
+                && n.output == (ow, oh)
+                && n.copies[0].upgrade().is_some_and(|c| std::sync::Arc::ptr_eq(&c, &ca))
+                && n.copies[1].upgrade().is_some_and(|c| std::sync::Arc::ptr_eq(&c, &cb))
+        });
+        if same {
+            return;
+        }
+        *noted = Some(EntityMasks {
+            masks: [a, b],
+            copies: [std::sync::Arc::downgrade(&ca), std::sync::Arc::downgrade(&cb)],
+            output: (ow, oh),
+        });
+    }
+
+    /// At `CS_TAA2_CopyEntityMask`'s dispatch ([`ENTITY_MASK_COPY`]): when
+    /// it reads the resolve's pair, and the list's barriers have the pair
+    /// in a read layout here, the pair is copied into [`MaskCopies`] ahead of
+    /// the dispatch. The title reads it here: whatever it does with the pair
+    /// afterwards, the post-processing reads the copies, which the GPU fills
+    /// before it in submission order.
+    fn copy_entity_masks(&self, list: &HostList) {
+        let noted = ENTITY_MASKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|n| (n.masks, n.copies.clone()));
+        let Some((masks, copies)) = noted else { return };
+        if [0, 8].map(|dword| self.resolve_table_resource(true, 1, dword)) != masks.map(Some) {
+            return;
+        }
+        let live = |i: usize| {
+            let copy = crate::resource::host_copy_made(masks[i] as This)?;
+            Arc::ptr_eq(&copy, &copies[i].upgrade()?).then_some(copy)
+        };
+        let (Some(a), Some(b)) = (live(0), live(1)) else { return };
+        let sources = [a, b];
+        let layouts = sources.each_ref().map(|c| list.layout_of_now(c, 0));
+        if !layouts.iter().all(|&l| mask_copy_reads(l)) {
+            once!(?layouts, "TAAU entity masks: the resolved pair is not in a read layout at its copy, not copied (said once)");
+            return;
+        }
+        let made = sources.each_ref().map(|c| {
+            // SAFETY: a live texture.
+            let d = unsafe { c.texture.GetDesc() };
+            (d.Width, d.Height, d.Format)
+        });
+        let mut kept = MASK_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.as_ref().is_none_or(|k| k.made != made) {
+            kept.take();
+            let (Some(a), Some(b)) = (mask_copy_texture(&sources[0].texture), mask_copy_texture(&sources[1].texture)) else {
+                return;
+            };
+            *kept = Some(MaskCopies { textures: [a, b], made, from: Default::default() });
+        }
+        let Some(k) = kept.as_mut() else { return };
+        const COPY_SOURCE: u32 = 0x800;
+        for (i, source) in sources.iter().enumerate() {
+            list.uses(masks[i] as This, source, COPY_SOURCE);
+            // A consumer draw earlier in this list left the copy in a read
+            // state (`HostList::own_use`): back at rest for the barriers below.
+            list.uses(masks[i] as This, &k.textures[i], 0);
+        }
+        list.flush_pending_barriers();
+        let [to_a, to_b] = k.textures.each_ref().map(|t| &t.texture);
+        let (rest, dest) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        use crate::host::transition;
+        // SAFETY: an open list and live textures, the sources in a read
+        // layout with copy access (above); the copies return to rest.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(to_a, rest, dest), transition(to_b, rest, dest)]);
+            list.list.CopyResource(to_a, &sources[0].texture);
+            list.list.CopyResource(to_b, &sources[1].texture);
+            list.list.ResourceBarrier(&[transition(to_a, dest, rest), transition(to_b, dest, rest)]);
+        }
+        list.hold(Box::new(k.textures.clone()));
+        k.from = sources.each_ref().map(Arc::downgrade);
+    }
+
+    /// For a consumer pass ([`MASK_CONSUMERS`]): stand-in views of the
+    /// resolve's pair for the promoted SRVs (`candidates`: table root
+    /// parameter, entry) that view the output-sized pair. `None` leaves the
+    /// title's views.
+    fn entity_mask_slots(
+        &mut self,
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        compute: bool,
+        candidates: impl Iterator<Item = (u8, u32)>,
+    ) -> Option<EntityMaskSlots> {
+        let noted = ENTITY_MASKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|n| (n.masks, n.copies.clone(), n.output));
+        // No pair: not TAAU (or no resolve yet).
+        let (masks, copies, output) = noted?;
+        let pin = crate::resource::held_texture;
+        let live = |i: usize| {
+            let held = pin(masks[i])?;
+            let copy = crate::resource::host_copy_made(held.get())?;
+            std::sync::Arc::ptr_eq(&copy, &copies[i].upgrade()?).then_some(held)
+        };
+        // Released or made again: until the next resolve notes its pair.
+        let (Some(ha), Some(hb)) = (live(0), live(1)) else {
+            return None;
+        };
+        let producer = [ha.description(), hb.description()];
+        static REDIRECTED: std::sync::Once = std::sync::Once::new();
+        let mut found: [Vec<(u8, u32, usize, Option<[u32; 10]>)>; 2] = [Vec::new(), Vec::new()];
+        for (table_slot, entry) in candidates {
+            let Some(&Root::Table(base)) = self.roots_ref(compute).get(usize::from(table_slot)) else {
+                continue;
+            };
+            // A record of the bound heap only, as the promoted views read it.
+            if base == 0 || heap.index(base).is_none() || entry >= view_records_in(heap, base) {
+                continue;
+            }
+            let Some(View::Shader(x, words)) = crate::descriptor::view(base + u64::from(entry) * 32) else {
+                continue;
+            };
+            let Some(held) = pin(x) else { continue };
+            if let Some(i) = mask_stand_in(producer, output, held.description()) {
+                found[i].push((table_slot, entry, x, words));
+            }
+        }
+        let Some(pair) = mask_role(&found) else {
+            if REDIRECTED.is_completed() {
+                once!(?producer, ?output,
+                    "TAAU entity masks: a consumer draw binds no single mask pair after a redirected one (said once)");
+            }
+            return None;
+        };
+        // The copies of the pair noted, once one was taken.
+        let copied = MASK_COPIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|k| {
+            let from = |i: usize| match (k.from[i].upgrade(), copies[i].upgrade()) {
+                (Some(copied), Some(noted)) => Arc::ptr_eq(&copied, &noted),
+                _ => false,
+            };
+            (from(0) && from(1)).then(|| k.textures.clone())
+        });
+        let Some(copied) = copied else {
+            if REDIRECTED.is_completed() {
+                once!(?producer, "TAAU entity masks: a consumer draw finds no copy of the resolved pair (said once)");
+            }
+            return None;
+        };
+        let mut out = EntityMaskSlots::default();
+        let consumer = pair.map(|(_, _, x, _)| x);
+        for (i, (table_slot, entry, x, words)) in pair.into_iter().enumerate() {
+            if x == masks[i] {
+                // The title binds the resolve's own pair: nothing to stand in.
+                continue;
+            }
+            // The passes sample normalized coordinates: the consumer's view
+            // (its format and component mapping) of the copy of the
+            // resolve's texture.
+            let view = View::Shader(masks[i], words);
+            let copy = &copied[i];
+            let slot = self.single(heap_key, host).and_then(|slot| {
+                let made = self.finish_held_view(heap_key, slot, host.make_held_own(slot, &copy.texture, &view)).ok()?;
+                matches!(made, HeldViewKind::Made).then_some(slot)
+            })?;
+            const SHADER_READ: u32 = 0x40 | 0x80;
+            list.uses(masks[i] as This, copy, SHADER_READ);
+            out.push(table_slot, entry, slot);
+        }
+        // The title binds the resolve's own pair: its views stand.
+        if out.len == 0 {
+            return None;
+        }
+        REDIRECTED.call_once(|| {
+            tracing::debug!(?producer, ?output, consumer = format_args!("{:#x} {:#x}", consumer[0], consumer[1]),
+                "TAAU entity masks: post-processing reads the resolved pair");
+        });
+        Some(out)
     }
 
     fn observe_rr_dispatch(&self, p: &HostPipeline) {
@@ -10591,12 +11088,13 @@ impl State {
         compute: bool,
         bundle: &crate::pipeline::host::BundlePlan,
         kind: ResourceType,
+        masks: Option<EntityMaskSlots>,
         shifts_out: &mut u32,
         seen_synced: &mut bool,
         steady_out: &mut bool,
     ) -> Option<u32> {
         let mut records_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; BUNDLE_RECORDS];
-        let can_cache_records = kind == ResourceType::Srv && staged_here.is_some() && self.flags.bundle_record_cache;
+        let can_cache_records = masks.is_none() && kind == ResourceType::Srv && staged_here.is_some() && self.flags.bundle_record_cache;
         let records: &[[u64; 4]] = if (can_cache_records || bundle.entries.len() >= 2)
             && let Some(filled) = self.read_bundle_records_uninit(compute, heap, bundle, &mut records_buf)
         {
@@ -10621,16 +11119,17 @@ impl State {
         let slots = bundle_slots(bundle.count, &mut inline, &mut wide);
         // Cache only the bundle's contribution, never shifts from earlier roots.
         let mut shifts = 0;
-        let mut pre_read = records.iter().copied();
-        let all = resolve_bundle_entries(
+        let all = resolve_bundle_records(
             bundle,
             slots,
             &mut shifts,
             steady_out,
-            |table_slot, entry, encoded_shape, steady| {
+            records,
+            masks,
+            |table_slot, entry, encoded_shape, steady, pre_read| {
                 self.promoted_table_view_slot(
                     list, host, heap, heap_key, staged_here, compute, table_slot, entry, encoded_shape, kind,
-                    true, pre_read.next(), seen_synced, steady,
+                    true, pre_read, seen_synced, steady,
                 )
             },
         );
@@ -17975,6 +18474,25 @@ mod promoted_stage_cache_tests {
         assert_eq!(state.table_srv_slot_cache[&HELD_KEY].slot, 11);
         assert_eq!(holds, [9, 10, 11]);
         assert_eq!(state.singles.remaining, 12..15);
+    }
+
+    #[test]
+    fn bundle_records_stay_with_their_entries_after_a_mask_stand_in() {
+        let bundle = crate::pipeline::host::BundlePlan {
+            param: 3,
+            count: 4,
+            entries: (0..4).map(|i| (i, 0xFF, 1, 11 + u32::from(i), 2)).collect(),
+        };
+        let records: Vec<[u64; 4]> = (0..4).map(|i| [i; 4]).collect();
+        let mut masks = EntityMaskSlots::default();
+        assert!(masks.push(1, 11, 70) && masks.push(1, 13, 71));
+        let mut slots = [u32::MAX; 4];
+        let all = resolve_bundle_records(&bundle, &mut slots, &mut 0, &mut true, &records, Some(masks), |_, entry, _, _, pre| {
+            assert_eq!(pre, Some([u64::from(entry - 11); 4]), "entry {entry} got another entry's record");
+            Some((entry, 0))
+        });
+        assert!(all);
+        assert_eq!(slots, [70, 12, 71, 14]);
     }
 
     #[test]

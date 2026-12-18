@@ -2226,6 +2226,29 @@ impl HostHeap {
         self.make_held_with(index, view, make_shaped)
     }
 
+    /// Makes slot `index` (a single slot of a list) a view of `texture`, a
+    /// texture of the layer's own, by the words of `like`, a title view of a
+    /// texture of its size and format (`crate::draw`'s entity mask copies).
+    pub(crate) fn make_held_own(
+        &self,
+        index: u32,
+        texture: &ID3D12Resource,
+        like: &View,
+    ) -> Result<HeldView, UploadUnavailable> {
+        let View::Shader(_, Some(words)) = like else {
+            return self.make_held_with(index, like, |_, _| Ok(None));
+        };
+        self.make_held_with(index, like, |_, at| {
+            let (Some(host), Some(desc)) = (host(), event_srv(texture, words)) else {
+                return Ok(None);
+            };
+            // SAFETY: a live texture and a slot of our heap.
+            unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+            crate::shows::wrote(at, Some(texture), "as a view of an entity mask copy");
+            Ok(Some((Some(texture.clone()), 0, srv_desc_shape(Some(&desc), Some(texture)))))
+        })
+    }
+
     /// Makes slot `index` (a single slot of a list) from `view`, forcing a
     /// typed buffer UAV to be created as a raw (`DXGI_FORMAT_R32_TYPELESS |
     /// D3D12_BUFFER_UAV_FLAG_RAW`, `UAV_SHAPE | 11`) view so promoted

@@ -103,8 +103,7 @@ pub(crate) struct ResourceDesc {
 }
 
 impl ResourceDesc {
-    /// Diagnostics: width, height, depth or slices, levels and format.
-    #[cfg(feature = "diagnostics")]
+    /// Width, height, depth or slices, levels and format.
     pub(crate) fn brief(&self) -> (u64, u32, u32, u32, u32) {
         (self.width, self.height, u32::from(self.depth_or_array_size), u32::from(self.mip_levels), self.format)
     }
@@ -2428,6 +2427,12 @@ pub(crate) struct Held(This);
 unsafe impl Send for Held {}
 
 impl Held {
+    /// The held resource's width, height, depth or slices, levels and
+    /// format ([`ResourceDesc::brief`]).
+    pub(crate) fn description(&self) -> (u64, u32, u32, u32, u32) {
+        resource(self.0).desc.brief()
+    }
+
     pub(crate) fn get(&self) -> This {
         self.0
     }
