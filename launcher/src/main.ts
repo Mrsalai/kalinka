@@ -232,6 +232,11 @@ function wireEvents(): void {
         if (target.id === 'play-profile') selectTab('Settings')
         showProfileEditor('create')
       }
+    } else if (target.dataset.protonPick !== undefined) {
+      if (!target.value) return
+      const input = el<HTMLInputElement>('runner-proton')
+      if (input) input.value = target.value
+      void editRunner('proton', target.value).catch(error => setNotice(error, true))
     } else if (target.dataset.runnerField) {
       void editRunner(target.dataset.runnerField, target.value).catch(error => setNotice(error, true))
     } else if (target.dataset.mod && target instanceof HTMLInputElement) {

@@ -105,6 +105,7 @@ export interface PlatformFacts {
   cacheDir: string
   logs: string
   runnerChoices: LinuxOptions['runner'][]
+  protonVersions?: { name: string; path: string }[]
   defaultPins: LinuxOptions['pins']
   pickers: [string, 'directory' | 'fileOrDirectory' | 'file' | 'exe'][]
   prefixes: [string, string] | null

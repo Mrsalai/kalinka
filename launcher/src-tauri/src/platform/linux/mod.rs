@@ -11,10 +11,12 @@ mod launch;
 pub(crate) use launch::RunningChild;
 mod legacy_config;
 mod paths;
+mod proton;
 mod runner;
 pub(crate) use hardware::detect;
 pub(crate) use legacy_config::{accept, candidate, prior, ready};
 pub(crate) use paths::*;
+pub(crate) use proton::{discover as discover_proton, ProtonVersion};
 pub(crate) use runner::*;
 use std::{path::Path, process::Command};
 pub(crate) fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -44,6 +46,7 @@ pub(crate) fn host_facts(
     ];
     f.required_checks = vec!["gamefiles", "shaders", "setup"];
     f.runner_choices = vec!["proton", "wine"];
+    f.proton_versions = discover_proton(&crate::platform::Environment::capture());
     f.default_pins = Options::default().pins;
     f.pickers = vec![
         ("gameDir", "fileOrDirectory"),
