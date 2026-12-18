@@ -25,6 +25,7 @@ use crate::heapfeed::heap_scatter_enabled as heap_scatter_on;
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod present_window;
 mod sweepfree;
 pub(crate) mod sendprep;
 
@@ -17329,10 +17330,11 @@ impl Meter {
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
+            let window = present_window::summarize(&times);
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
                  {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; \
-                 total interval {} us",
+                 total interval {} us; window_fps={:.2} over_33_3_ms={} over_66_7_ms={}",
                 times.len(),
                 at(&times, 0.0),
                 at(&times, 0.5),
@@ -17342,7 +17344,10 @@ impl Meter {
                 at(&steps, 0.5),
                 at(&steps, 0.95),
                 at(&steps, 1.0),
-                times.iter().map(|&us| u64::from(us)).sum::<u64>(),
+                window.total_us,
+                window.fps,
+                window.over_33_3_ms,
+                window.over_66_7_ms,
             );
         }
         times.clear();

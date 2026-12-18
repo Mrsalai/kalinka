@@ -4,6 +4,14 @@ Start with the actual regression and a decision criterion. Examples include a fr
 
 ## A repeatable comparison
 
+The host log's `times between presents` line reports `window_fps` for the
+same intervals as its percentiles. The next FPS line samples only the
+last second. For a run, divide the sum of interval counts by the sum of
+their durations in seconds. Sum `over_33_3_ms` and `over_66_7_ms` separately
+and divide each by the total minutes. Both thresholds are strict and a
+gap over 66.7 ms counts in both. These are host presents before generated
+frames, not display scanouts.
+
 1. Record build IDs and source state, CPU, GPU and driver, RAM, OS, power mode, display, profile, resolution, graphics preset, RT, upscaling, frame generation, cap, VSync, cache state and monitoring method. Compare matching configurations. Use isolated test data.
 2. Choose one scene, save fixture, camera path, input script and duration. Verify seat, camera unlock, menu state and input context. Separate loading and first-run compilation from steady play. Keep the same sampler. No concurrent builds or other captures.
 3. Warm both builds equally for warm runs. Alternate order across repeats. Aim for at least three valid runs per build and retain each run. For a rare hitch compare total observation time too. Keep raw captures out of Git.
