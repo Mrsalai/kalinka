@@ -1,6 +1,7 @@
 //! The engine's draws at its platform layer, replaced
 //! (`LARP_NATIVE_GRAPHICS=1`): `00274750(context, indices, first, base)` and
-//! `0248CE00` with instances too, the mesh dispatch `0555E640(context,
+//! `0248CE00` with instances too, `000BFA70(context, vertices, instances,
+//! first)`, the mesh dispatch `0555E640(context,
 //! groups)`, and the six with their arguments in card memory.
 //!
 //! Each prepares in the same way ([`prepare`]): the engine's own hook, then
@@ -58,6 +59,43 @@ extern "system" fn instanced(context: usize, indices: u32, instances: u32, first
     }
 }
 
+/// Fans and quads, which D3D12 has not, are drawn as triangles with an index
+/// buffer of the engine's made for them.
+extern "system" fn vertices(context: usize, count: u32, instances: u32, first: u32) {
+    const FAN: usize = 0x75E_77D0;
+    const QUADS: usize = 0x75E_77C8;
+    const INDICES: usize = 0x1_2638;
+    // SAFETY: as above.
+    unsafe {
+        let (buffer, indices) = match get::<u8>(context + 0x1_237D) {
+            6 => (FAN, count.wrapping_mul(3).wrapping_sub(6)),
+            0x13 => (QUADS, count.wrapping_mul(6) / 4),
+            _ => {
+                if let Some(list) = prepare(context) {
+                    method!(list, 0x60, u32, u32, u32, u32)(list, count, instances, first, 0);
+                }
+                return;
+            }
+        };
+        // (Bit 24 of what changed, at +0x12520.)
+        let bind = |b: usize| {
+            put(context + INDICES, b);
+            put(context + 0x1_2523, get::<u8>(context + 0x1_2523) | 1);
+        };
+        let before = get::<usize>(context + INDICES);
+        let buffer = get::<usize>(engine(buffer));
+        if before != buffer {
+            bind(buffer);
+        }
+        if let Some(list) = prepare(context) {
+            method!(list, 0x68, u32, u32, u32, u32, u32)(list, indices, instances, 0, first, 0);
+        }
+        if get::<usize>(context + INDICES) != before {
+            bind(before);
+        }
+    }
+}
+
 extern "system" fn mesh(context: usize, groups: u32) {
     // SAFETY: as above.
     unsafe {
@@ -95,12 +133,12 @@ const FOUR: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
 const FIVE: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57];
 const MESH: &[u8] = &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28];
 
-static ORIGINAL: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
-
 /// Replaces them in the image at `base`, the build `crate::graphics` knows.
 /// Call before the title runs.
 pub fn install(base: usize) {
-    let hooks: [(usize, &'static [u8], usize); 9] = [
+    static ORIGINAL: [AtomicUsize; 10] = [const { AtomicUsize::new(0) }; 10];
+    let hooks: [(usize, &'static [u8], usize); 10] = [
+        (0xB_FA70, FOUR, vertices as *const () as usize),
         (0x27_4750, FOUR, indexed as *const () as usize),
         (0x248_CE00, FOUR, instanced as *const () as usize),
         (0x555_E640, MESH, mesh as *const () as usize),
@@ -111,7 +149,16 @@ pub fn install(base: usize) {
         (0x248_D500, FIVE, indirect_at::<1> as *const () as usize),
         (0x555_E800, FIVE, indirect_at::<2> as *const () as usize),
     ];
-    for ((at, entry, hook), original) in hooks.into_iter().zip(&ORIGINAL) {
+    replace(base, hooks.into_iter().zip(&ORIGINAL));
+}
+
+/// Functions by offset and first bytes, with ours and where the old one's
+/// start goes.
+pub(crate) fn replace(
+    base: usize,
+    hooks: impl Iterator<Item = ((usize, &'static [u8], usize), &'static AtomicUsize)>,
+) {
+    for ((at, entry, hook), original) in hooks {
         // SAFETY: offsets of this exact image, whose bytes are compared
         // first; no title code runs yet.
         match unsafe { larp_loader::detour(base + at, entry, &[], hook, original) } {
