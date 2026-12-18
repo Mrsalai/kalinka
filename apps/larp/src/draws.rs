@@ -1,0 +1,122 @@
+//! The engine's draws at its platform layer, replaced
+//! (`LARP_NATIVE_GRAPHICS=1`): `00274750(context, indices, first, base)` and
+//! `0248CE00` with instances too, the mesh dispatch `0555E640(context,
+//! groups)`, and the six with their arguments in card memory.
+//!
+//! Each prepares in the same way ([`prepare`]): the engine's own hook, then
+//! the draw state (`00032520`) or only the bindings (`00032130`), by what
+//! changed. Then it is one call of the list. Without a pipeline bound
+//! (+0x32148 of the context) nothing is drawn.
+
+use std::sync::atomic::AtomicUsize;
+
+use crate::compute::{SEND_BARRIERS, arguments_at, arguments_of, collect, engine, execute, get, list_of, method, put};
+
+const STATE: usize = 0x3_2520;
+const BINDINGS: usize = 0x3_2130;
+/// Signatures of one indexed draw, one draw and one mesh dispatch.
+const DRAWS: [usize; 3] = [0x75E_75D8, 0x75E_75E0, 0x75E_75F8];
+
+/// Before a draw of `context`. Its open list; none without a pipeline.
+unsafe fn prepare(context: usize) -> Option<usize> {
+    // SAFETY: the context of this thread; the engine's functions with their
+    // arguments.
+    unsafe {
+        let list = list_of(context);
+        let bits = collect(context, 0);
+        let now = get::<u64>(context + 0x1_2520);
+        const BOTH: u64 = 0x70_0000_F0FF;
+        if now != 0 {
+            let more = get::<u64>(context + 0x20);
+            put(context + 0x20, 0u64);
+            put(context + 0x1_2528, get::<u64>(context + 0x1_2528) | more);
+            put(context + 0x1_2520, 0u64);
+            let flush: extern "system" fn(usize, u64) =
+                std::mem::transmute(engine(if now & !BOTH != 0 { STATE } else { BINDINGS }));
+            flush(context, now | more);
+        }
+        if bits & BOTH != 0 {
+            put(context + 0x1_2528, get::<u64>(context + 0x1_2528) | BOTH);
+        }
+        put(context + 0x1_21A4, 1u8);
+        let barriers: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(SEND_BARRIERS));
+        barriers(context + 0x1_2780);
+        (get::<u64>(context + 0x3_2148) != 0).then_some(list)
+    }
+}
+
+extern "system" fn indexed(context: usize, indices: u32, first: u32, base: i32) {
+    instanced(context, indices, 1, first, base);
+}
+
+extern "system" fn instanced(context: usize, indices: u32, instances: u32, first: u32, base: i32) {
+    // SAFETY: called as the engine calls its function.
+    unsafe {
+        if let Some(list) = prepare(context) {
+            method!(list, 0x68, u32, u32, u32, i32, u32)(list, indices, instances, first, base, 0);
+        }
+    }
+}
+
+extern "system" fn mesh(context: usize, groups: u32) {
+    // SAFETY: as above.
+    unsafe {
+        if let Some(list) = prepare(context) {
+            method!(list, 0x408, u32, u32, u32)(list, groups, 1, 1);
+        }
+    }
+}
+
+/// Arguments at `offset` of a buffer object.
+extern "system" fn indirect<const KIND: usize>(context: usize, buffer: usize, offset: u32) {
+    // SAFETY: as above, and the buffer object passed.
+    unsafe {
+        if let Some(list) = prepare(context) {
+            let (resource, at) = arguments_of(buffer, offset);
+            execute(list, DRAWS[KIND], resource, at);
+        }
+    }
+}
+
+/// Arguments at an address of the frame's memory.
+extern "system" fn indirect_at<const KIND: usize>(context: usize, address: u64) {
+    // SAFETY: as above.
+    unsafe {
+        if let Some(list) = prepare(context) {
+            let (resource, at) = arguments_at(address);
+            execute(list, DRAWS[KIND], resource, at);
+        }
+    }
+}
+
+/// First pushes of the functions: r15, r14, r13, r12; r15, r14, r12, rsi,
+/// rdi; and r14, rsi, rdi, rbx with the frame's allocation.
+const FOUR: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+const FIVE: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57];
+const MESH: &[u8] = &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28];
+
+static ORIGINAL: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
+
+/// Replaces them in the image at `base`, the build `crate::graphics` knows.
+/// Call before the title runs.
+pub fn install(base: usize) {
+    let hooks: [(usize, &'static [u8], usize); 9] = [
+        (0x27_4750, FOUR, indexed as *const () as usize),
+        (0x248_CE00, FOUR, instanced as *const () as usize),
+        (0x555_E640, MESH, mesh as *const () as usize),
+        (0x248_D000, FOUR, indirect::<0> as *const () as usize),
+        (0x248_D350, FOUR, indirect::<1> as *const () as usize),
+        (0x4E3_3E10, FOUR, indirect::<2> as *const () as usize),
+        (0x248_D1B0, FIVE, indirect_at::<0> as *const () as usize),
+        (0x248_D500, FIVE, indirect_at::<1> as *const () as usize),
+        (0x555_E800, FIVE, indirect_at::<2> as *const () as usize),
+    ];
+    for ((at, entry, hook), original) in hooks.into_iter().zip(&ORIGINAL) {
+        // SAFETY: offsets of this exact image, whose bytes are compared
+        // first; no title code runs yet.
+        match unsafe { larp_loader::detour(base + at, entry, &[], hook, original) } {
+            Ok(()) => tracing::info!("native graphics: title+{at:#x} is replaced"),
+            Err(e) => tracing::error!("native graphics: title+{at:#x} not replaced: {e}"),
+        }
+    }
+}

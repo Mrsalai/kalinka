@@ -70,4 +70,7 @@ pub fn install(hash: &str, base: usize) {
         Ok(()) => tracing::info!("native graphics: title+{TABLES:#x} is {}", if way == 1 { "replaced" } else { "compared" }),
         Err(e) => tracing::error!("native graphics: title+{TABLES:#x} not replaced: {e}"),
     }
+    if way == 1 {
+        crate::draws::install(base);
+    }
 }
