@@ -8,5 +8,7 @@
 pub mod abc;
 pub mod bcpack;
 pub mod gfx;
+pub mod texpack;
 pub mod texture;
+pub mod ttpf;
 pub mod xma;
