@@ -5193,6 +5193,24 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// Fast path for [`Self::reset`] when `self` was just swapped in from the
+    /// already-cleared `SPARE_STATES` pool (`list::take_payload`) or created
+    /// fresh via `State::default()` when the pool was empty.
+    pub(crate) fn reset_clean(&mut self, pipeline: This) {
+        debug_assert!(
+            self.dynamic.is_empty()
+                && self.held.is_empty()
+                && self.host_pipeline == 0
+                && self.part == 0
+                && !self.tables_gone
+                && !self.dirty_targets
+        );
+        // `State::default()` starts with `pending_replay = false`, whereas
+        // `State::clear()` sets it to `true` for deferred graphics replay.
+        self.pending_replay = true;
+        self.pipeline = pipeline as usize;
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its
@@ -15686,6 +15704,36 @@ mod promoted_stage_cache_tests {
         assert_eq!(lookup(&mut state, 1), Some((set, 0)));
         assert_eq!(state.promoted_stage_cache.entry(set, 0).args[0].value, 41);
         assert_eq!(lookup(&mut state, 3), Some((set, 1)));
+    }
+
+    #[test]
+    fn reset_clean_matches_reset_on_fresh_default_and_cleared_states() {
+        let fake_pso = 0x1234_5678usize as This;
+
+        // Pool-empty fallback path: `spare_state()` returns `State::default()`
+        // where `pending_replay` starts `false`. Both `reset` and `reset_clean`
+        // must leave `pending_replay == true` immediately after reset.
+        let mut via_reset = State::default();
+        let mut via_clean = State::default();
+        assert!(!via_reset.pending_replay);
+        assert!(!via_clean.pending_replay);
+        via_reset.reset(fake_pso);
+        via_clean.reset_clean(fake_pso);
+        assert!(via_reset.pending_replay);
+        assert_eq!(via_clean.pending_replay, via_reset.pending_replay);
+        assert_eq!(via_clean.pipeline, via_reset.pipeline);
+        assert_eq!(via_clean.part, via_reset.part);
+        assert_eq!(via_clean.tables_gone, via_reset.tables_gone);
+        assert_eq!(via_clean.dirty_targets, via_reset.dirty_targets);
+
+        // Recycled-pool path: `clear()` followed by `reset_clean()`.
+        let mut recycled = State::default();
+        recycled.set_quad_mask(0x55);
+        recycled.clear();
+        recycled.reset_clean(fake_pso);
+        assert!(recycled.pending_replay);
+        assert_eq!(recycled.pipeline, fake_pso as usize);
+        assert!(recycled.quad_mask.is_none());
     }
 
     #[test]
