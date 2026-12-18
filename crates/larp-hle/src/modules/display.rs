@@ -323,6 +323,19 @@ fn save_screenshot() -> Screenshot {
     let path = folder.join(format!("{local_id}.png"));
     larp_core::policy::ensure_outside_repo(&path)?;
     write_new(&path, |file| file.write_all(&captured.png))?;
+    if let Some(tiff) = captured.tiff {
+        let tiff_path = folder.join(format!("{local_id}.tif"));
+        larp_core::policy::ensure_outside_repo(&tiff_path)?;
+        write_new(&tiff_path, |file| file.write_all(&tiff))?;
+        tracing::info!(
+            path = %tiff_path.display(),
+            width = captured.width,
+            height = captured.height,
+            pre_tonemap_hdr = captured.pre_tonemap_hdr,
+            %local_id,
+            "screenshot: saved 16-bit TIFF"
+        );
+    }
     if let Some(exr) = captured.exr {
         let exr_path = folder.join(format!("{local_id}.exr"));
         larp_core::policy::ensure_outside_repo(&exr_path)?;

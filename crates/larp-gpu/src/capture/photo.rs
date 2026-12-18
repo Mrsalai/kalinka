@@ -26,6 +26,13 @@ pub fn raw_enabled() -> bool {
         .is_some_and(|v| v != "0" && !v.is_empty() && !v.eq_ignore_ascii_case("false"))
 }
 
+/// Whether Capture One / Photoshop–ready auto-metered 16-bit wide-latitude TIFF
+/// (`.tif`) capture is enabled (`LARP_PHOTO_TIFF=1`).
+pub fn tiff_enabled() -> bool {
+    std::env::var_os("LARP_PHOTO_TIFF")
+        .is_some_and(|v| v != "0" && !v.is_empty() && !v.eq_ignore_ascii_case("false"))
+}
+
 /// Optional photo resolution multiplier (`LARP_PHOTO_SCALE`, clamped to `1.0..=4.0`).
 /// Values > 1.0 apply high-precision linear-light Lanczos-3 upscaling to both
 /// the `.exr` RAW and `.png` output (e.g. `2` produces 3840x2160 from 1080p).
@@ -151,12 +158,14 @@ pub(crate) struct PhotoFrame {
     pub(crate) raw_scene: Option<RawSceneReadback>,
 }
 
-/// Captured full-resolution photo bundle: always includes a `.png`, and when
-/// `LARP_PHOTO_RAW=1` also includes a 32-bit float linear OpenEXR (`.exr`).
+/// Captured full-resolution photo bundle: always includes a `.png`, plus
+/// optional 32-bit float linear OpenEXR (`.exr`, `LARP_PHOTO_RAW=1`) and/or
+/// auto-metered 16-bit wide-latitude TIFF (`.tif`, `LARP_PHOTO_TIFF=1`).
 pub struct CapturedPhoto {
     pub id: u64,
     pub png: Vec<u8>,
     pub exr: Option<Vec<u8>>,
+    pub tiff: Option<Vec<u8>>,
     pub width: u32,
     pub height: u32,
     pub pre_tonemap_hdr: bool,
@@ -268,26 +277,29 @@ pub fn capture_png() -> Result<(u64, Vec<u8>)> {
     Ok((captured.id, captured.png))
 }
 
-/// Captures a Photo Mode frame: returns `.png` (and 32-bit float linear `.exr`
-/// when `LARP_PHOTO_RAW=1`), applying `LARP_PHOTO_SCALE` if > 1.0.
+/// Captures a Photo Mode frame: returns `.png`, plus optional `.exr`
+/// (`LARP_PHOTO_RAW=1`) and/or 16-bit auto-metered `.tif` (`LARP_PHOTO_TIFF=1`),
+/// applying `LARP_PHOTO_SCALE` if > 1.0.
 pub fn capture_photo() -> Result<CapturedPhoto> {
-    let want_raw = raw_enabled();
+    let want_exr = raw_enabled();
+    let want_tiff = tiff_enabled();
+    let want_hdr = want_exr || want_tiff;
     let scale = photo_scale();
-    let (id, receive) = PHOTOS.request(false, want_raw)?;
+    let (id, receive) = PHOTOS.request(false, want_hdr)?;
     let photo = PHOTOS.wait(id, receive, PRESENT_TIMEOUT)?;
-    photo.encode_bundle(id, want_raw, scale, false)
+    photo.encode_bundle(id, want_exr, want_tiff, scale, false)
 }
 
 /// Captures a UI-free scene frame (for in-game Phone Camera and Handheld Camera):
 /// prefers the pre-tonemap linear HDR DLSS output, falling back to the UI-free
-/// scene plane. Returns `.png` + `.exr` (when `LARP_PHOTO_RAW=1`), scaled by
-/// `LARP_PHOTO_SCALE`.
+/// scene plane. Returns `.png` + optional `.exr`/`.tif`, scaled by `LARP_PHOTO_SCALE`.
 pub fn capture_raw_scene() -> Result<CapturedPhoto> {
-    let want_raw = raw_enabled();
+    let want_exr = raw_enabled();
+    let want_tiff = tiff_enabled();
     let scale = photo_scale();
     let (id, receive) = PHOTOS.request(true, true)?;
     let photo = PHOTOS.wait(id, receive, PRESENT_TIMEOUT)?;
-    photo.encode_bundle(id, want_raw, scale, true)
+    photo.encode_bundle(id, want_exr, want_tiff, scale, true)
 }
 
 fn pixel_size(format: DXGI_FORMAT) -> Result<usize> {
@@ -370,7 +382,8 @@ impl PhotoFrame {
     fn encode_bundle(
         &self,
         id: u64,
-        want_raw: bool,
+        want_exr: bool,
+        want_tiff: bool,
         scale: f32,
         prefer_raw_for_png: bool,
     ) -> Result<CapturedPhoto> {
@@ -395,7 +408,7 @@ impl PhotoFrame {
         };
         let pre_tonemap_hdr = raw_decoded.is_some();
 
-        let (exr, raw_scaled) = if want_raw {
+        let (exr, tiff, raw_scaled) = if want_exr || want_tiff {
             let (rw, rh, rrgb) = match raw_decoded {
                 Some(v) => v,
                 None => self.decode_backbuffer_linear()?,
@@ -406,10 +419,15 @@ impl PhotoFrame {
             } else {
                 rrgb
             };
-            let exr_bytes = super::exr::encode_exr_f32(dw, dh, &scaled)?;
-            (Some(exr_bytes), Some((dw, dh, scaled)))
+            let exr_bytes = want_exr
+                .then(|| super::exr::encode_exr_f32(dw, dh, &scaled))
+                .transpose()?;
+            let tiff_bytes = want_tiff
+                .then(|| super::exr::encode_tiff16_auto_metered(dw, dh, &scaled))
+                .transpose()?;
+            (exr_bytes, tiff_bytes, Some((dw, dh, scaled)))
         } else {
-            (None, raw_decoded)
+            (None, None, raw_decoded)
         };
 
         let (png, width, height) = if prefer_raw_for_png {
@@ -467,6 +485,7 @@ impl PhotoFrame {
             id,
             png,
             exr,
+            tiff,
             width,
             height,
             pre_tonemap_hdr,

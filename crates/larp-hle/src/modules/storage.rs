@@ -300,6 +300,7 @@ mod photo_export {
         let live_raw = if capture_live_raw
             && clean.to_ascii_uppercase().starts_with("GA4")
             && (larp_gpu::capture::photo::raw_enabled()
+                || larp_gpu::capture::photo::tiff_enabled()
                 || larp_gpu::capture::photo::photo_scale() > 1.001)
         {
             match larp_gpu::capture::photo::capture_raw_scene() {
@@ -336,6 +337,20 @@ mod photo_export {
                                     let hq_png = out_dir.join(format!("{stem}_HQ.png"));
                                     if let Err(err) = std::fs::write(&hq_png, &cap.png) {
                                         tracing::warn!(path = %hq_png.display(), %err, "gallery photo: failed to write HQ PNG");
+                                    }
+                                    if let Some(tiff) = cap.tiff {
+                                        let raw_tif = out_dir.join(format!("{stem}_RAW.tif"));
+                                        match std::fs::write(&raw_tif, &tiff) {
+                                            Ok(()) => tracing::info!(
+                                                source = %name,
+                                                tiff = %raw_tif.display(),
+                                                width = cap.width,
+                                                height = cap.height,
+                                                pre_tonemap_hdr = cap.pre_tonemap_hdr,
+                                                "gallery photo: exported full-res 16-bit TIFF"
+                                            ),
+                                            Err(err) => tracing::warn!(path = %raw_tif.display(), %err, "gallery photo: failed to write 16-bit TIFF"),
+                                        }
                                     }
                                     if let Some(exr) = cap.exr {
                                         let raw_exr = out_dir.join(format!("{stem}_RAW.exr"));

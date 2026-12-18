@@ -382,6 +382,126 @@ pub(crate) fn encode_exr_f32(width: u32, height: u32, rgb: &[[f32; 3]]) -> Resul
     Ok(out)
 }
 
+#[inline]
+fn linear_to_srgb_u16(c: f32) -> u16 {
+    if c <= 0.0 {
+        return 0;
+    }
+    if c >= 1.0 {
+        return 65535;
+    }
+    let s = if c <= 0.003_130_8 {
+        12.92 * c as f64
+    } else {
+        1.055 * (c as f64).powf(1.0 / 2.4) - 0.055
+    };
+    (s * 65535.0).round().clamp(0.0, 65535.0) as u16
+}
+
+/// Encodes linear HDR `[f32; 3]` RGB pixels as a Capture One / Photoshop–ready
+/// uncompressed 16-bit unsigned integer RGB TIFF (`BitsPerSample = [16,16,16]`).
+///
+/// Automatically meters the scene's geometric mean luminance to 18% middle gray
+/// (`0.18` linear) and applies a hue-preserving wide-latitude highlight shoulder
+/// above `0.65` (preserving 6+ stops of HDR highlight headroom in 16-bit).
+pub(crate) fn encode_tiff16_auto_metered(
+    width: u32,
+    height: u32,
+    rgb: &[[f32; 3]],
+) -> Result<Vec<u8>> {
+    let w = width as usize;
+    let h = height as usize;
+    anyhow::ensure!(
+        w > 0 && h > 0 && rgb.len() == w * h,
+        "TIFF16 buffer size mismatch"
+    );
+
+    // Pass 1: Geometric mean scene luminance for photographic auto-metering.
+    let mut log_sum = 0.0f64;
+    let mut log_count = 0u64;
+    for p in rgb {
+        let r = sanitize(p[0]);
+        let g = sanitize(p[1]);
+        let b = sanitize(p[2]);
+        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if lum > 1e-5 {
+            log_sum += (lum as f64).ln();
+            log_count += 1;
+        }
+    }
+    let geom_mean = if log_count > 0 {
+        (log_sum / log_count as f64).exp()
+    } else {
+        0.18
+    };
+    let exp_mul = (0.18 / geom_mean.max(1e-5)) as f32;
+
+    // Pass 2: Hue-preserving soft highlight shoulder + sRGB 16-bit packing.
+    const KNEE: f32 = 0.65;
+    const HEADROOM: f32 = 1.0 - KNEE;
+    let pixel_bytes = w * h * 6;
+    const NUM_ENTRIES: u16 = 11;
+    let ifd_offset: u32 = 8;
+    let bps_offset: u32 = ifd_offset + 2 + u32::from(NUM_ENTRIES) * 12 + 4;
+    let sf_offset: u32 = bps_offset + 6;
+    let pixel_offset: u32 = (sf_offset + 6 + 15) & !15;
+
+    let mut out = Vec::with_capacity(pixel_offset as usize + pixel_bytes);
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42u16.to_le_bytes());
+    out.extend_from_slice(&ifd_offset.to_le_bytes());
+    out.extend_from_slice(&NUM_ENTRIES.to_le_bytes());
+
+    let push_tag = |buf: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    };
+    push_tag(&mut out, 256, 4, 1, width); // ImageWidth
+    push_tag(&mut out, 257, 4, 1, height); // ImageLength
+    push_tag(&mut out, 258, 3, 3, bps_offset); // BitsPerSample = [16, 16, 16]
+    push_tag(&mut out, 259, 3, 1, 1); // Compression = None
+    push_tag(&mut out, 262, 3, 1, 2); // PhotometricInterpretation = RGB
+    push_tag(&mut out, 273, 4, 1, pixel_offset); // StripOffsets
+    push_tag(&mut out, 277, 3, 1, 3); // SamplesPerPixel = 3
+    push_tag(&mut out, 278, 4, 1, height); // RowsPerStrip
+    push_tag(&mut out, 279, 4, 1, pixel_bytes as u32); // StripByteCounts
+    push_tag(&mut out, 284, 3, 1, 1); // PlanarConfiguration = Chunky
+    push_tag(&mut out, 339, 3, 3, sf_offset); // SampleFormat = [1, 1, 1] (uint)
+    out.extend_from_slice(&0u32.to_le_bytes()); // Next IFD = 0
+
+    for _ in 0..3 {
+        out.extend_from_slice(&16u16.to_le_bytes());
+    }
+    for _ in 0..3 {
+        out.extend_from_slice(&1u16.to_le_bytes());
+    }
+    while out.len() < pixel_offset as usize {
+        out.push(0);
+    }
+
+    for p in rgb {
+        let mut r = sanitize(p[0]) * exp_mul;
+        let mut g = sanitize(p[1]) * exp_mul;
+        let mut b = sanitize(p[2]) * exp_mul;
+        let peak = r.max(g).max(b);
+        if peak > KNEE {
+            let over = peak - KNEE;
+            let mapped = KNEE + HEADROOM * (over / (over + HEADROOM * 2.5));
+            let sc = mapped / peak;
+            r *= sc;
+            g *= sc;
+            b *= sc;
+        }
+        out.extend_from_slice(&linear_to_srgb_u16(r).to_le_bytes());
+        out.extend_from_slice(&linear_to_srgb_u16(g).to_le_bytes());
+        out.extend_from_slice(&linear_to_srgb_u16(b).to_le_bytes());
+    }
+
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,5 +549,16 @@ mod tests {
             assert!((p[1] - 0.25).abs() < 1e-4);
             assert!((p[2] - 0.05).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn encodes_auto_metered_16bit_tiff_for_capture_one() {
+        // Bright daytime scene (linear ~2.4) should auto-meter to middle gray (~0.18 linear -> ~0.46 sRGB -> ~30200 u16).
+        let pixels = [[2.4, 2.4, 2.4]; 4];
+        let tif = encode_tiff16_auto_metered(2, 2, &pixels).unwrap();
+        assert_eq!(&tif[..4], b"II\x2a\x00");
+        let pixel_start = tif.len() - 4 * 6;
+        let r16 = u16::from_le_bytes([tif[pixel_start], tif[pixel_start + 1]]);
+        assert!((29_000..=31_500).contains(&r16), "unexpected metered u16: {r16}");
     }
 }
