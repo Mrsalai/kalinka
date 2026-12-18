@@ -111,10 +111,27 @@ impl Queue {
             // `DSTORAGE_CONFIGURATION`: no telemetry, the rest as the
             // library has it.
             let configuration: [i32; 7] = [0, 0, 0, 0, 1, 0, 0];
-            check((library.configure)(configuration.as_ptr().cast()), "configuration")?;
-            check(std::mem::transmute::<usize, Factory>(library.factory)(&FACTORY, &mut out), "factory")?;
-            let factory = Object(out);
-            check(factory.f::<Staging>(7)(factory.0, STAGING), "staging buffer")?;
+            // (Taken before the first factory only, and that one is all
+            // queues'.)
+            static ONCE: std::sync::OnceLock<[i32; 2]> = std::sync::OnceLock::new();
+            let configure = || (library.configure)(configuration.as_ptr().cast());
+            let factory = || -> Result<Object, String> {
+                let mut out = std::ptr::null_mut();
+                check(std::mem::transmute::<usize, Factory>(library.factory)(&FACTORY, &mut out), "factory")?;
+                Ok(Object(out))
+            };
+            let mut first = None;
+            let [configured, staged] = *ONCE.get_or_init(|| {
+                let configured = configure();
+                first = factory().ok();
+                [configured, first.as_ref().map_or(-1, |f| f.f::<Staging>(7)(f.0, STAGING))]
+            });
+            check(configured, "configuration")?;
+            check(staged, "staging buffer")?;
+            let factory = match first {
+                Some(f) => f,
+                None => factory()?,
+            };
             let desc = QueueDesc { source: 0, capacity: 0x2000, priority: 0, name: c"textures".as_ptr(), device };
             check(factory.f::<Create>(3)(factory.0, &desc, &QUEUE, &mut out), "queue")?;
             let queue = Object(out);
