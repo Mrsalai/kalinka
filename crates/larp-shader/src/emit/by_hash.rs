@@ -1008,11 +1008,24 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
-/// Programs whose dead old values (`super::dead_old`) are dropped by default on RDNA 2: each
-/// compared byte for byte in the game against the guarded translation (shadow test, 202 of 202
-/// dispatches the same). The irradiance-cache shade pass: 256 -> 162 VGPRs on an RX 6800 with
-/// the rest of `rdna2_tuning`.
-const DEAD_OLD_RDNA2: [u64; 1] = [0xa53a_7977_fe76_2268];
+/// Programs whose dead old values (`super::dead_old`) are dropped by default on RDNA 2 with the
+/// rest of `rdna2_tuning`. Measured on an RX 6800 (RDNA 2, `LARP_CSE_LOCAL=bools` as in the V5
+/// play build):
+/// - `a53a7977fe762268` CS_IrradianceCache_Shade: 256 -> 162 VGPRs (rest of `rdna2_tuning`);
+///   shadow test in game: 202 of 202 dispatches the same.
+/// - `be14e72d86362031` CS_IrradianceCache_ShadeSecondary: 237 -> 200 VGPRs (4 -> 5 waves),
+///   DXIL 202,788 -> 192,240 B; dxsim 32 of 32 runs same stores, fewer dynamic steps.
+/// - `17af15c4015cb4b6` CS_Prop_BatchCull: 96 -> 80 VGPRs (10 -> 12 waves), DXIL -1,328 B;
+///   dxsim 32 of 32 runs same stores.
+/// - `55679a0547649d0b` InstanceCulling CS_Tree_BatchCull: 96 -> 80 VGPRs (10 -> 12 waves),
+///   DXIL -1,688 B; dxsim 29 of 29 comparable runs same stores (3 stopped on an unsupported op).
+/// The last three still need the in-game shadow test before they ship in a release.
+const DEAD_OLD_RDNA2: [u64; 4] = [
+    0xa53a_7977_fe76_2268,
+    0xbe14_e72d_8636_2031,
+    0x17af_15c4_015c_b4b6,
+    0x5567_9a05_4764_9d0b,
+];
 
 /// `LARP_DEAD_OLD`: `1` for every program, `0` for none, or a comma list of program hashes
 /// (hex); unset: [`DEAD_OLD_RDNA2`] where `rdna2_tuning` is on.

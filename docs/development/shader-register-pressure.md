@@ -69,7 +69,7 @@ program and tracing the live values back to the translator's IR:
 | `LARP_LOOP_TAILS` | native AMD (new) | copy a join reached from several places inside a loop into each predecessor; growth capped at +25 %, all or nothing | Aintor, vodka-rdna #196 |
 | `LARP_LOOP_EXIT` | RDNA 2 (new) | a loop that reaches its limit leaves through its own exit, not the shared return | Aintor, vodka-rdna #159 |
 | per-program profiles | RDNA 2 table (new) | CSE / sink / rematerialization variant per program, picked by census | profiles from nerofrizzy's Whiskey; RDNA 2 picks measured here |
-| `LARP_DEAD_OLD` | RDNA 2, one program (new) | drop the old value of a guarded write whose kept lanes nothing reads | new here |
+| `LARP_DEAD_OLD` | RDNA 2, four programs (new) | drop the old value of a guarded write whose kept lanes nothing reads | new here |
 | `LARP_AMD_FAST_FP` | on for RDNA 2 (new) | fast float math, as NVIDIA and RDNA 4 already have | VGLALALA vodka-rdna #76 (RDNA 4) |
 
 `=0` turns each one off and `=1` turns it on for any GPU. `LARP_SHADER_PROFILES` still wins over the
@@ -165,9 +165,18 @@ not by shader time, so the fps gain is smaller than the GPU-time gain.
   48 B, but the shadow test cannot compare it (buffer outputs only).
 - **Unmeasured offline:** 334 ray-query compute programs (need a DXR-capable compile path) and about
   8,600 mid-size pixel programs.
-- **Dead old values on more programs.** The analysis runs on any program (`LARP_DEAD_OLD=1`), but only
-  the irradiance-cache pass has been compared in game. Each further program needs its own byte
-  comparison; its first version was wrong in a way only the game showed (red tint).
+- **Dead old values on more programs.** The analysis runs on any program (`LARP_DEAD_OLD=1`), and four
+  are on by default on RDNA 2. Only the irradiance-cache shade pass (`a53a7977`) has had the in-game
+  shadow test so far; an offline sweep of dead-old over the 64 heaviest compute programs (RX 6800,
+  `LARP_CSE_LOCAL=bools` as in the V5 play build) found three further wins: `be14e72d`
+  CS_IrradianceCache_ShadeSecondary 237 -> 200 VGPRs (4 -> 5 waves, DXIL 202,788 -> 192,240 B),
+  `17af15c4` CS_Prop_BatchCull and `55679a05` CS_Tree_BatchCull 96 -> 80 VGPRs (10 -> 12 waves). All
+  three were compared with dxsim (32/32, 32/32 and 29/29 same stores, fewer instructions) and still
+  need the in-game shadow test. Each further program needs its own byte comparison; the first version
+  was wrong in a way only the game showed (red tint).
 - Pass-level choices per program: one program goes from 238 to 186 VGPRs without the guard pass,
   another from 192 to 144 B of spill without fixed-buffer load reuse. There is no per-program pass
-  mask yet.
+  mask yet. Offline single-pass and pair-off sweeps over the 8 remaining compute spillers in the V5
+  play config (`LARP_CSE_LOCAL=bools`) did not find a broad win: only `1d434307` lost its 16 B spill
+  with `WIDE` off (DXIL +368 B), while `39f0e9ae` dropped 128 -> 32 B only with `DEAD` off
+  (DXIL +40 KB); the 1024-thread-group spillers did not improve without larger DXIL growth.
