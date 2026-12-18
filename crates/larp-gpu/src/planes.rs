@@ -51,11 +51,22 @@ float4 texel(Corner c) : SV_Target {
         bool hdr = (flags & 1u) != 0u;
         bool srgb_view = (flags & 4u) != 0u;
         float3 rgb = hdr ? pq_to_nits(col.rgb) : (srgb_view ? col.rgb : srgb_to_linear(col.rgb));
-        // Only neutralise the excess shared by red and green. Limit the
-        // blue lift to 30% of its light so saturated yellows stay yellow.
-        float lift = reduction * clamp(min(rgb.r, rgb.g) - rgb.b, 0.0, 0.30 * rgb.b);
-        // Subtract the added luminance in BT.2020 or BT.709, respectively.
-        rgb += lift * (float3(0.0, 0.0, 1.0) - (hdr ? 0.0593 : 0.0722));
+        // The game's grade tints sunlit greys yellow: too little blue, and
+        // red above green. Raise blue towards the lower of the two, never
+        // past it, so nothing turns blue. The raise is at most 80% of the
+        // blue there is, which leaves real yellows (next to no blue) yellow,
+        // and 30% where red stands out: skin, wood and red paint.
+        float low = min(rgb.r, rgb.g);
+        float plain = 1.0 - saturate((1.0 - rgb.g / max(rgb.r, 1e-5) - 0.20) / 0.20);
+        float lift = clamp(low - rgb.b, 0.0, lerp(0.30, 0.80, plain) * rgb.b);
+        // How much of it is that tint: none without a raise or for a vivid yellow.
+        float tint = saturate(lift / max(0.35 * low, 1e-5)) * saturate(rgb.b / max(0.35 * low, 1e-5));
+        float3 weigh = hdr ? float3(0.2627, 0.6780, 0.0593) : float3(0.2126, 0.7152, 0.0722);
+        float luma = dot(rgb, weigh);
+        rgb.b += reduction * lift;
+        rgb.r -= reduction * 0.80 * tint * plain * max(rgb.r - rgb.g, 0.0);
+        // As bright as before.
+        rgb *= luma / max(dot(rgb, weigh), 1e-6);
         if (lift > 0.0 || srgb_view)
             col.rgb = hdr ? nits_to_pq(rgb) : linear_to_srgb(rgb);
     }
