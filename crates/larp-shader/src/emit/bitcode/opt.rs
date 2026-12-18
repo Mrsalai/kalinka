@@ -95,9 +95,13 @@ pub const WIDE: u32 = 4096;
 /// Reuse raw SRV loads across blocks dominated by the original load, while
 /// every path preserves its memory.
 pub const DOM_LOADS: u32 = 8192;
+/// Coalesce memory-only barriers of disjoint classes when no effectful
+/// instruction separates them (a conservative first part of More Better's
+/// D2-5 MEMFENCE pass).
+pub const MEMFENCE: u32 = 16384;
 /// The passes over the module.
 pub const MODULE: u32 =
-    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS;
+    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS | MEMFENCE;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -2325,6 +2329,9 @@ impl Module {
             // declaration is invalid even when instruction DCE is disabled.
             self.drop_unused_functions();
         }
+        if passes & MEMFENCE != 0 && !self.blocks.is_empty() {
+            self.coalesce_memory_barriers();
+        }
     }
 
     fn relax_class_products(&mut self) -> bool {
@@ -2375,6 +2382,114 @@ impl Module {
             return Some(bits as u32);
         }
         None
+    }
+
+    fn set_barrier_mode(&mut self, inst_idx: u32, mode: u32) {
+        let value = self.i32(mode);
+        if let Op::Call(_, args) = &mut self.insts[inst_idx as usize].op
+            && args.len() > 1
+        {
+            args[1] = value;
+        }
+    }
+
+    /// A conservative backport of More Better D2-5: merge memory-only
+    /// barrier classes across pure ALU instructions, but never cross a memory
+    /// access, atomic, output, discard, or another effectful call. Unlike the
+    /// full D2 pass this deliberately does not infer which global memory
+    /// classes are unused; that requires the richer D2 memory classifier.
+    fn coalesce_memory_barriers(&mut self) -> bool {
+        const BARRIER_SYNC: u32 = 1;
+
+        let effects = self.effects();
+        let mut changed = false;
+
+        for block in 0..self.blocks.len() {
+            let body = self.blocks[block].body.clone();
+            if body.len() < 2 {
+                continue;
+            }
+
+            let mut keep = vec![true; body.len()];
+            // (position in `body`, barrier mode)
+            let mut previous: Option<(usize, u32)> = None;
+
+            for (position, &inst_idx) in body.iter().enumerate() {
+                if let Some(mode) = self.barrier_mode(inst_idx) {
+                    let fence = mode & !BARRIER_SYNC;
+
+                    if fence == 0 {
+                        // An execution-sync barrier is never moved or merged.
+                        // It can still make a following covered memory-only
+                        // barrier redundant, provided no memory effect intervenes.
+                        previous = (mode & BARRIER_SYNC != 0).then_some((position, mode));
+                        continue;
+                    }
+
+                    if let Some((previous_position, previous_mode)) = previous {
+                        let previous_fence = previous_mode & !BARRIER_SYNC;
+                        let previous_sync = previous_mode & BARRIER_SYNC != 0;
+                        let current_sync = mode & BARRIER_SYNC != 0;
+
+                        // Merge only when BOTH barriers are memory-only.
+                        if !previous_sync && !current_sync {
+                            let combined = previous_fence | fence;
+                            if combined != previous_mode {
+                                self.set_barrier_mode(body[previous_position], combined);
+                            }
+                            keep[position] = false;
+                            previous = Some((previous_position, combined));
+                            changed = true;
+                            continue;
+                        }
+
+                        // A previous execution-sync barrier may cover a following
+                        // memory-only barrier, but never remove another execution barrier.
+                        if previous_sync
+                            && !current_sync
+                            && fence & !previous_fence == 0
+                        {
+                            keep[position] = false;
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    previous = Some((position, mode));
+                    continue;
+                }
+
+                // Be intentionally conservative: any explicit memory
+                // instruction or non-pure call ends the coalescing window.
+                let effectful = match &self.insts[inst_idx as usize].op {
+                    Op::Load(..)
+                    | Op::Store(..)
+                    | Op::AtomicRmw(..)
+                    | Op::CmpXchg(..) => true,
+                    Op::Call(f, _) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        matches!(name, "dx.op.discard" | "dx.op.setMeshOutputCounts")
+                            || name.starts_with("dx.op.storeOutput")
+                            || name.starts_with("dx.op.emit")
+                            || name.starts_with("dx.op.cut")
+                            || self.class(&effects, inst_idx) != Effect::Pure
+                    }
+                    _ => false,
+                };
+                if effectful {
+                    previous = None;
+                }
+            }
+
+            if keep.iter().any(|&retain| !retain) {
+                self.blocks[block].body = body
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(position, inst)| keep[position].then_some(inst))
+                    .collect();
+            }
+        }
+
+        changed
     }
 
     /// #2512: a discard is idempotent for the exact same SSA predicate
