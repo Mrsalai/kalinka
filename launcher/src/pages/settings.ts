@@ -87,7 +87,8 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   if (target instanceof HTMLInputElement) {
     if (target.type === 'checkbox') value = target.checked
     else if (target.type === 'number') value = target.value === '' ? null : target.valueAsNumber
-  } else if (key === 'subrenderWorkers') {
+  } else if (key === 'subrenderWorkers' || key === 'steamHapticIntensity') {
+    // LaunchOptions stores both values as numbers; HTML select values are strings.
     value = Number(target.value)
   }
   if (
