@@ -12,6 +12,10 @@
 //! clock. Every ten seconds `lists.tsv` and `calls.tsv` are written anew with
 //! those ten seconds alone.
 //!
+//! `repeats.tsv` says what of the work is the same again: the raw views binds
+//! make, by place and by when an equal one was made last ([`raw_view`]), and
+//! the draws and dispatches by what was set since the one before them.
+//!
 //! [`Front`'s marker]: marker
 
 use std::cell::Cell;
@@ -61,6 +65,16 @@ pub fn start(base: usize, size: usize) {
     ON.store(true, Relaxed);
 }
 
+/// Whether the title's render phases are to be told ([`phase`]).
+pub fn phases() -> bool {
+    on() || crate::timeline::asked()
+}
+
+/// The phase recorded on this thread now.
+pub(crate) fn now() -> u32 {
+    PHASE.with(Cell::get)
+}
+
 /// The calling thread records render phase `id` from now on; what it
 /// recorded before.
 pub fn phase(id: Option<u32>) -> Option<u32> {
@@ -86,6 +100,8 @@ pub(crate) struct Cost {
     name: Name,
     opened: Instant,
     phase: AtomicU32,
+    /// What was set since the last draw or dispatch ([`Meter::call`]).
+    set: AtomicU32,
     inner: Mutex<Inner>,
 }
 
@@ -105,6 +121,7 @@ impl Cost {
             name: self.name,
             opened: Instant::now(),
             phase: AtomicU32::new(NONE),
+            set: AtomicU32::new(0),
             inner: Mutex::default(),
         })
     }
@@ -135,7 +152,7 @@ pub(crate) fn opened() -> Option<Arc<Cost>> {
     for (slot, at) in name.iter_mut().zip(inside) {
         *slot = at as u32;
     }
-    Some(Arc::new(Cost { name, opened: Instant::now(), phase: AtomicU32::new(NONE), inner: Mutex::default() }))
+    Some(Arc::new(Cost { name, opened: Instant::now(), phase: AtomicU32::new(NONE), set: AtomicU32::new(0), inner: Mutex::default() }))
 }
 
 #[inline]
@@ -158,13 +175,20 @@ pub(crate) struct Meter<'a> {
     phase: u32,
     kind: u8,
     from: u64,
+    set: u32,
+    runs: HashMap<(u8, u32), u64>,
     spent: [(u64, u64); KINDS],
 }
+
+/// A call's class for [`Meter::call`]: it draws or dispatches.
+pub(crate) const RUN: u32 = 1 << 31;
+/// What a call sets, a bit each.
+const SETS: [&str; 7] = ["pipeline", "table", "constants", "root view", "buffers", "targets", "barrier"];
 
 impl<'a> Meter<'a> {
     pub(crate) fn begin(cost: &'a Cost) -> Self {
         held(&cost.inner).began.get_or_insert_with(Instant::now);
-        Meter { cost, phase: cost.phase.load(Relaxed), kind: KINDS as u8, from: clock(), spent: [(0, 0); KINDS] }
+        Meter { cost, phase: cost.phase.load(Relaxed), kind: KINDS as u8, from: clock(), set: cost.set.load(Relaxed), runs: HashMap::new(), spent: [(0, 0); KINDS] }
     }
 
     fn end_call(&mut self) {
@@ -175,11 +199,16 @@ impl<'a> Meter<'a> {
         self.from = now;
     }
 
-    /// The call of kind `op` begins.
+    /// The call of kind `op` begins; `class`: [`RUN`], or what it sets.
     #[inline]
-    pub(crate) fn call(&mut self, op: u64) {
+    pub(crate) fn call(&mut self, op: u64, class: u32) {
         self.end_call();
         self.kind = op.min(KINDS as u64 - 1) as u8;
+        if class == RUN {
+            *self.runs.entry((self.kind, std::mem::take(&mut self.set))).or_default() += 1;
+        } else {
+            self.set |= class;
+        }
     }
 
     /// The calls from here on are of phase `id`.
@@ -203,10 +232,67 @@ impl<'a> Meter<'a> {
     pub(crate) fn end(mut self, closed: bool) {
         self.end_call();
         self.put();
+        self.cost.set.store(self.set, Relaxed);
+        if !self.runs.is_empty() {
+            let mut all = held(&RUNS);
+            let all = all.get_or_insert_default();
+            self.runs.drain().for_each(|(k, n)| *all.entry(k).or_default() += n);
+        }
         if closed {
             held(&self.cost.inner).ended = Some(Instant::now());
         }
     }
+}
+
+/// Draws and dispatches by kind and what was set since the one before.
+static RUNS: Mutex<Option<HashMap<(u8, u32), u64>>> = Mutex::new(None);
+
+/// When an equal raw view was made last, as counted in [`VIEWS`].
+const AGES: [&str; 5] = ["never", "this frame", "last 4 frames", "last 60 frames", "longer ago"];
+/// The raw views made, by place in the source and age.
+type Views = HashMap<(&'static str, u32), [u64; 5]>;
+static VIEWS: Mutex<Option<Views>> = Mutex::new(None);
+type Made = HashMap<(usize, u64, u64), u64>;
+static MADE: [Mutex<Option<Made>>; 64] = [const { Mutex::new(None) }; 64];
+
+/// A bind makes a raw view of `len` bytes at `offset` of `buffer`.
+#[track_caller]
+pub(crate) fn raw_view(buffer: usize, offset: u64, len: u64) {
+    if !on() {
+        return;
+    }
+    let at = std::panic::Location::caller();
+    let frame = crate::frame::current();
+    let shard = (offset ^ len.rotate_left(20) ^ buffer as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58;
+    let before = held(&MADE[shard as usize]).get_or_insert_default().insert((buffer, offset, len), frame);
+    let age = match before.map(|b| frame.saturating_sub(b)) {
+        None => 0,
+        Some(0) => 1,
+        Some(..=4) => 2,
+        Some(..=60) => 3,
+        Some(_) => 4,
+    };
+    held(&VIEWS).get_or_insert_default().entry((at.file(), at.line())).or_default()[age] += 1;
+}
+
+fn repeats(frames: f64, names: fn(u64) -> &'static str) -> String {
+    let mut out = format!("raw views a frame, by when an equal one was made last\nplace\t{}\n", AGES.join("\t"));
+    let mut views: Vec<_> = held(&VIEWS).take().unwrap_or_default().into_iter().collect();
+    views.sort_by_key(|v| std::cmp::Reverse(v.1.iter().sum::<u64>()));
+    for ((file, line), n) in views {
+        let n = n.map(|n| format!("{:.1}", n as f64 / frames)).join("\t");
+        let _ = writeln!(out, "{}:{line}\t{n}", file.rsplit(['/', '\\']).next().unwrap_or(file));
+    }
+    let known: usize = MADE.iter().map(|m| held(m).as_ref().map_or(0, HashMap::len)).sum();
+    let _ = writeln!(out, "different ones so far\t{known}\n\ndraws and dispatches a frame, by what was set since the one before");
+    let mut runs: Vec<_> = held(&RUNS).take().unwrap_or_default().into_iter().collect();
+    runs.sort_by_key(|r| std::cmp::Reverse(r.1));
+    for ((kind, set), n) in runs.iter().take(60) {
+        let what: Vec<_> = SETS.iter().enumerate().filter(|(i, _)| set >> i & 1 != 0).map(|(_, s)| *s).collect();
+        let what = if what.is_empty() { "nothing".into() } else { what.join(", ") };
+        let _ = writeln!(out, "{}\t{:.1}\t{what}", names(u64::from(*kind)), *n as f64 / frames);
+    }
+    out
 }
 
 /// The lists of one name, over the time of one file.
@@ -345,7 +431,7 @@ fn write(all: HashMap<Name, Lists>, frames: u64, submissions: [u64; 2], names: f
             );
         }
     }
-    for (file, text) in [("lists", lists), ("calls", calls)] {
+    for (file, text) in [("lists", lists), ("calls", calls), ("repeats", repeats(f, names))] {
         let (new, to) = (folder.join(format!("{file}.new")), folder.join(format!("{file}.tsv")));
         if let Err(e) = std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, &to)) {
             tracing::warn!("list cost: {} not written: {e}", to.display());
@@ -358,20 +444,22 @@ mod tests {
     use super::*;
 
     fn cost() -> Cost {
-        Cost { name: [1; DEPTH], opened: Instant::now(), phase: AtomicU32::new(NONE), inner: Mutex::default() }
+        Cost { name: [1; DEPTH], opened: Instant::now(), phase: AtomicU32::new(NONE), set: AtomicU32::new(0), inner: Mutex::default() }
     }
 
     #[test]
     fn calls_count_to_the_phase_that_made_them_across_chunks() {
         let c = cost();
         let mut m = Meter::begin(&c);
-        m.call(3);
-        m.call(4);
+        m.call(3, RUN);
+        m.call(4, 2);
         m.phase(7);
-        m.call(3);
+        m.call(3, RUN);
+        m.call(5, 4);
         m.end(false);
         let mut m = Meter::begin(&c);
-        m.call(3);
+        assert_eq!(m.set, 4, "set in the chunk before");
+        m.call(3, RUN);
         m.end(true);
         let inner = held(&c.inner);
         let n = |k: (u32, u8)| inner.spent.get(&k).map_or(0, |s| s.0);

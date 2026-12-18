@@ -9892,6 +9892,7 @@ impl State {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
+    #[track_caller]
     fn write_raw_srv(
         &mut self,
         host: &crate::descriptor::host::HostHeap,
@@ -9902,6 +9903,7 @@ impl State {
         len: u64,
         write_shadow: bool,
     ) {
+        crate::listcost::raw_view(buffer.as_raw() as usize, offset, len);
         // Distinct slices share a COM pointer. Deduplicate by the allocation
         // we keep alive until this list retires, including across list cuts.
         let id = direct_lease.map_or_else(|| buffer.as_raw() as usize, |lease| Arc::as_ptr(lease) as usize);
@@ -9931,6 +9933,7 @@ impl State {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[track_caller]
     fn table_raw_at(
         &mut self,
         heap_key: usize,

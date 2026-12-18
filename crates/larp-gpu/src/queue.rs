@@ -234,7 +234,7 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 // still see every host list before detach. Submit-ahead owns its own FIFO.
 fn pipeline_enabled() -> bool {
     !cfg!(feature = "diagnostics") && ThinBatch::prefix_enabled()
-        && crate::host::late() && !crate::submitahead::on()
+        && crate::host::late() && !crate::submitahead::asked()
 }
 
 fn guest_order<'a>(this: This) -> Option<std::sync::MutexGuard<'a, ()>> {
@@ -303,6 +303,8 @@ fn submit_cut(this: This, lists: &[This], sent: usize) {
         crate::submitahead::push_lists(ahead, began);
         return;
     }
+    // (Queued while the switch was on: those come first.)
+    crate::submitahead::drain(crate::submitahead::Drain::Other);
     // A pipelined prefix still owns the queue order guard. Its tail
     // needs held only when appending the detached parts below.
     let held = (sent == 0).then(|| lock(&queue(this).held));

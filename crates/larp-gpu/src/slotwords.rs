@@ -74,7 +74,7 @@ fn switches() -> [bool; 2] {
 
 #[inline]
 pub(crate) fn binds(compute: bool) -> bool {
-    switches()[usize::from(!compute)]
+    crate::ab::new(crate::ab::What::Bind, switches()[usize::from(!compute)])
 }
 
 /// Puts `word` at slot `index` of the twin, for an entry found at a bind.
@@ -128,7 +128,7 @@ pub(crate) fn checks() -> bool {
 /// Whether the title's fills are to tell ([`filled`], [`global_filled`]).
 #[inline]
 pub fn fills() -> bool {
-    on() || switches()[0]
+    on() || switches()[0] || crate::ab::compared(crate::ab::What::Bind)
 }
 
 /// Why a stage's tables were not bound from the twin.

@@ -330,6 +330,7 @@ impl Front {
             self.words = take_word_buf();
         }
         let recording = Arc::new(Recording::new(kind));
+        crate::timeline::phase("open", Arc::as_ptr(&recording) as u64);
         self.recording = Some(recording);
         self.unrecorded.clear();
         self.has_work = false;
@@ -337,7 +338,7 @@ impl Front {
         self.closed = false;
         self.submitted = false;
         self.phase = crate::listcost::NONE;
-        (self.most, self.runs, self.queries) = (split(), 0, 0);
+        (self.most, self.runs, self.queries) = (if crate::ab::new(crate::ab::What::Split, true) { split() } else { 0 }, 0, 0);
         self.carry.clear();
         if self.most != 0 && !pipeline.is_null() {
             self.carry.note(&[Plain::SET_PIPELINE as u64 | 1 << 16, pipeline as u64]);
@@ -396,8 +397,11 @@ impl Front {
         self.retained.clear();
         let mut next = Recording::new(recording.kind);
         next.cost = recording.cost.as_deref().map(crate::listcost::Cost::again);
+        crate::timeline::event("close", Arc::as_ptr(&recording) as u64, 0);
         self.earlier.push(recording);
-        self.recording = Some(Arc::new(next));
+        let next = Arc::new(next);
+        crate::timeline::phase("open", Arc::as_ptr(&next) as u64);
+        self.recording = Some(next);
         // (State alone is no work: the part before has seen to all of it.)
         (self.has_work, self.handed_any, self.runs) = (false, false, 0);
         self.phase = crate::listcost::NONE;
@@ -528,6 +532,7 @@ impl Front {
         }
         self.closed = true;
         let Some(recording) = &self.recording else { return };
+        crate::timeline::event("close", Arc::as_ptr(recording) as u64, 0);
         // RESET can emit a timestamp even before the first title command.
         // Decide before appending CLOSE, which could itself fill the chunk.
         if !self.has_work && !self.handed_any && !larp_tracy::ON && !crate::cardzones::times() {
@@ -1744,6 +1749,7 @@ impl Recording {
                         };
                         self.done.store(true, Release);
                         drop(inner);
+                        crate::timeline::event("done", Arc::as_ptr(self) as u64, 0);
                         // Completion has already been published. A sleeping
                         // submitter need not wait for recycling or COM cleanup.
                         if wake {
@@ -1830,6 +1836,7 @@ impl Recording {
             // Allocate/pop the host back-list off `self.inner` so recording and
             // submitting threads never stall behind `BACKS` or `CreateCommandList`.
             if need_back {
+                crate::timeline::event("begin", Arc::as_ptr(self) as u64, 0);
                 let b = back_list(self.kind) as usize;
                 self.back_ptr.store(b, Release);
                 held(&self.inner).back = b;
@@ -1973,6 +1980,7 @@ fn start() {
         let worker = move || {
             let _lifetime = lifetime;
             crate::stacksample::join(crate::stacksample::TRANSLATE);
+            crate::ab::translates();
             TRANSLATOR.set(true);
             let slot = i.min(MOST_THREADS - 1);
             SHARD.set(slot);
@@ -2425,6 +2433,12 @@ fn submitted_prefix(lists: &[This], mut send: Option<impl FnOnce(&[This])>) -> V
         }
     }
     drop(priority);
+    if crate::timeline::asked() {
+        for r in slots.iter().flatten() {
+            crate::timeline::event("in", Arc::as_ptr(r) as u64, 0);
+        }
+        crate::timeline::event("translated", lists.len() as u64, 0);
+    }
     if crate::listcost::on() {
         let costs: Vec<_> = slots.iter().flatten().filter_map(|r| r.cost.clone()).collect();
         crate::listcost::submitted(thin_t0, &costs, name_of);
@@ -2725,6 +2739,23 @@ const ROOT_VIEW: u64 = after(18);
 const PHASE: u64 = after(22);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
+
+/// What a call sets, as a bit of `crate::listcost`'s, or that it draws.
+fn class_of(op: u64) -> u32 {
+    match op {
+        op if runs(op) => crate::listcost::RUN,
+        op if op == Plain::SET_PIPELINE as u64 => 1,
+        TABLE => 2,
+        COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS => 4,
+        op if op == Plain::COMPUTE_CONSTANT as u64 || op == Plain::GRAPHICS_CONSTANT as u64 => 4,
+        ROOT_VIEW => 8,
+        op if op == Plain::COMPUTE_VIEW as u64 || op == Plain::GRAPHICS_VIEW as u64 => 8,
+        INDEX_BUFFER | VERTEX_BUFFERS => 16,
+        TARGETS | VIEWPORTS | SCISSORS => 32,
+        BARRIER | BARRIER_GROUPS => 64,
+        _ => 0,
+    }
+}
 
 /// A call's name, for reports.
 fn name_of(op: u64) -> &'static str {
@@ -3221,7 +3252,7 @@ fn translate_run<'a>(
                 m.phase(word(w, 0) as u32);
                 continue;
             }
-            m.call(op);
+            m.call(op, class_of(op));
         }
         *calls += 1;
         if *calls % 64 == 0 {

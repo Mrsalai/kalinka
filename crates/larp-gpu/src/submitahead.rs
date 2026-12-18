@@ -57,9 +57,16 @@ fn opted_value(v: &str) -> bool {
 
 /// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
 pub(crate) fn on() -> bool {
+    asked() && crate::ab::new(crate::ab::What::Ahead, true)
+}
+
+/// Whether the switch is set, or the run compares both ways: then calls may
+/// be queued although [`on`] says no now.
+pub(crate) fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
+        let compared = crate::ab::compared(crate::ab::What::Ahead);
+        if !compared && !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
             return false;
         }
         if !crate::host::late() {
@@ -114,7 +121,7 @@ fn lock() -> std::sync::MutexGuard<'static, Line> {
 
 /// Whether any queued calls have not yet finished running. False when off.
 pub(crate) fn busy() -> bool {
-    on() && PUSHED.load(SeqCst) != DONE.load(SeqCst)
+    asked() && PUSHED.load(SeqCst) != DONE.load(SeqCst)
 }
 
 /// Reason the title thread drained the worker ([`drain`]).
@@ -277,7 +284,7 @@ fn worker() {
 
 /// Logs per-frame `LARP_SUBMIT_AHEAD` telemetry alongside the periodic frame line.
 pub(crate) fn line(frames: f64) {
-    if !on() || frames <= 0.0 {
+    if !asked() || frames <= 0.0 {
         return;
     }
     let s: [u64; N] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));

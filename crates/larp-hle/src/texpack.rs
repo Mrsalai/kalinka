@@ -95,6 +95,16 @@ fn made(path: &Path, source: &Source) -> bool {
         && file.metadata().is_ok_and(|m| Pack::source_of(&head, m.file_size(), crc) == Some(*source))
 }
 
+/// Makes the file at `path` anew, and no other program may write it
+/// meanwhile: a second run on the same folder leaves the pack to the first.
+fn create_alone(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let file = File::options().write(true).create(true).truncate(false).share_mode(FILE_SHARE_READ).open(path)?;
+    file.set_len(0)?;
+    Ok(file)
+}
+
 /// An archive being packed.
 struct Work {
     name: String,
@@ -117,7 +127,7 @@ impl Work {
     }
     fn out(&self) -> Option<&File> {
         self.out
-            .get_or_init(|| match File::create(self.part()) {
+            .get_or_init(|| match create_alone(&self.part()) {
                 Ok(f) => Some(f),
                 Err(error) => {
                     tracing::warn!(%error, path = %self.part().display(), "texture packs: a pack could not be made");

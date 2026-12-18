@@ -126,8 +126,14 @@ pub(crate) fn call(what: Call) -> Timed {
         return Timed(None);
     }
     match what {
-        Call::Present => PRESENT_AT.store(now(), Relaxed),
-        Call::Execute => happened(Then::Execute),
+        Call::Present => {
+            PRESENT_AT.store(now(), Relaxed);
+            crate::timeline::event("present", 0, 0);
+        }
+        Call::Execute => {
+            happened(Then::Execute);
+            crate::timeline::event("execute", 0, 0);
+        }
         _ => {}
     }
     Timed(Some((what, Instant::now())))
@@ -137,6 +143,11 @@ impl Drop for Timed {
     fn drop(&mut self) {
         let Some((what, since)) = self.0 else { return };
         INSIDE.set(false);
+        match what {
+            Call::Present => crate::timeline::event("presented", 0, 0),
+            Call::Execute => crate::timeline::event("returned", 0, 0),
+            _ => {}
+        }
         let us = since.elapsed().as_micros() as u64;
         let sum = &IN[what as usize];
         sum[0].fetch_add(1, Relaxed);
@@ -174,6 +185,7 @@ pub(crate) fn signalled(fence: usize, value: u64) {
     if !crate::cardzones::times() {
         return;
     }
+    crate::timeline::event("signal", fence as u64, value);
     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
     if fences.pending.len() >= PENDING_MOST {
         fences.pending.clear();
@@ -187,6 +199,7 @@ pub(crate) fn reached(fence: usize, value: u64) {
     if !crate::cardzones::times() {
         return;
     }
+    crate::timeline::event("reached", fence as u64, value);
     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
     let Fences { pending, sums } = &mut *fences;
     pending.retain(|&(f, v, since)| {

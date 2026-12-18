@@ -402,6 +402,8 @@ pub(crate) extern "system" fn wait(
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         crate::producers::frame(frame);
+        crate::ab::frame(frame);
+        crate::timeline::frame(crate::ab::drawn());
         crate::flushlog::frame(frame);
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");

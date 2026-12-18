@@ -1272,7 +1272,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     let record = || larp_hle::modules::placement::with_recording_priority(|| original(phase));
-    let (traced, costed) = (larp_hle::producers::on(), larp_hle::listcost::on());
+    let (traced, costed) = (larp_hle::producers::on(), larp_hle::listcost::phases());
     if !larp_tracy::ON && !traced && !costed {
         return record();
     }
@@ -1297,7 +1297,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
     let priority = larp_hle::modules::placement::recording_priority_enabled();
-    if !larp_tracy::ON && !priority && !larp_hle::producers::on() && !larp_hle::listcost::on() {
+    if !larp_tracy::ON && !priority && !larp_hle::producers::on() && !larp_hle::listcost::phases() {
         return;
     }
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
