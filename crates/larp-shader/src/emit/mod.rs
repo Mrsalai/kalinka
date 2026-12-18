@@ -267,8 +267,8 @@ pub fn host_rx_9000() -> bool {
 ///   and reuse dominating values exposed by late rewrites.
 ///   4096 coalescing contiguous raw SRV loads (`WIDE`) and Wave32 cooperative
 ///   interval scan loop rewriting.
-///   8192 raw SRV load reuse across write-free dominated blocks ("DOM_LOADS").
-///   32768 coalescing identical memory-only barriers ("MEMFENCE").
+///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
+///   32768 coalescing identical memory-only barriers (`MEMFENCE`).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
