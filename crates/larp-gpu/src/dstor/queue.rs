@@ -206,3 +206,124 @@ impl Queue {
         }
     }
 }
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use std::os::windows::fs::FileExt;
+    use std::time::Instant;
+
+    /// `LARP_DIRECTSTORAGE=<folder> LARP_BENCH_FILE=<big file> cargo test ... -- --ignored --nocapture reads_into_memory`
+    #[test]
+    #[ignore = "measures a drive"]
+    fn reads_into_memory() {
+        let path = std::path::PathBuf::from(std::env::var_os("LARP_BENCH_FILE").unwrap());
+        let queue = Queue::new(std::ptr::null_mut()).unwrap();
+        let ds = queue.open(&path).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let mut seed = 0x9E37_79B9_97F4_A7C1u64 ^ std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos() as u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // SAFETY: an event of ours.
+        let event = unsafe { windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        for size in [8u64 << 10, 32 << 10, 80 << 10, 256 << 10, 1 << 20] {
+            let n = ((256u64 << 20) / size).min(6000) as usize;
+            let mut out = vec![1u8; n * size as usize];
+            let mut sums = [[0.0f64; 2]; 3];
+            for round in 0..9 {
+                let at: Vec<u64> = (0..n).map(|_| next() % (len - size) / 2048 * 2048).collect();
+                let way = [0, 1, 2, 2, 1, 0, 1, 0, 2][round];
+                let cpu = || {
+                    let mut t: [windows_sys::Win32::Foundation::FILETIME; 4] = unsafe { std::mem::zeroed() };
+                    let [a, b, c, d] = &mut t;
+                    // SAFETY: room for the four times.
+                    unsafe { windows_sys::Win32::System::Threading::GetProcessTimes(windows_sys::Win32::System::Threading::GetCurrentProcess(), a, b, c, d) };
+                    t[2..].iter().map(|t| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) as f64 / 1e4).sum::<f64>()
+                };
+                let (began, spent) = (Instant::now(), cpu());
+                if way != 1 {
+                    let blocking = way == 2;
+                    let each = std::sync::atomic::AtomicUsize::new(0);
+                    let to = out.as_mut_ptr() as usize;
+                    std::thread::scope(|s| {
+                        for _ in 0..8 {
+                            let (queue, ds, each, at, path) = (&queue, &ds, &each, &at, &path);
+                            s.spawn(move || {
+                                let file = std::fs::File::open(&path).unwrap();
+                                // SAFETY: an event of this thread's.
+                                let mine = unsafe { windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+                                loop {
+                                let i = each.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&at) = at.get(i) else { break };
+                                // SAFETY: each read has its own part.
+                                let part = unsafe { std::slice::from_raw_parts_mut((to + i * size as usize) as *mut u8, size as usize) };
+                                if blocking {
+                                    type Enqueue = unsafe extern "system" fn(*mut c_void, *const Request);
+                                    type SetEvent = unsafe extern "system" fn(*mut c_void, *mut c_void);
+                                    let request = Request { format: 0, transform: 0, reserved: [0; 6], kinds: 0, file: ds.0, offset: at, packed: size, resource: part.as_mut_ptr().cast(), first: size as u32, count: 0, rest: [0; 3], size, tag: 0, name: std::ptr::null() };
+                                    // SAFETY: as below; waited for here.
+                                    unsafe {
+                                        queue.queue.f::<Enqueue>(3)(queue.queue.0, &request);
+                                        queue.queue.f::<SetEvent>(12)(queue.queue.0, mine);
+                                        queue.submit();
+                                        windows_sys::Win32::System::Threading::WaitForSingleObject(mine, 60_000);
+                                    }
+                                } else {
+                                    assert_eq!(file.seek_read(part, at).unwrap(), size as usize);
+                                }
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    type Enqueue = unsafe extern "system" fn(*mut c_void, *const Request);
+                    type SetEvent = unsafe extern "system" fn(*mut c_void, *mut c_void);
+                    for (i, &offset) in at.iter().enumerate() {
+                        let request = Request {
+                            format: 0,
+                            transform: 0,
+                            reserved: [0; 6],
+                            kinds: 0,
+                            file: ds.0,
+                            offset,
+                            packed: size,
+                            // SAFETY: inside the buffer.
+                            resource: unsafe { out.as_mut_ptr().add(i * size as usize) }.cast(),
+                            first: size as u32,
+                            count: 0,
+                            rest: [0; 3],
+                            size,
+                            tag: 0,
+                            name: std::ptr::null(),
+                        };
+                        // SAFETY: file and buffer live until the event.
+                        unsafe { queue.queue.f::<Enqueue>(3)(queue.queue.0, &request) };
+                    }
+                    // SAFETY: `IDStorageQueue1::EnqueueSetEvent`.
+                    unsafe { queue.queue.f::<SetEvent>(12)(queue.queue.0, event) };
+                    queue.submit();
+                    // SAFETY: our event.
+                    unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(event, 60_000) };
+                    assert!(queue.failures().is_none());
+                }
+                sums[way][0] += began.elapsed().as_secs_f64();
+                sums[way][1] += cpu() - spent;
+                if way == 1 {
+                    let mut check = vec![0u8; size as usize];
+                    for i in [0, n / 2, n - 1] {
+                        file.seek_read(&mut check, at[i]).unwrap();
+                        assert!(out[i * size as usize..][..size as usize] == check[..], "read {i} differs");
+                    }
+                }
+            }
+            let mb = 3.0 * n as f64 * size as f64 / 1e6;
+            let f = |s: [f64; 2]| format!("{:6.0} MB/s {:6.2} CPU ms per 100 MB", mb / s[0], s[1] / mb * 100.0);
+            println!("{:5} KiB: threads {} | DirectStorage at once {} | one a thread {}", size >> 10, f(sums[0]), f(sums[1]), f(sums[2]));
+        }
+    }
+}
