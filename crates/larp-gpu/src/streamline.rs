@@ -760,6 +760,7 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
     };
     let api = set_up();
     if api.is_err() {
+        clear_token_cache();
         // SAFETY: Streamline's own shutdown, after its init; nothing of ours holds anything of it.
         unsafe { shutdown() };
     }
@@ -952,6 +953,11 @@ impl TokenCache {
         Self { slots: [(0, 0); TOKEN_CACHE_CAP], next: 0 }
     }
 
+    fn clear(&mut self) {
+        self.slots = [(0, 0); TOKEN_CACHE_CAP];
+        self.next = 0;
+    }
+
     fn get_or_fetch(&mut self, index: u32, fetch: impl FnOnce(u32) -> Option<Token>) -> Option<Token> {
         if let Some((_, ptr)) = self.slots.iter().copied().find(|&(cached, p)| p != 0 && cached == index) {
             return Some(ptr as Token);
@@ -968,10 +974,15 @@ impl TokenCache {
     }
 }
 
+static TOKEN_CACHE: std::sync::Mutex<TokenCache> = std::sync::Mutex::new(TokenCache::new());
+
+fn clear_token_cache() {
+    TOKEN_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+}
+
 fn token(api: &Api, frame: u64) -> Option<Token> {
-    static CACHE: std::sync::Mutex<TokenCache> = std::sync::Mutex::new(TokenCache::new());
     let index = (frame as u32).max(1);
-    let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = TOKEN_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.get_or_fetch(index, |idx| {
         let mut token: Token = std::ptr::null();
         // SAFETY: the out pointer and the frame's number.
@@ -1226,6 +1237,7 @@ pub(crate) fn resizing() {
     }
     let _ = dlssg(false, 1);
     GIVEN.store(0, Relaxed);
+    clear_token_cache();
 }
 
 /// Whether Streamline reported DLSS-G VSync support (`is_vsync_support_available`):
@@ -1510,5 +1522,21 @@ mod tests {
         let fresh_f1 = cache.get_or_fetch(1, |idx| Some(ring.get_new_frame_token(idx) as super::Token)).unwrap();
         assert_eq!(ring.calls, calls_before + 1);
         assert_eq!(MockStreamlineRing::read_token(fresh_f1), 1);
+    }
+
+    #[test]
+    fn token_cache_clear_drops_cached_pointers() {
+        let mut ring = MockStreamlineRing::new();
+        let mut cache = super::TokenCache::new();
+
+        let first = cache.get_or_fetch(1, |idx| Some(ring.get_new_frame_token(idx) as super::Token)).unwrap();
+        let hit = cache.get_or_fetch(1, |idx| Some(ring.get_new_frame_token(idx) as super::Token)).unwrap();
+        assert_eq!(first, hit);
+        assert_eq!(ring.calls, 1);
+
+        cache.clear();
+        let refetched = cache.get_or_fetch(1, |idx| Some(ring.get_new_frame_token(idx) as super::Token)).unwrap();
+        assert_eq!(ring.calls, 2);
+        assert_eq!(MockStreamlineRing::read_token(refetched), 1);
     }
 }
