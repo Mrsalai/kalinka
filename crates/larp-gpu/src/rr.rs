@@ -42,6 +42,16 @@ static FAILED_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
+/// Switches from Ray Reconstruction to SR whose reason was logged.
+static RR_TO_SR: AtomicU64 = AtomicU64::new(0);
+/// 1 + the frames since the G-buffer pass was bound, when this frame fell
+/// back for that reason; 0 otherwise.
+static STALE_GAP: AtomicU64 = AtomicU64::new(0);
+/// Frames upscaled plainly ([`plain_frame`]) since the start.
+static PLAIN: AtomicU64 = AtomicU64::new(0);
+/// The longest G-buffer gap a frame is upscaled plainly for instead of
+/// making SR: 3600 frames, a minute at 60 fps (menus, loading screens).
+const PLAIN_GAP_MOST: u64 = 3600;
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
 static VIEW: Mutex<Option<(View, u64)>> = Mutex::new(None);
@@ -401,8 +411,14 @@ pub(crate) fn switching(by_rr: bool) -> bool {
     last != 0 && last != want
 }
 
+/// Switches between DLSS SR and Ray Reconstruction since the start.
+pub(crate) fn switches() -> u64 {
+    SWITCHES.load(Relaxed)
+}
+
 pub(crate) fn took(by_rr: bool) {
     let want = if by_rr { 2 } else { 1 };
+    STALE_GAP.store(0, Relaxed);
     let before = LAST_TAKEN.swap(want, Relaxed);
     if before != 0 && before != want {
         let switches = SWITCHES.fetch_add(1, Relaxed) + 1;
@@ -422,15 +438,19 @@ pub(crate) fn creation_failed() {
 }
 
 // The dispatch reset arrives after this frame's bindings. Keep them on
-// a camera cut, but discard every address before a target rebuild.
-pub(crate) fn reset_guides(keep_frame: Option<u64>) {
-    gbuffer::reset(keep_frame);
-    let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
-    let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+// a camera cut (`cut`: the newest G-buffer binding, and the hit distance
+// and view noted with it or after), but discard every address before a
+// target rebuild.
+pub(crate) fn reset_guides(cut: bool) {
+    crate::ledger::guides_reset(!cut);
+    let kept = gbuffer::reset(cut);
+    let gone = |frame: &u64| !kept.is_some_and(|k| *frame >= k);
+    let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| gone(frame));
+    let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| gone(frame));
 }
 
 pub(crate) fn release_guides() {
-    reset_guides(None);
+    reset_guides(false);
     convert::release_targets();
 }
 
@@ -456,7 +476,82 @@ pub(crate) struct Guides {
 }
 
 fn fallback(why: &str) -> Option<Guides> {
+    crate::ledger::rr_fallback(crate::ledger::RR_OTHER, None);
+    fallback_counted(why)
+}
+
+/// [`fallback`] for a reason the ledger counts apart, with the frames since
+/// the G-buffer pass was last bound when that is the reason.
+fn fallback_as(kind: usize, gap: Option<u64>, why: &str) -> Option<Guides> {
+    crate::ledger::rr_fallback(kind, gap);
+    STALE_GAP.store(if kind == crate::ledger::RR_STALE { gap.map_or(0, |g| g + 1) } else { 0 }, Relaxed);
+    fallback_counted(why)
+}
+
+/// LARP_RR_MENU_PLAIN=0 makes SR for every frame Ray Reconstruction
+/// cannot take, as before; by default one whose G-buffer pass was not
+/// bound for a short while (a menu's) is upscaled plainly instead.
+fn menu_plain_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RR_MENU_PLAIN").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, most_frames = PLAIN_GAP_MOST, "Ray Reconstruction: frames without a fresh G-buffer (menus) upscaled plainly, not by a new SR feature (LARP_RR_MENU_PLAIN)");
+        on
+    })
+}
+
+/// Whether a frame Ray Reconstruction was in use before, that fell back
+/// for its G-buffer pass not bound for `stale_gap - 1` frames, is upscaled
+/// plainly rather than by SR.
+fn plain_for(on: bool, last_taken: u8, stale_gap: u64) -> bool {
+    on && last_taken == 2 && (1..=PLAIN_GAP_MOST + 1).contains(&stale_gap)
+}
+
+/// This frame: Ray Reconstruction was in use and its G-buffer pass has not
+/// been bound for a short while (a menu, a loading screen). Making SR for
+/// it costs 650 MB and a hitch, and pauses DLSS neural rendering.
+pub(crate) fn menu_frame() -> bool {
+    let gap = STALE_GAP.load(Relaxed);
+    gap != 0 && plain_for(menu_plain_on(), LAST_TAKEN.load(Relaxed), gap)
+}
+
+/// The census line (LARP_EVICT_CENSUS) of the upscaler in use: the
+/// denoiser last taken, frames that fell back, switches to SR, plain frames.
+pub(crate) fn log_census() {
+    let last = match LAST_TAKEN.load(Relaxed) {
+        2 => "Ray Reconstruction",
+        1 => "DLSS SR",
+        _ => "none yet",
+    };
+    tracing::info!(
+        last,
+        used = USED.load(Relaxed),
+        fell_back = FELL_BACK.load(Relaxed),
+        to_sr = RR_TO_SR.load(Relaxed),
+        switches = SWITCHES.load(Relaxed),
+        plain_frames = PLAIN.load(Relaxed),
+        "eviction census: upscaler frames"
+    );
+}
+
+/// A frame [`menu_frame`] chose was upscaled plainly.
+pub(crate) fn plain_frame() {
+    let n = PLAIN.fetch_add(1, Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(1000) {
+        tracing::info!(frames = n, "Ray Reconstruction: a frame without a fresh G-buffer upscaled plainly; no SR made");
+    }
+}
+
+fn fallback_counted(why: &str) -> Option<Guides> {
     FELL_BACK.fetch_add(1, Relaxed);
+    // Every frame Ray Reconstruction was in use for and cannot take, with
+    // its reason (the warning below says a reason once while it repeats,
+    // and the switch line stops after ten): SR, made for it at 650 MB, or
+    // a plain upscale ([`menu_frame`]) takes it.
+    if crate::resource::evict_census_on() && LAST_TAKEN.load(Relaxed) == 2 {
+        let n = RR_TO_SR.fetch_add(1, Relaxed) + 1;
+        tracing::info!(n, used = USED.load(Relaxed), "eviction census: Ray Reconstruction cannot take this frame: {why}");
+    }
     static LAST: Mutex<String> = Mutex::new(String::new());
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if *last != why {
@@ -515,17 +610,25 @@ pub(crate) fn gather(
     let bound = if let Some(bound) = gbuffer::latest_for(render) {
         bound
     } else if let Some(other) = gbuffer::latest() {
-        return fallback(&format!(
+        return fallback_as(crate::ledger::RR_SIZE, None, &format!(
             "G-buffer size {}x{} != render {}x{}",
             other.size[0], other.size[1], render[0], render[1]
         ));
     } else {
-        return fallback(&format!("G-buffer {} not yet seen", gbuffer::pass_key(&map.pass)));
+        return fallback_as(
+            crate::ledger::RR_UNSEEN,
+            None,
+            &format!("G-buffer {} not yet seen", gbuffer::pass_key(&map.pass)),
+        );
     };
     let limit = fresh_frames();
     let fresh = now.saturating_sub(limit)..=now;
     if !fresh.contains(&bound.frame) {
-        return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
+        return fallback_as(
+            crate::ledger::RR_STALE,
+            Some(now.saturating_sub(bound.frame)),
+            &format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)),
+        );
     }
     let mut held = Vec::new();
     let mut hit_tex = None;
@@ -677,6 +780,18 @@ mod tests {
             let spec = format!("pass:10/_/28,albedo:2,specular:2,normals:0,{suffix}");
             assert_eq!(Map::parse(&spec).unwrap_err(), expected);
         }
+    }
+
+    #[test]
+    fn only_a_short_g_buffer_gap_after_ray_reconstruction_is_upscaled_plainly() {
+        // gap + 1 is stored; 0 means the frame did not fall back for a stale G-buffer.
+        assert!(plain_for(true, 2, 1));
+        assert!(plain_for(true, 2, PLAIN_GAP_MOST + 1));
+        assert!(!plain_for(true, 2, PLAIN_GAP_MOST + 2), "a long gap makes SR");
+        assert!(!plain_for(true, 2, 0), "another reason makes SR");
+        assert!(!plain_for(true, 1, 5), "SR in use: no plain frames");
+        assert!(!plain_for(true, 0, 5), "nothing evaluated yet");
+        assert!(!plain_for(false, 2, 5), "switched off");
     }
 
     #[test]

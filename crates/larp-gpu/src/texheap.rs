@@ -217,7 +217,12 @@ pub(crate) fn texture(
         return None;
     }
     match how & 3 {
-        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
+        1 => {
+            crate::cardmem::add(crate::cardmem::PAST_TARGET, 1);
+            if crate::ledger::enabled() {
+                crate::ledger::past_target(bytes);
+            }
+        }
         2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
         _ => {}
     }

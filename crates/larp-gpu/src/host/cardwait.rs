@@ -78,6 +78,7 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
                 super::finished(),
             );
             crate::stall::say(&context);
+            crate::residency::log_pending("card wait past its bound", true);
             super::fail(format_args!("{context}"));
         }
         if elapsed >= Duration::from_secs(5)

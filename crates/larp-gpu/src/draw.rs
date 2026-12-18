@@ -7233,6 +7233,9 @@ impl State {
             self.host_pipeline = p.pso.as_raw() as usize;
             if self.noted_pipelines.insert(self.host_pipeline) {
                 list.used_pipeline(&p.name);
+                if crate::ledger::enabled() && !p.first_bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    crate::ledger::first_bind();
+                }
             }
             // The title may release the pipeline before it submits the list.
             self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());

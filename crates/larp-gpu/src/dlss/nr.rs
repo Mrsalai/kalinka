@@ -530,7 +530,19 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT, store: bool, sample: bool)
                 && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0))
 }
 
+#[cfg(test)]
 fn fits_budget(memory: Option<crate::cardmem::Figures>, size: [u32; 2], work: [u32; 2]) -> bool {
+    fits_budget_with(memory, size, work, 0)
+}
+
+/// Whether the card has room for the textures neural rendering makes,
+/// with `extra` bytes more free: what NGX's own allocations
+/// took the last time ([`ngx_footprint`]) and a margin. The textures alone
+/// are about 50 MB at 4K; the feature took about 320 MB on an RTX 5080
+/// (measured), so a resume on the textures' room alone put the card
+/// back over at once and the feature was made and dropped 35 times in one
+/// session.
+fn fits_budget_with(memory: Option<crate::cardmem::Figures>, size: [u32; 2], work: [u32; 2], extra: u64) -> bool {
     // Lower bound for the two proxy-sized textures and full-size resolve.
     // NGX can still refuse creation if its own allocations do not fit.
     let Some(crate::cardmem::Figures { budget, used, .. }) = memory else {
@@ -542,6 +554,71 @@ fn fits_budget(memory: Option<crate::cardmem::Figures>, size: [u32; 2], work: [u
             >= pixels(size)
                 .saturating_mul(4)
                 .saturating_add(pixels(work).saturating_mul(8))
+                .saturating_add(extra)
+}
+
+/// The most the card's use grew across making the NGX feature, in bytes.
+static NGX_FOOTPRINT: AtomicU64 = AtomicU64::new(0);
+/// Free room kept past the textures and NGX's share before a resume.
+const RESUME_MARGIN: u64 = 256 << 20;
+
+fn ngx_footprint() -> u64 {
+    NGX_FOOTPRINT.load(Relaxed)
+}
+
+/// The room past the textures a make or a resume asks for.
+/// Frames neural rendering stayed off for memory, by why
+/// ([`blocked_why`]), and the room the last one without room lacked.
+static BLOCKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static LAST_SHORT: AtomicU64 = AtomicU64::new(0);
+const BLOCKED_WHY: [&str; 4] = ["streaming_level3", "over_budget", "no_room", "waiting_stable"];
+
+/// Why a frame kept neural rendering off for memory: the index in
+/// [`BLOCKED_WHY`], and for no room the bytes it lacked.
+fn blocked_why(level: u32, memory: Option<crate::cardmem::Figures>, size: [u32; 2], work: [u32; 2], extra: u64) -> (usize, u64) {
+    if level >= 3 {
+        return (0, 0);
+    }
+    if memory.is_some_and(|f| f.over_budget()) {
+        return (1, 0);
+    }
+    if !fits_budget_with(memory, size, work, extra) {
+        let pixels = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
+        let want = pixels(size).saturating_mul(4).saturating_add(pixels(work).saturating_mul(8)).saturating_add(extra);
+        let free = memory.map_or(0, |f| f.budget.saturating_sub(f.used));
+        return (2, want.saturating_sub(free));
+    }
+    (3, 0)
+}
+
+fn note_blocked(level: u32, memory: Option<crate::cardmem::Figures>, size: [u32; 2], work: [u32; 2]) {
+    let (why, short) = blocked_why(level, memory, size, work, resume_extra());
+    BLOCKED[why].fetch_add(1, Relaxed);
+    if why == 2 {
+        LAST_SHORT.store(short, Relaxed);
+    }
+}
+
+/// With the eviction census (`crate::resource::log_evict_census`): the
+/// frames neural rendering stayed off for memory, by why, and what it needs.
+pub(crate) fn log_block_census() {
+    let counts: Vec<String> = BLOCKED_WHY.iter().zip(&BLOCKED).map(|(w, c)| format!("{w}={}", c.load(Relaxed))).collect();
+    // Not waited for: the presenter holds it while it reads the card's
+    // figures, and this runs beside the card memory summary.
+    let strikes = STATE.try_lock().ok().map(|p| p.strikes);
+    tracing::info!(
+        paused = PAUSE.load(Relaxed) == MEMORY,
+        blocked_frames = counts.join(" "),
+        last_short_mb = LAST_SHORT.load(Relaxed) >> 20,
+        resume_extra_mb = resume_extra() >> 20,
+        strikes = ?strikes,
+        stable_frames_needed = ?strikes.map(recovery_frames),
+        "eviction census: DLSS neural rendering kept off for memory, frames by why"
+    );
+}
+
+fn resume_extra() -> u64 {
+    ngx_footprint().saturating_add(RESUME_MARGIN)
 }
 
 fn fresh_dispatch(serial: u64, last: u64) -> bool {
@@ -916,16 +993,28 @@ struct Recovery {
 }
 
 impl Recovery {
-    fn observe(&mut self, frame: u64, good: bool) -> bool {
+    fn observe(&mut self, frame: u64, good: bool, need: u16) -> bool {
         if !good {
             self.good = 0;
         } else if self.last != Some(frame) {
-            self.good += 1;
+            self.good = self.good.saturating_add(1);
         }
         self.last = Some(frame);
-        self.good >= 300
+        self.good >= need
     }
 }
+
+/// Good frames before neural rendering is made again after a pause for
+/// memory: 300, doubled for each pause that came within [`QUICK_PAUSE`]
+/// frames of a resume, up to [`MOST_STRIKES`] doublings. Without it the
+/// feature's own memory put the card back over at once, and it was made and
+/// released 35 times in one session.
+fn recovery_frames(strikes: u8) -> u16 {
+    300 << strikes.min(MOST_STRIKES)
+}
+
+const MOST_STRIKES: u8 = 5;
+const QUICK_PAUSE: u64 = 1800;
 
 fn pressured(level: u32, memory: Option<crate::cardmem::Figures>) -> bool {
     level >= 3 || memory.is_some_and(|f| f.over_budget())
@@ -934,14 +1023,37 @@ fn pressured(level: u32, memory: Option<crate::cardmem::Figures>) -> bool {
 struct Presenter {
     state: Option<State>,
     recovery: Option<Recovery>,
+    /// Pauses for memory that came soon after a resume ([`recovery_frames`]).
+    strikes: u8,
+    /// The frame of the last resume, until the next pause.
+    resumed: Option<u64>,
 }
 
 static STATE: Mutex<Presenter> = Mutex::new(Presenter {
     state: None,
     recovery: None,
+    strikes: 0,
+    resumed: None,
 });
 
 impl Presenter {
+    /// Starts a recovery at `frame` if none runs, counting a strike when it
+    /// follows a resume within [`QUICK_PAUSE`] frames and clearing them after
+    /// a longer run.
+    fn begin_recovery(&mut self, frame: u64) {
+        if self.recovery.is_none() {
+            if let Some(resumed) = self.resumed.take() {
+                self.strikes = if frame.saturating_sub(resumed) <= QUICK_PAUSE {
+                    self.strikes.saturating_add(1).min(MOST_STRIKES)
+                } else {
+                    0
+                };
+            }
+            self.recovery = Some(Recovery::default());
+        }
+    }
+
+    #[cfg(test)]
     fn memory_blocked(
         &mut self,
         frame: u64,
@@ -950,16 +1062,32 @@ impl Presenter {
         size: [u32; 2],
         work: [u32; 2],
     ) -> bool {
+        self.memory_blocked_with(frame, level, memory, size, work, 0)
+    }
+
+    /// Whether neural rendering stays off this frame for memory; a resume
+    /// needs `extra` bytes free past its textures ([`resume_extra`]).
+    fn memory_blocked_with(
+        &mut self,
+        frame: u64,
+        level: u32,
+        memory: Option<crate::cardmem::Figures>,
+        size: [u32; 2],
+        work: [u32; 2],
+        extra: u64,
+    ) -> bool {
         let bad = pressured(level, memory);
         if bad {
-            self.recovery.get_or_insert_default();
+            self.begin_recovery(frame);
         }
+        let need = recovery_frames(self.strikes);
         let Some(recovery) = &mut self.recovery else {
             return false;
         };
-        let good = !bad && self.state.is_none() && fits_budget(memory, size, work);
-        if recovery.observe(frame, good) {
+        let good = !bad && self.state.is_none() && fits_budget_with(memory, size, work, extra);
+        if recovery.observe(frame, good, need) {
             self.recovery = None;
+            self.resumed = Some(frame);
             return false;
         }
         true
@@ -1305,8 +1433,9 @@ pub(crate) fn present(
     if !asked() || CLOSED.load(Relaxed) || GIVEN_UP.get().is_some() || !crate::dlss::on() {
         if NEEDS_CLEANUP.load(Relaxed) || PAUSE.load(Relaxed) != 0 {
             let mut presenter = held(&STATE);
+            let need = recovery_frames(presenter.strikes);
             if let Some(recovery) = &mut presenter.recovery {
-                recovery.observe(crate::frame::current(), false);
+                recovery.observe(crate::frame::current(), false, need);
             }
             presenter.stop();
         }
@@ -1314,13 +1443,9 @@ pub(crate) fn present(
     }
     let mut presenter = held(&STATE);
     let frame = crate::frame::current();
-    if presenter.memory_blocked(
-        frame,
-        crate::cardmem::pressure_level(),
-        crate::cardmem::figures(),
-        size,
-        work_size(size, scale()),
-    ) {
+    let (level, memory, work) = (crate::cardmem::pressure_level(), crate::cardmem::figures(), work_size(size, scale()));
+    if presenter.memory_blocked_with(frame, level, memory, size, work, resume_extra()) {
+        note_blocked(level, memory, size, work);
         pause(MEMORY);
         presenter.stop();
         return None;
@@ -1361,10 +1486,11 @@ pub(crate) fn present(
     let blocked = PAUSE.load(Relaxed);
     if blocked != 0 {
         if blocked == MEMORY {
-            presenter
-                .recovery
-                .get_or_insert_default()
-                .observe(frame, false);
+            presenter.begin_recovery(frame);
+            let need = recovery_frames(presenter.strikes);
+            if let Some(recovery) = &mut presenter.recovery {
+                recovery.observe(frame, false, need);
+            }
         }
         presenter.stop();
         return None;
@@ -1478,7 +1604,7 @@ fn evaluate(
         // are made again.
         s.retire_made();
         s.reap();
-        if !fits_budget(crate::cardmem::fresh_figures(), size, work) {
+        if !fits_budget_with(crate::cardmem::fresh_figures(), size, work, resume_extra()) {
             return pause(MEMORY);
         }
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -1523,9 +1649,13 @@ fn evaluate(
             Err(why) => return give_up(why.into()),
         };
         host.log_video_memory("right before the DLSS neural rendering feature is made");
+        let before = crate::cardmem::fresh_figures().map(|f| f.used);
         let mut result = 0;
         let ran = s.run(host, |list| result = inner.create(list));
         host.log_video_memory("right after the DLSS neural rendering feature is made");
+        let grew = before
+            .zip(crate::cardmem::fresh_figures().map(|f| f.used))
+            .map_or(0, |(before, after)| after.saturating_sub(before));
         // (Dropped behind the list that may name it: the map and, if one
         // was made, the feature.)
         let feature = Feature {
@@ -1544,7 +1674,10 @@ fn evaluate(
             });
         }
         FEATURES.fetch_add(1, Relaxed);
+        NGX_FOOTPRINT.fetch_max(grew, Relaxed);
         tracing::info!(
+            ngx_mb = grew >> 20,
+            ngx_most_mb = ngx_footprint() >> 20,
             picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
             model = format_args!("{}x{}", work[0], work[1]),
             hdr10 = kind.hdr,
@@ -1754,6 +1887,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_blocked_frame_names_the_first_reason_and_the_room_it_lacks() {
+        const MB: u64 = 1 << 20;
+        let figures = |budget, used| Some(crate::cardmem::Figures { budget, system: budget, used });
+        let (size, work, extra) = ([3840, 2160], [2560, 1440], 525 * MB);
+        let pixels = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
+        let want = pixels(size) * 4 + pixels(work) * 8 + extra;
+        // Streaming at level 3 comes first, even over budget.
+        assert_eq!(blocked_why(3, figures(13_600 * MB, 14_000 * MB), size, work, extra), (0, 0));
+        assert_eq!(blocked_why(2, figures(13_600 * MB, 14_000 * MB), size, work, extra), (1, 0));
+        // Under budget without the room: what it lacks.
+        let used = 13_600 * MB - 100 * MB;
+        assert_eq!(blocked_why(0, figures(13_600 * MB, used), size, work, extra), (2, want - 100 * MB));
+        // No figures: no room, all of it lacking.
+        assert_eq!(blocked_why(0, None, size, work, extra), (2, want));
+        // Room enough: only the stable frames are awaited.
+        assert_eq!(blocked_why(0, figures(13_600 * MB, 12_000 * MB), size, work, extra), (3, 0));
+    }
+
+    #[test]
     fn only_the_exact_direct_override_is_accepted() {
         assert!(DIRECT_PAUSE.len() <= 74);
         assert!(DIRECT_PAUSE.contains("MFG Unlocker GPU hang risk"));
@@ -1896,6 +2048,8 @@ mod tests {
         let mut p = Presenter {
             state: None,
             recovery: None,
+            strikes: 0,
+            resumed: None,
         };
         let size = [128, 128];
         let need = 128 * 128 * 12;
@@ -1925,6 +2079,69 @@ mod tests {
         }
         assert!(!p.memory_blocked(602, 2, fit, size, size));
         assert!(p.recovery.is_none());
+    }
+
+    #[test]
+    fn a_resume_waits_for_room_for_the_features_own_memory_too() {
+        let size = [128, 128];
+        let textures = 128 * 128 * 12;
+        let ngx = 300 << 20;
+        // Room for the textures alone no longer resumes.
+        assert!(fits_budget_with(figures(textures + 1, 1), size, size, 0));
+        assert!(!fits_budget_with(figures(textures + 1, 1), size, size, ngx));
+        assert!(!fits_budget_with(figures(textures + ngx, 1), size, size, ngx));
+        assert!(fits_budget_with(figures(textures + ngx + 1, 1), size, size, ngx));
+        let mut p = Presenter {
+            state: None,
+            recovery: None,
+            strikes: 0,
+            resumed: None,
+        };
+        assert!(p.memory_blocked_with(0, 4, figures(textures + 1, 1), size, size, ngx));
+        for frame in 1..=400 {
+            assert!(p.memory_blocked_with(frame, 2, figures(textures + 1, 1), size, size, ngx));
+        }
+        let mut frame = 401;
+        while p.memory_blocked_with(frame, 2, figures(textures + ngx + 1, 1), size, size, ngx) {
+            frame += 1;
+        }
+        assert_eq!(frame, 700);
+    }
+
+    #[test]
+    fn a_pause_soon_after_resuming_doubles_the_wait_and_a_long_run_clears_it() {
+        let mut p = Presenter {
+            state: None,
+            recovery: None,
+            strikes: 0,
+            resumed: None,
+        };
+        let size = [128, 128];
+        let fit = figures(128 * 128 * 12 + 1, 1);
+        // Pauses at `frame`, then counts the frames until the resume; the
+        // resume frame comes back in `p.resumed`.
+        let wait = |p: &mut Presenter, frame: u64| {
+            assert!(p.memory_blocked(frame, 4, fit, size, size));
+            let mut f = frame + 1;
+            while p.memory_blocked(f, 2, fit, size, size) {
+                f += 1;
+            }
+            assert_eq!(p.resumed, Some(f));
+            f - frame
+        };
+        assert_eq!(wait(&mut p, 0), 300);
+        let mut at = p.resumed.unwrap();
+        for expect in [600, 1200, 2400, 4800, 9600, 9600] {
+            assert_eq!(wait(&mut p, at + 1), expect);
+            at = p.resumed.unwrap();
+        }
+        assert_eq!(p.strikes, MOST_STRIKES);
+        // A pause at the edge of QUICK_PAUSE still counts; past it, the
+        // strikes are cleared.
+        assert_eq!(wait(&mut p, at + QUICK_PAUSE), 9600);
+        at = p.resumed.unwrap();
+        assert_eq!(wait(&mut p, at + QUICK_PAUSE + 1), 300);
+        assert_eq!(p.strikes, 0);
     }
 
     #[test]

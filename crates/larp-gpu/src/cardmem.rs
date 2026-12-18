@@ -646,8 +646,20 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         compacted_from_mb = mb(rt.compacted_from),
         compacted_to_mb = mb(rt.compacted_to),
         compactions_abandoned = rt.compactions_abandoned,
+        // Title textures put at LOW residency priority for going undrawn,
+        // and raised again at a draw (`crate::resource::residency_tick`).
+        idle_lowered = crate::resource::priority_counts()[0],
+        idle_raised = crate::resource::priority_counts()[1],
+        // Title textures evicted while the card was short of room, made
+        // resident again at a use, off the card now, refused.
+        evicted = crate::resource::evict_counts()[0],
+        evicted_back = crate::resource::evict_counts()[1],
+        evicted_mb = mb(crate::resource::evict_counts()[2]),
+        evicted_back_failed = crate::resource::evict_counts()[3],
         "card memory summary"
     );
+    crate::resource::log_evict_census();
+    crate::ledger::log();
     // LARP_LOG_STREAM_PRESSURE=1 adds placement counters to the regular
     // pressure diagnostics without changing the pressure policy.
     #[cfg(feature = "diagnostics")]

@@ -935,6 +935,9 @@ pub(crate) struct BuiltPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// A list bound it once (`crate::draw::State::bind`), for the card
+    /// memory ledger's count of first binds (`crate::ledger`).
+    pub(crate) first_bound: std::sync::atomic::AtomicBool,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
 }
@@ -1847,6 +1850,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                first_bound: std::sync::atomic::AtomicBool::new(false),
                 group_base,
             });
         }
@@ -1914,6 +1918,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                first_bound: std::sync::atomic::AtomicBool::new(false),
                 group_base: None,
             });
         }
@@ -2067,6 +2072,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            first_bound: std::sync::atomic::AtomicBool::new(false),
             group_base: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
