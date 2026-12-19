@@ -17181,8 +17181,26 @@ mod picks_tests {
             picks.update(slot, view(Some((a.clone(), 100, 200))));
         }
         let original = picks.published_spans();
-        for copy in [Some((b, 100, 200)), None, Some((a, 110, 190))] {
-            picks.update(2, view(copy));
+        // Derive expectations from the requested update. Recomputing from
+        // slots alone cannot detect an update that was skipped entirely.
+        for copy in [Some((b.clone(), 100, 200)), None, Some((a.clone(), 110, 190))] {
+            picks.update(2, view(copy.clone()));
+            let actual = &picks.slots[&2].copy;
+            assert_eq!(actual, &copy);
+            if let Some((backing, from, to)) = &copy {
+                assert!(Arc::ptr_eq(&actual.as_ref().unwrap().0, backing));
+                let span = &picks.spans[&(Arc::as_ptr(backing) as usize)];
+                assert_eq!(span.from[from], 1);
+                assert_eq!(span.to[to], 1);
+            }
+            let shared = &picks.spans[&(Arc::as_ptr(&a) as usize)];
+            assert_eq!(shared.from[&100], 9);
+            assert_eq!(shared.to[&200], 9);
+            let mut expected = vec![(1, 100, 200)];
+            if copy.as_ref().is_some_and(|(s, _, _)| Arc::ptr_eq(s, &b)) {
+                expected.push((2, 100, 200));
+            }
+            assert_eq!(snap_sorted(&mut picks), expected);
             let mut slots = Vec::new();
             picks.slots_meeting(&[(90, 91)], &mut slots);
             assert_eq!(slots, (0..10).collect::<Vec<_>>());
@@ -17191,6 +17209,15 @@ mod picks_tests {
             assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
             assert_eq!(picks.views as usize, picks.slots.values().filter(|v| v.copy.is_some()).count());
         }
+        // Expand just this slot's watch, keeping the backing and entry.
+        picks.update(2, Some(Picked { copy: Some((a, 110, 190)), watch: (32, 256), entry: Some(3) }));
+        let mut moved = Vec::new();
+        picks.slots_meeting(&[(40, 41)], &mut moved);
+        assert_eq!(moved, [2]);
+        let mut remaining = Vec::new();
+        picks.by_watch[&(80, 256)].append_to(&mut remaining);
+        assert_eq!(remaining, [0, 1, 3, 4, 5, 6, 7, 8, 9]);
+        assert!(picks.by_entry.contains(&(3, 2)));
         assert_eq!(original.len(), 1);
         assert_eq!(*original[0].0, 1);
     }
