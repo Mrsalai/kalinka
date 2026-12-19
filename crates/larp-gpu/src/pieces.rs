@@ -118,16 +118,60 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::shadow::Shadow;
 
-/// A large buffer's bytes, and a slot of the address range.
+/// A reserved (sparse) large buffer's bytes, and the raw-view section cap (`crate::memory`).
 pub(crate) const LARGE: u64 = 256 << 20;
+/// A slot of the pieces address range: `64 MiB`, so whole-committed geometry buffers
+/// (`whole_buffers` / `LARP_WINE_NO_SPARSE`) can allocate in `64 MiB` chunks while
+/// sparse `256 MiB` buffers take `LARGE / SLOT` = 4 contiguous slots.
+const SLOT: u64 = 64 << 20;
+/// Default size of a whole-committed large geometry buffer when tiled/sparse
+/// resources are disabled (NVIDIA/Wine). Override via `LARP_PIECES_WHOLE_MB`
+/// (`64..=256`, rounded up to a `64 MiB` slot multiple).
+const WHOLE_LARGE_DEFAULT: u64 = 64 << 20;
 /// The bytes at the end of every buffer no piece takes.
 const TAIL: u64 = 1 << 20;
 /// A piece's alignment and unit.
 const UNIT: u64 = 256;
+#[inline]
+const fn units_for(size: u64) -> u32 {
+    ((size - TAIL) / UNIT) as u32
+}
+
+fn parse_whole_large_bytes(raw: Option<&str>) -> u64 {
+    let Some(s) = raw else { return WHOLE_LARGE_DEFAULT };
+    let Ok(mb) = s.trim().parse::<u64>() else { return WHOLE_LARGE_DEFAULT };
+    if mb == 0 {
+        return WHOLE_LARGE_DEFAULT;
+    }
+    let step = SLOT >> 20;
+    let max = LARGE >> 20;
+    (mb.clamp(step, max).next_multiple_of(step).min(max)) << 20
+}
+
+fn whole_large_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let raw = std::env::var("LARP_PIECES_WHOLE_MB").ok();
+        let bytes = parse_whole_large_bytes(raw.as_deref());
+        if raw.is_some() {
+            tracing::info!(mb = bytes >> 20, "LARP_PIECES_WHOLE_MB: whole-committed geometry buffer size");
+        }
+        bytes
+    })
+}
+
+fn large_buffer_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        if crate::vendor::policy().whole_buffers || std::env::var_os("LARP_RT_WHOLE").is_some() {
+            whole_large_bytes()
+        } else {
+            LARGE
+        }
+    })
+}
 /// The units of a large buffer pieces may take.
 const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
-/// A piece over this many bytes gets a buffer of its own.
-const OWN: u64 = LARGE / 2;
 /// Sparse geometry chunks, in bytes. Both divide LARGE into whole tiles.
 pub(crate) const CHUNK_NORMAL: u64 = 4 << 20;
 pub(crate) const CHUNK_TIGHT: u64 = 2 << 20;
@@ -202,13 +246,13 @@ static RANGE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// The address range `[base, base + len)` was reserved for pieces (by the
 /// front end, beside the arena, before the title runs).
 pub fn open(base: usize, len: usize) {
-    let slots = len as u64 / LARGE;
+    let slots = len as u64 / SLOT;
     RANGE[0].store(base as u64, Relaxed);
-    RANGE[1].store(slots * LARGE, Relaxed);
+    RANGE[1].store(slots * SLOT, Relaxed);
     *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
     tracing::debug!(
         base = format_args!("{base:#x}"),
-        len = format_args!("{:#x}", slots * LARGE),
+        len = format_args!("{:#x}", slots * SLOT),
         slots,
         "pieces: buffers of streamed memory are named by addresses in this range"
     );
@@ -301,11 +345,35 @@ struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
+    /// Buffer byte size (for accurate trim logging).
+    size: u64,
+    /// Total allocatable units for a large buffer (`0` for an own buffer).
+    total_units: u32,
     /// Only large buffers are suballocated.
     space: Option<Space>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
+    /// `crate::host::now_ms()` timestamp when a whole-committed large buffer
+    /// became completely empty (`free == {0 => total_units}`), cleared on reuse.
+    empty_since: Option<u64>,
+}
+
+// SAFETY: D3D12 resources are free-threaded; `Buffer` is retired once no live
+// piece or descriptor slot names it.
+unsafe impl Send for Buffer {}
+
+impl Buffer {
+    /// True when this is a whole-committed (`sparse.is_none()`) large buffer
+    /// whose entire capacity is free — mathematically guaranteeing zero live
+    /// pieces and zero resting pieces in its slot.
+    fn is_empty_whole_large(&self) -> bool {
+        self.sparse.is_none() && is_all_free(self.space.as_ref().map(|s| &s.free), self.total_units)
+    }
+}
+
+fn is_all_free(free: Option<&BTreeMap<u32, u32>>, total_units: u32) -> bool {
+    total_units != 0 && free.is_some_and(|f| f.len() == 1 && f.get(&0) == Some(&total_units))
 }
 
 /// Free runs and occupancy change together under STATE. Resting pieces still
@@ -318,14 +386,19 @@ struct Space {
 }
 
 impl Space {
-    fn new(chunk: u64) -> Self {
-        let count = (LARGE / chunk) as usize;
+    fn new_sized(size: u64, chunk: u64) -> Self {
+        let count = (size / chunk) as usize;
         Self {
-            free: BTreeMap::from([(0, UNITS)]),
+            free: BTreeMap::from([(0, units_for(size))]),
             chunk_units: (chunk / UNIT) as u32,
             chunk_used: vec![0; count],
             chunk_emptied_ms: vec![0; count],
         }
+    }
+
+    #[cfg(test)]
+    fn new(chunk: u64) -> Self {
+        Self::new_sized(LARGE, chunk)
     }
 
     fn chunk_range(&self, c: usize) -> (u32, u32) {
@@ -423,12 +496,27 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
 
+#[inline]
+const fn slot_of_base(base: u64, address: u64) -> u32 {
+    ((address - base) / SLOT) as u32
+}
+
+#[inline]
+const fn slot_address_base(base: u64, slot: u32) -> u64 {
+    base + (slot as u64) * SLOT
+}
+
+#[inline]
+const fn own_buffer_slots(size: u64) -> u32 {
+    size.div_ceil(SLOT) as u32
+}
+
 fn slot_of(address: u64) -> u32 {
-    ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
+    slot_of_base(RANGE[0].load(Relaxed), address)
 }
 
 fn slot_address(slot: u32) -> u64 {
-    RANGE[0].load(Relaxed) + u64::from(slot) * LARGE
+    slot_address_base(RANGE[0].load(Relaxed), slot)
 }
 
 impl State {
@@ -480,8 +568,13 @@ impl State {
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
-                    if let Some(space) = self.buffers.get_mut(&slot).and_then(|b| b.space.as_mut()) {
-                        space.release(first, n, crate::host::now_ms().max(1));
+                    if let Some(b) = self.buffers.get_mut(&slot) {
+                        if let Some(space) = b.space.as_mut() {
+                            space.release(first, n, crate::host::now_ms().max(1));
+                        }
+                        if b.is_empty_whole_large() && b.empty_since.is_none() {
+                            b.empty_since = Some(crate::host::now_ms().max(1));
+                        }
                     }
                     drop(span);
                 }
@@ -496,7 +589,7 @@ impl State {
                         }
                         // Views staged there answer no more.
                         let start = slot_address(slot);
-                        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
+                        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * SLOT);
                         // Lists not yet run that still hold the host copy
                         // keep the buffer.
                         drop(b);
@@ -522,7 +615,7 @@ impl State {
     /// slots' addresses; `large` with all its units free.
     fn new_buffer(&mut self, slots: u32, size: u64, large: bool) -> Option<u32> {
         if self.taken.is_empty() {
-            self.taken = vec![false; (RANGE[1].load(Relaxed) / LARGE) as usize];
+            self.taken = vec![false; (RANGE[1].load(Relaxed) / SLOT) as usize];
         }
         let Some(slot) = self.free_slots(slots) else {
             add(NO_SLOT, 1);
@@ -572,10 +665,11 @@ impl State {
                     *e = Some(shadow.clone());
                 }
             }
-            crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
+            crate::descriptor::stage::changed(start, start + u64::from(slots) * SLOT);
         }
-        let space = large.then(|| Space::new(chunk));
-        self.buffers.insert(slot, Buffer { resource, slots, space, sparse });
+        let total_units = if large { units_for(size) } else { 0 };
+        let space = large.then(|| Space::new_sized(size, chunk));
+        self.buffers.insert(slot, Buffer { resource, slots, size, total_units, space, sparse, empty_since: None });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -590,9 +684,11 @@ impl State {
     /// it holds of a reserved buffer. `None` too (counted with no buffer)
     /// where the card has no memory for a chunk it needs.
     fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
-        if len > OWN {
+        let large_bytes = large_buffer_bytes();
+        let own_limit = large_bytes / 2;
+        if len > own_limit {
             let size = (len + TAIL).next_multiple_of(1 << 16);
-            let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
+            let slot = self.new_buffer(own_buffer_slots(size), size, false)?;
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
@@ -607,10 +703,11 @@ impl State {
         };
         let (slot, first) = match found {
             Some(found) => found,
-            None => (self.new_buffer(1, LARGE, true)?, 0),
+            None => (self.new_buffer((large_bytes / SLOT) as u32, large_bytes, true)?, 0),
         };
         let offset = u64::from(first) * UNIT;
         let b = self.buffers.get_mut(&slot)?;
+        b.empty_since = None;
         let space = b.space.as_mut()?;
         space.take(first, n);
         let span = match &b.sparse {
@@ -678,6 +775,185 @@ impl State {
         a.used += len16;
         // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
+    }
+    /// Releases `slot` from `self.buffers` and clears its address slots and
+    /// staged descriptor views. Caller drops or retires the returned buffer
+    /// outside `STATE`.
+    fn remove_buffer(&mut self, slot: u32) -> Option<Buffer> {
+        let b = self.buffers.remove(&slot)?;
+        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+        for s in slot..slot + b.slots {
+            self.taken[s as usize] = false;
+            if let Some(e) = shadows.get_mut(s as usize) {
+                *e = None;
+            }
+        }
+        let start = slot_address(slot);
+        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * SLOT);
+        Some(b)
+    }
+}
+
+/// How many empty whole-committed `256 MiB` geometry buffers to keep as warm
+/// spares and how long an empty buffer must sit idle before release.
+fn large_trim_policy(
+    figures: Option<crate::cardmem::Figures>,
+    pressure: u32,
+) -> (usize, u64) {
+    const NORMAL_IDLE_MS: u64 = 10_000;
+    const PRESSURE_IDLE_MS: u64 = 5_000;
+    const FAST_IDLE_MS: u64 = 2_000;
+    if figures.is_some_and(|f| f.over_budget()) {
+        return (0, FAST_IDLE_MS);
+    }
+    let over_target = figures.is_some_and(|f| f.budget != 0 && f.used >= f.target());
+    if pressure >= 1 || over_target {
+        return (0, PRESSURE_IDLE_MS);
+    }
+    (1, NORMAL_IDLE_MS)
+}
+
+/// Picks which empty whole-committed slots (in ascending slot order) to release:
+/// preserves the lowest `keep_spares` slot(s) warm for first-fit allocation and
+/// releases highest empty slots whose `empty_since` has aged at least `idle_ms`.
+fn pick_empty_slots_to_trim(empty_slots: &[(u32, u64)], keep_spares: usize, now: u64, idle_ms: u64) -> Vec<u32> {
+    if empty_slots.len() <= keep_spares {
+        return Vec::new();
+    }
+    empty_slots[keep_spares..]
+        .iter()
+        .rev()
+        .filter(|&&(_, since)| now.saturating_sub(since) >= idle_ms)
+        .map(|&(slot, _)| slot)
+        .collect()
+}
+
+/// Reclaims completely empty whole-committed geometry buffers (e.g.
+/// under `LARP_WINE_NO_SPARSE` on NVIDIA/Wine) once all pieces in them have
+/// settled and sat idle for the VRAM-aware grace period. Called once a second
+/// from `host::sweep()`.
+pub(crate) fn trim_idle() {
+    if RANGE[1].load(Relaxed) == 0 {
+        return;
+    }
+    let now = crate::host::now_ms().max(1);
+    let figures = crate::cardmem::figures();
+    let pressure = crate::cardmem::pressure_level();
+    let (keep_spares, idle_ms) = large_trim_policy(figures, pressure);
+
+    let mut retired: Vec<Buffer> = Vec::new();
+    {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        s.settle();
+        let mut empty_slots: Vec<(u32, u64)> = Vec::new();
+        for (&slot, b) in &mut s.buffers {
+            if !b.is_empty_whole_large() {
+                continue;
+            }
+            let since = *b.empty_since.get_or_insert(now);
+            empty_slots.push((slot, since));
+        }
+        for slot in pick_empty_slots_to_trim(&empty_slots, keep_spares, now, idle_ms) {
+            if let Some(b) = s.remove_buffer(slot) {
+                retired.push(b);
+            }
+        }
+    }
+    if !retired.is_empty() {
+        let retired_bytes: u64 = retired.iter().map(|b| b.size).sum();
+        tracing::debug!(
+            count = retired.len(),
+            mb = retired_bytes >> 20,
+            "pieces: released empty whole-committed geometry buffer(s)"
+        );
+        crate::host::retire(retired);
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+    use crate::cardmem::Figures;
+
+    #[test]
+    fn empty_whole_large_detection_requires_full_coalesced_range() {
+        let total = units_for(WHOLE_LARGE_DEFAULT);
+        assert!(!is_all_free(None, total));
+        assert!(!is_all_free(Some(&BTreeMap::new()), total));
+        assert!(!is_all_free(Some(&BTreeMap::from([(0, total)])), 0));
+        assert!(!is_all_free(Some(&BTreeMap::from([(0, total - 1)])), total));
+        assert!(!is_all_free(Some(&BTreeMap::from([(0, 100), (200, total - 200)])), total));
+        assert!(is_all_free(Some(&BTreeMap::from([(0, total)])), total));
+        let large_total = units_for(LARGE);
+        assert!(!is_all_free(Some(&BTreeMap::from([(0, total)])), large_total));
+        assert!(is_all_free(Some(&BTreeMap::from([(0, large_total)])), large_total));
+    }
+
+    #[test]
+    fn whole_large_bytes_defaults_to_64_mib_and_aligns_overrides() {
+        assert_eq!(parse_whole_large_bytes(None), 64 << 20);
+        assert_eq!(parse_whole_large_bytes(Some("")), 64 << 20);
+        assert_eq!(parse_whole_large_bytes(Some("0")), 64 << 20);
+        assert_eq!(parse_whole_large_bytes(Some("32")), 64 << 20);
+        assert_eq!(parse_whole_large_bytes(Some("64")), 64 << 20);
+        assert_eq!(parse_whole_large_bytes(Some("96")), 128 << 20);
+        assert_eq!(parse_whole_large_bytes(Some("128")), 128 << 20);
+        assert_eq!(parse_whole_large_bytes(Some("256")), 256 << 20);
+        assert_eq!(parse_whole_large_bytes(Some("512")), 256 << 20);
+        assert_eq!(units_for(64 << 20), ((64 << 20) - TAIL) as u32 / UNIT as u32);
+    }
+
+    #[test]
+    fn large_trim_policy_preserves_spare_when_roomy_and_reclaims_under_pressure() {
+        const GIB: u64 = 1 << 30;
+        let roomy = Figures { budget: 12 * GIB, system: 12 * GIB, used: 7 * GIB };
+        let over_target = Figures { budget: 12 * GIB, system: 12 * GIB, used: roomy.target() };
+        let over_budget = Figures { budget: 12 * GIB, system: 12 * GIB, used: 12 * GIB + 1 };
+
+        // Roomy normal gameplay keeps 1 empty spare (no 64 MiB alloc churn).
+        assert_eq!(large_trim_policy(None, 0), (1, 10_000));
+        assert_eq!(large_trim_policy(Some(roomy), 0), (1, 10_000));
+        // Pressure / over target reclaims all empty spares.
+        assert_eq!(large_trim_policy(Some(over_target), 0), (0, 5_000));
+        assert_eq!(large_trim_policy(Some(roomy), 1), (0, 5_000));
+        // Over budget reclaims all empty spares fast.
+        assert_eq!(large_trim_policy(Some(over_budget), 0), (0, 2_000));
+    }
+
+    #[test]
+    fn slot_arithmetic_and_own_buffer_rounding_match_64_mib_slots() {
+        const BASE: u64 = 0x10_0000_0000;
+        assert_eq!(slot_address_base(BASE, 0), BASE);
+        assert_eq!(slot_address_base(BASE, 1), BASE + (64 << 20));
+        assert_eq!(slot_address_base(BASE, 4), BASE + (256 << 20));
+        assert_eq!(slot_of_base(BASE, BASE), 0);
+        assert_eq!(slot_of_base(BASE, BASE + (64 << 20) - 1), 0);
+        assert_eq!(slot_of_base(BASE, BASE + (64 << 20)), 1);
+        assert_eq!(slot_of_base(BASE, BASE + (256 << 20) + 1234), 4);
+        // 256 MiB sparse buffer occupies 4 contiguous 64 MiB slots.
+        assert_eq!(LARGE / SLOT, 4);
+        // Own-buffer slot count rounds up to 64 MiB slot multiples.
+        assert_eq!(own_buffer_slots(1), 1);
+        assert_eq!(own_buffer_slots(64 << 20), 1);
+        assert_eq!(own_buffer_slots((64 << 20) + 1), 2);
+        assert_eq!(own_buffer_slots(128 << 20), 2);
+        assert_eq!(own_buffer_slots(256 << 20), 4);
+    }
+
+    #[test]
+    fn pick_empty_slots_to_trim_keeps_lowest_spares_and_respects_idle_grace() {
+        // Ascending slot order: (slot, empty_since_ms).
+        let empty = [(0, 1_000), (2, 5_000), (5, 1_000), (8, 9_500)];
+        // At now=12_000, idle_ms=10_000, keep_spares=1:
+        // slot 8 aged 2.5s (too young), slot 5 aged 11s (eligible), slot 2 aged 7s (too young), slot 0 kept.
+        assert_eq!(pick_empty_slots_to_trim(&empty, 1, 12_000, 10_000), vec![5]);
+        // At now=20_000, idle_ms=5_000, keep_spares=1: slots 8, 5, 2 all eligible; lowest slot 0 stays warm.
+        assert_eq!(pick_empty_slots_to_trim(&empty, 1, 20_000, 5_000), vec![8, 5, 2]);
+        // At now=20_000, idle_ms=5_000, keep_spares=0: all empty slots released highest-first.
+        assert_eq!(pick_empty_slots_to_trim(&empty, 0, 20_000, 5_000), vec![8, 5, 2, 0]);
+        // Never trims when empty count <= keep_spares.
+        assert!(pick_empty_slots_to_trim(&[(0, 0)], 1, 100_000, 1_000).is_empty());
     }
 }
 
