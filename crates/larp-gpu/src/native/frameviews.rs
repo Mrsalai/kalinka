@@ -214,6 +214,23 @@ pub(crate) fn takes_constants(slot: u64, address: u64, size: u32) -> bool {
     true
 }
 
+/// Whether this thread describes a view the old way itself: what the device's
+/// methods are told then is the layer's, not the engine's.
+pub(crate) fn describes() -> bool {
+    INSIDE.get()
+}
+
+#[test]
+fn what_is_described_again_is_not_the_engines_word() {
+    use super::told::listen;
+    let bytes = Bytes { width: 64, elements: 16, stride: 0, format: 0x27, raw: true };
+    let (resource, view) = bytes.described(0x1000);
+    // (Slot 0: nothing is written.)
+    let engines = listen(|| crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &view, 0));
+    assert_eq!(engines.len(), 1);
+    assert_eq!(listen(|| Made::Shader { slot: 0, address: 0x1000, bytes }.describe()), []);
+}
+
 /// The last view this thread made with the check on, taken.
 pub fn seen() -> Option<Made> {
     SEEN.take()
