@@ -15,6 +15,7 @@ mod drawstate;
 #[cfg(test)]
 mod enginetest;
 mod flush;
+mod frameviews;
 mod graphics;
 mod listsync;
 mod raytracing;
