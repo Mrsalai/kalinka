@@ -22,6 +22,7 @@ mod graphics;
 mod listsync;
 mod raytracing;
 mod freecheck;
+mod savewait;
 mod matcb;
 mod heap_events;
 mod hooks;
