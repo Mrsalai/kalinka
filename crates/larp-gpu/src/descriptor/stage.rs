@@ -2199,6 +2199,17 @@ pub(crate) fn take(r: &Record, live: &Live) -> Got {
     }
 }
 
+/// Makes the kept view record `r` names, for whoever binds it first. Whether
+/// there is one now.
+pub(crate) fn make_for_all(r: &Record) -> bool {
+    // (Live for the look alone: nothing of it is kept.)
+    let mut live = Live::default();
+    live.begin();
+    let made = matches!(take(r, &live), Got::Staged(_));
+    live.end();
+    made
+}
+
 /// The staged view record `r` names, if there is one now; none made. For
 /// the list `live`, as [`take`].
 pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {

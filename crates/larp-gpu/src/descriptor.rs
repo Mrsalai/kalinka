@@ -385,6 +385,10 @@ pub(crate) fn view_slot_returning(handle: u64) {
 /// levels it sent), as `by` makes it.
 pub(crate) fn remake(handle: u64, by: host::By) {
     with_host_or_pending(handle, |host, index| host.remake(index, handle, by, None));
+    // (One the title writes now is there; another is read only while its heap is.)
+    if crate::native::early::on() && (by == host::By::Write || shader_slot(handle).is_some()) {
+        crate::native::early::made(handle);
+    }
 }
 
 /// Pin only a materialized host heap between slots. A placement can be
@@ -438,6 +442,10 @@ pub(crate) fn remake_batch(handles: &[u64], by: host::By, force_level_refresh: b
             // Preserve first-bind replay, including a concurrent publication.
             with_host_or_pending(handle, |host, index| host.remake(index, handle, by, Some(&mut batch)));
         }
+    }
+    drop(batch);
+    if crate::native::early::on() {
+        handles.iter().filter(|&&h| shader_slot(h).is_some()).for_each(|&h| crate::native::early::made(h));
     }
 }
 
@@ -1490,14 +1498,19 @@ pub(crate) fn make_waiting() {
             };
             if same && let Some(Some(host)) = heap.host.get() {
                 host.mirror(index, handle, true);
+                crate::native::early::made(handle);
             }
         }
     }
 }
 
 fn record(handle: u64, view: View) {
+    let named = !matches!(view, View::Constant(..) | View::Sampler(_) | View::ConsoleSampler(_));
     if write_record(handle, view) {
         mirror(handle, host::By::Write);
+        if named {
+            crate::native::early::made(handle);
+        }
     }
 }
 
