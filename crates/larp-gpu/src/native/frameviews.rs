@@ -289,13 +289,14 @@ const DIFFER: usize = 1;
 const OLD: usize = 2;
 /// The entries of tables filled, beside the two kinds of view made.
 const FILL: usize = 2;
-/// Shader views, constants, then entries filled: made or taken here, others
-/// than the old way's, left to the old way.
-static COUNTS: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+// Shader views, constants, then entries filled: made or taken here, others
+// than the old way's, left to the old way.
+const KINDS: [&str; 3] = ["shader views", "constants", "entries filled"];
+super::tally::tally!(COUNTS, add, 9);
 static SAID: AtomicU64 = AtomicU64::new(0);
 
 fn count(kind: usize, what: usize) {
-    COUNTS[kind][what].fetch_add(1, Relaxed);
+    add(3 * kind + what, 1);
 }
 
 /// Called with the frame line, says it every thirty seconds.
@@ -310,10 +311,10 @@ pub(crate) fn report() {
     }
     *last = Some(std::time::Instant::now());
     let line: String = COUNTS
-        .iter()
-        .zip(["shader views", "constants", "entries filled"])
+        .chunks(3)
+        .zip(KINDS)
         .map(|(c, name)| {
-            let [same, other, old] = c.each_ref().map(|n| n.swap(0, Relaxed));
+            let [same, other, old] = [0, 1, 2].map(|i| super::tally::take(&c[i]));
             format!(" [{name}: native {same}, differ {other}, the old way {old}]")
         })
         .collect();

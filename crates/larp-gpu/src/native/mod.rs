@@ -22,6 +22,7 @@ pub(crate) mod args;
 pub mod frameviews;
 pub(crate) mod drops;
 pub(crate) mod needs;
+pub(crate) mod tally;
 pub mod texture;
 pub mod view;
 pub mod omm;
