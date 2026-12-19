@@ -1,7 +1,7 @@
 //! The flags of the title's file opens (`CreateFileW`, `CreateFileA`,
 //! `CreateFile2`), outside DirectStorage.
 //!
-//! `LARP_FILES_BUFFERED` (on by default; `0` or `off` turns it off): the
+//! `LARP_FILES_BUFFERED` (off by default; `1` or `on` enables it): the
 //! title's opens for reading (read access, no write access) lose
 //! `FILE_FLAG_NO_BUFFERING` and gain `FILE_FLAG_SEQUENTIAL_SCAN` unless
 //! `FILE_FLAG_RANDOM_ACCESS` is set, so their reads go through the system's
@@ -37,17 +37,16 @@ pub(super) fn buffered() -> bool {
         let on = asked(std::env::var_os("LARP_FILES_BUFFERED").as_deref());
         if !on {
             tracing::info!(
-                "files: the title's opens for reading keep FILE_FLAG_NO_BUFFERING (LARP_FILES_BUFFERED=0)"
+                "files: read opens keep their original flags unless LARP_FILES_BUFFERED is enabled"
             );
         }
         on
     })
 }
 
-/// Whether `LARP_FILES_BUFFERED`'s value asks for buffered reads: unset or
-/// anything but `0` and `off`.
+/// Whether `LARP_FILES_BUFFERED` explicitly enables buffered reads.
 fn asked(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+    value.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
 }
 
 /// Whether an open with `access` reads and does not write.
@@ -110,13 +109,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_is_on_unless_0_or_off() {
-        assert!(asked(None));
-        assert!(asked(Some("1".as_ref())));
-        assert!(asked(Some("yes".as_ref())));
-        assert!(!asked(Some("0".as_ref())));
-        assert!(!asked(Some("off".as_ref())));
-        assert!(!asked(Some("OFF".as_ref())));
+    fn buffered_reads_require_explicit_opt_in() {
+        assert!(!asked(None));
+        for value in ["1", "on", "ON"] {
+            assert!(asked(Some(value.as_ref())), "{value}");
+        }
+        for value in ["", "0", "off", "OFF", "yes", "typo"] {
+            assert!(!asked(Some(value.as_ref())), "{value}");
+        }
     }
 
     const GENERIC_READ: u32 = 0x8000_0000;

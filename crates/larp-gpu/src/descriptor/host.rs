@@ -4331,8 +4331,8 @@ impl<T: 'static> CopyMemo<T> {
         mut read_seq: impl FnMut() -> u64,
         mut read_frame: impl FnMut() -> u64,
         mut on_hit: impl FnMut(&T),
-        lookup: impl FnOnce(u64, u64) -> Option<std::sync::Arc<T>>,
-    ) -> Option<std::sync::Arc<T>> {
+        lookup: impl FnOnce(u64, u64) -> MakeResult<std::sync::Arc<T>>,
+    ) -> MakeResult<std::sync::Arc<T>> {
         if self.list != list || self.seq != seq_before || self.frame != frame_before {
             self.clear();
             self.list = list;
@@ -4354,7 +4354,7 @@ impl<T: 'static> CopyMemo<T> {
                 // another list, so Weak::upgrade() alone cannot prove freshness.
                 if read_seq() == seq_before && read_frame() == frame_before {
                     on_hit(&arc);
-                    return Some(arc);
+                    return Ok(Some(arc));
                 }
                 self.clear_for(list);
                 drop(arc);
@@ -4365,7 +4365,7 @@ impl<T: 'static> CopyMemo<T> {
             self.slots[i] = None;
             self.filled -= 1;
         }
-        let found = lookup(address, len)?;
+        let Some(found) = lookup(address, len)? else { return Ok(None) };
         // Only populate the cache if neither the stage sequence nor the frame
         // advanced while `lookup` ran; otherwise discard stale entries for this
         // list without caching a potentially superseded mapping.
@@ -4377,7 +4377,7 @@ impl<T: 'static> CopyMemo<T> {
         } else {
             self.clear_for(list);
         }
-        Some(found)
+        Ok(Some(found))
     }
 }
 
@@ -4385,7 +4385,7 @@ thread_local! {
     /// Address of the `HostList` whose draw/dispatch this thread is binding
     /// (`draw::State::bind`), or 0 outside a bind scope.
     static MEMO_LIST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Per-thread weak memo of `crate::shadow::find` lookups scoped to a single
+    /// Per-thread weak memo of `crate::shadow::try_find` lookups scoped to a single
     /// list, stage sequence, and frame.
     static COPY_MEMO: std::cell::RefCell<CopyMemo<crate::shadow::Shadow>> =
         std::cell::RefCell::new(CopyMemo::default());
@@ -4431,21 +4431,13 @@ pub(crate) fn clear_list_memo(list: usize) {
     COPY_MEMO.with(|m| m.borrow_mut().clear_for(list));
 }
 
-/// Looks up a title-memory shadow copy via the fed-heap fast path and this
-/// thread's per-list weak [`CopyMemo`] while inside [`memo_scope`] and
-/// `LARP_COPY_MEMO=1`; falls back directly to [`crate::shadow::find`] without
-/// touching TLS when `LARP_COPY_MEMO` is off (default) or outside a bind scope.
+/// Memoizes successful shadow lookups inside a bind scope and preserves
+/// transient upload errors so a caller can retry instead of caching a null view.
 #[track_caller]
-pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
-    if !copy_memo() {
-        return crate::shadow::find(address, len);
-    }
+fn find_in_list(address: u64, len: u64) -> MakeResult<std::sync::Arc<crate::shadow::Shadow>> {
     let list = MEMO_LIST.get();
     if list == 0 {
-        return crate::shadow::find(address, len);
-    }
-    if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
-        return Some(fed.clone());
+        return crate::shadow::try_find(address, len);
     }
     let seq_before = crate::descriptor::stage::seq();
     let frame_before = crate::frame::current();
@@ -4459,7 +4451,7 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
             crate::descriptor::stage::seq,
             crate::frame::current,
             |shadow| shadow.used_again(),
-            crate::shadow::find,
+            crate::shadow::try_find,
         )
     })
 }
@@ -4471,7 +4463,7 @@ fn buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> MakeResult<MadeView> {
     let found = if copy_memo() {
-        find_in_list(address, len).map(crate::shadow::Found::Shared)
+        find_in_list(address, len)?.map(crate::shadow::Found::Shared)
     } else {
         crate::shadow::try_found(address, len)?
     };
@@ -7035,22 +7027,31 @@ mod tests {
         let hits = Cell::new(0);
         let lookup = |_: u64, _: u64| {
             lookups.set(lookups.get() + 1);
-            Some(std::sync::Arc::clone(&target))
+            Ok(Some(std::sync::Arc::clone(&target)))
         };
         let on_hit = |_: &u32| hits.set(hits.get() + 1);
         // First lookup misses and is cached; second hits without a lookup.
         let a = memo.get_or_insert_with(1, 10, 20, 0x1000, 64, || 10, || 20, on_hit, lookup);
-        assert_eq!(a.as_deref(), Some(&7));
+        assert_eq!(a.unwrap().as_deref(), Some(&7));
         let b = memo.get_or_insert_with(1, 10, 20, 0x1000, 64, || 10, || 20, on_hit, lookup);
-        assert_eq!(b.as_deref(), Some(&7));
+        assert_eq!(b.unwrap().as_deref(), Some(&7));
         assert_eq!((lookups.get(), hits.get()), (1, 1));
         // A different list misses: the memo invalidates.
-        let _ = memo.get_or_insert_with(2, 10, 20, 0x1000, 64, || 10, || 20, on_hit, lookup);
+        memo.get_or_insert_with(2, 10, 20, 0x1000, 64, || 10, || 20, on_hit, lookup).unwrap();
         assert_eq!(lookups.get(), 2);
         // clear_for(the active list) empties it; another list is untouched.
         memo.clear_for(1);
         assert_eq!(memo.filled, 1);
         memo.clear_for(0);
         assert_eq!(memo.filled, 0);
+    }
+
+    #[test]
+    fn copy_memo_preserves_a_transient_upload_error_and_retries() {
+        let mut memo: CopyMemo<u32> = CopyMemo::default();
+        let mut lookup = |lookup| memo.get_or_insert_with(1, 10, 20, 0x1000, 64, || 10, || 20, |_| {}, lookup);
+        let fail: fn(u64, u64) -> MakeResult<std::sync::Arc<u32>> = |_, _| Err(UploadUnavailable);
+        assert!(matches!(lookup(fail), Err(UploadUnavailable)));
+        assert_eq!(lookup(|_, _| Ok(Some(std::sync::Arc::new(7)))).unwrap().as_deref(), Some(&7));
     }
 }
