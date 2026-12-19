@@ -345,8 +345,8 @@ pub(crate) struct Entry {
     pub(crate) settled: bool,
     /// Its fill had no number for it: found at a bind.
     pub(crate) late: bool,
-    /// The number kept there stood no more, and another was found.
-    pub(crate) again: bool,
+    /// The number kept there before this look.
+    pub(crate) was: u32,
     /// 0: shader resource, 1: unordered access, 2: constants.
     pub(crate) group: u32,
 }
@@ -429,7 +429,7 @@ pub(crate) fn entry(host: &HostHeap, index: u32, handle: u64, moved: u64, live: 
         }
     }
     let (kind, word) = (kind_of(slot), slot as u32);
-    Some(Entry { kind, word, texture: slot & TEXTURE != 0, framed: slot & FRAMED != 0, settled: slot & SETTLED != 0, late, again: word != was, group: (slot >> 37 & 3) as u32 })
+    Some(Entry { kind, word, texture: slot & TEXTURE != 0, framed: slot & FRAMED != 0, settled: slot & SETTLED != 0, late, was, group: (slot >> 37 & 3) as u32 })
 }
 
 /// Writes `number` for the card by `write`, which says what is kept there
@@ -1110,22 +1110,27 @@ pub(crate) fn bytes_among(first: u32, bits: &[u64], every: bool, most: u32) -> b
 
 /// With the check: an entry of a complete table beside its record, which a look
 /// at it found to have number `word`.
-pub(crate) fn entry_checked(host: &HostHeap, index: u32, handle: u64, kept: &Entry, live: &crate::descriptor::stage::Live) -> Option<String> {
+pub(crate) fn entry_checked(host: &HostHeap, index: u32, handle: u64, kept: &Entry) -> Option<String> {
     let record = crate::descriptor::record_words(handle);
     let (kind, word, flags) = number(host, record);
     let differs = match kept.kind {
+        // (A view of nothing has a slot for the run, and may have got a view of its own since.)
+        NULL_CONSTANTS if kind == VIEW => match crate::descriptor::record_from_words(record) {
+            Some(DecodedRecord::Staged(r)) => nothing(host, &r) != Some(kept.word),
+            _ => true,
+        },
         NULL | NULL_CONSTANTS | CONSTANTS | BYTES | PIECE => kind != kept.kind || word != kept.word && kind != NULL_CONSTANTS,
-        // Per-frame: any set's slot that shows it, and has not ended; the one the fill left.
-        VIEW if kept.framed && kept.again => true,
+        // Per-frame: the slot the table had shows it to this list. (Its set may have ended
+        // since the word was looked at, and the look at the entry found another.)
         VIEW if kept.framed => match crate::descriptor::record_from_words(record) {
-            Some(DecodedRecord::Staged(r)) => !crate::descriptor::stage::framed_as(kept.word, &r, live),
+            Some(DecodedRecord::Staged(r)) => !crate::descriptor::stage::shows_still(kept.was, &r),
             _ => true,
         },
         VIEW => kind != VIEW || word != kept.word || flags & SETTLED == 0,
         _ => true,
     };
     differs.then(|| {
-        format!("slot {index}: {} {:#x}, its record {} {word:#x}, settled {}, {record:x?}", KINDS[kept.kind], kept.word, KINDS[kind], flags & SETTLED != 0)
+        format!("slot {index}: {} {:#x} (before {:#x}), its record {} {word:#x}, settled {}, {record:x?}", KINDS[kept.kind], kept.word, kept.was, KINDS[kind], flags & SETTLED != 0)
     })
 }
 

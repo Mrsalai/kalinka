@@ -347,6 +347,24 @@ pub(crate) fn framed_as(index: u32, r: &Record, live: &Live) -> bool {
     !framed.is_null() && live_ref(framed).key == u64::from(r.generation) << 32 | u64::from(r.i)
 }
 
+/// For the checks: whether slot `index` still shows the view of per-frame memory that
+/// record `r` names, its set ended or not: a live list that was given it reads it on
+/// until the slot goes back, and a slot filled again has another view's words.
+pub(crate) fn shows_still(index: u32, r: &Record) -> bool {
+    framed_at(index).is_some_and(|f| f.key == u64::from(r.generation) << 32 | u64::from(r.i))
+}
+
+/// For the checks: the memory the view of per-frame memory in slot `index` is of.
+pub(crate) fn memory_shown(index: u32) -> Option<(u64, u64)> {
+    framed_at(index).map(|f| f.range)
+}
+
+fn framed_at<'a>(index: u32) -> Option<&'a Framed> {
+    let heap = heap()?;
+    let framed = heap.framed.get(index.checked_sub(heap.base)? as usize)?.load(Acquire).cast_const();
+    (!framed.is_null()).then(|| live_ref(framed))
+}
+
 #[inline]
 pub(crate) fn in_region(index: u32) -> bool {
     REGION.get().is_some_and(|r| numbered_in(r.base, r.slots, index).is_some_and(|n| n >= r.ends.now().1 as usize))
