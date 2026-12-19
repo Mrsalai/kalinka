@@ -11505,7 +11505,9 @@ impl State {
                 Described::Persistent(i) => (first, crate::tablefill::persistent_slots(i).ok_or(Why::Persistent)?),
                 _ => return Err(Why::Persistent),
             };
-            if !table_plan.halves.is_empty() {
+            if !table_plan.halves.is_empty()
+                && (matches!(described, Described::Persistent(_)) || !self.shown_as_they_are(table, count, &table_plan.half_dwords))
+            {
                 return Err(Why::Halves);
             }
             if table_plan.named.len() as u32 > count {
@@ -11544,7 +11546,10 @@ impl State {
                         let ready = named
                             && (state.seen.ready(list, n, kind, e.texture).is_some()
                                 || e.group == 0 && !e.texture && state.seen.object_closed(n, handle));
-                        if !ready && !state.make_ready(list, kind, e.word, n, handle) {
+                        if !ready
+                            && !state.make_ready(list, kind, e.word, n, handle)
+                            && !state.moved_and_ready(list, host, (base, slots), first + k, handle, moved, &e, kind)
+                        {
                             return Err(held(if named { Why::NotReady } else { Why::FirstUse }));
                         }
                     }
@@ -11571,6 +11576,10 @@ impl State {
                 if k >= count {
                     return Err(Why::Reach);
                 }
+                one(self, k)?;
+            }
+            // (Of a range of several views the stage names the first alone.)
+            for &k in &table_plan.halves {
                 one(self, k)?;
             }
             made.push((table_plan.slot, first * 32));

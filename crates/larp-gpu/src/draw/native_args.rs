@@ -146,6 +146,47 @@ impl State {
         done
     }
 
+    /// Whether a stage that moves 16-bit halves through the views at `dwords`
+    /// of the table at `table`, of `count` entries, is shown each as it is:
+    /// none has an unsigned twin to be read in its place (`crate::halves`).
+    pub(super) fn shown_as_they_are(&self, table: u64, count: u32, dwords: &[u32]) -> bool {
+        if dwords.iter().any(|&d| d / 8 >= count) {
+            return false;
+        }
+        let records: smallvec::SmallVec<[[u64; 4]; 8]> =
+            dwords.iter().map(|&d| crate::descriptor::record_words(table + u64::from(d / 8) * 32)).collect();
+        let mut twins = Vec::new();
+        half_twins(&self.live, dwords, &records, &mut twins);
+        twins.is_empty()
+    }
+
+    /// A view whose number could not be made ready as it moved since the count
+    /// `moved` was read: its number under the count of now, made ready. (The
+    /// numbers taken before stand: a live list's slot shows its view on.)
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn moved_and_ready(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        (base, slots): (u32, u32),
+        index: u32,
+        handle: u64,
+        moved: u64,
+        was: &crate::slotwords::Entry,
+        kind: ResourceType,
+    ) -> bool {
+        use crate::{descriptor::stage, slotwords};
+        let now = stage::moved();
+        if now == moved {
+            return false;
+        }
+        let Some(e) = slotwords::entry(host, index, handle, now, &self.live) else { return false };
+        if e.kind != slotwords::VIEW || e.word == was.word || e.group != was.group || e.framed {
+            return false;
+        }
+        stage::numbered_in(base, slots, e.word).is_some_and(|n| self.make_ready(list, kind, e.word, n, handle))
+    }
+
     /// With the check: the address the old way bound a buffer at.
     pub(super) fn check_bytes(&self, compute: bool, slot: u8, entry: u32, most: u32, old: u64) {
         let place = self.native_place(compute, slot, entry);

@@ -12,7 +12,8 @@
 //! never changes, and in the PC's memory with what each number is.
 //! `LARP_NATIVE_BIND=compute|all` binds from it where every entry a stage
 //! reads has a number and nothing left to do ([`Why`] counts the others,
-//! which go the old way). `LARP_NATIVE_CHECK=1` makes the old lists too,
+//! which go the old way); so does `LARP_NATIVE_ARGS` where it is not given.
+//! `LARP_NATIVE_CHECK=1` makes the old lists too,
 //! binds those and compares. [`compare`] holds each list `crate::draw`
 //! makes of a transient table against the twin, by kind.
 
@@ -25,6 +26,7 @@ use larp_shader::emit::{BYTES_IN_HEAP, CONSTANTS_IN_HEAP};
 
 use crate::descriptor::DecodedRecord;
 use crate::descriptor::host::HostHeap;
+use crate::native::args;
 
 /// What a number is, in both lists; the last four only natively.
 const KINDS: [&str; 9] =
@@ -65,11 +67,17 @@ pub fn on() -> bool {
 /// Which binds go by the twin: `[compute, graphics]`.
 fn switches() -> [bool; 2] {
     static ON: OnceLock<[bool; 2]> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("LARP_NATIVE_BIND").as_deref().map(str::trim) {
-        Ok("compute") => [true, false],
-        Ok("all") => [true, true],
-        _ => [false, false],
-    })
+    *ON.get_or_init(|| switched(std::env::var("LARP_NATIVE_BIND").ok().as_deref(), args::mode() != args::Mode::Off))
+}
+
+/// By `LARP_NATIVE_BIND` where it is given, else with the native arguments.
+fn switched(asked: Option<&str>, with: bool) -> [bool; 2] {
+    match asked.map(str::trim) {
+        Some("compute") => [true, false],
+        Some("all") => [true, true],
+        None | Some("") => [with; 2],
+        _ => [false; 2],
+    }
 }
 
 #[inline]
@@ -118,11 +126,12 @@ pub(crate) fn constants_slot(host: &HostHeap, buffer: &windows::Win32::Graphics:
 const CONSTANT_SLOTS: usize = 4096;
 static CONSTANTS_MADE: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the old lists are made beside and compared (`LARP_NATIVE_CHECK=1`).
+/// Whether the old lists are made beside and compared (`LARP_NATIVE_CHECK=1`,
+/// or the check of the native arguments).
 #[inline]
 pub(crate) fn checks() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_NATIVE_CHECK").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| args::mode() == args::Mode::Check || std::env::var("LARP_NATIVE_CHECK").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Whether the title's fills are to tell ([`filled`], [`global_filled`]).
@@ -159,11 +168,31 @@ static REWRITTEN: AtomicU64 = AtomicU64::new(0);
 static AGAIN: AtomicU64 = AtomicU64::new(0);
 static CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// The same for the report of the native arguments, by [`Why`].
+static REFUSED: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
 pub(crate) fn took(left: Option<Why>) {
+    if args::mode() != args::Mode::Off {
+        args::took(args::Kind::Lists, left.is_none());
+        if let Some(why) = left {
+            REFUSED[why as usize].fetch_add(1, Relaxed);
+        }
+    }
     match left {
         None => count_here(1, 0, 0),
         Some(why) => _ = LEFT[why as usize].fetch_add(1, Relaxed),
     }
+}
+
+/// Stages refused since it was last asked, by why.
+pub(crate) fn refused() -> String {
+    REFUSED.iter().zip(WHYS).fold(String::new(), |mut line, (n, why)| {
+        match n.swap(0, Relaxed) {
+            0 => {}
+            n => _ = write!(line, " [{why}: {n}]"),
+        }
+        line
+    })
 }
 
 /// The twin in the card's memory: its mapping, the slot of the view over it
@@ -365,6 +394,7 @@ pub(crate) fn entry(host: &HostHeap, index: u32, handle: u64, moved: u64, live: 
 /// The list the old way made for a table bound from slot `first` of the
 /// twin, over the entries the stage names (`bits`).
 pub(crate) fn check(host: &HostHeap, shifts: bool, first: Option<u32>, words: &[u32], bits: &[u64]) {
+    let mut wrong = false;
     for (at, &word) in words.iter().enumerate() {
         if bits.get(at / 64).is_none_or(|b| b & 1 << (at % 64) == 0) {
             continue;
@@ -404,6 +434,7 @@ pub(crate) fn check(host: &HostHeap, shifts: bool, first: Option<u32>, words: &[
                 continue;
             }
         }
+        wrong = true;
         if CHECKED[1].fetch_add(1, Relaxed) < 24 {
             let record = first.map_or([0; 4], |f| crate::descriptor::record_words(START.load(Relaxed) + (u64::from(f) + at as u64) * 32));
             let staged = match crate::descriptor::record_from_words(record) {
@@ -418,6 +449,9 @@ pub(crate) fn check(host: &HostHeap, shifts: bool, first: Option<u32>, words: &[
                 host.slot_shape(slot as u32), host.slot_shape(word & 0x0FFF_FFFF)
             );
         }
+    }
+    if wrong && args::mode() != args::Mode::Off {
+        args::wrong(args::Kind::Lists);
     }
 }
 
@@ -769,6 +803,16 @@ pub(crate) fn report(frames: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_go_with_the_arguments_unless_said_otherwise() {
+        for with in [false, true] {
+            assert_eq!(switched(None, with), [with; 2]);
+            assert_eq!(switched(Some("compute"), with), [true, false]);
+            assert_eq!(switched(Some(" all "), with), [true, true]);
+            assert_eq!(switched(Some("0"), with), [false, false], "off for itself, to tell the two apart");
+        }
+    }
 
     #[test]
     fn a_per_frame_view_is_asked_for_again_once_its_set_has_ended() {

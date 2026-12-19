@@ -214,9 +214,11 @@ pub(crate) enum Kind {
     View,
     Unordered,
     Bundles,
+    /// The tables of a stage, by their lists of numbers (`crate::slotwords`).
+    Lists,
 }
-const KINDS: usize = 5;
-const NAMES: [&str; KINDS] = ["constants", "buffers by address", "views", "unordered views", "bundles"];
+const KINDS: usize = 6;
+const NAMES: [&str; KINDS] = ["constants", "buffers by address", "views", "unordered views", "bundles", "table lists"];
 /// By kind: the same, others, without a native source.
 static COUNTS: [[AtomicU64; 3]; KINDS] = [const { [const { AtomicU64::new(0) }; 3] }; KINDS];
 static SAID: AtomicU64 = AtomicU64::new(0);
@@ -224,6 +226,12 @@ static SAID: AtomicU64 = AtomicU64::new(0);
 /// An argument bound natively, or not for want of a source.
 pub(crate) fn took(kind: Kind, native: bool) {
     COUNTS[kind as usize][if native { 0 } else { 2 }].fetch_add(1, Relaxed);
+}
+
+/// One counted as the same is not.
+pub(crate) fn wrong(kind: Kind) {
+    _ = COUNTS[kind as usize][0].fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
+    COUNTS[kind as usize][1].fetch_add(1, Relaxed);
 }
 
 /// Where entries without a native source lie, by kind and memory (with the
@@ -299,6 +307,10 @@ pub(crate) fn report() {
         })
         .collect();
     tracing::info!("native arguments ({:?}):{line}", mode());
+    let refused = crate::slotwords::refused();
+    if !refused.is_empty() {
+        tracing::info!("native arguments, stages whose table lists are made as before:{refused}");
+    }
     let left = std::mem::take(&mut *ELSEWHERE.lock().unwrap_or_else(|e| e.into_inner()));
     if !left.is_empty() {
         let line: String = left.iter().map(|((kind, of), n)| format!(" [{} in {of}: {n}]", NAMES[*kind])).collect();
