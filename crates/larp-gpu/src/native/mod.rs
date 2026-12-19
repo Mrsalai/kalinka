@@ -20,6 +20,7 @@
 pub(crate) mod address;
 pub(crate) mod args;
 pub mod frameviews;
+pub(crate) mod complete;
 pub(crate) mod drops;
 pub(crate) mod needs;
 pub(crate) mod ready;
@@ -145,6 +146,7 @@ pub(crate) fn asked_by_pointer(address: u64, by: &'static std::panic::Location<'
 pub(crate) fn report() {
     drops::report();
     ready::report();
+    complete::report();
     needs::report();
     args::report();
     frameviews::report();

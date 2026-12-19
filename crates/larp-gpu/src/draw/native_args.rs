@@ -187,6 +187,39 @@ impl State {
         stage::numbered_in(base, slots, e.word).is_some_and(|n| self.make_ready(list, kind, e.word, n, handle))
     }
 
+    /// The table at `table`, whose first slot in the twin is `first`, if the
+    /// stage can be given it with no look at an entry, and how many entries it
+    /// reads from the first on.
+    pub(super) fn whole_table(
+        &self,
+        host: &crate::descriptor::host::HostHeap,
+        plan: &crate::pipeline::host::TablePlan,
+        compute: bool,
+        table: u64,
+        first: u32,
+        moved: u64,
+    ) -> Result<(crate::native::complete::Whole, u32), crate::native::complete::Not> {
+        use crate::native::complete::Not;
+        let mut whole = crate::slotwords::whole(first, moved);
+        if whole == Err(Not::Moved) {
+            // One the engine fills once and binds from many places is worth a look at all of it.
+            let at = self.table_slots[usize::from(compute)].get(usize::from(plan.slot)).filter(|s| s.table == table);
+            if matches!(at.map(|s| s.described), Some(Described::Persistent(_))) {
+                crate::slotwords::judge_again(host, first, table, moved, &self.live);
+                whole = crate::slotwords::whole(first, moved);
+            }
+        }
+        let whole = whole?;
+        let picked = plan.indexed.iter().map(|i| {
+            let constant = self.user_value(compute, i.constant_slot, RootType::Constants, i.constant_dword);
+            (i.byte_offset.wrapping_add(constant << i.shift) / 32).saturating_add(1)
+        });
+        let most = picked.fold(plan.named.len() as u32, u32::max);
+        let as_slots = plan.every_slot || plan.slot_bits.iter().any(|&b| b != 0);
+        whole.serves(most, !plan.halves.is_empty(), as_slots)?;
+        Ok((whole, most))
+    }
+
     /// The lists of a stage's tables in the list's scratch memory: their
     /// numbers, with the entries that have none found in their records as the
     /// old way finds them. The view over them; each table's place into `made`.

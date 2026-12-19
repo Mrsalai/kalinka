@@ -11533,6 +11533,8 @@ impl State {
         let from = made.len();
         use crate::native::ready::{Entry as Was, Stage as Entries};
         let mut entries = Entries::default();
+        use crate::native::complete;
+        let mut all_whole = true;
         for table_plan in &plan.tables {
             let slot = usize::from(table_plan.slot);
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(slot) else {
@@ -11545,6 +11547,19 @@ impl State {
             if view.is_none() {
                 slotwords::make(host, table, first, first + view_records_in(heap, table));
                 return Err(Why::NoTwin);
+            }
+            let whole = if complete::on() { self.whole_table(host, table_plan, compute, table, first, moved) } else { Err(complete::Not::Unknown) };
+            if complete::on() {
+                complete::bound(whole.map(|_| ()));
+                all_whole &= whole.is_ok();
+            }
+            if let Ok((w, most)) = whole
+                && complete::mode() == complete::Mode::On
+            {
+                own.table(table_plan.slot, first, most);
+                fed |= w.fed;
+                made.push((table_plan.slot, first * 32));
+                continue;
             }
             let described = self.table_slots[usize::from(compute)].get(slot).filter(|s| s.table == table).map_or(Described::None, |s| s.described);
             let (first, count) = match described {
@@ -11573,6 +11588,9 @@ impl State {
                 let takes_slot =
                     || table_plan.every_slot || table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                 own.reads(k);
+                if whole.is_ok() {
+                    complete::checked(slotwords::entry_checked(host, first + k, handle, &e));
+                }
                 let mut without = |why: Why| {
                     if slotwords::checks() || args::mode() != args::Mode::On {
                         return Err(why);
@@ -11675,6 +11693,9 @@ impl State {
             hold_fed_once(&mut self.fed_held, list, copy, start, 16, Who::TableSrv);
         }
         entries.bound();
+        if complete::on() {
+            complete::stage(all_whole);
+        }
         if own.needed() {
             made.truncate(from);
             let lists = self.own_lists(list, host, (base, slots), t.host.packed_shifts, &own, made);
