@@ -21,6 +21,7 @@ test('stable entries point at source, crate and exact target', () => {
   }
   assert.ok(regressions.find(r => r.id === 'smoke-lane-pairs').testFile.endsWith('/emit/buffer_tests.rs'))
   assert.ok(regressions.find(r => r.id === 'smoke-222').testFile.endsWith('/bitcode/opt.rs'))
+  assert.ok(regressions.find(r => r.id === 'reflection-931').testFile.endsWith('/settings/menu/tests.rs'))
 })
 
 test('CLI exact slash-normalized path lookup stays read-only', () => {
