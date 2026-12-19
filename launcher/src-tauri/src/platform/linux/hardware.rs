@@ -61,6 +61,8 @@ struct Card {
     vendor: Option<u32>,
     vram: Option<usize>,
     kind: Kind,
+    pci: String,
+    slot: String,
 }
 
 fn card_kind(device: &Path, vendor: Option<u32>, slot: &str) -> Kind {
@@ -136,7 +138,21 @@ fn primary(cards: &[Card]) -> Option<usize> {
     (vrams.iter().filter(|&&v| v == max).count() == 1).then_some(candidates[index])
 }
 
+/// What the launcher picked when several cards are present, in the forms the
+/// Mesa environment uses to steer a process to it.
+pub(super) struct Selector {
+    /// The PCI slot, `0000:03:00.0`, for `DRI_PRIME=pci-…`.
+    pub(super) slot: String,
+    /// `vendor:device` in lower case, for `MESA_VK_DEVICE_SELECT`.
+    pub(super) vendor_device: String,
+}
+
+#[cfg(test)]
 fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
+    describe_cards(hardware, root, nvidia).0
+}
+
+fn describe_cards(hardware: &mut Hardware, root: &Path, nvidia: &str) -> (Inventory, Option<Selector>) {
     let mut inventory = Inventory::default();
     if let Ok(os) = fs::read_to_string(root.join("etc/os-release"))
         && let Some(name) = os
@@ -146,7 +162,7 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
         hardware.os = name.trim_matches('"').to_owned();
     }
     let Ok(entries) = fs::read_dir(root.join("sys/class/drm")) else {
-        return inventory;
+        return (inventory, None);
     };
     let mut cards = Vec::new();
     for entry in entries.flatten() {
@@ -226,7 +242,7 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
             || format!("{name} PCI {pci}"),
             |(label, _)| format!("{name} {label}"),
         );
-        let vendor_id = u32::from_str_radix(vendor, 16).ok();
+        let vendor_id = Some(vendor);
         cards.push(Card {
             kind: card_kind(&device, vendor_id, slot),
             driver: format!("{name} kernel {driver} {}", version.trim())
@@ -235,12 +251,23 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
             label,
             vendor: vendor_id,
             vram,
+            pci: pci.to_ascii_lowercase(),
+            slot: slot.to_owned(),
         });
     }
-    inventory.count = cards.len();
-    match primary(&cards) {
+    let count = cards.len();
+    inventory.count = count;
+    let pick = primary(&cards);
+    let mut selector = None;
+    match pick {
         Some(index) => {
             let card = &cards[index];
+            if count > 1 && !card.slot.is_empty() {
+                selector = Some(Selector {
+                    slot: card.slot.clone(),
+                    vendor_device: card.pci.clone(),
+                });
+            }
             hardware.arch = crate::hardware::architecture(Some(&card.label));
             hardware.vendor_id = card.vendor;
             hardware.vram_bytes = card.vram;
@@ -273,7 +300,7 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
             }
         }
     }
-    inventory
+    (inventory, selector)
 }
 
 fn empty_hardware() -> Hardware {
@@ -300,6 +327,8 @@ fn empty() -> Hardware {
         vendor_id: None,
         vram_bytes: None,
         logical_cores: 4,
+        display_width: None,
+        display_height: None,
         os: "linux".into(),
         driver: None,
         driver_version: None,
@@ -377,6 +406,23 @@ fn hybrid_amdgpu_prefers_the_discrete_card_even_with_a_larger_apu_carve_out() {
 }
 
 #[test]
+fn a_picked_card_among_several_yields_a_device_selector() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    const GIB: usize = 1024 * 1024 * 1024;
+    amdgpu(root, "card0", "13C0", "0000:7c:00.0", Some(24 * GIB), true);
+    amdgpu(root, "card1", "7550", "0000:03:00.0", Some(16 * GIB), false);
+    let fan = root.join("sys/class/drm/card1/device/hwmon/hwmon0/fan1_input");
+    fs::write(fan, "1200\n").unwrap();
+    let mut hw = empty();
+    let (inventory, selector) = describe_cards(&mut hw, root, "");
+    assert_eq!(inventory.count, 2);
+    let selector = selector.expect("a unique discrete card is steered to");
+    assert_eq!(selector.slot, "0000:03:00.0");
+    assert_eq!(selector.vendor_device, "1002:7550");
+}
+
+#[test]
 fn hybrid_amd_without_the_apu_voltage_node_still_prefers_the_discrete_card() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -387,7 +433,7 @@ fn hybrid_amd_without_the_apu_voltage_node_still_prefers_the_discrete_card() {
     let fan = root.join("sys/class/drm/card1/device/hwmon/hwmon0/fan1_input");
     fs::write(fan, "1200\n").unwrap();
     let mut hw = empty();
-    assert_eq!(describe(&mut hw, root, ""), 2);
+    assert_eq!(describe(&mut hw, root, "").count, 2);
     assert_eq!(hw.gpu.unwrap(), "card1 PCI 1002:7550");
     assert_eq!(hw.vram_bytes, Some(16 * GIB));
     assert_eq!(hw.additional_adapters.len(), 1);
@@ -469,7 +515,22 @@ fn several_discrete_cards_without_a_unique_memory_leader_are_all_listed() {
 }
 
 #[cfg(target_os = "linux")]
-fn probe() -> (Hardware, Inventory) {
+pub(super) struct Probe {
+    pub(super) hardware: Hardware,
+    pub(super) count: usize,
+    pub(super) selector: Option<Selector>,
+    inventory: Inventory,
+}
+
+#[cfg(target_os = "linux")]
+impl Probe {
+    pub(super) fn bus_check(&self) -> Option<crate::pcsetup::Check> {
+        self.inventory.bus_check()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe() -> Probe {
     let mut hardware = empty_hardware();
     let root = Path::new("/");
     // With several DRM cards `vendor_id` is only filled after one is singled
@@ -499,23 +560,29 @@ fn probe() -> (Hardware, Inventory) {
             }
         }
     }
-    let inventory = describe(&mut hardware, root, &nvidia);
+    let (inventory, selector) = describe_cards(&mut hardware, root, &nvidia);
     if let Ok(kernel) = fs::read_to_string("/proc/sys/kernel/osrelease") {
         hardware
             .os
             .push_str(&format!(" (kernel {})", kernel.trim()));
     }
-    (hardware, inventory)
+    let count = inventory.count;
+    Probe {
+        hardware,
+        count,
+        selector,
+        inventory,
+    }
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn cached() -> &'static (Hardware, Inventory) {
-    static CACHE: std::sync::OnceLock<(Hardware, Inventory)> = std::sync::OnceLock::new();
+pub(super) fn cached() -> &'static Probe {
+    static CACHE: std::sync::OnceLock<Probe> = std::sync::OnceLock::new();
     CACHE.get_or_init(probe)
 }
 #[cfg(target_os = "linux")]
 pub fn detect() -> Hardware {
-    cached().0.clone()
+    cached().hardware.clone()
 }
 
 #[test]

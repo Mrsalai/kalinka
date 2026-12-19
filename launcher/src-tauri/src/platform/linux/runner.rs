@@ -196,6 +196,23 @@ impl LaunchContext {
             .insert("LARP_LINUX_CACHE".into(), c.paths.cache_dir.clone().into());
         env.0
             .insert("LARP_SHADER_REPLACE".into(), install.shaders.clone().into());
+        // With several cards, steer Mesa's DRI and Vulkan device selection to
+        // the discrete card the launcher reports (unless the environment
+        // already chooses one).
+        if let Some(selector) = super::hardware::cached().selector.as_ref() {
+            let dri = format!(
+                "pci-{}",
+                selector.slot.replace(':', "_").replace('.', "_")
+            );
+            for (key, value) in [
+                ("DRI_PRIME", dri),
+                ("MESA_VK_DEVICE_SELECT", selector.vendor_device.clone()),
+            ] {
+                if !env.0.contains_key(OsStr::new(key)) {
+                    env.0.insert(key.into(), value.into());
+                }
+            }
+        }
         Ok(Self { env, install, game })
     }
     pub(crate) fn command(&self, kind: Kind) -> Command {
