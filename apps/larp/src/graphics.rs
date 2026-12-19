@@ -15,7 +15,7 @@ const ENTRY: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
 /// The program bound for draws, in the context.
 const PROGRAM: usize = 0x1_2328;
 
-const GRAPHICS: Side = Side {
+pub(crate) const GRAPHICS: Side = Side {
     name: "native graphics",
     bound: 0x3_2180,
     srvs: 0xDA40,

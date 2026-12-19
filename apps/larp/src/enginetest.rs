@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 
-use crate::compute::{engine, get, put};
+use crate::compute::{Side, engine, get, put};
 
 pub(crate) const BASE: usize = 0x1_4000_0000;
 
@@ -212,9 +212,16 @@ extern "system" fn item<const AT: usize, const BYTES: usize>(_: usize, at: *cons
 extern "system" fn root<const AT: usize>(_: usize, slot: u32, address: u64) {
     say(AT, vec![u64::from(slot), address]);
 }
-extern "system" fn constants(_: usize, slot: u32, n: u32, at: *const u32, _: u32) {
+extern "system" fn constants<const AT: usize>(_: usize, slot: u32, n: u32, at: *const u32, _: u32) {
     let values = (0..n as usize).map(|i| u64::from(unsafe { *at.add(i) }));
-    say(0x140, std::iter::once(u64::from(slot)).chain(values).collect());
+    say(AT, std::iter::once(u64::from(slot)).chain(values).collect());
+}
+/// A run: its numbers, each as many bits as the method takes.
+extern "system" fn run<const AT: usize, const ARGS: usize>(_: usize, a: u32, b: u32, c: u32, d: u32, e: u32) {
+    say(AT, [a, b, c, d, e][..ARGS].iter().map(|&v| u64::from(v)).collect());
+}
+extern "system" fn record(_: usize, signature: u64, most: u32, from: u64, at: u64, count: u64, count_at: u64) {
+    say(0x1E8, vec![signature, u64::from(most), from, at, count, count_at]);
 }
 extern "system" fn vertex_buffers(_: usize, _: u32, n: u32, at: *const [u64; 2]) {
     say(0x180, unsafe { words(at, n as usize) });
@@ -241,11 +248,21 @@ pub(crate) fn fake_list() -> Vec<u64> {
         (0xC8, plain::<0xC8, 1> as *const ()),
         (0x110, plain::<0x110, 1> as *const ()),
         (0x120, root::<0x120> as *const ()),
-        (0x140, constants as *const ()),
+        (0x140, constants::<0x140> as *const ()),
         (0x160, root::<0x160> as *const ()),
         (0x170, root::<0x170> as *const ()),
         (0x180, vertex_buffers as *const ()),
         (0x258, plain::<0x258, 1> as *const ()),
+        (0x60, run::<0x60, 4> as *const ()),
+        (0x68, run::<0x68, 5> as *const ()),
+        (0x70, run::<0x70, 3> as *const ()),
+        (0x408, run::<0x408, 3> as *const ()),
+        (0x1E8, record as *const ()),
+        (0x108, plain::<0x108, 1> as *const ()),
+        (0x118, root::<0x118> as *const ()),
+        (0x138, constants::<0x138> as *const ()),
+        (0x158, root::<0x158> as *const ()),
+        (0x168, root::<0x168> as *const ()),
         (0x178, item::<0x178, 16> as *const ()),
         (0x190, targets as *const ()),
         (0x198, clear_dsv as *const ()),
@@ -398,6 +415,98 @@ pub(crate) unsafe fn textures(w: &mut World, dice: &mut Dice, n: usize) -> Vec<u
             texture
         })
         .collect()
+}
+
+/// The frame's memory: two blocks, the first in use by the context.
+pub(crate) unsafe fn frame_memory(w: &mut World) {
+    let holder = w.context() + 0x1_2780;
+    let (pool, records) = (w.make(0x2_0000), w.make(0x58 * 2));
+    // SAFETY: memory made here, and the image's globals.
+    unsafe {
+        put(engine(0x75D_F1B8), pool);
+        put(engine(0x75D_F1CC), 0x1_0000u32);
+        put(engine(0x75D_F1C0), records);
+        put(engine(0x75D_F108), 0x4242_0000usize);
+        put(records + 0x20, 1u32);
+        put(holder + 0x88, pool);
+        put(holder + 0x90, pool + 0xFF00);
+        put(holder + 0x98, 0xFF00u32);
+    }
+}
+
+/// What `program` binds by `side`, in all the ways a flush meets it: tables
+/// given, kept or to be filled, root views and constants. Needs
+/// [`frame_memory`].
+pub(crate) unsafe fn bindings(w: &mut World, dice: &mut Dice, side: &Side, program: usize) {
+    let c = w.context();
+    // SAFETY: memory made here, and the image's globals.
+    unsafe {
+        // The records of nothing, by kind.
+        for (at, n) in [(0x75E_7540, 5), (0x75E_7570, 5), (0x75E_7598, 1)] {
+            for i in 0..n {
+                let record = w.make(32);
+                put(record, [(at + i) as u64; 4]);
+                put(engine(at) + 8 * i, record);
+            }
+        }
+        put(engine(0x75E_7000), 32u32);
+        put(engine(0x75E_73B0), 0x10_0000_0000u64);
+        if dice.roll(12) == 0 {
+            put(program + side.slots, u32::MAX);
+        } else {
+            for i in 0..4 {
+                let layout = w.make(0x40);
+                let counts = [dice.roll(3) as u8, dice.roll(3) as u8, dice.roll(3) as u8];
+                let all = counts.iter().map(|&n| u32::from(n)).sum::<u32>();
+                put(layout + 8, all as u16);
+                for (at, n) in [0xB, 0xD, 0xF].into_iter().zip(counts) {
+                    put(layout + at, n);
+                }
+                for k in 0..all {
+                    put(layout + 0x18 + 4 * k as usize, dice.roll(64) | dice.roll(4) << 12 | k << 16 | dice.roll(2) << 15);
+                }
+                put(program + side.slots + i, if dice.roll(3) == 0 { 0xFF } else { i as u8 + 1 });
+                put(program + side.layouts + 8 * i, layout);
+                put(c + 0x3_2160 + 8 * i, if dice.roll(2) == 0 { 0 } else { 0x3300_0000u64 + i as u64 * 0x80 });
+                put(c + side.bound + 8 * i, if dice.roll(2) == 0 { 0 } else { 0x4400_0000u64 + i as u64 * 0x80 });
+            }
+        }
+        for (at, most) in [(side.constant_slot, 8), (side.srv_slots, 4), (side.uav_slots, 4)] {
+            put(program + at, [dice.roll(8) as u8, dice.roll(most) as u8]);
+        }
+        for i in 0..4 {
+            put(c + side.srvs + 8 * i, 0x5500_0000u64 + i as u64);
+            put(c + side.uavs + 8 * i, 0x6600_0000u64 + i as u64);
+            put(c + side.constants + 8 * i, 0x0102_0304_0506_0708u64 * (i as u64 + 1));
+        }
+    }
+}
+
+/// The engine's own hook before a run, which also leaves something to state.
+pub(crate) unsafe fn hook(w: &mut World, dice: &mut Dice) {
+    extern "system" fn hooked(context: usize, bits: u64, what: u64) {
+        say(2, vec![bits, what]);
+        // SAFETY: the context of the test.
+        unsafe {
+            for at in [context + 0x1_2520, context + 0x1_2528] {
+                put(at, get::<u64>(at) | 1 << 25 | 2);
+            }
+            put(context + 0x20, 4u64);
+        }
+    }
+    let (c, busy) = (w.context(), w.make(64));
+    // SAFETY: memory made here, and the image's mask of the two kinds' bits.
+    unsafe {
+        put(engine(0x615_C3A0), [0x3FF_FFFD_FFFFu64, 0x372_0002_F0FF]);
+        put(c + 0x1_2198, busy);
+        put(c + 0x1_22C0, if dice.roll(2) == 0 { 0 } else { hooked as *const () as usize });
+        put(c + 0x1_22C8, 0x77u64);
+    }
+}
+
+/// Bits of those in `of`, each one or not.
+pub(crate) fn some_bits(dice: &mut Dice, of: &[u32]) -> u64 {
+    of.iter().fold(0, |bits, bit| bits | u64::from(dice.roll(2)) << bit)
 }
 
 /// A layout as the engine writes it down, with its queue's bits.
