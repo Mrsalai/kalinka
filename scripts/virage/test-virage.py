@@ -115,6 +115,12 @@ class OfflineTests(unittest.TestCase):
                     f.write_rows(path, data)
                     f.rehash(path)
                     self.expect("TELEMETRY", cmp.compare(*paths))
+            # A zero denominator must fail telemetry validation before review divides by frames.
+            data = copy.deepcopy(rows)
+            data[4]["frames"] = 0
+            f.write_rows(path, data)
+            f.rehash(path)
+            self.expect("TELEMETRY", cmp.compare(*paths))
             for i in (0, 1, 2, 7, -2, -1):
                 data = rows.copy()
                 data.pop(i)
