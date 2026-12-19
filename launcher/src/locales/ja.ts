@@ -1,4 +1,7 @@
 // Full Japanese (ja) launcher translations for VODKA.
+  "Uncapped": "上限なし",
+  "Pre-rendered frames": "事前レンダリングフレーム",
+  "Drop extra frames": "余分なフレームを破棄",
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
   "Launcher and core builds differ. Shader preparation may fail.": "ランチャーとコアのビルドが異なります。シェーダーの準備に失敗する可能性があります。",

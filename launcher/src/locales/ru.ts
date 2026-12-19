@@ -1,4 +1,7 @@
 // English keys are also the fallback strings used by the launcher.
+  "Uncapped": "Без ограничения",
+  "Pre-rendered frames": "Предварительно отрисованные кадры",
+  "Drop extra frames": "Отбрасывать лишние кадры",
 export default {
   "Launcher and core builds differ. Shader preparation may fail.": "Сборки лаунчера и ядра различаются. Подготовка шейдеров может завершиться ошибкой.",
   "No matching bundled vodka.exe found.": "В комплекте нет подходящего vodka.exe.",

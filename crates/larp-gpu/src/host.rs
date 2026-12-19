@@ -18889,26 +18889,33 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
-            let limit = crate::present_queue::prerender();
             let drop_extra = crate::present_queue::drop_extra();
             let slot = if late() && !read_now {
                 let mut finished = FINISHED.load(Ordering::Acquire);
                 let env_limit = present_max_inflight();
-                let pre = crate::present_queue::prerender() as usize;
-                let limit = if pre != 0 { pre } else { env_limit };
-                if drop_extra && pre != 0 {
-                    let in_air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count();
-                    if in_air >= pre {
+                let pre = crate::present_queue::prerender();
+                let limit = if pre != 0 { pre as usize } else { env_limit };
+                if pre != 0 {
+                    let in_air = |f: u64| p.ahead.iter().filter(|(_, flown)| *flown > f).count();
+                    if drop_extra && in_air(finished) >= pre as usize {
                         // Over the limit: this frame is not shown at all.
                         p.meter.frame(p.hwnd);
                         return Some(false);
+                    }
+                    // A live limit reduction can require more than one flight to land.
+                    if let Some(until) = crate::present_queue::wait_fence(
+                        p.ahead.iter().map(|(_, flown)| *flown),
+                        finished,
+                        pre,
+                    ) {
+                        relay_wait(WHY_PRERENDER, |_| FINISHED.load(Ordering::Acquire) >= until);
+                        finished = FINISHED.load(Ordering::Acquire);
                     }
                 }
                 while let Some(oldest) = oldest_excess_flight(&p.ahead, finished, limit) {
                     // The relay publishes FINISHED before waking us. relay_wait
                     // accounts the GPU wait without draining unrelated flights.
-                    let why = if pre != 0 { WHY_PRERENDER } else { WHY_MOST };
-                    relay_wait(why, |_| FINISHED.load(Ordering::Acquire) >= oldest);
+                    relay_wait(WHY_MOST, |_| FINISHED.load(Ordering::Acquire) >= oldest);
                     finished = FINISHED.load(Ordering::Acquire);
                 }
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;

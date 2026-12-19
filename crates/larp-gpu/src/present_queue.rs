@@ -39,9 +39,29 @@ pub fn drop_extra() -> bool {
     DROP_EXTRA.load(Ordering::Relaxed)
 }
 
+/// The fence that leaves room for one more present under the current limit.
+pub(crate) fn wait_fence(flights: impl Iterator<Item = u64>, finished: u64, limit: u32) -> Option<u64> {
+    if limit == 0 {
+        return None;
+    }
+    let mut pending: Vec<_> = flights.filter(|&fence| fence > finished).collect();
+    let index = pending.len().checked_sub(limit as usize)?;
+    Some(*pending.select_nth_unstable(index).1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lowering_the_limit_waits_for_enough_flights_to_land() {
+        let flights = [30, 10, 40, 20];
+        assert_eq!(wait_fence(flights.into_iter(), 10, 1), Some(40));
+        assert_eq!(wait_fence(flights.into_iter(), 10, 2), Some(30));
+        assert_eq!(wait_fence(flights.into_iter(), 10, 3), Some(20));
+        assert_eq!(wait_fence(flights.into_iter(), 10, 4), None);
+        assert_eq!(wait_fence(flights.into_iter(), 10, 0), None);
+    }
 
     #[test]
     fn the_limit_is_zero_or_one_to_four() {

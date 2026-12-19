@@ -1,4 +1,7 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
+  "Uncapped": "不限制",
+  "Pre-rendered frames": "预渲染帧数",
+  "Drop extra frames": "丢弃多余帧",
 export default {
   "Launcher and core builds differ. Shader preparation may fail.": "启动器与核心的构建版本不同，着色器准备可能失败。",
   "No matching bundled vodka.exe found.": "未找到匹配的随附 vodka.exe。",

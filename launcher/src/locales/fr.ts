@@ -1,4 +1,7 @@
 // Traduction française du lanceur VODKA.
+  "Uncapped": "Sans limite",
+  "Pre-rendered frames": "Images prérendues",
+  "Drop extra frames": "Ignorer les images excédentaires",
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
   "Launcher and core builds differ. Shader preparation may fail.": "Le lanceur et le cœur proviennent de versions différentes. La préparation des shaders risque d’échouer.",
