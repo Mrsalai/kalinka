@@ -39,6 +39,7 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
     'mfgUnlocker',
     'ultimateEdition',
     'viceCityPack',
+    'rsgAccount',
     'gameLanguage',
     'disableNativeMods',
     'autoMinimize',

@@ -1,6 +1,34 @@
 use super::*;
 
 #[test]
+fn play_sets_rsg_account_explicitly_in_both_switch_positions() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join(GAME_EXE), b"exe").unwrap();
+    let mut config = Config {
+        paths: config::Paths {
+            game_dir: temp.path().to_owned(),
+            larp_exe: temp.path().join("vodka.exe"),
+            data_dir: temp.path().join("data"),
+            cache_dir: temp.path().join("cache"),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for enabled in [false, true, false] {
+        config.launch.rsg_account = enabled;
+        let child = prepare_command(&config, temp.path(), Kind::Play).unwrap();
+        let value = child
+            .get_envs()
+            .find(|(key, _)| *key == "LARP_RSG_ACCOUNT")
+            .and_then(|(_, value)| value);
+        assert_eq!(
+            value,
+            Some(std::ffi::OsStr::new(if enabled { "1" } else { "0" }))
+        );
+    }
+}
+
+#[test]
 fn playtest_export_matches_full_and_play_without_writing() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

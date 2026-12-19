@@ -157,8 +157,10 @@ impl LaunchContext {
         c.paths.shader_replace = install.shaders.clone();
         // Preflight and launch both start from this snapshot. Let the shared
         // launch plan select compatible NGX hooks from the current settings.
+        // Do not inherit entitlement flags from a different launcher session.
         for key in [
             "LARP_OWNED",
+            "LARP_RSG_ACCOUNT",
             "LARP_MFG_UNLOCKER",
             "LARP_DLSS_INT8_FG",
             "LARP_DLSS_INT8",
