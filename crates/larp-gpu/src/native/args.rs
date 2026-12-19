@@ -285,10 +285,13 @@ fn lacking() -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
-/// `n` arguments of the kind numbered `kind` bound natively.
-pub(crate) fn took_many(kind: usize, n: u64) {
-    if n != 0 {
-        COUNTS[kind][0].fetch_add(n, Relaxed);
+/// Arguments of the kind numbered `kind`: bound natively, and for want of a
+/// source not.
+pub(crate) fn took_many(kind: usize, [native, not]: [u64; 2]) {
+    for (count, n) in [(0, native), (2, not)] {
+        if n != 0 {
+            COUNTS[kind][count].fetch_add(n, Relaxed);
+        }
     }
 }
 
