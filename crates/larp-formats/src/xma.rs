@@ -403,7 +403,7 @@ impl<'a> Bits<'a> {
         self.byte_pos = pos / 8;
         self.cache = 0;
         self.avail = 0;
-        if pos % 8 != 0 {
+        if !pos.is_multiple_of(8) {
             self.refill();
             self.consume((pos % 8) as u32);
         }
