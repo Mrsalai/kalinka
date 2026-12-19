@@ -35,6 +35,14 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static WAY: AtomicU8 = AtomicU8::new(0);
 static CHECKED: Counts = [const { AtomicU64::new(0) }; 3];
 
+thread_local! {
+    static HANDED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+/// The bits this thread's last bindings were given, taken (with the check).
+pub(crate) fn handed() -> Option<u64> {
+    HANDED.take()
+}
+
 extern "system" fn tables(context: usize, bits: u64) {
     // SAFETY: called as the engine calls its function.
     unsafe {
@@ -44,6 +52,7 @@ extern "system" fn tables(context: usize, bits: u64) {
             state(&GRAPHICS, context, program, list_of(context), &binds);
             return;
         }
+        HANDED.set(Some(bits));
         let mut expected = Vec::new();
         calls(&GRAPHICS, context, program, &binds, &mut expected);
         larp_hle::listcalls::begin();

@@ -8,8 +8,8 @@
 //! targets, which go to the list before it.
 //!
 //! `=check`: ours runs first and only says what it would call, the context
-//! is put back, the engine's runs, and both the calls and the fields both
-//! leave in the context are compared.
+//! is put back, the engine's runs, and the calls, the fields both leave in
+//! the context and the bits handed on to the bindings are compared.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
 
@@ -394,22 +394,25 @@ unsafe fn compared(context: usize, bits: u64, original: extern "system" fn(usize
     unsafe {
         let before = fields(context);
         let mut out = Out::noting();
-        state(context, bits, &mut out);
+        let handed = state(context, bits, &mut out);
+        let handed = (handed & BOTH != 0).then_some(handed);
         let ours = fields(context);
         put(context + 0x1_2310, before.0);
         put(context + 0x3_2148, before.1);
         put(context + 0x4_7A88, before.2);
         larp_hle::listcalls::begin();
+        crate::graphics::handed();
         original(context, bits);
+        let theirs_handed = crate::graphics::handed();
         let mut made = larp_hle::listcalls::end();
         made.retain(|c| matches!(c, Call::Other(..)));
         let theirs = fields(context);
         let n = COUNTS[0].fetch_add(1, Relaxed) + 1;
         COUNTS[1].fetch_add(made.len() as u64, Relaxed);
         let planned = out.noted.unwrap_or_default();
-        if (planned != made || ours != theirs) && COUNTS[2].fetch_add(1, Relaxed) < 12 {
+        if (planned != made || ours != theirs || handed != theirs_handed) && COUNTS[2].fetch_add(1, Relaxed) < 12 {
             let at: Vec<_> = (0..34).filter(|&i| ours.0[i] != theirs.0[i]).map(|i| 0x1_2310 + 8 * i).collect();
-            tracing::warn!("native draw state: differs, bits {bits:#x}: planned {planned:x?}, made {made:x?}, fields {at:x?}");
+            tracing::warn!("native draw state: differs, bits {bits:#x}: planned {planned:x?}, made {made:x?}, fields {at:x?}, bits handed on {handed:x?}, by the engine {theirs_handed:x?}");
         }
         if n.is_power_of_two() || n.is_multiple_of(250_000) {
             tracing::info!(flushes = n, calls = COUNTS[1].load(Relaxed), differ = COUNTS[2].load(Relaxed), "native draw state: compared");
@@ -632,6 +635,26 @@ mod tests {
         assert_eq!(scissor([0, 0, 1920, 1080], [0.0, 0.0, 1280.0, 720.0]), [0, 0, 1280, 720]);
         assert_eq!(scissor([10, 20, 30, 40], [0.0, 0.0, 1280.0, 720.0]), [10, 20, 40, 60]);
         assert_eq!(scissor([0, 0, 50, 50], [100.5, 60.0, 200.0, 200.0]), [100, 60, 100, 60], "outside: empty");
+    }
+
+    #[test]
+    fn another_pipeline_binds_the_tables_again_as_they_are() {
+        let context = vec![0u64; 0x4_7A90 / 8 + 1];
+        let objects = vec![0u64; 0x200 / 8];
+        let (c, o) = (context.as_ptr() as usize, objects.as_ptr() as usize);
+        // SAFETY: a context and what it names, made here; the calls are noted.
+        unsafe {
+            put(c + 0x1_2328, o);
+            put(c + 0x1_2330, o + 0x100);
+            put(c + 0x1_2360, u64::MAX);
+            put(o + 0x100 + 0x38, o + 0x180);
+            let noting = Out::noting;
+            assert_eq!(pipeline(c, 2, &mut noting()), 0x70_0001_0002, "no table is marked as changed");
+            assert_eq!(pipeline(c, 2, &mut noting()), 2, "the same one");
+            put(c + 0x1_23B0, 0usize);
+            put(c + 0x1_2360, 1u64);
+            assert_eq!(pipeline(c, 0, &mut noting()), 0x70_0021_0000, "and the sample mask");
+        }
     }
 
     #[test]
