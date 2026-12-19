@@ -348,13 +348,36 @@ static GROWTH: [Mutex<()>; KINDS] = [const { Mutex::new(()) }; KINDS];
 static UPLOAD_GROWTH: crate::refill::Refill = crate::refill::Refill::new();
 const UPLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const UPLOAD_LIMIT: usize = 8;
+const UPLOAD_LIMIT_RAM_16G: usize = 4;
 const UPLOAD_IDLE_MS: u64 = 10_000;
 // Publish the entire reserve policy at once to growth and return paths.
 static UPLOAD_SPARES: AtomicUsize = AtomicUsize::new(UPLOAD_LIMIT);
 static LOW_RAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOW_RAM_HOOKS: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 
 pub(crate) fn low_ram() -> bool {
     LOW_RAM.load(Ordering::Relaxed)
+}
+
+/// Register a callback invoked during [`second`] whenever RAM pressure is active.
+/// Hooks must not lock `heaps` tables.
+pub fn on_low_ram(hook: fn()) {
+    let mut hooks = LOW_RAM_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    if !hooks.iter().any(|&h| std::ptr::fn_addr_eq(h, hook)) {
+        hooks.push(hook);
+    }
+}
+
+fn upload_limit_for_ram(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => UPLOAD_LIMIT_RAM_16G,
+        _ => UPLOAD_LIMIT,
+    }
+}
+
+fn configured_upload_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| upload_limit_for_ram(crate::pipeline::total_ram_gib()))
 }
 
 // Adapted from JamesCicada's #1675. The arena and upload reserve share
@@ -377,7 +400,7 @@ fn upload_spares(ram: bool, headroom: Option<(u64, u64)>, video: Option<[u64; 4]
 }
 
 fn upload_growth_allowed() -> bool {
-    UPLOAD_SPARES.load(Ordering::Relaxed) == UPLOAD_LIMIT
+    UPLOAD_SPARES.load(Ordering::Relaxed) >= configured_upload_limit()
 }
 
 fn needs_room(pool: &Pool) -> bool {
@@ -442,12 +465,17 @@ pub(crate) fn second() {
     LOW_RAM.store(ram, Ordering::Relaxed);
     if ram {
         crate::pager::reclaim_kept();
+        let hooks: Vec<fn()> = LOW_RAM_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for hook in hooks {
+            hook();
+        }
     }
     let video = crate::host::host().and_then(|h| h.video_memory());
-    let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
+    let max_spares = configured_upload_limit();
+    let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed)).min(max_spares);
     UPLOAD_SPARES.store(limit, Ordering::Relaxed);
     crate::detile_gpu::trim_idle();
-    let pressure = limit < UPLOAD_LIMIT;
+    let pressure = limit < max_spares;
     if !pressure && !crate::perf_flags::upload_heap_retain() {
         return;
     }
@@ -993,6 +1021,10 @@ mod tests {
         assert_eq!(upload_spares(false, None, Some([0, 0, 100, 76]), 1), 0);
         assert_eq!(upload_spares(false, None, Some([0, 0, 100, 75]), 1), UPLOAD_LIMIT);
         assert_eq!(upload_spares(false, None, Some([0, 0, 0, 76]), 1), UPLOAD_LIMIT);
+        assert_eq!(upload_limit_for_ram(Some(15)), UPLOAD_LIMIT_RAM_16G);
+        assert_eq!(upload_limit_for_ram(Some(16)), UPLOAD_LIMIT_RAM_16G);
+        assert_eq!(upload_limit_for_ram(Some(32)), UPLOAD_LIMIT);
+        assert_eq!(upload_limit_for_ram(None), UPLOAD_LIMIT);
     }
 
     #[test]

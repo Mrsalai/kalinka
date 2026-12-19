@@ -177,7 +177,10 @@ pub(super) fn release_decoded() {
 }
 
 fn shard(key: &Key) -> &'static Mutex<Shard> {
-    let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
+    let shards = CACHE.get_or_init(|| {
+        larp_gpu::heaps::on_low_ram(release_decoded);
+        std::array::from_fn(|_| Mutex::default())
+    });
     let seed = match key.source {
         Source::File {
             generation, offset, ..

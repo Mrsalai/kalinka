@@ -26,9 +26,18 @@ const OFF: u8 = 0;
 const REPORT: u8 = 1;
 const LIVE: u8 = 2;
 
+fn default_min_weight(logical: usize, physical: usize) -> u64 {
+    if logical <= 16 || (1..=10).contains(&physical) {
+        512
+    } else {
+        256
+    }
+}
+
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
-/// Defaults to 512 on <=16T CPUs to avoid over-splitting into 10-12 submits/frame
-/// while CPU-bound, and 256 on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
+/// Defaults to 512 on <=16T CPUs or <=10 physical-core HT CPUs (e.g. 10C/20T)
+/// to avoid over-splitting into 10-12 submits/frame while CPU-bound, and 256
+/// on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
 fn min_weight() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
@@ -36,8 +45,10 @@ fn min_weight() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| {
-                let logical = crate::host::effective_frame_threads();
-                if logical <= 16 { 512 } else { 256 }
+                default_min_weight(
+                    crate::host::effective_frame_threads(),
+                    crate::list::physical_fast_cores(),
+                )
             })
     })
 }
@@ -98,17 +109,25 @@ fn name(m: u8) -> &'static str {
     }
 }
 
+fn default_parts(logical: usize, physical: usize) -> usize {
+    if logical <= 12 || (1..=10).contains(&physical) {
+        2
+    } else {
+        3
+    }
+}
+
 /// `LARP_SEND_AS_PREPARED_PARTS`: the most groups a call is split into.
-/// Defaults to 2 on <=12T CPUs (cuts extra ExecuteCommandLists overhead while
-/// still overlapping GPU work) and 3 on >12T CPUs.
+/// Defaults to 2 on <=12T CPUs or <=10 physical-core HT CPUs (cuts extra
+/// ExecuteCommandLists overhead while still overlapping GPU work) and 3 on
+/// larger CPUs.
 fn parts() -> usize {
     static PARTS: OnceLock<usize> = OnceLock::new();
     *PARTS.get_or_init(|| {
-        let default = if crate::host::effective_frame_threads() <= 12 {
-            2usize
-        } else {
-            3usize
-        };
+        let default = default_parts(
+            crate::host::effective_frame_threads(),
+            crate::list::physical_fast_cores(),
+        );
         std::env::var("LARP_SEND_AS_PREPARED_PARTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
@@ -1027,6 +1046,23 @@ mod tests {
         }
         let read = Summary { reads: vec![(1, 35, 45, K_REFRESH), (0, 40, 50, K_HOST)], ..Summary::default() };
         assert_eq!(rest_reason(&prefix, &[read]), None);
+    }
+
+    #[test]
+    fn default_heuristics_respect_physical_cores() {
+        // 6C/12T and 10C/20T stay conservative instead of over-splitting on HT count.
+        assert_eq!(default_min_weight(12, 6), 512);
+        assert_eq!(default_min_weight(20, 10), 512);
+        assert_eq!(default_parts(12, 6), 2);
+        assert_eq!(default_parts(20, 10), 2);
+        // Larger physical-core CPUs (e.g. 12C/24T, 16C/32T) split more aggressively.
+        assert_eq!(default_min_weight(24, 12), 256);
+        assert_eq!(default_parts(24, 12), 3);
+        // Unknown physical topology falls back to logical thread thresholds.
+        assert_eq!(default_min_weight(16, 0), 512);
+        assert_eq!(default_min_weight(20, 0), 256);
+        assert_eq!(default_parts(12, 0), 2);
+        assert_eq!(default_parts(20, 0), 3);
     }
 }
 

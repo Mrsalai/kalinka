@@ -25,8 +25,9 @@
 //! decoded bytes; a result that does not fit is not stored (counted). The
 //! BCPack budget is `LARP_DSTORAGE_CACHE_GB` (256 GiB by default). Plain
 //! zlib has a separate `LARP_DSTORAGE_ZLIB_CAP_MB` budget (8192 MiB).
-//! Both leave `LARP_KEEP_MIN_FREE_MB` free on the cache volume (4 GiB
-//! by default, minimum 2 GiB).
+//! Both leave `LARP_DSTORAGE_MIN_FREE_MB` (falling back to
+//! `LARP_KEEP_MIN_FREE_MB`) free on the cache volume (4 GiB by default,
+//! minimum 2 GiB).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -287,6 +288,11 @@ fn retention_floor(raw: Option<&str>) -> u64 {
         .unwrap_or(4 << 30)
 }
 
+fn disk_free_floor(dedicated: Option<&str>, legacy: Option<&str>) -> u64 {
+    let raw = dedicated.filter(|s| !s.trim().is_empty()).or(legacy);
+    retention_floor(raw)
+}
+
 fn disk_budget(free: u64, floor: u64) -> u64 {
     // storage::disk_free returns u64::MAX when GetDiskFreeSpaceExW fails.
     if free == u64::MAX {
@@ -301,7 +307,10 @@ pub(crate) fn open(dir: PathBuf) {
     let cap = parse_cap_bytes(std::env::var("LARP_DSTORAGE_CACHE_GB").ok().as_deref());
     let mut store = Store::new(&dir, cap);
     store.zlib_cap = parse_zlib_cap_bytes(std::env::var("LARP_DSTORAGE_ZLIB_CAP_MB").ok().as_deref());
-    store.free_floor = retention_floor(std::env::var("LARP_KEEP_MIN_FREE_MB").ok().as_deref());
+    store.free_floor = disk_free_floor(
+        std::env::var("LARP_DSTORAGE_MIN_FREE_MB").ok().as_deref(),
+        std::env::var("LARP_KEEP_MIN_FREE_MB").ok().as_deref(),
+    );
     if STORE.set(store).is_err() {
         return;
     }
@@ -2115,4 +2124,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn disk_free_floor_prefers_dedicated_override() {
+        assert_eq!(disk_free_floor(Some("8192"), Some("3072")), 8 << 30);
+        assert_eq!(disk_free_floor(Some("  "), Some("3072")), 3 << 30);
+        assert_eq!(disk_free_floor(None, Some("3072")), 3 << 30);
+        assert_eq!(disk_free_floor(None, None), 4 << 30);
+        // Unsafe values below 2 GiB still fall back to the 4 GiB default.
+        assert_eq!(disk_free_floor(Some("512"), Some("3072")), 4 << 30);
+    }
 }
