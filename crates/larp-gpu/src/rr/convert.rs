@@ -260,8 +260,8 @@ impl<T: Send + Sync + 'static> Behind<T> {
         Behind { asked: AtomicBool::new(false), made: OnceLock::new() }
     }
 
-    /// What `make` made, or why it failed; `None` until it is done. The
-    /// first call starts it, and no call waits for it.
+    /// What `make` made, or why it failed (a panic is a failure too); `None`
+    /// until it is done. The first call starts it, and no call waits for it.
     fn get(&'static self, make: impl FnOnce() -> Result<T, String> + Send + 'static) -> Option<&'static Result<T, String>> {
         if let Some(made) = self.made.get() {
             return Some(made);
@@ -269,7 +269,10 @@ impl<T: Send + Sync + 'static> Behind<T> {
         if !self.asked.swap(true, Ordering::Relaxed)
             && let Err(e) = std::thread::Builder::new()
                 .name("larp-rr-convert".into())
-                .spawn(move || _ = self.made.set(make()))
+                .spawn(move || {
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make));
+                    _ = self.made.set(made.unwrap_or_else(|_| Err("panicked while being made".to_owned())));
+                })
         {
             _ = self.made.set(Err(format!("no thread to make it on: {e}")));
         }
@@ -689,6 +692,11 @@ mod tests {
         assert!(FAILED.get(|| Err("refused".to_owned())).is_none());
         assert_eq!(FAILED.made.wait(), &Err("refused".to_owned()));
         assert_eq!(FAILED.get(|| panic!("made twice")), Some(&Err("refused".to_owned())));
+
+        // A panic is told like a failure, not left "still being made".
+        static PANICKED: Behind<u32> = Behind::new();
+        assert!(PANICKED.get(|| panic!("on purpose")).is_none());
+        assert_eq!(PANICKED.made.wait(), &Err("panicked while being made".to_owned()));
     }
 
     #[test]
