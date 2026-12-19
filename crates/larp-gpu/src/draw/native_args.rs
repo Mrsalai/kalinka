@@ -1,9 +1,15 @@
 //! A bind's arguments from the engine's fills (`crate::native::args`): no
-//! console descriptor is read. Each function answers for a whole kind of a
-//! stage or not at all; what it does not answer is bound as before.
+//! console descriptor is read. Each argument by itself: one without a source
+//! is bound as before, the others of its stage are not.
 
 use super::*;
 use crate::native::args::{Kind, Mode, Place, mode, took};
+
+/// Whether argument `i` of a kind is among those bound natively.
+#[inline]
+pub(super) fn has(done: u64, i: usize) -> bool {
+    i < 64 && done & 1 << i != 0
+}
 
 impl State {
     /// Before the first stage: the numbers by slot are made with the first
@@ -30,15 +36,8 @@ impl State {
     }
 
     /// Where the entry of a table lies on the card, as its fill knew.
-    pub(super) fn native_place(&self, compute: bool, slot: u8, entry: u32) -> Option<Place> {
+    fn native_place(&self, compute: bool, slot: u8, entry: u32) -> Option<Place> {
         crate::slotwords::place(self.native_index(compute, slot, entry)?.0)
-    }
-
-    /// With the check: where an entry without a source lies.
-    pub(super) fn native_missing(&self, kind: Kind, compute: bool, slot: u8, entry: u32) {
-        if let Some((_, handle)) = self.native_index(compute, slot, entry) {
-            crate::native::args::elsewhere(kind, crate::descriptor::record_words(handle));
-        }
     }
 
     fn native_hold(&mut self, list: &HostList, who: Who) -> bool {
@@ -48,25 +47,48 @@ impl State {
         true
     }
 
-    /// The list holds the graphics heap's buffer and the large ones of
-    /// streamed memory `pieces` names.
-    fn native_holds(&mut self, list: &HostList, pieces: impl Iterator<Item = u16>, who: Who) -> bool {
-        for piece in pieces {
-            let held = &mut self.native_pieces;
-            if held.0 != list.id() {
-                *held = (list.id(), Default::default());
-            }
-            if held.1.contains(&piece) {
-                continue;
-            }
+    /// The list holds what `place` lies in: the graphics heap's buffer or a
+    /// large one of streamed memory. (The zeros live as long as the run.)
+    fn native_holds(&mut self, list: &HostList, place: Place, who: Who) -> bool {
+        let Place::At(at) = place else { return true };
+        let Some(piece) = at.piece else { return self.native_hold(list, who) };
+        let held = &mut self.native_pieces;
+        if held.0 != list.id() {
+            *held = (list.id(), Default::default());
+        }
+        if !held.1.contains(&piece) {
             let Some(large) = crate::pieces::large(piece) else { return false };
             list.hold_copy(&large);
-            self.native_pieces.1.push(piece);
+            held.1.push(piece);
         }
-        self.native_hold(list, who)
+        true
     }
 
-    /// The buffers of a stage read at fixed places, as root views.
+    /// A buffer read at fixed places: the address it is bound at, and the
+    /// bytes the shader adds. Where the view is shorter than the program reads,
+    /// the copy with zeros behind it that the old way makes.
+    fn native_srv(&mut self, list: &HostList, compute: bool, slot: u8, entry: u32, most: u32) -> Option<(u64, u32)> {
+        let place = self.native_place(compute, slot, entry)?;
+        if let Some(found) = place.as_bytes(most.max(16)) {
+            return self.native_holds(list, place, Who::TableSrv).then_some(found);
+        }
+        let (address, len) = place.short_bytes()?;
+        self.short_fed_srv(list, address, len, most).map(|gpu| (gpu, 0))
+    }
+
+    /// Constants of a table: where they lie, or where they cannot be bound
+    /// (off 256 bytes) the copy the old way makes of them.
+    fn native_constant(&mut self, list: &HostList, compute: bool, slot: u8, entry: u32, steady: &mut bool) -> Option<u64> {
+        let place = self.native_place(compute, slot, entry)?;
+        if let Some(gpu) = place.as_constants() {
+            return self.native_holds(list, place, Who::TableCbv).then_some(gpu);
+        }
+        let (address, len) = place.copied_constants()?;
+        self.constants_at(list, address, len, steady).ok()
+    }
+
+    /// The buffers of a stage read at fixed places, as root views: those with
+    /// a source, a bit each by their place in the stage's list ([`has`]).
     pub(super) fn native_bytes(
         &mut self,
         list: &HostList,
@@ -74,65 +96,127 @@ impl State {
         compute: bool,
         shifts: &mut u32,
         pending: &mut Option<PendingStage>,
-    ) -> bool {
+    ) -> u64 {
+        let mut done = 0;
         if mode() != Mode::On {
-            return false;
+            return done;
         }
-        let found: Option<smallvec::SmallVec<[(u8, u32, u64, u32, Option<u16>); 16]>> = stage
-            .promoted_srvs
-            .iter()
-            .map(|&(index, slot, entry, most, param)| {
-                let place = self.native_place(compute, slot, entry)?;
-                let (gpu, bias) = place.as_bytes(most.max(16))?;
-                Some((index, param, gpu, bias, place.piece()))
-            })
-            .collect();
-        let found = found.filter(|f| self.native_holds(list, f.iter().filter_map(|f| f.4), Who::TableSrv));
-        stage.promoted_srvs.iter().for_each(|_| took(Kind::Bytes, found.is_some()));
-        let Some(found) = found else { return false };
-        for (index, param, gpu, bias, _) in found {
+        for (i, &(index, slot, entry, most, param)) in stage.promoted_srvs.iter().enumerate().take(64) {
+            let found = self.native_srv(list, compute, slot, entry, most);
+            took(Kind::Bytes, found.is_some());
+            let Some((gpu, bias)) = found else { continue };
+            done |= 1 << i;
             *shifts |= ((bias >> 2) & 3) << (2 * u32::from(index));
             if let Some(pending) = pending {
                 pending.push(PromotedStageArg { value: gpu, param, kind: Arg::Srv }, true);
             }
-            // SAFETY: an open list; an address in the graphics heap's buffer, which the list
-            // holds, with the bytes the program reads behind it.
+            // SAFETY: an open list; an address in memory the list holds, with the bytes the
+            // program reads behind it.
             unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
         }
-        true
+        done
     }
 
-    /// The constants of a stage, as root views.
+    /// The constants of a stage, as root views: those with a source, a bit
+    /// each by their place in the stage's list ([`has`]).
     pub(super) fn native_constants(
         &mut self,
         list: &HostList,
         stage: &crate::pipeline::host::Stage,
         compute: bool,
         pending: &mut Option<PendingStage>,
-    ) -> bool {
-        if mode() != Mode::On || stage.promoted_cbvs.is_empty() {
-            return false;
+    ) -> u64 {
+        let mut done = 0;
+        if mode() != Mode::On {
+            return done;
         }
-        let found: Option<smallvec::SmallVec<[(u32, u64, Option<u16>); 16]>> = stage
-            .promoted_cbvs
-            .iter()
-            .map(|&(slot, entry, param)| {
-                let place = self.native_place(compute, slot, entry)?;
-                Some((param, place.as_constants()?, place.piece()))
-            })
-            .collect();
-        let found = found.filter(|f| self.native_holds(list, f.iter().filter_map(|f| f.2), Who::TableCbv));
-        stage.promoted_cbvs.iter().for_each(|_| took(Kind::Constants, found.is_some()));
-        let Some(found) = found else { return false };
-        for (param, gpu, _) in found {
+        for (i, &(slot, entry, param)) in stage.promoted_cbvs.iter().enumerate().take(64) {
+            let mut steady = true;
+            let found = self.native_constant(list, compute, slot, entry, &mut steady);
+            took(Kind::Constants, found.is_some());
+            let Some(gpu) = found else { continue };
+            done |= 1 << i;
             if let Some(pending) = pending {
-                pending.push(PromotedStageArg { value: gpu, param, kind: Arg::Cbv }, true);
+                pending.push(PromotedStageArg { value: gpu, param, kind: Arg::Cbv }, steady);
             }
-            // SAFETY: an open list; on 256 bytes, with room for the size, in the graphics
-            // heap's buffer, which the list holds.
+            // SAFETY: an open list; on 256 bytes, with room for the size, in memory the list
+            // holds.
             unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
         }
-        true
+        done
+    }
+
+    /// With the check: the address the old way bound a buffer at.
+    pub(super) fn check_bytes(&self, compute: bool, slot: u8, entry: u32, most: u32, old: u64) {
+        let place = self.native_place(compute, slot, entry);
+        match place.and_then(|p| p.as_bytes(most.max(16))) {
+            Some((gpu, bias)) => crate::native::args::compared(Kind::Bytes, Some(gpu + u64::from(bias)), old, || {
+                format!("table {slot} entry {entry}, {most} bytes, {place:x?}")
+            }),
+            None => self.check_copied(Kind::Bytes, place.and_then(Place::short_bytes), compute, slot, entry),
+        }
+    }
+
+    /// With the check: the address the old way bound constants at.
+    pub(super) fn check_constants(&self, compute: bool, slot: u8, entry: u32, old: u64) {
+        let place = self.native_place(compute, slot, entry);
+        match place.and_then(Place::as_constants) {
+            Some(gpu) => crate::native::args::compared(Kind::Constants, Some(gpu), old, || {
+                format!("table {slot} entry {entry}, {place:x?}")
+            }),
+            None => self.check_copied(Kind::Constants, place.and_then(Place::copied_constants), compute, slot, entry),
+        }
+    }
+
+    /// Of an argument that is a copy, the copy is the old way's own: what is
+    /// compared is the address and the bytes it is made of.
+    fn check_copied(&self, kind: Kind, native: Option<(u64, u32)>, compute: bool, slot: u8, entry: u32) {
+        let Some((_, handle)) = self.native_index(compute, slot, entry) else { return took(kind, false) };
+        let record = crate::descriptor::record_words(handle);
+        let Some(native) = native else {
+            crate::native::args::elsewhere(kind, record);
+            return took(kind, false);
+        };
+        let old = match crate::descriptor::record_from_words(record) {
+            Some(DecodedRecord::Constant(address, size)) => (address, size),
+            Some(DecodedRecord::Staged(r)) => crate::descriptor::stage::carried_bytes(&r).unwrap_or_default(),
+            None => (0, 0),
+        };
+        let pack = |(address, len): (u64, u32)| u128::from(len) << 64 | u128::from(address);
+        crate::native::args::compared(kind, Some(pack(native)), pack(old), || format!("table {slot} entry {entry}, copied"));
+    }
+
+    /// `len` bytes at `at` of the graphics heap, fewer than the `most` a
+    /// program reads: a copy with zeros behind them, made once a list (where
+    /// the card writes the bytes: once until its next write).
+    pub(super) fn short_fed_srv(&mut self, list: &HostList, at: u64, len: u32, most: u32) -> Option<u64> {
+        let need = u64::from(most.max(16));
+        let copy_len = u64::from(len).min(need);
+        let key = (at, len, most);
+        if !crate::heapfeed::touches_cards_own(at, copy_len) {
+            if let Some(&gpu) = self.fed_srv_pad_cache.get(&key) {
+                inc_promoted_srv(2);
+                return Some(gpu);
+            }
+            let (_, _, gpu, to) = list.scratch_view(need)?;
+            let copy_len = copy_len as usize;
+            // SAFETY: scratch is mapped for `need` bytes and copy_len <= need.
+            unsafe { std::ptr::write_bytes(to.add(copy_len), 0, need as usize - copy_len) };
+            list.defer_fill(to, at as *const u8, copy_len, crate::host::StepFrom::FillTable);
+            self.fed_srv_pad_cache.insert(key, gpu);
+            inc_promoted_srv(1);
+            return Some(gpu);
+        }
+        if let Some(&gpu) = self.fed_pad_gpu_cache.get(&key) {
+            inc_promoted_srv(2);
+            return Some(gpu);
+        }
+        let copy = crate::heapfeed::copy_holding(at, copy_len)?;
+        hold_fed_once(&mut self.fed_held, list, copy, at, copy_len, Who::TableSrv);
+        inc_promoted_srv(11);
+        let gpu = list.card_srv_padded(copy, at, copy_len, need).filter(|&gpu| gpu != 0)?;
+        self.fed_pad_gpu_cache.insert(key, gpu);
+        Some(gpu)
     }
 
     /// The slot of a view of a table, as the engine's view object has it, and
@@ -204,5 +288,32 @@ impl State {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Some arguments are bound natively, the rest after them the old way:
+    /// views still come before constants, and one unsteady spoils the stage.
+    #[test]
+    fn a_stage_is_kept_whole_whichever_way_its_arguments_came() {
+        let arg = |param: u32, kind| PromotedStageArg { value: u64::from(param) * 16, param, kind };
+        let mut pending = PendingStage::new(Default::default(), [PromotedTableSnapshot::default(); PROMOTED_STAGE_MAX_TABLES], 0);
+        let srvs = 0b101u64;
+        for i in (0..3).filter(|&i| has(srvs, i)).chain((0..3).filter(|&i| !has(srvs, i))) {
+            pending.push(arg(i as u32, Arg::Srv), true);
+        }
+        pending.push(arg(3, Arg::Table), true);
+        let cbvs = 0b10u64;
+        for i in (0..2).filter(|&i| has(cbvs, i)).chain((0..2).filter(|&i| !has(cbvs, i))) {
+            pending.push(arg(4 + i as u32, Arg::Cbv), has(cbvs, i));
+        }
+        assert_eq!((pending.srv_table_len, pending.total_len, pending.all_steady), (4, 6, false));
+        // SAFETY: the first `total_len` were pushed.
+        let params: Vec<u32> = pending.args[..6].iter().map(|a| unsafe { a.assume_init_ref() }.param).collect();
+        assert_eq!(params, [0, 2, 1, 3, 5, 4]);
+        assert!(!has(u64::MAX, 64), "none past the bits there are");
     }
 }

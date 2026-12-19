@@ -7501,9 +7501,8 @@ impl State {
             }
             if cached_promoted_slot.is_none() {
                 const PROMOTED_BATCH: usize = 24;
-                if !stage.promoted_srvs.is_empty()
-                    && !self.native_bytes(list, stage, compute, &mut promoted_srv_shifts, &mut pending_cache)
-                {
+                let native = self.native_bytes(list, stage, compute, &mut promoted_srv_shifts, &mut pending_cache);
+                if (native.count_ones() as usize) < stage.promoted_srvs.len() {
                     let mut srv_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; PROMOTED_BATCH];
                     let (srv_records, srv_valid) = if stage.promoted_srvs.len() >= 2
                         && stage.promoted_srvs.len() <= PROMOTED_BATCH
@@ -7514,6 +7513,9 @@ impl State {
                         let mut valid = 0u32;
                         let mut last = (u8::MAX, 0u64);
                         for (i, &(_, table_slot, entry, _, _)) in stage.promoted_srvs.iter().enumerate() {
+                            if native_args::has(native, i) {
+                                continue;
+                            }
                             if table_slot != last.0 {
                                 last = (
                                     table_slot,
@@ -7535,6 +7537,9 @@ impl State {
                         (&[][..], 0u32)
                     };
                     for (idx, &(srv_idx, table_slot, entry, max_bytes, param)) in stage.promoted_srvs.iter().enumerate() {
+                        if native_args::has(native, idx) {
+                            continue;
+                        }
                         let mut steady = true;
                         let pre_read = (idx < 32 && srv_valid & (1u32 << idx) != 0).then(|| srv_records[idx]);
                         let Ok((gpu, bias)) = self.promoted_srv_gpu_with(
@@ -7545,16 +7550,7 @@ impl State {
                         };
                         promoted_srv_shifts |= ((bias >> 2) & 3) << (2 * u32::from(srv_idx));
                         if args::mode() == args::Mode::Check {
-                            let native = self.native_place(compute, table_slot, entry);
-                            if native.and_then(|at| at.as_bytes(max_bytes.max(16))).is_none() {
-                                self.native_missing(args::Kind::Bytes, compute, table_slot, entry);
-                            }
-                            args::compared(
-                                args::Kind::Bytes,
-                                native.and_then(|at| at.as_bytes(max_bytes.max(16))).map(|n| n.0 + u64::from(n.1)),
-                                gpu + u64::from(bias),
-                                || format!("table {table_slot} entry {entry}, {max_bytes} bytes, {native:x?}"),
-                            );
+                            self.check_bytes(compute, table_slot, entry, max_bytes, gpu + u64::from(bias));
                         }
                         if let Some(pending) = &mut pending_cache {
                             pending.push(PromotedStageArg { value: gpu, param, kind: Arg::Srv }, steady);
@@ -7954,9 +7950,11 @@ impl State {
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
-            if !stage.promoted_cbvs.is_empty()
-                && (cached_promoted_slot.is_some() || !self.native_constants(list, stage, compute, &mut pending_cache))
-            {
+            let native = match cached_promoted_slot {
+                Some(_) => 0,
+                None => self.native_constants(list, stage, compute, &mut pending_cache),
+            };
+            if (native.count_ones() as usize) < stage.promoted_cbvs.len() {
                 if let Some((set_idx, way_idx)) = cached_promoted_slot {
                     let entry = self.promoted_stage_cache.entry(set_idx, way_idx);
                     let start = usize::from(entry.srv_table_len);
@@ -7978,6 +7976,9 @@ impl State {
                         let mut valid = 0u32;
                         let mut last = (u8::MAX, 0u64);
                         for (i, &(table_slot, entry, _)) in stage.promoted_cbvs.iter().enumerate() {
+                            if native_args::has(native, i) {
+                                continue;
+                            }
                             if table_slot != last.0 {
                                 last = (
                                     table_slot,
@@ -7999,6 +8000,9 @@ impl State {
                         (&[][..], 0u32)
                     };
                     for (idx, &(table_slot, entry, param)) in stage.promoted_cbvs.iter().enumerate() {
+                        if native_args::has(native, idx) {
+                            continue;
+                        }
                         let mut steady = true;
                         let pre_read = (idx < 32 && cbv_valid & (1u32 << idx) != 0).then(|| cbv_records[idx]);
                         let Ok(gpu) =
@@ -8007,13 +8011,7 @@ impl State {
                             return false;
                         };
                         if args::mode() == args::Mode::Check {
-                            let native = self.native_place(compute, table_slot, entry);
-                            if native.and_then(args::Place::as_constants).is_none() {
-                                self.native_missing(args::Kind::Constants, compute, table_slot, entry);
-                            }
-                            args::compared(args::Kind::Constants, native.and_then(args::Place::as_constants), gpu, || {
-                                format!("table {table_slot} entry {entry}, {native:x?}")
-                            });
+                            self.check_constants(compute, table_slot, entry, gpu);
                         }
                         if let Some(pending) = &mut pending_cache {
                             pending.push(PromotedStageArg { value: gpu, param, kind: Arg::Cbv }, steady);
@@ -10144,6 +10142,12 @@ impl State {
         if address == 0 || size == 0 {
             return Ok(crate::shadow::zeros().unwrap_or(0));
         }
+        self.constants_at(list, address, size, steady_out)
+    }
+
+    /// [`Self::promoted_cbv_gpu_tracked`] of the `size` bytes of constants at
+    /// `address`, neither of them 0.
+    fn constants_at(&mut self, list: &HostList, address: u64, size: u32, steady_out: &mut bool) -> Result<u64, UploadUnavailable> {
         let range = (address, size);
         let len = u64::from(size);
         // Use the fed heap directly when aligned. Only CPU-written ranges can
@@ -10377,38 +10381,10 @@ impl State {
                 }
             }
             if crate::heapfeed::holds(at, view_len) {
-                let copy_len = view_len.min(need);
-                let pad_key = (at, len, max_bytes);
-                if !crate::heapfeed::touches_cards_own(at, copy_len) {
-                    if let Some(&sg) = self.fed_srv_pad_cache.get(&pad_key) {
-                        inc_promoted_srv(2);
-                        return Ok((sg, 0));
-                    }
-                    if let Some((_, _, sg, to)) = list.scratch_view(need) {
-                        let copy_len = copy_len as usize;
-                        // SAFETY: scratch is mapped for `need` bytes and copy_len <= need.
-                        unsafe { std::ptr::write_bytes(to.add(copy_len), 0, need as usize - copy_len) };
-                        list.defer_fill(to, at as *const u8, copy_len, crate::host::StepFrom::FillTable);
-                        self.fed_srv_pad_cache.insert(pad_key, sg);
-                        inc_promoted_srv(1);
-                        return Ok((sg, 0));
-                    }
-                    return Ok(zeros(PromotedNull::Missed));
-                }
-                if let Some(&sg) = self.fed_pad_gpu_cache.get(&pad_key) {
-                    inc_promoted_srv(2);
-                    return Ok((sg, 0));
-                }
-                if let Some(copy) = crate::heapfeed::copy_holding(at, copy_len) {
-                    hold_fed_once(&mut self.fed_held, list, copy, at, copy_len, Who::TableSrv);
-                    inc_promoted_srv(11);
-                    let Some(va) = list.card_srv_padded(copy, at, copy_len, need).filter(|&va| va != 0) else {
-                        return Ok(zeros(PromotedNull::Missed));
-                    };
-                    self.fed_pad_gpu_cache.insert(pad_key, va);
-                    return Ok((va, 0));
-                }
-                return Ok(zeros(PromotedNull::Missed));
+                return Ok(match self.short_fed_srv(list, at, len, max_bytes) {
+                    Some(gpu) => (gpu, 0),
+                    None => zeros(PromotedNull::Missed),
+                });
             }
         }
         // Fast path 2: per-list cache keyed by immutable descriptor `(i, generation, max_bytes)`.

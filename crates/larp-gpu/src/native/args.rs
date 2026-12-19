@@ -97,9 +97,11 @@ impl At {
         }
         let (slot, copy) = crate::pieces::large_of(address)?;
         let va = copy.gpu(address);
-        let len = u64::from(len).min(copy.left(address)) as u32;
         let constants = bound(va, copy.room(address));
-        (buffer || constants).then_some(Place::At(At { va, len, constants, buffer, piece: Some(slot) }))
+        // (Constants that cannot be bound are copied, all of them.)
+        let whole = u64::from(len) <= copy.left(address);
+        let len = u64::from(len).min(copy.left(address)) as u32;
+        (buffer || constants || whole).then_some(Place::At(At { va, len, constants, buffer, piece: Some(slot) }))
     }
 
     /// The bytes of a raw or structured view the engine placed at an address
@@ -140,6 +142,21 @@ impl At {
         }))
     }
 
+    /// The title's address of it.
+    pub(crate) fn address(self) -> Option<u64> {
+        let of = |copy: &crate::shadow::Shadow, start: u64| Some(start + self.va.checked_sub(copy.gpu(start))?);
+        match self.piece {
+            None => {
+                let start = crate::heapfeed::start()?;
+                of(crate::heapfeed::copy_holding(start, 16)?, start)
+            }
+            Some(piece) => {
+                let large = crate::pieces::large(piece)?;
+                of(&large, large.span().0)
+            }
+        }
+    }
+
     /// As a root constant buffer view.
     pub(crate) fn as_constants(self) -> Option<u64> {
         self.constants.then_some(self.va)
@@ -171,10 +188,20 @@ impl Place {
         }
     }
 
-    pub(crate) fn piece(self) -> Option<u16> {
+    /// A buffer's bytes in the graphics heap, by the title's address: for one
+    /// too short to be bound where it is.
+    pub(crate) fn short_bytes(self) -> Option<(u64, u32)> {
         match self {
-            Place::Nothing => None,
-            Place::At(at) => at.piece,
+            Place::At(at) if at.buffer && at.piece.is_none() => Some((at.address()?, at.len)),
+            _ => None,
+        }
+    }
+
+    /// Constants that cannot be bound where they are, by the title's address.
+    pub(crate) fn copied_constants(self) -> Option<(u64, u32)> {
+        match self {
+            Place::At(at) if !at.buffer && !at.constants => Some((at.address()?, at.len)),
+            _ => None,
         }
     }
 }
@@ -299,5 +326,12 @@ mod tests {
         assert_eq!(buffer.as_constants(), None, "a buffer's view is not taken for constants");
         assert_eq!(buffer.as_bytes(64), Some((0x2_eb20_0110, 4)));
         assert_eq!(buffer.as_bytes(65), None, "more is read than is there");
+        // What is copied is never what can be bound, nor one kind for the other.
+        for place in [constants, buffer, streamed].map(Place::At).into_iter().chain([Place::Nothing]) {
+            assert_eq!(place.copied_constants(), None, "{place:?}");
+        }
+        for place in [constants, off, At { piece: Some(1), ..buffer }].map(Place::At).into_iter().chain([Place::Nothing]) {
+            assert_eq!(place.short_bytes(), None, "{place:?}");
+        }
     }
 }
