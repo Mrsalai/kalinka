@@ -63,6 +63,12 @@ export const settingCopy: Record<string, SettingCopy> = {
       'Reduces input latency by keeping the CPU from queuing frames ahead of the GPU. Boost also holds GPU clocks high, at the cost of more power.',
     impact: { Latency: 3 },
   },
+  anti_lag: {
+    label: 'AMD Anti-Lag 2.0',
+    description:
+      'Reduces input latency by aligning the game tick with the GPU. Requires an AMD Radeon GPU and a driver with Anti-Lag 2 support.',
+    impact: { Latency: 3 },
+  },
   frame_warp: {
     label: 'Reflex Frame Warp',
     description:
