@@ -45,7 +45,7 @@ pub enum Target {
     /// to 1.
     Sharpening,
     /// Which sharpening filter runs on DLSS output (`larp_gpu::sharpen`):
-    /// 0 AMD RCAS (default), 1 AMD CAS.
+    /// 0 AMD RCAS (default), 1 AMD CAS, 2 NVIDIA NIS.
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
@@ -593,7 +593,7 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0), c("120", 120.0)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -628,7 +628,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_sharpening",
         page: Page::Picture,
         label: "Upscaler sharpening",
-        about: "Sharpening strength for the upscaled picture (off to 1.0): runs AMD RCAS or CAS under DLSS, FSR's own RCAS under FSR, none with the title's own upscaler.",
+        about: "Sharpening strength for the upscaled picture (off to 1.0): RCAS or NIS with DLSS and FSR, CAS with DLSS only.",
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
@@ -649,10 +649,10 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "upscaler_sharpener",
         page: Page::Picture,
-        label: "DLSS sharpener",
-        about: "Sharpening filter used with DLSS: AMD RCAS (anti-ringing + denoise, default) or AMD CAS (contrast-adaptive micro-contrast). Switches live.",
+        label: "Sharpening filter",
+        about: "RCAS (default) or NIS with DLSS and FSR. CAS requires DLSS. Switches live.",
         target: Target::Sharpener,
-        choices: &[c("rcas", 0.0), c("cas", 1.0)],
+        choices: &[c("rcas", 0.0), c("cas", 1.0), c("nis", 2.0)],
         when: When::Now,
         env: Some("LARP_SHARPENER"),
     },
@@ -786,7 +786,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "whiter_sunlight",
         page: Page::Picture,
         label: "Whiter sunlight",
-        about: "Game build 1.0.2.1 only. Turns the game's yellow sun and warm picture towards white. 0% leaves them as they are.",
+        about: "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.",
         target: Target::WhiterSunlight,
         choices: WHITER_SUNLIGHT,
         when: When::Now,
@@ -1131,6 +1131,19 @@ mod tests {
             }
         }
         lines
+    }
+
+    #[test]
+    fn frame_rate_offers_120_as_a_u32_cap_with_matching_text() {
+        let def = SETTINGS.iter().find(|s| s.key == "frame_rate").unwrap();
+        assert_eq!(def.target, Target::Field { at: 0x660, kind: Kind::U32 });
+        assert_eq!(def.env, Some("LARP_FRAME_RATE"));
+        let caps: Vec<_> = def.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(caps, [("20", 20.0), ("30", 30.0), ("40", 40.0), ("60", 60.0), ("120", 120.0)]);
+        for c in def.choices {
+            assert_eq!(c.text.parse::<f64>().unwrap(), c.value);
+            assert_eq!(c.value.fract(), 0.0);
+        }
     }
 
     #[test]

@@ -44,6 +44,7 @@ pub fn strength() -> f32 {
     f32::from_bits(STRENGTH.load(Ordering::Relaxed))
 }
 
+/// Whether both hooks are in. With only one, the option leaves the light alone.
 pub fn mark_hooked(hooked: bool) {
     HOOKED.store(hooked, Ordering::Relaxed);
 }
@@ -140,7 +141,7 @@ fn write(cell: &AtomicU32, value: f32) {
 /// As [`after_update`].
 pub unsafe fn before_grade(base: usize, at: &Sunlight) {
     let strength = strength();
-    if strength == 0.0 {
+    if strength == 0.0 || !HOOKED.load(Ordering::Relaxed) {
         return;
     }
     // SAFETY: by contract.
@@ -154,15 +155,16 @@ pub unsafe fn before_grade(base: usize, at: &Sunlight) {
     }
 }
 
-/// Takes the sun's colour towards white. Call it once after each of the
-/// game's timecycle updates, on the thread that ran it.
+/// Takes the sun's colour towards white once the update's last `pass` (1) is
+/// over: before that, the game still puts modifiers on it. Call it after each
+/// pass, on the thread that ran it.
 ///
 /// # Safety
 /// `base` is the mapped image `at` describes, and its timecycle update has
 /// run at least once.
-pub unsafe fn after_update(base: usize, at: &Sunlight) {
+pub unsafe fn after_update(pass: u32, base: usize, at: &Sunlight) {
     let strength = strength();
-    if strength == 0.0 {
+    if pass != 1 || strength == 0.0 || !HOOKED.load(Ordering::Relaxed) {
         return;
     }
     // SAFETY: by contract.
@@ -182,7 +184,7 @@ pub unsafe fn after_update(base: usize, at: &Sunlight) {
 
 /// Held by each test that changes the shared strength.
 #[cfg(test)]
-pub(crate) static STRENGTH_IN_USE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static STRENGTH_IN_USE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -247,10 +249,15 @@ mod tests {
         let run = |percent| unsafe {
             (&raw mut (*image).frame).write_volatile(start);
             set(percent);
+            after_update(0, image as usize, &at);
+            assert_eq!((&raw const (*image).frame).read_volatile(), start, "the first pass is not the last");
             before_grade(image as usize, &at);
-            after_update(image as usize, &at);
+            after_update(1, image as usize, &at);
             (&raw const (*image).frame).read_volatile()
         };
+        mark_hooked(false);
+        assert_eq!(run(Some(100.0)), start, "one hook of the two changes nothing");
+        mark_hooked(true);
         assert_eq!(run(None), start);
         let half = run(Some(50.0));
         assert_eq!(half[6..], [0.31, 0.25]);
@@ -259,5 +266,6 @@ mod tests {
         assert_eq!(full[3..6], start[3..6]);
         assert_eq!(full[6..], [0.0, 0.0]);
         set(None);
+        mark_hooked(false);
     }
 }
