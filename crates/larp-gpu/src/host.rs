@@ -10652,6 +10652,7 @@ impl Host {
             batch.flush(self, number);
         }
         crate::poolheap::send(self);
+        crate::hairtiled::send(self);
         if !up.is_empty() {
             let copies: Vec<_> = up
                 .iter()
@@ -14067,6 +14068,7 @@ impl Host {
             copy_batch.publish(self, this_submission);
         }
         crate::poolheap::send(self);
+        crate::hairtiled::send(self);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission, prelude_sends.as_mut());
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
@@ -14146,6 +14148,8 @@ impl Host {
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
+        // Demand-committed tile mappings for `hair90` (`crate::hairtiled`).
+        crate::hairtiled::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs, &copies.writes);
         copies.reset();
