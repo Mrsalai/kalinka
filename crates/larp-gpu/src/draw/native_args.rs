@@ -485,7 +485,7 @@ impl State {
         }
         let n = stage::numbered_in(base, slots, e.word).ok_or(Lack::Number)?;
         if e.settled && group == 0 && complete::mode() == complete::Mode::Check {
-            complete::checked(slotwords::entry_checked(host, index, handle, &e, &self.live));
+            complete::checked(slotwords::entry_checked(host, index, handle, &e));
         }
         if self.nothing_to_tell(list, kind, &e, n) {
             // (A write has to be looked at again at the next bind, as before.)
@@ -599,7 +599,11 @@ impl State {
             )
         });
         if let Some((first, theirs)) = at_fill.filter(|_| all) {
-            row_checked(host, bundle, (first, theirs), slots, shifts);
+            let bytes = |table: u8, k: u32| match self.native_place(compute, table, k) {
+                Some(Place::At(at)) if in_graphics_heap(Some(Place::At(at))) => Some((at.address()?, at.len)),
+                _ => None,
+            };
+            row_checked(host, bundle, (first, theirs), slots, shifts, bytes);
         }
         let first = if all { self.bundle_of(host, heap_key, kind, slots) } else { None };
         if first.is_some() {
@@ -791,6 +795,11 @@ fn fitting(shape: u8, shown: u8, arrays: bool) -> Fit {
     }
 }
 
+/// Whether a view of the memory `from..to` begins at `at` and has its `len` bytes.
+fn same_bytes((from, to): (u64, u64), (at, len): (u64, u32)) -> bool {
+    from == at && to.saturating_sub(from) >= u64::from(len)
+}
+
 /// With the check: the row at `first`, and its shifts, beside the slots a look at each
 /// entry found.
 fn row_checked(
@@ -799,21 +808,29 @@ fn row_checked(
     (first, theirs): (u32, u32),
     slots: &[u32],
     shifts: u32,
+    bytes: impl Fn(u8, u32) -> Option<(u64, u32)>,
 ) {
     use crate::descriptor::stage;
     use crate::native::bundles;
     for &(at, _, table, k, shape) in &bundle.entries {
         let found = slots[usize::from(at)];
         let source = bundles::source(first, at);
-        // (A view of nothing, and raw bytes of per-frame memory, have a slot of each list's own.)
+        // Raw bytes of per-frame memory have a slot of each list's own: their memory is compared
+        // (the slot's own shift is not: a list keeps it beside, and the stage's shifts are below).
+        // So has a view of nothing, by shape.
         let same = |s: u32| {
             s == found
                 || stage::same_framed(s, found)
-                || host.slot_meta(s) == host.slot_meta(found) && !(stage::in_region(s) && stage::in_region(found))
+                || match (stage::memory_shown(s), bytes(table, k)) {
+                    (Some(shown), Some(asked)) => same_bytes(shown, asked),
+                    (None, _) => !stage::in_region(s) && !stage::in_region(found) && host.slot_meta(s) == host.slot_meta(found),
+                    _ => false,
+                }
         };
         let differs = !source.is_some_and(same) || theirs != shifts;
         bundles::checked(differs.then(|| {
-            format!("register {at} at {first:#x}, table {table} entry {k} shape {shape:#x}: from {source:x?}, now {found:#x}, shifts {theirs:#x} {shifts:#x}")
+            format!("register {at} at {first:#x}, table {table} entry {k} shape {shape:#x}: from {source:x?}, now {found:#x}, memory {:x?} {:x?}, shifts {theirs:#x} {shifts:#x}",
+                source.and_then(stage::memory_shown), bytes(table, k))
         }));
     }
 }
@@ -836,6 +853,13 @@ fn same_view(a: (u32, u32), b: (u32, u32), same_framed: impl Fn(u32, u32) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_check_of_raw_bytes_goes_by_their_memory() {
+        assert!(same_bytes((0x1008, 0x1048), (0x1008, 64)));
+        assert!(!same_bytes((0x1000, 0x1048), (0x1008, 64)), "another place, whatever the shift");
+        assert!(!same_bytes((0x1008, 0x1028), (0x1008, 64)), "too few bytes");
+    }
 
     #[test]
     fn a_raw_view_begins_on_16_bytes_and_ends_with_its_buffer() {

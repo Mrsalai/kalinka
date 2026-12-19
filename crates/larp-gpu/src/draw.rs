@@ -11742,9 +11742,8 @@ impl State {
                 if e.late && e.framed && complete::on() {
                     crate::native::wanted::late().add(layout, k);
                 }
-                // (One whose set has ended since the word was looked at is no fault of its word.)
-                if whole.is_ok() && !(e.framed && slotwords::whole(first, moved) == Err(complete::Not::SetEnded)) {
-                    complete::checked(slotwords::entry_checked(host, first + k, handle, &e, &state.live));
+                if whole.is_ok() {
+                    complete::checked(slotwords::entry_checked(host, first + k, handle, &e));
                 }
                 let mut without = |why: Why| {
                     if slotwords::checks() || args::mode() != args::Mode::On {
