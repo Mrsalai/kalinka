@@ -65,8 +65,8 @@ pub enum Target {
     TextureDetail,
     /// What a ray-tracing build gets whose range of the title's scratch
     /// cannot serve it (`larp_gpu::ask_rt_build_memory`): 0 auto (the
-    /// layer's while the card's memory has room, default), 1 title only
-    /// (refused), 2 title + layer (the layer's always).
+    /// layer's while the card's memory has room), 1 title only (refused,
+    /// default), 2 title + layer (the layer's always).
     RtBuildMemory,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
@@ -135,7 +135,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
-            Target::RtBuildMemory => Some("auto"),
+            Target::RtBuildMemory => Some("title only"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
@@ -1280,10 +1280,10 @@ mod tests {
     }
 
     #[test]
-    fn rt_build_memory_is_a_live_experimental_option_defaulting_to_auto() {
+    fn rt_build_memory_is_a_live_experimental_option_defaulting_to_title_only() {
         let def = SETTINGS.iter().find(|s| s.key == "rt_build_memory").unwrap();
         assert_eq!((def.page, def.target, def.when), (Page::Picture, Target::RtBuildMemory, When::Now));
-        assert_eq!(def.target.layer_default(), Some("auto"));
+        assert_eq!(def.target.layer_default(), Some("title only"));
         assert_eq!(def.env, Some("LARP_RT_BUILD_MEMORY"));
         // In settings.ini and the launcher's advanced options; not in F10.
         assert!(!def.target.in_block() && !def.at_launch() && def.ini_only());

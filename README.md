@@ -120,7 +120,7 @@ reflex = on
 
 Game Default (TAAU) uses the game’s own upscaler. At 1920×1080 it renders at 1280×720. Existing `upscaler = off` settings keep this behavior.
 
-**Ray tracing build memory** (`rt_build_memory`, *experimental*) decides what happens when the game's scratch memory cannot serve a ray-tracing build. `title only` (**Game's memory only**) skips that build, as in earlier versions. `title + layer` (**Game + extra VRAM**) always gives it VODKA's own scratch. `auto` (default) gives it VODKA's scratch only while the card's video memory budget has room, which protects 8 GB cards. Near the budget, `auto` may still skip some builds, but never more than `title only`. Set it in **Settings → Advanced**, in `settings.ini` under `[picture]`, or with `LARP_RT_BUILD_MEMORY`. It is not in F10.
+**Ray tracing build memory** (`rt_build_memory`, *experimental*) decides what happens when the game's scratch memory cannot serve a ray-tracing build. `title only` (**Game's memory only**, default) skips that build, as in earlier versions. `title + layer` (**Game + extra VRAM**) always gives it VODKA's own scratch. `auto` gives it VODKA's scratch only while the card's video memory budget has room, which protects 8 GB cards. Near the budget, `auto` may still skip some builds, but never more than `title only`. Set it in **Settings → Advanced**, in `settings.ini` under `[picture]`, or with `LARP_RT_BUILD_MEMORY`. It is not in F10.
 
 `upscaler_mode` takes `native` (DLAA with DLSS), `ultra quality`, `quality`, `balanced`, `performance` or `ultra performance`.
 

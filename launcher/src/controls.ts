@@ -712,8 +712,8 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'boost', label: 'Boost' },
   ],
   rt_build_memory: [
-    { value: 'auto', label: 'Auto', matches: ['default', 'auto'] },
-    { value: 'title only', label: "Game's memory only" },
+    { value: 'title only', label: "Game's memory only", matches: ['default', 'title only'] },
+    { value: 'auto', label: 'Auto' },
     { value: 'title + layer', label: 'Game + extra VRAM' },
   ],
   texture_detail: [

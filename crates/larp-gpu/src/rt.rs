@@ -22,8 +22,8 @@
 //!   a full build, counted. Its scratch is the range of the title's scratch buffer the call
 //!   names ([`title_scratch`]); where that range cannot serve the build, the layer's own
 //!   (a range of the call's layer scratch, as a rehydrate's) or a refusal, counted, as the
-//!   player chooses ([`BuildMemory`]: by default the layer's while the card's memory has room
-//!   for it);
+//!   player chooses ([`BuildMemory`]: by default a refusal, as the title's range is all there
+//!   is; auto gives the layer's while the card's memory has room for it);
 //! - **rehydrate**: a full build from the call's geometry descriptions (the build does not
 //!   read the dehydrated bytes; diagnostics builds count their leaves' opaque bits), with
 //!   scratch of the layer's own (the title gives a rehydrate none);
@@ -971,19 +971,19 @@ enum BuildMemory {
     /// The layer's, while the card's use with it stays under the layer's target
     /// (`crate::cardmem::may_grow_unseen`): a small card near its budget refuses instead.
     Auto = 0,
-    /// Refused, as the title's own range is all there is.
+    /// Refused, as the title's own range is all there is (the default).
     TitleOnly = 1,
     /// The layer's, whatever the card's memory.
     TitleAndLayer = 2,
 }
 
 impl BuildMemory {
-    /// From the setting's value: 0 auto (also `None`, its default), 1 title only, 2 title + layer.
+    /// From the setting's value: 0 auto, 1 title only (also `None`, its default), 2 title + layer.
     fn from_setting(value: Option<u32>) -> BuildMemory {
         match value {
-            Some(1) => BuildMemory::TitleOnly,
+            Some(0) => BuildMemory::Auto,
             Some(2) => BuildMemory::TitleAndLayer,
-            _ => BuildMemory::Auto,
+            _ => BuildMemory::TitleOnly,
         }
     }
 
@@ -998,13 +998,13 @@ impl BuildMemory {
 }
 
 /// The asked [`BuildMemory`], as its setting's value.
-static BUILD_MEMORY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(BuildMemory::Auto as u8);
+static BUILD_MEMORY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(BuildMemory::TitleOnly as u8);
 
 fn asked_build_memory() -> BuildMemory {
     BuildMemory::from_setting(Some(u32::from(BUILD_MEMORY.load(Ordering::Relaxed))))
 }
 
-/// The player's choice of [`BuildMemory`] (the setting's value; `None` its default, auto), from
+/// The player's choice of [`BuildMemory`] (the setting's value; `None` its default, title only), from
 /// any thread; taken at the next build call.
 pub fn ask_build_memory(value: Option<u32>) {
     let mode = BuildMemory::from_setting(value);
@@ -1729,11 +1729,11 @@ mod generation_tests {
     #[test]
     fn build_memory_follows_the_setting_and_auto_asks_the_card() {
         use super::{BuildMemory, layer_scratch_allowed};
-        assert_eq!(BuildMemory::from_setting(None), BuildMemory::Auto);
+        assert_eq!(BuildMemory::from_setting(None), BuildMemory::TitleOnly);
         assert_eq!(BuildMemory::from_setting(Some(0)), BuildMemory::Auto);
         assert_eq!(BuildMemory::from_setting(Some(1)), BuildMemory::TitleOnly);
         assert_eq!(BuildMemory::from_setting(Some(2)), BuildMemory::TitleAndLayer);
-        assert_eq!(BuildMemory::from_setting(Some(9)), BuildMemory::Auto);
+        assert_eq!(BuildMemory::from_setting(Some(9)), BuildMemory::TitleOnly);
         // Title only never takes the layer's; title + layer always; auto as the card allows.
         let never = |_: u64| -> bool { panic!("only auto asks the card") };
         assert!(!layer_scratch_allowed(BuildMemory::TitleOnly, 1 << 20, never));
