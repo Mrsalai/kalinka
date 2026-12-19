@@ -109,6 +109,14 @@ impl AutoCenterMode {
         }
     }
 
+    pub(crate) const fn cycled(self) -> Self {
+        match self {
+            Self::Auto => Self::Off,
+            Self::Off => Self::On,
+            Self::On => Self::Auto,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -170,35 +178,26 @@ fn should_bypass_auto_center() -> bool {
     should_bypass_auto_center_at(mode, LAST_MOUSE_MOVE_US.load(Ordering::Relaxed), now_us())
 }
 
-/// Updates the live vehicle camera auto-center mode (`F10 -> Controls`).
+/// Updates the live vehicle camera auto-center mode after a bindings change.
 pub fn set_auto_center_mode(mode: AutoCenterMode) {
     AUTO_CENTER_MODE.store(mode as u8, Ordering::Release);
 }
 
-/// Cycles vehicle camera auto-center mode live (`F8`: `auto -> off -> on -> auto`).
+/// Cycles the live mode only, without editing `bindings.ini`.
 pub fn cycle_auto_center() -> AutoCenterMode {
     let mut cur = AUTO_CENTER_MODE.load(Ordering::Acquire);
-    let next = loop {
-        let next_mode = match AutoCenterMode::from_u8(cur) {
-            AutoCenterMode::Auto => AutoCenterMode::Off,
-            AutoCenterMode::Off => AutoCenterMode::On,
-            AutoCenterMode::On => AutoCenterMode::Auto,
-        };
+    loop {
+        let next_mode = AutoCenterMode::from_u8(cur).cycled();
         match AUTO_CENTER_MODE.compare_exchange_weak(
             cur,
             next_mode as u8,
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => break next_mode,
+            Ok(_) => return next_mode,
             Err(observed) => cur = observed,
         }
-    };
-    tracing::info!(
-        mode = next.as_str(),
-        "vehicle controls: camera auto-center cycled (F8)"
-    );
-    next
+    }
 }
 
 thread_local! {
@@ -759,6 +758,8 @@ unsafe fn vehicle_model_type(veh: u64) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::gameinput::mnk;
+    use std::fs;
 
     fn write_u64(buf: &mut [u8], off: usize, val: u64) {
         buf[off..off + 8].copy_from_slice(&val.to_ne_bytes());
@@ -781,6 +782,66 @@ mod tests {
         }
         assert_eq!(classify_driver_seat(None), Seat::Driver);
         assert_eq!(classify_driver_seat(Some(99)), Seat::Driver);
+    }
+
+    fn press_f8() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+        AC_HOOKED.store(true, Ordering::Release);
+        let _ = mnk::window_message(std::ptr::null_mut(), WM_KEYDOWN, 0x77, 0);
+    }
+
+    fn assert_auto_center(expected: AutoCenterMode) {
+        let live = AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Acquire));
+        assert_eq!(live, expected);
+        assert_eq!(mnk::vehicle_auto_center_mode(), expected);
+        assert_eq!(should_bypass_auto_center(), expected == AutoCenterMode::Off);
+    }
+
+    #[test]
+    fn f8_keeps_the_camera_and_f10_in_sync_when_saving_fails() {
+        mnk::tests::with_hotkey_bindings(|ini| {
+            let saved = fs::read_to_string(&ini).unwrap();
+            let blocker = ini.with_extension("ini.new");
+            fs::create_dir(&blocker).unwrap();
+            press_f8();
+            fs::remove_dir(blocker).unwrap();
+            assert_auto_center(AutoCenterMode::Auto);
+            assert_eq!(fs::read_to_string(&ini).unwrap(), saved);
+
+            for (mode, setting) in [
+                (AutoCenterMode::Off, "VehicleAutoCenter = off"),
+                (AutoCenterMode::On, "VehicleAutoCenter = on"),
+                (AutoCenterMode::Auto, "VehicleAutoCenter = auto"),
+            ] {
+                press_f8();
+                assert_auto_center(mode);
+                let text = fs::read_to_string(&ini).unwrap();
+                assert!(
+                    text.lines().any(|line| line == setting),
+                    "missing {setting}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn f8_cycles_the_latest_valid_edit_before_the_watcher_runs() {
+        mnk::tests::with_hotkey_bindings(|ini| {
+            fs::write(&ini, "MoveUp = S\nvehicle_auto_center = off\n").unwrap();
+            assert_auto_center(AutoCenterMode::Auto);
+            press_f8();
+            assert_auto_center(AutoCenterMode::On);
+            assert_eq!(
+                fs::read_to_string(&ini).unwrap(),
+                "MoveUp = S\nVehicleAutoCenter = on\n"
+            );
+
+            let invalid = "MoveUp = S\nVehicleAutoCenter = invalid\n";
+            fs::write(&ini, invalid).unwrap();
+            press_f8();
+            assert_auto_center(AutoCenterMode::On);
+            assert_eq!(fs::read_to_string(ini).unwrap(), invalid);
+        });
     }
 
     #[test]

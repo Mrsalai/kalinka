@@ -173,6 +173,8 @@ With **Keyboard vehicle controls** on, pilots use **W/S** for throttle, **Shift/
 
 **Other shortcuts** · `F5` temporarily use on-foot controls · `F6` lock or unlock the cursor · `F7` switch views · `F8` cycle vehicle camera auto-center · `[` / `]` adjust aim sensitivity · `Alt+Enter` toggle borderless fullscreen.
 
+`F8` cycles **Camera auto-center** through **Auto**, **Off** and **Original**. If VODKA cannot save `bindings.ini`, the camera keeps its current mode.
+
 ### Photo mode export
 
 Use the game's capture action in photo mode to save a full-size SDR PNG. The file is in the `screenshots` folder under Vodka's active data directory. Run `vodka.exe config` to see the directory, or set `LARP_DATA_DIR` to choose it. HDR10 captures are converted to SDR for the PNG.
