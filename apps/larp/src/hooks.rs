@@ -15,10 +15,10 @@ static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
 fn opt_fence_wait_enabled() -> bool {
-    match std::env::var("LARP_OPT_FENCE_WAIT").ok().as_deref().map(str::trim) {
-        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
-        _ => true,
-    }
+    !matches!(
+        std::env::var("LARP_OPT_FENCE_WAIT").ok().as_deref().map(str::trim),
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+    )
 }
 
 /// Installs the native WaitOnAddress fence wait on the supported retail build
@@ -985,7 +985,6 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
                  streamed chunk is final (streamed chunks)",
                 f.rva
             );
-            return;
         }
     }
 }
@@ -2429,7 +2428,7 @@ mod instance_list {
 
         fn check_cursor(self, end: usize) -> Result<(), Refusal> {
             let Self { first, last, end_at, .. } = self;
-            if !(first..last).contains(&end) || (end - first) % 32 != 0 {
+            if !(first..last).contains(&end) || !(end - first).is_multiple_of(32) {
                 return Err(if (last..=end_at).contains(&end) && (end - last).is_multiple_of(STRIDE) {
                     Refusal::Capacity
                 } else {

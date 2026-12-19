@@ -125,10 +125,10 @@ fn mod_dirs() -> Vec<PathBuf> {
     if let Some(dir) = std::env::var_os("LARP_MODS_DIR").filter(|v| !v.is_empty()) {
         dirs.push(PathBuf::from(dir));
     }
-    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("mods"))) {
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
+    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("mods")))
+        && !dirs.contains(&dir)
+    {
+        dirs.push(dir);
     }
     dirs
 }

@@ -419,7 +419,7 @@ mod tests {
         for _ in 0..40 {
             ema = ema_blend(ema, 4_000);
         }
-        assert!(ema <= 4_050 && ema >= 4_000);
+        assert!((4_000..=4_050).contains(&ema));
 
         // Extreme spike is clamped to 50 ms before blending.
         assert_eq!(ema_blend(8_000, u32::MAX), ((8_000u64 * 7 + 50_000) >> 3) as u32);
@@ -820,8 +820,8 @@ mod tests {
         assert_eq!(parse_boost_priority(Some("highest")), Some(THREAD_PRIORITY_HIGHEST));
         assert_eq!(parse_boost_priority(Some("2")), Some(THREAD_PRIORITY_HIGHEST));
         assert_eq!(parse_boost_priority(Some("critical")), Some(THREAD_PRIORITY_TIME_CRITICAL));
-        assert!(THREAD_PRIORITY_ABOVE_NORMAL < THREAD_PRIORITY_HIGHEST);
-        assert!(THREAD_PRIORITY_HIGHEST < THREAD_PRIORITY_TIME_CRITICAL);
+        const { assert!(THREAD_PRIORITY_ABOVE_NORMAL < THREAD_PRIORITY_HIGHEST) };
+        const { assert!(THREAD_PRIORITY_HIGHEST < THREAD_PRIORITY_TIME_CRITICAL) };
 
         assert_eq!(boost_from(0, THREAD_PRIORITY_ABOVE_NORMAL), Some(0));
         assert_eq!(boost_from(-2, THREAD_PRIORITY_ABOVE_NORMAL), Some(-2));
@@ -4115,7 +4115,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
             } else {
                 LIGHT_PROF_A_US.fetch_add(dt, Ordering::Relaxed);
                 let fr = LIGHT_PROF_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-                if fr % 120 == 0 {
+                if fr.is_multiple_of(120) {
                     let a_ms = LIGHT_PROF_A_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
                     let a2_ms = LIGHT_PROF_A2_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
                     let b_ms = LIGHT_PROF_B_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
@@ -4142,7 +4142,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
             } else {
                 P11_PROF_A_US.fetch_add(dt, Ordering::Relaxed);
                 let fr = P11_PROF_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-                if fr % 120 == 0 {
+                if fr.is_multiple_of(120) {
                     let a_ms = P11_PROF_A_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
                     let b_ms = P11_PROF_B_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
                     tracing::info!("P11_SPLIT_PROF (120fr): p11A={a_ms:.2}ms p11B={b_ms:.2}ms");
