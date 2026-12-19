@@ -276,6 +276,7 @@ fn start() -> Result<Sender<Job>, String> {
         unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(|e| e.to_string())?;
     tracing::info!(
         unpacked_by = %queue.support,
+        own_queue = queue.declared,
         staging_mb = crate::dstor::STAGING >> 20,
         "texture packs: DirectStorage loads the streamed textures"
     );

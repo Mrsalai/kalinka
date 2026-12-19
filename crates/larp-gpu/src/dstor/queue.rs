@@ -62,6 +62,17 @@ struct QueueDesc {
     device: *mut c_void,
 }
 
+/// `DSTORAGE_QUEUE_DESC1` (1.4): a queue says which format it unpacks. It
+/// takes requests that are not packed as well.
+#[repr(C)]
+struct QueueDesc1 {
+    queue: QueueDesc,
+    format: u8,
+    /// `UsesGaclShuffleTransform`, for Zstandard only.
+    shuffled: i32,
+}
+const _: () = assert!(size_of::<QueueDesc1>() == 40 && std::mem::offset_of!(QueueDesc1, shuffled) == 36);
+
 /// What `IDStorageQueue2::GetCompressionSupport` says of GDeflate.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Support(u32);
@@ -81,6 +92,8 @@ pub(crate) struct Queue {
     pub(super) queue: Object,
     failed: *mut c_void,
     pub support: Support,
+    /// It was made for GDeflate alone ([`Queue::declared`]).
+    pub declared: bool,
 }
 
 // SAFETY: as [`Object`]; the event's handle is the queue's.
@@ -133,16 +146,45 @@ impl Queue {
                 None => factory()?,
             };
             let desc = QueueDesc { source: 0, capacity: 0x2000, priority: 0, name: c"textures".as_ptr(), device };
-            check(factory.f::<Create>(3)(factory.0, &desc, &QUEUE, &mut out), "queue")?;
-            let queue = Object(out);
+            let (queue, declared) = match Self::declared(&factory, desc) {
+                Ok(queue) => (queue, true),
+                Err(desc) => {
+                    check(factory.f::<Create>(3)(factory.0, &desc, &QUEUE, &mut out), "queue")?;
+                    (Object(out), false)
+                }
+            };
             let failed = queue.f::<Event>(9)(queue.0);
             let mut support = Support(0);
             if queue.f::<Query>(0)(queue.0, &QUEUE2, &mut out) >= 0 {
                 let queue2 = Object(out);
                 support = Support(queue2.f::<Supports>(13)(queue2.0, 1));
             }
-            Ok(Queue { factory, queue, failed, support })
+            Ok(Queue { factory, queue, failed, support, declared })
         }
+    }
+
+    /// A queue that says it unpacks GDeflate, as 1.4 asks for: a queue for a
+    /// format. An earlier runtime has no such call and gets `desc` back.
+    fn declared(factory: &Object, queue: QueueDesc) -> Result<Object, QueueDesc> {
+        type Query = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32;
+        type Create1 = unsafe extern "system" fn(*mut c_void, *const QueueDesc1, *const GUID, *mut *mut c_void) -> i32;
+        const FACTORY1: GUID = GUID::from_u128(0x1e0da17e_b6d9_4c17_91b0_e57ae9bda12e);
+        const QUEUE: GUID = GUID::from_u128(0xcfdbd83f_9e06_4fda_8ea5_69042137f49b);
+        let mut out = std::ptr::null_mut();
+        // SAFETY: dstorage.h's functions and structures.
+        unsafe {
+            if factory.f::<Query>(0)(factory.0, &FACTORY1, &mut out) < 0 {
+                return Err(queue);
+            }
+            let factory1 = Object(out);
+            let desc = QueueDesc1 { queue, format: super::GDEFLATE, shuffled: 0 };
+            let hr = factory1.f::<Create1>(8)(factory1.0, &desc, &QUEUE, &mut out);
+            if hr < 0 {
+                tracing::warn!("DirectStorage: no queue for GDeflate alone ({hr:#010x}), one for every format instead");
+                return Err(desc.queue);
+            }
+        }
+        Ok(Object(out))
     }
 
     pub(crate) fn open(&self, path: &std::path::Path) -> Result<Object, String> {
@@ -366,5 +408,122 @@ mod bench {
             let f = |s: [f64; 2]| format!("{:6.0} MB/s {:6.2} CPU ms per 100 MB", mb / s[0], s[1] / mb * 100.0);
             println!("{:5} KiB: threads {} | DirectStorage at once {} | one a thread {}", size >> 10, f(sums[0]), f(sums[1]), f(sums[2]));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::core::Interface;
+
+    /// `LARP_DIRECTSTORAGE=<folder> cargo test ... -- --ignored a_packed_texture`
+    #[test]
+    #[ignore = "requires DirectStorage 1.4 and a D3D12 device"]
+    fn a_packed_texture_lands_through_a_queue_for_its_format() {
+        const SIDE: u32 = 512;
+        const ROW: u32 = SIDE * 4;
+        const SIZE: usize = (ROW * SIDE) as usize;
+        // Two textures' bytes, each packed on its own, one behind the other in a file.
+        let images: [Vec<u8>; 2] =
+            [7u32, 13].map(|k| (0..SIZE as u32).map(|i| ((i / 64).wrapping_mul(k) ^ (i % 251)) as u8).collect());
+        let mut packed = Vec::new();
+        let mut at = Vec::new();
+        for image in &images {
+            let begin = packed.len();
+            let len = super::super::Codec::new().unwrap().compress(image, &mut packed).unwrap();
+            at.push((begin as u64, len as u32));
+        }
+        assert!(packed.len() < 2 * SIZE, "it is packed");
+        let path = std::env::temp_dir().join(format!("larp-dstorage-{}.bin", std::process::id()));
+        std::fs::write(&path, &packed).unwrap();
+
+        // SAFETY: every object lives until the fences have passed.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let queue = Queue::new(device.as_raw()).unwrap();
+            println!("declared {}, unpacked by {}", queue.declared, queue.support);
+            assert!(queue.declared, "1.4 makes a queue for a format");
+            let file = queue.open(&path).unwrap();
+            let make = |heap, desc: &D3D12_RESOURCE_DESC, state| {
+                let mut out: Option<ID3D12Resource> = None;
+                let heap = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut out).unwrap();
+                out.unwrap()
+            };
+            let texture = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(SIDE),
+                Height: SIDE,
+                DepthOrArraySize: 2,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let mut places = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
+            let mut total = 0;
+            device.GetCopyableFootprints(&texture, 0, 2, 0, Some(places.as_mut_ptr()), None, None, Some(&mut total));
+            assert_eq!(places[0].Footprint.RowPitch, ROW);
+            let to = make(D3D12_HEAP_TYPE_DEFAULT, &texture, D3D12_RESOURCE_STATE_COMMON);
+            let buffer = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: total,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let back = make(D3D12_HEAP_TYPE_READBACK, &buffer, D3D12_RESOURCE_STATE_COPY_DEST);
+
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            for (i, &(offset, len)) in at.iter().enumerate() {
+                queue.read(&file, offset, len, SIZE as u32, to.as_raw(), i as u32, 1);
+            }
+            queue.signal(fence.as_raw(), 1);
+            queue.submit();
+            fence.SetEventOnCompletion(1, Default::default()).unwrap();
+            assert_eq!(queue.failures(), None);
+
+            let direct: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            for (i, &place) in places.iter().enumerate() {
+                let place_of = |resource: &ID3D12Resource, kind, side| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(resource),
+                    Type: kind,
+                    Anonymous: side,
+                };
+                list.CopyTextureRegion(
+                    &place_of(&back, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: place }),
+                    0,
+                    0,
+                    0,
+                    &place_of(&to, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 }),
+                    None,
+                );
+            }
+            list.Close().unwrap();
+            direct.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            direct.Signal(&fence, 2).unwrap();
+            fence.SetEventOnCompletion(2, Default::default()).unwrap();
+            let mut seen = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut seen)).unwrap();
+            for (image, place) in images.iter().zip(&places) {
+                let got = std::slice::from_raw_parts(seen.cast::<u8>().add(place.Offset as usize), SIZE);
+                assert!(got == &image[..], "the texture's bytes are the packed ones");
+            }
+            device.GetDeviceRemovedReason().unwrap();
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }
