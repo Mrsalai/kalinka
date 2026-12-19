@@ -225,7 +225,7 @@ impl State {
             let constant = self.user_value(compute, i.constant_slot, RootType::Constants, i.constant_dword);
             i.byte_offset.wrapping_add(constant << i.shift) / 32
         });
-        let framed = crate::slotwords::open_now(first, moved, &plan.named_bits, picked)?;
+        let framed = crate::slotwords::open_now(first, table, moved, &self.live, &plan.named_bits, picked)?;
         // (No fill meanwhile.)
         if crate::slotwords::whole(first, moved) != Ok(whole) {
             return Err(Not::Unknown);
@@ -485,7 +485,7 @@ impl State {
         }
         let n = stage::numbered_in(base, slots, e.word).ok_or(Lack::Number)?;
         if e.settled && group == 0 && complete::mode() == complete::Mode::Check {
-            complete::checked(slotwords::entry_checked(host, index, handle, &e));
+            complete::checked(slotwords::entry_checked(host, index, handle, &e, &self.live));
         }
         if self.nothing_to_tell(list, kind, &e, n) {
             // (A write has to be looked at again at the next bind, as before.)
