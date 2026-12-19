@@ -97,6 +97,7 @@ impl Order {
             // No ticket was issued. The block is registered, so report
             // failure through the exact call, even if it was already canceled.
             drop(state);
+            tracing::warn!("game save: an update was not taken, the runtime closes or has no worker for it");
             if let Some(deliver) = publish(xasync::E_ABORT) {
                 deliver();
             }
