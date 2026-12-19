@@ -68,6 +68,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // The title's code at other addresses: the same code.
     "LARP_REBUILT_IMAGE",
     "LARP_REBUILT_PLACES",
+    "LARP_REBUILT_LINKS",
     "LARP_LARGE_PAGES",
     // These waits affect command recording only, never the pipeline description.
     "LARP_RTAS_COPY_BARRIER",
