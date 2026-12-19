@@ -3,6 +3,7 @@
 
 use super::*;
 use larp_gpu::dlssfg::{Backend, Blocked, Cap, DlssStack, Live};
+use larp_overlay::tr;
 
 pub(super) const MULTIPLIER: &str = "frame_generation";
 pub(super) const GENERATOR: &str = "frame_generator";
@@ -51,17 +52,17 @@ pub(super) fn facts(s: &State, key: &str) -> Vec<(String, String)> {
         return Vec::new();
     }
     let live = &s.menu.frame_gen;
-    let running = live.running.map_or_else(|| "Off".into(), |(b, rate)| format!("{} {rate}x", b.name()));
+    let running = live.running.map_or_else(|| tr("Off", "Выкл.").into(), |(b, rate)| format!("{} {rate}x", b.name()));
     let mut ready = live.ready().map(Backend::name).collect::<Vec<_>>().join(", ");
     if ready.is_empty() {
-        ready = "None".into();
+        ready = tr("None", "Нет").into();
     }
-    vec![("Generating now".into(), running), ("Ready now".into(), ready)]
+    vec![(tr("Generating now", "Генерация").into(), running), (tr("Ready now", "Доступно").into(), ready)]
 }
 
 /// Auto with the generator it resolves to in this session.
 pub(super) fn auto_label(live: &Live) -> String {
-    format!("Auto ({})", live.auto.map_or("none", Backend::name))
+    format!("{} ({})", tr("Auto", "Авто"), live.auto.map_or(tr("none", "нет"), Backend::name))
 }
 
 /// The generator's row stands on Auto.
@@ -99,8 +100,15 @@ fn in_session(live: &Live, c: Choice) -> Option<Backend> {
 fn generator(live: &Live, c: Choice) -> Report {
     let Some(backend) = c.saved else {
         if live.xess_presents() && c.run.is_some() {
-            let text = "XeSS stays on until you restart the game. Auto then picks DLSS or FSR.";
-            return Report::blocked("Restart required", "After a restart", text.into());
+            let text = tr(
+                "XeSS stays on until you restart the game. Auto then picks DLSS or FSR.",
+                "До перезапуска игры работает XeSS. Затем автоматически выберется DLSS или FSR.",
+            );
+            return Report::blocked(
+                tr("Restart required", "Перезапуск"),
+                tr("After a restart", "После перезапуска"),
+                text.into(),
+            );
         }
         return if live.auto.is_none() { none(live) } else { loaded(live, c) };
     };
@@ -116,9 +124,13 @@ fn loaded(live: &Live, c: Choice) -> Report {
         return limit(live, c);
     }
     Report::blocked(
-        "Not running",
-        "With upscaling on",
-        "Turn on DLSS, FSR or XeSS upscaling. Frame generation needs it.".into(),
+        tr("Not running", "Не работает"),
+        tr("With upscaling on", "С апскейлингом"),
+        tr(
+            "Turn on DLSS, FSR or XeSS upscaling. Frame generation needs it.",
+            "Для генерации кадров включите апскейлинг DLSS, FSR или XeSS.",
+        )
+        .into(),
     )
 }
 
@@ -137,9 +149,19 @@ fn multiplier(live: &Live, c: Choice) -> Report {
         let then = match live.of(next) {
             // A restart alone does not bring it, so do not promise it.
             Err(why) if !why.restart() => reason(next, why),
-            _ => format!("{} then takes over.", next.name()),
+            _ => {
+                if larp_overlay::russian() {
+                    format!("Затем включится {}.", next.name())
+                } else {
+                    format!("{} then takes over.", next.name())
+                }
+            }
         };
-        report.notice = Some(format!("{} is used until you restart the game. {then}", backend.name()));
+        report.notice = Some(if larp_overlay::russian() {
+            format!("До перезапуска игры работает {}. {then}", backend.name())
+        } else {
+            format!("{} is used until you restart the game. {then}", backend.name())
+        });
     }
     report
 }
@@ -152,18 +174,52 @@ fn limit(live: &Live, c: Choice) -> Report {
         return Report::default();
     }
     let why = match (backend, live.dlss_stack) {
-        (Backend::Fsr, _) => format!("FSR supports up to {most}x."),
-        (Backend::Xess, _) => format!("XeSS supports up to {most}x on this GPU."),
-        (Backend::Dlss, DlssStack::Native) if most == 2 => {
-            "On RTX 40, 3x and 4x need Unlock frame generation in the launcher and a restart.".into()
+        (Backend::Fsr, _) => {
+            if larp_overlay::russian() {
+                format!("FSR поддерживает до {most}×.")
+            } else {
+                format!("FSR supports up to {most}x.")
+            }
         }
-        (Backend::Dlss, DlssStack::Int8) => format!("DLSS INT8 supports up to {most}x on this GPU."),
-        (Backend::Dlss, _) => format!("DLSS supports up to {most}x on this GPU and driver."),
+        (Backend::Xess, _) => {
+            if larp_overlay::russian() {
+                format!("На этом GPU XeSS поддерживает до {most}×.")
+            } else {
+                format!("XeSS supports up to {most}x on this GPU.")
+            }
+        }
+        (Backend::Dlss, DlssStack::Native) if most == 2 => tr(
+            "On RTX 40, 3x and 4x need Unlock frame generation in the launcher and a restart.",
+            "Для 3× и 4× на RTX 40 разблокируйте генерацию кадров в лаунчере и перезапустите игру.",
+        )
+        .into(),
+        (Backend::Dlss, DlssStack::Int8) => {
+            if larp_overlay::russian() {
+                format!("На этом GPU DLSS INT8 поддерживает до {most}×.")
+            } else {
+                format!("DLSS INT8 supports up to {most}x on this GPU.")
+            }
+        }
+        (Backend::Dlss, _) => {
+            if larp_overlay::russian() {
+                format!("С этим GPU и драйвером DLSS поддерживает до {most}×.")
+            } else {
+                format!("DLSS supports up to {most}x on this GPU and driver.")
+            }
+        }
     };
-    let runs = if live.running == Some((backend, most)) { "Active" } else { "Runs" };
+    let runs = if live.running == Some((backend, most)) {
+        tr("Active", "Активно")
+    } else {
+        tr("Runs", "Будет работать")
+    };
     Report {
-        tag: Some(format!("{most}x maximum")),
-        notice: Some(format!("{runs} at {most}x. {why}")),
+        tag: Some(if larp_overlay::russian() { format!("Макс. {most}×") } else { format!("{most}x maximum") }),
+        notice: Some(if larp_overlay::russian() {
+            format!("{runs} в режиме {most}×. {why}")
+        } else {
+            format!("{runs} at {most}x. {why}")
+        }),
         ..Report::default()
     }
 }
@@ -181,37 +237,99 @@ fn none(live: &Live) -> Report {
 fn reason(backend: Backend, why: Blocked) -> String {
     let name = backend.name();
     match why {
-        Blocked::Startup => format!("{name} loads only when the game starts. Restart the game to use it."),
-        Blocked::XessChosen => format!("XeSS was chosen when the game started. Restart the game to use {name}."),
-        Blocked::NeedsUnlock => format!(
-            "{name} was not loaded when the game started. On RTX 20 and 30, turn on Unlock frame generation or DLSS \
-             INT8 in the launcher, then restart the game."
-        ),
-        Blocked::NotInstalled => {
-            format!("{name} frame generation is not installed. Install it under System in the launcher, then restart the game.")
+        Blocked::Startup => {
+            if larp_overlay::russian() {
+                format!("{name} загружается только при запуске. Перезапустите игру.")
+            } else {
+                format!("{name} loads only when the game starts. Restart the game to use it.")
+            }
         }
-        Blocked::RequiresNvidia => format!("{name} needs an NVIDIA RTX GPU."),
-        Blocked::Stopped => format!("{name} stopped after repeated errors. Restart the game to try it again."),
-        Blocked::NoUpscaler => "Turn on DLSS, FSR or XeSS upscaling, then restart the game.".into(),
-        Blocked::GameBuild => "Frame generation does not support this game build.".into(),
+        Blocked::XessChosen => {
+            if larp_overlay::russian() {
+                format!("При запуске выбран XeSS. Для перехода на {name} перезапустите игру.")
+            } else {
+                format!("XeSS was chosen when the game started. Restart the game to use {name}.")
+            }
+        }
+        Blocked::NeedsUnlock => {
+            if larp_overlay::russian() {
+                format!(
+                    "При запуске не удалось загрузить {name}. На RTX 20 и 30 разблокируйте генерацию кадров или включите DLSS INT8 в лаунчере и перезапустите игру."
+                )
+            } else {
+                format!(
+                    "{name} was not loaded when the game started. On RTX 20 and 30, turn on Unlock frame generation or DLSS INT8 in the launcher, then restart the game."
+                )
+            }
+        }
+        Blocked::NotInstalled => {
+            if larp_overlay::russian() {
+                format!(
+                    "Генерация кадров {name} не установлена. Установите её в разделе «Система» лаунчера и перезапустите игру."
+                )
+            } else {
+                format!(
+                    "{name} frame generation is not installed. Install it under System in the launcher, then restart the game."
+                )
+            }
+        }
+        Blocked::RequiresNvidia => {
+            if larp_overlay::russian() {
+                format!("Для {name} нужна видеокарта NVIDIA RTX.")
+            } else {
+                format!("{name} needs an NVIDIA RTX GPU.")
+            }
+        }
+        Blocked::Stopped => {
+            if larp_overlay::russian() {
+                format!("После нескольких ошибок {name} отключён. Перезапустите игру, чтобы попробовать снова.")
+            } else {
+                format!("{name} stopped after repeated errors. Restart the game to try it again.")
+            }
+        }
+        Blocked::NoUpscaler => tr(
+            "Turn on DLSS, FSR or XeSS upscaling, then restart the game.",
+            "Включите апскейлинг DLSS, FSR или XeSS и перезапустите игру.",
+        )
+        .into(),
+        Blocked::GameBuild => tr(
+            "Frame generation does not support this game build.",
+            "В этой версии игры генерация кадров не поддерживается.",
+        )
+        .into(),
         Blocked::Unsupported(advice) => advice.into(),
     }
 }
 
 fn blocked(live: &Live, backend: Backend, why: Blocked) -> Report {
     let tag = match why {
-        Blocked::NotInstalled => "Not installed",
-        Blocked::RequiresNvidia => "NVIDIA only",
-        _ if why.restart() => "Restart required",
-        _ => "Unavailable",
+        Blocked::NotInstalled => tr("Not installed", "Не установлено"),
+        Blocked::RequiresNvidia => tr("NVIDIA only", "Только NVIDIA"),
+        _ if why.restart() => tr("Restart required", "Перезапуск"),
+        _ => tr("Unavailable", "Недоступно"),
     };
-    let applies = if why.restart() { "After a restart" } else { "Not in this session" };
+    let applies = if why.restart() {
+        tr("After a restart", "После перезапуска")
+    } else {
+        tr("Not in this session", "Не в этом сеансе")
+    };
     // What still works without leaving the game.
     let instead = match live.running {
         // Only a switch to or from XeSS leaves the generator before it on.
-        Some((running, _)) if running != backend && [running, backend].contains(&Backend::Xess) => format!(" Until then, {} keeps running.", running.name()),
-        _ => live.ready().find(|&b| b != backend)
-            .map_or_else(String::new, |b| format!(" To use frame generation now, pick {}.", b.name())),
+        Some((running, _)) if running != backend && [running, backend].contains(&Backend::Xess) => {
+            if larp_overlay::russian() {
+                format!(" До этого продолжит работать {}.", running.name())
+            } else {
+                format!(" Until then, {} keeps running.", running.name())
+            }
+        }
+        _ => live.ready().find(|&b| b != backend).map_or_else(String::new, |b| {
+            if larp_overlay::russian() {
+                format!(" Для генерации кадров сейчас выберите {}.", b.name())
+            } else {
+                format!(" To use frame generation now, pick {}.", b.name())
+            }
+        }),
     };
     Report::blocked(tag, applies, reason(backend, why) + &instead)
 }

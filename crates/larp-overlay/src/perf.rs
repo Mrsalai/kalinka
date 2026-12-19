@@ -144,7 +144,14 @@ mod tests {
         let layout = Layout::new(&v);
         assert!(layout.size.height > before);
         assert_eq!(layout.blocks.iter().filter(|(_, b)| matches!(b, Block::Meter { warn: true, .. })).count(), 2);
-        assert!(layout.blocks.iter().any(|(_, b)| matches!(b, Block::Line { label: "Windows budget", .. })));
+        // The meter starts 106 points from the label's origin in both languages.
+        for (_, block) in &layout.blocks {
+            if let Block::Meter { label, .. } = block {
+                assert!(crate::text::measure(label, layout::LABEL) <= 100.0, "{label}");
+            }
+        }
+        let budget = crate::tr("Windows budget", "Лимит Windows");
+        assert!(layout.blocks.iter().any(|(_, b)| matches!(b, Block::Line { label, .. } if *label == budget)));
         for n in [0, 1, 5, 120] {
             v.frames_ms = vec![5.0; n];
             check_size(&v, 1.17);

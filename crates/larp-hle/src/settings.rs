@@ -424,19 +424,20 @@ fn ours(def: &Setting, value: Option<f64>) {
 /// How one of the layer's own options stands, where it can say: a line
 /// for the menu, empty with nothing to say.
 fn ours_status(def: &Setting) -> String {
+    use larp_overlay::tr;
     if matches!(def.key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white") {
         if !larp_gpu::hdr::hdr_active() {
-            return "No effect while HDR10 is inactive.".into();
+            return tr("No effect while HDR10 is inactive.", "Не действует, пока HDR10 выключен.").into();
         }
         if def.key == "hdr_peak_brightness"
             && let Some([_, peak, _]) = larp_gpu::hdr::display_info()
         {
-            return format!("HDR10 display peak used by the game is {peak:.0} nits.");
+            return if larp_overlay::russian() { format!("Пиковая яркость HDR10 в игре: {peak:.0} нит.") } else { format!("HDR10 display peak used by the game is {peak:.0} nits.") };
         }
     }
     match def.target {
         Target::RainFix if !RAIN_HOOK.load(Ordering::Relaxed) => {
-            "Rain Fix unavailable. Requires the weather hook for build 1.0.2.1.".into()
+            tr("Rain Fix unavailable. Requires the weather hook for build 1.0.2.1.", "Исправление дождя недоступно. Нужен перехват погоды для версии 1.0.2.1.").into()
         }
         Target::RainFix => String::new(),
         Target::Reflex => larp_gpu::reflex::status(),
@@ -457,7 +458,7 @@ fn ours_status(def: &Setting) -> String {
             if crate::mouselook::pad_screens_supported() {
                 String::new()
             } else {
-                "Stick response inactive on this build. Your choices are saved.".into()
+                tr("Stick response inactive on this build. Your choices are saved.", "Настройки отклика стиков сохранены, но в этой версии игры не действуют.").into()
             }
         }
         Target::FirstPerson

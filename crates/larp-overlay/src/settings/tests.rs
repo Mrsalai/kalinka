@@ -54,11 +54,24 @@ fn control(view: &SettingsView, index: usize) -> Rect {
 }
 
 #[test]
+fn russian_tabs_fit_and_remain_clickable() {
+    let mut view = page();
+    let bounds = slider_value(control(&view, 3));
+    assert!(measure(crate::tr("4000 nits", "Как в игре"), VALUE) <= bounds.width);
+    assert!(measure(crate::tr("4000 nits", "4000 нит"), VALUE) <= bounds.width);
+    view.tabs = ["Графика", "Экран", "Управление", "Клавиши", "Дополнительно"].map(String::from).into();
+    for (i, rect) in tabs(&view) {
+        assert!(measure(&view.tabs[i], TAB) <= rect.inset(5.0).width);
+        assert_eq!(view.target(rect.center()), Some(Target::Tab(i)));
+    }
+}
+
+#[test]
 fn pointer_hits_controls_before_their_rows() {
     let view = page();
     let mut right = LOGO.right();
     for (i, rect) in tabs(&view) {
-        assert!(rect.x >= right && rect.right() <= CLOSE.x);
+        assert!(rect.x >= right && rect.right() <= close_rect().x);
         assert!(measure(&view.tabs[i], TAB) <= rect.inset(5.0).width);
         assert_eq!(view.target(rect.center()), Some(Target::Tab(i)));
         right = rect.right();
@@ -71,7 +84,7 @@ fn pointer_hits_controls_before_their_rows() {
     assert!(card.rect.bottom() < FOOT.y);
     assert!(card.rect.contains(card.reset.unwrap().center()));
     for (bounds, expected) in [
-        (CLOSE, Target::Close),
+        (close_rect(), Target::Close),
         (step.previous, Target::Previous(1)),
         (step.next, Target::Next(1)),
         (step.value, Target::Row(1)),

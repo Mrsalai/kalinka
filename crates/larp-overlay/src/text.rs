@@ -335,7 +335,7 @@ mod tests {
                 assert_eq!(measure(&format!("1{digit}.7 ms"), style), measure("10.7 ms", style));
             }
             assert!(measure("To", style) < measure("T", style) + measure("o", style));
-            for c in "×°…’“”–↑↓".chars() {
+            for c in "×°…’“”–↑↓Ёё".chars().chain('А'..='я') {
                 assert_ne!(face.font().glyph_id(c).0, 0);
             }
         }

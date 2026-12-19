@@ -20736,9 +20736,9 @@ pub fn display_mode_status() -> String {
         return String::new();
     }
     if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-        "Now: borderless fullscreen.".to_owned()
+        larp_overlay::tr("Now: borderless fullscreen.", "Сейчас: на весь экран без рамки.").to_owned()
     } else {
-        "Now: windowed.".to_owned()
+        larp_overlay::tr("Now: windowed.", "Сейчас: оконный режим.").to_owned()
     }
 }
 

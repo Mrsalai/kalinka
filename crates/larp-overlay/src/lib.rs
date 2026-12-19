@@ -26,6 +26,18 @@ pub use perf::PerfView;
 pub use settings::SettingsView;
 pub use theme::{Rgb, Theme};
 
+/// The launcher passes its explicit language choice once, at process start.
+/// The title's audio and subtitle locale is independent.
+pub fn russian() -> bool {
+    static RU: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_OVERLAY_LANGUAGE").as_deref() == Ok("ru"));
+    *RU
+}
+
+pub fn tr<'a>(english: &'a str, russian_text: &'a str) -> &'a str {
+    if russian() { russian_text } else { english }
+}
+
 /// A number with its thousands separated: "3,798".
 pub fn count(value: u64) -> String {
     let mut digits = value.to_string();

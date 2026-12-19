@@ -53,9 +53,16 @@ pub fn hdr_active() -> bool {
 /// Status string for the in-game F10 settings menu.
 pub fn status() -> String {
     if hdr_active() {
-        format!("Active: HDR10 (paper white {:.0} nits).", paper_white())
+        if larp_overlay::russian() {
+            format!("HDR10 активен (уровень белого: {:.0} нит).", paper_white())
+        } else {
+            format!("Active: HDR10 (paper white {:.0} nits).", paper_white())
+        }
     } else if hdr_enabled() {
-        "Requested, but Windows HDR is off on this display (running SDR).".into()
+        larp_overlay::tr(
+            "Requested, but Windows HDR is off on this display (running SDR).",
+            "HDR отключён в Windows для этого экрана. Используется SDR.",
+        ).into()
     } else {
         String::new()
     }

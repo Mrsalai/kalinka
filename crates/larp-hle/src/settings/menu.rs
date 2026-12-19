@@ -8,6 +8,7 @@ mod framegen;
 mod input;
 mod mouse;
 pub(crate) mod pointer;
+mod russian;
 mod view;
 
 #[cfg(test)]

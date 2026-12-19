@@ -1038,3 +1038,21 @@ fn a_pinned_generator_still_warns_when_it_is_not_loaded() {
         assert!(v.info.notice.as_ref().unwrap().contains("not installed"));
     }
 }
+
+#[test]
+fn explicit_russian_localizes_the_live_menu_independently_of_the_game() {
+    if !isolated(&[("LARP_OVERLAY_LANGUAGE", "ru"), ("LARP_GAME_LANGUAGE", "en-US")]) {
+        return;
+    }
+    let mut s = menu_with_options();
+    for page in 0..Tab::ALL.len() {
+        s.menu.page = page;
+        let view = view::build(&mut s);
+        assert_eq!(view.tabs[0], "Графика");
+        assert_eq!(view.hints.last().unwrap().action, "Скрыть");
+        assert!(!view.info.title.is_empty());
+        assert!(!view.info.about.is_empty());
+        let pic = view.draw(&larp_overlay::Theme::parse("ember"), 1.0);
+        assert!(!pic.pixels.is_empty());
+    }
+}

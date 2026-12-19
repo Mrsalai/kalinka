@@ -2469,24 +2469,30 @@ impl ProgressWindow {
         if waiting == 0 {
             self.last = Activity::default();
             if of == 0 || listing {
-                return ProgressText { headline: "Checking the shader cache", detail: None, meter: false };
+                return ProgressText { headline: larp_overlay::tr(
+                    "Checking the shader cache",
+                    "Проверка кэша шейдеров",
+                ), detail: None, meter: false };
             }
-            return ProgressText { headline: "Finishing up", detail: None, meter: true };
+            return ProgressText { headline: larp_overlay::tr("Finishing up", "Завершение"), detail: None, meter: true };
         }
         let loading = current.loading || self.last.loading;
         let work = current.work.max(self.last.work);
         self.last = current;
         let (headline, detail) = if loading {
             let detail = match work {
-                ProgressWork::Compiling => Some("Compiling missing shaders"),
-                ProgressWork::Building => Some("Preparing shaders"),
+                ProgressWork::Compiling => Some(larp_overlay::tr("Compiling missing shaders", "Компиляция недостающих шейдеров")),
+                ProgressWork::Building => Some(larp_overlay::tr("Preparing shaders", "Подготовка шейдеров")),
                 _ => None,
             };
-            ("Loading shaders from the cache", detail)
+            (larp_overlay::tr("Loading shaders from the cache", "Загрузка шейдеров из кэша"), detail)
         } else {
             let headline = match work {
-                ProgressWork::Compiling => "Compiling shaders",
-                ProgressWork::Building | ProgressWork::Preparing | ProgressWork::Unknown => "Preparing shaders",
+                ProgressWork::Compiling => larp_overlay::tr("Compiling shaders", "Компиляция шейдеров"),
+                ProgressWork::Building | ProgressWork::Preparing | ProgressWork::Unknown => larp_overlay::tr(
+                    "Preparing shaders",
+                    "Подготовка шейдеров",
+                ),
             };
             (headline, None)
         };
@@ -2573,9 +2579,12 @@ fn progress(baseline: ProgressCounts) {
 fn progress_panel(text: ProgressText, made: u64, of: u64, pressure: Option<Pressure>) -> larp_overlay::Notice {
     let warning = pressure.map(|Pressure { resource, slots }| {
         let resource = match resource {
-            super::MemoryLimit::Commit => "virtual memory",
-            super::MemoryLimit::Ram => "free RAM",
+            super::MemoryLimit::Commit => larp_overlay::tr("virtual memory", "виртуальной памяти"),
+            super::MemoryLimit::Ram => larp_overlay::tr("free RAM", "свободной ОЗУ"),
         };
+        if larp_overlay::russian() {
+            return format!("Мало {resource}, лимит потоков: {slots}");
+        }
         let workers = if slots == 1 { "worker" } else { "workers" };
         format!("Low on {resource}, up to {slots} {workers}")
     });

@@ -430,16 +430,44 @@ impl OverlayStats {
     /// The F10 status line.
     fn status(&self) -> String {
         match self.state {
-            WarpState::MissingDll => "nvngx_latewarp.dll missing (Launcher -> Get Runtimes or copy to dlss/)".to_owned(),
-            WarpState::NgxFailed => "NVIDIA Reflex 2 unavailable: NGX feature 15 failed (see log)".to_owned(),
+            WarpState::MissingDll => larp_overlay::tr(
+                "nvngx_latewarp.dll missing (Launcher -> Get Runtimes or copy to dlss/)",
+                "Нет nvngx_latewarp.dll. Скачайте через лаунчер или скопируйте в dlss/.",
+            ).to_owned(),
+            WarpState::NgxFailed => larp_overlay::tr(
+                "NVIDIA Reflex 2 unavailable: NGX feature 15 failed (see log)",
+                "NVIDIA Reflex 2 недоступен: сбой функции NGX 15 (см. журнал).",
+            ).to_owned(),
             WarpState::BlockedByFg if !self.with_fg => {
-                "Paused: frame generation is on and LARP_FRAME_WARP_WITH_FG=0".to_owned()
+                larp_overlay::tr(
+                    "Paused: frame generation is on and LARP_FRAME_WARP_WITH_FG=0",
+                    "Пауза: включена генерация кадров и LARP_FRAME_WARP_WITH_FG=0.",
+                ).to_owned()
             }
-            WarpState::BlockedByFg => "Paused: FSR/XeSS frame generation (use DLSS or turn it off)".to_owned(),
-            WarpState::FieldRefused => "Paused: DLSS-G refused the distortion field (until resize)".to_owned(),
-            WarpState::Stretched => "Paused: picture stretched to the window".to_owned(),
-            WarpState::CalibratingMouse => "NVIDIA Reflex 2 (calibrating mouse...)".to_owned(),
-            WarpState::Ready => "NVIDIA Reflex 2 ready (warps while the camera turns)".to_owned(),
+            WarpState::BlockedByFg => larp_overlay::tr(
+                "Paused: FSR/XeSS frame generation (use DLSS or turn it off)",
+                "Пауза: генерация кадров FSR/XeSS. Выберите DLSS или отключите её.",
+            ).to_owned(),
+            WarpState::FieldRefused => larp_overlay::tr(
+                "Paused: DLSS-G refused the distortion field (until resize)",
+                "Пауза до смены размера: DLSS-G отклонил поле искажений.",
+            ).to_owned(),
+            WarpState::Stretched => larp_overlay::tr(
+                "Paused: picture stretched to the window",
+                "Пауза: изображение растянуто до размера окна.",
+            ).to_owned(),
+            WarpState::CalibratingMouse => larp_overlay::tr(
+                "NVIDIA Reflex 2 (calibrating mouse...)",
+                "NVIDIA Reflex 2 (калибровка мыши…)",
+            ).to_owned(),
+            WarpState::Ready => larp_overlay::tr(
+                "NVIDIA Reflex 2 ready (warps while the camera turns)",
+                "NVIDIA Reflex 2 готов. Коррекция при повороте камеры.",
+            ).to_owned(),
+            WarpState::Active if self.gpu_us > 0 && larp_overlay::russian() => format!(
+                "NVIDIA Reflex 2 (NGX) | GPU {} мкс | ввод {:.1} мс | {:.2}°",
+                self.gpu_us, self.age_ms, self.warp_deg
+            ),
             WarpState::Active if self.gpu_us > 0 => format!(
                 "NVIDIA Reflex 2 (NGX) | {} us GPU | input age {:.1} ms | {:.2} deg",
                 self.gpu_us, self.age_ms, self.warp_deg
