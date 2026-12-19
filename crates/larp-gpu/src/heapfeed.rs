@@ -1725,10 +1725,10 @@ fn flush_sharded_batch_sorted(
             no_upload_memory();
             return;
         };
-        let data_ptr = data.as_mut_ptr().cast::<u8>();
         let mut rel = 0;
         for block in chunk {
             let len = (block.end - block.start) as usize;
+            let block_dst = &mut data[rel..rel + len];
             let group = &mut writes[block.first..block.first + block.count];
             let seq = if !block.has_overlap {
                 // Non-overlapping writes are sorted by `w.at`: stream strictly
@@ -1739,14 +1739,18 @@ fn flush_sharded_batch_sorted(
                     seq = seq.max(w.seq);
                     let at = (w.at - block.start) as usize;
                     if at > cursor {
-                        let gap_len = at - cursor;
-                        // SAFETY: `data_ptr` covers `bytes >= rel + len`; strictly forward write.
-                        take(heap_start + (block.start as usize) + cursor, unsafe { data_ptr.add(rel + cursor) }, gap_len);
+                        let gap_dst = &mut block_dst[cursor..at];
+                        take(
+                            heap_start + (block.start as usize) + cursor,
+                            gap_dst.as_mut_ptr().cast::<u8>(),
+                            gap_dst.len(),
+                        );
                     }
                     let src = shard_bytes(scratches, w);
-                    // SAFETY: `data_ptr` covers `bytes >= rel + at + src.len()`, non-overlapping with `scratches`.
+                    let write_dst = &mut block_dst[at..at + src.len()];
+                    // SAFETY: `write_dst` is a disjoint staging slice of exact length `src.len()`.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(src.as_ptr(), data_ptr.add(rel + at), src.len());
+                        std::ptr::copy_nonoverlapping(src.as_ptr(), write_dst.as_mut_ptr().cast::<u8>(), src.len());
                     }
                     cursor = at + src.len();
                 }
@@ -1762,9 +1766,9 @@ fn flush_sharded_batch_sorted(
                 };
                 let (seq, snapshot) = sequence.overlap_bytes(block, group, scratches, dst, read_gap);
                 let src = snapshot.unwrap_or(&block_buf[..len]);
-                // SAFETY: `data_ptr` covers `bytes >= rel + len`, non-overlapping with `src`.
+                // SAFETY: `block_dst` is a disjoint staging slice of exact length `len == src.len()`.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(src.as_ptr(), data_ptr.add(rel), len);
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), block_dst.as_mut_ptr().cast::<u8>(), len);
                 }
                 seq
             };
@@ -4110,15 +4114,61 @@ mod coalesce_tests {
             out,
             vec![(heap_start + 0x100, heap_start + 0x200), (heap_start + 0x10_0000, heap_start + 0x10_1000)]
         );
+        // `extra` intersecting the window also pulls `cards_own` into `out`.
+        let extra = [ShardedSmallWrite { at: 0x300, seq: 2, scratch_off: 0, len: 64, shard: 0 }];
+        assert!(build_skip_ranges(&cards_own, heap_start, &[], &extra, 0x280, 0x400, &mut out));
+        assert_eq!(out, vec![(heap_start + 0x100, heap_start + 0x200), (heap_start + 0x300, heap_start + 0x340)]);
+
+        // Empty `queued` returns `false` on unsorted writes so caller still sorts.
+        let mut unsorted = vec![
+            ShardedSmallWrite { at: 128, seq: 4, scratch_off: 4, len: 4, shard: 0 },
+            ShardedSmallWrite { at: 0, seq: 9, scratch_off: 0, len: 4, shard: 0 },
+        ];
+        let mut overlap = Vec::new();
+        let mut conflicts = Vec::new();
+        let mut spans = Vec::new();
+        assert!(!partition_overlapping_small_writes(
+            std::iter::empty(),
+            &mut unsorted,
+            0,
+            132,
+            &mut overlap,
+            &mut conflicts,
+            &mut spans,
+        ));
+        let mut heap = [0xAAu8; 256];
+        let scratches = [vec![1, 2, 3, 4, 5, 6, 7, 8]];
+        let mut arena = TestArena::default();
+        let mut blocks = Vec::new();
+        let mut block_buf = Vec::new();
+        let mut queued = Vec::new();
+        flush_sharded_batch_sorted(
+            &mut unsorted,
+            false,
+            &scratches,
+            heap.as_mut_ptr() as usize,
+            &[],
+            256,
+            7,
+            &mut arena,
+            &mut blocks,
+            &mut block_buf,
+            &mut queued,
+        );
+        assert_eq!(block_buf.capacity(), 0);
+        assert_eq!(queued.len(), 1);
+        // Earlier-address write carried the higher seq (9 > 4); block seq must keep the max.
+        assert_eq!(queued[0].seq, 9);
+        let got = arena.contents(&queued[0]);
+        assert_eq!(&got[0..4], &[1, 2, 3, 4]);
+        assert_eq!(&got[4..128], &[0xAAu8; 124]);
+        assert_eq!(&got[128..132], &[5, 6, 7, 8]);
 
         let mut writes = vec![
             ShardedSmallWrite { at: 512, seq: 3, scratch_off: 0, len: 64, shard: 0 },
             ShardedSmallWrite { at: 64, seq: 1, scratch_off: 0, len: 64, shard: 0 },
             ShardedSmallWrite { at: 2048, seq: 2, scratch_off: 0, len: 64, shard: 0 },
         ];
-        let mut overlap = Vec::new();
-        let mut conflicts = Vec::new();
-        let mut spans = Vec::new();
         let sorted = partition_overlapping_small_writes(
             [(480u64, 540u64, 10u64)].into_iter(),
             &mut writes,
