@@ -1,0 +1,133 @@
+//! Switches and counters for picture faults that come after minutes of play:
+//! noise on textures, black flashes. Each stands for one suspected cause, is
+//! off by default, and is there to prove that cause or strike it out.
+//!
+//! A switch set to `count` changes nothing and counts how often the suspected
+//! thing happens; set to `1` it also closes the hole (or, for a fill, shows
+//! it). Every thirty seconds, with any of them set:
+//! `picture faults [switches]: <what>: since the last line (since the start)`.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// How far a switch goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Off,
+    Count,
+    On,
+}
+
+impl Mode {
+    fn of(value: Option<&str>) -> Mode {
+        match value.map(str::trim) {
+            None | Some("" | "0") => Mode::Off,
+            Some("count" | "check") => Mode::Count,
+            Some(_) => Mode::On,
+        }
+    }
+
+    pub fn counts(self) -> bool {
+        self != Mode::Off
+    }
+}
+
+/// The switches, in [`SWITCHES`]' order.
+#[derive(Clone, Copy)]
+pub enum Switch {
+    /// Cached views of a list that a later part of it, or a draw behind a
+    /// write, would take again unread.
+    CutCaches,
+}
+
+const SWITCHES: [&str; 1] = ["LARP_CUT_CACHES"];
+
+/// What `switch` is set to.
+#[inline]
+pub fn mode(switch: Switch) -> Mode {
+    static MODES: OnceLock<[Mode; SWITCHES.len()]> = OnceLock::new();
+    MODES.get_or_init(|| SWITCHES.map(|name| Mode::of(std::env::var(name).ok().as_deref())))[switch as usize]
+}
+
+/// What is counted, in [`NAMES`]' order.
+#[derive(Clone, Copy)]
+pub enum N {
+    ViewOfOtherPart,
+    ViewBehindWrite,
+}
+
+const NAMES: [&str; 2] = [
+    "cached views taken again by a later part of a cut list",
+    "cached views taken again behind a write",
+];
+
+static COUNTS: [[AtomicU64; 2]; NAMES.len()] = [const { [const { AtomicU64::new(0) }; 2] }; NAMES.len()];
+
+pub fn add(n: N, by: u64) {
+    COUNTS[n as usize][0].fetch_add(by, Relaxed);
+}
+
+/// Called with the frame line, says it every thirty seconds.
+pub(crate) fn report() {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    static SET: OnceLock<String> = OnceLock::new();
+    let set = SET.get_or_init(|| {
+        let set: Vec<_> = SWITCHES
+            .iter()
+            .filter_map(|name| std::env::var(name).ok().map(|v| (name, v)))
+            .filter(|(_, v)| Mode::of(Some(v)).counts())
+            .map(|(name, v)| format!("{name}={v}"))
+            .collect();
+        set.join(" ")
+    });
+    if set.is_empty() {
+        return;
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|l| l.elapsed().as_secs() < 30) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    let counts: Vec<_> = COUNTS
+        .iter()
+        .map(|[now, all]| {
+            let now = now.swap(0, Relaxed);
+            (now, all.fetch_add(now, Relaxed) + now)
+        })
+        .collect();
+    tracing::info!("picture faults [{set}]:{}", said(&counts));
+}
+
+/// The counts that were ever other than 0.
+fn said(counts: &[(u64, u64)]) -> String {
+    let line: Vec<_> = NAMES
+        .iter()
+        .zip(counts)
+        .filter(|(_, (_, all))| *all != 0)
+        .map(|(name, (now, all))| format!(" {name}: {now} ({all})"))
+        .collect();
+    if line.is_empty() { " nothing counted".into() } else { line.join(";") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_switch_is_off_until_it_is_set() {
+        for off in [None, Some(""), Some("0"), Some(" 0 ")] {
+            assert_eq!(Mode::of(off), Mode::Off);
+        }
+        assert_eq!(Mode::of(Some("count")), Mode::Count);
+        assert_eq!(Mode::of(Some("check")), Mode::Count);
+        assert_eq!(Mode::of(Some("1")), Mode::On);
+    }
+
+    #[test]
+    fn only_what_was_counted_is_said() {
+        let mut counts = [(0, 0); NAMES.len()];
+        assert_eq!(said(&counts), " nothing counted");
+        counts[1] = (0, 3);
+        assert_eq!(said(&counts), format!(" {}: 0 (3)", NAMES[1]));
+    }
+}
