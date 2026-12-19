@@ -295,6 +295,23 @@ fn spare_cores(allowed: u64, fast: u64) -> u64 {
     if slow.count_ones() >= 4 && (allowed & fast).count_ones() >= 4 { slow } else { 0 }
 }
 
+/// Derives the background offload affinity mask dynamically from the process's
+/// allowed mask and discovered topology (adapted from Finesse9x, #4268):
+/// prefers dedicated lower-class E-cores (`allowed & !fast`), and only when
+/// none exist and the preferred cache domain is a strict subset of `fast`
+/// (`preferred != fast`, e.g. multi-CCD CPUs), falls back to the non-preferred
+/// cache domain(s) without assuming CCD order or core count.
+fn background_mask(allowed: u64, preferred: u64, fast: u64) -> u64 {
+    let ecores = spare_cores(allowed, fast);
+    if ecores != 0 {
+        ecores
+    } else if preferred != fast {
+        spare_cores(allowed, preferred)
+    } else {
+        0
+    }
+}
+
 fn background_ecores_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -342,9 +359,9 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
     static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if ecores_only && !LOGGED.swap(true, Relaxed) {
         tracing::info!(
-            ecores = listed(bg_mask as u64),
+            cores = listed(bg_mask as u64),
             count = bg_mask.count_ones(),
-            "thread placement: background decompression & in-world pipeline workers offloaded to E-cores (LARP_BG_ECORES=1)"
+            "thread placement: background decompression & in-world pipeline workers offloaded to spare cores (LARP_BG_ECORES=1)"
         );
     }
 }
@@ -429,7 +446,7 @@ fn chosen() -> Placement {
         );
         return selected;
     };
-    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
+    BACKGROUND_MASK.store(background_mask(allowed as u64, better, fast), Relaxed);
     larp_gpu::list::set_stream_topology(physical, background_ecores_count());
     tracing::info!(
         bound = listed(wanted as u64),
@@ -1338,6 +1355,16 @@ pub(crate) mod tests {
         assert_eq!(super::spare_cores(0x7fff, 0x0fff), 0);
         assert_eq!(super::spare_cores(0xffff, 0xffff), 0);
         assert_eq!(super::spare_cores(0xf001, 0x0fff), 0);
+
+        // Single-CCD 8C/16T non-hybrid: preferred == fast == allowed -> no offload mask.
+        assert_eq!(super::background_mask(0xffff, 0xffff, 0xffff), 0);
+        // Hybrid P+E: prefers E-cores even if preferred != fast.
+        assert_eq!(super::background_mask(0x00ff_ffff, 0x0000_0fff, 0x0000_ffff), 0x00ff_0000);
+        // Multi-CCD non-hybrid (preferred on either CCD0 or CCD1): offloads to the other CCD.
+        assert_eq!(super::background_mask(0xffff_ffff, 0x0000_ffff, 0xffff_ffff), 0xffff_0000);
+        assert_eq!(super::background_mask(0xffff_ffff, 0xffff_0000, 0xffff_ffff), 0x0000_ffff);
+        // Process affinity restricted to a single CCD: no spare cores to offload onto.
+        assert_eq!(super::background_mask(0x0000_ffff, 0x0000_ffff, 0xffff_ffff), 0);
     }
 
     #[test]

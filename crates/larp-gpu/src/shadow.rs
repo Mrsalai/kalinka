@@ -596,6 +596,12 @@ fn card_sweep_due(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
     true
 }
 
+/// Lock-free hint (Finesse9x, #4270): whether [`card_dirty`] has any pending
+/// dirty ranges or unmerged sent ranges to sweep.
+pub(crate) fn card_sweep_pending() -> bool {
+    CARD_ANY_DIRTY.load(Ordering::Acquire) || CARD_ACTIVE_SENT.load(Ordering::Acquire) != 0
+}
+
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     if !card_sweep_due(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT) {
         return Vec::new();
@@ -1425,7 +1431,7 @@ impl<T: Send, F: Fn(T) + Sync> WideBatch<T, F> {
 impl<T: Send + 'static, F: Fn(T) + Send + Sync + 'static> WideTask for WideBatch<T, F> {
     fn run(&self, stop_when: Option<&AtomicUsize>) -> usize {
         let total = self.items.len();
-        let chunk = (total / 16).clamp(1, 4);
+        let chunk = if total <= 32 { 1 } else { (total / 16).clamp(1, 4) };
         let mut ran = 0;
         while !stop_when.is_some_and(|left| left.load(Ordering::Acquire) == 0) {
             let start = self.next.fetch_add(chunk, Ordering::Relaxed);
@@ -1453,16 +1459,15 @@ impl<T: Send + 'static, F: Fn(T) + Send + Sync + 'static> WideTask for WideBatch
     }
 }
 
-#[cfg(feature = "diagnostics")]
 thread_local! {
-    /// This thread's calls of [`wide`] are counted apart ([`wide_behind`]).
+    /// This thread's calls of [`wide`] are background relay/copy-back work ([`wide_behind`]).
     static WIDE_BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The calling thread's calls of [`wide`] are counted apart from the
-/// submitting side's ([`WIDE_POOL`]: the thread that lands flights).
+/// The calling thread's calls of [`wide`] are background relay/copy-back work,
+/// queued behind submitting-thread batches so `prep_ms` never blocks on relay merges
+/// (Finesse9x, #4270).
 pub(crate) fn wide_behind() {
-    #[cfg(feature = "diagnostics")]
     WIDE_BEHIND.with(|b| b.set(true));
 }
 
@@ -1503,6 +1508,7 @@ fn workers() -> &'static Workers {
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 crate::host::frame_thread();
+                crate::host::disable_thread_power_throttling();
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     let batch = {
@@ -1537,7 +1543,6 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
         }
         return;
     }
-    #[cfg(feature = "diagnostics")]
     let behind = WIDE_BEHIND.with(|b| b.get());
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -1545,7 +1550,14 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
     let workers = workers();
     let batch = Arc::new(WideBatch::new(items, work));
     let task: Arc<dyn WideTask> = batch.clone();
-    workers.batches.lock().unwrap_or_else(|e| e.into_inner()).push_back(task.clone());
+    {
+        let mut q = workers.batches.lock().unwrap_or_else(|e| e.into_inner());
+        if behind {
+            q.push_back(task.clone());
+        } else {
+            q.push_front(task.clone());
+        }
+    }
     workers.more.notify_all();
 
     while batch.remaining.load(Ordering::Acquire) > 0 {

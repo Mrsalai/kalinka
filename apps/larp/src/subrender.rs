@@ -2225,7 +2225,7 @@ fn fast_pop_enabled() -> bool {
 
 fn a2_first_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LARP_SUBRENDER_A2_FIRST").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| default_on(std::env::var("LARP_SUBRENDER_A2_FIRST").ok().as_deref()))
 }
 
 /// The three-way producer is the exact Part A instance, until a worker takes it.
