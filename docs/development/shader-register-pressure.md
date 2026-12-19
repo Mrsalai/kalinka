@@ -163,8 +163,10 @@ not by shader time, so the fps gain is smaller than the GPU-time gain.
 - **Submission gaps.** With shader time down, the graphics queue idles 3-6 ms a frame between command
   lists at the heavy test spot (load 93-97 %). The frame is now set by the submission side.
 - **The ray-activation pass** still uses 256 VGPRs with 128 B of spill with everything on. The driver builds 15 compare
-  chains on first-lane reads that our DXIL does not contain. Its `rematonly` profile cuts the spill to
-  48 B, but the shadow test cannot compare it (buffer outputs only).
+  chains on first-lane reads that our DXIL does not contain. Its `rematonly` profile compiles to 0 B
+  scratch with current defaults (256 VGPR, 101 SGPR, DXIL 123,180 B vs auto 256 VGPR, 102 SGPR,
+  128 B scratch, 129,984 B, RX 6800 RGA), but the shadow test cannot compare it (buffer outputs
+  only); a dxsim compare hit its 100k-step cap on the first seed/group for both forms.
 - **Unmeasured offline:** 334 ray-query compute programs (need a DXR-capable compile path) and about
   8,600 mid-size pixel programs.
 - **Dead old values on more programs.** The analysis runs on any program (`LARP_DEAD_OLD=1`), and four
