@@ -10,13 +10,12 @@
 //! starts [`carry_over`] writes every unit they changed into its copy, with
 //! what its instructions name seen through the map, and aims our own jumps
 //! back into the title's code at the copies. From then on the old code
-//! cannot be executed. A call of ours to an address of the original still
-//! works: the first one on a page faults and the page is filled with jumps
-//! to the copies, where units began; the first one to a place inside a unit
-//! (where a hook of ours goes on behind its site) faults and puts a jump
-//! there. The faults are counted and the places named. Only the first byte
-//! of each instruction becomes a trap: some of our code reads the numbers in
-//! the engine's instructions, and finds them as they were.
+//! cannot be executed. A call to an address of the original still works: the
+//! first one to each place faults, is sent on, and leaves a jump to the copy
+//! there for the next. So each place is seen once, and the log says which
+//! they are and who called. Only the first byte of each instruction becomes a
+//! trap: some of our code reads the numbers in the engine's instructions, and
+//! finds them as they were.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -133,12 +132,9 @@ struct Live {
 static LIVE: OnceLock<Live> = OnceLock::new();
 static FAULTS: AtomicU64 = AtomicU64::new(0);
 static FILLED: AtomicUsize = AtomicUsize::new(0);
-/// Jumps put inside units.
-static INSIDE: AtomicUsize = AtomicUsize::new(0);
-/// Where old code was entered other than at the begin of a unit, each place
-/// once: the offset, what lay on top of the stack, and whether it has a jump
-/// now. Those the log has named, and how many there are.
-static ENTRIES: [Entry; 64] = [const { Entry(AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false)) }; 64];
+/// Where old code was entered, each place once: the offset, what lay on top of
+/// the stack, and whether it has a jump now. And how many there are.
+static ENTRIES: [Entry; 8192] = [const { Entry(AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false)) }; 8192];
 static ENTRY_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 struct Entry(AtomicUsize, AtomicUsize, AtomicBool);
@@ -328,7 +324,7 @@ fn same_effect(map: &Map, base: usize, unit: Moved, before: &[u8], now: &[u8], c
             let named = if i.is_ip_rel_memory_operand() {
                 Some((i.ip_rel_memory_address(), offsets.displacement_offset()))
             } else if i.op_count() > 0 && i.op0_kind() == OpKind::NearBranch64 {
-                Some((i.near_branch_target(), offsets.immediate_offset())).filter(|_| offsets.immediate_size() == 4)
+                (offsets.immediate_size() == 4).then(|| (i.near_branch_target(), offsets.immediate_offset()))
             } else {
                 None
             };
@@ -439,28 +435,85 @@ pub(crate) unsafe fn carry_over() -> Result<()> {
     Ok(())
 }
 
-/// Says every 30 s whether old addresses are still in use.
+/// Who entered old code: what kind of caller, and from where.
+fn entered_by(live: &Live, above: usize) -> (&'static str, String) {
+    let mut place = crate::locate(above);
+    if let Some(end) = place.find(" [") {
+        place.truncate(end);
+    }
+    let Some((what, _)) = self::place(above).filter(|p| p.0 != "data") else {
+        return ("our code", place);
+    };
+    // What lies before the address a call returns to is the call. Anything
+    // else on top of the stack: it was jumped to, by a function at its end.
+    let code = |len: usize| {
+        // SAFETY: code of the mapped image right before `above`, readable.
+        let bytes = unsafe { std::slice::from_raw_parts((above - len) as *const u8, len) };
+        let i = Decoder::with_ip(64, bytes, (above - len) as u64, DecoderOptions::NONE).decode();
+        (!i.is_invalid() && i.len() == len).then_some(i)
+    };
+    let inside = above >= live.base + live.map.text.start as usize + 16;
+    let before = (2..=8).filter(|_| inside).filter_map(code);
+    let calls: Vec<_> = before.filter(|i| i.is_call_near() || i.is_call_near_indirect()).collect();
+    let kind = match (&calls[..], what) {
+        ([], _) => "a jump at the end of a function called here",
+        (calls, _) if calls.iter().any(|i| i.is_call_near_indirect()) => "the engine, through a pointer",
+        (_, "code that stayed") => "code that stayed",
+        _ => "the engine, directly",
+    };
+    (kind, place)
+}
+
+/// Says every 30 s what old addresses came into use since: each place once,
+/// by who called. With `LARP_REBUILT_PLACES=<file>` all of them are written
+/// there, one a line.
 fn report() {
+    let Some(live) = LIVE.get() else { return };
+    let list = std::env::var_os("LARP_REBUILT_PLACES").filter(|p| !p.is_empty());
     let (mut said, mut named) = (u64::MAX, 0);
     loop {
         std::thread::sleep(std::time::Duration::from_secs(30));
         let count = ENTRY_COUNT.load(Ordering::Acquire);
+        let mut groups: std::collections::BTreeMap<(&str, String), Vec<String>> = std::collections::BTreeMap::new();
+        let mut lines = String::new();
         for entry in &ENTRIES[named..count] {
-            tracing::info!(
-                entered = format_args!("title+{:#x}", entry.0.load(Ordering::Relaxed)),
-                top_of_stack = %crate::locate(entry.1.load(Ordering::Relaxed)),
-                jump_put_there = entry.2.load(Ordering::Relaxed),
-                "rebuilt image: old code entered inside a unit"
-            );
+            let rva = entry.0.load(Ordering::Relaxed);
+            let holder = live.map.unit(rva as u32).map_or(rva, |m| m.old as usize);
+            let by = entered_by(live, entry.1.load(Ordering::Relaxed));
+            let mut name = format!("title+{holder:#x}");
+            if holder != rva {
+                name += &format!(" at +{:#x}", rva - holder);
+            }
+            if !entry.2.load(Ordering::Relaxed) {
+                name += " (no room for a jump: faults each time)";
+            }
+            lines += &format!("{name}\t{}\t{}\n", by.0, by.1);
+            groups.entry(by).or_default().push(name);
+        }
+        for ((kind, from), mut places) in groups {
+            let new = places.len();
+            let more = new.saturating_sub(6);
+            places.truncate(6);
+            tracing::info!(new, by = kind, from, places = places.join(", "), more, "rebuilt image: old addresses in use");
+        }
+        if let Some(path) = list.as_ref().filter(|_| !lines.is_empty()) {
+            use std::io::Write;
+            let file = std::fs::OpenOptions::new().create(true).append(named != 0).write(true).truncate(named == 0).open(path);
+            if let Err(e) = file.and_then(|mut f| f.write_all(lines.as_bytes())) {
+                tracing::warn!("LARP_REBUILT_PLACES: {e}");
+            }
         }
         named = count;
         let faults = FAULTS.load(Ordering::Relaxed);
         if faults != said {
             said = faults;
+            // As many faults as places: each was seen once. More: some lie
+            // where no jump has room, or two threads came at once.
             tracing::info!(
                 faults,
+                places = count,
+                places_full = count == ENTRIES.len(),
                 pages_filled = FILLED.load(Ordering::Relaxed),
-                jumps_inside_units = INSIDE.load(Ordering::Relaxed),
                 "rebuilt image: calls to old addresses"
             );
         }
@@ -523,30 +576,17 @@ fn instructions(copy: &[u8], mut each: impl FnMut(usize)) {
 }
 
 /// What a page of the old code becomes: a trap where an instruction began,
-/// a jump to the copy where a unit did, and the code that stayed as it was.
-/// `copy` gives the copy of a unit.
-fn page_of_jumps<'a>(map: &Map, start: u32, bytes: &mut [u8], copy: impl Fn(&Moved) -> &'a [u8]) {
+/// and the code that stayed as it was. `copy` gives the copy of a unit.
+fn page_of_traps<'a>(map: &Map, start: u32, bytes: &mut [u8], copy: impl Fn(&Moved) -> &'a [u8]) {
     let end = start + bytes.len() as u32;
     let first = map.moved.partition_point(|m| m.old + m.len <= start);
-    for (i, m) in map.moved.iter().enumerate().skip(first).take_while(|(_, m)| m.old < end) {
+    for m in map.moved[first..].iter().take_while(|m| m.old < end) {
         instructions(copy(m), |at| {
             let rva = m.old + at as u32;
             if (start..end).contains(&rva) {
                 bytes[(rva - start) as usize] = 0xCC;
             }
         });
-        let room = map.moved.get(i + 1).map_or(end, |next| next.old).min(end);
-        // Where five bytes are not free the trap does the same, slower.
-        let free = m.old >= start && m.old + 5 <= room && {
-            let behind = (m.old + m.len).min(end) - start;
-            let behind = behind as usize..((m.old - start) as usize + 5).max(behind as usize);
-            bytes[behind].iter().all(|&b| b == 0xCC)
-        };
-        if free {
-            let at = (m.old - start) as usize;
-            bytes[at] = 0xE9;
-            bytes[at + 1..at + 5].copy_from_slice(&m.new.wrapping_sub(m.old + 5).to_le_bytes());
-        }
     }
 }
 
@@ -567,7 +607,7 @@ fn fill(live: &Live, page: u32) {
             return;
         }
         let copy = |m: &Moved| std::slice::from_raw_parts((live.base + m.new as usize) as *const u8, m.len as usize);
-        page_of_jumps(&live.map, start, std::slice::from_raw_parts_mut(at as *mut u8, len), copy);
+        page_of_traps(&live.map, start, std::slice::from_raw_parts_mut(at as *mut u8, len), copy);
         VirtualProtect(at as *const _, len, PAGE_EXECUTE_READ, &mut was);
         FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
     }
@@ -575,17 +615,23 @@ fn fill(live: &Live, page: u32) {
     FILLED.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Puts a jump to the copy at `rva`, inside `unit`, on a page that is filled
-/// and may be running: its first byte, a trap until then, last. Whether
-/// there was room: not over another jump.
-fn jump_inside(live: &Live, unit: Moved, rva: u32) -> bool {
+/// Puts a jump to the copy at `rva`, in `unit`, on a page that is filled and
+/// may be running: its first byte, a trap until then, last. Whether there was
+/// room: in the unit or the padding behind it, and not over another jump.
+fn jump_at(live: &Live, unit: Moved, rva: u32) -> bool {
     let (end, page) = (rva + 5, (rva - live.map.text.start) / PAGE);
     let count = ENTRY_COUNT.load(Ordering::Relaxed);
     let near = |e: &Entry| e.2.load(Ordering::Relaxed) && e.0.load(Ordering::Relaxed).abs_diff(rva as usize) < 5;
-    if count == ENTRIES.len() || rva < unit.old + 5 || ENTRIES[..count].iter().any(near) {
+    if count == ENTRIES.len() || ENTRIES[..count].iter().any(near) {
         return false;
     }
-    if end > unit.old + unit.len || (end - 1 - live.map.text.start) / PAGE != page {
+    if end > live.map.text.end || (end - 1 - live.map.text.start) / PAGE != page {
+        return false;
+    }
+    let behind = (unit.old + unit.len).max(rva) as usize..end as usize;
+    let padding = behind.map(|r| live.old_code()[r - live.map.text.start as usize]);
+    let next = live.map.moved.partition_point(|m| m.old <= unit.old);
+    if padding.into_iter().any(|b| b != 0xCC) || live.map.moved.get(next).is_some_and(|m| m.old < end) {
         return false;
     }
     let at = (live.base + rva as usize) as *mut u8;
@@ -608,7 +654,6 @@ fn jump_inside(live: &Live, unit: Moved, rva: u32) -> bool {
         VirtualProtect(at.cast(), 5, was, &mut was);
         FlushInstructionCache(GetCurrentProcess(), at.cast(), 5);
     }
-    INSIDE.fetch_add(1, Ordering::Relaxed);
     true
 }
 
@@ -628,11 +673,11 @@ unsafe extern "system" fn stray(info: *mut EXCEPTION_POINTERS) -> i32 {
     let rva = (at - live.base) as u32;
     FAULTS.fetch_add(1, Ordering::Relaxed);
     fill(live, (rva - live.map.text.start) / PAGE);
-    if rva != unit.old {
+    {
         let _one = live.filling.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the stack of the thread that came here.
         let above = unsafe { (context.Rsp as *const usize).read() };
-        Entry::keep(rva, above, jump_inside(live, unit, rva));
+        Entry::keep(rva, above, jump_at(live, unit, rva));
     }
     context.Rip = live.base as u64 + u64::from(unit.new + (rva - unit.old));
     EXCEPTION_CONTINUE_EXECUTION
@@ -746,21 +791,19 @@ mod tests {
     }
 
     #[test]
-    fn an_old_page_jumps_on_and_keeps_what_stayed() {
+    fn an_old_page_traps_and_keeps_its_numbers_and_what_stayed() {
         let mut page = vec![0x11u8; 0x1000];
         page[0x38..].fill(0x22);
         // mov r8d, 0x100; a run of one-byte instructions.
         let mut copy = vec![0x90u8; 32];
         copy[8..14].copy_from_slice(&[0x41, 0xB8, 0, 1, 0, 0]);
         page[..32].copy_from_slice(&copy);
-        page_of_jumps(&map(), 0x1000, &mut page, |m| &copy[..m.len as usize]);
-        assert_eq!(page[0], 0xE9);
-        assert_eq!(0x1005 + i32::from_le_bytes(page[1..5].try_into().unwrap()), 0x9100);
+        page_of_traps(&map(), 0x1000, &mut page, |m| &copy[..m.len as usize]);
         // The number in the instruction can still be read, behind a trap.
         assert_eq!(page[8..14], [0xCC, 0xB8, 0, 1, 0, 0]);
-        assert!(page[5..8].iter().chain(&page[14..0x20]).all(|&b| b == 0xCC));
+        assert!(page[..8].iter().chain(&page[14..0x20]).all(|&b| b == 0xCC));
         assert!(page[0x20..0x30].iter().all(|&b| b == 0x11));
-        assert_eq!(page[0x30], 0xE9);
+        assert_eq!(page[0x30], 0xCC);
         assert!(page[0x38..].iter().all(|&b| b == 0x22));
     }
 
@@ -960,7 +1003,7 @@ mod tests {
         // SAFETY: the old code stays readable.
         assert_eq!(unsafe { ((second.base() + patched.old as usize + 1) as *const u32).read_unaligned() }, 0x539);
 
-        // By the old address: one fault a page, then jumps.
+        // By the old address: one fault a place, then jumps.
         let sample: Vec<_> = found.iter().step_by(found.len() / 50).filter(|f| f.0 != hooked && f.0 != patched).collect();
         for round in 0..2 {
             let before = FAULTS.load(Ordering::Relaxed);
@@ -970,7 +1013,7 @@ mod tests {
             }
             let faults = FAULTS.load(Ordering::Relaxed) - before;
             println!("{} calls by old addresses: {faults} faults", sample.len());
-            assert!(if round == 0 { faults > 0 } else { faults == 0 });
+            assert_eq!(faults as usize, if round == 0 { sample.len() } else { 0 });
         }
         println!("{calls} calls gave the same from both places");
 
@@ -985,16 +1028,40 @@ mod tests {
             })
             .collect();
         assert!(!inside.is_empty());
-        let before = (FAULTS.load(Ordering::Relaxed), INSIDE.load(Ordering::Relaxed));
+        let before = FAULTS.load(Ordering::Relaxed);
         for _ in 0..3 {
             for &rva in &inside {
                 let with = [1, 2, 3, 4];
                 assert_eq!(call(first.base() + rva as usize, with), call(second.base() + rva as usize, with));
             }
         }
-        assert_eq!(FAULTS.load(Ordering::Relaxed) - before.0, inside.len() as u64);
-        assert_eq!(INSIDE.load(Ordering::Relaxed) - before.1, inside.len());
-        assert_eq!(ENTRY_COUNT.load(Ordering::Relaxed), inside.len());
+        assert_eq!(FAULTS.load(Ordering::Relaxed) - before, inside.len() as u64);
+        let entries = &ENTRIES[..ENTRY_COUNT.load(Ordering::Relaxed)];
+        assert_eq!(entries.len(), sample.len() + inside.len());
+        assert!(entries.iter().all(|e| e.2.load(Ordering::Relaxed)));
+        for entry in entries {
+            assert_eq!(entered_by(live, entry.1.load(Ordering::Relaxed)).0, "our code");
+        }
+        // The engine's own callers, by where they return to.
+        let code = |m: &Moved| (second.base() + m.new as usize, m.len as usize);
+        let mut kinds = std::collections::BTreeMap::new();
+        for m in live.map.moved.iter().step_by(997) {
+            let (at, len) = code(m);
+            // SAFETY: a unit of the mapped image.
+            let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+            for i in &mut Decoder::with_ip(64, bytes, at as u64, DecoderOptions::NONE) {
+                let want = match i.flow_control() {
+                    iced_x86::FlowControl::IndirectCall => "the engine, through a pointer",
+                    iced_x86::FlowControl::Call => "the engine, directly",
+                    _ => continue,
+                };
+                let found = entered_by(live, i.next_ip() as usize).0;
+                *kinds.entry((want, found)).or_insert(0) += 1;
+            }
+        }
+        println!("{kinds:?}");
+        let wrong: i32 = kinds.iter().filter(|k| k.0.0 != k.0.1).map(|k| k.1).sum();
+        assert!(wrong * 50 < kinds.values().sum::<i32>(), "{kinds:?}");
         println!("{} places inside units: one fault each", inside.len());
         let name = crate::locate(second.base() + hooked.new as usize);
         assert!(name.ends_with(&format!("+{:#x} [moved code, now +{:#x}]", hooked.old, hooked.new)), "{name}");
