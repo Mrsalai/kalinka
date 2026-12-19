@@ -47,6 +47,7 @@ pub mod producers;
 pub mod flushlog;
 pub mod stacksample;
 pub mod slotwords;
+mod native;
 pub mod nativebuf;
 pub mod dstor;
 pub mod texload;
