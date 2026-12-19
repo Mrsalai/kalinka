@@ -82,7 +82,7 @@ def report_path(name, protected, kind):
 
 TOOLS = {"vodka.exe", "vodka-launcher.exe"}
 STATIC = set("""LICENSE README.md CHANGELOG.md linux/README.md linux/run.sh linux/setup.sh
-linux/common.sh scripts/get-runtimes.ps1 licenses/D3D12MA-LICENSE.txt
+linux/common.sh linux/fullscreen.py scripts/get-runtimes.ps1 licenses/D3D12MA-LICENSE.txt
 licenses/D3D12MA-NOTICES.txt licenses/VI-Ultrawide-CREDITS.txt""".split())
 SHADER = re.compile(r"shader-replace/[0-9a-f]{16}\.(?:compute|pixel|vertex|mesh)"
                     r"\.(?:dxil|views|interface|cbvs|srvs|tsrvs|tuavs)")

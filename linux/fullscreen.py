@@ -25,6 +25,16 @@ import sys
 import time
 
 
+# A window can be destroyed between listing it and reading its properties. The
+# matching Xlib error is asynchronous and its default handler exits the process,
+# which would stop fullscreen requests for the remaining windows.
+ERROR_HANDLER = ct.CFUNCTYPE(ct.c_int, ct.c_void_p, ct.c_void_p)
+
+
+def _ignore_x_error(display, event):
+    return 0
+
+
 def load_x11():
     x = ct.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
     P, U, I = ct.c_void_p, ct.c_ulong, ct.c_int
@@ -44,8 +54,10 @@ def load_x11():
     x.XFree.argtypes = [P]
     x.XSendEvent.restype = I
     x.XSendEvent.argtypes = [P, U, I, ct.c_long, P]
-    x.XFlush.restype = I
-    x.XFlush.argtypes = [P]
+    x.XSync.restype = I
+    x.XSync.argtypes = [P, I]
+    x.XSetErrorHandler.restype = P
+    x.XSetErrorHandler.argtypes = [ERROR_HANDLER]
     x.XCloseDisplay.restype = I
     x.XCloseDisplay.argtypes = [P]
     return x
@@ -96,6 +108,8 @@ class Session:
         self.d = self.x.XOpenDisplay(name)
         if not self.d:
             raise RuntimeError("cannot open display %s" % name.decode())
+        self.on_error = ERROR_HANDLER(_ignore_x_error)
+        self.x.XSetErrorHandler(self.on_error)
         self.root = self.x.XDefaultRootWindow(self.d)
         self.client_list = self._atom("_NET_CLIENT_LIST")
         self.wm_class = self._atom("WM_CLASS")
@@ -165,7 +179,9 @@ class Session:
         message.data[3] = 1  # normal source application
         # SubstructureRedirectMask | SubstructureNotifyMask
         self.x.XSendEvent(self.d, self.root, 0, 0x180000, ct.byref(event))
-        self.x.XFlush(self.d)
+        # XSync flushes and waits, so an error for this request is reported to
+        # the handler above instead of at some later call.
+        self.x.XSync(self.d, 0)
 
     def close(self):
         try:
