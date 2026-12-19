@@ -96,6 +96,8 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
+pub(crate) mod counted;
+pub(crate) mod pairs;
 mod prebuild;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -177,7 +179,6 @@ struct Ready {
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
     counts_gpu: u64,
-    #[cfg(feature = "diagnostics")]
     counts_data: usize,
     copies: Copies,
 }
@@ -330,7 +331,6 @@ fn make_ready() -> Option<Ready> {
         empty_gpu,
         counts,
         counts_gpu,
-        #[cfg(feature = "diagnostics")]
         counts_data: data as usize,
         copies,
     })
@@ -385,7 +385,7 @@ const POSITION_COUNTS: u32 = 16;
 const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
-const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+const COUNTS_DWORDS: u32 = counted::AT + counted::DWORDS;
 
 // ---- the pool ----
 
@@ -2599,8 +2599,6 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     if let (Some(t), Some(k)) = (title, u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program)) {
         with(&BOUND_TOPS, |m| m.insert((k, view), t));
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = view;
     let ready = made();
     let Some(ready) = ready else {
         count(hash, P_DROPPED);
@@ -2614,6 +2612,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         return None;
     };
     list.note_rt_read();
+    pairs::traced(title, hash, view);
     let pool = ready.copies.gpu;
     if let Some(title) = title {
         let held = readers(title, list.id());
@@ -3575,6 +3574,9 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     let retired = slot_owners(&mut slots, epoch, &mut held);
     drop(retired);
     let shown = slots.iter().filter(|slot| slot.now.is_some()).count();
+    for slot in slots.iter().filter(|slot| slot.now.is_some()) {
+        pairs::traced(Some(slot.title), hash, pairs::FROM_HEAP);
+    }
     for slot in slots {
         match slot.now {
             Some(SlotNow::Generation(g)) => keep_generation(list, g),

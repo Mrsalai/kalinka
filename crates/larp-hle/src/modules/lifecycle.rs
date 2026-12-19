@@ -160,6 +160,23 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    show_icon(hwnd);
+}
+
+/// The icon a rebuilt image brings along, on the title's window.
+fn show_icon(hwnd: HWND) {
+    let Some(image) = crate::runtime::main_image().filter(|_| larp_loader::rebuilt::runs()) else { return };
+    for (kind, width, height) in [(wm::ICON_BIG, wm::SM_CXICON, wm::SM_CYICON), (wm::ICON_SMALL, wm::SM_CXSMICON, wm::SM_CYSMICON)] {
+        // SAFETY: the mapped image's icon number 1, if it has one (shared:
+        // never freed), and a window this thread just created.
+        unsafe {
+            let size = (wm::GetSystemMetrics(width), wm::GetSystemMetrics(height));
+            let icon = wm::LoadImageW(image as _, 1 as PCWSTR, wm::IMAGE_ICON, size.0, size.1, wm::LR_SHARED);
+            if !icon.is_null() {
+                wm::SendMessageW(hwnd, wm::WM_SETICON, kind as usize, icon as isize);
+            }
+        }
+    }
 }
 
 /// A later subclass gets first refusal on cursor and mouse messages.

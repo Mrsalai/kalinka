@@ -44,6 +44,14 @@ pub fn run(
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = larp_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
+    // The same title with its code at other addresses, made of this very file.
+    if let Some(path) = std::env::var_os("LARP_REBUILT_IMAGE").filter(|p| !p.is_empty()) {
+        let path = Path::new(&path);
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        prepared = larp_loader::rebuilt::prepare_rebuilt(&bytes, prepared.original_hash)
+            .with_context(|| format!("LARP_REBUILT_IMAGE={}", path.display()))?;
+        println!("rebuilt image  {}", path.display());
+    }
     match larp_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
@@ -330,6 +338,7 @@ pub fn run(
     crate::scene::install(&hash, image.base());
     crate::flush::install_ledger(&hash, image.base());
     crate::matcb::install(&hash, image.base());
+    crate::freecheck::install(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     let rr_at_start = dlss(&hash, &image)?;
     // The upscaler is optional. The GPU is required for CPU-addressed

@@ -144,12 +144,27 @@ unsafe fn said(request: usize, flags: Option<u32>) -> Structure {
         if word & TOP != 0 {
             let wanted = get::<u64>(request + 0x18);
             let rows = (0..count).map(|i| get::<rt::InstanceRow>(rows + i * size_of::<rt::InstanceRow>()));
-            Structure::of_instances(flags, rows.filter_map(|row| rt::instance(&row, wanted)).collect())
+            let mut top = Structure::of_instances(flags, rows.filter_map(|row| rt::instance(&row, wanted)).collect());
+            top.scene = scene_of(get(request)).map(|scene| (scene, wanted.trailing_zeros()));
+            top
         } else {
             let rows = (0..count).map(|i| get::<rt::Row>(rows + i * size_of::<rt::Row>()));
             Structure::of_geometries(flags, rows.map(|row| rt::geometry(&row, address, |at| get(at as usize))).collect())
         }
     }
+}
+
+/// The place in the engine's table of the scene whose instance rows lie at
+/// `rows`: global `0840_A4F4` their number, `0840_A500` the first, 0x460 bytes
+/// each, the rows at its +0x28 (`016E_FA6B` to `016E_FB0E`).
+fn scene_of(rows: usize) -> Option<u32> {
+    const NUMBER: usize = 0x840_A4F4;
+    const SCENES: usize = 0x840_A500;
+    const EACH: usize = 0x460;
+    // SAFETY: globals of this image; the table is as long as it says.
+    let number = unsafe { get::<u32>(engine(NUMBER)) }.min(64);
+    // SAFETY: as above.
+    (0..number).find(|&i| rows != 0 && unsafe { get::<usize>(engine(SCENES) + i as usize * EACH + 0x28) } == rows)
 }
 
 /// Set once every reader of a bottom level's record is ours.

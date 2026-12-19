@@ -64,6 +64,8 @@ pub enum DetourError {
     Reach(usize),
     #[error("the code at {0:#x} cannot be made writable")]
     Protect(usize),
+    #[error("the code at {0:#x} is off: the title runs from a rebuilt image already")]
+    Rebuilt(usize),
 }
 
 /// Puts `hook` in place of the function at `target`, whose first bytes are
@@ -87,6 +89,9 @@ pub unsafe fn detour(
     original: &AtomicUsize,
 ) -> Result<(), DetourError> {
     let len = displaced.len();
+    if crate::rebuilt::too_late(target) {
+        return Err(DetourError::Rebuilt(target));
+    }
     if !(5..=MAX_DISPLACED).contains(&len) {
         return Err(DetourError::Length(len));
     }
@@ -224,6 +229,9 @@ fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
 /// before the title runs).
 pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), DetourError> {
     let len = entry.len();
+    if crate::rebuilt::too_late(target) {
+        return Err(DetourError::Rebuilt(target));
+    }
     if !(5..=MAX_DISPLACED).contains(&len) {
         return Err(DetourError::Length(len));
     }
@@ -296,6 +304,9 @@ pub fn near_data(target: usize, len: usize) -> Result<usize, DetourError> {
 /// (patches go in before the title runs).
 pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourError> {
     let len = old.len();
+    if crate::rebuilt::too_late(target) {
+        return Err(DetourError::Rebuilt(target));
+    }
     if len == 0 || new.len() != len {
         return Err(DetourError::Length(new.len()));
     }

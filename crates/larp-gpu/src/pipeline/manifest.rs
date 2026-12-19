@@ -65,6 +65,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // is read at record time and reaches no pipeline's description, so an
     // A/B of it keeps the manifest.
     "LARP_VIEW_AGE",
+    // The title's code at other addresses: the same code.
+    "LARP_REBUILT_IMAGE",
     // These waits affect command recording only, never the pipeline description.
     "LARP_RTAS_COPY_BARRIER",
     // Profile storage is independent of pipeline descriptions. The actual
@@ -141,6 +143,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_NATIVE_COMPUTE",
     "LARP_NATIVE_GRAPHICS",
     "LARP_AB",
+    "LARP_CUT_CACHES",
+    "LARP_DESCRIPTOR_HOLDS",
     "LARP_AB_SECONDS",
     "LARP_CALL_MAP",
     "LARP_DIRECTSTORAGE",
@@ -153,6 +157,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_NATIVE_ARGS",
     "LARP_NATIVE_RT",
     "LARP_NATIVE_WHOLE",
+    "LARP_NATIVE_READY",
+    "LARP_NATIVE_COMPLETE",
+    "LARP_NATIVE_EARLY",
     "LARP_NATIVE",
     "LARP_NATIVE_BUFFERS",
     "LARP_NATIVE_CHECK",
@@ -170,7 +177,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SCENE",
     "LARP_SCRATCH_KEEP_MB",
     "LARP_SLOT_WORDS",
+    "LARP_FREE_CHECK",
+    "LARP_LATE_READS",
+    "LARP_MATERIAL_POOL",
+    "LARP_PIECE_REST",
+    "LARP_TEXTURE_FILL",
     "LARP_TEXTURE_PACKS",
+    "LARP_TEXTURE_PACKS_BY",
     "LARP_TEXTURE_PACKS_CHECK",
     "LARP_TWIN_MEMORY",
     "LARP_PSO_BIND_TRACE_US",

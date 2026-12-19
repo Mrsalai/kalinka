@@ -219,6 +219,9 @@ fn reserve() -> bool {
 
 /// Places the hooks the run asked for. Call before the title runs.
 pub fn install(hash: &str, base: usize) {
+    if larp_hle::native::counts_readiness() {
+        texture::watch(base);
+    }
     let (views, textures) = (view::mode() != view::Mode::Off, texture::mode());
     if !views && textures == texture::Mode::Off {
         return;

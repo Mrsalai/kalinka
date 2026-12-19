@@ -263,6 +263,9 @@ pub type Instance = [u32; 16];
 pub struct Structure {
     /// D3D12's build flags, without the one for an update.
     pub flags: u32,
+    /// Of a top level: its scene's place in the engine's table, and the bit
+    /// that chose its instances.
+    pub scene: Option<(u32, u32)>,
     parts: Parts,
 }
 
@@ -274,11 +277,11 @@ enum Parts {
 
 impl Structure {
     pub fn of_geometries(flags: u32, geometries: Vec<Geometry>) -> Structure {
-        Structure { flags, parts: Parts::Geometries(geometries) }
+        Structure { flags, scene: None, parts: Parts::Geometries(geometries) }
     }
 
     pub fn of_instances(flags: u32, instances: Vec<Instance>) -> Structure {
-        Structure { flags, parts: Parts::Instances(instances) }
+        Structure { flags, scene: None, parts: Parts::Instances(instances) }
     }
 
     pub fn top(&self) -> bool {
@@ -461,6 +464,18 @@ pub fn indices_set(record: usize, i: u32, buffer: u64, size: u32, indices: u32) 
     kept().change(record, i, |t| (t.index_buffer, t.index, t.indices) = (buffer, index, indices));
 }
 
+/// Names the top levels among `builds` for who traces them.
+fn name_tops(builds: &[Build]) {
+    if !crate::cardzones::times() {
+        return;
+    }
+    for b in builds {
+        if let Some(s) = known(b.record).filter(|s| s.top()) {
+            crate::rt::pairs::built(b.place, s.scene, s.count());
+        }
+    }
+}
+
 fn known(record: usize) -> Option<Arc<Structure>> {
     let s = kept().by_record.as_ref()?.get(&record)?.clone();
     stands(record, &s).then_some(s)
@@ -516,6 +531,7 @@ fn inputs(record: usize) -> crate::rt::Inputs {
 /// Records `builds` on the title's list `list`.
 pub fn build(list: usize, builds: &[Build]) {
     count(BUILT, builds.len());
+    name_tops(builds);
     if crate::cardzones::times() {
         // (Bit 31 of a record's number: it lives for a frame.)
         let frames = builds.iter().filter_map(|b| crate::rt::read::<u32>(b.record as u64 + 0x18)).filter(|n| n >> 31 != 0);
@@ -619,6 +635,7 @@ fn wrong(what: &'static str, say: impl FnOnce() -> String) {
 /// With the check: `f` runs the engine's function, which is expected to hand
 /// over `builds`.
 pub fn expecting<R>(builds: &[Build], f: impl FnOnce() -> R) -> R {
+    name_tops(builds);
     EXPECTED.with_borrow_mut(|e| e.extend(builds.iter().map(|&build| Expected { build, structure: known(build.record) })));
     let result = f();
     let left = EXPECTED.with_borrow_mut(std::mem::take);

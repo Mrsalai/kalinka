@@ -711,6 +711,11 @@ pub(crate) struct State {
     /// for fed-heap `bytes` entries, keyed by `(heap_key, record_words, kind)`.
     /// Eliminates ~2,500 redundant `CreateShaderResourceView` + slot allocations/frame.
     byte_views: crate::host::FastMap<(usize, [u64; 4], u8), u32>,
+    /// The list part and refresh epoch each of `byte_views` was made
+    /// readable for (`LARP_CUT_CACHES` only).
+    byte_stamps: crate::host::FastMap<(usize, [u64; 4], u8), (u64, u64)>,
+    /// What `own_table_cache` was filled under (`LARP_CUT_CACHES` only).
+    own_refresh: (u64, u64),
     /// Per-list cache of single-table stage `Source::Own` scratch placements for
     /// standing tables with `built.bytes` overlapping `table_plan.slot_bits`,
     /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
@@ -2820,6 +2825,7 @@ impl State {
         self.singles = SingleSlots::default();
         self.list_views.clear();
         self.byte_views.clear();
+        self.byte_stamps.clear();
         self.own_cache_list = 0;
         self.own_table_cache.clear();
         self.cbv_cache_key = Default::default();
@@ -6006,6 +6012,8 @@ impl State {
             singles,
             list_views,
             byte_views,
+            byte_stamps,
+            own_refresh,
             own_cache_list,
             own_table_cache,
             last_list_view,
@@ -6125,6 +6133,8 @@ impl State {
         *singles = SingleSlots::default();
         list_views.reuse();
         byte_views.reuse();
+        byte_stamps.reuse();
+        *own_refresh = (0, 0);
         *own_cache_list = 0;
         own_table_cache.reuse();
         *last_list_view = (0, 0, 0);
@@ -6765,11 +6775,43 @@ impl State {
         self.part += 1;
         self.place_slab.clear();
         self.invalidate_bundle_views();
+        if crate::faults::mode(crate::faults::Switch::CutCaches) == crate::faults::Mode::On {
+            self.forget_part_caches();
+        }
         self.raw_list = list.id();
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
         self.mark_replay_needed(false);
+    }
+
+    /// What was looked up for the part of the list before a cut: its entries
+    /// were made readable, and their memory held, by that part alone. The
+    /// slots stay taken until the last part is done; only the lookups go
+    /// (`LARP_CUT_CACHES=1`, after the upstream project's #3327). The
+    /// title heap's null slot (chunk 0) is of no part.
+    fn forget_part_caches(&mut self) {
+        self.list_views.retain(|&(_, chunk), _| chunk == 0);
+        self.last_list_view = (0, 0, 0);
+        self.byte_views.clear();
+        self.byte_stamps.clear();
+        self.own_cache_list = 0;
+        self.own_table_cache.clear();
+        self.fed_held = (0, 0);
+        self.cbv_cache_key = Default::default();
+        self.cbv_epoch = 0;
+        self.cbv_gpu_cache.clear();
+        self.const_raw_srv.clear();
+        self.table_const_raw_srv.clear();
+        self.srv_cache_key = Default::default();
+        self.srv_gpu_cache.clear();
+        self.fed_srv_pad_cache.clear();
+        self.srv_pad_gpu_key = Default::default();
+        self.srv_pad_gpu_cache.clear();
+        self.fed_pad_gpu_cache.clear();
+        self.table_srv_cache_key = Default::default();
+        self.table_srv_slot_cache.clear();
+        self.placeholder_slots.clear();
     }
 
     /// Something not of ours recorded into `list` and left it in a state of
@@ -7219,6 +7261,7 @@ impl State {
         let mut lap = crate::flushlog::lap(compute);
         crate::stacksample::bound();
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        let _bound = crate::native::ready::binding();
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -9953,6 +9996,10 @@ impl State {
         if changed {
             self.table_srv_cache_key = key;
             self.table_srv_slot_cache.clear();
+            if crate::faults::mode(crate::faults::Switch::CutCaches) == crate::faults::Mode::On {
+                // Its hits skip the hold of the fed copy they name.
+                self.fed_table_srv_cache.clear();
+            }
         }
     }
 
@@ -11499,6 +11546,7 @@ impl State {
             return false;
         }
         let Ok(steady) = readable(list, kind, taken.view(), Some(&taken)) else { return false };
+        crate::native::ready::asked(self.seen.named.test(n), steady.is_some(), kind == ResourceType::Uav);
         self.seen.named.set(n);
         if let Some(steady) = steady {
             self.seen.made_ready(list, n, steady);
@@ -11530,6 +11578,10 @@ impl State {
         // ([`State::own_lists`]).
         let mut own = native_args::OwnLists::default();
         let from = made.len();
+        use crate::native::ready::{Entry as Was, Stage as Entries};
+        let mut entries = Entries::default();
+        use crate::native::complete;
+        let mut all_whole = true;
         for table_plan in &plan.tables {
             let slot = usize::from(table_plan.slot);
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(slot) else {
@@ -11542,6 +11594,19 @@ impl State {
             if view.is_none() {
                 slotwords::make(host, table, first, first + view_records_in(heap, table));
                 return Err(Why::NoTwin);
+            }
+            let whole = if complete::on() { self.whole_table(host, table_plan, compute, table, first, moved) } else { Err(complete::Not::Unknown) };
+            if complete::on() {
+                complete::bound(whole.map(|_| ()));
+                all_whole &= whole.is_ok();
+            }
+            if let Ok((w, most)) = whole
+                && complete::mode() == complete::Mode::On
+            {
+                own.table(table_plan.slot, first, most);
+                fed |= w.fed;
+                made.push((table_plan.slot, first * 32));
+                continue;
             }
             let described = self.table_slots[usize::from(compute)].get(slot).filter(|s| s.table == table).map_or(Described::None, |s| s.described);
             let (first, count) = match described {
@@ -11559,6 +11624,11 @@ impl State {
                 return Err(Why::Reach);
             }
             let global = if let Described::Persistent(i) = described { Some(i) } else { None };
+            let layout = match described {
+                Described::Transient(layout) => layout,
+                Described::Persistent(i) => crate::tablefill::persistent_layout(i),
+                Described::None => 0,
+            };
             let stands = match global {
                 Some(i) => 1 << 63 | crate::tablefill::writes(i),
                 None => self.promoted_stage_cache.transient_fill_gen & !(1 << 63),
@@ -11570,20 +11640,31 @@ impl State {
                 let takes_slot =
                     || table_plan.every_slot || table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                 own.reads(k);
+                if whole.is_ok() {
+                    complete::checked(slotwords::entry_checked(host, first + k, handle, &e));
+                }
                 let mut without = |why: Why| {
                     if slotwords::checks() || args::mode() != args::Mode::On {
                         return Err(why);
                     }
                     own.without(k, handle, e.group, e.kind, takes_slot(), stands);
+                    entries.saw(Was::Record);
                     Ok(())
                 };
                 match e.kind {
-                    slotwords::NULL | slotwords::NULL_CONSTANTS => {}
-                    slotwords::CONSTANTS => fed = true,
+                    slotwords::NULL | slotwords::NULL_CONSTANTS | slotwords::PIECE => entries.saw(Was::Number),
+                    slotwords::CONSTANTS => {
+                        entries.saw(Was::Number);
+                        fed = true;
+                    }
                     slotwords::BYTES => {
                         if takes_slot() {
+                            if complete::on() {
+                                crate::native::wanted::wants().add(layout, k);
+                            }
                             return without(Why::OwnBytes);
                         }
+                        entries.saw(Was::Number);
                         fed = true;
                     }
                     slotwords::VIEW => {
@@ -11601,6 +11682,7 @@ impl State {
                         };
                         // Per-frame memory: the card's buffer is the only copy, for any use.
                         if e.framed {
+                            entries.saw(Was::Frame);
                             fed = true;
                             return Ok(());
                         }
@@ -11614,8 +11696,12 @@ impl State {
                         {
                             return without(held(if named { Why::NotReady } else { Why::FirstUse }));
                         }
+                        entries.saw(if ready { Was::Ready } else { Was::Asked });
                     }
-                    slotwords::ELSEWHERE if let Some(word) = state.object_constants(list, host, handle) => slotwords::put(first + k, word),
+                    slotwords::ELSEWHERE if let Some(word) = state.object_constants(list, host, handle) => {
+                        entries.saw(Was::Asked);
+                        slotwords::put(first + k, word);
+                    }
                     kind => {
                         slotwords::held(Why::NotMade, e.group, false, handle);
                         slotwords::without(global, k, kind, handle);
@@ -11660,6 +11746,10 @@ impl State {
             let start = crate::heapfeed::start().ok_or(Why::NoHold)?;
             let copy = crate::heapfeed::copy_holding(start, 16).ok_or(Why::NoHold)?;
             hold_fed_once(&mut self.fed_held, list, copy, start, 16, Who::TableSrv);
+        }
+        entries.bound();
+        if complete::on() {
+            complete::stage(all_whole);
         }
         if own.needed() {
             made.truncate(from);
@@ -11810,8 +11900,10 @@ impl State {
                 Described::Persistent(i) => crate::tablefill::writes(i),
                 _ => 0,
             };
-            if self.own_cache_list != list_id {
+            let checked = crate::faults::mode(crate::faults::Switch::CutCaches) == crate::faults::Mode::On;
+            if self.own_cache_list != list_id || checked && self.own_refresh != list.refresh_key() {
                 self.own_cache_list = list_id;
+                self.own_refresh = list.refresh_key();
                 self.own_table_cache.clear();
             }
             let single_table_stage = plan.tables.len() == 1;
@@ -13197,7 +13289,11 @@ impl State {
             _ => 3,
         };
         let key = (heap_key, words, kind_tag);
-        if let Some(&cached) = self.byte_views.get(&key) {
+        let checks = crate::faults::mode(crate::faults::Switch::CutCaches);
+        let cached = self.byte_views.get(&key).copied();
+        if let Some(cached) = cached
+            && (!checks.counts() || !self.unread_again(&key, list.refresh_key()) || checks == crate::faults::Mode::Count)
+        {
             return Some(cached);
         }
         let Some(view) = decoded_view(crate::descriptor::record_from_words(words)) else {
@@ -13207,7 +13303,24 @@ impl State {
         readable(list, kind, &view, None).ok()?;
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         self.byte_views.insert(key, index);
+        if checks.counts() {
+            self.byte_stamps.insert(key, list.refresh_key());
+        }
         Some(index)
+    }
+
+    /// Whether the cached view at `key` was last made readable for another
+    /// part of the list than `now`'s, or ahead of a write since. Counted.
+    fn unread_again(&self, key: &(usize, [u64; 4], u8), now: (u64, u64)) -> bool {
+        let Some(&then) = self.byte_stamps.get(key) else { return false };
+        if then == now {
+            return false;
+        }
+        crate::faults::add(
+            if then.0 != now.0 { crate::faults::N::ViewOfOtherPart } else { crate::faults::N::ViewBehindWrite },
+            1,
+        );
+        true
     }
 
     /// A list's entry for `view`, at a place the shader moves halves
@@ -14747,6 +14860,31 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
     }
 }
 
+/// What a buffer view's copy is, for the count of what binds do.
+fn bytes_of_kind(shadow: &crate::shadow::Shadow) -> crate::native::ready::Of {
+    use crate::native::ready::Of;
+    if shadow.fed() {
+        Of::Frame
+    } else if shadow.has_uploaded() {
+        Of::Object
+    } else {
+        Of::Native
+    }
+}
+
+/// The same of a texture view's.
+fn texture_of_kind(view: &View, placed: bool, copy: &crate::resource::HostTexture) -> crate::native::ready::Of {
+    use crate::native::ready::Of;
+    // Targets, depth and textures shaders write.
+    const WRITTEN: u32 = 1 | 2 | 4;
+    match view {
+        View::Shader(r, _) | View::Unordered(r, ..) if crate::resource::made_for_views(*r as This) => Of::Streamed,
+        _ if placed => Of::Placed,
+        _ if copy.flags() & WRITTEN != 0 => Of::Written,
+        _ => Of::Still,
+    }
+}
+
 /// `staged`: the staged view the list took for `view`. What its making
 /// resolved is used in place of resolving the view again: a buffer view's
 /// copy (`crate::descriptor::stage`'s `Answer`), and what a use of a texture
@@ -14791,6 +14929,7 @@ fn readable(
     if crate::descriptor::stage::of_nothing(view) {
         #[cfg(feature = "diagnostics")]
         drawstat::add(found, 1);
+        crate::native::ready::note(|| crate::native::ready::Of::Nothing, false);
         return Ok(Some(Steady::Any));
     }
     let mut steady = None;
@@ -14859,6 +14998,7 @@ fn readable(
         let declared = kind == ResourceType::Uav && !shadow.writes_stay();
         if shadow.only_held() {
             let _first = shadow.owned_use(list, address, len, Ask::sized(who, len));
+            crate::native::ready::note(|| bytes_of_kind(shadow), _first);
             steady = match (shadow.uploaded(), declared) {
                 (_, true) => None,
                 (true, false) => Some(Steady::Object),
@@ -14872,6 +15012,7 @@ fn readable(
             }
         } else {
             shadow.refresh(list, address, len, Ask::sized(who, len));
+            crate::native::ready::note(|| crate::native::ready::Of::Mirrored, true);
             if !declared {
                 steady = Some(Steady::Read);
             }
@@ -14946,7 +15087,8 @@ fn readable(
                 };
                 if !written_here {
                     const SHADER_READ: u32 = 0x40 | 0x80;
-                    list.uses(this, copy, SHADER_READ);
+                    let new = list.uses(this, copy, SHADER_READ);
+                    crate::native::ready::note(|| texture_of_kind(view, placed.is_some(), copy), new);
                 }
                 // Read again in the list, the note stands until a texture
                 // of the list is written: but a view placed by the title,
@@ -14991,7 +15133,8 @@ fn readable(
                 crate::skinstat::written(*resource as usize, &d);
             }
             if let Some(copy) = &side.copy {
-                list.uses(*resource as This, copy, UNORDERED_ACCESS);
+                let new = list.uses(*resource as This, copy, UNORDERED_ACCESS);
+                crate::native::ready::note(|| texture_of_kind(view, placed.is_some(), copy), new);
                 match &side.twin {
                     // Unordered access to a depth texture is its colour
                     // twin's, which holds what the texture does from the
@@ -16583,6 +16726,23 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+
+    #[test]
+    fn a_cut_forgets_the_parts_lookups_but_not_the_null_slot() {
+        let mut state = super::State::default();
+        let key = (7, [1u64, 2, 3, 4], 0u8);
+        state.byte_views.insert(key, 12);
+        state.byte_stamps.insert(key, (5, 1));
+        state.list_views.insert((7, 0), 3);
+        state.list_views.insert((7, 0x1000), 4);
+        assert!(!state.unread_again(&key, (5, 1)));
+        assert!(state.unread_again(&key, (5, 2)), "behind a write");
+        assert!(state.unread_again(&key, (6, 1)), "another part");
+        state.forget_part_caches();
+        assert!(state.byte_views.is_empty() && state.byte_stamps.is_empty());
+        assert_eq!(state.list_views.len(), 1);
+        assert_eq!(state.list_views[&(7, 0)], 3);
     }
 
     #[test]

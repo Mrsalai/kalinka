@@ -177,6 +177,15 @@ static UINT64 block_for_pool(UINT64 block, int pool) {
     return sizes[pool];
 }
 
+// Told of each piece that comes back, for `crate::faults::rest`: its allocation, heap, offset and
+// size. 1: the layer keeps the allocation and gives it back by `larp_d3d12ma_let_go`.
+typedef int (*PieceBack)(void* allocation, UINT64 heap, UINT64 offset, UINT64 size);
+static std::atomic<PieceBack> g_piece_back{nullptr};
+
+extern "C" void larp_d3d12ma_on_back(PieceBack back) { g_piece_back.store(back); }
+
+extern "C" void larp_d3d12ma_let_go(void* allocation) { static_cast<D3D12MA::Allocation*>(allocation)->Release(); }
+
 // A texture's piece, as its private data: the allocator's allocation, and for a piece of a pool's
 // heap its count in `Heaps::taken`, given back with the piece. (LarpCity PR #5691.)
 struct Piece final : IUnknown {
@@ -220,7 +229,9 @@ struct Piece final : IUnknown {
                     ++heaps->revision[pool];
                 }
             }
-            allocation->Release();
+            const PieceBack back = g_piece_back.load();
+            if (!back || !back(allocation, reinterpret_cast<UINT64>(heap), allocation->GetOffset(), size))
+                allocation->Release();
             delete this;
         }
         return left;
@@ -452,6 +463,17 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     heaps->allocator->GetBudget(&own, nullptr);
     *all = own.Stats.BlockBytes;
     *taken = own.Stats.AllocationBytes;
+}
+
+// Which bytes of which heap `texture`'s piece is; all 0 for a texture not placed here.
+extern "C" void larp_d3d12ma_piece(ID3D12Resource* texture, UINT64* heap, UINT64* offset, UINT64* size) {
+    *heap = *offset = *size = 0;
+    Piece* piece = piece_of(texture);
+    if (!piece) return;
+    *heap = reinterpret_cast<UINT64>(piece->heap);
+    *offset = piece->allocation->GetOffset();
+    *size = piece->size;
+    piece->Release();
 }
 
 // Where `texture`'s piece lies: its heap (as a number; 0 for a texture with a heap of its own or not

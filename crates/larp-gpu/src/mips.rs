@@ -732,6 +732,13 @@ static SENT: AtomicU64 = AtomicU64::new(0);
 static APPLIED: AtomicU64 = AtomicU64::new(0);
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
+    let ops = ops.into_iter().inspect(|op| {
+        if let Op::Upload { into, .. } | Op::GpuUpload { into, .. } = op
+            && into.loading()
+        {
+            crate::faults::add(crate::faults::N::UploadWhileLoading, 1);
+        }
+    });
     OPS.lock().unwrap_or_else(|e| e.into_inner()).ops.extend(ops);
 }
 
@@ -1118,6 +1125,7 @@ pub fn load_packed(handle: u64, open: &Arc<crate::texload::Open>, position: u64)
             return Err("levels missing");
         }
         c.open += 1;
+        hosted.load(true);
         Ok(Job {
             handle,
             id: c.id,
@@ -1145,6 +1153,10 @@ pub fn load_packed(handle: u64, open: &Arc<crate::texload::Open>, position: u64)
 /// The levels of `job` are in its texture, after `ops`; or they are not
 /// (`landed` false) and the change ends without them.
 pub(crate) fn packed_landed(job: crate::texload::Job, ops: Vec<Op>, landed: bool) {
+    job.hosted.load(false);
+    if Arc::strong_count(&job.hosted) == 1 {
+        crate::faults::add(crate::faults::N::LetGoWhileLoading, 1);
+    }
     let mut pending = None;
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, job.handle) else { return };

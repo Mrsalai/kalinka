@@ -1929,6 +1929,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         host.casts = casts;
     }
     COPIES_MADE.fetch_add(1, Relaxed);
+    crate::native::ready::texture_made(this);
     let host = std::sync::Arc::new(host);
     // A texture of the title's events: filled whole from title memory
     // now (what its last event left there), ahead of the next
@@ -2606,6 +2607,7 @@ fn host_texture(
         let _zone = larp_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
         let (texture, bytes) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        crate::faults::fresh(&host.device, &texture, state);
         name(&texture, false);
         crate::host::note_texture(what, &texture);
         if let Some(out) = placed_bytes {

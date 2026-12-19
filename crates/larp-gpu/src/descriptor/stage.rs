@@ -473,6 +473,15 @@ static OPEN_SETS: Mutex<Vec<Weak<FrameSet>>> = Mutex::new(Vec::new());
 static FRAMED_FROM: AtomicU64 = AtomicU64::new(u64::MAX);
 static FRAMED_TO: AtomicU64 = AtomicU64::new(0);
 
+/// How many sets that had views have ended ([`sets_ended`]).
+static ENDED_SETS: Apart<AtomicU64> = Apart(AtomicU64::new(0));
+
+/// While it is the same as at a moment when a record's carried slot answered,
+/// that slot is its view's for every list live now.
+pub(crate) fn sets_ended() -> u64 {
+    ENDED_SETS.load(SeqCst)
+}
+
 impl FrameSet {
     fn new() -> Arc<Self> {
         SETS[0].fetch_add(1, Relaxed);
@@ -542,6 +551,8 @@ impl Drop for FrameSet {
             drop(Ended::Set(inner));
             return;
         }
+        // Before any slot answers no more: who finds the count of before finds all of them.
+        ENDED_SETS.fetch_add(1, SeqCst);
         if let Some(heap) = heap() {
             for &slot in &inner.slots {
                 heap.owner[slot as usize].store(0, Release);
@@ -1346,6 +1357,8 @@ static PLACED_TABLE: Table = Table::new();
 /// The flag of [`Entry::key`] in the generation's kind bits (0 for a
 /// table entry): the view is of a texture.
 const TEXTURE: u32 = 1 << 31;
+/// As [`TEXTURE`]: a bind has nothing to do for the view ([`settles`]).
+const SETTLED: u32 = 1 << 30;
 
 /// The table's entry `i`, if its page is made.
 fn entry_made(i: u32) -> Option<&'static Entry> {
@@ -1354,7 +1367,7 @@ fn entry_made(i: u32) -> Option<&'static Entry> {
 
 /// Whether the entry key `key` answers for records of `generation`.
 fn answers(key: u64, generation: u32) -> bool {
-    key != 0 && (key >> 32) as u32 & !TEXTURE == generation
+    key != 0 && (key >> 32) as u32 & !(TEXTURE | SETTLED) == generation
 }
 
 /// The ranges of the kept views that have one, for [`changed`]: by the
@@ -1629,6 +1642,48 @@ pub(crate) struct Quick {
     pub(crate) texture: bool,
     /// The slot was carried in the record (else the table answered).
     pub(crate) carried: bool,
+    /// A bind that reads it has nothing to do for it ([`settles`]).
+    pub(crate) settled: bool,
+}
+
+/// Whether a bind that reads `view` has nothing to do for it, whatever list it
+/// is in: the list would only note that it reads it and hold it. The view holds
+/// what it shows itself, until every list live at its end has ended; its
+/// layouts are the title's barriers'; and what the layer copies into a texture
+/// on one queue waits for all that is in the air on the other.
+///
+/// Not: a view to write; one of memory mirrored from the title's, or of a buffer
+/// object sent at its unlock (a use under an open lock is noted); a texture whose
+/// memory another is written in, or that is read in another format by a command
+/// that may write it; a texture of the layer's own, with legacy states.
+fn settles(view: &View, resolved: Option<&Resolved>, texture: Option<&super::host::TextureUse>) -> bool {
+    let written = |v: &View| matches!(v, View::Unordered(..) | View::Placed(true, ..));
+    if written(view) {
+        return false;
+    }
+    if of_nothing(view) {
+        return true;
+    }
+    match (texture, resolved) {
+        (Some(t), _) => {
+            let side = &t.side;
+            !t.placed.as_ref().is_some_and(written)
+                && !side.cast
+                && side.alias.is_none()
+                && side.twin.is_none()
+                && side.copy.as_ref().is_some_and(|c| c.rest().is_none())
+        }
+        (None, Some((copy, ..))) => copy.only_held() && !copy.has_uploaded(),
+        (None, None) => false,
+    }
+}
+
+/// Frames after its last use at which the view of entry key `key` is let go. One
+/// a complete table names is used without a word: it is let go by its release,
+/// and looked at again long after.
+fn idle_after(key: u64) -> u64 {
+    const LONG: u64 = 600;
+    if (key >> 32) as u32 & SETTLED != 0 && crate::native::complete::on() { LONG } else { IDLE_FRAMES }
 }
 
 /// The slot of the view record `r` names, if a kept view of the table
@@ -1645,6 +1700,7 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
                 index: key as u32,
                 texture: flags & TEXTURE != 0,
                 carried: false,
+                settled: flags & SETTLED != 0,
             })
         }
         PLACED | MIP => {
@@ -1656,12 +1712,13 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
                     index: key as u32,
                     texture: flags & TEXTURE != 0,
                     carried: false,
+                    settled: flags & SETTLED != 0,
                 });
             }
             if r.generation >> KIND_SHIFT == PLACED
                 && let Some(c) = carried(r)
             {
-                return Some(Quick { index: c.index, texture: false, carried: true });
+                return Some(Quick { index: c.index, texture: false, carried: true, settled: false });
             }
             None
         }
@@ -2142,6 +2199,30 @@ pub(crate) fn take(r: &Record, live: &Live) -> Got {
     }
 }
 
+/// The slot of a view of the per-frame bytes record `r` names, in the calling
+/// thread's set for the frame: found there, or made now.
+pub(crate) fn frame_slot(r: &Record) -> Option<u32> {
+    if r.generation >> KIND_SHIFT != PLACED {
+        return None;
+    }
+    // (Its own set cannot end but by itself: the view stands for this look.)
+    match take_placed(r.i, r.generation, true) {
+        Got::Staged(t) if matches!(t.shows, Shows::Framed(_)) => Some(t.index()),
+        _ => None,
+    }
+}
+
+/// Makes the kept view record `r` names, for whoever binds it first. Whether
+/// there is one now.
+pub(crate) fn make_for_all(r: &Record) -> bool {
+    // (Live for the look alone: nothing of it is kept.)
+    let mut live = Live::default();
+    live.begin();
+    let made = matches!(take(r, &live), Got::Staged(_));
+    live.end();
+    made
+}
+
 /// The staged view record `r` names, if there is one now; none made. For
 /// the list `live`, as [`take`].
 pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
@@ -2376,6 +2457,9 @@ fn take_kept(i: u32, generation: u32) -> Got {
     if kept.is_texture {
         flags |= TEXTURE;
     }
+    if settles(&kept.view, kept.resolved.as_ref(), kept.texture.as_ref()) {
+        flags |= SETTLED;
+    }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
     let old = {
         let mut ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2463,6 +2547,9 @@ fn take_entry_with(r: &Record, entry: Option<(u32, u32)>, make: bool) -> Got {
     let mut flags = 0;
     if kept.is_texture {
         flags |= TEXTURE;
+    }
+    if settles(&kept.view, kept.resolved.as_ref(), kept.texture.as_ref()) {
+        flags |= SETTLED;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
     let old = {
@@ -2729,6 +2816,7 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         why: crate::nullviews::last(),
     };
     let is_texture = super::host::is_texture_view(&view);
+    crate::native::ready::view_made(&view, key);
     let kept = Arc::new(Kept {
         staged,
         view,
@@ -2930,6 +3018,7 @@ impl Mine {
             use super::host::drawstat;
             drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
         }
+        crate::native::ready::view_made(&view, key);
         let framed = Framed {
             is_texture: super::host::is_texture_view(&view),
             view,
@@ -3137,7 +3226,7 @@ fn claim_idle(e: &Entry, now: u64) -> Option<std::sync::MutexGuard<'_, Option<Ar
     let held = e.kept.try_lock().ok()?;
     let key = e.key.load(Acquire);
     if key != 0 {
-        if e.used.load(Relaxed) + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err() {
+        if e.used.load(Relaxed) + idle_after(key) >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err() {
             return None;
         }
         moved_now();
@@ -3169,7 +3258,8 @@ pub(crate) fn sweep() {
                 if used == 0 {
                     continue;
                 }
-                if used + IDLE_FRAMES >= now && e.key.load(Acquire) != 0 {
+                let key = e.key.load(Acquire);
+                if used + idle_after(key) >= now && key != 0 {
                     continue;
                 }
                 let Some(mut held) = claim_idle(e, now) else { continue };
@@ -3843,6 +3933,24 @@ pub(super) mod tests {
         let mut wider = resource;
         wider[4] += 4;
         assert!(!shows_the_same(&made, &View::Placed(false, wider, desc)), "another buffer");
+    }
+
+    #[test]
+    fn a_settled_views_key_answers_as_any_other() {
+        for flags in [0, TEXTURE, SETTLED, TEXTURE | SETTLED] {
+            let key = u64::from(5 | flags) << 32 | 99;
+            assert!(answers(key, 5) && !answers(key, 4), "{flags:#x}");
+        }
+        assert_eq!(idle_after(u64::from(5 | SETTLED) << 32), IDLE_FRAMES, "let go as before while no table is complete");
+    }
+
+    #[test]
+    fn what_is_written_is_never_settled() {
+        let nothing = [0u32; 14];
+        let read = View::Placed(false, [1, 0, 0, 0, 64, 0, 1, 1, 0, 1, 0, 1, 0, 0], [0; 16]);
+        assert_eq!(settles(&read, None, None), of_nothing(&read), "what it shows is not known");
+        assert!(!settles(&View::Placed(true, nothing, [0; 16]), None, None));
+        assert!(!settles(&View::Unordered(0, 0, None), None, None), "nothing to write to is still told");
     }
 
     #[test]

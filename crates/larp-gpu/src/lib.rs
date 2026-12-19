@@ -102,6 +102,7 @@ pub mod frame;
 pub mod hdr;
 mod finals;
 pub mod cardzones;
+pub mod faults;
 mod fillclose;
 mod formatviews;
 mod halves;

@@ -123,6 +123,18 @@ pub(crate) static PLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// what unpacking on the card works through at once.
 pub(crate) const STAGING: u32 = larp_formats::texpack::MOST;
 
+/// Who unpacks GDeflate (`LARP_TEXTURE_PACKS_BY`): the driver's own way
+/// where it has one (unset), the library's shader on the card (`shader`), or
+/// the library on the CPU (`cpu`). A picture fault that goes with one of them
+/// is in the unpacking. `DSTORAGE_CONFIGURATION`'s last two fields.
+fn unpacker(value: Option<&str>) -> [i32; 2] {
+    match value.map(str::trim) {
+        Some("shader") => [1, 0],
+        Some("cpu") => [1, 1],
+        _ => [0, 0],
+    }
+}
+
 impl Queue {
     pub(crate) fn new(device: *mut c_void) -> Result<Queue, String> {
         type Factory = unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> i32;
@@ -140,8 +152,9 @@ impl Queue {
         // SAFETY: dstorage.h's functions and structures.
         unsafe {
             // `DSTORAGE_CONFIGURATION`: no telemetry, the rest as the
-            // library has it.
-            let configuration: [i32; 7] = [0, 0, 0, 0, 1, 0, 0];
+            // library has it, but for who unpacks ([`unpacker`]).
+            let [no_driver, no_card] = unpacker(std::env::var("LARP_TEXTURE_PACKS_BY").ok().as_deref());
+            let configuration: [i32; 7] = [0, 0, 0, 0, 1, no_driver, no_card];
             // (Taken before the first factory only, and that one is all
             // queues'.)
             static ONCE: std::sync::OnceLock<[i32; 2]> = std::sync::OnceLock::new();
@@ -435,6 +448,13 @@ mod bench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_driver_unpacks_unless_another_is_named() {
+        assert_eq!([unpacker(None), unpacker(Some("driver"))], [[0, 0]; 2]);
+        assert_eq!(unpacker(Some("shader")), [1, 0]);
+        assert_eq!(unpacker(Some(" cpu ")), [1, 1]);
+    }
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};

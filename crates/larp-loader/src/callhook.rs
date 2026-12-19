@@ -113,6 +113,9 @@ fn place(near_to: usize, code: &[u8]) -> Result<usize> {
 /// # Safety
 /// `at..at + bytes.len()` is mapped code no thread is running.
 unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<()> {
+    if crate::rebuilt::too_late(at) {
+        bail!("the code at {at:#x} is off: the title runs from a rebuilt image already");
+    }
     let mut old = 0;
     // SAFETY: the caller's range.
     if unsafe { VirtualProtect(at as _, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
