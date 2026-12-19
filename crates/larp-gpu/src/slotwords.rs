@@ -648,16 +648,16 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
             }
             // SAFETY: the context's slots as the fill read them; where one is empty, the null
             // record the fill wrote into the table.
-            let record = unsafe {
+            let (slot, record) = unsafe {
                 match context.map(|c| crate::flushlog::record_of(c, group, entry)) {
-                    Some((record, object)) if object != 0 && record != 0 => (record as *const [u64; 4]).read_unaligned(),
-                    _ => crate::descriptor::record_words(table + k as u64 * 32),
+                    Some((record, object)) if object != 0 && record != 0 => (record, (record as *const [u64; 4]).read_unaligned()),
+                    _ => (0, crate::descriptor::record_words(table + k as u64 * 32)),
                 }
             };
             let (kind, word, flags) = number(host, record);
             (words[k], shifted[k]) = (word, packed(host, kind, word));
             if !places.is_empty() {
-                keep(k, crate::native::args::At::of(record));
+                keep(k, crate::native::frameviews::at_fill(slot, record));
             }
             twin[k].store(pack(kind, word, flags, group, moved), Release);
         }

@@ -260,12 +260,38 @@ pub(crate) fn place_of(slot: u64, record: [u64; 4]) -> Option<Place> {
     (b.slot.load(Relaxed) == slot && of == record[..2]).then(|| At::unpack(place)).flatten()
 }
 
+/// Where a table's entry lies, at its fill: as its maker left it beside
+/// `slot` (0: none of the context's), else by its record.
+pub(crate) fn at_fill(slot: u64, record: [u64; 4]) -> Option<Place> {
+    if mode() == Mode::Off || slot == 0 {
+        return At::of(record);
+    }
+    let Some(kept) = place_of(slot, record) else {
+        count(FILL, OLD);
+        return At::of(record);
+    };
+    if mode() == Mode::Check {
+        let there = At::of(record);
+        if there != Some(kept) {
+            count(FILL, DIFFER);
+            if SAID.fetch_add(1, Relaxed) < 24 {
+                tracing::warn!("native frame views: a fill differs at {slot:#x}: kept {kept:x?}, its record {record:x?} says {there:x?}");
+            }
+            return there;
+        }
+    }
+    count(FILL, SAME);
+    Some(kept)
+}
+
 const SAME: usize = 0;
 const DIFFER: usize = 1;
 const OLD: usize = 2;
-/// Shader views, then constants: made here, others than the old way's, left
-/// to the old way.
-static COUNTS: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+/// The entries of tables filled, beside the two kinds of view made.
+const FILL: usize = 2;
+/// Shader views, constants, then entries filled: made or taken here, others
+/// than the old way's, left to the old way.
+static COUNTS: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
 static SAID: AtomicU64 = AtomicU64::new(0);
 
 fn count(kind: usize, what: usize) {
@@ -285,7 +311,7 @@ pub(crate) fn report() {
     *last = Some(std::time::Instant::now());
     let line: String = COUNTS
         .iter()
-        .zip(["shader views", "constants"])
+        .zip(["shader views", "constants", "entries filled"])
         .map(|(c, name)| {
             let [same, other, old] = c.each_ref().map(|n| n.swap(0, Relaxed));
             format!(" [{name}: native {same}, differ {other}, the old way {old}]")
