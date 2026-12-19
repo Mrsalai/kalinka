@@ -185,7 +185,7 @@ extern "system" fn create(object: usize, given: usize) -> u64 {
         // (One that is native was made in vain only where it is checked.)
         if !on && way.is_ok() && made as u8 != 0 && resource != 0 {
             let mut theirs = [0u32; WORDS];
-            let describe: extern "system" fn(usize, *mut u32) = std::mem::transmute(get::<usize>(get::<usize>(resource) + 0x50));
+            let describe: extern "system" fn(usize, *mut u32) = std::mem::transmute(larp_hle::native::method(resource, 0x50));
             describe(resource, theirs.as_mut_ptr());
             texture::compare(&asked, &theirs);
         }

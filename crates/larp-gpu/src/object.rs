@@ -76,6 +76,54 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// A reference to `this` taken by the layer itself, and [`let_go`] given back:
+/// the kind's own functions, not asked of the object's table, which is there
+/// for the title. (An object of another table, a test's, is asked.)
+///
+/// # Safety
+/// A live object with a function table.
+#[inline]
+pub(crate) unsafe fn hold(this: This) -> u32 {
+    // SAFETY: the caller's object.
+    unsafe {
+        if own_release((*this).table()).is_some() {
+            return add_ref(this);
+        }
+        let add: extern "system" fn(This) -> u32 = std::mem::transmute(*(*this).table().add(1));
+        add(this)
+    }
+}
+
+/// # Safety
+/// An object with a reference that is the caller's to give back.
+#[inline]
+pub(crate) unsafe fn let_go(this: This) -> u32 {
+    // SAFETY: the caller's object.
+    unsafe {
+        let table = (*this).table();
+        let release = own_release(table).unwrap_or_else(|| std::mem::transmute(*table.add(2)));
+        release(this)
+    }
+}
+
+type Release = extern "system" fn(This) -> u32;
+
+/// What ends a reference to an object of ours with function table `table`.
+#[inline]
+fn own_release(table: *const *const ()) -> Option<Release> {
+    // (Those that lists hold, the commonest first.)
+    let own: [(*const *const (), Release); 7] = [
+        crate::resource::own(),
+        crate::pipeline::own(),
+        crate::descriptor::own(),
+        crate::query::own(),
+        crate::root::own(),
+        crate::signature::own(),
+        crate::resource::own_heap(),
+    ];
+    own.into_iter().find(|o| o.0 == table).map(|o| o.1)
+}
+
 /// Increments the reference count only if at least one reference remains.
 ///
 /// # Safety

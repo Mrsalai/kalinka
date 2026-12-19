@@ -96,10 +96,11 @@ pub(crate) unsafe fn list_of(context: usize) -> usize {
     }
 }
 
-/// The list's method at byte `at` of its table.
+/// The method at byte `at` of a list's or queue's table, reached past it
+/// where the object is the layer's (`larp_hle::native::method`).
 macro_rules! method {
     ($list:expr, $at:expr, $($t:ty),*) => {{
-        let f: extern "system" fn(usize $(, $t)*) -> u64 = std::mem::transmute(get::<usize>(get::<usize>($list) + $at));
+        let f: extern "system" fn(usize $(, $t)*) -> u64 = std::mem::transmute(larp_hle::native::method($list, $at));
         f
     }};
 }

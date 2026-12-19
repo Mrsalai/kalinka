@@ -3412,6 +3412,13 @@ const fn list_table(newer: bool) -> [*const (); 160] {
     f
 }
 
+/// [`crate::native::method`] of the lists the title's recording is written
+/// down in: the functions themselves, as the table is made of.
+pub(crate) fn own_method(table: *const *const (), slot: usize) -> Option<*const ()> {
+    const OWN: [*const (); 160] = thin::table(true);
+    (table == NEWER_THIN_FUNCTIONS.0.as_ptr()).then(|| OWN[slot])
+}
+
 /// The tables the title calls through (`crate::callmap`).
 pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
     vec![("list-older", LIST_FUNCTIONS.0.as_ptr(), 160), ("list-newer", NEWER_LIST_FUNCTIONS.0.as_ptr(), 160), ("list-older-thin", THIN_FUNCTIONS.0.as_ptr(), 160), ("list-newer-thin", NEWER_THIN_FUNCTIONS.0.as_ptr(), 160), ("allocator", ALLOCATOR_FUNCTIONS.0.as_ptr(), 24)]

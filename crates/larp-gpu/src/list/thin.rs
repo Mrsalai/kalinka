@@ -148,23 +148,20 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Calls COM `IUnknown::AddRef` (vtable slot 1) on a non-null object pointer.
+/// A reference to a non-null object, for the list.
 ///
 /// # Safety
-/// `ptr` must be null or point to a live COM `Object` whose vtable slot 1 is `AddRef`.
+/// `ptr` must be null or point to a live `Object`.
 #[inline]
 unsafe fn com_add_ref(ptr: This) {
     if ptr.is_null() {
         return;
     }
-    // SAFETY: every console/host COM object starts with a vtable pointer whose
-    // slot 1 is `extern "system" fn(This) -> u32` (`AddRef`).
-    let vtable = unsafe { (*ptr).table() };
-    let add_ref: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*vtable.add(1)) };
-    add_ref(ptr);
+    // SAFETY: the caller's object.
+    unsafe { object::hold(ptr) };
 }
 
-/// Calls COM `IUnknown::Release` (vtable slot 2) on a non-null object pointer.
+/// Ends a reference to a non-null object.
 ///
 /// # Safety
 /// `ptr` must match a prior [`com_add_ref`] call on a live COM `Object`.
@@ -173,9 +170,8 @@ unsafe fn com_release(ptr: This) {
     if ptr.is_null() {
         return;
     }
-    let vtable = unsafe { (*ptr).table() };
-    let release: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*vtable.add(2)) };
-    release(ptr);
+    // SAFETY: as here.
+    unsafe { object::let_go(ptr) };
 }
 
 fn release_refs(refs: impl IntoIterator<Item = usize>) {

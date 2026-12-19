@@ -7,8 +7,8 @@
 //! Each has a view object of its own for every slot of the context. Ours
 //! keep the objects as the engine does and say what they show as an address
 //! and a size (`larp_hle::native::frameviews`), with none of the console's
-//! descriptions. The other makers (`04ECC800`, `04E31BB0`, those of async
-//! compute) stay the engine's: their descriptions arrive at the device's
+//! descriptions. `04ECC800` and `04E31BB0` are `crate::seam`'s; the makers of
+//! async compute stay the engine's: their descriptions arrive at the device's
 //! methods, which take them the same way.
 //!
 //! `=check` runs the engine's and compares what the device was told.
@@ -47,7 +47,7 @@ const CONVERTED: usize = 0x9E1_DAC0;
 const BITS: usize = 0x61E_D5B8;
 const RAW: u8 = 0x27;
 
-fn on_card(address: u64) -> u64 {
+pub(crate) fn on_card(address: u64) -> u64 {
     // SAFETY: globals of this image.
     let [first, bytes, card] = unsafe { get::<[u64; 3]>(engine(CONVERTED)) };
     if address >= first && address < first.wrapping_add(bytes) { address - first + card } else { address }
@@ -65,7 +65,7 @@ fn bytes_of(bytes: u64, stride: u64, format: u8, bits: impl FnOnce() -> u32) -> 
     }
 }
 
-fn bits(format: u8) -> u32 {
+pub(crate) fn bits(format: u8) -> u32 {
     // SAFETY: the engine's table, which it reads for a format above 0.
     if format as i8 <= 0 { 0 } else { unsafe { get(engine(BITS) + 4 * (usize::from(format) - 1)) } }
 }
