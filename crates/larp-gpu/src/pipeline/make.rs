@@ -1853,6 +1853,13 @@ fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &A
     }
 }
 
+/// Live creation already checks for a recorded quad in lazy mode. Its base
+/// must be ready first, even if only the quad history survived a flush.
+fn creation_history(key: &str, drawn: &HashSet<String>, quads: Option<&HashSet<String>>) -> (bool, bool) {
+    let variant = quads.is_some_and(|keys| keys.contains(key));
+    (variant || drawn.contains(key), variant)
+}
+
 fn preload_on_creation(lazy: bool, compute: bool, tier: u8) -> bool {
     !lazy || compute || matches!(tier, TIER_DRAWN | TIER_PREDICTED)
 }
@@ -1883,7 +1890,12 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    if !p.computes() && prior_draws().contains(p.key()) {
+    let (drawn, variant) = if p.computes() {
+        (false, false)
+    } else {
+        creation_history(p.key(), prior_draws(), lazy.then(prior_quads))
+    };
+    if drawn {
         p.mark_preload_drawn();
     } else if plan.cuts {
         mark_prediction(&p, lazy, true, false, &CUTS);
@@ -1891,7 +1903,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
         queue(&p);
     }
-    if lazy && !p.computes() && prior_quads().contains(p.key()) {
+    if variant {
         let q = shared(Pending::quad_of(&p));
         q.mark_preload_drawn();
         queue(&q);
@@ -4546,6 +4558,16 @@ mod tests {
                 assert_eq!(notified(REQUESTED), bulk || worker < 3);
             }
         }
+    }
+
+    #[test]
+    fn live_lazy_creation_preloads_the_base_of_a_recorded_quad() {
+        let drawn = HashSet::from(["base".to_owned()]);
+        let quads = HashSet::from(["legacy".to_owned()]);
+        assert_eq!(creation_history("base", &drawn, Some(&quads)), (true, false));
+        assert_eq!(creation_history("other", &drawn, Some(&quads)), (false, false));
+        assert_eq!(creation_history("legacy", &drawn, None), (false, false));
+        assert_eq!(creation_history("legacy", &drawn, Some(&quads)), (true, true));
     }
 
     #[test]
