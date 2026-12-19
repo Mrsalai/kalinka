@@ -228,6 +228,63 @@ pub(crate) fn took(kind: Kind, native: bool) {
     COUNTS[kind as usize][if native { 0 } else { 2 }].fetch_add(1, Relaxed);
 }
 
+/// Why an entry's view has no native source.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+pub(crate) enum Lack {
+    Number,
+    Made,
+    Nothing,
+    Constants,
+    Bytes,
+    Framed,
+    Array,
+    Typed,
+    Ready,
+}
+const LACKS: [&str; 9] = [
+    "no number",
+    "view not made",
+    "a view of nothing",
+    "constants read as a view",
+    "bytes of the graphics heap by another than a raw view",
+    "per-frame bytes read raw",
+    "a texture where an array is declared",
+    "a typed buffer read raw",
+    "not made ready",
+];
+/// By single views and entries of bundles.
+static LACKING: [[AtomicU64; 9]; 2] = [const { [const { AtomicU64::new(0) }; 9] }; 2];
+/// Entries of bundles, and those found the old way.
+static ENTRIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn lacks(in_bundle: bool, why: Lack) {
+    LACKING[usize::from(in_bundle)][why as usize].fetch_add(1, Relaxed);
+}
+
+/// A bundle of `all` entries was bound, `old` of them from their records.
+pub(crate) fn entries(all: u64, old: u64) {
+    ENTRIES[0].fetch_add(all, Relaxed);
+    ENTRIES[1].fetch_add(old, Relaxed);
+}
+
+/// What the views without a source lack, as one line; none: nothing.
+fn lacking() -> Option<String> {
+    let mut line = String::new();
+    for (all, of) in LACKING.iter().zip(["single views", "entries of bundles"]) {
+        let counts = all.each_ref().map(|n| n.swap(0, Relaxed));
+        if counts.iter().any(|&n| n != 0) {
+            let whys: String = counts.iter().zip(LACKS).filter(|(n, _)| **n != 0).map(|(n, why)| format!(" [{why}: {n}]")).collect();
+            line += &format!(" {of}:{whys};");
+        }
+    }
+    let [all, old] = ENTRIES.each_ref().map(|n| n.swap(0, Relaxed));
+    if old != 0 {
+        line += &format!(" of {all} entries bound in bundles {old} were read from their records");
+    }
+    (!line.is_empty()).then_some(line)
+}
+
 /// `n` arguments of the kind numbered `kind` bound natively.
 pub(crate) fn took_many(kind: usize, n: u64) {
     if n != 0 {
@@ -266,7 +323,15 @@ pub(crate) fn elsewhere(kind: Kind, record: [u64; 4]) {
             if crate::heapfeed::holds(at, len) {
                 "the graphics heap, but too short or off 256 bytes"
             } else if crate::pieces::holds(at, len) {
-                "a piece"
+                if At::of(record).is_some() {
+                    "a piece, of which its fill kept nothing"
+                } else if !at.is_multiple_of(4) {
+                    "a piece, off 4 bytes"
+                } else if crate::pieces::large_of(at).is_none() {
+                    "a piece with no large buffer"
+                } else {
+                    "a piece, past the end of its large buffer"
+                }
             } else if crate::regions::owned(a, l) {
                 "memory the card owns"
             } else if crate::regions::in_wc_heap(a, l) {
@@ -315,6 +380,9 @@ pub(crate) fn report() {
         .collect();
     tracing::info!("native arguments ({:?}):{line}", mode());
     crate::draw::whole::report();
+    if let Some(line) = lacking() {
+        tracing::info!("native arguments, views without a source, by what they lack:{line}");
+    }
     let refused = crate::slotwords::refused();
     if !refused.is_empty() {
         tracing::info!("native arguments, stages whose table lists are made as before:{refused}");
@@ -329,6 +397,19 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_views_lack_is_said_once() {
+        lacks(true, Lack::Array);
+        lacks(true, Lack::Array);
+        lacks(false, Lack::Made);
+        entries(39, 2);
+        let line = lacking().unwrap();
+        assert!(line.contains("single views: [view not made: 1];"), "{line}");
+        assert!(line.contains("entries of bundles: [a texture where an array is declared: 2];"), "{line}");
+        assert!(line.contains("of 39 entries bound in bundles 2 were"), "{line}");
+        assert_eq!(lacking(), None);
+    }
 
     #[test]
     fn an_address_is_kept_whole_and_bound_where_it_may_be() {

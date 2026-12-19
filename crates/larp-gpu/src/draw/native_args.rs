@@ -3,7 +3,7 @@
 //! is bound as before, the others of its stage are not.
 
 use super::*;
-use crate::native::args::{Kind, Mode, Place, mode, took};
+use crate::native::args::{Kind, Lack, Mode, Place, mode, took};
 
 /// Whether argument `i` of a kind is among those bound natively.
 #[inline]
@@ -288,53 +288,82 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         staged_here: Option<(u32, u32)>,
         compute: bool,
-        (slot, entry, encoded_shape): (u8, u32, u8),
+        place: (u8, u32, u8),
         kind: ResourceType,
         in_bundle: bool,
         steady: &mut bool,
     ) -> Option<(u32, u32)> {
-        use crate::{descriptor::stage, slotwords};
         if mode() == Mode::Off {
             return None;
         }
-        slotwords::view(host, false)?;
-        let (base, slots) = staged_here?;
-        let (index, handle) = self.native_index(compute, slot, entry)?;
-        let e = slotwords::entry(host, index, handle, stage::moved(), &self.live)?;
+        let found = self.native_slot_or(list, host, staged_here, compute, place, kind, in_bundle, steady);
+        found.inspect_err(|&why| crate::native::args::lacks(in_bundle, why)).ok()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn native_slot_or(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        staged_here: Option<(u32, u32)>,
+        compute: bool,
+        (slot, entry, encoded_shape): (u8, u32, u8),
+        kind: ResourceType,
+        in_bundle: bool,
+        steady: &mut bool,
+    ) -> Result<(u32, u32), Lack> {
+        use crate::{descriptor::stage, slotwords};
+        slotwords::view(host, false).ok_or(Lack::Number)?;
+        let (base, slots) = staged_here.ok_or(Lack::Number)?;
+        let (index, handle) = self.native_index(compute, slot, entry).ok_or(Lack::Number)?;
+        let e = slotwords::entry(host, index, handle, stage::moved(), &self.live).ok_or(Lack::Number)?;
         let group = if kind == ResourceType::Uav { 1 } else { 0 };
         let raw = encoded_shape & 0x3F == 11;
+        let nothing = |s: &mut Self| {
+            let slot = s.null_view_of_shape(s.view_heap_key(), host, encoded_shape, kind);
+            slot.map(|slot| (slot, 0)).ok_or(Lack::Ready)
+        };
         match e.kind {
-            slotwords::VIEW if e.group == group => {}
+            slotwords::VIEW => {}
             // The engine filled it with no view: one of nothing, of the shape declared.
-            slotwords::NULL => {
-                return self.null_view_of_shape(self.view_heap_key(), host, encoded_shape, kind).map(|slot| (slot, 0));
+            slotwords::NULL => return nothing(self),
+            slotwords::BYTES if raw && group == 0 => {
+                return self.native_raw(list, host, index, in_bundle).ok_or(Lack::Ready);
             }
-            slotwords::BYTES if raw && group == 0 => return self.native_raw(list, host, index, in_bundle),
-            _ => return None,
+            slotwords::BYTES => return Err(Lack::Bytes),
+            slotwords::CONSTANTS | slotwords::ELSEWHERE => return Err(Lack::Constants),
+            slotwords::NULL_CONSTANTS => return Err(Lack::Nothing),
+            _ => return Err(Lack::Made),
         }
         let shape = if group == 1 { (encoded_shape & 0x3F) | crate::descriptor::host::UAV_SHAPE } else { encoded_shape & 0x7F };
         let (shown, shift) = host.slot_meta(e.word);
+        match fitting(shape, shown, self.flags.array_views) {
+            Fit::Same if e.group != group => return Err(Lack::Made),
+            Fit::Same => {}
+            Fit::Other => return nothing(self),
+            Fit::Remade(why) => return Err(why),
+        }
         // (Raw bytes of per-frame memory the old way shows through a view of its own.)
-        if shown != shape || raw && e.framed {
-            return None;
+        if raw && e.framed {
+            return Err(Lack::Framed);
         }
         let bias = if raw { u32::from(shift) } else { 0 };
         if mode() == Mode::Check {
             // (Made ready by the old way, which follows.)
-            return Some((e.word, bias));
+            return Ok((e.word, bias));
         }
         if e.framed {
-            return self.native_hold(list, Who::TableSrv).then_some((e.word, bias));
+            return self.native_hold(list, Who::TableSrv).then_some((e.word, bias)).ok_or(Lack::Ready);
         }
-        let n = stage::numbered_in(base, slots, e.word)?;
+        let n = stage::numbered_in(base, slots, e.word).ok_or(Lack::Number)?;
         let ready = |s: &mut Self| s.seen.named.test(n) && s.seen.ready(list, n, kind, e.texture).is_some();
         if !ready(self) {
             if !self.make_ready(list, kind, e.word, n, handle) {
-                return None;
+                return Err(Lack::Ready);
             }
             *steady &= ready(self);
         }
-        Some((e.word, bias))
+        Ok((e.word, bias))
     }
 
     /// The bound view heap, as the caches of slots name it.
@@ -371,12 +400,14 @@ impl State {
         Some((slot, bias))
     }
 
-    /// [`State::native_run`], counted.
+    /// A bundle with its entries' views by number; only those without one are
+    /// found in the records, each for itself.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn native_bundle(
         &mut self,
         list: &HostList,
         host: &crate::descriptor::host::HostHeap,
+        heap: &crate::descriptor::Heap,
         staged_here: Option<(u32, u32)>,
         compute: bool,
         bundle: &crate::pipeline::host::BundlePlan,
@@ -384,14 +415,17 @@ impl State {
         shifts_out: &mut u32,
         steady_out: &mut bool,
     ) -> Option<u32> {
-        let first = self.native_run(list, host, staged_here, compute, bundle, kind, shifts_out, steady_out);
-        took(Kind::Bundles, first.is_some());
+        let mut others = 0;
+        let first = self.native_run(list, host, staged_here, compute, bundle, kind, shifts_out, steady_out, Some((heap, &mut others)));
+        took(Kind::Bundles, first.is_some() && others == 0);
+        crate::native::args::entries(bundle.entries.len() as u64, others);
         first
     }
 
     /// Consecutive slots for a bundle, each entry's view by the number its
-    /// fill knew; a set met before is found again by those numbers. All of
-    /// the bundle or nothing.
+    /// fill knew; a set met before is found again by those numbers. An entry
+    /// without one is found the old way, and counted, with the heap `old`
+    /// names; without it the bundle is refused.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn native_run(
         &mut self,
@@ -403,15 +437,24 @@ impl State {
         kind: ResourceType,
         shifts_out: &mut u32,
         steady_out: &mut bool,
+        mut old: Option<(&crate::descriptor::Heap, &mut u64)>,
     ) -> Option<u32> {
+        let heap_key = self.view_heap_key();
         let mut inline: BundleSlots = [0; BUNDLE_INLINE];
         let mut wide = Vec::new();
         let slots = bundle_slots(bundle.count, &mut inline, &mut wide);
         let (mut shifts, mut steady) = (0, true);
         let all = resolve_bundle_entries(bundle, slots, &mut shifts, &mut steady, |slot, entry, shape, steady| {
-            self.native_slot(list, host, staged_here, compute, (slot, entry, shape), kind, true, steady)
+            if let Some(found) = self.native_slot(list, host, staged_here, compute, (slot, entry, shape), kind, true, steady) {
+                return Some(found);
+            }
+            let (heap, others) = old.as_mut()?;
+            **others += 1;
+            self.promoted_table_view_slot(
+                list, host, heap, heap_key, staged_here, compute, slot, entry, shape, kind, true, None, &mut false, steady,
+            )
         });
-        let first = if all { self.bundle_of(host, self.view_heap_key(), kind, slots) } else { None };
+        let first = if all { self.bundle_of(host, heap_key, kind, slots) } else { None };
         if first.is_some() {
             *shifts_out |= shifts;
             *steady_out &= steady;
@@ -475,6 +518,29 @@ impl State {
     }
 }
 
+/// How a view of shape `shown` serves where `shape` is declared, as
+/// [`State::promoted_table_view_slot`] takes it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fit {
+    Same,
+    /// It is made once more in the shape declared.
+    Remade(Lack),
+    /// It does not: a view of nothing is bound.
+    Other,
+}
+
+fn fitting(shape: u8, shown: u8, arrays: bool) -> Fit {
+    const UAV: u8 = crate::descriptor::host::UAV_SHAPE;
+    match (shape, shown) {
+        (a, b) if a == b => Fit::Same,
+        (_, 0) => Fit::Remade(Lack::Made),
+        (7, 2) | (0x47, 0x42) if arrays => Fit::Remade(Lack::Array),
+        (11, 10) => Fit::Remade(Lack::Typed),
+        (a, b) if a == UAV | 11 && b == UAV | 10 => Fit::Remade(Lack::Typed),
+        _ => Fit::Other,
+    }
+}
+
 /// A raw view of `len` bytes at `offset` of a buffer that has `left` from
 /// there on: from the 16 bytes below; its offset, its bytes and how many the
 /// shader adds.
@@ -500,6 +566,18 @@ mod tests {
         assert_eq!(raw_range(0x12C, 0x1000, 64), Some((0x120, 76, 12)));
         assert_eq!(raw_range(0x12C, 20, 64), Some((0x120, 32, 12)), "no further than the buffer");
         assert_eq!(raw_range(0x120, 0, 64), None);
+    }
+
+    #[test]
+    fn a_view_of_another_shape_is_remade_or_read_as_nothing() {
+        const UAV: u8 = crate::descriptor::host::UAV_SHAPE;
+        assert_eq!(UAV, 0x40, "the array shapes above are written with it");
+        assert_eq!([fitting(2, 2, true), fitting(UAV | 2, UAV | 2, true)], [Fit::Same; 2]);
+        assert_eq!([fitting(7, 2, true), fitting(UAV | 7, UAV | 2, true)], [Fit::Remade(Lack::Array); 2]);
+        assert_eq!([fitting(7, 2, false), fitting(2, 7, true)], [Fit::Other; 2], "no array is taken for one slice");
+        assert_eq!([fitting(11, 10, true), fitting(UAV | 11, UAV | 10, true)], [Fit::Remade(Lack::Typed); 2]);
+        assert_eq!([fitting(2, UAV | 2, true), fitting(UAV | 2, 2, true)], [Fit::Other; 2], "read and written apart");
+        assert_eq!(fitting(2, 0, true), Fit::Remade(Lack::Made), "what it shows is not known");
     }
 
     #[test]

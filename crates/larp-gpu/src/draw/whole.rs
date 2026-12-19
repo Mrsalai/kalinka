@@ -283,7 +283,7 @@ impl State {
                 if let Some(bundle) = bundle {
                     let mut more = 0;
                     let first =
-                        self.native_run(list, host, region, true, bundle, kind, &mut more, steady).ok_or(No::Bundle)?;
+                        self.native_run(list, host, region, true, bundle, kind, &mut more, steady, None).ok_or(No::Bundle)?;
                     *shifts |= more;
                     set.add(bundle.param, Arg::Table, host.gpu_handle(first).ptr);
                     set.kinds[Kind::Bundles as usize] += 1;

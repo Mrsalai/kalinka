@@ -10706,7 +10706,7 @@ impl State {
         match args::mode() {
             args::Mode::Off => {}
             args::Mode::On => {
-                if let Some(first) = self.native_bundle(list, host, staged_here, compute, bundle, kind, shifts_out, steady_out) {
+                if let Some(first) = self.native_bundle(list, host, heap, staged_here, compute, bundle, kind, shifts_out, steady_out) {
                     return Some(first);
                 }
             }
