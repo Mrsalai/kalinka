@@ -30,6 +30,7 @@ pub mod nvprofile;
 mod pix;
 mod made;
 mod heaps;
+pub use heaps::on_low_ram;
 mod refill;
 mod sparse;
 pub mod cardmem;
