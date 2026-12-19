@@ -233,30 +233,25 @@ impl At {
     /// Loads the open change of `handle` from the texture pack of the
     /// texinfo's archive (`larp_gpu::texload`); false: the title reads.
     fn load_packed(&self, handle: u64, texinfo: usize) -> bool {
-        use std::sync::Arc;
-        static PACKS: [OnceLock<Option<Arc<larp_gpu::texload::Open>>>; 256] = [const { OnceLock::new() }; 256];
         if !larp_gpu::texload::on() {
             return false;
         }
+        // Asked at every load: the title may put another archive at an index,
+        // and another file at the place of one it let go.
         // SAFETY: the title's texinfo; `tex_mip_file_object_q(file index)`
         // gives its archive, whose first field is the storage file.
-        let (index, position) = unsafe {
+        let (position, pack) = unsafe {
             // (The smallest levels lie at the texture's start.)
             let last = self.class(texinfo).entries().wrapping_sub(1);
-            (get::<u8>(texinfo + 4), self.call2(self.m.calls.file_offset, texinfo as u64, u64::from(last)))
+            let archive = self.call1(self.m.calls.file_object, u64::from(get::<u8>(texinfo + 4))) as usize;
+            let file = if archive == 0 { 0 } else { get::<usize>(archive) };
+            (
+                self.call2(self.m.calls.file_offset, texinfo as u64, u64::from(last)),
+                larp_hle::modules::dstorage::texture_pack_of(file),
+            )
         };
-        let known = &PACKS[usize::from(index)];
-        if known.get().is_none() {
-            // SAFETY: as above.
-            let found = unsafe {
-                let archive = self.call1(self.m.calls.file_object, u64::from(index)) as usize;
-                larp_hle::modules::dstorage::texture_pack_of(if archive == 0 { 0 } else { get::<usize>(archive) })
-            };
-            // (Not open yet: the title reads, and the next load asks again.)
-            let Some(found) = found else { return false };
-            let _ = known.set(found);
-        }
-        known.get().and_then(Option::as_ref).is_some_and(|open| layer::load_packed(handle, open, position))
+        // (Not open yet: the title reads, and the next load asks again.)
+        pack.flatten().is_some_and(|open| layer::load_packed(handle, &open, position))
     }
     fn take_storage(&self, texture: u64, from: u64) {
         // SAFETY: `tex_take_storage_or_release_deferred_q(texture, from)`.

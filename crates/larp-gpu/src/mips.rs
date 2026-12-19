@@ -1078,6 +1078,19 @@ pub fn load_packed(handle: u64, open: &Arc<crate::texload::Open>, position: u64)
         if (round(d.width), round(d.height), d.mips) != (round(record.width()), round(record.height()), record.mips()) {
             return Err("another description");
         }
+        // (A texture of another format of the same block size would be taken without a word.)
+        if crate::resource::family(hosted.desc().Format.0 as u32) != crate::resource::family(record.format()) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    title = hosted.desc().Format.0,
+                    pack = record.format(),
+                    position,
+                    "texture packs: the pack's texture has another format than the title's (said once)"
+                )
+            });
+            return Err("another format");
+        }
         // A handle whose earlier levels never came gets them all.
         let mut new = c.new;
         if new.1 < d.mips && !behind && shown.is_none_or(|base| base > new.1) {
