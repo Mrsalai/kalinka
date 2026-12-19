@@ -106,6 +106,14 @@ Run `.\vodka.exe config` to see the active data and cache paths. On Windows they
 
 Neural Rendering is experimental and off by default. It requires native Windows, an active upscaler and a current NVIDIA driver. Install the model under **System → Runtimes**. GeForce RTX 50 and recognized RTX PRO Blackwell workstation and laptop GPUs require a signed NVIDIA model and confirmation from NGX. GeForce RTX 20/30/40 and recognized RTX A-series and RTX Ada workstation and laptop GPUs prefer the signed model and can use the SHA-256-verified openNR fallback with driver 610.88 or newer. A model number alone, such as RTX 5000, does not identify the architecture.
 
+### Experimental external OptiScaler bridge (Windows)
+
+This opt-in experiment is for user-installed external files only. It
+does not authenticate those files; version-resource names are advisory.
+Use a trusted private portable installation, and read the
+[setup, trust boundary and verification notes](OPTISCALER-EXPERIMENTAL.md)
+before enabling it.
+
 ### Native DLSS Frame Generation on RTX 20/30/40/50 (Built-in MFG-Unlocker)
 
 On NVIDIA RTX GPUs (including RTX 20/30/40 series), the launcher integrates [Universal MFG-Unlocker v1.7.3](https://github.com/dashdogy/MFG-Unlocker) directly alongside NVIDIA Streamline so you get **native DLSS Frame Generation (2×–4×) + NVIDIA Reflex** with much higher visual quality than FSR Frame Generation:

@@ -359,7 +359,8 @@ impl From<&str> for Refused {
 
 static API: OnceLock<Result<Api, Refused>> = OnceLock::new();
 
-// The executable opts in only after validating the external files and INI.
+// The executable opts in only after checking external version names and INI.
+// The version names are advisory, not proof of authenticity.
 // This is the configured XeFG output, not proof of actual presentation.
 static OPTISCALER_OUTPUT: OnceLock<u32> = OnceLock::new();
 pub fn enable_optiscaler(output_multiplier: u32) {
@@ -669,6 +670,8 @@ fn load(device: &ID3D12Device) -> Result<Api, Refused> {
         return Err(Refused { cause: Cause::Files, why: format!("no {}", interposer.display()) });
     }
     verify_signature(&interposer)?;
+    // The opt-in external route does not rely on a native NVIDIA NGX cache.
+    // It skips that path check, but preserves the interposer signature check.
     if !crate::host::on_wine() && optiscaler_output().is_none() {
         use std::path::{Path, PathBuf};
         let cache = crate::dlss::registry_text(
@@ -721,7 +724,8 @@ fn load(device: &ID3D12Device) -> Result<Api, Refused> {
         )
     };
     // Kept for the run: Streamline may read the preferences' strings later.
-    // Its own folder first, then DLSS's (the module's comment).
+    // Its own folder first, then the trusted executable folder in the
+    // opt-in OptiScaler experiment, then DLSS's (the module's comment).
     let dlss = std::env::var_os("LARP_DLSS_PATH").filter(|p| !p.is_empty());
     let opti_dir = optiscaler_output().and_then(|_| std::env::current_exe().ok())
         .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));

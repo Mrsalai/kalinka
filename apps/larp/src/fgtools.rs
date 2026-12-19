@@ -2,7 +2,8 @@
 //! LARP integration by gamingwithhomie (commit 2b07e5f93bf0af585d4f0e3b13f5239364b95411).
 //! Community method credited upstream to maraciuca and ProcyonVan.
 //! In VODKA this route requires a deliberate portable installation opt-in.
-//! Identification is not a signature check; use only trusted user-provided DLLs.
+//! Identification matches self-reported version strings only, not a signature
+//! or hash. It cannot authenticate a DLL. Use only trusted user-provided files.
 
 use std::path::Path;
 
@@ -112,9 +113,9 @@ fn identify_rsrc(rsrc: &[u8]) -> Option<Tool> {
     )
 }
 
-/// The tool the file at `path` is, by its version resource; `None` for any
-/// other file, and for one that cannot be read. Reads the headers and the
-/// `.rsrc` section only; nothing is loaded or run.
+/// The tool the file at `path` names in its version resource; `None` if
+/// no supported name is found or the file cannot be read. Reads the headers
+/// and `.rsrc` only; does not load, run or authenticate the file.
 pub fn identify(path: &Path) -> Option<Tool> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
@@ -239,13 +240,13 @@ pub fn start(load: impl Fn(&Path) -> Result<(), u32>) -> anyhow::Result<()> {
         // A proxy can be imported before main. Removing the marker alone
         // does not disable it: refuse to use potentially spoofed DXGI IDs.
         anyhow::ensure!(identify(&dll) != Some(Tool::OptiScaler),
-            "OptiScaler dxgi.dll is present without vodka-optiscaler.txt; remove the proxy or explicitly enable the experiment");
+            "dxgi.dll names OptiScaler in its version resource, but vodka-optiscaler.txt is absent; use a clean runtime folder or explicitly enable the experiment");
         return Ok(());
     }
     anyhow::ensure!(!std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1"),
         "OptiScaler experiment is enabled but native mods are disabled; remove the marker or enable mods");
     anyhow::ensure!(identify(&dll) == Some(Tool::OptiScaler),
-        "OptiScaler experiment requires a recognized user-installed OptiScaler dxgi.dll beside vodka.exe");
+        "OptiScaler experiment requires a user-installed dxgi.dll naming OptiScaler in its version resource; DLL authenticity is not verified");
     let ini = std::fs::read_to_string(dir.join("OptiScaler.ini"))?;
     let config = parse_ini(&ini);
     anyhow::ensure!(config.route() == Route::ThroughStreamline
@@ -261,11 +262,14 @@ pub fn start(load: impl Fn(&Path) -> Result<(), u32>) -> anyhow::Result<()> {
     anyhow::ensure!(!(plugin_found && proxy_found),
         "Remove the duplicate MFG Unlocker: use the OptiScaler ASI plugin OR winmm.dll, not both");
     if each > 1 {
-        anyhow::ensure!(plugin_found || proxy_found, "XeMFG needs a user-installed, recognized MFG Unlocker");
+        anyhow::ensure!(plugin_found || proxy_found, "XeMFG needs a user-installed DLL or ASI plugin naming MFG Unlocker in its version resource; file authenticity is not verified");
         anyhow::ensure!(!plugin_found || ini_true(&ini, "plugins", "loadasiplugins"),
             "Set [Plugins] LoadAsiPlugins=true in OptiScaler.ini for the ASI installation");
     }
-    // Before VODKA creates a device, explicitly load the identified proxy.
+    // Check-to-load is not atomic; the user must control the installation
+    // folder and its contents. A matching version string is not authentication.
+    tracing::warn!("OptiScaler: external files are selected by self-reported version names, not authenticated; use only trusted files in a private installation folder");
+    // Before VODKA creates a device, explicitly load the named proxy.
     // LoadLibrary on its full path is idempotent if Windows already loaded it.
     load(&dll).map_err(|code| anyhow::anyhow!("OptiScaler dxgi.dll load failed (Windows error {code})"))?;
     if proxy_found {
@@ -304,6 +308,18 @@ mod tests {
         assert_eq!(good.interpolation, Some(3));
         assert_eq!(parse_ini("[FrameGen]\nEnabled=false\nFGInput=dlssg\nFGOutput=xefg").route(), Route::Off);
         assert_eq!(parse_ini("[FrameGen]\nEnabled=true\nFGInput=fsrfg\nFGOutput=xefg").route(), Route::ItsOwn);
+    }
+    #[test]
+    fn version_resource_names_are_advisory() {
+        // A synthetic byte string is enough to claim a supported product.
+        // This is intentional classification, not a trusted signature.
+        let resource: Vec<u8> = "ProductName\0OptiScaler\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(identify_rsrc(&resource), Some(Tool::OptiScaler));
+        assert_eq!(identify_rsrc(&resource[..4]), None);
+        assert_eq!(rsrc_range(&[0x4d, 0x5a]), None);
     }
     #[test]
     fn version_names_are_not_filenames_and_plugin_opt_in_is_explicit() {
