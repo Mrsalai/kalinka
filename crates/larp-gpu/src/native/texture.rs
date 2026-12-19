@@ -130,11 +130,14 @@ impl Shape {
 pub const WORDS: usize = 14;
 
 /// The resource description the engine gives the device for `shape`, bound as
-/// `bind`: what `00C4B030(out, shape, 0, bind, 0)` writes, its first 56 bytes.
+/// `bind`: what `00C4B030(out, shape, 0, bind, 0)` writes, its first 56 bytes,
+/// as the engine's measuring of it (`00ABFAE0`) leaves them: that gives a volume
+/// with no layout yet one of its own (`00ABFD4B` to `00ABFD57`).
 pub fn describe(shape: &Shape, bind: u16) -> [u32; WORDS] {
     /// `61EDB14`: the power of two of samples, by the engine's number less 1.
     const SAMPLES: [u32; 17] = [1, 2, 3, 4, 0, 0, 1, 1, 2, 0, 1, 2, 3, 1, 2, 3, 4];
     const ROWS: u32 = 0x100;
+    const VOLUME: u32 = 4;
     let format = u32::from(shape.format());
     let of_depth = matches!(format, 0x14 | 0x28 | 0x37 | 0x76);
     let planes = matches!(format, 0x14 | 0x76);
@@ -146,7 +149,7 @@ pub fn describe(shape: &Shape, bind: u16) -> [u32; WORDS] {
             height = 1;
             (2, 1)
         }
-        3 => (4, 1),
+        3 => (VOLUME, 1),
         _ => (3, 1 << SAMPLES.get(usize::from(shape.samples().wrapping_sub(1))).copied().unwrap_or(0)),
     };
 
@@ -187,6 +190,9 @@ pub fn describe(shape: &Shape, bind: u16) -> [u32; WORDS] {
         }
     } else if bind & 0xE0 == WRITTEN && shape.tiling() == 0xFF && shape.kind() == 1 {
         layout = 0x102;
+    }
+    if dimension == VOLUME && layout == 0 {
+        layout = 0x105;
     }
 
     let mut out = [0; WORDS];
@@ -486,7 +492,12 @@ mod tests {
         let rows = shape([64, 64, 1], 1, 28, 0, 0, 1, [0; 3]);
         assert_eq!(fields(describe(&rows, 0x28)), [3, 64, 64, 0x1_0001, 28, 1, 0x100, 0x30_0001]);
         let volume = shape([160, 90, 64], 3, 10, 0xFF, 3, 1, [1, 0, 0]);
-        assert_eq!(fields(describe(&volume, 0x88)), [4, 160, 90, 0x1_0040, 10, 1, 0, 4]);
+        assert_eq!(fields(describe(&volume, 0x88)), [4, 160, 90, 0x1_0040, 10, 1, 0x105, 4]);
+        // As one run of the title had it.
+        let seen = Shape([33, 0, 33, 0, 33, 0, 3, 10, 255, 0, 1, 0, 0, 0]);
+        assert_eq!(fields(describe(&seen, 0x88))[..7], [4, 33, 33, 0x1_0021, 10, 1, 0x105]);
+        let rows = shape([8, 8, 8], 3, 10, 0, 0, 1, [1, 0, 0]);
+        assert_eq!(fields(describe(&rows, 8))[6], 0x100, "one in rows stays so");
         let line = shape([256, 7, 2], 0, 10, 0xFF, 0, 1, [1, 0, 0]);
         assert_eq!(fields(describe(&line, 8)), [2, 256, 1, 0x1_0002, 10, 1, 0, 0]);
         let blocks = shape([130, 61, 1], 1, 98, 0xFF, 1, 8, [0; 3]);
