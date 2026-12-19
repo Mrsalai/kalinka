@@ -13135,6 +13135,18 @@ impl Host {
         Ok((marks, last))
     }
 
+    /// Each host queue's fence value signalled last: every list submitted so
+    /// far finishes on the card by these (`crate::resource` eviction).
+    pub(crate) fn signalled_now(&self) -> [u64; 2] {
+        [0, 1].map(|q| self.signalled[q].load(Ordering::Acquire))
+    }
+
+    /// Each host queue's fence value the card has completed.
+    pub(crate) fn completed_now(&self) -> [u64; 2] {
+        // SAFETY: plain queries.
+        [0, 1].map(|q| unsafe { self.fences[q].GetCompletedValue() })
+    }
+
     /// Whether host queue `of` still has work signalled above `floor` that
     /// the card has not completed, checked without taking the `waited` or line locks.
     fn has_flights(&self, of: usize, floor: u64) -> bool {
@@ -14605,6 +14617,9 @@ impl Host {
                 Err(e) if dred_hw_on() => text.push_str(&format!("; no page-fault data ({e})")),
                 _ => {}
             }
+            // Title textures evicted for room, and whether the fault lies in one.
+            let eviction = crate::resource::eviction_at_removal(&text);
+            text.push_str(&eviction);
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.
             let crumbs = match crumbs {
