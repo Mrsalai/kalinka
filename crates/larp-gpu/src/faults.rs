@@ -8,6 +8,7 @@
 //! `picture faults [switches]: <what>: since the last line (since the start)`.
 
 mod fill;
+pub(crate) mod late;
 pub(crate) mod rest;
 
 pub(crate) use fill::fresh;
@@ -54,9 +55,18 @@ pub enum Switch {
     /// Pieces of the texture heaps taken again right after they came back
     /// ([`rest`]).
     PieceRest,
+    /// Title memory that changed between a list's recording and its
+    /// submission ([`late`]).
+    LateReads,
 }
 
-const SWITCHES: [&str; 4] = ["LARP_CUT_CACHES", "LARP_DESCRIPTOR_HOLDS", "LARP_TEXTURE_FILL", "LARP_PIECE_REST"];
+const SWITCHES: [&str; 5] = [
+    "LARP_CUT_CACHES",
+    "LARP_DESCRIPTOR_HOLDS",
+    "LARP_TEXTURE_FILL",
+    "LARP_PIECE_REST",
+    "LARP_LATE_READS",
+];
 
 /// What `switch` is set to.
 #[inline]
@@ -132,6 +142,7 @@ pub(crate) fn report() {
         })
         .collect();
     tracing::info!("picture faults [{set}]:{}", said(&counts));
+    late::report();
 }
 
 /// The counts that were ever other than 0.

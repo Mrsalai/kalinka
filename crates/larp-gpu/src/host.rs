@@ -16164,6 +16164,7 @@ impl HostList {
             return FillDisposition::AtClose;
         }
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, from));
+        crate::faults::late::asked(dst, src, len, std::panic::Location::caller());
         if src == original { FillDisposition::DeferredOriginal } else { FillDisposition::Redirected }
     }
 
@@ -16978,6 +16979,7 @@ impl HostList {
                         crate::safecopy::count_step(made, crate::safecopy::how::CARD, len);
                         continue;
                     }
+                    crate::faults::late::runs(dst as *const u8, src as *const u8, len);
                     copies.begin(len);
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Steps);
                     // Its source in place where views the runtime mapped
