@@ -1297,9 +1297,24 @@ impl Feed {
         if self.direct == 0 {
             return Ok(false);
         }
-        // Buffered small writes hold older bytes: queue them first (marked
-        // pending, so `may` below holds the stripe if they overlap).
-        self.flush_pending(made)?;
+        // Buffered small writes hold older bytes: flush only when they can
+        // overlap or bridge into `[from, to)` so unrelated direct writes keep
+        // small-write coalescing intact and avoid upload-staging cuts under `FEED`.
+        let rel_from = (from - start) as u64;
+        let rel_to = (to - start) as u64;
+        let pad = if self.cards_own.is_empty() { 0 } else { coalesce_gap() };
+        if !self.pending_small.is_empty()
+            && pending_conflicts(
+                &self.pending_small,
+                self.pending_min_at,
+                self.pending_max_end,
+                rel_from,
+                rel_to,
+                pad,
+            )
+        {
+            self.flush_pending(made)?;
+        }
         if !direct::may(from - start, to - start) {
             return Ok(false);
         }
@@ -2517,7 +2532,10 @@ pub fn written(address: usize, len: usize, event: Event) {
         let direct = if in_place.is_empty() {
             None
         } else {
-            Some((direct::write_order(), direct::writing(in_place.len())))
+            Some((
+                direct::write_order(in_place.iter().map(|&(from, _, len)| (from - start, from - start + len))),
+                direct::writing(in_place.len()),
+            ))
         };
         drop(feed);
         held.finish();
