@@ -204,7 +204,7 @@ fn count(hit: bool, size: usize, memory: bool) {
         MEMORY.fetch_add(1, Relaxed);
     }
     let requests = REQUESTS.fetch_add(1, Relaxed) + 1;
-    if requests % 1024 == 0 {
+    if requests.is_multiple_of(1024) {
         tracing::info!(
             requests,
             memory = MEMORY.load(Relaxed),

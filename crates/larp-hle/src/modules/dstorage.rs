@@ -1546,10 +1546,7 @@ impl Scheduler {
             }
         }
         let mut lanes = self.lock();
-        loop {
-            let Some(lane) = lanes.lanes.get(&id) else {
-                break;
-            };
+        while let Some(lane) = lanes.lanes.get(&id) {
             let mut batch = pending.lock().unwrap_or_else(|e| e.into_inner());
             if batch.closed {
                 break;

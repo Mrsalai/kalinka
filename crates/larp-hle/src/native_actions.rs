@@ -732,7 +732,7 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
         }
 
         let subscribed = KBM_SUBSCRIBED.load(Ordering::Acquire);
-        let due_scan = FORCE_RESCAN.swap(false, Ordering::AcqRel) || frame % SCAN_CADENCE == 0;
+        let due_scan = FORCE_RESCAN.swap(false, Ordering::AcqRel) || frame.is_multiple_of(SCAN_CADENCE);
 
         // SAFETY: acquires the control system's own lock around control/source-map reads & patches.
         unsafe {

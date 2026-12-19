@@ -894,7 +894,7 @@ mod tests {
         pools[VEH_COMP_TAGS * 2] = pool_buf.as_ptr() as u64;
         pools[VEH_COMP_TAGS * 2 + 1] = elem_size;
 
-        let mut hashes = vec![0x1111_1111u32; 40];
+        let mut hashes = [0x1111_1111u32; 40];
         hashes[37] = VEH_TAG_WHEELCHAIR; // word 1, bit 5
 
         let mut table = vec![0u64; 8];

@@ -2017,8 +2017,8 @@ mod tests {
         let mut files = load(&store, &dir.0).expect("load store");
         let file = fake_file("G:\\data\\batch.rpf");
 
-        let a: Vec<u8> = (0..8192u32).map(|i| (i * 13 & 0xff) as u8).collect();
-        let b: Vec<u8> = (0..(WRITE_MERGE_MAX + 4096)).map(|i| (i * 29 & 0xff) as u8).collect();
+        let a: Vec<u8> = (0..8192u32).map(|i| ((i * 13) & 0xff) as u8).collect();
+        let b: Vec<u8> = (0..(WRITE_MERGE_MAX + 4096)).map(|i| ((i * 29) & 0xff) as u8).collect();
         let batch = vec![
             make_entry(&file, 0x100, &a),
             make_entry(&file, 0x100, &a), // intra-batch duplicate

@@ -1020,14 +1020,14 @@ fn set_thread_priority(
     // SAFETY: the host accepted this handle. A failed ID query returns zero.
     if mmcss && unsafe { GetThreadId(thread) == GetCurrentThreadId() } {
         if priority < THREAD_PRIORITY_TIME_CRITICAL {
-            if TITLE_ATTEMPTED.replace(false) {
-                if let Some(guard) = TITLE_AUDIO.take() {
-                    drop(guard);
-                    // Re-apply the lowered priority in case MMCSS revert restored TIME_CRITICAL.
-                    let _ = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(
-                        thread, clamped,
-                    );
-                }
+            if TITLE_ATTEMPTED.replace(false)
+                && let Some(guard) = TITLE_AUDIO.take()
+            {
+                drop(guard);
+                // Re-apply the lowered priority in case MMCSS revert restored TIME_CRITICAL.
+                let _ = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(
+                    thread, clamped,
+                );
             }
         } else {
             ensure_title_audio(priority, register);
