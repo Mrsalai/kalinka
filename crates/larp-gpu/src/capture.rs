@@ -408,6 +408,8 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
+pub(crate) mod kept;
+
 /// Records a copy of `texture` (in the copy-source state) into a
 /// readback buffer.
 pub(crate) fn read_back(
@@ -474,8 +476,27 @@ fn read_back_of(
             .ok()?;
         let buffer = buffer?;
         crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &buffer);
+        copy_into(list, texture, sub, &buffer, footprint);
+        Some((buffer, footprint))
+    }
+}
+
+/// Records a copy of `texture` (in the copy-source state) into `buffer`, which
+/// [`read_back`] made for one like it.
+///
+/// # Safety
+/// An open list; both live until it has run.
+unsafe fn copy_into(
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    sub: u32,
+    buffer: &ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    // SAFETY: locations naming live resources.
+    unsafe {
         let to = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(&buffer),
+            pResource: std::mem::transmute_copy(buffer),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                 PlacedFootprint: footprint,
@@ -489,7 +510,6 @@ fn read_back_of(
             },
         };
         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-        Some((buffer, footprint))
     }
 }
 

@@ -18951,7 +18951,8 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let photo = crate::capture::photo::claim_pending();
         let diagnostic_capture = crate::capture::wanted(frame);
-        let read_now = diagnostic_capture || crate::capture::listed(frame) || photo.is_some();
+        let keeps = crate::capture::kept::on();
+        let read_now = diagnostic_capture || crate::capture::listed(frame) || photo.is_some() || keeps;
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         crate::sharpen::trim_disabled();
@@ -19069,6 +19070,10 @@ impl Host {
                     crate::capture::read_back(&self.device, list, &back)
                 })
                 .flatten();
+            if keeps {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                crate::capture::kept::record(&self.device, list, &back, frame);
+            }
             let scene_capture = (diagnostic_capture && !diagnostic_composed)
                 .then(|| crate::capture::read_back(&self.device, list, texture))
                 .flatten();
