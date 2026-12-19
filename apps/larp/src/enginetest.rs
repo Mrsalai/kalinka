@@ -121,6 +121,11 @@ unsafe fn ready() {
         for (at, value) in MADE {
             put(engine(at), [value, 0x8000_0000]);
         }
+        // A list opened: ours, and the reset of what is bound, which is the
+        // engine's. (The rest takes lists from pools the title has made.)
+        put(engine(0x18_8430), [0x48u8, 0xB8]);
+        put(engine(0x18_8432), opened as *const () as usize);
+        put(engine(0x18_843A), [0xFFu8, 0xE0]);
         // The waits' shared state, likewise.
         put(engine(0x71C_1398), 0x8000_0000u32);
     }
@@ -135,7 +140,20 @@ impl Dice {
     }
 }
 
+/// In place of the engine's opening of a list (`00188430`).
+extern "system" fn opened(holder: usize) -> u64 {
+    say(3, vec![holder as u64]);
+    // SAFETY: the holder of a context made here, and the engine's function.
+    unsafe {
+        put(holder + 0x48, LIST.get());
+        let bind_heaps: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(0x4E4_CA80));
+        bind_heaps(holder)
+    }
+}
+
 thread_local! {
+    /// The list this test's contexts get.
+    static LIST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SAID: RefCell<Vec<(usize, Vec<u64>)>> = const { RefCell::new(Vec::new()) };
 }
 pub(crate) fn said() -> Vec<(usize, Vec<u64>)> {
@@ -209,6 +227,11 @@ extern "system" fn items<const AT: usize, const BYTES: usize>(_: usize, n: u32, 
 extern "system" fn item<const AT: usize, const BYTES: usize>(_: usize, at: *const u8) {
     say(AT, unsafe { words(at, if at.is_null() { 0 } else { BYTES }) });
 }
+/// A shading rate and its two combiners.
+extern "system" fn rate(_: usize, rate: u32, combiners: *const [u32; 2]) {
+    let [a, b] = unsafe { *combiners };
+    say(0x3F0, vec![u64::from(rate), u64::from(a), u64::from(b)]);
+}
 extern "system" fn root<const AT: usize>(_: usize, slot: u32, address: u64) {
     say(AT, vec![u64::from(slot), address]);
 }
@@ -253,6 +276,7 @@ pub(crate) fn fake_list() -> Vec<u64> {
         (0x170, root::<0x170> as *const ()),
         (0x180, vertex_buffers as *const ()),
         (0x258, plain::<0x258, 1> as *const ()),
+        (0x3F0, rate as *const ()),
         (0x60, run::<0x60, 4> as *const ()),
         (0x68, run::<0x68, 5> as *const ()),
         (0x70, run::<0x70, 3> as *const ()),
@@ -327,6 +351,7 @@ impl World {
             put(table + 0x10, engine(0x5EB_2130));
             put(c, table);
             put(c + 0x1_27C8, self.list.as_ptr() as usize);
+            LIST.set(self.list.as_ptr() as usize);
             put(c + 0x1_220C, u8::from(dice.roll(8) != 0));
             put(c + 0x1_2295, dice.roll(3) as u8);
             put(c + 0xD, dice.roll(2) as u8);

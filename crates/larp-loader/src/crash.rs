@@ -132,6 +132,16 @@ pub fn log_crash(text: &str) {
     let _ = std::io::stderr().write_all(text.as_bytes());
 }
 
+/// Ends the process for a reason of ours, which is said first: a line of the
+/// log alone is written by another thread, and lost where the process ends
+/// right behind it.
+#[cold]
+pub fn stop(why: &str) -> ! {
+    let thread = std::thread::current();
+    log_crash(&format!("larp: stopped on thread {:?}: {why}", thread.name().unwrap_or("?")));
+    std::process::abort()
+}
+
 fn open_crash_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .create(true)

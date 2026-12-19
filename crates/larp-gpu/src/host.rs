@@ -2118,6 +2118,16 @@ pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
 }
 
+/// Ends the run where the layer cannot go on, with the reason said by the
+/// runtime's report first (a line of the log alone may not be written any more).
+#[cold]
+pub(crate) fn give_up(why: &str) -> ! {
+    match ON_FAILURE.get() {
+        Some(report) => report(why),
+        None => std::process::abort(),
+    }
+}
+
 /// What the runtime prints with the diagnostics report, after the GPU side's
 /// lines (`larp-hle`: the storage module's counts, the settings
 /// manager's update), in the order they were added.

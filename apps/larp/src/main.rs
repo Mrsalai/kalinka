@@ -4,6 +4,8 @@
 //! the user's cache directory (outside the repository).
 
 mod agility;
+mod asyncpool;
+mod asyncuse;
 mod census;
 mod copyback;
 mod evidence;

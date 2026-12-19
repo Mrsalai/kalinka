@@ -74,7 +74,7 @@ unsafe fn put<T>(at: usize, value: T) {
 /// said, then the process stops.
 fn stop(what: &str, why: &str) -> ! {
     tracing::error!("copies back: {what}: {why}; stopping");
-    std::process::abort()
+    larp_loader::stop(&format!("copies back: {what}: {why}"))
 }
 
 impl At {
