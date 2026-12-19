@@ -88,19 +88,16 @@ fn workstation_card(model: &[&str]) -> Option<Card> {
 }
 
 fn card_for_adapter(vendor_id: u32, device_id: u32, wine: bool, name: &str) -> Option<Card> {
-    let by_name = card(Vendor::from(vendor_id), wine, name);
-    if wine {
-        return None;
-    }
-    match crate::vendor::nvidia_arch_name(vendor_id, device_id) {
-        Some("blackwell") => Some(Card::Blackwell),
-        Some("ada") => Some(Card::Ada),
-        // Turing includes non-RTX TU116/TU117 and Ampere includes MX570/CMP,
-        // so preserve name-based RTX eligibility while keeping a renamed
-        // Turing or Ampere card from being promoted to Ada or Blackwell.
-        Some("turing" | "ampere") => by_name.map(|_| Card::Legacy),
+    // Keep name-based RTX eligibility (and #3824 name-shape checks) intact so
+    // non-RTX or datacenter-branded adapters never gain eligibility, while
+    // letting the PCI device ID determine the silicon generation.
+    let by_name = card(Vendor::from(vendor_id), wine, name)?;
+    Some(match crate::vendor::nvidia_arch_name(vendor_id, device_id) {
+        Some("blackwell") => Card::Blackwell,
+        Some("ada") => Card::Ada,
+        Some("turing" | "ampere") => Card::Legacy,
         _ => by_name,
-    }
+    })
 }
 
 fn card(vendor: Vendor, wine: bool, name: &str) -> Option<Card> {
@@ -997,18 +994,26 @@ mod tests {
             card_for_adapter(0x10de, 0x2520, false, "NVIDIA GeForce RTX 5060 Laptop GPU"),
             Some(Card::Legacy)
         );
-        // Non-RTX Turing stays ineligible even with its real PCI device ID.
+        // Non-RTX Turing and datacenter/malformed names stay ineligible even with known PCI IDs.
         assert_eq!(
             card_for_adapter(0x10de, 0x21c4, false, "GeForce GTX 1660 SUPER"),
             None
         );
-        // Genuine Ada and Blackwell PCI IDs win over renamed strings.
+        assert_eq!(
+            card_for_adapter(0x10de, 0x26b5, false, "NVIDIA L40"),
+            None
+        );
+        assert_eq!(
+            card_for_adapter(0x10de, 0x2684, false, "GeForce RTX 4090fake"),
+            None
+        );
+        // Genuine Ada and Blackwell PCI IDs override the generation on eligible RTX names.
         assert_eq!(
             card_for_adapter(0x10de, 0x2684, false, "NVIDIA GeForce RTX 5090"),
             Some(Card::Ada)
         );
         assert_eq!(
-            card_for_adapter(0x10de, 0x2b85, false, "Custom Display Adapter"),
+            card_for_adapter(0x10de, 0x2b85, false, "NVIDIA GeForce RTX 4090"),
             Some(Card::Blackwell)
         );
         // Unknown PCI IDs preserve existing name classification, while Wine/non-NVIDIA stay excluded.
