@@ -75,6 +75,39 @@ struct Live {
 
 static LIVE: OnceLock<Live> = OnceLock::new();
 
+/// Where the title's array at `rva` of the image at `base` is now: moved, if it
+/// has an element for each recording thread and there are more of these than the
+/// build has. Code of ours that reads such an array asks here.
+pub(crate) fn home(base: usize, rva: usize) -> usize {
+    LIVE.get().and_then(|live| moved(live.table.tables, &live.homes, rva)).unwrap_or(base + rva)
+}
+
+fn moved(tables: &[Table], homes: &[usize], rva: usize) -> Option<usize> {
+    tables.iter().zip(homes).find(|(t, _)| (t.rva..t.rva + t.len).contains(&rva)).map(|(t, home)| home + rva - t.rva)
+}
+
+#[test]
+fn an_array_is_asked_for_where_it_was_moved_to() {
+    let tables = larp_game::hooks::hooks(crate::flush::BUILD).and_then(|h| h.subrender).expect("this build").tables;
+    let homes: Vec<usize> = (0..tables.len()).map(|i| 0x10_0000 * (i + 1)).collect();
+    assert_eq!(moved(tables, &homes, tables[1].rva + 8), Some(0x20_0008));
+    assert_eq!(moved(tables, &homes, 0x1000), None);
+    // And no code of ours names one by its place in the image.
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for file in std::fs::read_dir(source).unwrap().map(|f| f.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "rs")) {
+        if file.file_stem().is_some_and(|s| s.to_string_lossy().starts_with("subrender")) {
+            continue;
+        }
+        for line in std::fs::read_to_string(&file).unwrap().lines().filter(|l| !l.contains("MOVED")) {
+            for number in line.split("0x").skip(1) {
+                let digits: String = number.chars().filter(|c| *c != '_').take_while(char::is_ascii_hexdigit).collect();
+                let at = usize::from_str_radix(&digits, 16).unwrap_or(0);
+                assert_eq!(moved(tables, &homes, at), None, "{}: {line}", file.display());
+            }
+        }
+    }
+}
+
 /// The element of an added thread (its number among the added ones, its
 /// index byte) in an array addressed by `by`.
 fn element(by: By, k: usize, index: u8) -> usize {
@@ -3910,11 +3943,12 @@ extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
         };
         out_rdi.write(target_rdi);
     }
-    match role {
+    // Where the title goes on, which a rebuilt image has elsewhere.
+    larp_loader::rebuilt::to_new(match role {
         4 => base + 0x015B_5120,
         3 => base + 0x015B_63AB,
         _ => base + 0x015B_5C3C,
-    }
+    })
 }
 
 /// Called by `larp_light_at_5120` (`0x15b5120: call 0x50ccb70`, right after
@@ -3982,7 +4016,7 @@ extern "C" fn on_p11_at_58(this_ptr: usize) -> usize {
             p11_track_scene_uav(gctx, scene_uav(), limit, track);
         }
     }
-    base + 0x0125_90B2
+    larp_loader::rebuilt::to_new(base + 0x0125_90B2)
 }
 
 type TrackScene = extern "system" fn(usize, u8, usize, *const u8, u16);
@@ -4759,12 +4793,12 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     LIGHT_SET_VP_TARGET.store(base + 0x0500_3EE0, Ordering::Release);
     LIGHT_5120_TARGET.store(base + 0x050C_CB70, Ordering::Release);
     LIGHT_63B4_TARGET.store(base + 0x052D_22E0, Ordering::Release);
-    LIGHT_3F_RESUME.store(base + SITE_LIGHT_3F.rva + 5, Ordering::Release);
-    LIGHT_5120_RESUME.store(base + SITE_LIGHT_5120.rva + 5, Ordering::Release);
-    LIGHT_49_RESUME.store(base + SITE_LIGHT_49.rva + 5, Ordering::Release);
-    LIGHT_63B4_RESUME.store(base + SITE_LIGHT_63B4.rva + 5, Ordering::Release);
-    P11_58_RESUME.store(base + SITE_P11_58.rva + 5, Ordering::Release);
-    P11_6D_RESUME.store(base + SITE_P11_6D.rva + 5, Ordering::Release);
+    LIGHT_3F_RESUME.store(larp_loader::rebuilt::to_new(base + SITE_LIGHT_3F.rva + 5), Ordering::Release);
+    LIGHT_5120_RESUME.store(larp_loader::rebuilt::to_new(base + SITE_LIGHT_5120.rva + 5), Ordering::Release);
+    LIGHT_49_RESUME.store(larp_loader::rebuilt::to_new(base + SITE_LIGHT_49.rva + 5), Ordering::Release);
+    LIGHT_63B4_RESUME.store(larp_loader::rebuilt::to_new(base + SITE_LIGHT_63B4.rva + 5), Ordering::Release);
+    P11_58_RESUME.store(larp_loader::rebuilt::to_new(base + SITE_P11_58.rva + 5), Ordering::Release);
+    P11_6D_RESUME.store(larp_loader::rebuilt::to_new(base + SITE_P11_6D.rva + 5), Ordering::Release);
 
     let call = |f: usize| SiteHook::Call(f);
     let jump = |f: usize| SiteHook::Jump(f);

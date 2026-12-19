@@ -29,6 +29,7 @@ mod detour;
 pub mod ps5_rumble;
 pub mod vehicle_notch;
 mod hooks;
+pub mod largepages;
 pub mod prepare;
 mod after;
 pub mod rebuilt;

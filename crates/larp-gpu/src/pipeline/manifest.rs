@@ -68,6 +68,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // The title's code at other addresses: the same code.
     "LARP_REBUILT_IMAGE",
     "LARP_REBUILT_PLACES",
+    "LARP_REBUILT_LINKS",
+    "LARP_LARGE_PAGES",
     // These waits affect command recording only, never the pipeline description.
     "LARP_RTAS_COPY_BARRIER",
     // Profile storage is independent of pipeline descriptions. The actual
@@ -172,6 +174,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SUBRENDER_ASYNC",
     "LARP_NATIVE_FRAME_VIEWS",
     "LARP_NATIVE_SEAM",
+    "LARP_NATIVE_LIST",
     "LARP_NATIVE_VIEWS",
     "LARP_PRODUCER_EVERY",
     "LARP_PRODUCER_TRACE",

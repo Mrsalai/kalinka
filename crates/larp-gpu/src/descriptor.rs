@@ -180,6 +180,17 @@ struct HeapSnapshot {
     generation: u64,
 }
 
+/// Every descriptor heap there is, by address range: where a record may be
+/// written ([`in_heaps`]).
+static ALL_HEAPS: std::sync::RwLock<Vec<(u64, u64)>> = std::sync::RwLock::new(Vec::new());
+
+/// Whether each of `slots` is the place of a record of `bytes` in a heap of the
+/// title's.
+pub(crate) fn in_heaps(slots: impl IntoIterator<Item = u64>, bytes: u64) -> bool {
+    let heaps = ALL_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    slots.into_iter().all(|at| heaps.iter().any(|&(start, end)| at >= start && at < end && end - at >= bytes))
+}
+
 /// A reset can run while the title destroys a descriptor heap. Pin just
 /// the host heap for the scan, without reading through a title pointer or
 /// holding a registry lock while waiting for individual slots.
@@ -494,6 +505,12 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 
 impl Drop for Heap {
     fn drop(&mut self) {
+        {
+            let mut all = ALL_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = all.iter().position(|&(start, _)| start == self.start) {
+                all.swap_remove(i);
+            }
+        }
         if self.desc.shader_visible() {
             let at = std::ptr::from_ref::<Heap>(self) as usize;
             SHADER_HEAPS.change(|heaps| heaps.retain(|&(_, _, h)| h != at));
@@ -2637,6 +2654,7 @@ pub(crate) extern "system" fn create_heap(
         host: std::sync::OnceLock::new(),
         pending: Default::default(),
     });
+    ALL_HEAPS.write().unwrap_or_else(|e| e.into_inner()).push((start, start + size));
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         SHADER_HEAPS.change(|heaps| heaps.push((start, start + size, at)));

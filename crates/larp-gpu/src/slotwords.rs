@@ -340,6 +340,8 @@ pub(crate) struct Entry {
     pub(crate) settled: bool,
     /// Its fill had no number for it: found at a bind.
     pub(crate) late: bool,
+    /// The number kept there stood no more, and another was found.
+    pub(crate) again: bool,
     /// 0: shader resource, 1: unordered access, 2: constants.
     pub(crate) group: u32,
 }
@@ -376,6 +378,7 @@ pub(crate) fn entry(host: &HostHeap, index: u32, handle: u64, moved: u64, live: 
     let at = TWIN.get()?.get(index as usize)?;
     let mut slot = at.load(Acquire);
     let late = kind_of(slot) == NOT_MADE;
+    let was = slot as u32;
     if asks_again(slot, moved, |word| {
         // The slot of any thread's set that shows it and has not ended. (Asked only of its own
         // set, eight threads wrote the number over one another's at each bind.)
@@ -421,7 +424,7 @@ pub(crate) fn entry(host: &HostHeap, index: u32, handle: u64, moved: u64, live: 
         }
     }
     let (kind, word) = (kind_of(slot), slot as u32);
-    Some(Entry { kind, word, texture: slot & TEXTURE != 0, framed: slot & FRAMED != 0, settled: slot & SETTLED != 0, late, group: (slot >> 37 & 3) as u32 })
+    Some(Entry { kind, word, texture: slot & TEXTURE != 0, framed: slot & FRAMED != 0, settled: slot & SETTLED != 0, late, again: word != was, group: (slot >> 37 & 3) as u32 })
 }
 
 /// Writes `number` for the card by `write`, which says what is kept there
@@ -673,10 +676,9 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
         return;
     }
     let twin = &f.twin[first..first + all];
-    // The whole table's word is gone while its entries change; the sets of per-frame views
-    // that had ended before any of them is asked for.
+    // The whole table's word is gone while its entries change.
     let whole = f.wholes.get(first);
-    let sets = crate::descriptor::stage::sets_ended();
+    let mut sets: smallvec::SmallVec<[u64; SETS]> = smallvec::SmallVec::new();
     if let Some(w) = whole {
         w[0].store(0, Release);
         fence(SeqCst);
@@ -743,7 +745,18 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
             {
                 crate::native::ready::unnumbered(r, group, among(late));
             }
-            if !all_of_it.take(entry_of(kind, flags, group)) {
+            let mut entry = entry_of(kind, flags, group);
+            // A view of per-frame memory is good while its set is, which the table names.
+            if whole.is_some() && kind == VIEW && flags & FRAMED != 0 && group != 1 {
+                let set = match known {
+                    Known::Bytes(.., ref r) | Known::View(ref r) => crate::descriptor::stage::set_of(word, r),
+                    _ => None,
+                };
+                if !set.is_some_and(|set| named_set(&mut sets, set, all)) {
+                    entry = crate::native::complete::Entry::Alone;
+                }
+            }
+            if !all_of_it.take(entry) {
                 open[k / 64] |= 1 << (k % 64);
             }
             named[k / 64] |= 1 << (k % 64);
@@ -764,10 +777,26 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
     if let Some(w) = whole {
         // (A table has a slot for each word of these at least.)
         (0..all.div_ceil(64)).for_each(|at| f.wholes[first + at][2].store(open[at], Relaxed));
-        w[1].store(sets, Relaxed);
+        (0..sets.len()).for_each(|at| f.wholes[first + at][1].store(sets[at], Relaxed));
+        all_of_it.sets = sets.len() as u8;
         w[0].store(all_of_it.pack(moved), Release);
     }
     count_here(0, entries, since.map_or(0, |s| s.elapsed().as_nanos() as u64));
+}
+
+/// The most sets a table names; a view in another is looked at.
+const SETS: usize = 8;
+
+/// Whether `set` is among those a table of `slots` slots names, now if not before.
+fn named_set(sets: &mut smallvec::SmallVec<[u64; SETS]>, set: u64, slots: usize) -> bool {
+    if sets.iter().any(|&s| crate::descriptor::stage::same_set(s, set)) {
+        return true;
+    }
+    let room = sets.len() < SETS.min(slots);
+    if room {
+        sets.push(set);
+    }
+    room
 }
 
 /// What an entry of that number is to its whole table.
@@ -788,26 +817,36 @@ fn entry_of(kind: usize, flags: u64, group: usize) -> crate::native::complete::E
 /// state's list. Where it has entries that are not final, [`open_now`] is asked.
 #[inline]
 pub(crate) fn whole(index: u32, moved: u64) -> Result<Whole, Not> {
-    let [word, sets, _] = FIXED.get().and_then(|f| f.wholes.get(index as usize)).ok_or(Not::Unknown)?;
+    let wholes = FIXED.get().map_or(&[][..], |f| f.wholes);
+    let [word, ..] = wholes.get(index as usize).ok_or(Not::Unknown)?;
     let now = word.load(Acquire);
     let table = Whole::of(now, moved)?;
-    let then = sets.load(Acquire);
-    if table.framed && then != crate::descriptor::stage::sets_ended() {
+    let stands = |at: usize| wholes.get(index as usize + at).is_some_and(|w| crate::descriptor::stage::set_stands(w[1].load(Acquire)));
+    if !(0..usize::from(table.sets)).all(stands) {
         return Err(Not::SetEnded);
     }
-    // (A fill meanwhile: the count may be of the one after.)
+    // (A fill meanwhile: the sets may be of the one after.)
     if word.load(Relaxed) == now { Ok(table) } else { Err(Not::Unknown) }
 }
 
 /// Of the entries `bits` names and `picks`, in the table whose first slot is
 /// `index`: none is one its fill left open, or each such has been found since and
-/// is final now. Whether one of those is a view of per-frame memory.
-pub(crate) fn open_now(index: u32, moved: u64, bits: &[u64], picks: impl Iterator<Item = u32>) -> Result<bool, Not> {
+/// is final now, for the state `live`. Whether one of those is a view of per-frame
+/// memory. The records of the table lie from `handle` on.
+pub(crate) fn open_now(index: u32, handle: u64, moved: u64, live: &crate::descriptor::stage::Live, bits: &[u64], picks: impl Iterator<Item = u32>) -> Result<bool, Not> {
     let f = FIXED.get().ok_or(Not::Unknown)?;
     let open = |at: usize| f.wholes.get(index as usize + at).map_or(u64::MAX, |w| w[2].load(Acquire));
     let mut framed = false;
     let mut one = |k: u32| {
-        framed |= final_now(f.twin.get((index + k) as usize).map_or(0, |t| t.load(Acquire)), moved)?;
+        let slot = f.twin.get((index + k) as usize).map_or(0, |t| t.load(Acquire));
+        if final_now(slot, moved)? {
+            framed = true;
+            let record = crate::descriptor::record_words(handle + u64::from(k) * 32);
+            let Some(DecodedRecord::Staged(r)) = crate::descriptor::record_from_words(record) else { return Err(Not::SetEnded) };
+            if !crate::descriptor::stage::framed_as(slot as u32, &r, live) {
+                return Err(Not::SetEnded);
+            }
+        }
         Ok(())
     };
     for (at, &word) in bits.iter().enumerate().filter(|(_, w)| **w != 0) {
@@ -821,10 +860,6 @@ pub(crate) fn open_now(index: u32, moved: u64, bits: &[u64], picks: impl Iterato
         if open(k as usize / 64) >> (k % 64) & 1 != 0 {
             one(k)?;
         }
-    }
-    // (The slot found is of a set that had not ended: it stands while none has since the fill.)
-    if framed && f.wholes[index as usize][1].load(Acquire) != crate::descriptor::stage::sets_ended() {
-        return Err(Not::SetEnded);
     }
     Ok(framed)
 }
@@ -847,13 +882,12 @@ fn final_now(slot: u64, moved: u64) -> Result<bool, Not> {
 /// under the count of now, once, and its word left as a fill does.
 pub(crate) fn judge_again(host: &HostHeap, index: u32, handle: u64, moved: u64, live: &crate::descriptor::stage::Live) {
     let Some(f) = FIXED.get() else { return };
-    let Some([word, sets, _]) = f.wholes.get(index as usize) else { return };
+    let Some([word, ..]) = f.wholes.get(index as usize) else { return };
     let was = word.load(Acquire);
     let entries = (was >> 16) as u16;
     if was == 0 || Whole::under(was, moved) {
         return;
     }
-    let ended = crate::descriptor::stage::sets_ended();
     let mut table = Whole { entries, ..Whole::default() };
     for k in 0..u32::from(entries) {
         if f.twin.get((index + k) as usize).is_none_or(|t| t.load(Acquire) == 0) {
@@ -861,13 +895,17 @@ pub(crate) fn judge_again(host: &HostHeap, index: u32, handle: u64, moved: u64, 
         }
         let at = handle + u64::from(k) * 32;
         let Some(e) = entry(host, index + k, at, moved, live) else { return };
-        if !table.take(entry_of(e.kind, flags_of(e.texture, e.framed, e.settled), e.group as usize)) {
+        // (The sets beside the word are a fill's alone: these are asked one by one.)
+        let now = match entry_of(e.kind, flags_of(e.texture, e.framed, e.settled), e.group as usize) {
+            crate::native::complete::Entry::View { framed: true, written: false, .. } => crate::native::complete::Entry::Alone,
+            now => now,
+        };
+        if !table.take(now) {
             // (Never cleared here: a fill meanwhile knows better, and one left open too
             // many is looked at.)
             f.wholes[(index + k / 64) as usize][2].fetch_or(1 << (k % 64), Release);
         }
     }
-    sets.store(ended, Relaxed);
     // (A fill since: its word stands.)
     if word.compare_exchange(was, table.pack(moved), Release, Relaxed).is_ok() {
         crate::native::complete::judged_again();
@@ -895,13 +933,17 @@ pub(crate) fn bytes_among(first: u32, bits: &[u64], every: bool, most: u32) -> b
 
 /// With the check: an entry of a complete table beside its record, which a look
 /// at it found to have number `word`.
-pub(crate) fn entry_checked(host: &HostHeap, index: u32, handle: u64, kept: &Entry) -> Option<String> {
+pub(crate) fn entry_checked(host: &HostHeap, index: u32, handle: u64, kept: &Entry, live: &crate::descriptor::stage::Live) -> Option<String> {
     let record = crate::descriptor::record_words(handle);
     let (kind, word, flags) = number(host, record);
     let differs = match kept.kind {
         NULL | NULL_CONSTANTS | CONSTANTS | BYTES | PIECE => kind != kept.kind || word != kept.word && kind != NULL_CONSTANTS,
-        // (Per-frame: any set's slot that shows it.)
-        VIEW if kept.framed => false,
+        // Per-frame: any set's slot that shows it, and has not ended; the one the fill left.
+        VIEW if kept.framed && kept.again => true,
+        VIEW if kept.framed => match crate::descriptor::record_from_words(record) {
+            Some(DecodedRecord::Staged(r)) => !crate::descriptor::stage::framed_as(kept.word, &r, live),
+            _ => true,
+        },
         VIEW => kind != VIEW || word != kept.word || flags & SETTLED == 0,
         _ => true,
     };
@@ -942,8 +984,8 @@ struct Fixed {
     /// (`crate::native::args::At`).
     places: &'static [[AtomicU64; 2]],
     /// With `LARP_NATIVE_COMPLETE`, at a table's first slot: its word
-    /// (`crate::native::complete`), and the sets that had ended at its fill; and
-    /// at its first slots, a word for 64 entries: which were not final then.
+    /// (`crate::native::complete`); and at its first slots, the sets its views of
+    /// per-frame memory are in, and a word for 64 entries: which were not final then.
     wholes: &'static [[AtomicU64; 3]],
 }
 static FIXED: OnceLock<Fixed> = OnceLock::new();
@@ -1163,6 +1205,18 @@ mod tests {
                 assert!(asks_again(slot, moved + 1, |_| true), "settled or not, it stands until a view moves");
             }
         }
+    }
+
+    #[test]
+    fn a_table_names_each_set_once_and_no_more_than_it_has_room_for() {
+        let set = |slot: u64, serial: u64| slot << 46 | serial;
+        let mut sets = smallvec::SmallVec::new();
+        assert!(named_set(&mut sets, set(5, 1), 2) && named_set(&mut sets, set(9, 1), 2), "one slot speaks for its set");
+        assert!(named_set(&mut sets, set(1, 2), 2));
+        assert!(!named_set(&mut sets, set(2, 3), 2), "a table of two slots");
+        assert_eq!(sets[..], [set(5, 1), set(1, 2)]);
+        assert!((3..=8).all(|n| named_set(&mut sets, n, 100)) && !named_set(&mut sets, 9, 100));
+        assert!(named_set(&mut sets, set(7, 8), 100), "one already named");
     }
 
     #[test]

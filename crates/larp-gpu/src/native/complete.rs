@@ -11,7 +11,7 @@
 //! | Constants in memory with an address of ours, on 256 bytes | The slot of a view of them where they lie, which holds their buffer for the run | - |
 //! | Constants or bytes of the graphics heap | Its one buffer on the card is the only copy, and lives as long as the run | - |
 //! | A view to read of a texture or of a buffer in memory of the card's own (`stage::Quick::settled`) | Its slot shows it; layouts are the engine's barriers' (`crate::barriers`); the order against other queues' writes is the engine's fences', and the layer's own copies wait for all that is in the air (`crate::host` `graphics_send`) | A change of what it shows or its release: both move `stage::moved` |
-//! | A typed view of per-frame memory | The slot of the thread's set it was made in | The set's end: `stage::sets_ended` |
+//! | A view of per-frame memory | The slot of the thread's set it was made in | The set's end: the table names the sets its views are in, and a bind asks whether those stand (`stage::set_stands`); another thread's end of a frame is nothing to it |
 //!
 //! A slot named by a complete table is not given back, nor what it shows let go,
 //! while a list is live that may have bound it (`crate::descriptor::stage`, "The
@@ -84,6 +84,8 @@ pub(crate) enum Entry {
     /// Constants outside the graphics heap.
     Elsewhere,
     NotMade,
+    /// A view of per-frame memory whose set the table does not name.
+    Alone,
 }
 
 /// Why a table is not complete, or not any more.
@@ -126,6 +128,8 @@ pub(crate) struct Whole {
     pub(crate) fed: bool,
     pub(crate) bytes: bool,
     pub(crate) framed: bool,
+    /// How many sets its views of per-frame memory are in.
+    pub(crate) sets: u8,
     pub(crate) not: Option<Not>,
 }
 
@@ -151,6 +155,7 @@ impl Whole {
             Entry::View { .. } => Some(Not::Unsettled),
             Entry::Elsewhere => Some(Not::Elsewhere),
             Entry::NotMade => Some(Not::NotMade),
+            Entry::Alone => Some(Not::SetEnded),
         };
         self.not = self.not.or(not);
         not.is_none()
@@ -163,6 +168,7 @@ impl Whole {
     pub(crate) fn pack(self, moved: u64) -> u64 {
         let bit = |is: bool, at: u32| u64::from(is) << at;
         moved << Self::STAMP
+            | u64::from(self.sets) << 32
             | u64::from(self.entries) << 16
             | self.not.map_or(0, |n| n as u64 + 1) << 8
             | bit(self.framed, 3)
@@ -180,7 +186,7 @@ impl Whole {
     /// was not final at the fill (`slotwords::open_now` says whether one a stage
     /// reads is among those, and still is not).
     pub(crate) fn of(word: u64, moved: u64) -> Result<Self, Not> {
-        const ALL: [Not; 5] = [Not::Unknown, Not::NotMade, Not::Elsewhere, Not::Written, Not::Unsettled];
+        const ALL: [Not; 7] = [Not::Unknown, Not::NotMade, Not::Elsewhere, Not::Written, Not::Unsettled, Not::Moved, Not::SetEnded];
         if word & Self::KNOWN == 0 {
             return Err(Not::Unknown);
         }
@@ -192,7 +198,7 @@ impl Whole {
             n => Some(ALL.get(n as usize - 1).copied().unwrap_or(Not::Unknown)),
         };
         let bit = |at: u32| word >> at & 1 != 0;
-        Ok(Self { entries: (word >> 16) as u16, fed: bit(1), bytes: bit(2), framed: bit(3), not })
+        Ok(Self { entries: (word >> 16) as u16, fed: bit(1), bytes: bit(2), framed: bit(3), sets: (word >> 32) as u8, not })
     }
 
     /// Whether a stage may read it so: `most` entries from its first on.
@@ -276,6 +282,7 @@ pub(crate) fn report() {
         n[STAGES + 2],
         n[ALONE]
     );
+    tracing::info!("native tables, the view heap: {}", crate::descriptor::host::slots_said());
 }
 
 #[cfg(test)]
@@ -293,10 +300,11 @@ mod tests {
     #[test]
     fn one_entry_that_is_not_final_keeps_the_table_from_it() {
         let good = [Entry::Nothing, Entry::Constants, Entry::Bytes, SETTLED, FRAMED];
-        assert_eq!(of(&good), Whole { entries: 5, fed: true, bytes: true, framed: true, not: None });
+        assert_eq!(of(&good), Whole { entries: 5, fed: true, bytes: true, framed: true, sets: 0, not: None });
         let bad = [
             (Entry::NotMade, Not::NotMade),
             (Entry::Elsewhere, Not::Elsewhere),
+            (Entry::Alone, Not::SetEnded),
             (Entry::View { framed: false, settled: false, written: false }, Not::Unsettled),
             // Written is never settled, whatever it is of.
             (Entry::View { framed: false, settled: true, written: true }, Not::Written),
@@ -323,7 +331,7 @@ mod tests {
         for fed in [false, true] {
             for bytes in [false, true] {
                 for framed in [false, true] {
-                    let w = Whole { entries: u16::MAX, fed, bytes, framed, not: None };
+                    let w = Whole { entries: u16::MAX, fed, bytes, framed, sets: if framed { u8::MAX } else { 0 }, not: None };
                     assert_eq!(Whole::of(w.pack(u64::MAX), u64::MAX), Ok(w));
                 }
             }

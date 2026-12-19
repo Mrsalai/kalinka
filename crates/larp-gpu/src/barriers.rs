@@ -2153,6 +2153,39 @@ pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch
     coalesce_batches(batches, coalesce_list_barriers(), |batch| batch.record(list));
 }
 
+/// What the host would be told for a title call `(count, groups)` now, in one
+/// number: the barriers, the textures they name and the twins' copies.
+pub(crate) fn told(compute: bool, count: u32, groups: *const u8) -> u64 {
+    thread_local! {
+        static READ: std::cell::RefCell<Read> = Default::default();
+    }
+    fn bytes<T>(of: &[T]) -> &[u8] {
+        // SAFETY: plain numbers without padding, or with none of it unset.
+        unsafe { std::slice::from_raw_parts(of.as_ptr().cast(), size_of_val(of)) }
+    }
+    READ.with_borrow_mut(|read| {
+        use std::hash::Hasher;
+        self::read(count, groups, read);
+        read.prepare_for_list(compute);
+        let mut hash = std::hash::DefaultHasher::new();
+        hash.write(bytes(&read.kept));
+        for t in &read.textures {
+            hash.write(bytes(&[t.sync, t.access, t.layout]));
+            hash.write_usize(t.resource as usize);
+            hash.write(bytes(&t.sub));
+            hash.write_u32(t.flags);
+        }
+        for (into, at, twin, sub) in &read.twins {
+            hash.write_usize(usize::from(*into) | at << 1);
+            hash.write_usize(std::sync::Arc::as_ptr(twin) as usize);
+            hash.write(bytes(sub));
+        }
+        read.twin_waits.iter().for_each(|t| hash.write_usize(std::sync::Arc::as_ptr(t) as usize));
+        (read.textures.clear(), read.copies.clear(), read.twins.clear(), read.twin_waits.clear());
+        hash.finish()
+    })
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,

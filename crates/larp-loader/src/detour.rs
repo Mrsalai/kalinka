@@ -66,11 +66,15 @@ pub enum DetourError {
     Protect(usize),
     #[error("the code at {0:#x} is off: the title runs from a rebuilt image already")]
     Rebuilt(usize),
+    #[error("the rebuilt image's slot for the function at {0:#x} is taken or cannot be written")]
+    Linked(usize),
 }
 
 /// Puts `hook` in place of the function at `target`, whose first bytes are
 /// `displaced`, and stores in `original` what to call for the function as
 /// it was (same signature), before the first call can reach the hook.
+/// In a rebuilt image with a slot for the function, the hook goes into that
+/// and no code is written (`crate::rebuilt`).
 /// `rip_relative` holds the offsets in `displaced` of the 32-bit
 /// displacements of RIP-relative operands. On an error the function is as
 /// it was.
@@ -101,6 +105,10 @@ pub unsafe fn detour(
     // SAFETY: mapped code, by contract.
     if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != displaced {
         return Err(DetourError::OtherCode(target));
+    }
+    if let Some(linked) = crate::rebuilt::link(target, hook) {
+        original.store(linked.map_err(|_| DetourError::Linked(target))?, Ordering::Release);
+        return Ok(());
     }
     let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
     let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
@@ -238,6 +246,9 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
     // SAFETY: mapped code, by contract.
     if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != entry {
         return Err(DetourError::OtherCode(target));
+    }
+    if let Some(linked) = crate::rebuilt::link(target, hook) {
+        return linked.map(drop).map_err(|_| DetourError::Linked(target));
     }
     let jump = reach(target, hook)?;
     // SAFETY: the function's first bytes, by contract, made writable for the

@@ -27,6 +27,8 @@ pub struct PreparedImage {
     pub file_hash: blake3::Hash,
     /// Where the code of a rebuilt image went (`crate::rebuilt`).
     pub rebuilt: Option<crate::rebuilt::Map>,
+    /// The moved code of a rebuilt image, if it is to lie on large pages.
+    pub apart: Option<crate::largepages::Apart>,
 }
 
 impl PreparedImage {
@@ -120,6 +122,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         original_hash: hash,
         file_hash: hash,
         rebuilt: None,
+        apart: None,
     })
 }
 

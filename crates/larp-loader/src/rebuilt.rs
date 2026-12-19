@@ -16,6 +16,12 @@
 //! they are and who called. Only the first byte of each instruction becomes a
 //! trap: some of our code reads the numbers in the engine's instructions, and
 //! finds them as they were.
+//!
+//! Some functions the rebuild made ready to be linked: whatever names one of
+//! them goes to a jump through a slot in the image's data. [`crate::detour()`]
+//! and [`crate::replace`] put our function into the slot and write no code;
+//! the engine's is there beside, whole, for who wants to call it. A slot that
+//! nobody fills gets the engine's function.
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -39,6 +45,13 @@ const MAGIC: &[u8; 8] = b"LARPMAP1";
 /// With a fourth number for each range: its length now, if its code is
 /// another than the original's, or 0.
 const WITH_OTHERS: &[u8; 8] = b"LARPMAP2";
+/// And in the highest bit of it whether something outside the image may
+/// reach the range by the original's address.
+const WITH_MARKS: &[u8; 8] = b"LARPMAP3";
+/// The same with functions to link behind the ranges: how many, for each its
+/// old offset, its entry, its slot and its name's length, then the names.
+const WITH_LINKS: &[u8; 8] = b"LARPMAP4";
+const REACHED: u32 = 1 << 31;
 const PAGE: u32 = 0x1000;
 /// `jmp [rip+0]`, followed by the address.
 const JUMP: [u8; 6] = [0xFF, 0x25, 0, 0, 0, 0];
@@ -54,12 +67,25 @@ struct Moved {
     /// How long it is now, if the rebuild put other code in its place. Then
     /// only its begin means the same in both.
     other: Option<u32>,
+    /// Whether it gets its jump before the title starts: nothing in the image
+    /// names it, so something outside does (the scripts their functions), or
+    /// the rebuild was told that our code calls it.
+    reached: bool,
 }
 
 impl Moved {
     fn new_len(&self) -> u32 {
         self.other.unwrap_or(self.len)
     }
+}
+
+/// A function to link: `entry` is a jump through `slot`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Link {
+    old: u32,
+    entry: u32,
+    slot: u32,
+    name: String,
 }
 
 /// Where the code of a rebuilt image went, as offsets in the image.
@@ -71,12 +97,16 @@ pub struct Map {
     moved: Vec<Moved>,
     /// The same by new offset.
     back: Vec<Moved>,
+    /// By old offset.
+    links: Vec<Link>,
 }
 
 impl Map {
     fn parse(bytes: &[u8]) -> Result<Self> {
-        let others = bytes.starts_with(WITH_OTHERS);
-        let magic = if others { WITH_OTHERS } else { MAGIC };
+        let linked = bytes.starts_with(WITH_LINKS);
+        let marks = linked || bytes.starts_with(WITH_MARKS);
+        let others = marks || bytes.starts_with(WITH_OTHERS);
+        let magic = if linked { WITH_LINKS } else if marks { WITH_MARKS } else if others { WITH_OTHERS } else { MAGIC };
         let body = bytes.strip_prefix(magic.as_slice()).context("not an address map")?;
         let (hash, body) = body.split_first_chunk::<32>().context("a short address map")?;
         let mut words = body.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
@@ -86,10 +116,26 @@ impl Map {
         let moved = (0..count)
             .map(|_| {
                 let (old, len, new) = (next()?, next()?, next()?);
-                let other = if others { Some(next()?).filter(|&len| len != 0) } else { None };
-                Ok(Moved { old, len, new, other })
+                let last = if others { next()? } else { 0 };
+                let (len_now, reached) = if marks { (last & !REACHED, last & REACHED != 0) } else { (last, false) };
+                let other = Some(len_now).filter(|&len| len != 0);
+                Ok(Moved { old, len, new, other, reached })
             })
             .collect::<Result<Vec<_>>>()?;
+        let mut links = Vec::new();
+        if linked {
+            let many = next()? as usize;
+            let heads = 12 + 16 * count + 4;
+            let mut names = many.checked_mul(16).and_then(|len| body.get(heads + len..)).context("a short address map")?;
+            for _ in 0..many {
+                let (old, entry, slot, len) = (next()?, next()?, next()?, next()? as usize);
+                let (name, rest) = names.split_at_checked(len).context("a short address map")?;
+                names = rest;
+                links.push(Link { old, entry, slot, name: String::from_utf8_lossy(name).into_owned() });
+            }
+            let known = |l: &Link| moved.binary_search_by_key(&l.old, |m: &Moved| m.old).is_ok();
+            ensure!(links.iter().all(known) && links.windows(2).all(|w| w[0].old < w[1].old), "a link to no function");
+        }
         let mut back = moved.clone();
         back.sort_unstable_by_key(|m| m.new);
         let apart = |a: u32, len: u32, b: u32| a.checked_add(len).is_some_and(|end| end <= b);
@@ -97,7 +143,7 @@ impl Map {
             && moved.windows(2).all(|w| apart(w[0].old, w[0].len, w[1].old))
             && back.windows(2).all(|w| apart(w[0].new, w[0].new_len(), w[1].new));
         ensure!(sound, "the address map's ranges overlap");
-        Ok(Self { original: blake3::Hash::from_bytes(*hash), text: start..end, moved, back })
+        Ok(Self { original: blake3::Hash::from_bytes(*hash), text: start..end, moved, back, links })
     }
 
     fn unit(&self, rva: u32) -> Option<Moved> {
@@ -105,13 +151,25 @@ impl Map {
         Some(self.moved[i]).filter(|m| rva - m.old < m.len)
     }
 
+    fn link(&self, rva: u32) -> Option<&Link> {
+        self.links.binary_search_by_key(&rva, |l| l.old).ok().map(|i| &self.links[i])
+    }
+
+    /// Where what names or calls `rva` has to go: a function to link is
+    /// entered by its slot.
     fn to_new(&self, rva: u32) -> u32 {
+        if let Some(link) = self.link(rva) {
+            return link.entry;
+        }
         // The inside of a unit with other code is nowhere else.
         let there = self.unit(rva).filter(|m| m.other.is_none() || rva == m.old);
         there.map_or(rva, |m| m.new + (rva - m.old))
     }
 
     fn to_old(&self, rva: u32) -> u32 {
+        if let Some(link) = self.links.iter().find(|l| l.entry == rva) {
+            return link.old;
+        }
         let i = self.back.partition_point(|m| m.new <= rva);
         let found = i.checked_sub(1).map(|i| self.back[i]).filter(|m| rva - m.new < m.new_len());
         found.map_or(rva, |m| if m.other.is_some() { m.old } else { m.old + (rva - m.new) })
@@ -130,11 +188,12 @@ pub fn prepare_rebuilt(bytes: &[u8], original: blake3::Hash) -> Result<PreparedI
         .find(|s| s.name.trim_end_matches('\0') == SECTION)
         .context("the image holds no address map")?;
     let at = section.file_offset as usize;
-    let map = Map::parse(bytes.get(at..at + section.virtual_size as usize).context("the address map is cut off")?)?;
+    let map = Map::parse(bytes.get(at..at + section.virtual_size.min(section.file_size) as usize).context("the address map is cut off")?)?;
     ensure!(map.original == original, "it was made from another executable ({})", map.original.to_hex());
     prepared.file_hash = prepared.original_hash;
     prepared.original_hash = original;
     prepared.rebuilt = Some(map);
+    prepared.apart = crate::largepages::Apart::of(bytes, &prepared.info);
     Ok(prepared)
 }
 
@@ -147,6 +206,8 @@ struct Live {
     /// Which pages of the old code hold jumps by now.
     pages: Vec<AtomicBool>,
     filling: Mutex<()>,
+    /// For each function to link, whether its slot holds ours.
+    linked: Vec<AtomicBool>,
 }
 
 static LIVE: OnceLock<Live> = OnceLock::new();
@@ -196,6 +257,7 @@ pub(crate) fn mapped(base: usize, map: &Map) -> Result<()> {
         started: AtomicBool::new(false),
         pages: (0..pages).map(|_| AtomicBool::new(false)).collect(),
         filling: Mutex::new(()),
+        linked: map.links.iter().map(|_| AtomicBool::new(false)).collect(),
     };
     *live.before.lock().unwrap_or_else(|e| e.into_inner()) = live.old_code().to_vec();
     if LIVE.set(live).is_err() {
@@ -215,6 +277,49 @@ pub fn to_old(address: usize) -> usize {
     through(address, Map::to_old)
 }
 
+/// Links `hook` in the place of the function at `target`, where the rebuilt
+/// image has a slot for it, and gives where the engine's own is. `None`: it
+/// has none, and a hook has to be written. An error: the slot is taken.
+/// Before the title starts.
+pub(crate) fn link(target: usize, hook: usize) -> Option<Result<usize>> {
+    let live = LIVE.get()?;
+    let rva = live.rva(target)?;
+    let i = live.map.links.binary_search_by_key(&rva, |l| l.old).ok()?;
+    if live.linked[i].swap(true, Ordering::AcqRel) {
+        return Some(Err(anyhow::anyhow!("it is linked already")));
+    }
+    let own = live.base + live.map.unit(rva)?.new as usize;
+    // SAFETY: a slot in the mapped image's data; no title code runs yet.
+    Some(unsafe { write(live.base + live.map.links[i].slot as usize, &hook.to_le_bytes()) }.map(|()| own))
+}
+
+/// Gives the slots nobody filled the engine's functions, and says which have
+/// ours. `LARP_REBUILT_LINKS=all` stops the start if one was left.
+fn settle_links(live: &Live) -> Result<()> {
+    let (mut ours, mut engine) = (Vec::new(), Vec::new());
+    for (link, linked) in live.map.links.iter().zip(&live.linked) {
+        if linked.load(Ordering::Acquire) {
+            ours.push(link.name.as_str());
+            continue;
+        }
+        engine.push(link.name.as_str());
+        let unit = live.map.unit(link.old).context("a link to no function")?;
+        let own = live.base + unit.new as usize;
+        // SAFETY: as in `link`.
+        unsafe { write(live.base + link.slot as usize, &own.to_le_bytes())? };
+    }
+    if live.map.links.is_empty() {
+        return Ok(());
+    }
+    tracing::info!(linked = ours.len(), names = ours.join(", "), "rebuilt image: functions of ours linked in");
+    if !engine.is_empty() {
+        tracing::info!(count = engine.len(), names = engine.join(", "), "rebuilt image: the engine's own run where ours could be linked");
+        let all = std::env::var("LARP_REBUILT_LINKS").is_ok_and(|v| v == "all");
+        ensure!(!all, "LARP_REBUILT_LINKS=all: nothing was linked for {}", engine.join(", "));
+    }
+    Ok(())
+}
+
 fn through(address: usize, way: fn(&Map, u32) -> u32) -> usize {
     LIVE.get().and_then(|live| live.rva(address).map(|rva| live.base + way(&live.map, rva) as usize)).unwrap_or(address)
 }
@@ -226,7 +331,9 @@ pub(crate) fn place(address: usize) -> Option<(&'static str, usize)> {
     let rva = live.rva(address)?;
     let map = &live.map;
     let end = map.back.last().map_or(map.text.end, |m| m.new + m.new_len());
-    let what = if map.text.contains(&rva) {
+    let what = if map.links.iter().any(|l| (l.entry..l.entry + 6).contains(&rva)) {
+        "the way to a linked function"
+    } else if map.text.contains(&rva) {
         if map.unit(rva).is_some() { "old code" } else { "code that stayed" }
     } else if map.back.first().is_some_and(|m| (m.new..end).contains(&rva)) {
         "moved code"
@@ -420,8 +527,25 @@ pub(crate) unsafe fn carry_over() -> Result<()> {
     let all = changed_ranges(&before, now);
     let stayed = all.iter().filter(|r| map.unit(map.text.start + r.start as u32).is_none()).count();
     ensure!(ranges + stayed == all.len(), "{} changed places of the old code, {ranges} in the new and {stayed} in what stays", all.len());
-    drop(before);
+    let was_code = before;
     let checked = ranges;
+    // What is still hooked in the rebuilt image, by kind.
+    let (mut whole, mut inside) = (Vec::new(), Vec::new());
+    for unit in &changed {
+        let at = (unit.old - map.text.start) as usize;
+        let (a, b) = (&was_code[at..at + unit.len as usize], &now[at..at + unit.len as usize]);
+        let list = if a[0] != b[0] && b[0] == 0xE9 { &mut whole } else { &mut inside };
+        list.push(format!("title+{:#x}", unit.old));
+    }
+    tracing::info!(
+        detours = whole.len(),
+        functions = whole.join(", "),
+        patched = inside.len(),
+        patched_functions = inside.join(", "),
+        "rebuilt image: what is still hooked"
+    );
+    settle_links(live)?;
+    crate::largepages::written();
     let aimed = crate::tls::pages_of_ours(|page| aim(map, live.base, page))?;
     crate::after::aim(to_new);
 
@@ -437,7 +561,7 @@ pub(crate) unsafe fn carry_over() -> Result<()> {
     }
     let mut stays = 0;
     let mut end = map.text.start;
-    for unit in map.moved.iter().copied().chain([Moved { old: map.text.end, len: 0, new: 0, other: None }]) {
+    for unit in map.moved.iter().copied().chain([Moved { old: map.text.end, len: 0, new: 0, other: None, reached: false }]) {
         // More than padding between two units: code that stayed.
         let between = &now[(end - map.text.start) as usize..(unit.old - map.text.start) as usize];
         if between.iter().any(|&b| b != 0xCC) {
@@ -448,7 +572,16 @@ pub(crate) unsafe fn carry_over() -> Result<()> {
         }
         end = unit.old + unit.len;
     }
+    // What something outside reaches: the way there before it comes.
+    let mut ready = 0;
+    for m in map.moved.iter().filter(|m| m.reached) {
+        let page = (m.old - map.text.start) / PAGE;
+        fill(live, page);
+        let end = map.text.start + (page + 1) * PAGE;
+        ready += usize::from(jump_fits(m, end.min(map.text.end)));
+    }
     tracing::info!(
+        ready_for_calls_from_outside = ready,
         units = map.moved.len(),
         carried = changed.len(),
         changed_places_checked = checked,
@@ -569,6 +702,10 @@ fn aim(map: &Map, base: usize, page: &mut [u8]) -> usize {
 /// # Safety
 /// `to` is mapped code of the title's that no thread runs.
 unsafe fn write(to: usize, bytes: &[u8]) -> Result<()> {
+    // SAFETY: by contract.
+    if unsafe { crate::largepages::write(to, bytes) } {
+        return Ok(());
+    }
     let mut was = 0;
     // SAFETY: by contract; the protection is given back.
     unsafe {
@@ -601,9 +738,26 @@ fn instructions(copy: &[u8], mut each: impl FnMut(usize)) {
     }
 }
 
-/// What a page of the old code becomes: a trap where an instruction began,
-/// and the code that stayed as it was. `copy` gives the copy of a unit.
+/// What a page of the old code becomes: a trap where an instruction began, a
+/// jump where a unit did that something outside reaches, and the code that
+/// stayed as it was. `copy` gives the copy of a unit.
 fn page_of_traps<'a>(map: &Map, start: u32, bytes: &mut [u8], copy: impl Fn(&Moved) -> &'a [u8]) {
+    page_of_only_traps(map, start, bytes, copy);
+    let end = start + bytes.len() as u32;
+    let first = map.moved.partition_point(|m| m.old < start);
+    for m in map.moved[first..].iter().take_while(|m| m.old < end).filter(|m| jump_fits(m, end)) {
+        let at = (m.old - start) as usize;
+        bytes[at] = 0xE9;
+        bytes[at + 1..at + 5].copy_from_slice(&map.to_new(m.old).wrapping_sub(m.old + 5).to_le_bytes());
+    }
+}
+
+/// Whether a unit gets its jump with its page, which ends at `end`.
+fn jump_fits(m: &Moved, end: u32) -> bool {
+    m.reached && m.len >= 5 && m.old + 5 <= end
+}
+
+fn page_of_only_traps<'a>(map: &Map, start: u32, bytes: &mut [u8], copy: impl Fn(&Moved) -> &'a [u8]) {
     let end = start + bytes.len() as u32;
     let first = map.moved.partition_point(|m| m.old + m.len <= start);
     for m in map.moved[first..].iter().take_while(|m| m.old < end) {
@@ -654,7 +808,10 @@ fn jump_at(live: &Live, unit: Moved, rva: u32) -> bool {
     let (end, page) = (rva + 5, (rva - live.map.text.start) / PAGE);
     let count = ENTRY_COUNT.load(Ordering::Relaxed);
     let near = |e: &Entry| e.2.load(Ordering::Relaxed) && e.0.load(Ordering::Relaxed).abs_diff(rva as usize) < 5;
-    if count == ENTRIES.len() || ENTRIES[..count].iter().any(near) {
+    // Over the one that came with the page?
+    let page_end = live.map.text.start + (page + 1) * PAGE;
+    let over = rva < unit.old + 5 && jump_fits(&unit, page_end.min(live.map.text.end));
+    if over || count == ENTRIES.len() || ENTRIES[..count].iter().any(near) {
         return false;
     }
     if end > live.map.text.end || (end - 1 - live.map.text.start) / PAGE != page {
@@ -667,7 +824,7 @@ fn jump_at(live: &Live, unit: Moved, rva: u32) -> bool {
         return false;
     }
     let at = (live.base + rva as usize) as *mut u8;
-    let to = (unit.new + (rva - unit.old)).wrapping_sub(end);
+    let to = live.map.to_new(rva).wrapping_sub(end);
     let mut was = 0;
     // SAFETY: five bytes of one filled page of the old code, readable. Only
     // this writes there, under the lock. A thread that comes by meanwhile
@@ -715,13 +872,19 @@ unsafe extern "system" fn stray(info: *mut EXCEPTION_POINTERS) -> i32 {
         let above = unsafe { (context.Rsp as *const usize).read() };
         Entry::keep(rva, above, jump_at(live, unit, rva));
     }
-    context.Rip = live.base as u64 + u64::from(unit.new + (rva - unit.old));
+    context.Rip = live.base as u64 + u64::from(live.map.to_new(rva));
     EXCEPTION_CONTINUE_EXECUTION
 }
 
 /// Whether the title's image is a rebuilt one.
 pub fn runs() -> bool {
     LIVE.get().is_some()
+}
+
+/// The entries of a function table (begin, end, record) that begin at `from`
+/// or behind it.
+pub(crate) fn entries_from(table: &[[u32; 3]], from: u32) -> &[[u32; 3]] {
+    &table[table.partition_point(|f| f[0] < from)..]
 }
 
 /// Whether the title runs a rebuilt image already: a hook placed now would
@@ -775,6 +938,18 @@ mod tests {
         for v in [0x1000u32, 0x2000, 2, 0x1000, 32, 0x9100, 0x40, 0x1030, 8, 0x9000, 0] {
             bytes.extend(v.to_le_bytes());
         }
+        // The same with the second marked as reached from outside.
+        let mut marked = bytes.clone();
+        marked[..8].copy_from_slice(WITH_MARKS);
+        let last = marked.len() - 1;
+        marked[last] = 0x80;
+        let marked = Map::parse(&marked).unwrap();
+        assert_eq!(marked.moved.iter().map(|m| (m.other, m.reached)).collect::<Vec<_>>(), [(Some(0x40), false), (None, true)]);
+        let mut page = vec![0x11u8; 0x1000];
+        page_of_traps(&marked, 0x1000, &mut page, |m| &[0x90; 8][..m.len as usize]);
+        assert_eq!((page[0], page[0x30]), (0xCC, 0xE9));
+        assert_eq!(0x1035 + i32::from_le_bytes(page[0x31..0x35].try_into().unwrap()), 0x9000);
+        assert!(page[0x35..0x38].iter().all(|&b| b == 0xCC));
         let map = Map::parse(&bytes).unwrap();
         assert_eq!((map.to_new(0x1000), map.to_new(0x1004), map.to_new(0x1034)), (0x9100, 0x1004, 0x9004));
         assert_eq!((map.to_old(0x9100), map.to_old(0x913F), map.to_old(0x9004)), (0x1000, 0x1000, 0x1034));
@@ -782,6 +957,27 @@ mod tests {
         page_of_traps(&map, 0x1000, &mut page, |m| &[0x90; 8][..m.len as usize]);
         assert!(page[..0x20].iter().chain(&page[0x30..0x38]).all(|&b| b == 0xCC));
         assert!(page[0x20..0x30].iter().all(|&b| b == 0x11));
+    }
+
+    #[test]
+    fn a_linked_function_is_entered_by_its_slot_and_known_by_its_name() {
+        let mut bytes = WITH_LINKS.to_vec();
+        bytes.extend([0u8; 32]);
+        for v in [0x1000u32, 0x2000, 2, 0x1000, 32, 0x9100, 0, 0x1030, 8, 0x9000, REACHED, 1, 0x1030, 0x8FF0, 0x8000, 3] {
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes.extend(b"one");
+        let map = Map::parse(&bytes).unwrap();
+        assert_eq!(map.links, [Link { old: 0x1030, entry: 0x8FF0, slot: 0x8000, name: "one".into() }]);
+        assert_eq!((map.to_new(0x1030), map.to_new(0x1031), map.to_old(0x8FF0)), (0x8FF0, 0x9001, 0x1030));
+        // Who comes by the old address finds ours too.
+        let mut page = vec![0x11u8; 0x1000];
+        page_of_traps(&map, 0x1000, &mut page, |m| &[0x90; 32][..m.len as usize]);
+        assert_eq!(0x1035 + i32::from_le_bytes(page[0x31..0x35].try_into().unwrap()), 0x8FF0);
+        assert!(Map::parse(&bytes[..bytes.len() - 1]).is_err());
+        let at = bytes.len() - 3 - 16;
+        bytes[at] = 0x31;
+        assert!(Map::parse(&bytes).is_err());
     }
 
     #[test]
@@ -956,6 +1152,65 @@ mod tests {
         !original(a, b, c, d)
     }
 
+    /// What each way to a function of ours costs a call of the engine's: the
+    /// hook (a jump over the function's begin, and one through a page of
+    /// ours), the slot's entry, and a call through the slot.
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_the_ways_to_our_function_cost() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
+        const AWAY: usize = 0x1000;
+        const CALLS: usize = 1 << 16;
+        // SAFETY: memory of its own, written before it runs.
+        let code = unsafe { VirtualAlloc(std::ptr::null(), 4 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
+        assert_ne!(code, 0);
+        let put = |at: usize, bytes: &[u8]| {
+            // SAFETY: inside that memory.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (code + at) as *mut u8, bytes.len()) };
+        };
+        let near = |op: &[u8], at: usize, to: usize| {
+            put(at, op);
+            put(at + op.len(), &(to.wrapping_sub(at + op.len() + 4) as u32).to_le_bytes());
+        };
+        // 64 functions of ours, the ways to them, each on pages of its own.
+        const MANY: usize = 64;
+        for i in 0..MANY {
+            let (ours, slot) = (0x1_0000 + i * 64, 0x2_0000 + i * 8);
+            put(ours, &[0x48, 0xFF, 0xC0, 0xC3]);
+            put(slot, &(code + ours).to_le_bytes());
+            near(&[0xFF, 0x25], 0x3_0000 + i * 8, slot);
+            let relay = 0x4_0000 + i * 48;
+            near(&[0xE9], 0x10_0000 + i * AWAY * 4, relay);
+            put(relay, &JUMP);
+            put(relay + 6, &(code + ours).to_le_bytes());
+        }
+        // sub rsp, 28h; 256 calls; add rsp, 28h; ret.
+        let caller = |at: usize, op: &[u8], to: &dyn Fn(usize) -> usize| {
+            put(at, &[0x48, 0x83, 0xEC, 0x28]);
+            let mut next = at + 4;
+            for i in 0..256 {
+                near(op, next, to(i * 37 % MANY));
+                next += op.len() + 4;
+            }
+            put(next, &[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        };
+        caller(0x8000, &[0xE8], &|i| 0x10_0000 + i * AWAY * 4);
+        caller(0x9000, &[0xE8], &|i| 0x3_0000 + i * 8);
+        caller(0xA000, &[0xFF, 0x15], &|i| 0x2_0000 + i * 8);
+        caller(0xB000, &[0xE8], &|i| 0x1_0000 + i * 64);
+        for (what, at) in [("hook", 0x8000), ("entry and slot", 0x9000), ("call through the slot", 0xA000), ("direct", 0xB000)] {
+            // SAFETY: the code just written.
+            let run: extern "system" fn() = unsafe { std::mem::transmute(code + at) };
+            let round = || {
+                let start = std::time::Instant::now();
+                (0..CALLS / 256).for_each(|_| run());
+                start.elapsed()
+            };
+            let best = (0..2000).map(|_| round()).min().unwrap();
+            println!("{what}: {:.2} ns a call", best.as_nanos() as f64 / CALLS as f64);
+        }
+    }
+
     /// `LARP_TEST_IMAGE=<the title's program> LARP_REBUILT_IMAGE=<rebuilt>
     /// cargo test -p larp-loader --lib -- rebuilt --ignored --nocapture`.
     #[test]
@@ -1013,12 +1268,24 @@ mod tests {
             }
             (len >= 5 && m.len as usize > len + 8).then(|| bytes[..len].to_vec())
         };
-        let mut hookable = found.iter().filter(|f| f.0.other.is_none()).filter_map(|f| long(&f.0).map(|bytes| (f.0, bytes)));
-        let (hooked, entry) = hookable.next().unwrap();
+        let linkable = |m: &Moved| live.map.link(m.old).is_some();
+        let candidates = found.iter().filter(|f| f.0.other.is_none() && long(&f.0).is_some());
+        println!("to link for this test: {}", candidates.take(12).map(|f| format!("{:x}", f.0.old)).collect::<Vec<_>>().join(" "));
+        // Linked, where the image has a slot for one of them.
+        let by_slot = found.iter().filter(|f| linkable(&f.0)).filter_map(|f| long(&f.0).map(|bytes| (f.0, bytes))).next();
+        let mut hookable = found.iter().filter(|f| !linkable(&f.0)).filter(|f| f.0.other.is_none()).filter_map(|f| long(&f.0).map(|bytes| (f.0, bytes)));
+        let linked = by_slot.is_some();
+        let (hooked, entry) = by_slot.or_else(|| hookable.next()).unwrap();
         let (patched, _) = hookable.next().unwrap();
         // SAFETY: mapped code nothing runs, of which the bytes are these.
         unsafe {
             crate::detour(second.base() + hooked.old as usize, &entry, &[], around as *const () as usize, &DETOURED).unwrap();
+            if linked {
+                let again = crate::replace(second.base() + hooked.old as usize, &entry, around as *const () as usize);
+                assert!(matches!(again, Err(crate::DetourError::Linked(_))));
+                let code = |base: usize, rva: u32| std::slice::from_raw_parts((base + rva as usize) as *const u8, hooked.len as usize);
+                assert_eq!(code(first.base(), hooked.old), code(second.base(), hooked.old));
+            }
             let at = second.base() + patched.old as usize;
             let old = std::slice::from_raw_parts(at as *const u8, patched.len as usize).to_vec();
             let mut new = vec![0xB8, 0x39, 0x05, 0, 0, 0xC3];
@@ -1026,9 +1293,16 @@ mod tests {
             crate::patch(at, &old, &new).unwrap();
             carry_over().unwrap();
         }
+        if linked {
+            assert_eq!(DETOURED.load(Ordering::Relaxed), second.base() + hooked.new as usize);
+            let own = call(second.base() + hooked.new as usize, [1, 2, 3, 4]);
+            assert_eq!(own, call(first.base() + hooked.old as usize, [1, 2, 3, 4]), "the engine's own");
+            println!("title+{:#x} is linked, of {} that can be", hooked.old, live.map.links.len());
+        }
 
         let mut dice = Dice(1);
         let mut calls = 0u64;
+        let mut other_rest = std::collections::BTreeSet::new();
         for (m, _) in &found {
             for round in 0..64 {
                 // Small numbers for the jump tables, floats, any bits.
@@ -1038,12 +1312,24 @@ mod tests {
                     _ => dice.roll(),
                 });
                 let x = call(first.base() + m.old as usize, with);
-                let y = call(second.base() + m.new as usize, with);
+                let y = call(second.base() + live.map.to_new(m.old) as usize, with);
                 if *m == hooked {
                     // What a Rust function leaves in xmm0 is its own.
                     assert_eq!(!x[0], y[0], "the hooked function");
                 } else if *m == patched {
                     assert_eq!(y[0], 0x539, "the patched function");
+                } else if m.other.is_some() && x != y {
+                    // Right if no caller takes what differs: for who made it
+                    // to show. One of the two registers has the result.
+                    let half = x[0] as u32 == y[0] as u32;
+                    assert!(half || x[1..] == y[1..], "title+{:#x} of {with:x?}: {x:x?}, {y:x?}", m.old);
+                    let what = match (x[0] == y[0], half) {
+                        (true, _) => "xmm0",
+                        (_, true) if x[1..] == y[1..] => "the upper half of rax",
+                        (_, true) => "xmm0 and the upper half of rax",
+                        _ => "rax",
+                    };
+                    other_rest.insert((what, m.old));
                 } else {
                     assert_eq!(x, y, "title+{:#x} of {with:x?}", m.old);
                 }
@@ -1051,13 +1337,90 @@ mod tests {
             }
         }
         assert!(SEEN.load(Ordering::Relaxed) >= 64);
+        for what in ["xmm0", "the upper half of rax", "xmm0 and the upper half of rax", "rax"] {
+            let which: Vec<_> = other_rest.iter().filter(|o| o.0 == what).map(|o| format!("{:x}", o.1)).collect();
+            if !which.is_empty() {
+                println!("{} with other code leave something else in {what}: {}", which.len(), which.join(" "));
+            }
+        }
+
+        // What a call costs over code as spread out as this, in random order:
+        // the best of many rounds, for comparing one run with another.
+        let mut all: Vec<usize> = found.iter().map(|f| second.base() + live.map.to_new(f.0.old) as usize).collect();
+        for i in (1..all.len()).rev() {
+            all.swap(i, dice.roll() as usize % (i + 1));
+        }
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..200 {
+            let start = std::time::Instant::now();
+            for &at in &all {
+                std::hint::black_box(call(at, [1, 2, 3, 4]));
+            }
+            best = best.min(start.elapsed());
+        }
+        println!("{:.1} ns a call at best", best.as_nanos() as f64 / all.len() as f64);
+
+        // What something outside reaches has its jump already; what a call
+        // costs by way of it.
+        let reached: Vec<_> = found.iter().map(|f| f.0).filter(|m| m.reached && *m != hooked && *m != patched).collect();
+        if !reached.is_empty() {
+            let before = FAULTS.load(Ordering::Relaxed);
+            for m in &reached {
+                let with = [1, 2, 3, 4];
+                assert_eq!(call(first.base() + m.old as usize, with), call(second.base() + m.old as usize, with));
+            }
+            assert_eq!(FAULTS.load(Ordering::Relaxed), before);
+            let time = |by: &dyn Fn(&Moved) -> u32| {
+                // Often enough for the clock.
+                let places = reached.iter().cycle().take(10_000);
+                let all: Vec<usize> = places.map(|m| second.base() + by(m) as usize).collect();
+                let rounds = (0..500).map(|_| {
+                    let start = std::time::Instant::now();
+                    for &at in &all {
+                        std::hint::black_box(call(at, [1, 2, 3, 4]));
+                    }
+                    start.elapsed()
+                });
+                rounds.min().unwrap().as_nanos() as f64 / all.len() as f64
+            };
+            let (direct, jump) = (time(&|m| m.new), time(&|m| m.old));
+            println!("{} reached from outside: no fault, {direct:.2} ns a call, {jump:.2} ns by the jump", reached.len());
+        }
 
         // What our code patched can be read in the old code, whatever runs.
         // SAFETY: the old code stays readable.
         assert_eq!(unsafe { ((second.base() + patched.old as usize + 1) as *const u32).read_unaligned() }, 0x539);
 
+        // On large pages, if asked for: the code where the image would have
+        // it, not to be written, and known to Windows for unwinding.
+        if crate::largepages::wanted() {
+            use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
+            use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
+            let code = crate::largepages::placed().expect("the code is on large pages");
+            assert_eq!(code.start, (second.base() + live.map.back[0].new as usize) & !0x1F_FFFF);
+            let mut known = 0;
+            for m in live.map.moved.iter().step_by(1009) {
+                let (mut base, at) = (0, second.base() + m.new as usize);
+                assert!(code.contains(&at));
+                let mut about = MEMORY_BASIC_INFORMATION::default();
+                // SAFETY: plain questions about mapped code.
+                let entry = unsafe {
+                    VirtualQuery(at as *const _, &mut about, size_of_val(&about));
+                    RtlLookupFunctionEntry(at as u64, &mut base, std::ptr::null_mut())
+                };
+                assert_eq!((about.Type, about.Protect), (MEM_MAPPED, PAGE_EXECUTE_READ));
+                if !entry.is_null() {
+                    // SAFETY: the entry found.
+                    assert_eq!((base as usize, unsafe { (*entry).BeginAddress }), (second.base(), m.new));
+                    known += 1;
+                }
+            }
+            assert!(known > 200, "{known}");
+            println!("on {} large pages, {known} functions known to Windows", code.len() >> 21);
+        }
+
         // By the old address: one fault a place, then jumps.
-        let sample: Vec<_> = found.iter().step_by(found.len() / 50).filter(|f| f.0 != hooked && f.0 != patched).collect();
+        let sample: Vec<_> = found.iter().step_by(found.len() / 50).filter(|f| f.0 != hooked && f.0 != patched && !f.0.reached).collect();
         for round in 0..2 {
             let before = FAULTS.load(Ordering::Relaxed);
             for (m, _) in &sample {

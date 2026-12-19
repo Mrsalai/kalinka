@@ -53,10 +53,40 @@ pub struct BindReport {
 ///
 /// `dir` receives derived game data, so it must be outside the repository.
 pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
+    if crate::largepages::wanted() && prepared.rebuilt.is_some() {
+        match load_apart(prepared, dir) {
+            Ok(loaded) => return finish(loaded, prepared),
+            Err(why) => crate::largepages::not_placed(&why),
+        }
+    }
+    let loaded = map(prepared, &prepared.file_name(), &prepared.bytes, dir)?;
+    finish(loaded, prepared)
+}
+
+/// Maps a rebuilt image without its moved code, which goes on large pages
+/// where it would have been.
+fn load_apart(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
+    let apart = prepared.apart.as_ref().context("the image was built by an older tool: build it again")?;
+    let (image, code) = apart.without(&prepared.bytes)?;
+    let pdata = crate::largepages::function_table(&image).context("no function table")?;
+    let loaded = map(prepared, &prepared.file_name().replace(".dll", "-apart.dll"), &image, dir)?;
+    // SAFETY: the image just mapped, which holds the table.
+    let placed = crate::largepages::place(loaded.base() + apart.rva as usize, &code, apart.size)
+        .and_then(|()| unsafe { crate::largepages::unwind(loaded.base(), pdata, apart.rva) });
+    if let Err(why) = placed {
+        // SAFETY: nothing of it has run, and nothing knows of it.
+        unsafe { FreeLibrary(loaded.module) };
+        return Err(why);
+    }
+    Ok(loaded)
+}
+
+/// Writes `bytes` as `name` into `dir` and maps it with the Windows loader.
+fn map(prepared: &PreparedImage, name: &str, bytes: &[u8], dir: &Path) -> Result<LoadedImage> {
     larp_core::ensure_outside_repo(dir)?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let path = dir.join(prepared.file_name());
-    write_if_changed(&path, &prepared.bytes)?;
+    let path = dir.join(name);
+    write_if_changed(&path, bytes)?;
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: `wide` is a NUL-terminated path. The image has no entry point
@@ -74,11 +104,15 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             }
         );
     }
-    let loaded = LoadedImage {
+    Ok(LoadedImage {
         module,
         path,
         info: prepared.info.clone(),
-    };
+    })
+}
+
+/// What a mapped image needs before anything of it can run.
+fn finish(loaded: LoadedImage, prepared: &PreparedImage) -> Result<LoadedImage> {
     // A DLL indexes its TLS properly; only an exe assumes index 0.
     if !loaded.info.is_dll() {
         // SAFETY: just mapped, and no title code has run.
