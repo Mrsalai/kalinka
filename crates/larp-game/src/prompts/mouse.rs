@@ -445,6 +445,37 @@ mod tests {
         assert_eq!(corners(&two.outline[1]), corners(&two.picked[0]));
     }
 
+    /// The same corners, whichever point a contour starts from.
+    fn corners(contour: &larp_formats::gfx::Contour) -> Vec<(i32, i32)> {
+        let mut points: Vec<_> = contour.points().map(|p| (p.x, p.y)).collect();
+        points.sort_unstable();
+        points.dedup();
+        points
+    }
+
+    #[test]
+    fn each_button_label_fills_its_own_button() {
+        // The outline's holes, after the outline itself: left, right, wheel, rest.
+        for (label, hole) in [("LMB", 1), ("RMB", 2), ("MMB", 3)] {
+            let two = Drawing::two_colours(label).unwrap();
+            assert_eq!(corners(&two.outline[hole]), corners(&two.picked[0]), "{label}");
+            for other in (1..=4).filter(|&other| other != hole) {
+                assert_ne!(corners(&two.outline[other]), corners(&two.picked[0]), "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_side_buttons_sit_apart_forward_above_back() {
+        let middle_y = |label: &str| {
+            let two = Drawing::two_colours(label).unwrap();
+            let points = corners(&two.picked[0]);
+            points.iter().map(|&(_, y)| i64::from(y)).sum::<i64>() / points.len() as i64
+        };
+        let (back, forward) = (middle_y("M4"), middle_y("M5"));
+        assert!(forward < back, "M5 {forward} should sit above M4 {back}");
+    }
+
     #[test]
     fn keys_and_text_are_not_mouse_labels() {
         for label in ["W", "Space", "M", "Shift", "Mouse4"] {
