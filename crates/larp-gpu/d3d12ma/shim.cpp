@@ -38,6 +38,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <cstring>
+#include <deque>
 #include <new>
 #include <unordered_map>
 #include <vector>
@@ -177,6 +178,59 @@ static UINT64 block_for_pool(UINT64 block, int pool) {
     return sizes[pool];
 }
 
+// `larp_gpu::texheap` (on unless `LARP_TEXHEAP_KEEP=0`): the last piece of a pool's heap is not given
+// back at once, so the allocator does not release the heap and a late read of a texture of it reads
+// stale memory, not unmapped memory (the card faulted 5-9 s after such a release). The heap's other
+// room stays in use for new textures. A kept piece is given back, oldest first, only once it is older
+// than `kept_min_ms` and the kept pieces together exceed `kept_cap`.
+static std::atomic<bool> keep_heaps{false};
+static UINT64 kept_cap = 256ull << 20;
+static ULONGLONG kept_min_ms = 120000;
+extern "C" void larp_d3d12ma_keep_heaps(int on, UINT64 cap_bytes, UINT64 min_ms) {
+    kept_cap = cap_bytes;
+    kept_min_ms = min_ms;
+    keep_heaps = on != 0;
+}
+struct Kept {
+    D3D12MA::Allocation* allocation;
+    UINT64 size;
+    ULONGLONG at;
+};
+static std::mutex kept_lock;
+static std::deque<Kept> kept_pieces;
+static UINT64 kept_bytes = 0;
+static UINT64 kept_count = 0;
+static UINT64 kept_given_back = 0;
+
+// Keeps `allocation`, and gives back the oldest kept pieces past the cap and age.
+static void keep_piece(D3D12MA::Allocation* allocation, UINT64 size) {
+    std::vector<D3D12MA::Allocation*> give_back;
+    {
+        std::lock_guard<std::mutex> g(kept_lock);
+        const ULONGLONG now = GetTickCount64();
+        kept_pieces.push_back({allocation, size, now});
+        kept_bytes += size;
+        ++kept_count;
+        while (kept_bytes > kept_cap && !kept_pieces.empty() && now - kept_pieces.front().at >= kept_min_ms) {
+            kept_bytes -= kept_pieces.front().size;
+            give_back.push_back(kept_pieces.front().allocation);
+            kept_pieces.pop_front();
+            ++kept_given_back;
+        }
+    }
+    // Outside the lock: a release may delete a block and call back into the layer.
+    for (D3D12MA::Allocation* a : give_back) a->Release();
+}
+
+// The kept pieces: how many are held, their bytes, how many were ever kept and given back.
+extern "C" void larp_d3d12ma_kept(UINT64* held, UINT64* bytes, UINT64* ever, UINT64* given_back) {
+    std::lock_guard<std::mutex> g(kept_lock);
+    *held = kept_pieces.size();
+    *bytes = kept_bytes;
+    *ever = kept_count;
+    *given_back = kept_given_back;
+}
+
 // A texture's piece, as its private data: the allocator's allocation, and for a piece of a pool's
 // heap its count in `Heaps::taken`, given back with the piece. (LarpCity PR #5691.)
 struct Piece final : IUnknown {
@@ -211,16 +265,24 @@ struct Piece final : IUnknown {
     ULONG STDMETHODCALLTYPE Release() override {
         const ULONG left = --refs;
         if (left == 0) {
+            bool emptied = false;
             if (pool >= 0) {
                 std::lock_guard<std::mutex> g(heaps->lock);
                 auto it = heaps->taken.find(heap);
                 if (it != heaps->taken.end()) {
                     it->second.taken -= (std::min)(it->second.taken, size);
-                    if (it->second.taken == 0) heaps->taken.erase(it);
+                    if (it->second.taken == 0) {
+                        heaps->taken.erase(it);
+                        emptied = true;
+                    }
                     ++heaps->revision[pool];
                 }
             }
-            allocation->Release();
+            if (emptied && keep_heaps) {
+                keep_piece(allocation, size);
+            } else {
+                allocation->Release();
+            }
             delete this;
         }
         return left;
