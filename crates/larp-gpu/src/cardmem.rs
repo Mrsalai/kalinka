@@ -228,7 +228,7 @@ pub(crate) fn pressure_figures(card: Option<Figures>) -> Option<Figures> {
 pub(crate) fn effective_budget(system: u64) -> u64 {
     let planning = capped_budget(fitted_budget(system), asked_ceiling(ASKED.load(Relaxed), system));
     let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
-    clamp_to_physical(planning, dedicated)
+    clamp_to_physical(planning, system, dedicated)
 }
 
 /// `--card-budget` takes the place of the system's budget only where it is
@@ -238,15 +238,16 @@ fn asked_ceiling(asked: u64, system: u64) -> u64 {
 }
 
 /// The planning budget never reaches the card's physical memory: WDDM and
-/// the desktop need the top of it. Keep [`PHYSICAL_HEADROOM`] below
-/// `DedicatedVideoMemory` (unknown, 0: plan as fitted). The fit's cap alone
-/// does not bound this on cards whose DXGI budget sits at 94-95% of
-/// physical (review note 1).
-fn clamp_to_physical(planning: u64, dedicated: u64) -> u64 {
+/// the desktop need the top of it. The ceiling is [`PHYSICAL_HEADROOM`]
+/// below `DedicatedVideoMemory`, but never below the system's own budget,
+/// so the clamp only bounds the fit's lift: `LARP_BUDGET_FIT=0` stays a
+/// pure passthrough even where the driver reports the system's budget
+/// within [`PHYSICAL_HEADROOM`] of physical (APUs, Wine).
+fn clamp_to_physical(planning: u64, system: u64, dedicated: u64) -> u64 {
     if dedicated == 0 {
         planning
     } else {
-        planning.min(dedicated.saturating_sub(PHYSICAL_HEADROOM))
+        planning.min(dedicated.saturating_sub(PHYSICAL_HEADROOM).max(system))
     }
 }
 
@@ -1148,9 +1149,14 @@ mod tests {
     #[test]
     fn planning_never_reaches_physical_memory() {
         let mib = 1 << 20;
-        assert_eq!(super::clamp_to_physical(5635 * mib, 6144 * mib), 5635 * mib);
-        assert_eq!(super::clamp_to_physical(7951 * mib, 8192 * mib), 7936 * mib);
-        assert_eq!(super::clamp_to_physical(5635 * mib, 0), 5635 * mib);
+        assert_eq!(super::clamp_to_physical(5635 * mib, 5152 * mib, 6144 * mib), 5635 * mib);
+        assert_eq!(super::clamp_to_physical(7951 * mib, 7424 * mib, 8192 * mib), 7936 * mib);
+        assert_eq!(super::clamp_to_physical(5635 * mib, 5152 * mib, 0), 5635 * mib);
+        // `LARP_BUDGET_FIT=0` is a pure passthrough even where the driver
+        // reports the system's budget within PHYSICAL_HEADROOM of physical.
+        assert_eq!(super::clamp_to_physical(7500 * mib, 7500 * mib, 7600 * mib), 7500 * mib);
+        // And the fit's lift is dropped entirely where there is no such room.
+        assert_eq!(super::clamp_to_physical(7900 * mib, 7500 * mib, 7600 * mib), 7500 * mib);
     }
 
     #[test]

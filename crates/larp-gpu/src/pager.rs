@@ -428,17 +428,25 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// mapping (`intermapRegisterDmaMapping: Failed to insert new mapping node`,
 /// then the run dies, sometimes with the PC): on an RTX 3080 12 GB, driver
 /// 620.73, a budget of 5000 MB had three of five runs end so, 3000 MB none.
-fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_wine: bool) -> u64 {
+fn auto_category_target(
+    asked: u64,
+    process_budget: u64,
+    system_budget: u64,
+    physical: u64,
+    nvidia_wine: bool,
+) -> u64 {
     if asked != 0 {
         return asked;
     }
     if physical == 0 {
         return 0;
     }
-    let avail = process_budget.min(physical);
     if nvidia_wine {
-        return (avail / 3).min(NVIDIA_WINE_MOST) & !0xFFFF;
+        // The Wine crash cap judges the system's own budget: the plan's
+        // lift must not widen a safety limit.
+        return (system_budget.min(physical) / 3).min(NVIDIA_WINE_MOST) & !0xFFFF;
     }
+    let avail = process_budget.min(physical);
     if physical >= (10 << 30) {
         return 0;
     }
@@ -471,10 +479,10 @@ fn lower_categories() {
     let requested = ASKED.load(Relaxed) & !0xFFFF;
     let source = if requested != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
-    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    let (process, system) = crate::cardmem::figures().map_or((0, 0), |f| (f.budget, f.system));
     // Apply PR #746 only to a discrete NVIDIA adapter under Wine.
     let nvidia_wine = physical != 0 && crate::vendor::policy().limit_pager_budget;
-    let asked = auto_category_target(requested, process, physical, nvidia_wine);
+    let asked = auto_category_target(requested, process, system, physical, nvidia_wine);
     if asked == 0 {
         return;
     }
@@ -2392,7 +2400,7 @@ mod tests {
     #[test]
     fn eight_gb_auto_target_reserves_small_categories_before_scaling() {
         const MIB: u64 = 1 << 20;
-        let target = auto_category_target(0, 7200 * MIB, 8 << 30, false);
+        let target = auto_category_target(0, 7200 * MIB, 7200 * MIB, 8 << 30, false);
         assert_eq!(target, 3600 * MIB);
         // A 6000 MiB native pool leaves 5976 MiB after the small categories.
         with_map_pool(6000 * MIB, 1, |t, _| {
@@ -2409,6 +2417,15 @@ mod tests {
     }
 
     #[test]
+    fn nvidia_wine_cap_judges_the_system_budget_not_the_plan() {
+        const MIB: u64 = 1 << 20;
+        // The plan's lift must not widen the crash cap: one third of the
+        // system's budget, at most NVIDIA_WINE_MOST, 64 KiB granularity.
+        assert_eq!(auto_category_target(0, 6768 * MIB, 6000 * MIB, 8 << 30, true), 2000 * MIB);
+        assert_eq!(auto_category_target(0, 12768 * MIB, 12000 * MIB, 16 << 30, true), NVIDIA_WINE_MOST);
+    }
+
+    #[test]
     fn eight_gb_auto_target_scales_series_s_without_cutting_small_categories() {
         const MIB: u64 = 1 << 20;
         // Half of 6629 MiB still includes the final half MiB at 64 KiB granularity.
@@ -2416,7 +2433,7 @@ mod tests {
             (6629, 3314 * MIB + MIB / 2, [13692, 1277, 1330, 1064, 1330]),
             (7200, 3600 * MIB, [14887, 1388, 1446, 1157, 1446]),
         ] {
-            let target = auto_category_target(0, available * MIB, 8 << 30, false);
+            let target = auto_category_target(0, available * MIB, available * MIB, 8 << 30, false);
             assert_eq!(target, expected);
             with_map_pool(3977 * MIB, 1, |t, _| {
                 let mut categories = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
