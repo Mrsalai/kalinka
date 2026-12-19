@@ -3909,11 +3909,12 @@ extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
         };
         out_rdi.write(target_rdi);
     }
-    match role {
+    // Where the title goes on, which a rebuilt image has elsewhere.
+    larp_loader::rebuilt::to_new(match role {
         4 => base + 0x015B_5120,
         3 => base + 0x015B_63AB,
         _ => base + 0x015B_5C3C,
-    }
+    })
 }
 
 /// Called by `larp_light_at_5120` (`0x15b5120: call 0x50ccb70`, right after
@@ -3981,7 +3982,7 @@ extern "C" fn on_p11_at_58(this_ptr: usize) -> usize {
             p11_track_scene_uav(gctx, scene_uav(), limit, track);
         }
     }
-    base + 0x0125_90B2
+    larp_loader::rebuilt::to_new(base + 0x0125_90B2)
 }
 
 type TrackScene = extern "system" fn(usize, u8, usize, *const u8, u16);
@@ -4752,12 +4753,12 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
     LIGHT_SET_VP_TARGET.store(base + 0x0500_3EE0, Ordering::Release);
     LIGHT_5120_TARGET.store(base + 0x050C_CB70, Ordering::Release);
     LIGHT_63B4_TARGET.store(base + 0x052D_22E0, Ordering::Release);
-    LIGHT_3F_RESUME.store(base + SITE_LIGHT_3F.rva + 5, Ordering::Release);
-    LIGHT_5120_RESUME.store(base + SITE_LIGHT_5120.rva + 5, Ordering::Release);
-    LIGHT_49_RESUME.store(base + SITE_LIGHT_49.rva + 5, Ordering::Release);
-    LIGHT_63B4_RESUME.store(base + SITE_LIGHT_63B4.rva + 5, Ordering::Release);
-    P11_58_RESUME.store(base + SITE_P11_58.rva + 5, Ordering::Release);
-    P11_6D_RESUME.store(base + SITE_P11_6D.rva + 5, Ordering::Release);
+    LIGHT_3F_RESUME.store(larp_loader::rebuilt::to_new(base + SITE_LIGHT_3F.rva + 5), Ordering::Release);
+    LIGHT_5120_RESUME.store(larp_loader::rebuilt::to_new(base + SITE_LIGHT_5120.rva + 5), Ordering::Release);
+    LIGHT_49_RESUME.store(larp_loader::rebuilt::to_new(base + SITE_LIGHT_49.rva + 5), Ordering::Release);
+    LIGHT_63B4_RESUME.store(larp_loader::rebuilt::to_new(base + SITE_LIGHT_63B4.rva + 5), Ordering::Release);
+    P11_58_RESUME.store(larp_loader::rebuilt::to_new(base + SITE_P11_58.rva + 5), Ordering::Release);
+    P11_6D_RESUME.store(larp_loader::rebuilt::to_new(base + SITE_P11_6D.rva + 5), Ordering::Release);
 
     let call = |f: usize| SiteHook::Call(f);
     let jump = |f: usize| SiteHook::Jump(f);

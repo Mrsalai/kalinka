@@ -39,6 +39,10 @@ const MAGIC: &[u8; 8] = b"LARPMAP1";
 /// With a fourth number for each range: its length now, if its code is
 /// another than the original's, or 0.
 const WITH_OTHERS: &[u8; 8] = b"LARPMAP2";
+/// And in the highest bit of it whether something outside the image may
+/// reach the range by the original's address.
+const WITH_MARKS: &[u8; 8] = b"LARPMAP3";
+const REACHED: u32 = 1 << 31;
 const PAGE: u32 = 0x1000;
 /// `jmp [rip+0]`, followed by the address.
 const JUMP: [u8; 6] = [0xFF, 0x25, 0, 0, 0, 0];
@@ -54,6 +58,10 @@ struct Moved {
     /// How long it is now, if the rebuild put other code in its place. Then
     /// only its begin means the same in both.
     other: Option<u32>,
+    /// Whether it gets its jump before the title starts: nothing in the image
+    /// names it, so something outside does (the scripts their functions), or
+    /// the rebuild was told that our code calls it.
+    reached: bool,
 }
 
 impl Moved {
@@ -75,8 +83,9 @@ pub struct Map {
 
 impl Map {
     fn parse(bytes: &[u8]) -> Result<Self> {
-        let others = bytes.starts_with(WITH_OTHERS);
-        let magic = if others { WITH_OTHERS } else { MAGIC };
+        let marks = bytes.starts_with(WITH_MARKS);
+        let others = marks || bytes.starts_with(WITH_OTHERS);
+        let magic = if marks { WITH_MARKS } else if others { WITH_OTHERS } else { MAGIC };
         let body = bytes.strip_prefix(magic.as_slice()).context("not an address map")?;
         let (hash, body) = body.split_first_chunk::<32>().context("a short address map")?;
         let mut words = body.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
@@ -86,8 +95,10 @@ impl Map {
         let moved = (0..count)
             .map(|_| {
                 let (old, len, new) = (next()?, next()?, next()?);
-                let other = if others { Some(next()?).filter(|&len| len != 0) } else { None };
-                Ok(Moved { old, len, new, other })
+                let last = if others { next()? } else { 0 };
+                let (len_now, reached) = if marks { (last & !REACHED, last & REACHED != 0) } else { (last, false) };
+                let other = Some(len_now).filter(|&len| len != 0);
+                Ok(Moved { old, len, new, other, reached })
             })
             .collect::<Result<Vec<_>>>()?;
         let mut back = moved.clone();
@@ -439,7 +450,7 @@ pub(crate) unsafe fn carry_over() -> Result<()> {
     }
     let mut stays = 0;
     let mut end = map.text.start;
-    for unit in map.moved.iter().copied().chain([Moved { old: map.text.end, len: 0, new: 0, other: None }]) {
+    for unit in map.moved.iter().copied().chain([Moved { old: map.text.end, len: 0, new: 0, other: None, reached: false }]) {
         // More than padding between two units: code that stayed.
         let between = &now[(end - map.text.start) as usize..(unit.old - map.text.start) as usize];
         if between.iter().any(|&b| b != 0xCC) {
@@ -450,7 +461,16 @@ pub(crate) unsafe fn carry_over() -> Result<()> {
         }
         end = unit.old + unit.len;
     }
+    // What something outside reaches: the way there before it comes.
+    let mut ready = 0;
+    for m in map.moved.iter().filter(|m| m.reached) {
+        let page = (m.old - map.text.start) / PAGE;
+        fill(live, page);
+        let end = map.text.start + (page + 1) * PAGE;
+        ready += usize::from(jump_fits(m, end.min(map.text.end)));
+    }
     tracing::info!(
+        ready_for_calls_from_outside = ready,
         units = map.moved.len(),
         carried = changed.len(),
         changed_places_checked = checked,
@@ -607,9 +627,26 @@ fn instructions(copy: &[u8], mut each: impl FnMut(usize)) {
     }
 }
 
-/// What a page of the old code becomes: a trap where an instruction began,
-/// and the code that stayed as it was. `copy` gives the copy of a unit.
+/// What a page of the old code becomes: a trap where an instruction began, a
+/// jump where a unit did that something outside reaches, and the code that
+/// stayed as it was. `copy` gives the copy of a unit.
 fn page_of_traps<'a>(map: &Map, start: u32, bytes: &mut [u8], copy: impl Fn(&Moved) -> &'a [u8]) {
+    page_of_only_traps(map, start, bytes, copy);
+    let end = start + bytes.len() as u32;
+    let first = map.moved.partition_point(|m| m.old < start);
+    for m in map.moved[first..].iter().take_while(|m| m.old < end).filter(|m| jump_fits(m, end)) {
+        let at = (m.old - start) as usize;
+        bytes[at] = 0xE9;
+        bytes[at + 1..at + 5].copy_from_slice(&m.new.wrapping_sub(m.old + 5).to_le_bytes());
+    }
+}
+
+/// Whether a unit gets its jump with its page, which ends at `end`.
+fn jump_fits(m: &Moved, end: u32) -> bool {
+    m.reached && m.len >= 5 && m.old + 5 <= end
+}
+
+fn page_of_only_traps<'a>(map: &Map, start: u32, bytes: &mut [u8], copy: impl Fn(&Moved) -> &'a [u8]) {
     let end = start + bytes.len() as u32;
     let first = map.moved.partition_point(|m| m.old + m.len <= start);
     for m in map.moved[first..].iter().take_while(|m| m.old < end) {
@@ -660,7 +697,10 @@ fn jump_at(live: &Live, unit: Moved, rva: u32) -> bool {
     let (end, page) = (rva + 5, (rva - live.map.text.start) / PAGE);
     let count = ENTRY_COUNT.load(Ordering::Relaxed);
     let near = |e: &Entry| e.2.load(Ordering::Relaxed) && e.0.load(Ordering::Relaxed).abs_diff(rva as usize) < 5;
-    if count == ENTRIES.len() || ENTRIES[..count].iter().any(near) {
+    // Over the one that came with the page?
+    let page_end = live.map.text.start + (page + 1) * PAGE;
+    let over = rva < unit.old + 5 && jump_fits(&unit, page_end.min(live.map.text.end));
+    if over || count == ENTRIES.len() || ENTRIES[..count].iter().any(near) {
         return false;
     }
     if end > live.map.text.end || (end - 1 - live.map.text.start) / PAGE != page {
@@ -787,6 +827,18 @@ mod tests {
         for v in [0x1000u32, 0x2000, 2, 0x1000, 32, 0x9100, 0x40, 0x1030, 8, 0x9000, 0] {
             bytes.extend(v.to_le_bytes());
         }
+        // The same with the second marked as reached from outside.
+        let mut marked = bytes.clone();
+        marked[..8].copy_from_slice(WITH_MARKS);
+        let last = marked.len() - 1;
+        marked[last] = 0x80;
+        let marked = Map::parse(&marked).unwrap();
+        assert_eq!(marked.moved.iter().map(|m| (m.other, m.reached)).collect::<Vec<_>>(), [(Some(0x40), false), (None, true)]);
+        let mut page = vec![0x11u8; 0x1000];
+        page_of_traps(&marked, 0x1000, &mut page, |m| &[0x90; 8][..m.len as usize]);
+        assert_eq!((page[0], page[0x30]), (0xCC, 0xE9));
+        assert_eq!(0x1035 + i32::from_le_bytes(page[0x31..0x35].try_into().unwrap()), 0x9000);
+        assert!(page[0x35..0x38].iter().all(|&b| b == 0xCC));
         let map = Map::parse(&bytes).unwrap();
         assert_eq!((map.to_new(0x1000), map.to_new(0x1004), map.to_new(0x1034)), (0x9100, 0x1004, 0x9004));
         assert_eq!((map.to_old(0x9100), map.to_old(0x913F), map.to_old(0x9004)), (0x1000, 0x1000, 0x1034));
@@ -1080,6 +1132,33 @@ mod tests {
         }
         println!("{:.1} ns a call at best", best.as_nanos() as f64 / all.len() as f64);
 
+        // What something outside reaches has its jump already; what a call
+        // costs by way of it.
+        let reached: Vec<_> = found.iter().map(|f| f.0).filter(|m| m.reached && *m != hooked && *m != patched).collect();
+        if !reached.is_empty() {
+            let before = FAULTS.load(Ordering::Relaxed);
+            for m in &reached {
+                let with = [1, 2, 3, 4];
+                assert_eq!(call(first.base() + m.old as usize, with), call(second.base() + m.old as usize, with));
+            }
+            assert_eq!(FAULTS.load(Ordering::Relaxed), before);
+            let time = |by: &dyn Fn(&Moved) -> u32| {
+                // Often enough for the clock.
+                let places = reached.iter().cycle().take(10_000);
+                let all: Vec<usize> = places.map(|m| second.base() + by(m) as usize).collect();
+                let rounds = (0..500).map(|_| {
+                    let start = std::time::Instant::now();
+                    for &at in &all {
+                        std::hint::black_box(call(at, [1, 2, 3, 4]));
+                    }
+                    start.elapsed()
+                });
+                rounds.min().unwrap().as_nanos() as f64 / all.len() as f64
+            };
+            let (direct, jump) = (time(&|m| m.new), time(&|m| m.old));
+            println!("{} reached from outside: no fault, {direct:.2} ns a call, {jump:.2} ns by the jump", reached.len());
+        }
+
         // What our code patched can be read in the old code, whatever runs.
         // SAFETY: the old code stays readable.
         assert_eq!(unsafe { ((second.base() + patched.old as usize + 1) as *const u32).read_unaligned() }, 0x539);
@@ -1113,7 +1192,7 @@ mod tests {
         }
 
         // By the old address: one fault a place, then jumps.
-        let sample: Vec<_> = found.iter().step_by(found.len() / 50).filter(|f| f.0 != hooked && f.0 != patched).collect();
+        let sample: Vec<_> = found.iter().step_by(found.len() / 50).filter(|f| f.0 != hooked && f.0 != patched && !f.0.reached).collect();
         for round in 0..2 {
             let before = FAULTS.load(Ordering::Relaxed);
             for (m, _) in &sample {
