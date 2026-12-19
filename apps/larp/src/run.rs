@@ -303,6 +303,7 @@ pub fn run(
     larp_hle::callmap::start(image.base(), image.info().size_of_image as usize);
     larp_hle::listcost::start(image.base(), image.info().size_of_image as usize);
     larp_hle::flushlog::start(image.base(), image.info().size_of_image as usize);
+    larp_loader::rebuilt::parts(PARTS);
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
@@ -508,6 +509,30 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
     }
     Ok(hooked && dlss::rr_at_start() && larp_hle::rr::asked())
 }
+
+/// Which files put our own functions in the place of the engine's, by part: so
+/// that a rebuilt image can be shown to need no hook for one
+/// (`LARP_REBUILT_LINKS=platform`).
+const PARTS: &[(&str, &[&str])] = &[
+    (
+        "platform",
+        &[
+            "compute.rs",
+            "copies.rs",
+            "draws.rs",
+            "drawstate.rs",
+            "frameviews.rs",
+            "graphics.rs",
+            "listsync.rs",
+            "raytracing.rs",
+            "seam.rs",
+            "submit.rs",
+            "targets.rs",
+            "textures.rs",
+        ],
+    ),
+    ("storage", &["storage.rs"]),
+];
 
 fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
     let Some(build) = larp_game::identify(hash) else {

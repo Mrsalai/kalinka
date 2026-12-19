@@ -253,6 +253,9 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
     if let Some(linked) = crate::rebuilt::link(target, hook) {
         return linked.map(drop).map_err(|_| DetourError::Linked(target));
     }
+    if crate::rebuilt::way_already(target, 0xE9, len, hook).map_err(|_| DetourError::Linked(target))? {
+        return Ok(());
+    }
     let jump = reach(target, hook)?;
     // SAFETY: the function's first bytes, by contract, made writable for the
     // jump and given their protection back.
@@ -344,7 +347,11 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
         VirtualProtect(target as *const _, len, before, &mut before);
         FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
     }
-    crate::rebuilt::hooked(target);
+    // (Written all the same where a rebuild did it already: that is the old
+    // code, which does not run, and who reads it finds what is so.)
+    if !crate::rebuilt::changed_already(target, old, new) {
+        crate::rebuilt::hooked(target);
+    }
     Ok(())
 }
 
@@ -392,6 +399,13 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
         pages[index].1 = used + SLOT;
         page + used
     };
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    if crate::rebuilt::way_already(target, 0xE8, old.len(), at).map_err(|_| DetourError::Linked(target))? {
+        return Ok(());
+    }
     let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
     let mut new = vec![0x90u8; old.len()];
     new[0] = 0xE8;
