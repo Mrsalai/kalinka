@@ -1327,6 +1327,7 @@ pub struct Hooks {
     /// The aim and speed vignette's two blocks (`apps/larp` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     pub population: Option<Population>,
+    pub cutscene_stream: Option<CutsceneStream>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2248,6 +2249,14 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    cutscene_stream: Some(CutsceneStream {
+        // `g_prestream_flags` (0x14AB44324), `g_prestream_active_shot` (0x14AB44328),
+        // `g_camera_cut_until_frame` (0x147455B30), `g_loading_all_requested` (0x14AB731E0).
+        prestream_flags: 0xAB4_4324,
+        active_shot: 0xAB4_4328,
+        camera_cut_until: 0x745_5B30,
+        loading_all_requested: 0xAB7_31E0,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2388,6 +2397,24 @@ pub struct Population {
     pub vehicle_density: Function,
     /// `CVehiclePopulation` parked/ambient vehicle density multiplier (leaf returning `f32` in `xmm0`).
     pub vehicle_parked_density: Function,
+}
+
+/// Read-only title globals exposing the Cutscene Prestream engine and `>300m`
+/// single-frame camera-cut window (`larp_gpu::cutscene`).
+#[derive(Debug, Clone, Copy)]
+pub struct CutsceneStream {
+    /// `g_prestream_flags` (`u32`): bits `6 | 7 | 8` (`0x1C0`) set while
+    /// cutscene Prestream overrides entity scoring and streaming priority.
+    pub prestream_flags: usize,
+    /// `g_prestream_active_shot` (`u64` pointer): updated on every cutscene
+    /// shot enter/exit.
+    pub active_shot: usize,
+    /// `g_camera_cut_until_frame` (`i32`): set to `frame + 3` whenever the
+    /// camera jumps `>300.0m` in a single frame.
+    pub camera_cut_until: usize,
+    /// `g_loading_all_requested` (`u8`): set to `1` in `CStreaming::LoadAllRequestedObjects`
+    /// (`0x141C82B20`) during blocking scene/mission/respawn/teleport loads and cleared on exit.
+    pub loading_all_requested: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -2579,5 +2606,18 @@ mod tests {
         assert_eq!(r.watermark, r.capacity + 0x12);
         assert_eq!(r.head_a, r.capacity + 0x14);
         assert_eq!(r.head_b, r.capacity + 0x16);
+    }
+
+    #[test]
+    fn cutscene_stream_globals_match_retail_layout() {
+        let c = retail().cutscene_stream.expect("1.0.2.1 cutscene_stream entry");
+        assert_eq!(c.prestream_flags, 0xAB4_4324);
+        assert_eq!(c.active_shot, 0xAB4_4328);
+        assert_eq!(c.camera_cut_until, 0x745_5B30);
+        assert_eq!(c.loading_all_requested, 0xAB7_31E0);
+        assert_eq!(c.active_shot, c.prestream_flags + 4);
+        assert!(c.prestream_flags.is_multiple_of(4));
+        assert!(c.active_shot.is_multiple_of(8));
+        assert!(c.camera_cut_until.is_multiple_of(4));
     }
 }

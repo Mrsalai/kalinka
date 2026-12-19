@@ -1245,6 +1245,14 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
         larp_hle::modules::dstorage::destination_in_flight,
         budget,
     );
+    if let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.cutscene_stream) {
+        larp_hle::cutscene::install(larp_hle::cutscene::Title {
+            prestream_flags: base + c.prestream_flags,
+            active_shot: base + c.active_shot,
+            camera_cut_until: base + c.camera_cut_until,
+            loading_all_requested: base + c.loading_all_requested,
+        });
+    }
     for (name, f, hook) in replacements {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, its entries compared above, and no title code runs yet.

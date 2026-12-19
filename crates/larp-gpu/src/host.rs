@@ -815,7 +815,9 @@ static COARSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// Moves [`COARSE_MS`] to the clock (never back, whichever thread moves it
 /// last).
 pub(crate) fn tick() {
-    COARSE_MS.fetch_max(now_ms(), Ordering::Relaxed);
+    let now = now_ms();
+    COARSE_MS.fetch_max(now, Ordering::Relaxed);
+    crate::cutscene::poll(now);
 }
 
 /// This moment, for telling later how long ago it was ([`long_ago`]): the
@@ -963,6 +965,23 @@ mod host_ram_tests {
         update_shadow_ram(&low, 768, false, || None);
         assert!(!low.load(Ordering::Relaxed));
     }
+
+    #[test]
+    fn shadow_idle_tightens_during_cutscenes_and_camera_cuts() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // Normal gameplay preserves exact RAM-scaled defaults.
+        assert_eq!(shadow_idle_ms(None, false, false), 10_000);
+        assert_eq!(shadow_idle_ms(Some(8 * GIB), false, false), 10_000);
+        assert_eq!(shadow_idle_ms(Some(3 * GIB), false, false), 5_000);
+        assert_eq!(shadow_idle_ms(Some(GIB), false, false), 2_000);
+        // Active cutscene Prestream caps idle retention at 2s.
+        assert_eq!(shadow_idle_ms(Some(16 * GIB), true, false), 2_000);
+        assert_eq!(shadow_idle_ms(Some(GIB), true, false), 2_000);
+        // Recent >300m camera cut or cutscene shot transition caps at 1s.
+        assert_eq!(shadow_idle_ms(Some(16 * GIB), true, true), 1_000);
+        assert_eq!(shadow_idle_ms(Some(16 * GIB), false, true), 1_000);
+        assert_eq!(shadow_idle_ms(None, false, true), 1_000);
+    }
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
@@ -982,6 +1001,23 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         MODERATE_MS
     } else {
         NORMAL_MS
+    }
+}
+
+/// Idle timeout for loose/mapped shadow windows (`shadow::let_go_idle`),
+/// tightened during Cutscene Prestream (`<= 2 s`) and immediately after a
+/// `>300m` camera cut or cutscene shot switch (`<= 1 s`) so previous scenes'
+/// windows do not accumulate across rapid cuts. Normal gameplay is unchanged.
+pub(crate) fn shadow_idle_ms(avail_phys: Option<u64>, prestream: bool, recent_cut: bool) -> u64 {
+    const CUTSCENE_MS: u64 = 2_000;
+    const CUT_MS: u64 = 1_000;
+    let base = ram_idle_ms(avail_phys);
+    if recent_cut {
+        base.min(CUT_MS)
+    } else if prestream {
+        base.min(CUTSCENE_MS)
+    } else {
+        base
     }
 }
 
