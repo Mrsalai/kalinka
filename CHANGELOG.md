@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Runtime stability and memory
+- Honor opt-in tiled aliasing (`LARP_ALIAS_TILED=1`) under Wine and Proton too, when tiles are ordered after copies and whole buffers are off (AMD by default). It stays off by default there and on native AMD, and NVIDIA under Wine keeps ignoring it unless both settings are changed.
+
 ## 0.8.1 - Launcher startup crash fix with mod proxies and native Ultrawide Auto resolution
 
 **Upgrade from v0.8.0.** Keep your shader cache. Zero shader or runtime changes (all 25,904 verified programs and existing driver pipelines stay 100% warm).
@@ -87,7 +92,7 @@
 
 ### GPU memory, pacing and stability
 - Compact eligible prebuilt BLAS on native NVIDIA by default (ka1qux / Clancy), including eligible leased non-updatable compactable title BLAS spills. Track RT memory and use dedicated 4 MiB RT slabs. Release stale RT tables and streamline geometry retirement (@fantastic-candy [#2892](https://github.com/skuza-oss/vodka/pull/2892), [#2844](https://github.com/skuza-oss/vodka/pull/2844)). Retire late alias views (@hodenbaer [#1532](https://github.com/skuza-oss/vodka/pull/1532)).
-- Replace bump-only 16 MiB copy slabs with slot-reusing 4 MiB producer-segregated slabs (`LARP_COPY_SLAB_REUSE`), GPU zero-fill on reuse, fence-retired freed slots, and dynamic per-bin `Bind` spare caps (`32 MiB` on tight cards) with two-window cold trimming. Isolate 16 MiB `CardGeometryTiles` heaps and 32 MiB small card heaps, unmap over-budget sparse tiles at 0.5 s, add elastic pager shrink ([#3521](https://github.com/skuza-oss/vodka/pull/3521)) and bounded pager refusal backoff, and allow opt-in AMD tiled aliasing (`LARP_ALIAS_SHARE=1`).
+- Replace bump-only 16 MiB copy slabs with slot-reusing 4 MiB producer-segregated slabs (`LARP_COPY_SLAB_REUSE`), GPU zero-fill on reuse, fence-retired freed slots, and dynamic per-bin `Bind` spare caps (`32 MiB` on tight cards) with two-window cold trimming. Isolate 16 MiB `CardGeometryTiles` heaps and 32 MiB small card heaps, unmap over-budget sparse tiles at 0.5 s, add elastic pager shrink ([#3521](https://github.com/skuza-oss/vodka/pull/3521)) and bounded pager refusal backoff, and allow opt-in AMD tiled aliasing (`LARP_ALIAS_TILED=1`).
 - Keep owned resources alive through delayed barriers and release recordings outside locks. Saturate subresource ends and validate cube ranges (mynzjerko and MrEikka / jaxe via ByBogdy). Reclaim descriptor snapshots and staging slots (@fantastic-candy [#2886](https://github.com/skuza-oss/vodka/pull/2886), [#2855](https://github.com/skuza-oss/vodka/pull/2855)).
 - Use absolute frame-cap deadlines, fence frame-generation inputs, defer retirement after disabling FG (@fantastic-candy [#2918](https://github.com/skuza-oss/vodka/pull/2918)), recover XeSS, XeFG and Reflex state, and fence Frame Warp timing. Guard Neural Rendering sessions, GPU headroom and direct mode (report [#3123](https://github.com/skuza-oss/vodka/issues/3123)).
 - Collect device-removal details without blocking a failed signal path (@HombaGay420 [#2752](https://github.com/skuza-oss/vodka/pull/2752)). Harden heap-corruption logging, spatial audio fallback and controller diagnostics.
