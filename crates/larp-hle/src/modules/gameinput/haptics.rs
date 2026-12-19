@@ -570,6 +570,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
             back.len(),
         );
     }
+    larp_loader::rebuilt::page_of_ours(trampoline as usize);
     GAIN.store(gain_from_env().to_bits(), Ordering::Relaxed);
     TRAMPOLINE.store(trampoline as usize, Ordering::Relaxed);
     IMAGE.store(base, Ordering::Relaxed);

@@ -99,7 +99,7 @@ pub unsafe fn install(base: usize, size: usize, active: bool) {
     let at = (base + SLOT) as *mut usize;
     // SAFETY: inside the mapped image (checked above); nothing runs yet.
     unsafe {
-        if *at != base + SINGLE {
+        if *at != crate::rebuilt::to_new(base + SINGLE) {
             tracing::warn!(
                 "PS5 rumble curve: not installed, the table entry is not the expected emitter (another build?)"
             );

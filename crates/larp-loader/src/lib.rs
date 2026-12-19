@@ -31,6 +31,7 @@ pub mod vehicle_notch;
 mod hooks;
 pub mod prepare;
 mod after;
+pub mod rebuilt;
 mod relocate;
 mod replay;
 pub mod resolve;

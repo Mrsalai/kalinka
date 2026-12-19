@@ -1076,6 +1076,7 @@ fn location(address: usize) -> Text<820> {
 }
 
 fn module_of(address: usize) -> Option<Text<820>> {
+    let address = crate::rebuilt::to_old(address);
     let mut module: HMODULE = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
     let found = unsafe {
@@ -1296,6 +1297,7 @@ mod heap_report {
 
     /// `module+rva` as [`super::locate`] writes it, or the bare address.
     pub(super) fn locate(out: &mut Line, address: usize) {
+        let address = crate::rebuilt::to_old(address);
         let mut name = [0u16; 128];
         if let Some(base) = image_base(address)
             && let Some(units) = image_name(base, &mut name)

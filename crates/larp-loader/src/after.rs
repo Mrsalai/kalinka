@@ -34,6 +34,13 @@ thread_local! {
     static UNDER_WAY: RefCell<Vec<(usize, usize, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Aims the functions called at where `to` says they are now.
+pub(crate) fn aim(to: fn(usize) -> usize) {
+    for site in SITES.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+        site.callee = to(site.callee);
+    }
+}
+
 extern "C" fn enter(site: usize, back: usize, first: usize) -> usize {
     UNDER_WAY.with_borrow_mut(|calls| calls.push((site, back, first)));
     SITES.lock().unwrap_or_else(|e| e.into_inner())[site].callee
