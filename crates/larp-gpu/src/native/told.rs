@@ -40,6 +40,11 @@ impl Told {
     }
 }
 
+/// Views put over the slots of one table, `[to, from]` each, in order.
+pub fn copy_table(pairs: &[[u64; 2]]) {
+    crate::descriptor::copy_table(pairs);
+}
+
 /// Whether a thread ever listens, so that the device asks no more than this.
 static LISTENED: AtomicBool = AtomicBool::new(false);
 thread_local! {

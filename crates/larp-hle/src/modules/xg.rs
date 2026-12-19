@@ -569,6 +569,16 @@ extern "system" fn element_offset(
     }
 }
 
+/// Where texel `(x, y, z or slice)` of level `mip` lies in the texture of the
+/// computer at `this`, in bytes from its start: what the title asks the
+/// computer for by its method.
+///
+/// # Safety
+/// `this` is a texture computer the title has ([`XGCreateTextureComputer`]).
+pub unsafe fn texel(this: usize, mip: u32, x: u32, y: u32, z: u32) -> u64 {
+    element_offset(this as This, 0, mip, u64::from(x), y, z, 0, std::ptr::null_mut())
+}
+
 /// Slots the title does not call: size, alignment, offsets, coordinates,
 /// view descriptor, tiled-resource query.
 extern "system" fn unused(this: This) -> HRESULT {

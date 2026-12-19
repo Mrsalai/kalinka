@@ -2476,6 +2476,36 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     }
 }
 
+/// Views copied over the slots of one table, `[to, from]` each: what
+/// [`copy_simple`] does one by one, with the table looked up, kept from draws
+/// and counted as written once.
+pub(crate) fn copy_table(pairs: &[[u64; 2]]) {
+    const STEP: u64 = 32;
+    let slots = || pairs.iter().map(|p| p[0]);
+    let (Some(low), Some(high)) = (slots().min(), slots().max()) else { return };
+    let len = high - low + STEP;
+    let one = |&[to, from]: &[u64; 2]| copy_simple(std::ptr::null(), 1, to, from, VIEWS_KIND);
+    let heap = match copy_range(low, low + len, VIEWS_KIND, (len / STEP) as u32) {
+        CopyRange::Shader(heap, first) if low != 0 && fast_write_enabled() && matches!(heap.host.get(), Some(Some(_))) => Some((heap, first)),
+        _ => None,
+    };
+    let Some((heap, first)) = heap else { return pairs.iter().for_each(one) };
+    let _zone = larp_tracy::zone_fine!("views: the title copies views");
+    crate::tablefill::will_write(low, len);
+    with_host_range(heap, first, (len / STEP) as u32, |host| {
+        for &[to, from] in pairs.iter().filter(|p| p[1] != 0) {
+            let (writing, before) = begin_write(to);
+            let words = copy_with_header(to, from, STEP);
+            drop(writing);
+            let expected = before.wrapping_add(STRIPE_DONE);
+            let copied = (expected & STRIPE_WRITERS == 0
+                && stripe(to).load(std::sync::atomic::Ordering::Acquire) == expected).then_some(words);
+            host.mirror_copy(first + ((to - low) / STEP) as u32, to, copied);
+        }
+    });
+    crate::tablefill::written(low, len);
+}
+
 /// Device method: ranges of descriptors (start and count each) gathered
 /// from the sources and scattered to the destinations, in order.
 #[allow(clippy::too_many_arguments)] // the method's own arguments
