@@ -15,7 +15,7 @@ use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone, advisor};
 use crate::modules::gameinput::mnk;
 use crate::vehicle::AutoCenterMode;
 
-use super::{Pick, QUEUED, State, file, save_choice, state};
+use super::{Pick, QUEUED, State, file, save_choice, save_choices, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -722,16 +722,59 @@ fn act_on(s: &mut State, act: u32) {
     }
 }
 
+type Rival = (usize, &'static larp_game::settings::Setting, Pick);
+
+/// Reflex and Anti-Lag 2 are never on together where `anti_lag_here`: what the other one of the
+/// two has to be in the file once option `o` is `to`, if that is not there
+/// yet. `Err`, with a note, where the environment holds the other one on.
+fn latency_rival_after(s: &mut State, o: usize, to: Pick, anti_lag_here: bool) -> Result<Option<Rival>, ()> {
+    if !anti_lag_here {
+        return Ok(None);
+    }
+    let def = s.opts[o].def;
+    let Some(target) = super::latency_rival(def.target) else { return Ok(None) };
+    let Some(r) = s.opts.iter().position(|x| x.def.target == target) else { return Ok(None) };
+    let rival = &s.opts[r];
+    let clash = super::latency_on(def.target, to.map(|i| def.choices[i].value))
+        && super::latency_on(target, rival.written());
+    if rival.env.is_some() {
+        if clash {
+            s.menu.note = Some(format!(
+                "{} is held on by {} in the environment: only one of the two can be on.",
+                rival.def.label,
+                rival.def.env.unwrap_or_default()
+            ));
+            return Err(());
+        }
+        return Ok(None);
+    }
+    let pick = if clash { super::off(rival.def) } else { rival.wanted };
+    // A start with both on leaves the file behind the menu.
+    let in_file = s.file.entries().filter(|e| e.key == rival.def.key).filter_map(|e| super::parse(rival.def, e.value)).last();
+    Ok((in_file.flatten() != pick).then_some((r, rival.def, pick)))
+}
+
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 fn change(s: &mut State, o: usize, to: Pick) {
-    let opt = &mut s.opts[o];
-    if opt.wanted == to {
+    change_where(s, o, to, larp_gpu::antilag::here());
+}
+
+fn change_where(s: &mut State, o: usize, to: Pick, anti_lag_here: bool) {
+    if s.opts[o].wanted == to {
         return;
     }
+    let Ok(rival) = latency_rival_after(s, o, to, anti_lag_here) else { return };
+    let opt = &mut s.opts[o];
     let (was, def) = (opt.text(opt.wanted), opt.def);
-    let text = to.map_or("default", |i| def.choices[i].text);
-    if let Err(e) = save_choice(&s.path, &mut s.file, def, text) {
+    let text = |def: &larp_game::settings::Setting, to: Pick| to.map_or("default", |i| def.choices[i].text);
+    let saved = match rival {
+        Some((_, rival, pick)) => {
+            save_choices(&s.path, &mut s.file, &[(rival, text(rival, pick)), (def, text(def, to))])
+        }
+        None => save_choice(&s.path, &mut s.file, def, text(def, to)),
+    };
+    if let Err(e) = saved {
         // The FOV slider previews before confirmation. All other choices
         // remain unapplied until the save succeeds, so retry stays possible.
         if def.target == Target::FirstPersonFov {
@@ -741,6 +784,17 @@ fn change(s: &mut State, o: usize, to: Pick) {
         tracing::warn!(path = %s.path.display(), %e, "settings: menu choice not saved");
         return;
     }
+    // The other one off first: never both at once.
+    if let Some((r, rival, pick)) = rival
+        && s.opts[r].wanted != pick
+    {
+        s.opts[r].wanted = pick;
+        s.opts[r].running = pick;
+        super::ours(rival.target, pick.map(|i| rival.choices[i].value));
+        s.menu.note = Some(format!("{} is now off: only one of the two can be on.", rival.label));
+        println!("settings       menu: {} -> off, as {} is on", rival.key, def.key);
+    }
+    let opt = &mut s.opts[o];
     opt.wanted = to;
     let saved = format!("written to {}", s.path.display());
     let when = match opt.when(s.live) {
@@ -1857,6 +1911,96 @@ mod tests {
             assert_eq!(crate::settings::options(&s.path, &file::File::parse(&saved))[i].running, choice);
         }
         std::fs::remove_file(s.path).unwrap();
+    }
+
+    #[test]
+    fn reflex_and_anti_lag_are_never_on_together() {
+        // What the layer is given is process-wide.
+        const CHILD: &str = "LARP_TEST_F10_LATENCY";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .env_remove("LARP_REFLEX")
+                .env_remove("LARP_ANTILAG2")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("larp-latency-menu-{}.ini", std::process::id()));
+        let open = |contents: &str| {
+            let mut s = open_menu();
+            s.path = path.clone();
+            std::fs::write(&s.path, contents).unwrap();
+            s.file = file::File::parse(contents);
+            s.opts = crate::settings::options(&s.path, &s.file);
+            crate::settings::settle_latency(&mut s.opts);
+            s
+        };
+        let at = |s: &State, target| s.opts.iter().position(|o| o.def.target == target).unwrap();
+        let on = |s: &State, target| crate::settings::latency_on(target, s.opts[at(s, target)].written());
+        let both = |s: &State| (on(s, Target::Reflex), on(s, Target::AntiLag));
+        let reread = || {
+            let text = std::fs::read_to_string(&path).unwrap();
+            both(&State { opts: crate::settings::options(&path, &file::File::parse(&text)), ..open_menu() })
+        };
+
+        // Each one switched on takes the other off, in the file too.
+        let mut s = open("[picture]\n; keep\n");
+        let (reflex, anti_lag) = (at(&s, Target::Reflex), at(&s, Target::AntiLag));
+        assert_eq!(both(&s), (true, false));
+        for (o, to, expected) in [
+            (anti_lag, Some(1), (false, true)),
+            (reflex, Some(2), (true, false)),
+            (anti_lag, Some(1), (false, true)),
+            (reflex, None, (true, false)),
+            (reflex, Some(0), (false, false)),
+            (anti_lag, Some(1), (false, true)),
+            (anti_lag, None, (false, false)),
+        ] {
+            change_where(&mut s, o, to, true);
+            assert_eq!(both(&s), expected);
+            assert_eq!(reread(), expected);
+        }
+        assert!(std::fs::read_to_string(&path).unwrap().contains("; keep"));
+
+        // A file with both on: Anti-Lag 2, and the menu's next change is
+        // what the next start has.
+        for contents in ["[picture]\nanti_lag = on\n", "[picture]\nreflex = boost\nanti_lag = on\n"] {
+            let mut s = open(contents);
+            assert_eq!(both(&s), (false, true));
+            change_where(&mut s, anti_lag, Some(0), true);
+            assert_eq!(both(&s), (false, false));
+            assert_eq!(reread(), (false, false));
+        }
+
+        // One the environment holds on stays, and the other cannot be on.
+        let mut s = open("[picture]\nanti_lag = on\n");
+        s.opts[reflex].env = Some(("on".into(), 1.0));
+        s.opts[anti_lag].wanted = Some(1);
+        s.opts[anti_lag].running = Some(1);
+        crate::settings::settle_latency(&mut s.opts);
+        assert_eq!(both(&s), (true, false));
+        change_where(&mut s, anti_lag, Some(1), true);
+        assert_eq!(both(&s), (true, false));
+        assert!(s.menu.note.is_some());
+        s.opts[anti_lag].env = Some(("1".into(), 1.0));
+        crate::settings::settle_latency(&mut s.opts);
+        assert_eq!(both(&s), (false, true));
+
+        // Where Anti-Lag 2 cannot be, switching it on leaves Reflex alone.
+        let mut s = open("[picture]\n");
+        change_where(&mut s, anti_lag, Some(1), false);
+        assert_eq!(both(&s), (true, true));
+        assert_eq!(reread(), (true, true));
+        assert!(s.menu.note.is_none());
+        change_where(&mut s, reflex, Some(2), false);
+        assert_eq!(both(&s), (true, true));
+
+        assert!(wrap(s.opts[anti_lag].def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

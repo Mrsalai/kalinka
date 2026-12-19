@@ -255,6 +255,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the option's own values, by its text.
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::AntiLag => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" => Some(0.0),
+            "1" | "on" => Some(1.0),
+            _ => None,
+        },
         // `frame_warp` is intentionally settings-only (`env: None`).
         Target::FrameWarp => None,
         // Degrees, using the exact same parse + clamp policy as `larp_gpu::framewarp`.
@@ -332,6 +337,7 @@ fn ours(target: Target, value: Option<f64>) {
             Some(2.0) => Mode::Boost,
             _ => Mode::On,
         }),
+        Target::AntiLag => larp_gpu::antilag::set(value == Some(1.0)),
         Target::FrameWarp => larp_gpu::framewarp::set_mode(larp_gpu::framewarp::Mode::from_u8(
             value.unwrap_or(0.0) as u8,
         )),
@@ -399,6 +405,7 @@ fn ours_status(def: &Setting) -> String {
         }
         Target::RainFix => String::new(),
         Target::Reflex => larp_gpu::reflex::status(),
+        Target::AntiLag => larp_gpu::antilag::status(),
         Target::FrameWarp | Target::FrameWarpReach => larp_gpu::framewarp::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
@@ -472,12 +479,19 @@ fn save_choice(
     def: &Setting,
     value: &str,
 ) -> std::io::Result<()> {
+    save_choices(path, file, &[(def, value)])
+}
+
+/// The same for choices that belong together, in one write.
+fn save_choices(path: &Path, file: &mut file::File, choices: &[(&Setting, &str)]) -> std::io::Result<()> {
     let previous = read_settings(path)?;
     let mut pending = match &previous {
         Some(text) => file::File::parse(text),
         None => file::File::parse(&file.text()),
     };
-    pending.set(def.key, value, def.page);
+    for (def, value) in choices {
+        pending.set(def.key, value, def.page);
+    }
     save(path, previous.as_deref(), &pending.text())?;
     *file = pending;
     Ok(())
@@ -598,6 +612,66 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
         o.running = o.wanted;
     }
     opts
+}
+
+/// The option that cannot be on together with `target`: Reflex and
+/// Anti-Lag 2 both hold the title's tick.
+fn latency_rival(target: Target) -> Option<Target> {
+    match target {
+        Target::Reflex => Some(Target::AntiLag),
+        Target::AntiLag => Some(Target::Reflex),
+        _ => None,
+    }
+}
+
+/// Whether `value` has Reflex or Anti-Lag 2 on (`None`: the default, on for
+/// Reflex and off for Anti-Lag 2).
+fn latency_on(target: Target, value: Option<f64>) -> bool {
+    value.map_or(target == Target::Reflex, |v| v != 0.0)
+}
+
+/// The choice `off` of `def`.
+fn off(def: &Setting) -> Pick {
+    def.choices.iter().position(|c| c.value == 0.0)
+}
+
+/// Once the host's card is known, before the title runs: where Anti-Lag 2 can
+/// be, it and Reflex are not both on. Elsewhere it does nothing, and Reflex
+/// stays as it was asked for.
+pub fn card_known() {
+    if !larp_gpu::antilag::here() {
+        return;
+    }
+    if let Some(s) = state().as_mut()
+        && let Some(lost) = settle_latency(&mut s.opts)
+    {
+        ours(s.opts[lost].def.target, s.opts[lost].written());
+    }
+}
+
+/// With both Reflex and Anti-Lag 2 asked for, one is off in this run. It is
+/// Reflex, which is on by default where Anti-Lag 2 was chosen, unless only
+/// Reflex is fixed by the environment. The file stays as it is. Returns the
+/// one that is off now.
+fn settle_latency(opts: &mut [Opt]) -> Option<usize> {
+    let at = |target| opts.iter().position(|o| o.def.target == target);
+    let (Some(reflex), Some(anti_lag)) = (at(Target::Reflex), at(Target::AntiLag)) else { return None };
+    if ![reflex, anti_lag].iter().all(|&i| latency_on(opts[i].def.target, opts[i].written())) {
+        return None;
+    }
+    let (kept, lost) = if opts[reflex].env.is_some() && opts[anti_lag].env.is_none() {
+        (reflex, anti_lag)
+    } else {
+        (anti_lag, reflex)
+    };
+    tracing::info!("settings: {} is on, so {} is off in this run", opts[kept].def.key, opts[lost].def.key);
+    let o = &mut opts[lost];
+    o.wanted = off(o.def);
+    o.running = o.wanted;
+    if let Some(env) = &mut o.env {
+        *env = ("off".to_owned(), 0.0);
+    }
+    Some(lost)
 }
 
 fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
@@ -820,6 +894,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             )),
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::Upscaler
@@ -866,6 +941,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             }
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::Upscaler
