@@ -20,6 +20,8 @@
 pub(crate) mod address;
 pub(crate) mod args;
 pub(crate) mod needs;
+pub mod texture;
+pub mod view;
 
 /// What the engine's dispatches become.
 pub mod compute {
