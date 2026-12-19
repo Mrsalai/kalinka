@@ -111,9 +111,14 @@ fn place(of: Of, written: bool, reason: Reason, changed: bool) -> usize {
 /// A view was made ready: what of, and whether the list did not have it so.
 #[inline]
 pub(crate) fn note(of: impl FnOnce() -> Of, changed: bool) {
-    if on() {
+    if on() || super::writes::mode() == super::writes::Mode::Check {
         LAST.set(Some((of(), changed)));
     }
+}
+
+/// Whether what was last made ready changed something for its list.
+pub(crate) fn changed() -> bool {
+    LAST.get().is_some_and(|(_, changed)| changed)
 }
 
 /// The work for a view numbered in a list is done: `named` before it, and with
@@ -237,6 +242,48 @@ pub(crate) fn texture_made(texture: crate::object::This) {
     }
 }
 
+/// Entries fills found no number for: what, in which group, whether a program of
+/// the layout has read it without one.
+type Unnumbered = (&'static str, usize, bool);
+#[derive(Default)]
+struct Met {
+    n: u64,
+    /// How many records, up to a limit; by which functions, of one in 64.
+    records: std::collections::HashSet<u64>,
+    by: BTreeMap<Places, u64>,
+}
+static UNNUMBERED: Mutex<BTreeMap<Unnumbered, Met>> = Mutex::new(BTreeMap::new());
+
+#[cold]
+pub(crate) fn unnumbered(r: &crate::descriptor::Record, group: usize, read: bool) {
+    const RECORDS: usize = 1 << 16;
+    let what = crate::descriptor::stage::why_no_number(r);
+    let mut all = UNNUMBERED.lock().unwrap_or_else(|e| e.into_inner());
+    let met = all.entry((what, group, read)).or_default();
+    if met.n % 64 == 0
+        && let Some(by) = super::texture::asked_by::<3>()
+    {
+        *met.by.entry(by).or_default() += 1;
+    }
+    met.n += 1;
+    if met.records.len() < RECORDS {
+        met.records.insert(u64::from(r.generation) << 32 | u64::from(r.i));
+    }
+}
+
+fn unnumbered_line(all: BTreeMap<Unnumbered, Met>) -> String {
+    let mut rows: Vec<_> = all.into_iter().collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.1.n));
+    let one = |((what, group, read), met): &(Unnumbered, Met)| {
+        let mut by: Vec<_> = met.by.iter().collect();
+        by.sort_by_key(|b| std::cmp::Reverse(b.1));
+        let by: String = by.iter().take(3).map(|(by, n)| format!(" {by:x?} {n}")).collect();
+        let group = ["read", "written", "constants"][(*group).min(2)];
+        format!(" [{what}, {group}, {}: {}, {} records; filled by{by}]", if *read { "met by a bind" } else { "not met by a bind" }, met.n, met.records.len())
+    };
+    rows.iter().take(16).map(one).collect()
+}
+
 /// Called with the frame line, says it every thirty seconds.
 pub(crate) fn report() {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -259,6 +306,10 @@ pub(crate) fn report() {
     }
     if let Some(line) = line(&all[..PLACES]) {
         tracing::info!("native readiness, views made ready, and of them those new to the list:{line}");
+    }
+    let unnumbered = std::mem::take(&mut *UNNUMBERED.lock().unwrap_or_else(|e| e.into_inner()));
+    if !unnumbered.is_empty() {
+        tracing::info!("native readiness, entries with no number at their fill:{}", unnumbered_line(unnumbered));
     }
     let late = std::mem::take(&mut *LATE.lock().unwrap_or_else(|e| e.into_inner()));
     if !late.is_empty() {

@@ -217,6 +217,20 @@ impl State {
         let most = picked.fold(plan.named.len() as u32, u32::max);
         let as_slots = whole.bytes && crate::slotwords::bytes_among(first, &plan.slot_bits, plan.every_slot, most);
         whole.serves(most, !plan.halves.is_empty(), as_slots)?;
+        if whole.not.is_none() {
+            return Ok((whole, most));
+        }
+        // Some entry was not final at the fill: one this stage reads?
+        let picked = plan.indexed.iter().map(|i| {
+            let constant = self.user_value(compute, i.constant_slot, RootType::Constants, i.constant_dword);
+            i.byte_offset.wrapping_add(constant << i.shift) / 32
+        });
+        let framed = crate::slotwords::open_now(first, moved, &plan.named_bits, picked)?;
+        // (No fill meanwhile.)
+        if crate::slotwords::whole(first, moved) != Ok(whole) {
+            return Err(Not::Unknown);
+        }
+        let whole = crate::native::complete::Whole { fed: whole.fed || framed, framed: whole.framed || framed, not: None, ..whole };
         Ok((whole, most))
     }
 
@@ -424,7 +438,7 @@ impl State {
         in_bundle: bool,
         steady: &mut bool,
     ) -> Result<(u32, u32), Lack> {
-        use crate::{descriptor::stage, slotwords};
+        use crate::{descriptor::stage, native::complete, slotwords};
         slotwords::view(host, false).ok_or(Lack::Number)?;
         let (base, slots) = staged_here.ok_or(Lack::Number)?;
         let (index, handle) = self.native_index(compute, slot, entry).ok_or(Lack::Number)?;
@@ -470,6 +484,14 @@ impl State {
             return self.native_hold(list, Who::TableSrv).then_some((e.word, bias)).ok_or(Lack::Ready);
         }
         let n = stage::numbered_in(base, slots, e.word).ok_or(Lack::Number)?;
+        if e.settled && group == 0 && complete::mode() == complete::Mode::Check {
+            complete::checked(slotwords::entry_checked(host, index, handle, &e));
+        }
+        if self.nothing_to_tell(list, kind, &e, n) {
+            // (A write has to be looked at again at the next bind, as before.)
+            *steady &= group == 0;
+            return Ok((e.word, bias));
+        }
         let ready = |s: &mut Self| s.seen.named.test(n) && s.seen.ready(list, n, kind, e.texture).is_some();
         if !ready(self) {
             if !self.make_ready(list, kind, e.word, n, handle) {

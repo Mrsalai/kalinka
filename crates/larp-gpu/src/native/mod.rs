@@ -27,6 +27,7 @@ pub(crate) mod needs;
 pub(crate) mod ready;
 pub(crate) mod tally;
 pub(crate) mod wanted;
+pub(crate) mod writes;
 pub mod texture;
 pub mod told;
 pub mod view;
@@ -183,6 +184,7 @@ pub(crate) fn report() {
     drops::report();
     ready::report();
     complete::report();
+    writes::report();
     early::report();
     needs::report();
     args::report();

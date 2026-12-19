@@ -18,11 +18,24 @@
 //! order of lists"): the engine's release ends a view at once for new binds and
 //! for the card only behind those lists. So no bind holds anything.
 //!
+//! What a program does not read does not count: the fill leaves beside the word
+//! which entries are not final, and a bind holds them against those its stage
+//! reads. One of them may have been found since (a view made by another bind).
+//!
+//! Views of per-frame memory have no slot at their making where a list could name
+//! their bytes by place, and a bytes' place off 16 has no such name; one carried
+//! in a record ends with its thread's frame. A bind that meets one says so for the
+//! layout (`super::wanted` `late`), and later fills find or make it.
+//!
 //! Everything else goes the way of before, and is counted by what stands in the
 //! way: views to write (each use is told to the list, for the order between
 //! queues and the copies back), views of memory mirrored from the title's or sent
 //! at an unlock, textures another one is written in, constants in memory of the
 //! title's, and views nobody has made yet.
+//!
+//! A view or a bundle's entry bound alone, and an entry of a table that is not
+//! complete, go by the same: its number says whether it is settled, and then the
+//! list is told nothing of it.
 //!
 //! `LARP_NATIVE_COMPLETE=check` looks at the entries all the same and compares.
 
@@ -117,8 +130,8 @@ pub(crate) struct Whole {
 }
 
 impl Whole {
-    /// Another of its entries.
-    pub(crate) fn take(&mut self, e: Entry) {
+    /// Another of its entries. Whether it is final.
+    pub(crate) fn take(&mut self, e: Entry) -> bool {
         let not = match e {
             Entry::Nothing => None,
             Entry::Constants => {
@@ -140,6 +153,7 @@ impl Whole {
             Entry::NotMade => Some(Not::NotMade),
         };
         self.not = self.not.or(not);
+        not.is_none()
     }
 
     const STAMP: u32 = 40;
@@ -157,21 +171,28 @@ impl Whole {
             | Self::KNOWN
     }
 
-    /// The table of `word`, if it is complete now.
+    /// Whether `word` was left under the count `moved`.
+    pub(crate) fn under(word: u64, moved: u64) -> bool {
+        word >> Self::STAMP == moved & 0xFF_FFFF
+    }
+
+    /// The table of `word`, if no view has moved since: complete, or why some entry
+    /// was not final at the fill (`slotwords::open_now` says whether one a stage
+    /// reads is among those, and still is not).
     pub(crate) fn of(word: u64, moved: u64) -> Result<Self, Not> {
         const ALL: [Not; 5] = [Not::Unknown, Not::NotMade, Not::Elsewhere, Not::Written, Not::Unsettled];
         if word & Self::KNOWN == 0 {
             return Err(Not::Unknown);
         }
-        if word >> Self::STAMP != moved & 0xFF_FFFF {
+        if !Self::under(word, moved) {
             return Err(Not::Moved);
         }
-        match word >> 8 & 0xFF {
-            0 => {}
-            n => return Err(ALL.get(n as usize - 1).copied().unwrap_or(Not::Unknown)),
-        }
+        let not = match word >> 8 & 0xFF {
+            0 => None,
+            n => Some(ALL.get(n as usize - 1).copied().unwrap_or(Not::Unknown)),
+        };
         let bit = |at: u32| word >> at & 1 != 0;
-        Ok(Self { entries: (word >> 16) as u16, fed: bit(1), bytes: bit(2), framed: bit(3), not: None })
+        Ok(Self { entries: (word >> 16) as u16, fed: bit(1), bytes: bit(2), framed: bit(3), not })
     }
 
     /// Whether a stage may read it so: `most` entries from its first on.
@@ -192,7 +213,9 @@ impl Whole {
 /// every table was; then tables judged again after a view moved.
 const DONE: usize = NOTS.len();
 const STAGES: usize = DONE + 1;
-super::tally::tally!(COUNTS, add, STAGES + 3);
+/// Then entries bound by their own number, with nothing told to the list.
+const ALONE: usize = STAGES + 3;
+super::tally::tally!(COUNTS, add, ALONE + 1);
 static CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 #[inline]
@@ -206,6 +229,11 @@ pub(crate) fn stage(whole: bool) {
     if whole {
         add(STAGES + 1, 1);
     }
+}
+
+#[inline]
+pub(crate) fn alone() {
+    add(ALONE, 1);
 }
 
 pub(crate) fn judged_again() {
@@ -239,13 +267,14 @@ pub(crate) fn report() {
     let [checked, other] = CHECKED.each_ref().map(|n| n.swap(0, Relaxed));
     let compared = if mode() == Mode::Check { format!("; entries compared {checked}, differ {other}") } else { String::new() };
     tracing::info!(
-        "native tables ({:?}): {} of {all} bound by their word alone ({:.1}%), {} of {} stages whole; looked at:{why}; judged again {}{compared}",
+        "native tables ({:?}): {} of {all} bound by their word alone ({:.1}%), {} of {} stages whole; looked at:{why}; judged again {}; entries settled by their own number {}{compared}",
         mode(),
         n[DONE],
         n[DONE] as f64 * 100.0 / all.max(1) as f64,
         n[STAGES + 1],
         n[STAGES],
-        n[STAGES + 2]
+        n[STAGES + 2],
+        n[ALONE]
     );
 }
 
@@ -255,7 +284,7 @@ mod tests {
 
     fn of(entries: &[Entry]) -> Whole {
         let mut w = Whole { entries: entries.len() as u16, ..Whole::default() };
-        entries.iter().for_each(|&e| w.take(e));
+        entries.iter().for_each(|&e| _ = w.take(e));
         w
     }
     const SETTLED: Entry = Entry::View { framed: false, settled: true, written: false };
@@ -279,7 +308,7 @@ mod tests {
                 all.insert(at, entry);
                 let w = of(&all);
                 assert_eq!(w.not, Some(why), "{entry:?} at {at}");
-                assert_eq!(Whole::of(w.pack(7), 7), Err(why), "{entry:?} at {at}");
+                assert_eq!(Whole::of(w.pack(7), 7), Ok(w), "{entry:?} at {at}");
             }
         }
     }

@@ -2202,13 +2202,29 @@ pub(crate) fn take(r: &Record, live: &Live) -> Got {
 /// The slot of a view of the per-frame bytes record `r` names, in the calling
 /// thread's set for the frame: found there, or made now.
 pub(crate) fn frame_slot(r: &Record) -> Option<u32> {
-    if r.generation >> KIND_SHIFT != PLACED {
+    if r.generation >> KIND_SHIFT != PLACED || r.carried[3] == ENTRY {
         return None;
     }
     // (Its own set cannot end but by itself: the view stands for this look.)
     match take_placed(r.i, r.generation, true) {
         Got::Staged(t) if matches!(t.shows, Shows::Framed(_)) => Some(t.index()),
         _ => None,
+    }
+}
+
+/// Why a fill finds no number for record `r` (for `LARP_NATIVE_READY`).
+pub(crate) fn why_no_number(r: &Record) -> &'static str {
+    match r.generation >> KIND_SHIFT {
+        0 => "the engine's view of an object, no host view yet",
+        PLACED | MIP if carried_entry(r).is_some() => "a placed view with an entry, no host view yet",
+        PLACED => match carried_bytes(r) {
+            Some((at, _)) if !at.is_multiple_of(16) => "per-frame bytes off 16",
+            Some(_) => "per-frame bytes past the heap's view",
+            None if r.carried[4] != 0 => "a per-frame view whose set has ended",
+            None => "a placed view that carries nothing",
+        },
+        MIP => "a level's view that carries nothing",
+        _ => "another record",
     }
 }
 

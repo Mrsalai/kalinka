@@ -67,6 +67,12 @@ pub(crate) fn wants() -> &'static Wants {
     ALL.get_or_init(Wants::new)
 }
 
+/// Entries a bind found a view of per-frame memory for, as their fill had none.
+pub(crate) fn late() -> &'static Wants {
+    static ALL: std::sync::OnceLock<Wants> = std::sync::OnceLock::new();
+    ALL.get_or_init(Wants::new)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
