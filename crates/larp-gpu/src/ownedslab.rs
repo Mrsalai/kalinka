@@ -306,7 +306,7 @@ struct ReuseSlabs<H> {
 static REUSE_SLABS: ReuseSlabs<ID3D12Heap> = ReuseSlabs::new(&COUNTS, tight_over_budget);
 
 fn over_budget() -> bool {
-    crate::cardmem::figures().is_some_and(|f| f.over_budget())
+    crate::cardmem::own_figures().is_some_and(|f| f.over_budget())
 }
 
 fn tight_over_budget() -> bool {
@@ -548,7 +548,7 @@ pub(crate) fn sweep() {
     if !enabled() {
         return;
     }
-    let Some(f) = crate::cardmem::figures().filter(|f| f.budget != 0) else { return };
+    let Some(f) = crate::cardmem::own_figures().filter(|f| f.budget != 0) else { return };
     let (ms, frames) = if f.used > f.target() {
         (2_000, 60)
     } else if crate::cardmem::tight_budget() {

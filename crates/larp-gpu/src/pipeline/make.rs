@@ -482,7 +482,7 @@ impl Pending {
         if tier == TIER_PREDICTED {
             // Recheck at execution: live creation and replay can run far
             // ahead of the workers. Never spend the streaming reserve.
-            return prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures())
+            return prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures().map(crate::cardmem::Figures::own))
                 && preload_allowed_for(tier);
         }
         (tier != TIER_NONE && preload_allowed_for(tier))
@@ -1977,7 +1977,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
             super::manifest::load();
         }
         let predict = (plan.cuts || plan.siblings)
-            && prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures());
+            && prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures().map(crate::cardmem::Figures::own));
         if lazy && !replay_drawn && !predict {
             tracing::info!("pipelines: skipped prediction replay for lack of memory headroom");
             return;

@@ -314,7 +314,7 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 /// (LarpCity PR #5691: heap compaction.)
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
     compaction_wanted_with(heaps, taken, block, card_over, || {
-        crate::cardmem::figures().is_some_and(|f| f.over_budget())
+        crate::cardmem::own_figures().is_some_and(|f| f.over_budget())
     })
 }
 

@@ -99,7 +99,7 @@ fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>)
 
 fn current_arena_limit() -> usize {
     let tight = crate::cardmem::tight_budget();
-    let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
+    let figures = crate::cardmem::own_figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
     arena_limit_for(tight, figures)
 }
 
@@ -199,7 +199,7 @@ fn output_buffer_in<T: Clone>(
 /// Releases idle scratch arenas beyond the warm reserve (or all idle arenas
 /// when VRAM is over budget). Called periodically off the hot streaming path.
 pub(crate) fn trim_idle() {
-    let figures = crate::cardmem::figures();
+    let figures = crate::cardmem::own_figures();
     let over_budget = figures.is_some_and(|f| f.over_budget());
     let limit = current_arena_limit();
     let keep = if over_budget { 0 } else { 1 };
@@ -304,7 +304,7 @@ fn make_scratch(size: u64) -> Option<ID3D12Resource> {
 /// Call after gameplay host initialization. A full-size reservation cannot
 /// consume space in an active arena. Dropping it leaves the whole arena idle.
 pub(crate) fn prewarm() {
-    if !enabled() || crate::cardmem::figures().is_some_and(|f| f.over_budget()) || pass().is_none() {
+    if !enabled() || crate::cardmem::own_figures().is_some_and(|f| f.over_budget()) || pass().is_none() {
         return;
     }
     drop(output_buffer_in(&SCRATCH, SCRATCH_BYTES, crate::frame::current(), 1, make_scratch));

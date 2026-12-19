@@ -552,7 +552,7 @@ impl Config {
 
 fn current_fit() -> Option<(Config, Usage, &'static str)> {
     let config = Config::current()?;
-    let crate::cardmem::Figures { used, budget, .. } = crate::cardmem::fresh_figures()?;
+    let crate::cardmem::Figures { used, budget, .. } = crate::cardmem::fresh_figures()?.own();
     if budget == 0 {
         return None;
     }

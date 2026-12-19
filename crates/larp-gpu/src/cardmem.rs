@@ -137,6 +137,11 @@ impl Figures {
         self.budget.min(effective_budget(self.system))
     }
 
+    /// These figures against the card's own budget ([`Figures::card`]).
+    pub(crate) fn own(self) -> Self {
+        Self { budget: self.card(), ..self }
+    }
+
     /// Respect a lower launch budget. A zero DXGI budget gives no usable limit.
     pub(crate) fn over_budget(&self) -> bool {
         self.budget != 0 && self.used > self.budget
@@ -278,6 +283,13 @@ fn with_overflow(card: u64, shared: u64, overflow: u64) -> u64 {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().figures
+}
+
+/// [`figures`] without the shared overflow, for whoever releases, compacts
+/// or declines memory the title can do without: caches, spares and idle
+/// copies must not push the title's own memory into the PC's.
+pub(crate) fn own_figures() -> Option<Figures> {
+    figures().map(Figures::own)
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -1045,6 +1057,10 @@ mod tests {
         assert!(f.card() < SHARE_UNDER);
         assert!(!f.over_budget());
         assert_eq!(f.pressure_floor(), 0);
+        // Idle and optional memory is still let go at the card's own budget.
+        let own = Figures { used: EIGHT_GB_BUDGET + 1, ..f }.own();
+        assert_eq!((own.budget, own.system), (EIGHT_GB_BUDGET, EIGHT_GB_BUDGET));
+        assert!(own.over_budget());
         // Copies are still placed against the card's own budget.
         assert!(compaction_threshold_for(f, false) <= placement_cap(EIGHT_GB_BUDGET, false));
         // A launch budget below the system's is the card's size, as before.
