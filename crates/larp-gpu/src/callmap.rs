@@ -167,10 +167,23 @@ unsafe extern "system" fn noted() {
     )
 }
 
+/// Where the code in front of the methods lies (0: no room for it).
+static ROOM: OnceLock<usize> = OnceLock::new();
+
+/// The method itself, if `code` is what the map put in front of one: for calls
+/// of ours that do not go by an object's table. (The table they are looked up
+/// in is one constant with the title's, so the map's notes are in both.)
+#[inline]
+pub(crate) fn behind(code: usize) -> usize {
+    match ROOM.get() {
+        Some(&room) if room != 0 && code.wrapping_sub(room) < TABLES * STRIDE * CODE => METHODS[(code - room) / CODE].load(Relaxed),
+        _ => code,
+    }
+}
+
 /// The code that notes a call of `id` and goes on to `method`.
 fn in_front_of(id: usize, method: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
-    static ROOM: OnceLock<usize> = OnceLock::new();
     // SAFETY: a plain allocation.
     let room = *ROOM.get_or_init(|| unsafe {
         VirtualAlloc(std::ptr::null(), TABLES * STRIDE * CODE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize
@@ -472,6 +485,7 @@ mod tests {
         let sums = sums();
         let of = |id: usize| sums.iter().filter(|(k, _)| k.0 == id).map(|(_, s)| s.calls[0]).sum::<u64>();
         assert_eq!((of(3), of(IMPORTS * STRIDE)), (3, 3));
+        assert_eq!([behind(f as usize), behind(method as *const () as usize)], [method as *const () as usize; 2]);
     }
 
     #[test]
