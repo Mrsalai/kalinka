@@ -87,6 +87,7 @@ fn fallback_fonts() -> &'static [FontRef<'static>] {
         let p = |name: &str| fonts_dir.join(name).to_string_lossy().into_owned();
         // Latin extended / Cyrillic first; Chinese after.
         try_file(&p("segoeui.ttf"), &[0]);
+        try_file(&p("malgun.ttf"), &[0]);
         try_file(&p("msyh.ttc"), &[0, 1]);
         try_file(&p("simsun.ttc"), &[0]);
         try_file(&p("arial.ttf"), &[0]);
@@ -100,7 +101,7 @@ fn fallback_fonts() -> &'static [FontRef<'static>] {
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         ] {
-            try_file(path, &[0, 1]);
+            try_file(path, &[0, 1, 2, 3]);
         }
         files
     });

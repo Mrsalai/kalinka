@@ -2,6 +2,10 @@
 
 Open F10, choose Interface, then Language. Use the left and right arrows to change the language. Auto uses the Windows UI language. A saved choice goes in the picture section of settings.ini. LARP_LANGUAGE overrides the choice. LARP_GAME_LANGUAGE remains independent.
 
+## Korean preview
+
+[rainstorm](https://gist.github.com/rainstorm/ba9c38c457b9528e62899224d179f00d) contributed 226 Korean entries from [#1219](https://github.com/skuza-oss/vodka/pull/1219). The integration adds navigation labels. Missing strings use English. Korean requires system fonts such as Malgun Gothic or Noto Sans CJK. Native review is pending.
+
 ## Scope
 
 The 0.8.1 port uses system font fallback and localization work from [CUWF (CCK_max) #4336](https://github.com/skuza-oss/vodka/pull/4336). Chinese coverage depends on installed fonts. The bitmap work described below belongs to 0.7.7.
