@@ -19,6 +19,7 @@
 
 pub(crate) mod address;
 pub(crate) mod args;
+pub(crate) mod bundles;
 pub mod frameviews;
 pub(crate) mod complete;
 pub(crate) mod drops;
@@ -185,6 +186,7 @@ pub(crate) fn report() {
     ready::report();
     complete::report();
     writes::report();
+    bundles::report();
     early::report();
     needs::report();
     args::report();

@@ -18102,7 +18102,7 @@ mod promoted_stage_cache_tests {
             for _ in 0..128 {
                 let mut srvs = Vec::new();
                 let mut table = Vec::new();
-                let mut bundle = BundlePlan { param: 0, count: 0, entries: Vec::new() };
+                let mut bundle = BundlePlan { at_fill: Default::default(), param: 0, count: 0, entries: Vec::new() };
                 let mut cbvs = Vec::new();
                 for i in 0..distinct * 4 {
                     seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -18446,6 +18446,7 @@ mod promoted_stage_cache_tests {
         assert_eq!(flat.lookup(17, 7, false, &[1, 55]), None);
 
         let mut plan = crate::pipeline::host::BundlePlan {
+            at_fill: Default::default(),
             param: 3, count: 2, entries: vec![(0, 0, 0, 0, 11), (1, 0xFF, 0, 1, 2)],
         };
         let a = [[1, 2, 3, 4], [0; 4]];
@@ -18499,6 +18500,7 @@ mod promoted_stage_cache_tests {
         heap.start = data.as_mut_ptr() as u64;
         state.set_table_noted(false, 0, heap.start, Some(1));
         let mut plan = crate::pipeline::host::BundlePlan {
+            at_fill: Default::default(),
             param: 3, count: 2, entries: vec![(0, 0, 0, 2, 11), (1, 0xFF, 0, 1, 2)],
         };
         let mut records = [[0; 4]; BUNDLE_RECORDS];
@@ -18592,6 +18594,7 @@ mod promoted_stage_cache_tests {
         let mut state = State::default();
         state.set_table_noted(false, 0, 0x2000, Some(0xAA));
         let bundle = crate::pipeline::host::BundlePlan {
+            at_fill: Default::default(),
             param: 3,
             count: views,
             entries: (0..views).map(|i| (i, 0xFF, 0, u32::from(i), 2)).collect(),
@@ -18711,6 +18714,7 @@ mod promoted_stage_cache_tests {
         state.singles = SingleSlots { heap: 7, remaining: 9..15 };
         state.bundle_slots = SingleSlots { heap: 7, remaining: 40..48 };
         let bundle = crate::pipeline::host::BundlePlan {
+            at_fill: Default::default(),
             param: 3,
             count: 2,
             entries: vec![(0, 0xFF, 0, 0, 2), (1, 0xFF, 0, 1, 2)],

@@ -27,7 +27,7 @@ use larp_shader::emit::{BYTES_IN_HEAP, CONSTANTS_IN_HEAP};
 use crate::descriptor::DecodedRecord;
 use crate::native::args::Known;
 use crate::descriptor::host::HostHeap;
-use crate::native::args;
+use crate::native::{args, bundles};
 use crate::native::complete::{Not, Whole};
 
 /// What a number is, in both lists; the last four only natively.
@@ -314,6 +314,11 @@ pub(crate) fn make(host: &HostHeap, table: u64, first: u32, slots: u32) {
                 Box::leak((0..slots).map(|_| [const { AtomicU64::new(0) }; 3]).collect())
             } else {
                 &[]
+            },
+            rows: if bundles::mode() == bundles::Mode::Off {
+                &[]
+            } else {
+                Box::leak((0..slots).map(|_| [const { AtomicU64::new(0) }; 3]).collect())
             },
         });
     });
@@ -666,7 +671,7 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
     let Some(f) = FIXED.get().filter(|f| table >= f.start) else { return };
     let since = timed().then(Instant::now);
     // SAFETY: the title's one view heap, whose host side lives as long as it.
-    let host = unsafe { &*(f.host as *const HostHeap) };
+    let host: &'static HostHeap = unsafe { &*(f.host as *const HostHeap) };
     // Before any number is read: one found after a view moved is asked for again.
     let moved = crate::descriptor::stage::moved();
     let first = ((table - f.start) / 32) as usize;
@@ -679,6 +684,10 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
     // The whole table's word is gone while its entries change.
     let whole = f.wholes.get(first);
     let mut sets: smallvec::SmallVec<[u64; SETS]> = smallvec::SmallVec::new();
+    // For the rows its programs want: the sets of its per-frame views, its records of bytes.
+    let rows = !f.rows.is_empty() && bundles::wants().of(layout).next().is_some();
+    let mut of_sets: smallvec::SmallVec<[(usize, u64); 16]> = smallvec::SmallVec::new();
+    let mut raw: smallvec::SmallVec<[(usize, crate::descriptor::Record); 8]> = smallvec::SmallVec::new();
     if let Some(w) = whole {
         w[0].store(0, Release);
         fence(SeqCst);
@@ -752,9 +761,17 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
                     Known::Bytes(.., ref r) | Known::View(ref r) => crate::descriptor::stage::set_of(word, r),
                     _ => None,
                 };
-                if !set.is_some_and(|set| named_set(&mut sets, set, all)) {
-                    entry = crate::native::complete::Entry::Alone;
+                match set.filter(|&set| named_set(&mut sets, set, all)) {
+                    Some(set) if rows => of_sets.push((k, set)),
+                    Some(_) => {}
+                    None => entry = crate::native::complete::Entry::Alone,
                 }
+            }
+            if rows
+                && kind == BYTES
+                && let Known::Bytes(.., r) = known
+            {
+                raw.push((k, r));
             }
             if !all_of_it.take(entry) {
                 open[k / 64] |= 1 << (k % 64);
@@ -779,9 +796,169 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
         (0..all.div_ceil(64)).for_each(|at| f.wholes[first + at][2].store(open[at], Relaxed));
         (0..sets.len()).for_each(|at| f.wholes[first + at][1].store(sets[at], Relaxed));
         all_of_it.sets = sets.len() as u8;
+        if !f.rows.is_empty() {
+            let mut wanted = bundles::wants().of(layout);
+            for at in 0..bundles::ROWS.min(all) {
+                let place = &f.rows[first + at];
+                place[0].store(0, Release);
+                let Some(row) = wanted.next().filter(|_| rows) else { continue };
+                let entry = |k: u32, shape: u8| row_entry(host, twin, &of_sets, &raw, k, shape);
+                if let Some([what, shifts, set]) = make_row(host, row, moved, entry) {
+                    place[1].store(shifts, Relaxed);
+                    place[2].store(set, Relaxed);
+                    place[0].store(what, Release);
+                }
+            }
+        }
         w[0].store(all_of_it.pack(moved), Release);
     }
     count_here(0, entries, since.map_or(0, |s| s.elapsed().as_nanos() as u64));
+}
+
+/// What a row shows for entry `k` of a table just filled, declared with `shape`: the
+/// slot, the bytes its raw view begins early, and what names the view for the frame
+/// (`stage::bundle`). None where a bind has to look.
+fn row_entry(
+    host: &HostHeap,
+    twin: &[AtomicU64],
+    of_sets: &[(usize, u64)],
+    raw: &[(usize, crate::descriptor::Record)],
+    k: u32,
+    shape: u8,
+) -> Option<(u32, u32, u64)> {
+    use crate::descriptor::stage;
+    let at = k as usize;
+    let number = twin.get(at)?.load(Relaxed);
+    let word = number as u32;
+    let nothing = || null_of(host, shape).map(|slot| (slot, 0, alone(slot)));
+    if number >> 37 & 3 != 0 {
+        return None;
+    }
+    let (slot, key) = match kind_of(number) {
+        NULL => return nothing(),
+        VIEW if number & FRAMED != 0 => (word, of_sets.iter().find(|s| s.0 == at)?.1),
+        VIEW if number & SETTLED != 0 => (word, alone(word)),
+        // (Raw bytes of per-frame memory have a raw view of their own in the thread's set.)
+        BYTES if shape & 0x3F == 11 => {
+            let r = &raw.iter().find(|r| r.0 == at)?.1;
+            let slot = stage::frame_slot(r)?;
+            (slot, stage::set_of(slot, r)?)
+        }
+        _ => return None,
+    };
+    let (shown, shift) = host.slot_meta(slot);
+    if row_fit(shape & 0x7F, shown)? {
+        Some((slot, if shape & 0x3F == 11 { u32::from(shift) } else { 0 }, key))
+    } else {
+        nothing()
+    }
+}
+
+/// What names a slot of no set to [`crate::descriptor::stage::bundle`]: none of a set
+/// ([`crate::descriptor::stage::set_of`]) is as high.
+fn alone(slot: u32) -> u64 {
+    u64::MAX - u64::from(slot)
+}
+
+/// Whether a view of shape `shown` is read where `shape` is declared, or nothing is;
+/// none where it is made again in that shape (`crate::draw` `fitting`).
+fn row_fit(shape: u8, shown: u8) -> Option<bool> {
+    match (shape, shown) {
+        (a, b) if a == b => Some(true),
+        (_, 0) | (7, 2) | (0x47, 0x42) | (11, 10) => None,
+        _ => Some(false),
+    }
+}
+
+/// The slot of a view of nothing where `shape` is declared, for the run.
+fn null_of(host: &HostHeap, shape: u8) -> Option<u32> {
+    use std::sync::atomic::AtomicU32;
+    static MADE: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+    static MAKING: Mutex<()> = Mutex::new(());
+    let at = &MADE[usize::from(shape)];
+    let kept = || Some(at.load(Acquire)).filter(|&slot| slot != 0);
+    kept().or_else(|| {
+        let _one = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+        kept().or_else(|| {
+            let slot = host.dynamic(1)?;
+            host.null_srv_of_shape(slot, shape);
+            at.store(slot, Release);
+            Some(slot)
+        })
+    })
+}
+
+/// The row `row` by what `entry` gives for each: the words kept for it.
+fn make_row(
+    host: &'static HostHeap,
+    row: &bundles::Row,
+    moved: u64,
+    entry: impl Fn(u32, u8) -> Option<(u32, u32, u64)>,
+) -> Option<[u64; 3]> {
+    let found = row_slots(row, entry, || null_of(host, 2)).and_then(|(slots, keys, shifts)| {
+        let (first, set, made) = crate::descriptor::stage::bundle(host, &keys, &slots, moved)?;
+        if made {
+            bundles::made_of(first, &slots);
+        }
+        bundles::at_fill(Some(made), slots.len());
+        Some([u64::from(row.id) << 32 | u64::from(first), u64::from(shifts), set])
+    });
+    if found.is_none() {
+        bundles::at_fill(None, 0);
+    }
+    found
+}
+
+type RowSlots = (smallvec::SmallVec<[u32; 16]>, smallvec::SmallVec<[u64; 16]>, u32);
+
+/// The slots a row copies, what they show, and the shifts its stage adds; `null` for a
+/// register the program does not declare.
+fn row_slots(
+    row: &bundles::Row,
+    entry: impl Fn(u32, u8) -> Option<(u32, u32, u64)>,
+    null: impl FnOnce() -> Option<u32>,
+) -> Option<RowSlots> {
+    let n = usize::from(row.count);
+    let (mut slots, mut keys, mut shifts): RowSlots = (smallvec::smallvec![u32::MAX; n], smallvec::smallvec![0; n], 0);
+    for &(at, shift, k, shape) in &row.entries {
+        let (slot, bias, key) = entry(k, shape)?;
+        (slots[usize::from(at)], keys[usize::from(at)]) = (slot, key);
+        if shift != 0xFF {
+            shifts |= ((bias >> 2) & 3) << (2 * u32::from(shift));
+        }
+    }
+    if slots.contains(&u32::MAX) {
+        let null = null()?;
+        for (slot, key) in slots.iter_mut().zip(&mut keys).filter(|(s, _)| **s == u32::MAX) {
+            (*slot, *key) = (null, alone(null));
+        }
+    }
+    Some((slots, keys, shifts))
+}
+
+/// The row of id `row` of the table whose first slot is `index`, as its fill made it:
+/// the first slot and the shifts of its stage. For a live state that read `moved`.
+#[inline]
+pub(crate) fn row_at(index: u32, moved: u64, row: u32) -> Result<(u32, u32), bundles::Not> {
+    let table = whole(index, moved).map_err(|_| bundles::Not::Table)?;
+    let rows = FIXED.get().map_or(&[][..], |f| f.rows);
+    for at in 0..bundles::ROWS.min(usize::from(table.entries)) {
+        let Some(place) = rows.get(index as usize + at) else { break };
+        let what = place[0].load(Acquire);
+        if (what >> 32) as u32 != row {
+            continue;
+        }
+        let (shifts, set) = (place[1].load(Acquire) as u32, place[2].load(Acquire));
+        // (A fill meanwhile: what was read may be of the one after.)
+        if whole(index, moved) != Ok(table) || place[0].load(Relaxed) != what {
+            return Err(bundles::Not::Table);
+        }
+        if !crate::descriptor::stage::set_stands(set) {
+            return Err(bundles::Not::Ended);
+        }
+        return Ok((what as u32, shifts));
+    }
+    Err(bundles::Not::Made)
 }
 
 /// The most sets a table names; a view in another is looked at.
@@ -987,6 +1164,9 @@ struct Fixed {
     /// (`crate::native::complete`); and at its first slots, the sets its views of
     /// per-frame memory are in, and a word for 64 entries: which were not final then.
     wholes: &'static [[AtomicU64; 3]],
+    /// With `LARP_NATIVE_BUNDLES`, at a table's first slots: its rows of copies (the row
+    /// and its first slot, the shifts, the set it lies in).
+    rows: &'static [[AtomicU64; 3]],
 }
 static FIXED: OnceLock<Fixed> = OnceLock::new();
 
@@ -1217,6 +1397,25 @@ mod tests {
         assert_eq!(sets[..], [set(5, 1), set(1, 2)]);
         assert!((3..=8).all(|n| named_set(&mut sets, n, 100)) && !named_set(&mut sets, 9, 100));
         assert!(named_set(&mut sets, set(7, 8), 100), "one already named");
+    }
+
+    #[test]
+    fn a_row_has_every_register_and_the_shifts_of_its_raw_views() {
+        let row = bundles::Row { id: 1, count: 4, entries: vec![(0, 0xFF, 7, 2), (3, 15, 8, 11), (1, 14, 9, 11)] };
+        let entry = |k: u32, shape: u8| Some((100 + k, if shape == 11 { 4 * (k - 7) } else { 12 }, u64::from(k)));
+        let (slots, keys, shifts) = row_slots(&row, entry, || Some(5)).unwrap();
+        assert_eq!(slots[..], [107, 109, 5, 108]);
+        assert_eq!(keys[..], [7, 9, alone(5), 8]);
+        assert_eq!(shifts, 1 << 30 | 2 << 28, "as a bind puts them together");
+        assert!(row_slots(&row, |k, _| (k != 8).then_some((k, 0, 0)), || Some(5)).is_none(), "one entry a bind has to look at");
+        assert!(row_slots(&row, entry, || None).is_none());
+    }
+
+    #[test]
+    fn a_view_of_another_shape_is_nothing_or_left_to_the_bind() {
+        assert_eq!([(2, 2), (0x42, 0x42), (11, 11)].map(|(a, b)| row_fit(a, b)), [Some(true); 3]);
+        assert_eq!([(7, 2), (0x47, 0x42), (11, 10), (2, 0)].map(|(a, b)| row_fit(a, b)), [None; 4]);
+        assert_eq!([(2, 7), (10, 11), (2, 0x42)].map(|(a, b)| row_fit(a, b)), [Some(false); 3]);
     }
 
     #[test]
