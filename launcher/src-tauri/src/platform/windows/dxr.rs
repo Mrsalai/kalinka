@@ -1,8 +1,9 @@
 //! DXR evidence on Windows for `pcsetup::dxr`:
 //!
 //! - [`query_tier`]: the `RaytracingTier` of a D3D12 device made on the
-//!   adapter PC Setup shows (matched by LUID), or the failing stage and
-//!   HRESULT. Nothing else is created and nothing is prewarmed.
+//!   adapter PC Setup shows (matched by LUID) with the runtime the runner
+//!   uses ([`HostRuntime`]), or the failing stage and HRESULT. Nothing else
+//!   is created and nothing is prewarmed.
 //! - [`read`]: one read-only NVIDIA driver settings (DRS) session for the
 //!   runner executable's profile and the global profile.
 //! - [`set_local`] / [`delete_local`]: the only two writes, used only by
@@ -23,14 +24,16 @@ use crate::pcsetup::dxr::{
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Mutex;
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12CreateDevice, ID3D12Device, ID3D12DeviceFactory, ID3D12SDKConfiguration1,
+};
+use windows::Win32::Graphics::Dxgi::IDXGIAdapter1;
 
-pub(crate) fn query_tier(luid: Option<(u32, i32)>) -> TierQuery {
+pub(crate) fn query_tier(runtime: &HostRuntime, luid: Option<(u32, i32)>) -> TierQuery {
     use windows::Win32::Foundation::LUID;
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS5, D3D12CreateDevice, ID3D12Device,
-    };
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIFactory4};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS5};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIFactory4};
 
     let failed = |stage, error: windows::core::Error| TierQuery::Failed { stage, hresult: error.code().0 };
     let Some((low, high)) = luid else {
@@ -47,12 +50,9 @@ pub(crate) fn query_tier(luid: Option<(u32, i32)>) -> TierQuery {
             Ok(adapter) => adapter,
             Err(error) => return failed(Stage::Adapter, error),
         };
-        let mut device: Option<ID3D12Device> = None;
-        if let Err(error) = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) {
-            return failed(Stage::Device, error);
-        }
-        let Some(device) = device else {
-            return TierQuery::Failed { stage: Stage::Device, hresult: windows::Win32::Foundation::E_POINTER.0 };
+        let device = match runtime.device(&adapter) {
+            Ok(device) => device,
+            Err(error) => return failed(Stage::Device, error),
         };
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
         if let Err(error) = device.CheckFeatureSupport(
@@ -64,6 +64,117 @@ pub(crate) fn query_tier(luid: Option<(u32, i32)>) -> TierQuery {
         }
         TierQuery::Tier(options.RaytracingTier.0 as u32)
     }
+}
+
+// --- The D3D12 runtime of the probe's devices ------------------------------
+
+/// The Direct3D 12 runtime [`host_fit`] and [`query_tier`] make their
+/// devices with.
+///
+/// `vodka.exe` exports `D3D12SDKVersion`, so its devices come from the
+/// Agility SDK runtime in its `D3D12\` folder (`apps/larp/src/agility.rs`).
+/// The launcher exports neither, and the runtime built into Windows can
+/// lack what the runner needs: Windows 10's reports no enhanced barriers
+/// and no `ID3D12Device10`. There every card failed `host_fit`, and the DXR
+/// row reported the device as unsupported while the game ran with ray
+/// tracing.
+///
+/// With the runner's verified runtime folder, an independent device factory
+/// (`ID3D12SDKConfiguration1::CreateDeviceFactory`) loads that runtime for
+/// these devices only: no process-wide D3D12 setting changes, and dropping
+/// this unloads it again, so the launcher never keeps the runner's
+/// `D3D12Core.dll` locked. Without that folder, or on a D3D12 loader without
+/// the factory, the devices come from the system's runtime, as before.
+pub(crate) struct HostRuntime {
+    runner: Option<(ID3D12SDKConfiguration1, ID3D12DeviceFactory)>,
+}
+
+impl HostRuntime {
+    /// The runtime in `folder` (the runner's verified `D3D12\` folder), or
+    /// the system's when there is none or it cannot be loaded.
+    pub(crate) fn new(folder: Option<&Path>) -> Self {
+        Self { runner: folder.and_then(|folder| runner_factory(folder).ok()) }
+    }
+
+    /// Devices come from the runner's runtime, not the system's.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_runner(&self) -> bool {
+        self.runner.is_some()
+    }
+
+    /// A device at feature level 12.0 on `adapter`.
+    ///
+    /// # Safety
+    /// `adapter` is a live DXGI adapter.
+    unsafe fn device(&self, adapter: &IDXGIAdapter1) -> windows::core::Result<ID3D12Device> {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: the factory and D3D12 own the device they return.
+        unsafe {
+            match &self.runner {
+                Some((_, factory)) => factory.CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+                None => D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+            }
+        }
+        device.ok_or_else(|| windows::Win32::Foundation::E_POINTER.into())
+    }
+}
+
+impl Drop for HostRuntime {
+    fn drop(&mut self) {
+        if let Some((sdk, factory)) = self.runner.take() {
+            drop(factory);
+            // SAFETY: the probe's devices are released when its functions
+            // return; this unloads the runtime no device uses any more.
+            unsafe { sdk.FreeUnusedSDKs() };
+        }
+    }
+}
+
+/// `D3D12GetInterface`, looked up when needed: a static import would stop
+/// the launcher from starting on a d3d12.dll that lacks it.
+type GetInterface = unsafe extern "system" fn(
+    *const windows::core::GUID,
+    *const windows::core::GUID,
+    *mut *mut c_void,
+) -> windows::core::HRESULT;
+
+/// A device factory for the runtime in `folder`, at the version `vodka.exe`
+/// asks for.
+fn runner_factory(folder: &Path) -> windows::core::Result<(ID3D12SDKConfiguration1, ID3D12DeviceFactory)> {
+    use windows::Win32::Foundation::{E_INVALIDARG, E_NOINTERFACE};
+    use windows::Win32::Graphics::Direct3D12::CLSID_D3D12SDKConfiguration;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::core::{Interface, PCSTR, s, w};
+
+    let path = sdk_path(folder).ok_or(windows::core::Error::from(E_INVALIDARG))?;
+    // SAFETY: the launcher imports d3d12.dll (`D3D12CreateDevice`), so the
+    // System32 copy (build.rs) is loaded for the life of the process and
+    // nothing new is loaded here; `D3D12GetInterface` has the signature above
+    // and returns an owned reference on success; the path outlives the call.
+    unsafe {
+        let module = GetModuleHandleW(w!("d3d12.dll"))?;
+        let get = GetProcAddress(module, s!("D3D12GetInterface")).ok_or(windows::core::Error::from(E_NOINTERFACE))?;
+        let get: GetInterface = std::mem::transmute(get);
+        let mut raw = std::ptr::null_mut();
+        get(&CLSID_D3D12SDKConfiguration, &ID3D12SDKConfiguration1::IID, &mut raw).ok()?;
+        let sdk = ID3D12SDKConfiguration1::from_raw(raw);
+        let factory = sdk.CreateDeviceFactory(crate::runtimes::AGILITY_SDK_VERSION, PCSTR(path.as_ptr().cast()))?;
+        Ok((sdk, factory))
+    }
+}
+
+/// `folder` as `CreateDeviceFactory` reads its path: absolute, ending in a
+/// separator, and UTF-8. The factory does not find a runtime under a folder
+/// such as `Área de trabalho` given in the ANSI code page.
+fn sdk_path(folder: &Path) -> Option<std::ffi::CString> {
+    if !folder.is_absolute() {
+        return None;
+    }
+    let mut text = folder.to_str()?.to_owned();
+    if !text.ends_with(['\\', '/']) {
+        text.push('\\');
+    }
+    std::ffi::CString::new(text).ok()
 }
 
 // --- NVAPI driver settings ------------------------------------------------
@@ -492,19 +603,18 @@ pub(crate) enum HostFit {
     Unusable,
 }
 
-/// [`HostFit`] of the adapter with this LUID. Read-only: one device for the
-/// feature queries and one closed, never recorded direct list for the
-/// interface check, both released on return.
-pub(crate) fn host_fit(luid: (u32, i32)) -> HostFit {
+/// [`HostFit`] of the adapter with this LUID, with the devices of `runtime`.
+/// Read-only: one device for the feature queries and one closed, never
+/// recorded direct list for the interface check, both released on return.
+pub(crate) fn host_fit(runtime: &HostRuntime, luid: (u32, i32)) -> HostFit {
     use windows::Win32::Foundation::LUID;
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_COMMAND_LIST_FLAG_NONE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FEATURE_ARCHITECTURE1,
         D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_ARCHITECTURE1, D3D12_FEATURE_DATA_D3D12_OPTIONS12,
-        D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL, D3D_SHADER_MODEL_6_6, D3D12CreateDevice,
-        ID3D12Device, ID3D12Device4, ID3D12Device10, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7,
+        D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL, D3D_SHADER_MODEL_6_6, ID3D12Device4,
+        ID3D12Device10, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7,
     };
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4};
     use windows::core::Interface;
     // SAFETY: DXGI and D3D12 own every object; each feature structure is
     // typed, passed with its own size and read only on success.
@@ -513,11 +623,7 @@ pub(crate) fn host_fit(luid: (u32, i32)) -> HostFit {
         let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(LUID { LowPart: luid.0, HighPart: luid.1 }) else {
             return HostFit::Unusable;
         };
-        let mut device: Option<ID3D12Device> = None;
-        if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
-            return HostFit::Unusable;
-        }
-        let Some(device) = device else { return HostFit::Unusable };
+        let Ok(device) = runtime.device(&adapter) else { return HostFit::Unusable };
         let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
         if device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(), size_of_val(&sm) as u32).is_err()
             || sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0
@@ -581,6 +687,29 @@ impl DrsStore for LiveDrs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_runner_runtime_path_is_absolute_utf8_and_ends_in_a_separator() {
+        let path = |folder: &str| sdk_path(Path::new(folder)).map(std::ffi::CString::into_bytes);
+        let installed = br"D:\VODKA\D3D12\".to_vec();
+        assert_eq!(path(r"D:\VODKA\D3D12"), Some(installed.clone()));
+        assert_eq!(path(r"D:\VODKA\D3D12\"), Some(installed));
+        // UTF-8: the factory finds no runtime under an ANSI-encoded `Á`.
+        let desktop = r"C:\Users\Ana\Área de trabalho\vodka\D3D12";
+        assert_eq!(path(desktop), Some(format!("{desktop}\\").into_bytes()));
+        assert_eq!(path("D3D12"), None);
+        assert_eq!(path("D:\\VODKA\0\\D3D12"), None);
+    }
+
+    /// Without a loadable runner runtime the probe keeps the system's, as
+    /// before, and loads nothing from the folder.
+    #[test]
+    fn a_missing_or_relative_runner_runtime_falls_back_to_the_system_runtime() {
+        let temp = tempfile::tempdir().unwrap();
+        for folder in [None, Some(temp.path()), Some(Path::new("D3D12"))] {
+            assert!(!HostRuntime::new(folder).is_runner(), "{folder:?}");
+        }
+    }
 
     #[test]
     fn nvapi_loads_only_from_system32_and_once_per_process() {

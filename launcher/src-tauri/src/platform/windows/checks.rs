@@ -133,10 +133,11 @@ fn adapter_facts(
     facts
 }
 
+/// The machine's facts, with each card tested on the devices of `runtime`.
 #[cfg(windows)]
-pub(crate) fn facts() -> Facts {
+pub(crate) fn facts(runtime: &super::dxr::HostRuntime) -> Facts {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let fit = |card: &super::hardware::Adapter| super::dxr::host_fit((card.luid.LowPart, card.luid.HighPart));
+    let fit = |card: &super::hardware::Adapter| super::dxr::host_fit(runtime, (card.luid.LowPart, card.luid.HighPart));
     let mut facts = adapter_facts(super::hardware::adapters(), fit, live_hags);
     // SAFETY: GlobalMemoryStatusEx fills the sized memory structure.
     unsafe {
@@ -597,13 +598,14 @@ pub(crate) fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
 
 /// DXR readiness of the card shown here, with the runner's NVIDIA driver
 /// profile where there is one. Read-only: nothing is created beyond one
-/// D3D12 device for the feature query, and no driver setting is written.
-pub(crate) fn check_dxr(facts: &Facts, exe: Option<&Path>) -> Option<Check> {
+/// D3D12 device of `runtime` for the feature query, and no driver setting
+/// is written.
+pub(crate) fn check_dxr(facts: &Facts, runtime: &super::dxr::HostRuntime, exe: Option<&Path>) -> Option<Check> {
     use crate::pcsetup::dxr::{Drs, RtMode, classify, dxr_check, repair_plan};
     if facts.gpu.is_empty() {
         return None;
     }
-    let tier = host_tier(facts, super::dxr::query_tier);
+    let tier = host_tier(facts, |luid| super::dxr::query_tier(runtime, luid));
     let text = exe.and_then(Path::to_str);
     let drs = match (facts.vendor, exe) {
         (0x10de, Some(exe)) => super::dxr::read(exe),
@@ -632,11 +634,20 @@ pub(crate) fn check_dxr(facts: &Facts, exe: Option<&Path>) -> Option<Check> {
 
 /// Every check, for the launcher's config and the settings it read.
 pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
-    let facts = facts();
+    let runner = setup_runner(&config.paths.larp_exe).ok();
+    // Cards are tested with the D3D12 runtime the runner loads, which is
+    // unloaded again before the other checks.
+    let (facts, dxr) = {
+        let agility = runner.and_then(crate::runtimes::verified_agility);
+        let runtime = super::dxr::HostRuntime::new(agility.as_deref());
+        let facts = facts(&runtime);
+        let dxr = check_dxr(&facts, &runtime, runner);
+        (facts, dxr)
+    };
     let procs = processes();
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
-    checks.extend(check_dxr(&facts, setup_runner(&config.paths.larp_exe).ok()));
+    checks.extend(dxr);
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile());
     if let Ok(exe) = setup_runner(&config.paths.larp_exe) {
@@ -829,6 +840,37 @@ mod tests {
             TierQuery::Tier(11)
         });
         assert_eq!(classify(RtMode::Hardware, usable, &Drs::NotApplicable).kind, DxrKind::Supported);
+    }
+
+    /// The DXR row on this PC, made with the system's D3D12 runtime (as
+    /// before) and with the runtime of an installed runner, which is
+    /// unloaded again afterwards. Run it with
+    /// `$env:VODKA_LIVE_RUNNER = '<install folder>\vodka.exe'` and
+    /// `cargo test --locked --lib live_dxr_row -- --ignored --nocapture`
+    /// in `launcher/src-tauri`.
+    #[test]
+    #[ignore = "needs a D3D12 card and VODKA_LIVE_RUNNER, an installed vodka.exe"]
+    fn live_dxr_row_uses_the_runner_runtime() {
+        use super::super::dxr::HostRuntime;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::core::HSTRING;
+        let exe = std::path::PathBuf::from(std::env::var_os("VODKA_LIVE_RUNNER").expect("VODKA_LIVE_RUNNER"));
+        let row = |runtime: &HostRuntime| {
+            let facts = facts(runtime);
+            let row = check_dxr(&facts, runtime, Some(&exe)).expect("a DXR row");
+            println!("{} (usable: {}): {:?}, {}", facts.gpu, facts.host_usable, row.status, row.detail);
+        };
+        print!("system runtime: ");
+        row(&HostRuntime::new(None));
+        let folder = crate::runtimes::verified_agility(&exe).expect("a verified D3D12 folder beside the runner");
+        let runtime = HostRuntime::new(Some(&folder));
+        assert!(runtime.is_runner(), "the runner's runtime did not load");
+        print!("runner runtime: ");
+        row(&runtime);
+        drop(runtime);
+        let core = HSTRING::from(folder.join("D3D12Core.dll").as_os_str());
+        // SAFETY: a lookup by full path; nothing is loaded.
+        assert!(unsafe { GetModuleHandleW(&core) }.is_err(), "the runner's runtime stayed loaded");
     }
 
     #[test]

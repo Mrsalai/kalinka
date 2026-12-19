@@ -83,6 +83,11 @@ impl Package {
     }
 }
 
+/// The `D3D12_SDK_VERSION` of the Agility SDK package below, which
+/// `vodka.exe` exports as `D3D12SDKVersion` (`apps/larp/src/agility.rs`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const AGILITY_SDK_VERSION: u32 = 620;
+
 const PACKAGES: &[Package] = &[
     Package {
         id: "agility",
@@ -492,6 +497,20 @@ fn status(root: &Path, package: &Package) -> Status {
         missing,
         mismatched,
     }
+}
+
+/// The `D3D12\` folder `vodka.exe` at `exe` loads its D3D12 runtime from,
+/// only while every file in it matches its pin: the launcher never loads a
+/// runtime it did not install.
+#[cfg(windows)]
+pub(crate) fn verified_agility(exe: &Path) -> Option<PathBuf> {
+    agility_folder(&crate::process::runtime_dir(exe).ok()?)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn agility_folder(root: &Path) -> Option<PathBuf> {
+    let package = PACKAGES.iter().find(|package| package.id == "agility")?;
+    (status(root, package).status == State::Verified).then(|| root.join(package.folder))
 }
 
 pub fn list(root: Option<&Path>) -> Vec<Status> {
@@ -1213,5 +1232,33 @@ mod tests {
         assert!(stage("modified".as_bytes(), temp.path(), &member).is_err());
         assert_eq!(fs::read_to_string(old).unwrap(), "original");
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    /// PC Setup asks for the runtime version `vodka.exe` loads, from the
+    /// package the launcher installs.
+    #[test]
+    fn agility_version_matches_the_runner_export_and_the_package() {
+        let runner = include_str!("../../../apps/larp/src/agility.rs");
+        let export = format!("pub static D3D12SDKVersion: u32 = {AGILITY_SDK_VERSION};");
+        assert!(runner.contains(&export), "apps/larp/src/agility.rs does not export {AGILITY_SDK_VERSION}");
+        let package = PACKAGES.iter().find(|package| package.id == "agility").unwrap();
+        let release = format!("1.{AGILITY_SDK_VERSION}.");
+        assert!(package.title.contains(&release), "{}", package.title);
+        assert!(matches!(package.source, Source::Archive { url, .. } if url.contains(&format!("/{release}"))));
+    }
+
+    /// The launcher loads the runner's D3D12 runtime only while every file
+    /// matches its pin.
+    #[test]
+    fn an_unverified_agility_folder_is_never_offered_for_loading() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert_eq!(agility_folder(root), None);
+        let dir = root.join("D3D12");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("D3D12Core.dll"), b"not the pinned runtime").unwrap();
+        assert_eq!(agility_folder(root), None);
+        fs::write(dir.join("LICENSE.txt"), b"license").unwrap();
+        assert_eq!(agility_folder(root), None);
     }
 }
