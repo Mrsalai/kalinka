@@ -7001,11 +7001,13 @@ impl State {
         if !self.bind(list, p, false) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Bind);
+            crate::native::drops::why("an argument of its program could not be bound");
             return false;
         }
         if !self.input_buffers(list, p.slots, indexed) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Geometry);
+            crate::native::drops::why("a vertex or index buffer has no copy on the card");
             return false;
         }
         self.targets_used(list);
@@ -13790,9 +13792,11 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
+            crate::native::drops::why("its pipeline is left out on request");
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
+            crate::native::drops::why("a stage of the console's structure builder, which never runs");
             return false;
         }
         const DRAW: u32 = 0;
@@ -13806,7 +13810,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
-        let why = |_: &str| {};
+        let why = crate::native::drops::why;
         let setup_failed = |what: &str| {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Setup);
@@ -13818,6 +13822,7 @@ impl State {
                 my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Pipeline);
                 crate::pipeline::note_drop(self.pipeline as This);
             }
+            crate::native::drops::why(crate::pipeline::missing(self.pipeline as This));
             return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256
@@ -13910,7 +13915,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
-        let why = |_: &str| {};
+        let why = crate::native::drops::why;
         let setup_failed = |what: &str| {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Indirect, PrepFailure::Setup);

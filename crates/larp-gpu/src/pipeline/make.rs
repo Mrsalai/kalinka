@@ -963,6 +963,11 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Whether its making has ended, with a host pipeline or without.
+pub(crate) fn decided(p: &Arc<Pending>) -> bool {
+    p.made.get().is_some()
+}
+
 /// Non-blocking peek: returns the host pipeline only if already compiled,
 /// without queuing, waiting, or advancing drop/quad tracking.
 pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
