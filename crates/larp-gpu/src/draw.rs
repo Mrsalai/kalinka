@@ -7235,6 +7235,7 @@ impl State {
         self.sent.visited = 0;
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            crate::cardzones::rays::dispatched(p);
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }

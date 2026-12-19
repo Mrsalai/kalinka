@@ -5878,6 +5878,7 @@ fn record_jobs(
     {
         // The decoder can run even if all subsequent builds are rejected.
         let out = out.hold(l);
+        crate::cardzones::own(l, crate::cardzones::rays::DECODE);
         // The decoders can read title shader writes, just like the builds.
         // SAFETY: an open list and a live buffer.
         let base = unsafe {
@@ -6263,6 +6264,7 @@ fn record_jobs(
         let addresses = table.addresses;
         let (first, synchronize) = instances_prepared.push(array.at, passes);
         if first {
+            crate::cardzones::own(l, crate::cardzones::rays::INSTANCES);
             ready.copies.instances.bind(l);
             l.keep(&ready.counts);
         }
@@ -6340,7 +6342,6 @@ fn record_jobs(
         // SAFETY: an open list, after the position copies and before any build.
         unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
     }
-    crate::cardzones::own(l, "layer: ray-tracing structure builds");
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
@@ -6369,6 +6370,13 @@ fn record_jobs(
                     build_barriers(scoped, destinations.clone(), title_scratch)
                 });
                 l4.ResourceBarrier(barriers);
+            }
+            // (Of two levels the barrier above stands between.)
+            let (job, rays) = (&jobs[*k], (crate::cardzones::rays::BOTTOMS, crate::cardzones::rays::TOPS));
+            crate::cardzones::own(l, if job.top { rays.1 } else { rays.0 });
+            if crate::cardzones::times() {
+                let triangles = job.geometries.iter().map(|g| u64::from(triangles_of(g))).sum();
+                crate::cardzones::rays::built(job.top, rehydrate, desc.Inputs.Flags.0 as u32, desc.Inputs.NumDescs, triangles);
             }
             let info = slot.filter(|s| s.query).map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s.index),
@@ -6824,7 +6832,7 @@ fn instance_array(dest: u64, len: u64) -> Option<Arc<Range>> {
 /// decoded indices and positions in place of the console's formats).
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
     l.used_pipeline_static("[layer: position copies]");
-    crate::cardzones::own(l, "layer: position copies for the builds");
+    crate::cardzones::own(l, crate::cardzones::rays::POSITIONS);
     copies.triangles.bind(l);
     let align = |a: u64| (a & !15, (a & 15) as u32);
     let mut previous_views = None;

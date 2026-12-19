@@ -84,6 +84,8 @@
 //! close in [`PROBE_EVERY`] reads its timestamps back twice with a
 //! timestamp between, and the report scales what the first took.
 
+pub(crate) mod rays;
+
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -972,6 +974,7 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    rays::report(&all, frames);
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
@@ -1026,7 +1029,9 @@ pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, 
             }
             append_program(&mut text, names, s.shader.stage, &s.shader.hash, timed);
         }
-        Box::leak(text.into_boxed_str())
+        let name: &'static str = Box::leak(text.into_boxed_str());
+        rays::named(p, name);
+        name
     }))
 }
 
