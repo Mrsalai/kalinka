@@ -527,13 +527,33 @@ static OPEN_SETS: Mutex<Vec<Weak<FrameSet>>> = Mutex::new(Vec::new());
 static FRAMED_FROM: AtomicU64 = AtomicU64::new(u64::MAX);
 static FRAMED_TO: AtomicU64 = AtomicU64::new(0);
 
-/// How many sets that had views have ended ([`sets_ended`]).
-static ENDED_SETS: Apart<AtomicU64> = Apart(AtomicU64::new(0));
+/// A set's serial in a word beside one of its slots ([`set_of`]).
+const SERIAL: u64 = (1 << 46) - 1;
+const _: () = assert!(super::host::STAGED <= 1 << (64 - 46));
 
-/// While it is the same as at a moment when a record's carried slot answered,
-/// that slot is its view's for every list live now.
-pub(crate) fn sets_ended() -> u64 {
-    ENDED_SETS.load(SeqCst)
+/// The set that has the view of per-frame memory record `r` names at heap slot
+/// `index`, if it stands: the one the record carries, or the calling thread's own.
+pub(crate) fn set_of(index: u32, r: &Record) -> Option<u64> {
+    let heap = heap()?;
+    let slot = index.checked_sub(heap.base)?;
+    let serial = match carried(r).filter(|c| c.index == index) {
+        Some(c) => c.serial,
+        // (Its own set cannot end but by itself.)
+        None => with_mine(|m| m.set.serial),
+    };
+    (heap.owner.get(slot as usize)?.load(Acquire) == serial).then_some(u64::from(slot) << 46 | serial & SERIAL)
+}
+
+pub(crate) fn same_set(a: u64, b: u64) -> bool {
+    (a ^ b) & SERIAL == 0
+}
+
+/// Whether a set ([`set_of`]) has not ended. All its slots lose their owner when it
+/// does, so one speaks for all; a view of it that a change met is told by [`moved`].
+/// Asked for a live list: the slots stay its views' until that list ends.
+#[inline]
+pub(crate) fn set_stands(set: u64) -> bool {
+    heap().and_then(|h| h.owner.get((set >> 46) as usize)).is_some_and(|o| same_set(o.load(Acquire), set))
 }
 
 impl FrameSet {
@@ -605,8 +625,6 @@ impl Drop for FrameSet {
             drop(Ended::Set(inner));
             return;
         }
-        // Before any slot answers no more: who finds the count of before finds all of them.
-        ENDED_SETS.fetch_add(1, SeqCst);
         if let Some(heap) = heap() {
             for &slot in &inner.slots {
                 heap.owner[slot as usize].store(0, Release);
