@@ -11578,6 +11578,11 @@ impl State {
                 return Err(Why::Reach);
             }
             let global = if let Described::Persistent(i) = described { Some(i) } else { None };
+            let layout = match described {
+                Described::Transient(layout) => layout,
+                Described::Persistent(i) => crate::tablefill::persistent_layout(i),
+                Described::None => 0,
+            };
             let stands = match global {
                 Some(i) => 1 << 63 | crate::tablefill::writes(i),
                 None => self.promoted_stage_cache.transient_fill_gen & !(1 << 63),
@@ -11601,13 +11606,16 @@ impl State {
                     Ok(())
                 };
                 match e.kind {
-                    slotwords::NULL | slotwords::NULL_CONSTANTS => entries.saw(Was::Number),
+                    slotwords::NULL | slotwords::NULL_CONSTANTS | slotwords::PIECE => entries.saw(Was::Number),
                     slotwords::CONSTANTS => {
                         entries.saw(Was::Number);
                         fed = true;
                     }
                     slotwords::BYTES => {
                         if takes_slot() {
+                            if complete::on() {
+                                crate::native::wanted::wants().add(layout, k);
+                            }
                             return without(Why::OwnBytes);
                         }
                         entries.saw(Was::Number);

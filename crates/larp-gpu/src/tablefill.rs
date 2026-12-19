@@ -388,6 +388,11 @@ pub(crate) fn persistent_slots(i: u32) -> Option<u32> {
     (layout != 0).then(|| u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() }))
 }
 
+/// The layout of persistent table `i` (0: none).
+pub(crate) fn persistent_layout(i: u32) -> u64 {
+    persistent().and_then(|p| p.layouts.get(i as usize).copied()).unwrap_or(0)
+}
+
 /// The count of writes into persistent table `i` so far.
 pub(crate) fn writes(i: u32) -> u64 {
     PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
