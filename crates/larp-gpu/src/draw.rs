@@ -9,6 +9,7 @@
 //! title sets it.
 
 mod native_args;
+pub(crate) mod whole;
 use crate::native::args;
 use std::collections::hash_map::Entry as HashEntry;
 use std::sync::Arc;
@@ -754,6 +755,8 @@ pub(crate) struct State {
     /// The large buffers of streamed memory the list of that number holds
     /// (`native_args`).
     native_pieces: (u64, smallvec::SmallVec<[u16; 8]>),
+    /// Of a packet's dispatch set at once.
+    whole: whole::Whole,
     /// `HostList::id` for which `kept_ptrs`, `noted_pipelines`, and `kept_unk` apply (`larpcity/larp#4234`).
     kept_list: u64,
     /// Raw COM pointers already kept on `kept_list`.
@@ -5995,6 +5998,7 @@ impl State {
             rect_indirect_cache,
             fed_held,
             native_pieces,
+            whole,
             kept_list,
             kept_ptrs,
             noted_pipelines,
@@ -6111,6 +6115,7 @@ impl State {
         *rect_indirect_cache = None;
         *fed_held = (0, 0);
         *native_pieces = Default::default();
+        *whole = Default::default();
         *kept_list = 0;
         kept_ptrs.clear();
         noted_pipelines.clear();
@@ -7369,6 +7374,10 @@ impl State {
             self.native_ready(compute);
         }
         lap.to(crate::flushlog::SETUP);
+        if compute && self.whole_dispatch(list, p, list_ctx) {
+            lap.to(crate::flushlog::FINISH);
+            return true;
+        }
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -8084,6 +8093,7 @@ impl State {
         }
         self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
         self.sent.finish(list, compute);
+        self.whole_compared(p);
         lap.to(crate::flushlog::FINISH);
         // Every stage binds snapshots from before this draw's writes. Only
         // advance after the last CBV/SRV lookup, so none survive into the

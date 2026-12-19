@@ -2900,7 +2900,7 @@ fn dispatch_record_back(back: &mut Recorded, base: u64, width: u64, offset: u64)
     let source = crate::indirect::Buffer { base, width, offset };
     let ran = crate::indirect::records(spec, source, None).is_some_and(|r| {
         let mut ran = false;
-        with_back_state(back, |list, s| ran = s.execute_indirect(list, spec, r));
+        with_back_state(back, |list, s| ran = s.as_packet(|s| s.execute_indirect(list, spec, r)));
         ran
     });
     if !ran {

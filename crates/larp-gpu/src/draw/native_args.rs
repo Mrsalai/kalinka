@@ -67,7 +67,7 @@ impl State {
     /// A buffer read at fixed places: the address it is bound at, and the
     /// bytes the shader adds. Where the view is shorter than the program reads,
     /// the copy with zeros behind it that the old way makes.
-    fn native_srv(&mut self, list: &HostList, compute: bool, slot: u8, entry: u32, most: u32) -> Option<(u64, u32)> {
+    pub(super) fn native_srv(&mut self, list: &HostList, compute: bool, slot: u8, entry: u32, most: u32) -> Option<(u64, u32)> {
         let place = self.native_place(compute, slot, entry)?;
         if let Some(found) = place.as_bytes(most.max(16)) {
             return self.native_holds(list, place, Who::TableSrv).then_some(found);
@@ -78,7 +78,7 @@ impl State {
 
     /// Constants of a table: where they lie, or where they cannot be bound
     /// (off 256 bytes) the copy the old way makes of them.
-    fn native_constant(&mut self, list: &HostList, compute: bool, slot: u8, entry: u32, steady: &mut bool) -> Option<u64> {
+    pub(super) fn native_constant(&mut self, list: &HostList, compute: bool, slot: u8, entry: u32, steady: &mut bool) -> Option<u64> {
         let place = self.native_place(compute, slot, entry)?;
         if let Some(gpu) = place.as_constants() {
             return self.native_holds(list, place, Who::TableCbv).then_some(gpu);
@@ -371,11 +371,29 @@ impl State {
         Some((slot, bias))
     }
 
+    /// [`State::native_run`], counted.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn native_bundle(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        staged_here: Option<(u32, u32)>,
+        compute: bool,
+        bundle: &crate::pipeline::host::BundlePlan,
+        kind: ResourceType,
+        shifts_out: &mut u32,
+        steady_out: &mut bool,
+    ) -> Option<u32> {
+        let first = self.native_run(list, host, staged_here, compute, bundle, kind, shifts_out, steady_out);
+        took(Kind::Bundles, first.is_some());
+        first
+    }
+
     /// Consecutive slots for a bundle, each entry's view by the number its
     /// fill knew; a set met before is found again by those numbers. All of
     /// the bundle or nothing.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn native_bundle(
+    pub(super) fn native_run(
         &mut self,
         list: &HostList,
         host: &crate::descriptor::host::HostHeap,
@@ -394,7 +412,6 @@ impl State {
             self.native_slot(list, host, staged_here, compute, (slot, entry, shape), kind, true, steady)
         });
         let first = if all { self.bundle_of(host, self.view_heap_key(), kind, slots) } else { None };
-        took(Kind::Bundles, first.is_some());
         if first.is_some() {
             *shifts_out |= shifts;
             *steady_out &= steady;

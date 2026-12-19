@@ -115,7 +115,7 @@ pub(super) fn play(back: &mut Recorded, w: &[u64], counts: &mut ChunkCounts) {
     if word(head, 0) == GROUPS {
         counts.dispatches += 1;
         let [x, y, z] = [1, 2, 3].map(|i| word(head, i) as u32);
-        super::super::with_back_state(back, |host, state| state.dispatch(host, x, y, z, false));
+        super::super::with_back_state(back, |host, state| state.as_packet(|s| s.dispatch(host, x, y, z, false)));
     } else {
         // (Counted as the indirect executions are.)
         counts.draws += 1;
