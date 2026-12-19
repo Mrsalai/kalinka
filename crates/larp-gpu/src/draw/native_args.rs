@@ -215,7 +215,7 @@ impl State {
             (i.byte_offset.wrapping_add(constant << i.shift) / 32).saturating_add(1)
         });
         let most = picked.fold(plan.named.len() as u32, u32::max);
-        let as_slots = plan.every_slot || plan.slot_bits.iter().any(|&b| b != 0);
+        let as_slots = whole.bytes && crate::slotwords::bytes_among(first, &plan.slot_bits, plan.every_slot, most);
         whole.serves(most, !plan.halves.is_empty(), as_slots)?;
         Ok((whole, most))
     }

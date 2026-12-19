@@ -641,6 +641,7 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
     }
     let mut all_of_it = Whole { entries: all as u16, ..Whole::default() };
     let mut named = [0u64; 16];
+    let slots = if whole.is_some() { crate::native::wanted::wants().of(layout) } else { None };
     let places = f.places.get(first..first + all).unwrap_or(&[]);
     let keep = |k: usize, at: Option<crate::native::args::Place>| {
         if let Some(place) = places.get(k) {
@@ -677,7 +678,15 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
                     _ => (0, crate::descriptor::record_words(table + k as u64 * 32)),
                 }
             };
-            let (kind, word, flags) = number(host, record);
+            let (mut kind, mut word, mut flags) = number(host, record);
+            // Read through a slot by a program of this layout: the view a list would need.
+            if kind == BYTES
+                && slots.is_some_and(|s| s.get(k / 64).is_some_and(|w| w >> (k % 64) & 1 != 0))
+                && let Some(DecodedRecord::Staged(r)) = crate::descriptor::record_from_words(record)
+                && let Some(slot) = crate::descriptor::stage::frame_slot(&r)
+            {
+                (kind, word, flags) = (VIEW, slot, FRAMED);
+            }
             (words[k], shifted[k]) = (word, packed(host, kind, word));
             if !places.is_empty() {
                 keep(k, crate::native::frameviews::at_fill(slot, record));
@@ -762,6 +771,25 @@ pub(crate) fn judge_again(host: &HostHeap, index: u32, handle: u64, moved: u64, 
     if word.compare_exchange(was, table.pack(moved), Release, Relaxed).is_ok() {
         crate::native::complete::judged_again();
     }
+}
+
+/// Whether one of the entries `k` names in `bits`, or any of the first `most`
+/// with `every`, is bytes known by their place alone.
+pub(crate) fn bytes_among(first: u32, bits: &[u64], every: bool, most: u32) -> bool {
+    let Some(f) = FIXED.get() else { return true };
+    let bytes = |k: u32| f.twin.get((first + k) as usize).is_none_or(|t| kind_of(t.load(Acquire)) == BYTES);
+    if every {
+        return (0..most).any(bytes);
+    }
+    bits.iter().enumerate().any(|(at, &word)| {
+        let mut word = word;
+        std::iter::from_fn(|| {
+            let bit = (word != 0).then(|| word.trailing_zeros())?;
+            word &= word - 1;
+            Some(at as u32 * 64 + bit)
+        })
+        .any(bytes)
+    })
 }
 
 /// With the check: an entry of a complete table beside its record, which a look

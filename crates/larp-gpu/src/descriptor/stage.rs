@@ -2199,6 +2199,19 @@ pub(crate) fn take(r: &Record, live: &Live) -> Got {
     }
 }
 
+/// The slot of a view of the per-frame bytes record `r` names, in the calling
+/// thread's set for the frame: found there, or made now.
+pub(crate) fn frame_slot(r: &Record) -> Option<u32> {
+    if r.generation >> KIND_SHIFT != PLACED {
+        return None;
+    }
+    // (Its own set cannot end but by itself: the view stands for this look.)
+    match take_placed(r.i, r.generation, true) {
+        Got::Staged(t) if matches!(t.shows, Shows::Framed(_)) => Some(t.index()),
+        _ => None,
+    }
+}
+
 /// Makes the kept view record `r` names, for whoever binds it first. Whether
 /// there is one now.
 pub(crate) fn make_for_all(r: &Record) -> bool {

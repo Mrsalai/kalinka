@@ -26,6 +26,7 @@ pub(crate) mod early;
 pub(crate) mod needs;
 pub(crate) mod ready;
 pub(crate) mod tally;
+pub(crate) mod wanted;
 pub mod texture;
 pub mod view;
 pub mod omm;
