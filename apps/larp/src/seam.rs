@@ -9,6 +9,19 @@
 //! be linked in its place as well as hooked; the original is called only by
 //! `LARP_NATIVE_SEAM=check`, which runs it and compares what it told the
 //! device with what ours would have.
+//!
+//! Left to call the console in the world, each with its reason. They make
+//! something that then stays, and a census of 5,941 frames had all three in
+//! fewer than 12 of them:
+//!
+//! | Function | What it makes, and when | Reason |
+//! |---|---|---|
+//! | `02479760` | A pipeline, when a draw needs a state that no draw had before (`00B5A5D0`, from the draw state). 81,503 at loading, 4 in the world | A pipeline can only be made by asking the device, once. The layer makes it from the same description and keeps it |
+//! | `00CC2960` | The view of a colour target, when a target is made or takes another size. 583 at loading, 8 in the world | Made with the target, not with a frame that draws to it |
+//! | `05121980` | Nothing on the card: the layout of a tiled texture, asked of `xg` when the CPU locks one (`05121690`). 15 at loading, 4 in the world | Not D3D12. It ends with textures the CPU reads being linear |
+//!
+//! `00075480` (ray tracing) and `0193DE10` (textures) are no exceptions: they
+//! are replaced where those are.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::SeqCst};
 
@@ -226,13 +239,36 @@ fn compare(i: usize, theirs: &[Told], ours: Plan) {
 }
 
 fn compare_all(i: usize, theirs: &[Told], ours: &[Told]) {
-    counted(i, Told::same(theirs, ours), || format!("ours {ours:x?}, the engine's {theirs:x?}"));
+    /// Each thing told, with the record it copies.
+    fn whole(all: &[Told]) -> String {
+        let one = |t: &Told| match t {
+            Told::Copied { from, .. } => format!("\n    {t:x?} of {:x?}", told::record(*from)),
+            Told::Placed { slot, .. } => format!("\n    {t:x?}, there now {:x?}", told::record(*slot)),
+        };
+        all.iter().map(one).collect()
+    }
+    counted(i, Told::same(theirs, ours), || format!("ours:{}\n  the engine's:{}", whole(ours), whole(theirs)));
+}
+
+/// The return addresses in the title's image above this call, nearest first.
+fn callers() -> String {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn RtlCaptureStackBackTrace(skip: u32, most: u32, frames: *mut usize, hash: *mut u32) -> u16;
+    }
+    /// Less than the image's size; what lies above is ours.
+    const IMAGE: usize = 0xC00_0000;
+    let mut frames = [0usize; 24];
+    // SAFETY: room for as many frames.
+    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    let title = frames[..usize::from(n)].iter().map(|f| f.wrapping_sub(engine(0))).filter(|&f| f < IMAGE);
+    title.take(5).map(|f| format!("title+{f:x} ")).collect()
 }
 
 fn counted(i: usize, same: bool, what: impl FnOnce() -> String) {
     let n = COUNTS[i][0].fetch_add(1, Relaxed) + 1;
-    if !same && COUNTS[i][1].fetch_add(1, Relaxed) < 12 {
-        tracing::warn!("native seam: {} otherwise: {}", SITES[i].name, what());
+    if !same && COUNTS[i][1].fetch_add(1, Relaxed) < 3 {
+        tracing::warn!("native seam: {} otherwise, called from {}: {}", SITES[i].name, callers(), what());
     }
     if n.is_power_of_two() || n.is_multiple_of(1 << 20) {
         tracing::info!("native seam: {} compared {n}, differ {}", SITES[i].name, COUNTS[i][1].load(Relaxed));
@@ -276,8 +312,11 @@ ours!(0, unordered, unordered_compared, (holder: usize, slot: u32, address: u64,
 /// the sampler heap the card reads.
 const RECORD: usize = 0x75E_7000;
 const TO_SAMPLERS: usize = 0x75E_7010;
-/// A slot for each thread to make a view in.
-const SCRATCH: usize = 0x75E_75A0;
+/// A slot for each thread to make a view in. (An array that is MOVED.)
+const SCRATCH: usize = 0x75E_75A0; // MOVED
+fn scratch() -> usize {
+    crate::subrender::home(engine(0), SCRATCH)
+}
 
 /// `block`: the thread's, of the title's own storage.
 unsafe fn global_constants_plan(block: usize, table: usize, entry: usize, address: u64) -> Plan {
@@ -286,7 +325,7 @@ unsafe fn global_constants_plan(block: usize, table: usize, entry: usize, addres
     // SAFETY: a table object and an entry of its layout, as the engine has them.
     unsafe {
         let thread = usize::from(get::<u8>(block + 0x1294)) + (get::<u32>(block + 0x12D8) >> 2 & 1) as usize;
-        let scratch: u64 = get(engine(SCRATCH) + 8 * thread);
+        let scratch: u64 = get(scratch() + 8 * thread);
         let address = crate::frameviews::on_card(address);
         let mut view = [0u32; 16];
         (view[1], view[2], view[6], view[7]) = (1, 0x1688, 1, BYTES);
@@ -990,7 +1029,7 @@ mod tests {
                         put(array + 8 * index as usize, guard);
                         put(block + 0x1294, dice.roll(6) as u8);
                         put(block + 0x12D8, dice.roll(16));
-                        (0..8).for_each(|i| put(engine(SCRATCH) + 8 * i, 0x6000_0000u64 + 32 * i as u64));
+                        (0..8).for_each(|i| put(scratch() + 8 * i, 0x6000_0000u64 + 32 * i as u64));
                         put(table + 0x10, 0x6100_0000u64);
                         put(entry, dice.roll(u32::MAX));
                         put(engine(0x9E1_DAC0), if dice.roll(2) == 0 { [0x10_0000u64, 0x8_0000, 0x60_0000_0000] } else { [0; 3] });

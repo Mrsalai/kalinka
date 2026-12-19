@@ -95,6 +95,7 @@ pub(crate) fn on() -> bool {
 mod adapt;
 mod carry;
 pub mod packet;
+pub(crate) mod straight;
 mod trace;
 use trace::RecordingTrace;
 
@@ -270,6 +271,8 @@ pub(super) struct Front {
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
     /// list closed): kept until the next reset, as without the deferral.
     unrecorded: Vec<Vec<u8>>,
+    /// Recorded straight into the host's list ([`straight`]).
+    straight: Option<straight::Straight>,
 }
 
 impl Drop for Front {
@@ -307,6 +310,16 @@ impl Front {
     /// Lets go of the recording there is: one never submitted is not run
     /// any further (its calls are passed over).
     fn leave(&mut self) {
+        if let Some(s) = self.straight.take() {
+            s.give_up(&self.words);
+            if let Some(recording) = self.recording.take() {
+                recording.abandoned.store(true, Release);
+            }
+            // (Its list of ours was closed with the recording, and named them until then.)
+            drop(s);
+            self.words.clear();
+            return self.clear_refs();
+        }
         for recording in self.earlier.drain(..).chain(self.recording.take()) {
             if !self.submitted {
                 recording.abandoned.store(true, Release);
@@ -314,12 +327,7 @@ impl Front {
         }
         // Only this unfinished chunk is still ours. Handed-off chunks move
         // out of self.words and their uploads belong to the translator.
-        for (op, args) in commands(&self.words) {
-            if op == UPLOAD {
-                // SAFETY: allocate_upload records each owned box exactly once.
-                unsafe { drop(Box::from_raw(args[0] as *mut Upload)) };
-            }
-        }
+        straight::drop_uploads(&self.words);
         self.words.clear();
         self.clear_refs();
     }
@@ -344,7 +352,8 @@ impl Front {
         self.closed = false;
         self.submitted = false;
         self.phase = crate::listcost::NONE;
-        (self.most, self.runs, self.queries) = (if crate::ab::new(crate::ab::What::Split, true) { split() } else { 0 }, 0, 0);
+        self.straight = straight::on().then(Default::default);
+        (self.most, self.runs, self.queries) = (if self.straight.is_none() && crate::ab::new(crate::ab::What::Split, true) { split() } else { 0 }, 0, 0);
         self.carry.clear();
         if self.most != 0 && !pipeline.is_null() {
             self.carry.note(&[Plain::SET_PIPELINE as u64 | 1 << 16, pipeline as u64]);
@@ -359,6 +368,7 @@ impl Front {
     fn mark_phase(&mut self) {
         if let Some(id) = crate::listcost::marker(self.phase) {
             self.phase = id;
+            self.room(2);
             self.words.extend_from_slice(&[PHASE | 1 << 16, u64::from(id)]);
         }
     }
@@ -439,13 +449,12 @@ impl Front {
         // Include the header in the same append. Only the following words count as arguments.
         let op = command[0];
         command[0] |= (N as u64 - 1) << 16;
+        self.room(N);
         self.words.extend_from_slice(&command);
         if self.most != 0 && carry::stays(op) {
             self.carry.note(&command);
         }
-        if self.words.len() >= chunk() {
-            self.hand_over();
-        }
+        self.written();
         self.may_cut(op, if N > 2 { command[2] } else { 0 });
     }
 
@@ -456,6 +465,7 @@ impl Front {
         }
         self.mark_phase();
         self.has_work |= !is_pure_state_op(op);
+        self.room(1 + args.len() + blobs.iter().map(|b| b.len().div_ceil(8)).sum::<usize>());
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -477,13 +487,18 @@ impl Front {
                 self.carry.note(&self.words[at..]);
             }
         }
-        if self.words.len() >= chunk() {
-            self.hand_over();
-        }
+        self.written();
         self.may_cut(op, 0);
     }
 
     fn hand_over(&mut self) {
+        if self.straight.is_some() {
+            if !REWRITING.get() {
+                self.handed_any = true;
+                return self.run();
+            }
+            self.to_stream();
+        }
         let Some(recording) = &self.recording else { return };
         if self.words.is_empty() {
             return;
@@ -548,9 +563,13 @@ impl Front {
         // Decide before appending CLOSE, which could itself fill the chunk.
         if !self.has_work && !self.handed_any && !larp_tracy::ON && !crate::cardzones::times() {
             recording.mark_empty_done();
+            self.straight = None;
             give_back_to([std::mem::take(&mut self.words)], &WORDS);
             self.clear_refs();
             EMPTY_LISTS_ELIDED.fetch_add(1, Relaxed);
+            return;
+        }
+        if self.close_straight() {
             return;
         }
         // Zero arguments. Hand over once, without taking a replacement buffer.
@@ -1920,6 +1939,14 @@ impl Recording {
     }
 }
 
+/// A title list written down, closed and never recorded.
+#[cfg(test)]
+fn closed_for_tests() -> Box<List> {
+    let mut list = super::back_list_boxed(0);
+    list.object = Object::new(&super::NEWER_THIN_FUNCTIONS);
+    list
+}
+
 /// Cached shells have no host. RESET will acquire one on the translator.
 fn back_list(kind: u32) -> This {
     let kept = held(&BACKS[usize::from(compute_for(kind))]).pop();
@@ -2671,6 +2698,10 @@ macro_rules! plain {
             }
             crate::listcalls::made(|| crate::listcalls::Call::Other(stringify!($name), vec![$(Word::word($a)),*]));
             let f = front(this);
+            if let Some(back) = f.direct(!is_pure_state_op(Plain::$op as u64)) {
+                let _ = $was(back $(, $a)*);
+                return;
+            }
             $(Word::retain($a, f);)*
             f.put([Plain::$op as u64, $(Word::word($a)),*]);
         })*
@@ -2918,6 +2949,9 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     if !barriers.is_null() {
         let f = front(this);
+        if let Some(back) = f.direct(true) {
+            return super::barrier(back, count, barriers) as u32;
+        }
         // SAFETY: the title passes `count` barriers.
         let slice = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         for b in slice {
@@ -2965,6 +2999,11 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             group_record_size(g.kind).is_some() && (g.count == 0 || (!g.records.is_null() && g.count <= MOST_RECORDS))
         })
     };
+    if let Some(back) = front(this).direct(true) {
+        // (D3D12's own groups, of the title's resources: each entry is told of
+        // the host's texture right where it is recorded.)
+        return super::barrier_groups(back, count, if carried { groups } else { std::ptr::null() });
+    }
     if !carried {
         front(this).put([BARRIER_GROUPS, u64::from(count), 0]);
         return;
@@ -2974,7 +3013,8 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let f = front(this);
     let mut args: smallvec::SmallVec<[u64; 10]> = smallvec::SmallVec::with_capacity(2 + gs.len());
     args.push(u64::from(count));
-    args.push(1);
+    // Carried, and above it what they mean at this moment ([`straight::barriers_now`]).
+    args.push(1 | straight::barriers_now(f.recording.as_ref().map_or(0, |r| r.kind), count, groups) << 1);
     let mut blobs: smallvec::SmallVec<[&[u8]; 8]> = smallvec::SmallVec::with_capacity(gs.len());
     for g in gs {
         args.push(u64::from(g.kind) | u64::from(g.count) << 32);
@@ -3023,6 +3063,9 @@ extern "system" fn heaps(this: This, count: u32, items: *const This) {
     // SAFETY: the title passes them.
     crate::listcalls::made(|| crate::listcalls::Call::Other("heaps", unsafe { crate::listcalls::words(items, count as usize) }));
     let f = front(this);
+    if let Some(back) = f.direct(false) {
+        return super::state::heaps(back, count, items);
+    }
     if count > 0 {
         // SAFETY: the title passes `count` descriptor heap pointers.
         for &heap in unsafe { std::slice::from_raw_parts(items, count as usize) } {
@@ -3138,6 +3181,9 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
     // SAFETY: the title passes a colour.
     crate::listcalls::made(|| crate::listcalls::clear_rtv(handle, unsafe { *color }, if rects.is_null() { 0 } else { count }));
     let count = if rects.is_null() { 0 } else { count };
+    if let Some(back) = front(this).direct(true) {
+        return super::clear_rtv(back, handle, color, count, rects);
+    }
     let view = record(handle);
     front(this).put_with(
         CLEAR_RTV,
@@ -3162,6 +3208,9 @@ extern "system" fn clear_dsv(
     }
     crate::listcalls::made(|| crate::listcalls::clear_dsv(handle, flags, depth, stencil, if rects.is_null() { 0 } else { count }));
     let count = if rects.is_null() { 0 } else { count };
+    if let Some(back) = front(this).direct(true) {
+        return super::clear_dsv(back, handle, flags, depth, stencil, count, rects);
+    }
     let view = record(handle);
     front(this).put_with(
         CLEAR_DSV,
@@ -3187,6 +3236,9 @@ extern "system" fn copy_texture_region(
     // SAFETY: checked non-null; the title passes copy locations and a box or null.
     crate::listcalls::made(|| unsafe { crate::listcalls::copy_texture(dst.cast(), [x, y, z], src.cast(), source_box) });
     let f = front(this);
+    if let Some(back) = f.direct(true) {
+        return super::copy_texture_region(back, dst, x, y, z, src, source_box);
+    }
     // SAFETY: checked non-null; the title passes copy locations.
     unsafe {
         f.retain((*dst).resource);
@@ -3443,12 +3495,14 @@ fn translate_run<'a>(
             }
             COMPUTE => {
                 let _zone = larp_tracy::zone_fine!("list: compute packet");
-                packet::play(back, w, counts);
+                let (head, calls) = w.split_at(packet::HEAD.min(w.len()));
+                packet::play(back, head, calls, counts);
             }
             GRAPHICS => {
                 let _zone = larp_tracy::zone_fine!("list: draw packet");
                 counts.draws += 1;
-                packet::play_draw(back, w);
+                let (head, calls) = w.split_at(packet::HEAD.min(w.len()));
+                packet::play_draw(back, head, calls);
             }
             plain_op::EXECUTE_INDIRECT => {
                 counts.draws += 1;
@@ -3509,7 +3563,7 @@ fn translate_call(list: This, op: u64, w: &[u64], recording: &Recording) -> bool
             super::barrier(list, n as u32, at_or(w, 1));
         }
         BARRIER_GROUPS => {
-            let carried = w.get(1) == Some(&1);
+            let carried = w.get(1).is_some_and(|c| c & 1 != 0);
             if !carried {
                 super::barrier_groups(list, n as u32, std::ptr::null());
                 return false;
@@ -3523,6 +3577,7 @@ fn translate_call(list: This, op: u64, w: &[u64], recording: &Recording) -> bool
                 groups.push(Group { kind, count, records: at(w, from, bytes) });
                 from += bytes.div_ceil(8);
             }
+            straight::barriers_then(recording.kind, n as u32, groups.as_ptr().cast(), w[1] >> 1);
             super::barrier_groups(list, n as u32, groups.as_ptr().cast());
         }
         CLEAR_RTV => {
