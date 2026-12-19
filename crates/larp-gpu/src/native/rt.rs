@@ -76,11 +76,16 @@
 //! used up (`0249_0278`). A build that may be compacted and is no update asks
 //! for its compacted size (`0249_03C2`); the sizes go to one buffer (global
 //! `075E_7628`) and from there to each record's +0x20 (`0249_073F`).
-//! `00FE_4E50` is the same for a compute context.
 //!
 //! `0249_0A20(holder, sources, places, records, number)` unpacks prebuilt
 //! structures, 16 a call, those whose console header says they are packed
 //! (`0249_0AED`). `0249_08F0(holder, sources, places, number)` compacts.
+//!
+//! Contexts for compute have their own: `00FE_4E50`, `00EA_6C60` and
+//! `00BD_96A0`, the same instruction for instruction but for the holder's place
+//! and the functions called. No other code of the engine's holds the builder
+//! (global `075D_F0A8`) and gives it work: the rest asks it for sizes
+//! (`0007_5480`, `04EE_2A00`, `056A_C100`), or makes and ends it.
 //!
 //! **What the engine reads back**: the sizes of a record, before it allocates
 //! (`04EE_2A00` asks for them with no record), and the compacted size two

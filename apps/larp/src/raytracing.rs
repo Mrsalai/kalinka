@@ -13,14 +13,16 @@
 //! the map of rows and records is `larp_gpu::native::rt`'s), and the three
 //! functions that hand work to the console's builder are ours: `0249_0110`
 //! builds a batch, `0249_08F0` compacts, `0249_0A20` has prebuilt structures
-//! unpacked, which here are built from their triangles. `check` runs the
-//! engine's and compares what they hand over.
+//! unpacked, which here are built from their triangles. Contexts for compute
+//! have a copy of each: `00FE_4E50`, `00BD_96A0` and `00EA_6C60`, the same but
+//! for where the holder lies and five functions they call ([`Side`]). `check`
+//! runs the engine's and compares what they hand over.
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use larp_hle::native::rt::{self, Build, Mode, Structure};
 
-use crate::compute::{SEND_BARRIERS, arguments_of, engine, get, method, open_list, put};
+use crate::compute::{arguments_of, engine, get, method, put};
 
 const DESCRIBE: usize = 0x7_5480;
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -158,40 +160,79 @@ extern "system" fn set_indices(record: usize, i: u32, buffer: u64, size: u32, co
     result
 }
 
+/// What differs between contexts for graphics and for compute.
+struct Side {
+    /// The holder of the list in the context.
+    holder: usize,
+    /// Back from the holder: the count of the work under way.
+    busy: usize,
+    open: usize,
+    send_barriers: usize,
+    transition: usize,
+    is_full: usize,
+    hand_over: usize,
+    /// The engine's batch, copy and unpacking in [`OURS`].
+    engines: [usize; 3],
+}
+
+const SIDES: [Side; 2] = [
+    Side {
+        holder: 0x1_2780,
+        busy: 0x5E8,
+        open: 0x18_8430,
+        send_barriers: 0x4E3_4010,
+        transition: 0x4DB_F3C0,
+        is_full: 0x4E8_8F60,
+        hand_over: 0x5_6CB0,
+        engines: [4, 5, 6],
+    },
+    Side {
+        holder: 0x1_2300,
+        busy: 0x168,
+        open: 0x247_4A90,
+        send_barriers: 0x4DA_6190,
+        transition: 0x4DC_0070,
+        is_full: 0x4F2_5D00,
+        hand_over: 0x56A_4940,
+        engines: [7, 8, 9],
+    },
+];
+const GRAPHICS: usize = 0;
+const COMPUTE: usize = 1;
+
 /// The open list of `holder`, opened if it is not.
-unsafe fn list(holder: usize) -> usize {
+unsafe fn list(side: &Side, holder: usize) -> usize {
     // SAFETY: the holder of this thread's context.
     unsafe {
         if get::<usize>(holder + 0x48) == 0 {
-            open_list(holder);
+            let open: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(side.open));
+            open(holder);
         }
         get(holder + 0x48)
     }
 }
 
 /// A barrier over all unordered access.
-unsafe fn wait_for_all(holder: usize) {
+unsafe fn wait_for_all(side: &Side, holder: usize) {
     const UNORDERED: [u64; 4] = [2, 0, 0, 0];
     // SAFETY: the list's `ResourceBarrier`.
     unsafe {
-        let list = list(holder);
+        let list = list(side, holder);
         method!(list, 0xD0, u32, usize)(list, 1, UNORDERED.as_ptr() as usize);
     }
 }
 
 /// What the engine does after each call of the builder: gives the list away
 /// and goes on with another, once its memory is nearly used up and the work
-/// counted at the holder's -0x5E8 is done.
-unsafe fn hand_over_if_full(holder: usize) {
-    const IS_FULL: usize = 0x4E8_8F60;
+/// counted ([`Side::busy`]) is done.
+unsafe fn hand_over_if_full(side: &Side, holder: usize) {
     const HELP: usize = 0x3_7A50;
-    const HAND_OVER: usize = 0x5_6CB0;
-    let context = holder - 0x1_2780;
+    let context = holder - side.holder;
     // SAFETY: the engine's own functions with their arguments.
     unsafe {
-        let busy = get::<usize>(holder - 0x5E8);
+        let busy = get::<usize>(holder - side.busy);
         let state = || (busy as *const u32).read_volatile();
-        let is_full: extern "system" fn(usize) -> u8 = std::mem::transmute(engine(IS_FULL));
+        let is_full: extern "system" fn(usize) -> u8 = std::mem::transmute(engine(side.is_full));
         if state() & 0xC00_0000 != 0 || is_full(context) == 0 {
             return;
         }
@@ -199,7 +240,7 @@ unsafe fn hand_over_if_full(holder: usize) {
         while state() & 0xE00_0000 != 0x200_0000 {
             help(busy, 0, 1);
         }
-        let hand_over: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(HAND_OVER));
+        let hand_over: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(side.hand_over));
         hand_over(context);
     }
 }
@@ -251,12 +292,13 @@ type BuildBatch = extern "system" fn(usize, usize, usize, usize, u32, u64, u64, 
 
 /// `bottoms`: the batch is of bottom levels.
 #[allow(clippy::too_many_arguments)]
-extern "system" fn build_batch(
+extern "system" fn build_batch<const SIDE: usize>(
     holder: usize, records: usize, places: usize, updates: usize, number: u32, scratch: u64, room: u64, bottoms: u8,
 ) -> u64 {
+    let side = &SIDES[SIDE];
     // SAFETY: called as the engine calls its function.
     unsafe {
-        let engines: BuildBatch = std::mem::transmute(OURS[BATCH].load(Relaxed));
+        let engines: BuildBatch = std::mem::transmute(OURS[side.engines[0]].load(Relaxed));
         let original = || engines(holder, records, places, updates, number, scratch, room, bottoms);
         if number == 0 || !rt::takes() {
             return original();
@@ -265,9 +307,9 @@ extern "system" fn build_batch(
         if rt::mode() == Mode::Check {
             return rt::expecting(&builds, original);
         }
-        send_barriers(holder);
+        send_barriers(side, holder);
         if bottoms != 0 {
-            wait_for_all(holder);
+            wait_for_all(side, holder);
         } else {
             begin_frame_records();
         }
@@ -276,24 +318,24 @@ extern "system" fn build_batch(
             let more = again[from + 1..].iter().position(|&again| again).map_or(builds.len(), |n| from + 1 + n);
             let to = more.min(from + MOST);
             if again[from] {
-                wait_for_all(holder);
+                wait_for_all(side, holder);
             }
-            rt::build(list(holder), &builds[from..to]);
-            hand_over_if_full(holder);
+            rt::build(list(side, holder), &builds[from..to]);
+            hand_over_if_full(side, holder);
             from = to;
         }
-        give_sizes(holder, &builds);
-        wait_for_all(holder);
+        give_sizes(side, holder, &builds);
+        wait_for_all(side, holder);
         0
     }
 }
 /// Builds recorded at once, between two looks at how full the list is.
 const MOST: usize = 128;
 
-unsafe fn send_barriers(holder: usize) {
+unsafe fn send_barriers(side: &Side, holder: usize) {
     // SAFETY: the engine's function, or ours in its place.
     unsafe {
-        let send: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(SEND_BARRIERS));
+        let send: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(side.send_barriers));
         send(holder);
     }
 }
@@ -313,8 +355,7 @@ unsafe fn begin_frame_records() {
 
 /// Copies the compacted sizes asked for to where each record's CPU side reads
 /// them, at its +0x20.
-unsafe fn give_sizes(holder: usize, builds: &[Build]) {
-    const TRANSITION: usize = 0x4DB_F3C0;
+unsafe fn give_sizes(side: &Side, holder: usize, builds: &[Build]) {
     const WRITTEN: u32 = 5;
     const COPIED_FROM: u32 = 0x18;
     // SAFETY: the engine's buffers and its own function for a transition.
@@ -324,13 +365,13 @@ unsafe fn give_sizes(holder: usize, builds: &[Build]) {
         }
         let sizes = get::<usize>(engine(SIZES));
         let transition: extern "system" fn(usize, usize, u32, u32, *const [u16; 3]) -> u64 =
-            std::mem::transmute(engine(TRANSITION));
+            std::mem::transmute(engine(side.transition));
         const ALL: [u16; 3] = [0xFFFF; 3];
         transition(holder, sizes, WRITTEN, COPIED_FROM, &ALL);
-        send_barriers(holder);
-        wait_for_all(holder);
+        send_barriers(side, holder);
+        wait_for_all(side, holder);
         let each = u64::from(get::<u16>(sizes + 0xC) & 0xFFF);
-        let list = list(holder);
+        let list = list(side, holder);
         for (n, b) in builds.iter().filter(|b| b.size_to != 0).enumerate() {
             let (to, offset) = arguments_of(get(b.record + 0x20), 0);
             method!(list, 0x78, usize, u64, usize, u64, u64)(list, to, offset, get(sizes + 0x20), n as u64 * each, each);
@@ -339,10 +380,11 @@ unsafe fn give_sizes(holder: usize, builds: &[Build]) {
     }
 }
 
-extern "system" fn compact(holder: usize, sources: usize, places: usize, number: u32) -> u64 {
+extern "system" fn compact<const SIDE: usize>(holder: usize, sources: usize, places: usize, number: u32) -> u64 {
+    let side = &SIDES[SIDE];
     // SAFETY: called as the engine calls its function.
     unsafe {
-        let engines: extern "system" fn(usize, usize, usize, u32) -> u64 = std::mem::transmute(OURS[COPY].load(Relaxed));
+        let engines: extern "system" fn(usize, usize, usize, u32) -> u64 = std::mem::transmute(OURS[side.engines[1]].load(Relaxed));
         let original = || engines(holder, sources, places, number);
         if number == 0 || !rt::takes() {
             return original();
@@ -353,21 +395,24 @@ extern "system" fn compact(holder: usize, sources: usize, places: usize, number:
             return rt::expecting(&pairs.iter().map(of).collect::<Vec<_>>(), original);
         }
         for (source, place) in pairs {
-            rt::compact(list(holder), source, place);
-            hand_over_if_full(holder);
+            rt::compact(list(side, holder), source, place);
+            hand_over_if_full(side, holder);
         }
-        wait_for_all(holder);
+        wait_for_all(side, holder);
         0
     }
 }
 
 /// The engine's leaves out what its console header does not call packed. The
 /// header is not looked at here: nothing on the PC ever unpacks one.
-extern "system" fn unpack(holder: usize, sources: usize, places: usize, records: usize, number: u32) -> u64 {
+extern "system" fn unpack<const SIDE: usize>(
+    holder: usize, sources: usize, places: usize, records: usize, number: u32,
+) -> u64 {
+    let side = &SIDES[SIDE];
     // SAFETY: called as the engine calls its function.
     unsafe {
         let engines: extern "system" fn(usize, usize, usize, usize, u32) -> u64 =
-            std::mem::transmute(OURS[UNPACK].load(Relaxed));
+            std::mem::transmute(OURS[side.engines[2]].load(Relaxed));
         let original = || engines(holder, sources, places, records, number);
         if number == 0 || !rt::takes() {
             return original();
@@ -379,24 +424,21 @@ extern "system" fn unpack(holder: usize, sources: usize, places: usize, records:
             return rt::expecting(&wanted.iter().map(of).collect::<Vec<_>>(), original);
         }
         for some in wanted.chunks(16) {
-            rt::unpack(list(holder), some);
-            hand_over_if_full(holder);
+            rt::unpack(list(side, holder), some);
+            hand_over_if_full(side, holder);
         }
         if !wanted.is_empty() {
-            wait_for_all(holder);
+            wait_for_all(side, holder);
         }
         0
     }
 }
 
-static OURS: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
+static OURS: [AtomicUsize; 10] = [const { AtomicUsize::new(0) }; 10];
 const PREBUILT: usize = 0;
 const MOVE: usize = 1;
 const VERTICES: usize = 2;
 const INDICES: usize = 3;
-const BATCH: usize = 4;
-const COPY: usize = 5;
-const UNPACK: usize = 6;
 
 /// push r15, r14, r13, r12, rsi, rdi, rbp, rbx
 const ENTRY: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
@@ -404,7 +446,9 @@ const ENTRY: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0
 /// The records' makers and changers first: should one not be as known, the
 /// builds stay the engine's.
 fn install_builds(base: usize) {
-    let hooks: [(usize, &[u8], usize); 7] = [
+    // push rbp, r15, r14, r13, r12, rsi, rdi, rbx
+    const BATCH: [u8; 12] = [0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53];
+    let hooks: [(usize, &[u8], usize); 10] = [
         (0xAC_FB80, &ENTRY, describe_prebuilt as *const () as usize),
         // push r14, rsi, rdi, rbx; sub rsp, 28h
         (0x4EE_1870, &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28], move_record as *const () as usize),
@@ -412,10 +456,12 @@ fn install_builds(base: usize) {
         (0x503_CAA0, &[0x89, 0xD2, 0x8B, 0x44, 0x24, 0x28], set_vertices as *const () as usize),
         // mov eax, edx; mov edx, [rsp+28h]
         (0x503_CBF0, &[0x89, 0xD0, 0x8B, 0x54, 0x24, 0x28], set_indices as *const () as usize),
-        // push rbp, r15, r14, r13, r12, rsi, rdi, rbx
-        (0x249_0110, &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53], build_batch as *const () as usize),
-        (0x249_08F0, &ENTRY, compact as *const () as usize),
-        (0x249_0A20, &ENTRY, unpack as *const () as usize),
+        (0x249_0110, &BATCH, build_batch::<GRAPHICS> as *const () as usize),
+        (0x249_08F0, &ENTRY, compact::<GRAPHICS> as *const () as usize),
+        (0x249_0A20, &ENTRY, unpack::<GRAPHICS> as *const () as usize),
+        (0xFE_4E50, &BATCH, build_batch::<COMPUTE> as *const () as usize),
+        (0xBD_96A0, &ENTRY, compact::<COMPUTE> as *const () as usize),
+        (0xEA_6C60, &ENTRY, unpack::<COMPUTE> as *const () as usize),
     ];
     let what = if rt::mode() == Mode::Check { "compared" } else { "replaced" };
     for ((at, entry, hook), original) in hooks.into_iter().zip(&OURS) {
