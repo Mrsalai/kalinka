@@ -1063,7 +1063,7 @@ pub(crate) fn with_alternates(
             let first = exported
                 .iter()
                 .find(|look| look.numbers & (1 << number) != 0)
-                .map_or(None, |look| look.style);
+                .and_then(|look| look.style);
             let class = |style: Option<Style>| {
                 let has = exported
                     .iter()
