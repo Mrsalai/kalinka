@@ -495,6 +495,12 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
     {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        // SAFETY: the faulting thread's context for this exception.
+        && crate::stale_job_guard::recover(fault, unsafe { &mut *(*info).ContextRecord })
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     if fault.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION {
         // SAFETY: the faulting thread's context, for the exception being dispatched.
@@ -738,7 +744,7 @@ fn throw_detail(object: usize, info: usize, image: usize) -> Option<Text<2050>> 
 
 // Bypass the stdio lock: the interrupted thread or the logger may hold it.
 // Only synchronous kernel32 calls are needed, with no console conversion.
-struct SehStderr;
+pub(crate) struct SehStderr;
 
 impl Write for SehStderr {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
