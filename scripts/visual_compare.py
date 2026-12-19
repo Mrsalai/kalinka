@@ -22,6 +22,9 @@ import zlib
 import numpy as np
 from PIL import Image
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "evidence"))
+import proof
+
 
 ROLES = ("reference", "control", "candidate")
 # Heuristics in 8-bit RGB levels, for triage only. Include them in every report.
@@ -233,7 +236,7 @@ def check_capture(dirs, points, sequence):
     evidence, errors = {}, []
     for role, directory in dirs.items():
         try:
-            data = json.loads((directory / "run.json").read_text(encoding="utf-8-sig"))
+            data = proof.read(directory / "run.json")
             if not isinstance(data, dict) or not isinstance(data.get("frames"), dict):
                 raise ValueError("expected run object and frame map")
             check_rendering(data, directory)

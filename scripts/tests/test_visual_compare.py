@@ -143,6 +143,24 @@ class VisualCompareTests(unittest.TestCase):
                 meta["frames"][name] = dict(present=123 + i, event="turn", sha256=digest)
             (folder / "run.json").write_text(json.dumps(meta))
 
+    def test_duplicate_ready_cannot_hide_incomplete_rendering(self):
+        self.captures()
+        path = self.root / "candidate" / "run.json"
+        path.write_text('{"ready": false, ' + path.read_text()[1:])
+        report = self.report(code=2)
+        error, = report["errors"]
+        self.assertEqual((error["flag"], error["role"]), ("invalid_capture", "candidate"))
+        self.assertNotIn("candidate", report["capture_metadata"])
+
+    def test_nonfinite_metadata_still_produces_a_report(self):
+        self.captures()
+        path = self.root / "control" / "run.json"
+        path.write_text('{"elapsed": 1e400, ' + path.read_text()[1:])
+        report = self.report(code=2)
+        error, = report["errors"]
+        self.assertEqual((error["flag"], error["role"]), ("invalid_capture", "control"))
+        self.assertNotIn("control", report["capture_metadata"])
+
     def test_metadata_rejects_skipped_presents_and_incomplete_rendering(self):
         self.captures()
         self.assertFalse(self.report()["flags"])
