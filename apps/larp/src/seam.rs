@@ -20,8 +20,7 @@
 //! | `00CC2960` | The view of a colour target, when a target is made or takes another size. 583 at loading, 8 in the world | Made with the target, not with a frame that draws to it |
 //! | `05121980` | Nothing on the card: the layout of a tiled texture, asked of `xg` when the CPU locks one (`05121690`). 15 at loading, 4 in the world | Not D3D12. It ends with textures the CPU reads being linear |
 //!
-//! `00075480` (ray tracing) and `0193DE10` (textures) are no exceptions: they
-//! are replaced where those are.
+//! `00075480` (ray tracing) is no exception: it is replaced where that is.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::SeqCst};
 
@@ -44,7 +43,7 @@ struct Site {
 // SAFETY: names, offsets and the addresses of functions, never written.
 unsafe impl Sync for Site {}
 
-static SITES: [Site; 20] = [
+static SITES: [Site; 21] = [
     Site {
         name: "unordered views of frame memory",
         at: 0xA7_1DE0,
@@ -198,6 +197,14 @@ static SITES: [Site; 20] = [
         compared: std::ptr::null(),
     },
     Site {
+        name: "textures created",
+        at: CREATION,
+        // push r15, r14, r12, rsi, rdi, rbp, rbx
+        entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+        ours: crate::creation::create as *const (),
+        compared: std::ptr::null(),
+    },
+    Site {
         name: "objects released",
         at: 0x10_8660,
         // The whole function: none for none, else a jump to the method.
@@ -207,6 +214,8 @@ static SITES: [Site; 20] = [
     },
 ];
 const FILL: usize = 0x4FD_29E0;
+/// `crate::textures` stands there itself if it is on, and falls back to ours.
+const CREATION: usize = 0x193_DE10;
 static ORIGINAL: [AtomicUsize; SITES.len()] = [const { AtomicUsize::new(0) }; SITES.len()];
 /// Calls compared and calls that differ.
 static COUNTS: [[AtomicU64; 2]; SITES.len()] = [const { [const { AtomicU64::new(0) }; 2] }; SITES.len()];
@@ -276,7 +285,7 @@ fn counted(i: usize, same: bool, what: impl FnOnce() -> String) {
 }
 
 /// The console's description of a buffer of `bytes`.
-fn buffer(bytes: u64, flags: u32) -> [u32; 14] {
+pub(crate) fn buffer(bytes: u64, flags: u32) -> [u32; 14] {
     [1, 0, 0, 0, bytes as u32, (bytes >> 32) as u32, 1, 0x1_0001, 0, 1, 0, 1, flags, 0]
 }
 
@@ -932,8 +941,9 @@ pub fn install(hash: &str, base: usize) {
         return;
     }
     crate::compute::based(base);
-    let hooks = SITES.iter().map(|s| (s.at, s.entry, if check { s.compared } else { s.ours } as usize));
-    let (whole, hooked): (Vec<_>, Vec<_>) = hooks.zip(&ORIGINAL).filter(|h| h.0.2 != 0).partition(|h| h.0.1.ends_with(&[RET]));
+    let hooks = SITES.iter().zip(&ORIGINAL).filter(|(s, _)| s.at != CREATION || !crate::textures::creates());
+    let hooks = hooks.map(|(s, original)| ((s.at, s.entry, if check { s.compared } else { s.ours } as usize), original));
+    let (whole, hooked): (Vec<_>, Vec<_>) = hooks.filter(|h| h.0.2 != 0).partition(|h| h.0.1.ends_with(&[RET]));
     crate::draws::replace(base, hooked.into_iter());
     // (Too short for its start to be kept elsewhere; nothing asks for it.)
     for ((at, entry, ours), _) in whole {

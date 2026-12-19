@@ -11,7 +11,7 @@
 //! ours, and the engine's free (`001086B0`) takes
 //! the address such a texture has back. Everything else runs as it was.
 
-use std::sync::atomic::{AtomicUsize, Ordering::Acquire};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Acquire, Ordering::Release};
 
 use larp_hle::native::texture::{self, Asked, Shape, WORDS};
 use larp_hle::native::view;
@@ -26,6 +26,12 @@ const CREATE: usize = 0x193_DE10;
 const FREE: usize = 0x10_86B0;
 
 static ORIGINAL: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+
+static CREATES: AtomicBool = AtomicBool::new(false);
+/// Whether the engine's creation is hooked here.
+pub(crate) fn creates() -> bool {
+    CREATES.load(Acquire)
+}
 
 extern "system" fn shader_view(resource: usize, desc: *const u8, slot: u64) {
     // SAFETY: called as the engine calls its function.
@@ -179,8 +185,12 @@ extern "system" fn create(object: usize, given: usize) -> u64 {
         } else {
             texture::counted(&asked, way);
         }
-        let original: extern "system" fn(usize, usize) -> u64 = std::mem::transmute(ORIGINAL[4].load(Acquire));
-        let made = original(object, given);
+        let made = if crate::seam::way() == crate::seam::Way::Ours {
+            crate::creation::create(object, given)
+        } else {
+            let original: extern "system" fn(usize, usize) -> u64 = std::mem::transmute(ORIGINAL[4].load(Acquire));
+            original(object, given)
+        };
         let resource = get::<usize>(object + 0x20);
         // (One that is native was made in vain only where it is checked.)
         if !on && way.is_ok() && made as u8 != 0 && resource != 0 {
@@ -267,7 +277,10 @@ pub fn install(hash: &str, base: usize) {
         // SAFETY: offsets of this exact image, whose bytes are compared first;
         // no title code runs yet.
         match unsafe { larp_loader::detour(base + at, entry, &[], hook, &ORIGINAL[original]) } {
-            Ok(()) => tracing::info!("native textures and views: title+{at:#x} is hooked"),
+            Ok(()) => {
+                CREATES.fetch_or(at == CREATE, Release);
+                tracing::info!("native textures and views: title+{at:#x} is hooked");
+            }
             Err(e) => {
                 failed |= at == FREE;
                 tracing::error!("native textures and views: title+{at:#x} not hooked: {e}");
