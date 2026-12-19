@@ -66,8 +66,17 @@
 //! | Only read by shaders, with bytes to begin with | **Native**, with the bytes kept (below) |
 //! | Only read by shaders and filled by the card (bit 0x100 of +0x0E) | **Native**: nothing but a copy of a list fills them |
 //! | Only read by shaders, with neither | Nothing at the creation says who fills them. Stay |
-//! | Depth | May own a reservation of its own, freed by address (`04FB04DD`), and has a colour twin here. Stay for now |
-//! | The rest: targets and textures shaders write, volumes among them | **Native** |
+//! | The rest: targets, depth and textures shaders write, volumes among them | **Native** |
+//!
+//! **Depth.** With bit 2 of the description's byte 13 the engine reserves
+//! addresses of its own for it (`0193E1F9` to `0193E22E`) instead of asking its
+//! allocator, and does not set the bit that says it owns its memory; its release
+//! (`04FB04DD` to `04FB0500`) then gives the reservation back by address. A
+//! native one owns its name like any other, and the release leaves the address
+//! alone. Its clear value is a depth and a stencil (`0193E0E1`, `0193E0F1`). The
+//! D3D12 texture is the one it has had at its first use: of the typeless format
+//! where shaders read it, and with a colour twin where they write it
+//! (`crate::resource::Twin`), which a split barrier of the engine's fills.
 //!
 //! # What native means here
 //!
@@ -271,7 +280,6 @@ pub enum Why {
     EngineTiled,
     InRows,
     Unfilled,
-    Depth,
     /// The host made no texture of it, or no address was left.
     Refused,
 }
@@ -288,7 +296,6 @@ impl Why {
             Why::EngineTiled => "tiled by the engine",
             Why::InRows => "in rows",
             Why::Unfilled => "read by shaders, filled by nobody named",
-            Why::Depth => "depth",
             Why::Refused => "refused",
         }
     }
@@ -308,7 +315,6 @@ pub fn way(a: &Asked) -> Result<(), Why> {
         (byte(12, 0x10), Why::EngineTiled),
         (a.shape.tiling() == 0, Why::InRows),
         (!written && !a.bytes && a.bind & COPIED == 0, Why::Unfilled),
-        (a.bind & DEPTH != 0, Why::Depth),
     ];
     rules.iter().find(|r| r.0).map_or(Ok(()), |r| Err(r.1))
 }
@@ -663,8 +669,9 @@ mod tests {
         assert_eq!(way(&Asked { bind: 0x108, ..plain }), Ok(()), "the card's copies fill it");
         assert_eq!(way(&Asked { bind: 8, bytes: true, mem_flags: 0x98B, ..plain }), Err(Why::Locked));
         assert_eq!(way(&Asked { bind: 8, memory: true, loaded: true, ..plain }), Err(Why::Loaded));
-        assert_eq!(way(&Asked { bind: 0x48, ..plain }), Err(Why::Depth));
-        assert_eq!(way(&Asked { bind: 0xC8, ..plain }), Err(Why::Depth));
+        assert_eq!(way(&Asked { bind: 0x48, ..plain }), Ok(()));
+        assert_eq!(way(&Asked { bind: 0xC8, ..plain }), Ok(()));
+        assert_eq!(way(&Asked { bind: 0x48, bytes: true, ..plain }), Err(Why::Filled));
         for bits in [8, 0x10] {
             assert_eq!(way(&Asked { mem_flags: 0x981 | bits, ..plain }), Err(Why::Locked));
         }
@@ -822,6 +829,32 @@ mod tests {
         assert_eq!(crate::resource::object_at(base), None);
         assert!(freed(base) && !freed(base - 1));
         assert!(room().as_ref().unwrap().taken.is_empty());
+
+        // Depth that shaders read and write: typeless, with its colour twin.
+        const D32: u8 = 0x28;
+        let depth = Asked { bind: DEPTH | WRITTEN | READ, shape: shape([64, 32, 1], 1, D32, 0xFF, 0, 1, [0; 3]), ..asked };
+        assert_eq!(way(&depth), Ok(()));
+        let clear = [u32::from(D32), 1f32.to_bits(), 0, 0, 0];
+        let desc = describe(&depth.shape, depth.bind);
+        // SAFETY: as above.
+        let this = unsafe { make(&depth, desc, RENDER_TARGET + 2, Some(clear), iid, |_, _| unreachable!()) };
+        let this = this.expect("a depth texture") as crate::object::This;
+        let (copy, twin) = crate::resource::host_side(this).unwrap();
+        // SAFETY: a live texture.
+        assert_eq!(unsafe { copy.texture.GetDesc() }.Format, DXGI_FORMAT_R32_TYPELESS);
+        assert!(twin.is_some(), "shaders write a colour texture");
+        // (The engine names the depth format, two dimensions, then flags and level.)
+        let view = [u32::from(D32), 3, 0, 0, 0, 0u32];
+        crate::descriptor::create_dsv(std::ptr::null(), this, &view, handle);
+        assert!(crate::native::view::target(handle, true).is_some(), "a depth view of it");
+        drop((copy, twin));
+        // SAFETY: the last reference; the device must not object to any of it.
+        unsafe {
+            let release: extern "system" fn(crate::object::This) -> u32 = std::mem::transmute(*(*this).table().add(2));
+            assert_eq!(release(this), 0);
+            device.GetDeviceRemovedReason().unwrap();
+        }
+        assert!(freed(base));
 
         // One only read, with bytes: they stay readable, and go up at once.
         let asked = Asked { bind: READ, bytes: true, ..asked };
