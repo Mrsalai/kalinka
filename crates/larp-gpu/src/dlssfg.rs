@@ -559,9 +559,19 @@ struct InputCopies {
     made_for: [D3D12_RESOURCE_DESC; 2],
 }
 
+/// Optional single-texture depth copy used by AMD FrameWarp `LARP_FW_MODE=depth`
+/// when no frame generator or neural renderer needs motion vectors.
+struct DepthCopy {
+    depth: ID3D12Resource,
+    made_for: D3D12_RESOURCE_DESC,
+}
+
+static DEPTH_COPIES: Mutex<Vec<Arc<DepthCopy>>> = Mutex::new(Vec::new());
+
 /// A frame's inputs, from its dispatch to its present.
 struct Inputs {
-    copies: Arc<InputCopies>,
+    copies: Option<Arc<InputCopies>>,
+    depth_only: Option<Arc<DepthCopy>>,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
     vectors_size: [u32; 2],
@@ -678,7 +688,7 @@ fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) 
 }
 
 /// A texture of ours like `desc`, in `state`.
-fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
+pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
     let host = crate::host::host()?;
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut made: Option<ID3D12Resource> = None;
@@ -777,69 +787,145 @@ fn guide_transitions(
     Some(())
 }
 
+fn depth_only_copy(epoch: u64, depth: &ID3D12Resource) -> Option<Arc<DepthCopy>> {
+    let (mut made_for, _) = describe(depth);
+    made_for.Alignment = 0;
+    made_for.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    let mut pool = current_inputs(&DEPTH_COPIES, &INPUT_EPOCH, epoch)?;
+    if !wants_inputs() {
+        return None;
+    }
+    TRIM.store(true, Release);
+    let replace = match copy_slot(&pool, |c| c.made_for == made_for)? {
+        CopySlot::Reuse(index) => return Some(pool[index].clone()),
+        CopySlot::Replace(index) => Some(index),
+        CopySlot::New => None,
+    };
+    let made = Arc::new(DepthCopy {
+        depth: texture(&made_for, INPUT_REST)?,
+        made_for,
+    });
+    if let Some(index) = replace {
+        pool[index] = made.clone();
+    } else {
+        pool.push(made.clone());
+    }
+    Some(made)
+}
+
 /// The title's upscaler dispatch was answered on `list`, the host side of
 /// `title_list`: the frame's depth and motion vectors are copied where the
-/// dispatch stands, and its camera is read.
+/// dispatch stands (skipping unneeded guides when only rotation-only Frame Warp
+/// is active), and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let Some(epoch) = capture_epoch() else { return };
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
-    let (Some(depth), Some(vectors)) = (crate::resource::host_copy(d.depth), crate::resource::host_copy(d.vectors)) else {
-        missed_upscale_for(epoch, Some(title_list));
-        return;
-    };
-    let Some(copies) = input_copies(epoch, &depth.texture, &vectors.texture) else {
-        missed_upscale_for(epoch, Some(title_list));
-        return;
-    };
-    use crate::barriers::{ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, around, holds, record_textures};
-    let (mut read, mut restore) = (Vec::new(), Vec::new());
-    let distinct_vectors = (depth.texture != vectors.texture).then_some(&vectors);
-    for source in std::iter::once(&depth).chain(distinct_vectors) {
-        // HostList::uses manages legacy states for layer-owned resources.
-        if source.rest().is_some() {
-            continue;
-        }
-        let result = guide_transitions(source.shape(), |i| list.layout_of_now(source, i), |sub, layout| {
-            let [mut to, mut back] = around(&source.texture, sub, layout, ACCESS_COPY_SOURCE);
-            if holds(layout, ACCESS_SHADER_RESOURCE) {
-                to.access[0] = ACCESS_SHADER_RESOURCE;
-                back.access[1] = ACCESS_SHADER_RESOURCE;
-            }
-            read.push(to);
-            restore.push(back);
-        });
-        if result.is_none() {
+    let nr_epoch = crate::dlss::nr::epoch();
+    let needs_vectors = generated_each() != 0 || crate::xefg::presents() || nr_epoch != 0;
+    let needs_depth = needs_vectors || crate::framewarp::wants_depth();
+    let (copies, depth_only) = if !needs_depth {
+        // Pure-rotation AMD Frame Warp needs only camera + consumed input snapshots:
+        // skip all mid-frame depth/motion-vector barriers and VRAM copies!
+        (None, None)
+    } else if !needs_vectors {
+        let Some(depth) = crate::resource::host_copy(d.depth) else {
             missed_upscale_for(epoch, Some(title_list));
             return;
+        };
+        let Some(dcopy) = depth_only_copy(epoch, &depth.texture) else {
+            missed_upscale_for(epoch, Some(title_list));
+            return;
+        };
+        use crate::barriers::{ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, around, holds, record_textures};
+        let (mut read, mut restore) = (Vec::new(), Vec::new());
+        if depth.rest().is_none() {
+            let result = guide_transitions(depth.shape(), |i| list.layout_of_now(&depth, i), |sub, layout| {
+                let [mut to, mut back] = around(&depth.texture, sub, layout, ACCESS_COPY_SOURCE);
+                if holds(layout, ACCESS_SHADER_RESOURCE) {
+                    to.access[0] = ACCESS_SHADER_RESOURCE;
+                    back.access[1] = ACCESS_SHADER_RESOURCE;
+                }
+                read.push(to);
+                restore.push(back);
+            });
+            if result.is_none() {
+                missed_upscale_for(epoch, Some(title_list));
+                return;
+            }
         }
-    }
-    list.uses(d.depth, &depth, ACCESS_COPY_SOURCE);
-    list.uses(d.vectors, &vectors, ACCESS_COPY_SOURCE);
-    list.flush_pending_barriers();
-    record_textures(&list.list, &read);
-    // SAFETY: both guides are copy-readable here. Every list returns our
-    // destinations to their resting state and restores the guides below.
-    unsafe {
-        list.list.ResourceBarrier(&[
-            transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-            transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-        ]);
-        list.list.CopyResource(&copies.depth, &depth.texture);
-        list.list.CopyResource(&copies.vectors, &vectors.texture);
-        list.list.ResourceBarrier(&[
-            transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-            transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-        ]);
-    }
-    record_textures(&list.list, &restore);
-    list.hold(Box::new(copies.clone()));
-    COPIED.fetch_add(1, Relaxed);
+        list.uses(d.depth, &depth, ACCESS_COPY_SOURCE);
+        list.flush_pending_barriers();
+        record_textures(&list.list, &read);
+        // SAFETY: depth guide is copy-readable here; restored below.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(&dcopy.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.list.CopyResource(&dcopy.depth, &depth.texture);
+            list.list.ResourceBarrier(&[transition(&dcopy.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST)]);
+        }
+        record_textures(&list.list, &restore);
+        list.hold(Box::new(dcopy.clone()));
+        COPIED.fetch_add(1, Relaxed);
+        (None, Some(dcopy))
+    } else {
+        let (Some(depth), Some(vectors)) = (crate::resource::host_copy(d.depth), crate::resource::host_copy(d.vectors)) else {
+            missed_upscale_for(epoch, Some(title_list));
+            return;
+        };
+        let Some(copies) = input_copies(epoch, &depth.texture, &vectors.texture) else {
+            missed_upscale_for(epoch, Some(title_list));
+            return;
+        };
+        use crate::barriers::{ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, around, holds, record_textures};
+        let (mut read, mut restore) = (Vec::new(), Vec::new());
+        let distinct_vectors = (depth.texture != vectors.texture).then_some(&vectors);
+        for source in std::iter::once(&depth).chain(distinct_vectors) {
+            // HostList::uses manages legacy states for layer-owned resources.
+            if source.rest().is_some() {
+                continue;
+            }
+            let result = guide_transitions(source.shape(), |i| list.layout_of_now(source, i), |sub, layout| {
+                let [mut to, mut back] = around(&source.texture, sub, layout, ACCESS_COPY_SOURCE);
+                if holds(layout, ACCESS_SHADER_RESOURCE) {
+                    to.access[0] = ACCESS_SHADER_RESOURCE;
+                    back.access[1] = ACCESS_SHADER_RESOURCE;
+                }
+                read.push(to);
+                restore.push(back);
+            });
+            if result.is_none() {
+                missed_upscale_for(epoch, Some(title_list));
+                return;
+            }
+        }
+        list.uses(d.depth, &depth, ACCESS_COPY_SOURCE);
+        list.uses(d.vectors, &vectors, ACCESS_COPY_SOURCE);
+        list.flush_pending_barriers();
+        record_textures(&list.list, &read);
+        // SAFETY: both guides are copy-readable here. Every list returns our
+        // destinations to their resting state and restores the guides below.
+        unsafe {
+            list.list.ResourceBarrier(&[
+                transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.list.CopyResource(&copies.depth, &depth.texture);
+            list.list.CopyResource(&copies.vectors, &vectors.texture);
+            list.list.ResourceBarrier(&[
+                transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+                transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+            ]);
+        }
+        record_textures(&list.list, &restore);
+        list.hold(Box::new(copies.clone()));
+        COPIED.fetch_add(1, Relaxed);
+        (Some(copies), None)
+    };
     // COPIED resets at each diagnostics report and cannot identify a frame.
     static SERIAL: AtomicU64 = AtomicU64::new(0);
-    let nr_epoch = crate::dlss::nr::epoch();
     let serial = if nr_epoch == 0 { 0 } else { SERIAL.fetch_add(1, Relaxed) + 1 };
     let inputs = Inputs {
         copies,
+        depth_only,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
@@ -1022,16 +1108,17 @@ pub(crate) fn peek_for_nr(epoch: u64) -> Option<NrInputs> {
         if i.nr_epoch != epoch {
             return None;
         }
+        let copies = i.copies.as_ref()?;
         Some(NrInputs {
-            depth: i.copies.depth.clone(),
-            vectors: i.copies.vectors.clone(),
+            depth: copies.depth.clone(),
+            vectors: copies.vectors.clone(),
             render: i.render,
             vectors_size: i.vectors_size,
             vectors_scale: i.vectors_scale,
             reset: i.reset,
             depth_inverted: i.depth_inverted,
             serial: i.serial,
-            hold: Box::new(i.copies.clone()),
+            hold: Box::new(copies.clone()),
         })
     })
 }
@@ -1054,14 +1141,15 @@ pub(crate) fn release_nr_inputs() {
 /// The inputs of the last frame submitted, taken. Our copies rest in [`INPUT_REST`] between lists.
 pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
     let i = take_submitted()?;
+    let copies = i.copies.as_ref()?;
     let camera = i
         .camera
         .as_ref()
         .and_then(|c| View::of(c, &i))
         .map(|v| (single(&v.from_world), single(&v.to_clip)));
     Some(XefgInputs {
-        depth: i.copies.depth.clone(),
-        vectors: i.copies.vectors.clone(),
+        depth: copies.depth.clone(),
+        vectors: copies.vectors.clone(),
         vectors_size: i.vectors_size,
         vectors_scale: i.vectors_scale,
         jitter: i.jitter,
@@ -1073,13 +1161,18 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
     })
 }
 
-/// Takes the submitted upscaler depth + camera inputs for Reflex 2 Frame Warp
+/// Takes the submitted upscaler depth + camera inputs for Reflex 2 / AMD Frame Warp
 /// when frame generation is not consuming them.
 pub(crate) fn take_for_framewarp() -> Option<crate::framewarp::WarpFrameInputs> {
     let i = take_submitted()?;
     let view = i.camera.as_ref().and_then(|c| View::of(c, &i))?;
+    let depth = i
+        .copies
+        .as_ref()
+        .map(|c| c.depth.clone())
+        .or_else(|| i.depth_only.as_ref().map(|d| d.depth.clone()));
     Some(crate::framewarp::WarpFrameInputs {
-        depth: i.copies.depth.clone(),
+        depth,
         depth_size: i.render,
         depth_inverted: i.depth_inverted,
         reset: i.reset,
@@ -1852,6 +1945,13 @@ fn clean_idle_inputs() {
         trim_copies(&COPIES, &TRIM, || {
             INPUT_EPOCH.load(Acquire) == epoch && !wants_inputs() && wanted().1 == 0
         });
+        if INPUT_EPOCH.load(Acquire) == epoch && !wants_inputs() && wanted().1 == 0 {
+            let mut pool = held(&DEPTH_COPIES);
+            pool.retain(|c| Arc::strong_count(c) > 1);
+            if !pool.is_empty() {
+                TRIM.store(true, Release);
+            }
+        }
     }
 }
 
@@ -2042,6 +2142,7 @@ pub(crate) fn present(
         return false;
     };
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    let Some(copies) = inputs.copies.as_ref() else { return aside(p, &NO_INPUTS) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -2133,8 +2234,8 @@ pub(crate) fn present(
                 let [right, up, forward, position] = view.axes();
                 let frame = crate::fsrfg::Frame {
                     swap_chain,
-                    depth: &inputs.copies.depth,
-                    vectors: &inputs.copies.vectors,
+                    depth: &copies.depth,
+                    vectors: &copies.vectors,
                     picture: &pictures.kept,
                     output: &pictures.generated[0],
                     size,
@@ -2163,7 +2264,7 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
+    p.retire(Box::new((pictures.clone(), copies.clone(), feature.clone())));
     // NR can release its output on the very next present. Its own fence
     // covers evaluation, while this list has a later, independent fence.
     if shown.rest().is_some() {
@@ -2410,6 +2511,7 @@ fn streamline_frame(
         return off(&mut earlier, &STEPPED_ASIDE, "plain");
     }
     let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS, "no_inputs") };
+    let Some(copies) = inputs.copies.as_ref() else { return off(&mut earlier, &NO_INPUTS, "no_inputs") };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         return off(&mut earlier, &NO_CAMERA, "no_camera");
     };
@@ -2508,7 +2610,7 @@ fn streamline_frame(
                 } else {
                     let target = path.and_then(|path| {
                         let fw_in = crate::framewarp::WarpFrameInputs {
-                            depth: inputs.copies.depth.clone(),
+                            depth: Some(copies.depth.clone()),
                             depth_size: inputs.render,
                             depth_inverted: inputs.depth_inverted,
                             reset,
@@ -2519,6 +2621,7 @@ fn streamline_frame(
                             host,
                             list,
                             shown,
+                            None,
                             window,
                             format,
                             &fw_in,
@@ -2572,12 +2675,12 @@ fn streamline_frame(
             frame,
             list,
             crate::streamline::Tag {
-                texture: &inputs.copies.depth,
+                texture: &copies.depth,
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.render[0], inputs.render[1]),
             },
             crate::streamline::Tag {
-                texture: &inputs.copies.vectors,
+                texture: &copies.vectors,
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.vectors_size[0], inputs.vectors_size[1]),
             },
@@ -2595,7 +2698,7 @@ fn streamline_frame(
     });
     work.bind_private(&p.fence, p.sent, ran);
     let has_hudless = hudless.is_some();
-    p.retire(Box::new((hudless, inputs.copies.clone())));
+    p.retire(Box::new((hudless, copies.clone())));
     // NR can release its output on the very next present. Its own fence
     // covers evaluation, while this list has a later, independent fence.
     if shown.rest().is_some() {

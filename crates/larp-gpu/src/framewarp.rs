@@ -18,6 +18,8 @@
 //!   GPL-3.0-or-later) by tomk134 (`tomgks#1371` on Fluxer). VODKA keeps its
 //!   own analytic field, fence-leased margin and tag-failure policy, and
 //!   clears every predictor state on resets and missed presents.
+//! - Asymmetric instant-release turn smoothing (`smooth_axis`) is adapted from
+//!   `JaxeMaster/Jaxe` (commit `e47f7f98`, GPL-3.0-or-later).
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -35,6 +37,7 @@ use crate::host::Host;
 
 pub(crate) mod field;
 mod margin;
+mod shader_warp;
 
 /// NVIDIA NGX Feature ID 15 (`NVSDK_NGX_Feature_Reserved15` = Reflex 2 Latewarp).
 const NGX_FEATURE_LATEWARP: i32 = 15;
@@ -196,6 +199,51 @@ impl WarpState {
 static STATE: AtomicU8 = AtomicU8::new(WarpState::Ready as u8);
 /// NGX allocation failed, or feature creation/evaluation failed on the main path.
 static NGX_FAILED: AtomicBool = AtomicBool::new(false);
+/// AMD/D3D12 compute-shader backend failed initialization.
+static SHADER_FAILED: AtomicBool = AtomicBool::new(false);
+/// AMD/D3D12 compute-shader backend pre-warmed (root signature, PSO, heap, timer).
+static SHADER_READY: AtomicBool = AtomicBool::new(false);
+
+fn use_shader_backend() -> bool {
+    static FORCE_SHADER: OnceLock<Option<bool>> = OnceLock::new();
+    match *FORCE_SHADER.get_or_init(|| {
+        std::env::var("LARP_FRAME_WARP_BACKEND").ok().and_then(|v| {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "shader" | "amd" | "d3d12" => Some(true),
+                "ngx" | "nvidia" | "latewarp" => Some(false),
+                _ => None,
+            }
+        })
+    }) {
+        Some(v) => v,
+        None => latewarp_dll().is_none(),
+    }
+}
+
+#[inline]
+pub(crate) fn using_shader_backend() -> bool {
+    use_shader_backend()
+}
+
+/// Whether `hudless` should capture the HUD-free scene before the title's interface composite.
+#[inline]
+pub(crate) fn wants_hudless() -> bool {
+    active() && use_shader_backend() && !SHADER_FAILED.load(Ordering::Relaxed)
+}
+
+/// Whether `dlssfg::dispatched` needs to copy the depth buffer for Frame Warp.
+/// Pure-rotation AMD shader mode skips all mid-frame depth/vector copies!
+#[inline]
+pub(crate) fn wants_depth() -> bool {
+    if !wants_inputs() {
+        return false;
+    }
+    if use_shader_backend() {
+        shader_warp::WarpMode::from_env() == shader_warp::WarpMode::DepthGuided
+    } else {
+        true
+    }
+}
 
 /// Records why the last frame was (not) warped. Ignored while Frame Warp is off.
 pub(crate) fn note(state: WarpState) {
@@ -226,7 +274,11 @@ fn backend_blocker(dll_present: bool, failed: bool) -> Option<WarpState> {
 
 /// The reason with the conditions that hold regardless of the last frame.
 fn current_state() -> WarpState {
-    if let Some(reason) = backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)) {
+    if use_shader_backend() {
+        if SHADER_FAILED.load(Ordering::Relaxed) {
+            return WarpState::NgxFailed;
+        }
+    } else if let Some(reason) = backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)) {
         return reason;
     }
     if crate::xefg::presents() {
@@ -335,10 +387,17 @@ pub fn active() -> bool {
     MODE.load(Ordering::Relaxed) != Mode::Off as u8
 }
 
-/// Whether `dlssfg::dispatched` should capture depth + camera inputs for Frame Warp.
+/// Whether `dlssfg::dispatched` should capture camera (and optionally depth) inputs for Frame Warp.
 #[inline]
 pub(crate) fn wants_inputs() -> bool {
-    active() && backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)).is_none()
+    if !active() {
+        return false;
+    }
+    if use_shader_backend() {
+        !SHADER_FAILED.load(Ordering::Relaxed)
+    } else {
+        backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)).is_none()
+    }
 }
 
 /// Whether Frame Warp should also warp the HUDless frame when DLSS FG / MFG is on.
@@ -429,8 +488,10 @@ impl OverlayStats {
 
     /// The F10 status line.
     fn status(&self) -> String {
+        let shader = use_shader_backend();
         match self.state {
             WarpState::MissingDll => "nvngx_latewarp.dll missing (Launcher -> Get Runtimes or copy to dlss/)".to_owned(),
+            WarpState::NgxFailed if shader => "AMD/D3D12 Frame Warp unavailable: shader init failed (see log)".to_owned(),
             WarpState::NgxFailed => "NVIDIA Reflex 2 unavailable: NGX feature 15 failed (see log)".to_owned(),
             WarpState::BlockedByFg if !self.with_fg => {
                 "Paused: frame generation is on and LARP_FRAME_WARP_WITH_FG=0".to_owned()
@@ -438,8 +499,24 @@ impl OverlayStats {
             WarpState::BlockedByFg => "Paused: FSR/XeSS frame generation (use DLSS or turn it off)".to_owned(),
             WarpState::FieldRefused => "Paused: DLSS-G refused the distortion field (until resize)".to_owned(),
             WarpState::Stretched => "Paused: picture stretched to the window".to_owned(),
+            WarpState::CalibratingMouse if shader => "AMD Frame Warp (calibrating mouse...)".to_owned(),
             WarpState::CalibratingMouse => "NVIDIA Reflex 2 (calibrating mouse...)".to_owned(),
+            WarpState::Ready if shader => format!(
+                "AMD Frame Warp ready ({})",
+                shader_warp::WarpMode::from_env().label()
+            ),
             WarpState::Ready => "NVIDIA Reflex 2 ready (warps while the camera turns)".to_owned(),
+            WarpState::Active if shader && self.gpu_us > 0 => format!(
+                "AMD Frame Warp ({}) | {} us GPU | age {:.1} ms | {:.2} deg",
+                shader_warp::WarpMode::from_env().label(),
+                self.gpu_us,
+                self.age_ms,
+                self.warp_deg
+            ),
+            WarpState::Active if shader => format!(
+                "AMD Frame Warp ({})",
+                shader_warp::WarpMode::from_env().label()
+            ),
             WarpState::Active if self.gpu_us > 0 => format!(
                 "NVIDIA Reflex 2 (NGX) | {} us GPU | input age {:.1} ms | {:.2} deg",
                 self.gpu_us, self.age_ms, self.warp_deg
@@ -1109,9 +1186,7 @@ impl PoseTracker {
             * profile * self.budget * zoom;
         let goal = radial_clamp(raw, limit);
         for i in 0..2 {
-            let old = self.correction[i];
-            let weight = if old * goal[i] < 0.0 || goal[i] == 0.0 { alpha.max(0.88) } else { alpha };
-            self.correction[i] += (goal[i] - old) * weight;
+            self.correction[i] = smooth_axis(self.correction[i], goal[i], alpha);
         }
         let mag = self.correction[0].hypot(self.correction[1]);
         if mag > limit {
@@ -1171,6 +1246,19 @@ struct Prediction {
 fn slow_fade(speed: f64) -> f64 {
     let t = ((speed.to_degrees() - 1.0) / 3.0).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// Asymmetric smoothing (anti-wobble): smooths only when the predicted turn
+/// grows in the same direction (or begins from rest). When the goal shrinks
+/// because the game rendered the motion or reverses sign, follows immediately
+/// so the warp never double-applies an already-rendered rotation or bounces back.
+#[inline]
+fn smooth_axis(old: f64, goal: f64, alpha: f64) -> f64 {
+    if goal.abs() > old.abs() && (old == 0.0 || old.signum() == goal.signum()) {
+        old + (goal - old) * alpha
+    } else {
+        goal
+    }
 }
 
 fn radial_clamp(turn: [f64; 2], limit: f64) -> [f64; 2] {
@@ -1855,7 +1943,7 @@ impl GpuTimer {
 
 /// Inputs captured from `dlssfg` for a single presenting frame.
 pub(crate) struct WarpFrameInputs {
-    pub(crate) depth: ID3D12Resource,
+    pub(crate) depth: Option<ID3D12Resource>,
     pub(crate) depth_size: [u32; 2],
     pub(crate) depth_inverted: bool,
     pub(crate) reset: bool,
@@ -1867,7 +1955,9 @@ pub(crate) struct WarpFrameInputs {
 #[derive(Default)]
 pub(crate) struct WarpWork {
     pub(crate) output: Option<ID3D12Resource>,
+    output_lease: Option<Arc<()>>,
     margin: Option<margin::Hold>,
+    shader_slot: Option<Arc<()>>,
     ticket: Option<Arc<Ticket>>,
 }
 
@@ -1921,10 +2011,18 @@ pub(crate) fn discard_timing() {
     with_timer(|timer| timer.pending = None);
 }
 
+const OUTPUT_SLOTS: usize = 4;
+
+struct OutputSlot {
+    texture: ID3D12Resource,
+    lease: Arc<()>,
+}
+
 struct FrameWarpEngine {
     margin: margin::Margin,
     ngx: Option<NgxLatewarpState>,
-    output: Option<ID3D12Resource>,
+    shader: Option<shader_warp::ShaderWarp>,
+    outputs: Vec<OutputSlot>,
     out_size: [u32; 2],
     out_fmt: DXGI_FORMAT,
     timer: Option<GpuTimer>,
@@ -1948,7 +2046,8 @@ impl FrameWarpEngine {
         Self {
             margin: margin::Margin::default(),
             ngx: None,
-            output: None,
+            shader: None,
+            outputs: Vec::with_capacity(OUTPUT_SLOTS),
             out_size: [0, 0],
             out_fmt: DXGI_FORMAT_UNKNOWN,
             timer: None,
@@ -1957,11 +2056,7 @@ impl FrameWarpEngine {
         }
     }
 
-    fn ensure_output(&mut self, device: &ID3D12Device, size: [u32; 2], fmt: DXGI_FORMAT) -> bool {
-        if self.output.is_some() && self.out_size == size && self.out_fmt == fmt {
-            return true;
-        }
-        self.output = None;
+    fn make_output_texture(device: &ID3D12Device, size: [u32; 2], fmt: DXGI_FORMAT) -> Option<ID3D12Resource> {
         let uav_fmt = uav_compatible_format(fmt);
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -1996,16 +2091,34 @@ impl FrameWarpEngine {
         }
         .is_err()
         {
-            return false;
+            return None;
         }
-        let Some(texture) = out else { return false };
+        let texture = out?;
         tag_new(None, Some(&texture), |t| {
             crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t)
         });
-        self.output = Some(texture);
-        self.out_size = size;
-        self.out_fmt = fmt;
-        true
+        Some(texture)
+    }
+
+    /// Acquires a fence-safe output texture slot for the current command list.
+    /// Avoids serializing or aliasing across `present_ahead` flights.
+    fn acquire_output(&mut self, device: &ID3D12Device, size: [u32; 2], fmt: DXGI_FORMAT) -> Option<(ID3D12Resource, Arc<()>)> {
+        if self.out_size != size || self.out_fmt != fmt {
+            self.outputs.clear();
+            self.out_size = size;
+            self.out_fmt = fmt;
+        }
+        if let Some(slot) = self.outputs.iter().find(|s| Arc::strong_count(&s.lease) == 1) {
+            return Some((slot.texture.clone(), Arc::clone(&slot.lease)));
+        }
+        if self.outputs.len() < OUTPUT_SLOTS {
+            let texture = Self::make_output_texture(device, size, fmt)?;
+            let lease = Arc::new(());
+            let ret = (texture.clone(), Arc::clone(&lease));
+            self.outputs.push(OutputSlot { texture, lease });
+            return Some(ret);
+        }
+        None
     }
 
     fn before_resize(&mut self) {
@@ -2013,7 +2126,7 @@ impl FrameWarpEngine {
         if let Some(ref mut ngx) = self.ngx {
             ngx.release_feature();
         }
-        self.output = None;
+        self.outputs.clear();
         self.out_size = [0, 0];
     }
 }
@@ -2021,24 +2134,29 @@ impl FrameWarpEngine {
 static ENGINE: OnceLock<Mutex<FrameWarpEngine>> = OnceLock::new();
 static TRIM_DISABLED: AtomicBool = AtomicBool::new(false);
 
-/// WarpWork owns the output for each recorded list. Keep busy margin slots
+/// WarpWork owns the output for each recorded list. Keep busy margin/output slots
 /// visible across rapid toggles and retry until their fence holds drain.
 pub(crate) fn trim_disabled() {
     if !TRIM_DISABLED.load(Ordering::Acquire) || active() {
         return;
     }
     let Some(engine) = ENGINE.get() else { return };
-    let output = {
+    let busy = {
         let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
         if active() {
             return;
         }
-        let busy = engine.margin.trim_idle_targets();
+        let margin_busy = engine.margin.trim_idle_targets();
+        engine.outputs.retain(|s| Arc::strong_count(&s.lease) > 1);
+        let outputs_busy = !engine.outputs.is_empty();
+        if !outputs_busy {
+            engine.out_size = [0, 0];
+        }
+        let busy = margin_busy || outputs_busy;
         TRIM_DISABLED.store(busy, Ordering::Release);
-        engine.out_size = [0, 0];
-        engine.output.take()
+        busy
     };
-    drop(output);
+    let _ = busy;
 }
 
 /// Releases resolution-dependent Frame Warp textures before swapchain resize.
@@ -2115,6 +2233,7 @@ pub(crate) fn record_warp(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
     shown: &crate::resource::HostTexture,
+    hud_free: Option<&ID3D12Resource>,
     out_size: [u32; 2],
     color_fmt: DXGI_FORMAT,
     inputs: &WarpFrameInputs,
@@ -2141,9 +2260,15 @@ pub(crate) fn record_warp(
             || c.first != FIRST_PERSON.load(Ordering::Relaxed) || c.vehicle != VEHICLE.load(Ordering::Relaxed);
         tracker.predict(&inputs.view, c, now, delay_ns, reset)
     };
+    let shader_mode = use_shader_backend();
+    let backend_failed = if shader_mode {
+        SHADER_FAILED.load(Ordering::Relaxed)
+    } else {
+        NGX_FAILED.load(Ordering::Relaxed)
+    };
     // Until this frame is warped: a sticky failure, a mouse being learned, or
     // armed and waiting for a turn.
-    note(if NGX_FAILED.load(Ordering::Relaxed) {
+    note(if backend_failed {
         WarpState::NgxFailed
     } else if pred.calibrating {
         WarpState::CalibratingMouse
@@ -2162,100 +2287,197 @@ pub(crate) fn record_warp(
             newer = pred.newer, trusted = pred.trusted, age_ms, "frame warp: camera trace (radians)");
     }
 
-    if turn_deg < 0.02 {
-        return None;
-    }
-
-    let mut eng = ENGINE.get_or_init(|| Mutex::new(FrameWarpEngine::new())).lock().unwrap_or_else(|e| e.into_inner());
-    // Off may have trimmed the engine while this frame was predicting motion.
-    if !active() {
-        return None;
-    }
-    if let Some(reason) = backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)) {
-        note(reason);
-        return None;
-    }
-    if !eng.ensure_output(&host.device, out_size, color_fmt) {
-        return None;
-    }
-    let output = eng.output.as_ref()?.clone();
-
-    let target_view = orbit_view(&inputs.view, dyaw, dpitch, path.radius(pred.radius));
-    work.output = Some(output.clone());
-
-    eng.frame_counter = eng.frame_counter.wrapping_add(1);
-    if eng.timer.is_none() {
-        eng.timer = GpuTimer::new(host);
-    }
-    let serial = eng.frame_counter;
-    if serial % 8 == 1 && let Some(timer) = &mut eng.timer {
-        work.ticket = timer.reserve(serial, path, c.generation);
-    }
-    let time_this = work.ticket.is_some();
-
-    let hudless_tex = &shown.texture;
-    let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
-    crate::barriers::record_textures(list, &read);
-    // SAFETY: valid open graphics command list, live resources, states restored before return.
-    unsafe {
-        list.ResourceBarrier(&[transition(
-            &output,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        )]);
-
-        if time_this && let Some(ref timer) = eng.timer {
-            timer.begin(list);
+    // Pre-warm the AMD/D3D12 compute pipeline and output target before the first
+    // mouse impulse so the player never experiences a 130-210 ms shader-compile
+    // hitch on the very first warped frame.
+    if shader_mode && !SHADER_READY.load(Ordering::Relaxed) && !SHADER_FAILED.load(Ordering::Relaxed) {
+        let mut eng = ENGINE
+            .get_or_init(|| Mutex::new(FrameWarpEngine::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active() && !SHADER_FAILED.load(Ordering::Relaxed) {
+            if eng.shader.is_none() {
+                match shader_warp::ShaderWarp::new(&host.device) {
+                    Some(sw) => {
+                        eng.shader = Some(sw);
+                        SHADER_READY.store(true, Ordering::Relaxed);
+                        tracing::info!("frame warp: AMD/D3D12 compute-shader backend pre-warmed before first warp");
+                    }
+                    None => SHADER_FAILED.store(true, Ordering::Relaxed),
+                }
+            } else {
+                SHADER_READY.store(true, Ordering::Relaxed);
+            }
+            if eng.timer.is_none() {
+                eng.timer = GpuTimer::new(host);
+            }
+            let _ = eng.acquire_output(&host.device, out_size, color_fmt);
         }
     }
 
-    let pad = edge_pad();
-    let padded = if pad == 0 {
-        None
-    } else {
-        eng.margin.record(host, list, hudless_tex, &output, inputs, &target_view, pad)
-    };
-    let padded = padded.map(|(ok, hold)| {
-        work.margin = Some(hold);
-        ok
-    });
-    let ok = evaluate_with_fallback(
-        padded,
-        &mut eng.ngx,
-        &NGX_FAILED,
-        NgxLatewarpState::new,
-        |ngx| ngx.evaluate(
-            list,
-            hudless_tex,
-            &inputs.depth,
-            &output,
-            out_size,
-            inputs.depth_size,
-            inputs.depth_inverted,
-            &target_view,
-            &inputs.view,
-        ),
-    );
+    // Small deadband; 5-tap Catmull-Rom is exact identity at zero displacement so
+    // small turns never pop between sharp and soft frames.
+    if turn_deg < 0.01 {
+        return None;
+    }
 
-    // SAFETY: restore the output to its resting copy state on either result.
-    unsafe {
-        if time_this && let Some(ref mut timer) = eng.timer {
-            timer.end(list);
-            if let Some(sample) = &mut timer.pending {
-                sample.publish = ok;
+    let (ok, target_view, telemetry_log) = {
+        let mut eng = ENGINE.get_or_init(|| Mutex::new(FrameWarpEngine::new())).lock().unwrap_or_else(|e| e.into_inner());
+        // Off may have trimmed the engine while this frame was predicting motion.
+        if !active() {
+            return None;
+        }
+        if shader_mode {
+            if SHADER_FAILED.load(Ordering::Relaxed) {
+                note(WarpState::NgxFailed);
+                return None;
+            }
+        } else if let Some(reason) = backend_blocker(latewarp_dll().is_some(), NGX_FAILED.load(Ordering::Relaxed)) {
+            note(reason);
+            return None;
+        }
+        let Some((output, output_lease)) = eng.acquire_output(&host.device, out_size, color_fmt) else {
+            SKIPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+
+        let opts = if shader_mode {
+            Some(shader_warp::EvalOptions::from_env())
+        } else {
+            None
+        };
+        let radius = if shader_mode && opts.is_some_and(|o| o.warp_mode == shader_warp::WarpMode::Rotational) {
+            0.0
+        } else {
+            path.radius(pred.radius)
+        };
+        let target_view = orbit_view(&inputs.view, dyaw, dpitch, radius);
+        work.output = Some(output.clone());
+        work.output_lease = Some(output_lease);
+
+        eng.frame_counter = eng.frame_counter.wrapping_add(1);
+        if eng.timer.is_none() {
+            eng.timer = GpuTimer::new(host);
+        }
+        let serial = eng.frame_counter;
+        if serial % 8 == 1 && let Some(timer) = &mut eng.timer {
+            work.ticket = timer.reserve(serial, path, c.generation);
+        }
+        let time_this = work.ticket.is_some();
+
+        let hudless_tex = &shown.texture;
+        let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
+        crate::barriers::record_textures(list, &read);
+        // SAFETY: valid open graphics command list, live resources, states restored before return.
+        unsafe {
+            list.ResourceBarrier(&[transition(
+                &output,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+
+            if time_this && let Some(ref timer) = eng.timer {
+                timer.begin(list);
             }
         }
-        list.ResourceBarrier(&[transition(
-            &output,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-        )]);
-    }
-    crate::barriers::record_textures(list, &unread);
+
+        let ok = if shader_mode {
+            if eng.shader.is_none() {
+                match shader_warp::ShaderWarp::new(&host.device) {
+                    Some(sw) => {
+                        eng.shader = Some(sw);
+                        SHADER_READY.store(true, Ordering::Relaxed);
+                    }
+                    None => SHADER_FAILED.store(true, Ordering::Relaxed),
+                }
+            }
+            if let (Some(sw), Some(opts)) = (&eng.shader, opts) {
+                let depth_arg = inputs
+                    .depth
+                    .as_ref()
+                    .map(|d| (d, inputs.depth_size, inputs.depth_inverted));
+                if let Some(lease) = sw.evaluate(
+                    &host.device,
+                    list,
+                    hudless_tex,
+                    hud_free,
+                    depth_arg,
+                    &output,
+                    out_size,
+                    &target_view,
+                    &inputs.view,
+                    opts,
+                ) {
+                    work.shader_slot = Some(lease);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else if let Some(ref depth_tex) = inputs.depth {
+            let pad = edge_pad();
+            let padded = if pad == 0 {
+                None
+            } else {
+                eng.margin.record(host, list, hudless_tex, &output, inputs, &target_view, pad)
+            };
+            let padded = padded.map(|(ok, hold)| {
+                work.margin = Some(hold);
+                ok
+            });
+            evaluate_with_fallback(
+                padded,
+                &mut eng.ngx,
+                &NGX_FAILED,
+                NgxLatewarpState::new,
+                |ngx| ngx.evaluate(
+                    list,
+                    hudless_tex,
+                    depth_tex,
+                    &output,
+                    out_size,
+                    inputs.depth_size,
+                    inputs.depth_inverted,
+                    &target_view,
+                    &inputs.view,
+                ),
+            )
+        } else {
+            false
+        };
+
+        // SAFETY: restore the output to its resting copy state on either result.
+        unsafe {
+            if time_this && let Some(ref mut timer) = eng.timer {
+                timer.end(list);
+                if let Some(sample) = &mut timer.pending {
+                    sample.publish = ok;
+                }
+            }
+            list.ResourceBarrier(&[transition(
+                &output,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+        }
+        crate::barriers::record_textures(list, &unread);
+
+        let should_log = ok && eng
+            .last_log
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5));
+        if should_log {
+            eng.last_log = Some(Instant::now());
+        }
+        (ok, target_view, should_log)
+    };
 
     if !ok {
         SKIPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
-        if NGX_FAILED.load(Ordering::Relaxed) {
+        if (shader_mode && SHADER_FAILED.load(Ordering::Relaxed))
+            || (!shader_mode && NGX_FAILED.load(Ordering::Relaxed))
+        {
             note(WarpState::NgxFailed);
         }
         return None;
@@ -2263,18 +2485,22 @@ pub(crate) fn record_warp(
 
     note(WarpState::Active);
     let warped = WARPED_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-    let should_log = eng
-        .last_log
-        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5));
-    if should_log {
-        eng.last_log = Some(Instant::now());
+    if telemetry_log {
+        let warp_mode_label = if shader_mode {
+            shader_warp::WarpMode::from_env().label()
+        } else {
+            "ngx"
+        };
         tracing::info!(
             gpu_us = LAST_GPU_US.load(Ordering::Relaxed),
             age_ms = format_args!("{age_ms:.1}"),
             warp_deg = format_args!("{turn_deg:.2}"),
             warped,
+            hud_free = hud_free.is_some(),
             first_person = FIRST_PERSON.load(Ordering::Relaxed),
-            "frame warp (Reflex 2): telemetry"
+            backend = if shader_mode { "AMD/D3D12" } else { "NGX" },
+            mode = warp_mode_label,
+            "frame warp: telemetry"
         );
     }
 
@@ -2287,6 +2513,25 @@ mod camera_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asymmetric_smoothing_releases_instantly_without_overshoot() {
+        // Growing from rest eases in smoothly.
+        let s1 = smooth_axis(0.0, 1.0, 0.5);
+        assert!((s1 - 0.5).abs() < 1e-12);
+        // Continuing to grow eases smoothly.
+        let s2 = smooth_axis(s1, 1.0, 0.5);
+        assert!((s2 - 0.75).abs() < 1e-12);
+        // Shrinking (game rendered the turn) snaps immediately -> zero double-warp wobble.
+        assert_eq!(smooth_axis(0.75, 0.2, 0.5), 0.2);
+        // Stopping snaps immediately to 0.
+        assert_eq!(smooth_axis(0.75, 0.0, 0.5), 0.0);
+        // Reversing direction snaps immediately to new sign.
+        assert_eq!(smooth_axis(0.75, -0.5, 0.5), -0.5);
+        // Symmetric behavior for negative turns.
+        assert!((smooth_axis(0.0, -1.0, 0.5) + 0.5).abs() < 1e-12);
+        assert_eq!(smooth_axis(-0.75, -0.1, 0.5), -0.1);
+    }
 
     #[test]
     fn disabling_before_the_first_warp_does_not_initialize_the_engine() {
@@ -2499,7 +2744,11 @@ mod tests {
         }
         assert!(stats(WarpState::CalibratingMouse).status().contains("calibrating mouse"));
         assert!(stats(WarpState::MissingDll).status().contains("nvngx_latewarp.dll"));
-        assert!(stats(WarpState::NgxFailed).status().contains("NGX feature 15 failed"));
+        if using_shader_backend() {
+            assert!(stats(WarpState::NgxFailed).status().contains("shader init failed"));
+        } else {
+            assert!(stats(WarpState::NgxFailed).status().contains("NGX feature 15 failed"));
+        }
         assert!(stats(WarpState::BlockedByFg).status().contains("FSR/XeSS"));
         let env_off = OverlayStats { with_fg: false, ..stats(WarpState::BlockedByFg) };
         assert!(env_off.status().contains("LARP_FRAME_WARP_WITH_FG=0"));

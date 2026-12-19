@@ -3710,6 +3710,7 @@ pub(crate) struct HostList {
     /// ([`HostList::texture_writes`]).
     uses_changed: std::sync::atomic::AtomicU64,
     texture_writes: std::sync::atomic::AtomicU64,
+    hudless_id: std::sync::atomic::AtomicU64,
     /// For `crate::copyback`: the list that runs behind the submission
     /// this list ends, copying the textures read through readback buffers
     /// that it wrote, made when it is first needed.
@@ -10404,6 +10405,7 @@ impl Host {
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
+                hudless_id: std::sync::atomic::AtomicU64::new(0),
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None]),
                 budget: OnceLock::new(),
@@ -15105,6 +15107,7 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
+        self.hudless_id.store(0, Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
         let dirty = self.dirty.swap(0, Ordering::Relaxed);
         if dirty & DIRTY_SYNCED_TWIN != 0 {
@@ -15491,10 +15494,22 @@ impl HostList {
         session.entries(|entries| entries.push((copy.clone(), sub, layout)));
     }
 
+    pub(crate) fn hudless(&self) -> u64 {
+        self.hudless_id.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_hudless(&self, id: u64) {
+        self.hudless_id.store(id, Ordering::Relaxed);
+    }
+
     /// The list is submitted, in the title's order: its textures are in
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
     fn layouts_submitted(&self) {
+        let hid = self.hudless_id.load(Ordering::Relaxed);
+        if hid != 0 {
+            crate::hudless::submitted(hid);
+        }
         if !self.has_dirty(DIRTY_ENTRIES) {
             return;
         }
@@ -17911,7 +17926,7 @@ impl Host {
 
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
-fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
         87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -18931,14 +18946,17 @@ impl Host {
             // Experimental native Frame Warp: runs strictly on the HUDless 3D
             // scene before `planes::record` and `overlay::record` composite the
             // HUD/UI unwarped on top.
+            let hud_free = crate::hudless::presented(&shown.texture);
             let sl_warped = crate::dlssfg::take_streamline_warped();
-            let direct_warped = if sl_warped.is_none() && !xefg && crate::framewarp::active() {
+            let fw_active = crate::framewarp::active();
+            let direct_warped = if sl_warped.is_none() && !xefg && fw_active {
                 crate::dlssfg::take_for_framewarp().and_then(|fw_in| {
                     let mut work = crate::framewarp::WarpWork::default();
                     let target = crate::framewarp::record_warp(
                         self,
                         list,
                         shown,
+                        hud_free.as_ref().map(|h| &h.texture),
                         size,
                         format,
                         &fw_in,
@@ -18946,7 +18964,7 @@ impl Host {
                         &mut work,
                     );
                     let res = target.and_then(|_| work.output.clone());
-                    copy.hold(Box::new((fw_in.depth, work)));
+                    copy.hold(Box::new((fw_in.depth, work, hud_free)));
                     res
                 })
             } else {

@@ -740,6 +740,7 @@ mod sampler {
         let (text, problem) = match fw.state {
             WarpState::Ready => ("Ready", false),
             WarpState::MissingDll => ("Missing Frame Warp library", true),
+            WarpState::NgxFailed if crate::framewarp::using_shader_backend() => ("AMD Frame Warp failed", true),
             WarpState::NgxFailed => ("NVIDIA feature failed", true),
             WarpState::BlockedByFg if !fw.with_fg => ("Off with frame generation", false),
             WarpState::BlockedByFg => ("Incompatible frame generation", true),
