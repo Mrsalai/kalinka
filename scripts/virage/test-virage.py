@@ -93,6 +93,15 @@ class OfflineTests(unittest.TestCase):
             replace(path, raw)
         self.expect("PARTIAL", cmp.compare(*paths))
 
+    def test_draw_sample_uses_the_interval_frame_count(self):
+        row = dict(qpcNs=2_500_000_000, dropped_count=1, pending=2, indirect_count=3)
+        for draws, frames, expected in ((2000, 25, 80), (4000, 50, 80), (161, 2, 80), (163, 2, 82),
+                                        (1, 2, 0), (3, 5, 1), (2**64 - 1, 1, 2**64 - 1)):
+            with self.subTest(draws=draws, frames=frames):
+                sample = review.draw_sample(dict(row, draws=draws, frames=frames), 1_000_000_000)
+                self.assertIs(type(sample[1]), int)
+                self.assertEqual(sample, [1.5, expected, 1, 2, 3])
+
     def test_telemetry(self):
         paths = self.pair()
         for path in paths:
@@ -453,6 +462,10 @@ class MediaTests(unittest.TestCase):
                  for i, role in enumerate(("A", "B", "A", "A2", "B"), 1)]
         path = self.root / "review.json"
         doc = review.collect(paths, path, cmp)
+        captures = proof.read(self.root / "review-analysis/diff/report.json")["capture_metadata"]
+        for role in ("reference", "control", "candidate"):
+            # The fixture records 2,000 draws over 25 frames per interval.
+            self.assertEqual(captures[role]["draw_samples"][0], [0, 80, 0, 0, 0])
         proof.atomic(path, doc)
         def compare(code):
             result = cmp.compare(*paths[:2], path)

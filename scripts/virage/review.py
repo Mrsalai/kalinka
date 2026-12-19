@@ -1,5 +1,6 @@
 """Create a detached review bundle, then record a human decision after inspection."""
 import argparse
+from fractions import Fraction
 import importlib
 from pathlib import Path
 import shutil
@@ -115,6 +116,13 @@ def tile_report(folder, report, assets):
     proof.atomic(folder / "report.json", report)
 
 
+def draw_sample(row, start):
+    elapsed = (row["qpcNs"] - start) / 1e9
+    # Match the host's whole draws/frame. Never round away a single loss.
+    per_frame = round(Fraction(row["draws"], row["frames"]))
+    return [elapsed, per_frame, row["dropped_count"], row["pending"], row["indirect_count"]]
+
+
 def prepare_diff(out, runs, assets):
     import visual_compare
     argv = []
@@ -133,8 +141,7 @@ def prepare_diff(out, runs, assets):
         start = run.samples[0]["qpcNs"]
         draws, lines = [], []
         for row in run.samples:
-            elapsed = (row["qpcNs"] - start) / 1e9
-            draws.append([elapsed, row["draws"], row["dropped_count"], row["pending"], row["indirect_count"]])
+            draws.append(draw_sample(row, start))
             stamp = proof.timestamp(row["utc"])
             counts = " ".join(f"{k}={row[k]}" for k in ("frames", "pending", "dropped_count", "indirect_count"))
             lines.append(f"{stamp.isoformat()} render interval totals {counts}\n")
