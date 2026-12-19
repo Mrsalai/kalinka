@@ -530,6 +530,14 @@ fn inputs(record: usize) -> crate::rt::Inputs {
 
 /// Records `builds` on the title's list `list`.
 pub fn build(list: usize, builds: &[Build]) {
+    if !takes() {
+        // Nothing is built. The engine waits for a size other than 0.
+        for b in builds.iter().filter(|b| b.size_to != 0) {
+            // SAFETY: the engine's own 8 bytes for it ([`read_back`]).
+            unsafe { (b.size_to as *mut u64).write_unaligned(crate::rt::OFF_SIZE) };
+        }
+        return;
+    }
     count(BUILT, builds.len());
     name_tops(builds);
     if crate::cardzones::times() {
@@ -562,8 +570,19 @@ pub fn read_back(resource: usize, offset: u64) -> u64 {
 
 /// The bytes the host needs: the result, its scratch, an update's scratch. All
 /// 0 for what it does not build.
+///
+/// Where nothing is built at all the engine still has to be told sizes: it
+/// makes memory by them, and takes 0 for no structure.
 pub fn sizes(structure: &Structure) -> [u64; 3] {
-    crate::rt::sizes_typed(structure).unwrap_or_default()
+    if takes() { crate::rt::sizes_typed(structure).unwrap_or_default() } else { [crate::rt::OFF_SIZE; 3] }
+}
+
+/// With the check: `what` the engine asked for, our answer and its own.
+pub fn compared_answer<T: PartialEq + std::fmt::Debug>(what: &'static str, ours: T, theirs: T) {
+    COMPARED.fetch_add(1, Relaxed);
+    if ours != theirs {
+        wrong(what, || format!("ours {ours:x?}, the engine's {theirs:x?}"));
+    }
 }
 
 /// What the engine asks of geometry `i` of a record, to see whether another
@@ -574,12 +593,18 @@ pub fn likeness(record: usize, i: u32) -> (u32, u32, bool) {
 
 /// Builds the structures the engine would unpack, each a record and its place.
 pub fn unpack(list: usize, structures: &[(usize, u64)]) {
+    if !takes() {
+        return;
+    }
     count(UNPACKED, structures.len());
     crate::rt::rehydrate_typed(list, structures.iter().map(|&(record, place)| (place, inputs(record))).collect());
 }
 
 /// Compacts the structure at `source` to `place`.
 pub fn compact(list: usize, source: u64, place: u64) {
+    if !takes() {
+        return;
+    }
     count(COPIED, 1);
     crate::rt::copied(list, place, source, COMPACT);
 }
