@@ -59,11 +59,13 @@
 //! |---|---|
 //! | Swap chain images (+0x20 of `given`; bit 3 of the description's byte 12) | A finished resource is handed over, or a committed one made with the list of formats. Stay: the present path owns them |
 //! | Textures loaded from disk, and those in memory of another (`given` +0x10) | Contents or sharing come with the memory. Loaded ones have a handle (`crate::mips`). The shared memory of a frame's passes is given so (`02473E20`) and lies in one heap (`crate::poolheap`) |
-//! | Textures with bytes to begin with (`given` +0) | The engine tiles them into the memory. Stay until that upload is ours |
+//! | Targets with bytes to begin with (`given` +0) | None seen. Stay |
 //! | Attribute kind 2 | Shares memory with other passes' textures. Stay with `crate::poolheap`, which keeps the engine's sharing |
 //! | Locked or read back by the CPU (bits 3-4 of +0x10) | The CPU has a pointer to the texels. Stay |
 //! | Tiled by the engine itself, or in rows (bytes 12 and 8) | As the last |
-//! | Only read by shaders | Rewritten by the CPU (created by `0034BEB0`) or filled by a copy: the bytes come from the memory at the engine's events (`crate::texevents`). Stay: the writer needs a place to write to |
+//! | Only read by shaders, with bytes to begin with | **Native**, with the bytes kept (below) |
+//! | Only read by shaders and filled by the card (bit 0x100 of +0x0E) | **Native**: nothing but a copy of a list fills them |
+//! | Only read by shaders, with neither | Nothing at the creation says who fills them. Stay |
 //! | Depth | May own a reservation of its own, freed by address (`04FB04DD`), and has a colour twin here. Stay for now |
 //! | The rest: targets and textures shaders write, volumes among them | **Native** |
 //!
@@ -76,18 +78,52 @@
 //! (views in a second format, a smaller target in the same place) finds it as
 //! before, and an access shows at once.
 //!
+//! **Bytes to begin with.** They are plain rows, one subresource behind the
+//! other, and `016F7100` tiles them into the memory, by the description of
+//! `04ECC7F0` (which may choose the tiling) where the engine keeps no layouts,
+//! else by the one above. In the first case the engine makes no resource object
+//! (`0193DEB9` to `0193E01A`), and every view is made by address. Natively there
+//! is a resource and its D3D12 texture from the creation, and the views are of
+//! that. The tiled bytes stay readable behind its name ([`back`]), in memory of ours, since the engine's
+//! own readers of texels (`crate::mips`' notes list them) take the address.
+//!
+//! # Who writes a texture's memory with the CPU
+//!
+//! - `016F7100`, the bytes at the creation.
+//! - Through the lock (`05121690`), whose mode is at +0x3C of its block (1 reads,
+//!   2 writes). It maps whatever it is given, so the kind of memory is the only
+//!   word a texture has on it. Bits 3-4 of +0x10 are set at the creations of
+//!   `033A6160` (two planes, R8 and R8G8, locked to be written at `033A6304` and
+//!   `033A642A` and copied row by row), `0274C8F0` (the video's planes, written
+//!   through pointers `0442F760` keeps after its unlock), and `00186170`,
+//!   `004F4210`, `00CBD4A0`, `01850650`, `01BC2DE0`, `01DC93F0`, `03A16B40` and
+//!   `05D5DEA0` (copies and readbacks).
+//! - Not proven: that no caller locks a texture without those bits, and which
+//!   writer is the one that rewrites textures every frame. Every map of a
+//!   texture is counted with its shape and the places that asked ([`locked`]).
+//!   A native texture with bytes keeps its memory, so a lock works as before.
+//!
+//! Textures from files (`00325090`) have nobody who writes them after their
+//! placing: their memory is read once, for a handle (`crate::mips`), or their
+//! bytes come from a pack. They are counted apart.
+//!
 //! `LARP_NATIVE_TEXTURES=1` makes them so. `check` makes everything as before and
 //! compares [`describe`] with the description of the resource the engine made.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+
+use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
 /// What a texture is bound as (+0x0E).
 const TARGET: u16 = 0x20;
 const DEPTH: u16 = 0x40;
 const WRITTEN: u16 = 0x80;
 const READ: u16 = 8;
+/// The card's copies fill it.
+const COPIED: u16 = 0x100;
 
 /// The engine's description of a texture, at +0x38 of its object.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -130,11 +166,14 @@ impl Shape {
 pub const WORDS: usize = 14;
 
 /// The resource description the engine gives the device for `shape`, bound as
-/// `bind`: what `00C4B030(out, shape, 0, bind, 0)` writes, its first 56 bytes.
+/// `bind`: what `00C4B030(out, shape, 0, bind, 0)` writes, its first 56 bytes,
+/// as the engine's measuring of it (`00ABFAE0`) leaves them: that gives a volume
+/// with no layout yet one of its own (`00ABFD4B` to `00ABFD57`).
 pub fn describe(shape: &Shape, bind: u16) -> [u32; WORDS] {
     /// `61EDB14`: the power of two of samples, by the engine's number less 1.
     const SAMPLES: [u32; 17] = [1, 2, 3, 4, 0, 0, 1, 1, 2, 0, 1, 2, 3, 1, 2, 3, 4];
     const ROWS: u32 = 0x100;
+    const VOLUME: u32 = 4;
     let format = u32::from(shape.format());
     let of_depth = matches!(format, 0x14 | 0x28 | 0x37 | 0x76);
     let planes = matches!(format, 0x14 | 0x76);
@@ -146,7 +185,7 @@ pub fn describe(shape: &Shape, bind: u16) -> [u32; WORDS] {
             height = 1;
             (2, 1)
         }
-        3 => (4, 1),
+        3 => (VOLUME, 1),
         _ => (3, 1 << SAMPLES.get(usize::from(shape.samples().wrapping_sub(1))).copied().unwrap_or(0)),
     };
 
@@ -188,6 +227,9 @@ pub fn describe(shape: &Shape, bind: u16) -> [u32; WORDS] {
     } else if bind & 0xE0 == WRITTEN && shape.tiling() == 0xFF && shape.kind() == 1 {
         layout = 0x102;
     }
+    if dimension == VOLUME && layout == 0 {
+        layout = 0x105;
+    }
 
     let mut out = [0; WORDS];
     out[0] = dimension;
@@ -212,6 +254,8 @@ pub struct Asked {
     /// Of what the creation is given: bytes, memory, a finished resource.
     pub bytes: bool,
     pub memory: bool,
+    /// That memory is a handle of a texture from a file.
+    pub loaded: bool,
     pub finished: bool,
 }
 
@@ -219,13 +263,14 @@ pub struct Asked {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Why {
     Presented,
+    Loaded,
     Given,
     Filled,
     Shared,
     Locked,
     EngineTiled,
     InRows,
-    OnlyRead,
+    Unfilled,
     Depth,
     /// The host made no texture of it, or no address was left.
     Refused,
@@ -235,13 +280,14 @@ impl Why {
     pub fn name(self) -> &'static str {
         match self {
             Why::Presented => "a swap chain's",
+            Why::Loaded => "from a file, at its handle",
             Why::Given => "in memory it is given",
-            Why::Filled => "begins with bytes",
+            Why::Filled => "a target with bytes",
             Why::Shared => "shares memory between passes",
             Why::Locked => "the CPU locks or reads it",
             Why::EngineTiled => "tiled by the engine",
             Why::InRows => "in rows",
-            Why::OnlyRead => "only read by shaders",
+            Why::Unfilled => "read by shaders, filled by nobody named",
             Why::Depth => "depth",
             Why::Refused => "refused",
         }
@@ -251,15 +297,17 @@ impl Why {
 /// Whether a texture can be made natively (the module's table of rules).
 pub fn way(a: &Asked) -> Result<(), Why> {
     let byte = |at: usize, bit: u8| a.shape.0[at] & bit != 0;
+    let written = a.bind & (TARGET | DEPTH | WRITTEN) != 0;
     let rules = [
         (a.finished || byte(12, 8), Why::Presented),
+        (a.loaded, Why::Loaded),
         (a.memory, Why::Given),
-        (a.bytes, Why::Filled),
+        (a.bytes && written, Why::Filled),
         (a.shares, Why::Shared),
         (a.mem_flags & 0x18 != 0, Why::Locked),
         (byte(12, 0x10), Why::EngineTiled),
         (a.shape.tiling() == 0, Why::InRows),
-        (a.bind & (TARGET | DEPTH | WRITTEN) == 0, Why::OnlyRead),
+        (!written && !a.bytes && a.bind & COPIED == 0, Why::Unfilled),
         (a.bind & DEPTH != 0, Why::Depth),
     ];
     rules.iter().find(|r| r.0).map_or(Ok(()), |r| Err(r.1))
@@ -365,11 +413,70 @@ pub(crate) fn buffer_at(at: u64, bytes: u64) {
     }
 }
 
+/// The names with memory behind them, and how much.
+static BACKED: RwLock<BTreeMap<u64, usize>> = RwLock::new(BTreeMap::new());
+
+/// Puts `bytes` of memory, all zeros, behind the name `at`.
+fn back(at: u64, bytes: usize) -> bool {
+    // SAFETY: inside the reserved range, at a name nothing else has.
+    let memory = unsafe { VirtualAlloc(at as *const _, bytes, MEM_COMMIT, PAGE_READWRITE) };
+    if memory.is_null() {
+        return false;
+    }
+    BACKED.write().unwrap_or_else(|e| e.into_inner()).insert(at, bytes);
+    true
+}
+
+/// Whether `at` is a name with nothing to read behind it.
+pub(crate) fn bare(at: u64) -> bool {
+    holds(at) && !BACKED.read().unwrap_or_else(|e| e.into_inner()).contains_key(&at)
+}
+
+/// Where the engine's image lies ([`watch`]).
+static IMAGE: AtomicU64 = AtomicU64::new(0);
+
+/// The textures the CPU maps from now on are noted, with the engine's functions
+/// that ask, in the image at `base`.
+pub fn watch(base: usize) {
+    IMAGE.store(base as u64, Relaxed);
+}
+
+/// Maps of textures, by the texture's shape and the places in the engine that
+/// asked.
+static LOCKED: Mutex<BTreeMap<(String, [u32; 4]), u64>> = Mutex::new(BTreeMap::new());
+
+/// The engine maps `texture`.
+pub(crate) fn locked(texture: crate::object::This, at: u64) {
+    /// Where its code ends.
+    const CODE: u64 = 0x700_0000;
+    let base = IMAGE.load(Relaxed);
+    if base == 0 {
+        return;
+    }
+    let mut frames = [std::ptr::null_mut(); 24];
+    // SAFETY: room for the frames asked for.
+    let n = unsafe { RtlCaptureStackBackTrace(1, 24, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    let mut by = [0; 4];
+    let inside = frames[..usize::from(n)].iter().map(|&f| (f as u64).wrapping_sub(base)).filter(|&f| f < CODE);
+    for (to, from) in by.iter_mut().zip(inside) {
+        *to = from as u32;
+    }
+    let what = format!("{}{}", if holds(at) { "native " } else { "" }, crate::resource::shape(texture));
+    let mut locked = LOCKED.lock().unwrap_or_else(|e| e.into_inner());
+    if locked.len() < 256 || locked.contains_key(&(what.clone(), by)) {
+        *locked.entry((what, by)).or_default() += 1;
+    }
+}
+
 /// The engine gives back the memory at `at`. Whether it was a name, and nothing
 /// is left to do.
 pub fn freed(at: u64) -> bool {
     if !holds(at) {
         return false;
+    }
+    if let Some(bytes) = BACKED.write().unwrap_or_else(|e| e.into_inner()).remove(&at) {
+        // SAFETY: memory this module put there, whose owner gives it back.
+        unsafe { VirtualFree(at as *mut _, bytes, MEM_DECOMMIT) };
     }
     if !room().as_mut().is_some_and(|r| r.give(at)) {
         tracing::warn!("native textures: {at:#x} is given back, but was not taken");
@@ -381,14 +488,34 @@ pub fn freed(at: u64) -> bool {
 /// names it), cleared to `clear` (a format, then the value) where it is a
 /// target: the resource object for the engine, or `None`.
 ///
+/// `desc`: its resource description, [`describe`]'s or the engine's own.
+/// `fill(address, desc)` tiles the bytes it begins with, if it has any, into
+/// memory of the texture's size.
+///
 /// # Safety
 /// `iid` is an interface id the engine asks resources for.
-pub unsafe fn make(asked: &Asked, layout: u32, clear: Option<[u32; 5]>, iid: *const u8) -> Option<usize> {
-    let desc = describe(&asked.shape, asked.bind);
-    let at = room().as_mut()?.take(crate::resource::placed_bytes(&desc)?)?;
+pub unsafe fn make(
+    asked: &Asked,
+    desc: [u32; WORDS],
+    layout: u32,
+    clear: Option<[u32; 5]>,
+    iid: *const u8,
+    fill: impl FnOnce(usize, &[u32; WORDS]),
+) -> Option<usize> {
+    let bytes = crate::resource::placed_bytes(&desc)?;
+    let at = room().as_mut()?.take(bytes)?;
+    if asked.bytes {
+        if !back(at, bytes as usize) {
+            freed(at);
+            return None;
+        }
+        fill(at as usize, &desc);
+    }
     let made = crate::resource::create_native(at, &desc, layout, clear.as_ref(), iid.cast());
     if made.is_none() {
         freed(at);
+    } else if asked.bytes && !crate::texevents::filled_at_creation(at) {
+        tracing::warn!(?asked, "native textures: the bytes a texture begins with did not go up");
     }
     made.map(|r| r as usize)
 }
@@ -439,6 +566,12 @@ pub(crate) fn report() {
         })
         .collect()
     };
+    let mut locked: Vec<_> = LOCKED.lock().unwrap_or_else(|e| e.into_inner()).clone().into_iter().collect();
+    locked.sort_by_key(|l| std::cmp::Reverse(l.1));
+    if !locked.is_empty() {
+        let line: String = locked.iter().take(16).map(|((what, by), n)| format!(" [{what}, by {by:x?}: {n}]")).collect();
+        tracing::info!("native textures: what the CPU maps since the start, the most often first:{line}");
+    }
     let live = room().as_ref().map_or((0, 0), |r| (r.taken.len(), r.taken.values().sum::<u64>()));
     tracing::info!(
         "native textures ({:?}), made since the start, with the console memory each would take:{}; as before:{}; live \
@@ -486,7 +619,12 @@ mod tests {
         let rows = shape([64, 64, 1], 1, 28, 0, 0, 1, [0; 3]);
         assert_eq!(fields(describe(&rows, 0x28)), [3, 64, 64, 0x1_0001, 28, 1, 0x100, 0x30_0001]);
         let volume = shape([160, 90, 64], 3, 10, 0xFF, 3, 1, [1, 0, 0]);
-        assert_eq!(fields(describe(&volume, 0x88)), [4, 160, 90, 0x1_0040, 10, 1, 0, 4]);
+        assert_eq!(fields(describe(&volume, 0x88)), [4, 160, 90, 0x1_0040, 10, 1, 0x105, 4]);
+        // As one run of the title had it.
+        let seen = Shape([33, 0, 33, 0, 33, 0, 3, 10, 255, 0, 1, 0, 0, 0]);
+        assert_eq!(fields(describe(&seen, 0x88))[..7], [4, 33, 33, 0x1_0021, 10, 1, 0x105]);
+        let rows = shape([8, 8, 8], 3, 10, 0, 0, 1, [1, 0, 0]);
+        assert_eq!(fields(describe(&rows, 8))[6], 0x100, "one in rows stays so");
         let line = shape([256, 7, 2], 0, 10, 0xFF, 0, 1, [1, 0, 0]);
         assert_eq!(fields(describe(&line, 8)), [2, 256, 1, 0x1_0002, 10, 1, 0, 0]);
         let blocks = shape([130, 61, 1], 1, 98, 0xFF, 1, 8, [0; 3]);
@@ -515,11 +653,16 @@ mod tests {
             shares: false,
             bytes: false,
             memory: false,
+            loaded: false,
             finished: false,
         };
         assert_eq!(way(&plain), Ok(()));
         assert_eq!(way(&Asked { bind: 0x88, ..plain }), Ok(()));
-        assert_eq!(way(&Asked { bind: 8, ..plain }), Err(Why::OnlyRead));
+        assert_eq!(way(&Asked { bind: 8, ..plain }), Err(Why::Unfilled));
+        assert_eq!(way(&Asked { bind: 8, bytes: true, ..plain }), Ok(()));
+        assert_eq!(way(&Asked { bind: 0x108, ..plain }), Ok(()), "the card's copies fill it");
+        assert_eq!(way(&Asked { bind: 8, bytes: true, mem_flags: 0x98B, ..plain }), Err(Why::Locked));
+        assert_eq!(way(&Asked { bind: 8, memory: true, loaded: true, ..plain }), Err(Why::Loaded));
         assert_eq!(way(&Asked { bind: 0x48, ..plain }), Err(Why::Depth));
         assert_eq!(way(&Asked { bind: 0xC8, ..plain }), Err(Why::Depth));
         for bits in [8, 0x10] {
@@ -564,10 +707,15 @@ mod tests {
         use windows::Win32::Graphics::Dxgi::Common::*;
         use windows::core::Interface;
 
-        const BASE: u64 = 0x70_0000_0000;
         const RGBA8: u8 = 28;
         const RENDER_TARGET: u32 = 2;
-        open(BASE as usize, 1 << 30);
+        // SAFETY: a reservation of the test's own.
+        let base = unsafe {
+            use windows_sys::Win32::System::Memory::MEM_RESERVE;
+            VirtualAlloc(std::ptr::null(), 1 << 30, MEM_RESERVE, PAGE_READWRITE)
+        } as u64;
+        assert_ne!(base, 0);
+        open(base as usize, 1 << 30);
         let asked = Asked {
             bind: TARGET | WRITTEN | READ,
             mem_flags: 0x980,
@@ -575,16 +723,17 @@ mod tests {
             shares: false,
             bytes: false,
             memory: false,
+            loaded: false,
             finished: false,
         };
         assert_eq!(way(&asked), Ok(()));
         let clear = [u32::from(RGBA8), 1f32.to_bits(), 0, 0, 1f32.to_bits()];
         let iid = std::ptr::from_ref(&crate::resource::PAGEABLE_IIDS[0]).cast();
         // SAFETY: a resource's interface id.
-        let this = unsafe { make(&asked, RENDER_TARGET, Some(clear), iid) }.expect("a texture") as crate::object::This;
+        let this = unsafe { make(&asked, describe(&asked.shape, asked.bind), RENDER_TARGET, Some(clear), iid, |_, _| unreachable!()) }.expect("a texture") as crate::object::This;
         assert!(crate::resource::texture_memory(this).is_none(), "nothing reads it");
         assert!(crate::resource::texture_desc(this).is_some());
-        assert_eq!(crate::resource::object_at(BASE), Some(crate::resource::ObjectAt::HostWritten), "found by its name");
+        assert_eq!(crate::resource::object_at(base), Some(crate::resource::ObjectAt::HostWritten), "found by its name");
         let copy = crate::resource::host_copy_made(this).expect("made in the same call");
         assert_eq!(copy.layout_of(0), Some(RENDER_TARGET));
 
@@ -670,8 +819,31 @@ mod tests {
             let release: extern "system" fn(crate::object::This) -> u32 = std::mem::transmute(*(*this).table().add(2));
             assert_eq!(release(this), 0);
         }
-        assert_eq!(crate::resource::object_at(BASE), None);
-        assert!(freed(BASE) && !freed(BASE - 1));
+        assert_eq!(crate::resource::object_at(base), None);
+        assert!(freed(base) && !freed(base - 1));
         assert!(room().as_ref().unwrap().taken.is_empty());
+
+        // One only read, with bytes: they stay readable, and go up at once.
+        let asked = Asked { bind: READ, bytes: true, ..asked };
+        assert_eq!(way(&asked), Ok(()));
+        let desc = describe(&asked.shape, asked.bind);
+        let size = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: as above; the memory is there for the fill.
+        let this = unsafe {
+            make(&asked, desc, 0, None, iid, |at, _| std::slice::from_raw_parts_mut(at as *mut u8, size).fill(0x5A))
+        }
+        .expect("a texture") as crate::object::This;
+        let (memory, _) = crate::resource::texture_memory(this).expect("its bytes are read as before");
+        assert_eq!(memory as u64, base, "the name given back is taken again");
+        // SAFETY: as long as the texture lives.
+        assert!(unsafe { std::slice::from_raw_parts(memory, size) }.iter().all(|&b| b == 0x5A));
+        assert!(crate::resource::host_copy_made(this).expect("made in the same call").fed(), "its upload is queued");
+        assert!(crate::texevents::object_told(this), "and a view in another format finds the bytes");
+        // SAFETY: the last reference.
+        unsafe {
+            let release: extern "system" fn(crate::object::This) -> u32 = std::mem::transmute(*(*this).table().add(2));
+            assert_eq!(release(this), 0);
+        }
+        assert!(freed(base) && bare(base), "its memory went with it");
     }
 }

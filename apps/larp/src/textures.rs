@@ -7,7 +7,8 @@
 //! (`00CC2960`, `014A6940`) run and are told.
 //!
 //! `LARP_NATIVE_TEXTURES=1|check`: the creation (`0193DE10`) makes what only the
-//! card uses without console memory, and the engine's free (`001086B0`) takes
+//! card uses without console memory and what it is given bytes for in memory of
+//! ours, and the engine's free (`001086B0`) takes
 //! the address such a texture has back. Everything else runs as it was.
 
 use std::sync::atomic::{AtomicUsize, Ordering::Acquire};
@@ -87,6 +88,7 @@ unsafe fn asked(object: usize, given: usize) -> Asked {
             shares: shares(get(object + 0x30)),
             bytes: of(0),
             memory: of(0x10),
+            loaded: given != 0 && larp_hle::mips::is_handle(get(given + 0x10)),
             finished: given != 0 && get::<u32>(given + 0x20) != 0,
         }
     }
@@ -114,12 +116,16 @@ unsafe fn cleared_to(object: usize, format: u8) -> Option<[u32; 5]> {
 
 /// # Safety
 /// `object` is a texture of the engine's that is `asked` for.
-unsafe fn native(object: usize, asked: &Asked) -> bool {
+unsafe fn native(object: usize, given: usize, asked: &Asked) -> bool {
     /// `layout(bind, 0)`: the layout a texture is made in.
     const LAYOUT: usize = 0x1F7_5BA0;
     const RESOURCE_IID: usize = 0x63F_A690;
     const TARGET: u16 = 0x20;
     const OWNS: u16 = 4;
+    /// `tile(memory, rows, shape, description)`: the bytes a texture begins with.
+    const TILE: usize = 0x16F_7100;
+    const DESCRIBE: usize = 0x4EC_C7F0;
+    const MEASURE: usize = 0x51F_BDD0;
     // SAFETY: by the contract; the engine's function of two arguments.
     unsafe {
         let clear = if asked.bind & TARGET != 0 {
@@ -132,7 +138,21 @@ unsafe fn native(object: usize, asked: &Asked) -> bool {
         };
         let layout: extern "system" fn(u32, u32) -> u32 = std::mem::transmute(engine(LAYOUT));
         let layout = layout(u32::from(asked.bind), 0);
-        let Some(resource) = texture::make(asked, layout, clear, engine(RESOURCE_IID) as *const u8) else { return false };
+        // (Where the engine keeps no layouts it describes the bytes' tiling so.)
+        let desc = if asked.bytes && get::<u16>(object + 0x12) == 0 {
+            let describe: extern "system" fn(*mut u32, usize, u32, u32) -> u64 = std::mem::transmute(engine(DESCRIBE));
+            let mut desc = [0u32; 16];
+            describe(desc.as_mut_ptr(), object + 0x38, u32::from(asked.bind), 1);
+            // (Measured, as the engine does before it tiles: that completes it.)
+            let measure: extern "system" fn(*mut u64, *mut u32) -> u64 = std::mem::transmute(engine(MEASURE));
+            measure([0u64; 2].as_mut_ptr(), desc.as_mut_ptr());
+            std::array::from_fn(|i| desc[i])
+        } else {
+            texture::describe(&asked.shape, asked.bind)
+        };
+        let tile: extern "system" fn(usize, u64, usize, *const u32) -> u64 = std::mem::transmute(engine(TILE));
+        let fill = |memory: usize, desc: &[u32; WORDS]| _ = tile(memory, get(given), object + 0x38, desc.as_ptr());
+        let Some(resource) = texture::make(asked, desc, layout, clear, engine(RESOURCE_IID) as *const u8, fill) else { return false };
         // As the engine's creation leaves them.
         put(object + 0x18, 0u64);
         put(object + 0x20, resource);
@@ -148,7 +168,7 @@ extern "system" fn create(object: usize, given: usize) -> u64 {
         let way = texture::way(&asked);
         let on = texture::mode() == texture::Mode::On;
         if on && way.is_ok() {
-            let made = native(object, &asked);
+            let made = native(object, given, &asked);
             texture::counted(&asked, if made { Ok(()) } else { Err(texture::Why::Refused) });
             if made {
                 return 1;
@@ -206,6 +226,9 @@ pub fn install(hash: &str, base: usize) {
     }
     crate::compute::based(base);
     let on = textures == texture::Mode::On && reserve();
+    if textures != texture::Mode::Off {
+        texture::watch(base);
+    }
     // (The entries: registers pushed, then the stack made.)
     type Hook = (bool, usize, &'static [u8], usize);
     let hooks: [Hook; 6] = [

@@ -290,7 +290,12 @@ impl At {
         // SAFETY: the title's description at `desc`; `out` 56 bytes.
         unsafe { self.call4(self.m.calls.d3d_desc, out.at_mut() as u64, desc as u64, u64::from(bind), 1) };
     }
+    /// Whether the texture's views are of its resource object: it has its
+    /// layouts kept, or is native (`larp_gpu::native::texture`).
     fn tracked(&self, texture: usize) -> bool {
+        if larp_hle::native::texture::holds(texture_address(texture)) {
+            return true;
+        }
         // SAFETY: the title's texture and its global.
         unsafe { get::<u16>(texture + 0x12).wrapping_sub(1) < get::<u16>(self.g(self.m.globals.tracked)) }
     }

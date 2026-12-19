@@ -2787,7 +2787,7 @@ fn host_texture(
 pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     let desc = texture_desc(this)?;
     let data = resource(this).data();
-    (!crate::native::texture::holds(data as u64)).then(|| (data.cast_const(), desc))
+    (!crate::native::texture::bare(data as u64)).then(|| (data.cast_const(), desc))
 }
 
 /// The description of a texture object that is not at a loaded handle.
@@ -3929,6 +3929,7 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
         unsafe { out.write(data) };
         // A texture's map opens (its Unmap is the event, `crate::texevents`).
         if resource(this).desc.dimension != BUFFER {
+            crate::native::texture::locked(this, resource(this).data() as u64);
             crate::texevents::object_mapped(this);
         }
         // A read lock of a texture the GPU writes: answered with its
