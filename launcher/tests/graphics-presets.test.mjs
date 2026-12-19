@@ -132,6 +132,17 @@ test('Undo restores only preset changes that have not been edited since', () => 
   assert.deepEqual(app.writes.at(-1), { draw_scale: '90%', crowd_density: '100%', traffic_density: '100%' })
 })
 
+test('Undo remembers the values applied even if the caller reuses the edit', () => {
+  const app = fixture()
+  const edit = { launch: { console: 'series-x' }, settings: { motion_blur: 'off' } }
+  app.applyWithUndo(edit, 'Test')
+  edit.launch.console = 'series-s'
+  edit.settings.motion_blur = 'on'
+  app.undoGraphicsPreset()
+  assert.equal(app.config.launch.console, 'series-s')
+  assert.equal(app.values.motion_blur, 'on')
+})
+
 test('Undo on Pro keeps a later detail edit even when Series X shares its console value', () => {
   const app = fixture()
   app.tab = 'Settings'

@@ -209,7 +209,8 @@ export function prunePresetUndo(undo: GraphicsPreset, applied: GraphicsPreset): 
 
 export function applyWithUndo(edit: GraphicsPreset, label: string, tier?: string): void {
   if (state.hardwarePending || !state.settingsLoaded || state.editingProfile) return
-  const undo = { ...presetUndo(edit), applied: edit }
+  const applied = { launch: { ...edit.launch }, settings: { ...edit.settings } }
+  const undo = { ...presetUndo(edit), applied }
   const id = tier ?? presetHistory()?.id ?? graphicsPresets().find(matchesPreset)?.id
   if (state.config.activeProfile === 'Default') forkDefaultProfile()
   historyEntry = { profile: state.config.activeProfile, dataDir: state.config.paths.dataDir, id, undo }
