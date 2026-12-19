@@ -70,6 +70,11 @@ pub(crate) fn discover_from(roots: &[PathBuf], protonpath: Option<&Path>) -> Vec
             return;
         }
         let path = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+        // `Environment::expand` rejects a colon in a path, so such a directory
+        // could be picked from the list and then fail on save.
+        if path.to_string_lossy().contains(':') {
+            return;
+        }
         if !seen.insert(path.clone()) {
             return;
         }
@@ -173,6 +178,19 @@ mod tests {
         assert!(found.iter().any(|v| v.name == "Proton 9.0"));
         assert_eq!(found.len(), 7, "{names:?}");
         let _ = (old, new, mid, experimental, nine, broken, cachy);
+    }
+
+    #[test]
+    fn a_tool_path_with_a_colon_is_not_offered() {
+        let temp = tempfile::tempdir().unwrap();
+        let colon = temp.path().join("a:b");
+        let dir = tool(&colon, "compatibilitytools.d", "GE-Proton10-4", true);
+        assert!(discover_from(&[colon], None).is_empty());
+        // A colon in the tool's own name behaves the same way.
+        let temp = tempfile::tempdir().unwrap();
+        tool(temp.path(), "compatibilitytools.d", "GE-Proton:10-4", true);
+        assert!(discover_from(&[temp.path().to_owned()], None).is_empty());
+        let _ = dir;
     }
 
     #[test]
