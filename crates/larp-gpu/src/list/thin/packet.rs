@@ -162,6 +162,11 @@ impl Packet {
     /// Puts a draw's on `list`, one that [`Packet::taken_by`] says yes to.
     pub fn record_draw(self, list: usize, run: Draw) {
         let f = front(list as This);
+        if let Some(back) = f.direct(true) {
+            ChunkCounts::default().draws += 1;
+            // SAFETY: the list of ours of this thread's straight one.
+            return play_draw(unsafe { super::super::recording(back) }, &head_of(run), &self.words);
+        }
         f.retain(self.pipeline as This);
         if let Draw::Record { resource, .. } = run {
             f.retain(resource as This);
@@ -189,16 +194,22 @@ impl Packet {
     /// Puts it on `list`, one that [`Packet::taken_by`] says yes to.
     pub fn record(self, list: usize, run: Run) {
         let f = front(list as This);
-        f.retain(self.pipeline as This);
         let head = match run {
             Run::Groups([x, y, z]) => [GROUPS, u64::from(x), u64::from(y), u64::from(z)],
             Run::Record { resource, offset } => {
-                f.retain(resource as This);
                 // (No buffer: of no bytes, so the run is refused and counted.)
                 let (base, width) = crate::resource::buffer_bytes(resource as This).map_or((0, 0), |(p, w)| (p as u64, w));
                 [RECORD, base, width, offset]
             }
         };
+        if let Some(back) = f.direct(true) {
+            // SAFETY: the list of ours of this thread's straight one.
+            return play(unsafe { super::super::recording(back) }, &head, &self.words, &mut ChunkCounts::default());
+        }
+        f.retain(self.pipeline as This);
+        if let Run::Record { resource, .. } = run {
+            f.retain(resource as This);
+        }
         self.put(f, COMPUTE, &head);
     }
 }
@@ -278,9 +289,8 @@ pub(super) fn set_drawn(host: &crate::host::HostList, state: &mut crate::draw::S
     }
 }
 
-/// Records the draw's packet `w` on the list of ours.
-pub(super) fn play_draw(back: &mut Recorded, w: &[u64]) {
-    let (head, calls) = w.split_at(HEAD.min(w.len()));
+/// Records a draw's packet on the list of ours: what it runs, and its calls.
+pub(super) fn play_draw(back: &mut Recorded, head: &[u64], calls: &[u64]) {
     let kind = word(head, 0);
     let [a, b, c] = [1, 2, 3].map(|i| word(head, i));
     let (low, high) = (a as u32, (a >> 32) as u32);
@@ -300,9 +310,8 @@ pub(super) fn play_draw(back: &mut Recorded, w: &[u64]) {
     }
 }
 
-/// Records the dispatch's packet `w` on the list of ours.
-pub(super) fn play(back: &mut Recorded, w: &[u64], counts: &mut ChunkCounts) {
-    let (head, calls) = w.split_at(HEAD.min(w.len()));
+/// Records a dispatch's packet on the list of ours, as [`play_draw`].
+pub(super) fn play(back: &mut Recorded, head: &[u64], calls: &[u64], counts: &mut ChunkCounts) {
     super::super::with_back_state(back, |_, state| {
         for (op, args) in commands(calls) {
             set(state, op, args);

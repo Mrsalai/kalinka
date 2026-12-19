@@ -406,6 +406,7 @@ pub(crate) extern "system" fn wait(
         crate::timeline::frame(crate::ab::drawn());
         crate::flushlog::frame(frame);
         crate::callmap::frame();
+        crate::list::thin::straight::frame();
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
