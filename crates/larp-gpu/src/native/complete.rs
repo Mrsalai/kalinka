@@ -8,6 +8,7 @@
 //! | Entry | Why a bind has nothing to do | What ends that |
 //! |---|---|---|
 //! | Nothing, or constants of nothing | Its number is the same for the run | - |
+//! | Constants in memory with an address of ours, on 256 bytes | The slot of a view of them where they lie, which holds their buffer for the run | - |
 //! | Constants or bytes of the graphics heap | Its one buffer on the card is the only copy, and lives as long as the run | - |
 //! | A view to read of a texture or of a buffer in memory of the card's own (`stage::Quick::settled`) | Its slot shows it; layouts are the engine's barriers' (`crate::barriers`); the order against other queues' writes is the engine's fences', and the layer's own copies wait for all that is in the air (`crate::host` `graphics_send`) | A change of what it shows or its release: both move `stage::moved` |
 //! | A typed view of per-frame memory | The slot of the thread's set it was made in | The set's end: `stage::sets_ended` |
@@ -20,8 +21,8 @@
 //! Everything else goes the way of before, and is counted by what stands in the
 //! way: views to write (each use is told to the list, for the order between
 //! queues and the copies back), views of memory mirrored from the title's or sent
-//! at an unlock, textures another one is written in, constants outside the
-//! graphics heap, and views nobody has made yet.
+//! at an unlock, textures another one is written in, constants in memory of the
+//! title's, and views nobody has made yet.
 //!
 //! `LARP_NATIVE_COMPLETE=check` looks at the entries all the same and compares.
 

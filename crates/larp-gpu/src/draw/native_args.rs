@@ -445,7 +445,7 @@ impl State {
             // The engine filled it with no view: one of nothing, of the shape declared.
             slotwords::NULL => return nothing(self),
             slotwords::BYTES => return Err(Lack::Bytes),
-            slotwords::CONSTANTS | slotwords::ELSEWHERE => return Err(Lack::Constants),
+            slotwords::CONSTANTS | slotwords::ELSEWHERE | slotwords::PIECE => return Err(Lack::Constants),
             slotwords::NULL_CONSTANTS => return Err(Lack::Nothing),
             _ => return Err(Lack::Made),
         }

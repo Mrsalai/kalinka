@@ -30,8 +30,8 @@ use crate::native::args;
 use crate::native::complete::{Not, Whole};
 
 /// What a number is, in both lists; the last four only natively.
-const KINDS: [&str; 9] =
-    ["null", "bytes", "constants", "view", "own slot", "null constants", "view not made", "constants elsewhere", "not filled"];
+const KINDS: [&str; 10] =
+    ["null", "bytes", "constants", "view", "own slot", "null constants", "view not made", "constants elsewhere", "not filled", "constants in a piece"];
 pub(crate) const NULL: usize = 0;
 pub(crate) const BYTES: usize = 1;
 pub(crate) const CONSTANTS: usize = 2;
@@ -41,9 +41,12 @@ pub(crate) const NULL_CONSTANTS: usize = 5;
 const NOT_MADE: usize = 6;
 pub(crate) const ELSEWHERE: usize = 7;
 const NOT_FILLED: usize = 8;
+/// Constants in memory with an address of ours: the slot of a raw view of them,
+/// which holds their buffer for the run ([`constants_slot`]).
+pub(crate) const PIECE: usize = 9;
 
-static SAME: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
-static OTHER: [[AtomicU64; 5]; 9] = [const { [const { AtomicU64::new(0) }; 5] }; 9];
+static SAME: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static OTHER: [[AtomicU64; 5]; 10] = [const { [const { AtomicU64::new(0) }; 5] }; 10];
 static DEFERRED: AtomicU64 = AtomicU64::new(0);
 static OWED: AtomicU64 = AtomicU64::new(0);
 static LISTS: AtomicU64 = AtomicU64::new(0);
@@ -435,7 +438,7 @@ pub(crate) fn word(host: &HostHeap, index: u32, shifts: bool) -> Option<u32> {
 
 /// Entries of lists bound by number that had none and were found in their
 /// records, by what the number kept there was.
-static OTHERS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static OTHERS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 /// The stages that had such entries.
 static OWN_LISTS: AtomicU64 = AtomicU64::new(0);
 
@@ -475,7 +478,7 @@ pub(crate) fn check(host: &HostHeap, shifts: bool, first: Option<u32>, words: &[
             NULL_CONSTANTS => word & (BYTES_IN_HEAP | CONSTANTS_IN_HEAP) == 0
                 && (!crate::descriptor::stage::in_region(word) || host.slot_shape(word) == host.slot_shape(slot as u32)),
             // A slot of its own a list, over a copy of the same bytes.
-            ELSEWHERE => word & (BYTES_IN_HEAP | CONSTANTS_IN_HEAP) == 0 && !crate::descriptor::stage::in_region(word),
+            ELSEWHERE | PIECE => word & (BYTES_IN_HEAP | CONSTANTS_IN_HEAP) == 0 && !crate::descriptor::stage::in_region(word),
             kind if shifts => packed(host, kind, slot as u32) == word || {
                 let pack = 3 << larp_shader::emit::SHIFT_PACK_SHIFT;
                 kind == VIEW && packed(host, kind, slot as u32) & pack == word & pack && crate::descriptor::stage::same_framed(slot as u32, word & !pack)
@@ -572,11 +575,34 @@ fn number(host: &HostHeap, record: [u64; 4]) -> (usize, u32, u64) {
         Some(DecodedRecord::Constant(address, size)) => {
             match host.heap_view(address, size).filter(|_| crate::heapfeed::holds(address, u64::from(size))) {
                 Some(units) => (CONSTANTS, CONSTANTS_IN_HEAP | units),
-                None => (ELSEWHERE, host.title_null()),
+                None => match piece_constants(host, address, size) {
+                    Some(slot) => (PIECE, slot),
+                    None => (ELSEWHERE, host.title_null()),
+                },
             }
         }
     };
     (kind, word, 0)
+}
+
+/// The slot of constants in a piece (`crate::pieces`), where a root view could be
+/// made of them as they lie: their place stands for the run, and is known here.
+fn piece_constants(host: &HostHeap, address: u64, size: u32) -> Option<u32> {
+    if !crate::native::complete::on() || !crate::pieces::holds(address, u64::from(size)) {
+        return None;
+    }
+    let (_, large) = crate::pieces::large_of(address)?;
+    let room = large.room(address);
+    let len = piece_len(large.gpu(address), large.left(address), room, size)?;
+    constants_slot(host, &large.buffer, large.offset(address), len)
+}
+
+/// The bytes a raw view of `size` bytes of constants at `gpu` shows; none off 256
+/// bytes, past the buffer's end, or with no room for their size rounded up to
+/// that: they are copied, as before.
+fn piece_len(gpu: u64, left: u64, room: u64, size: u32) -> Option<u64> {
+    let len = u64::from(size);
+    (gpu.is_multiple_of(256) && len <= left && room >= len.next_multiple_of(256)).then(|| len.next_multiple_of(16).min(room))
 }
 
 /// The title's fill of a draw's table by `layout` is done (`04D9EFD0`, and
@@ -719,7 +745,7 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
 fn entry_of(kind: usize, flags: u64, group: usize) -> crate::native::complete::Entry {
     use crate::native::complete::Entry;
     match kind {
-        NULL | NULL_CONSTANTS => Entry::Nothing,
+        NULL | NULL_CONSTANTS | PIECE => Entry::Nothing,
         CONSTANTS => Entry::Constants,
         BYTES => Entry::Bytes,
         VIEW => Entry::View { framed: flags & FRAMED != 0, settled: flags & SETTLED != 0, written: group == 1 },
@@ -798,7 +824,7 @@ pub(crate) fn entry_checked(host: &HostHeap, index: u32, handle: u64, kept: &Ent
     let record = crate::descriptor::record_words(handle);
     let (kind, word, flags) = number(host, record);
     let differs = match kept.kind {
-        NULL | NULL_CONSTANTS | CONSTANTS | BYTES => kind != kept.kind || word != kept.word && kind != NULL_CONSTANTS,
+        NULL | NULL_CONSTANTS | CONSTANTS | BYTES | PIECE => kind != kept.kind || word != kept.word && kind != NULL_CONSTANTS,
         // (Per-frame: any set's slot that shows it.)
         VIEW if kept.framed => false,
         VIEW => kind != VIEW || word != kept.word || flags & SETTLED == 0,
@@ -1007,6 +1033,15 @@ pub(crate) fn report(frames: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constants_are_shown_where_they_lie_only_where_a_root_view_could_be() {
+        assert_eq!(piece_len(0x1_0000, 4096, 4096, 200), Some(208), "whole rows of 16 bytes");
+        assert_eq!(piece_len(0x1_0000, 200, 256, 200), Some(208));
+        assert_eq!(piece_len(0x1_0010, 4096, 4096, 200), None, "off 256 bytes");
+        assert_eq!(piece_len(0x1_0000, 128, 4096, 200), None, "they run past the buffer");
+        assert_eq!(piece_len(0x1_0000, 4096, 208, 200), None, "no room");
+    }
 
     /// A fill stores its number and writes it while an older one is being
     /// written: the last one written is the one kept.

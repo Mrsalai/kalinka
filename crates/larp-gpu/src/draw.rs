@@ -11605,7 +11605,7 @@ impl State {
                     Ok(())
                 };
                 match e.kind {
-                    slotwords::NULL | slotwords::NULL_CONSTANTS => entries.saw(Was::Number),
+                    slotwords::NULL | slotwords::NULL_CONSTANTS | slotwords::PIECE => entries.saw(Was::Number),
                     slotwords::CONSTANTS => {
                         entries.saw(Was::Number);
                         fed = true;
