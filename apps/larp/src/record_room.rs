@@ -67,6 +67,86 @@ fn taken_stub(full: usize, none: usize) -> Vec<u8> {
     stub
 }
 
+/// The title's pool, at `08F237C8`: +0 a byte for each record in use, +10h the records, +18h the first that is free
+/// (17 bits, all of them set for none; above them a count of the changes in 17 bits, and what is never changed), +20h
+/// a record's size. A free record begins with the number of the next.
+mod pool {
+    use crate::compute::{engine, get, put};
+    use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::SeqCst};
+
+    pub(super) const POOL: usize = 0x8F2_37C8;
+    const LOCK: usize = 0x8F2_37D0;
+    const LOCKED: usize = 0x4B40;
+    const UNLOCKED: usize = 0x4D9_DAB0;
+    /// What a record of nothing is: 48 bytes.
+    pub(super) const EMPTY: usize = 0x8FC_0180;
+    const NUMBER: u64 = 0x1_FFFF;
+    const COUNT: u64 = 0x3_FFFE_0000;
+
+    /// Takes the first free record, if there is one.
+    unsafe fn pop(pool: usize) -> Option<usize> {
+        // SAFETY: the title's pool, whose word it changes as a whole too.
+        unsafe {
+            let first = &*((pool + 0x18) as *const AtomicU64);
+            let mut now = first.load(Acquire);
+            loop {
+                if now & NUMBER == NUMBER {
+                    return None;
+                }
+                let (records, size): (usize, u32) = (get(pool + 0x10), get(pool + 0x20));
+                let record = records + ((now & NUMBER) as u32).wrapping_mul(size) as usize;
+                // (Read while another may take it: the count says so then.)
+                let next = u64::from(get::<u32>(record)) & NUMBER;
+                let then = next | now.wrapping_add(NUMBER + 1) & COUNT | now & !(NUMBER | COUNT);
+                match first.compare_exchange(now, then, SeqCst, Acquire) {
+                    Ok(_) => {
+                        let used = get::<usize>(pool) + number(pool, record) as usize;
+                        put(used, get::<u8>(used) | 1);
+                        return Some(record);
+                    }
+                    Err(other) => now = other,
+                }
+            }
+        }
+    }
+
+    unsafe fn number(pool: usize, record: usize) -> u32 {
+        // SAFETY: a record of the pool.
+        unsafe { ((record - get::<usize>(pool + 0x10)) / get::<u32>(pool + 0x20) as usize) as u32 }
+    }
+
+    /// In place of the title's allocator: a record of nothing, its number at `index`. With none left, what `full`
+    /// gives, and the number at `none`.
+    pub(super) unsafe fn take(index: *mut u32, full: impl FnOnce() -> usize, none: usize) -> usize {
+        // SAFETY: as the title calls its function.
+        unsafe {
+            let pool = || get::<usize>(engine(POOL));
+            let mut record = pop(pool());
+            if record.is_none() {
+                // (Once more when those who give records back are done.)
+                let [locked, unlocked]: [extern "system" fn(usize) -> u64; 2] = [LOCKED, UNLOCKED].map(|f| std::mem::transmute(engine(f)));
+                locked(engine(LOCK));
+                record = pop(pool());
+                unlocked(engine(LOCK));
+            }
+            let (at, its) = match record {
+                Some(record) => (record, number(pool(), record)),
+                None => (full(), get(none)),
+            };
+            index.write(its);
+            put(at, get::<[u64; 6]>(engine(EMPTY)));
+            at
+        }
+    }
+}
+
+/// The title's allocator, ours (with `LARP_NATIVE_SEAM=1`; else its end is caught by [`taken_stub`]).
+extern "system" fn take(index: *mut u32) -> usize {
+    let none = ROOM.get().map_or(0, |r| r.base + r.room.none);
+    // SAFETY: called as the title calls its function.
+    unsafe { pool::take(index, || full() as usize, none) }
+}
+
 /// `LARP_RECORD_POOL`: how many records to make room for; 0 leaves the title's pool as it is.
 fn asked(value: Option<&str>) -> Option<usize> {
     let Some(text) = value.map(str::trim).filter(|text| !text.is_empty()) else {
@@ -132,6 +212,14 @@ pub fn install(hash: &str, base: usize) {
     // no title code runs yet.
     if let Err(e) = unsafe { larp_loader::call_after(base + room.laid_out.rva, &room.laid_out.bytes, laid_out, 0) } {
         tracing::warn!("record pool: the title's size kept ({e})");
+    }
+    if crate::seam::way() == crate::seam::Way::Ours {
+        crate::compute::based(base);
+        // SAFETY: the function of this exact image, whose bytes are compared; no title code runs yet.
+        match unsafe { larp_loader::replace(base + room.take.rva, room.take.entry, take as *const () as usize) } {
+            Ok(()) => return tracing::info!("record pool: its allocator is ours"),
+            Err(e) => tracing::warn!("record pool: its allocator stays the title's ({e})"),
+        }
     }
     let stub = taken_stub(full as *const () as usize, base + room.none);
     // SAFETY: two whole instructions of this exact image, whose bytes are compared, entered by no branch but at the
@@ -248,6 +336,70 @@ mod tests {
             let addresses: std::collections::HashSet<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
             assert_eq!(addresses.len(), WORKERS);
         }));
+    }
+
+    #[test]
+    #[ignore = "needs the title's program (LARP_TEST_IMAGE)"]
+    fn records_are_taken_as_the_engines() {
+        use crate::compute::{engine, get, put};
+        use crate::enginetest::{Dice, World, image, same, say};
+        use crate::seam::tests::instead;
+        use std::sync::atomic::AtomicUsize;
+        let Some(()) = image() else { return };
+        static GIVEN_BACK: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn locked(lock: usize) -> u64 {
+            say(1, vec![lock as u64]);
+            // SAFETY: the pool made here: somebody gave a record back meanwhile, or not.
+            unsafe {
+                let first = get::<usize>(engine(pool::POOL)) + 0x18;
+                put(first, get::<u64>(first) & !0x1_FFFF | GIVEN_BACK.load(Ordering::Relaxed) as u64);
+            }
+            0
+        }
+        extern "system" fn unlocked(lock: usize) -> u64 {
+            say(2, vec![lock as u64]);
+            0
+        }
+        let (mut w, mut dice) = (World::new(), Dice(21));
+        // SAFETY: the engine's function and ours with a pool made here.
+        unsafe {
+            let old = [instead(0x4B40, locked as *const ()), instead(0x4D9_DAB0, unlocked as *const ())];
+            let mut seen = [0; 3];
+            for case in 0..20_000 {
+                w.clear();
+                let (pool, used, records, index) = (w.make(0x28), w.make(64), w.make(64 * 48), w.make(4));
+                put(pool, used);
+                put(pool + 0x10, records);
+                put(pool + 0x20, 48u32);
+                (0..64).for_each(|i| put(records + 48 * i, dice.roll(u32::MAX)));
+                (0..64).for_each(|i| put(used + i, dice.roll(256) as u8));
+                (0..6).for_each(|i| put(engine(pool::EMPTY) + 8 * i, dice.0.wrapping_mul(i as u64 | 1)));
+                let empty = dice.roll(3) == 0;
+                let first = if empty { 0x1_FFFF } else { u64::from(dice.roll(64)) };
+                put(pool + 0x18, first | dice.0 & !0x1_FFFF);
+                // (The engine's faults where there is still none: ours alone below.)
+                GIVEN_BACK.store(dice.roll(64) as usize, Ordering::Relaxed);
+                put(engine(pool::POOL), pool);
+                let f: extern "system" fn(usize) -> usize = std::mem::transmute(engine(0x4F3_FAD0));
+                let mut took = [0; 2];
+                let [a, b] = &mut took;
+                let calls = same(&mut w, &(case, empty), || *a = f(index), || *b = pool::take(index as *mut u32, || unreachable!(), 0));
+                assert_eq!(took[0], took[1]);
+                assert_eq!(calls.len(), if empty { 2 } else { 0 });
+                seen[usize::from(empty)] += 1;
+                if empty {
+                    put(pool + 0x18, 0x1_FFFFu64);
+                    GIVEN_BACK.store(0x1_FFFF, Ordering::Relaxed);
+                    let (mut other, none, mut number) = ([0u64; 6], 77u32, 0);
+                    let at = other.as_mut_ptr() as usize;
+                    assert_eq!(pool::take(&mut number, || at, &raw const none as usize), at);
+                    assert_eq!((number, other), (77, get(engine(pool::EMPTY))));
+                    seen[2] += 1;
+                }
+            }
+            old.into_iter().for_each(|(at, code)| put(engine(at), code));
+            println!("records: taken, taken behind the lock, {seen:?}, all the same; with none left ours gives its own");
+        }
     }
 
     #[test]
