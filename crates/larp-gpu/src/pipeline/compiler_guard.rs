@@ -49,9 +49,80 @@ fn shader_label(blob: Option<&str>) -> String {
     }
 }
 
+/// Driver compiles in flight from offline preparation ([`offline`]).
+///
+/// AMD's driver compiler (`amdxc64`) can crash with more than eight
+/// compiles at once (larp #208). Offline preparation used to honour that
+/// by running at most eight threads, each translating a shader on the CPU
+/// and then compiling it in the driver, so on a CPU with more cores the
+/// translation waited on the driver's limit too. The limit is held here, at
+/// the driver call itself, instead: any number of threads may translate,
+/// and at most the adapter's cap (`HostPolicy::pipeline_worker_cap`) are in
+/// the driver. An explicit worker count ([`offline_jobs_asked`]) is
+/// honoured past the cap as before, as a run's `LARP_PIPELINE_WORKERS` is.
+struct InFlight {
+    busy: std::sync::Mutex<usize>,
+    free: std::sync::Condvar,
+}
+
+/// One compile admitted by [`InFlight::enter`], given back when dropped
+/// (on unwind too).
+struct Admitted<'a>(&'a InFlight);
+
+impl InFlight {
+    const fn new() -> Self {
+        Self { busy: std::sync::Mutex::new(0), free: std::sync::Condvar::new() }
+    }
+
+    /// Waits until fewer than `most` (at least one) compiles are in flight.
+    fn enter(&self, most: usize) -> Admitted<'_> {
+        let most = most.max(1);
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        while *busy >= most {
+            busy = self.free.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        *busy += 1;
+        Admitted(self)
+    }
+}
+
+impl Drop for Admitted<'_> {
+    fn drop(&mut self) {
+        let mut busy = self.0.busy.lock().unwrap_or_else(|e| e.into_inner());
+        *busy = busy.saturating_sub(1);
+        drop(busy);
+        self.0.free.notify_one();
+    }
+}
+
+static OFFLINE_IN_FLIGHT: InFlight = InFlight::new();
+
+/// Set once offline preparation was given its worker count (`--jobs`).
+static OFFLINE_JOBS_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Offline preparation was given its worker count (`--jobs`): every one of
+/// its threads may be in the driver at once, past the adapter's cap, as an
+/// explicit count was before the cap moved to the driver call
+/// ([`OFFLINE_IN_FLIGHT`]). Call before the first pipeline is checked.
+pub fn offline_jobs_asked() {
+    OFFLINE_JOBS_ASKED.store(true, Ordering::Relaxed);
+}
+
+/// The most compiles [`offline`] lets into the driver at once: the
+/// adapter's cap, none with an explicit worker count.
+fn offline_driver_limit(cap: Option<usize>, jobs_asked: bool) -> Option<usize> {
+    cap.filter(|_| !jobs_asked)
+}
+
 /// The offline host uses the selected hardware device. WARP uses the
 /// shader crate's direct creator and never enters this function.
 pub(crate) unsafe fn offline(desc: PipelineDesc<'_>) -> Result<ID3D12PipelineState> {
+    // The offline host selected its adapter before handing out this creator.
+    let limit = offline_driver_limit(
+        crate::vendor::policy().pipeline_worker_cap,
+        OFFLINE_JOBS_ASKED.load(Ordering::Relaxed),
+    );
+    let _admitted = limit.map(|most| OFFLINE_IN_FLIGHT.enter(most));
     #[cfg(feature = "diagnostics")]
     tracing::trace!(shaders = %shader_label(None), "offline pipeline: entering driver");
     // SAFETY: the offline host keeps the descriptor and its data live.
@@ -331,6 +402,66 @@ mod tests {
             assert_eq!(attempts, 2);
             assert!(super::REQUEST.get().is_none());
         }
+    }
+
+    #[test]
+    fn offline_driver_compiles_in_flight_never_pass_the_cap() {
+        use super::InFlight;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        const CAP: usize = 3;
+        let gate = InFlight::new();
+        let (now, most, done) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..12 {
+                s.spawn(|| {
+                    for _ in 0..20 {
+                        let _admitted = gate.enter(CAP);
+                        let inside = now.fetch_add(1, Ordering::SeqCst) + 1;
+                        most.fetch_max(inside, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_micros(200));
+                        now.fetch_sub(1, Ordering::SeqCst);
+                        done.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(done.load(Ordering::SeqCst), 12 * 20);
+        assert!((1..=CAP).contains(&most.load(Ordering::SeqCst)), "never more than the cap in flight");
+        assert_eq!(*gate.busy.lock().unwrap(), 0);
+        // The cap itself is admitted at once; one more waits until a place is free.
+        let held: Vec<_> = (0..CAP).map(|_| gate.enter(CAP)).collect();
+        let entered = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                let _admitted = gate.enter(CAP);
+                entered.store(true, Ordering::SeqCst);
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!entered.load(Ordering::SeqCst), "a compile past the cap was admitted");
+            drop(held);
+            waiter.join().unwrap();
+        });
+        assert!(entered.load(Ordering::SeqCst));
+        assert_eq!(*gate.busy.lock().unwrap(), 0);
+        // A compile that unwinds gives its place back.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _admitted = gate.enter(1);
+            panic!("driver call unwound");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(*gate.busy.lock().unwrap_or_else(|e| e.into_inner()), 0);
+        // A cap of zero admits one at a time rather than none.
+        drop(gate.enter(0));
+    }
+
+    #[test]
+    fn an_explicit_offline_worker_count_passes_the_adapter_cap() {
+        use super::offline_driver_limit;
+        assert_eq!(offline_driver_limit(Some(8), false), Some(8));
+        assert_eq!(offline_driver_limit(Some(8), true), None);
+        assert_eq!(offline_driver_limit(None, false), None);
+        assert_eq!(offline_driver_limit(None, true), None);
     }
 
     #[test]

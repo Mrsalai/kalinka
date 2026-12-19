@@ -1619,6 +1619,17 @@ pub(crate) fn pool_workers(logical: usize) -> usize {
     if logical <= 16 { 2 } else { (logical / 6).clamp(3, 4) }
 }
 
+/// `LARP_MIP_THREADS=<1..=8>`: the workers of each of the two mip pools
+/// (host texture creation and loaded-texture detiling), in place of
+/// [`pool_workers`], as `LARP_TEXEVENT_THREADS` is for the texture readers
+/// (`crate::texevents`). Anything else keeps the default.
+fn mip_pool_workers(logical: usize, setting: Option<&str>) -> usize {
+    setting
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|n| (1..=8).contains(n))
+        .unwrap_or_else(|| pool_workers(logical))
+}
+
 struct WorkQueue<T> {
     capacity: usize,
     state: Mutex<QueueState<T>>,
@@ -1685,7 +1696,9 @@ impl<T: Send + 'static> Workers<T> {
         let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
         let queue = Arc::new(WorkQueue::new(capacity));
         let mut started = false;
-        for i in 0..pool_workers(logical) {
+        let workers = mip_pool_workers(logical, std::env::var("LARP_MIP_THREADS").ok().as_deref());
+        tracing::info!(pool = name, workers, logical, "mip workers: starting");
+        for i in 0..workers {
             let jobs = queue.clone();
             let label = format!("{name}-{i}");
             let builder = std::thread::Builder::new().name(label.clone());
@@ -1721,6 +1734,19 @@ mod work_queue_tests {
         assert_eq!(pool_workers(18), 3);
         assert_eq!(pool_workers(24), 4);
         assert_eq!(pool_workers(64), 4);
+    }
+
+    #[test]
+    fn mip_threads_override_takes_one_to_eight_and_otherwise_keeps_the_default() {
+        assert_eq!(mip_pool_workers(16, None), 2);
+        assert_eq!(mip_pool_workers(24, None), 4);
+        assert_eq!(mip_pool_workers(16, Some("4")), 4);
+        assert_eq!(mip_pool_workers(16, Some(" 3 ")), 3);
+        assert_eq!(mip_pool_workers(16, Some("1")), 1);
+        assert_eq!(mip_pool_workers(16, Some("8")), 8);
+        for ignored in ["0", "9", "-1", "", "four", "2.5"] {
+            assert_eq!(mip_pool_workers(16, Some(ignored)), 2, "{ignored:?}");
+        }
     }
 
     #[test]

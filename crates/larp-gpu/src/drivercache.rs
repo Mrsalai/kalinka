@@ -196,9 +196,20 @@ fn is_driver_cache(path: &str) -> bool {
     path.to_ascii_lowercase().contains("\\nvidia\\dxcache\\")
 }
 
+/// Only NVIDIA's driver keeps its shader cache in the files [`is_driver_cache`]
+/// looks for. On any other selected adapter every look would walk the whole
+/// address space and find nothing, so no worker starts. Before an adapter is
+/// selected (`None`) the worker starts as it always did.
+fn worker_wanted(selected: Option<crate::vendor::Vendor>) -> bool {
+    selected.is_none_or(|vendor| vendor == crate::vendor::Vendor::Nvidia)
+}
+
 /// Called before pipeline workers start and from periodic host maintenance.
 /// Publish the pending check before an idle worker can be delayed by compilation.
 pub(crate) fn start() {
+    if !worker_wanted(crate::vendor::selected().then(|| crate::vendor::policy().vendor)) {
+        return;
+    }
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
         let value = std::env::var("LARP_DRIVER_CACHE_TRIM").ok();
@@ -853,6 +864,16 @@ mod tests {
         timer.completed(next);
         assert_eq!(timer.delay(next, false), None);
         assert_eq!(timer.delay(next + Duration::from_secs(600), true), Some(BurstTimer::DEBOUNCE));
+    }
+
+    #[test]
+    fn no_dxcache_worker_on_a_selected_non_nvidia_adapter() {
+        use crate::vendor::Vendor;
+        assert!(worker_wanted(None));
+        assert!(worker_wanted(Some(Vendor::Nvidia)));
+        assert!(!worker_wanted(Some(Vendor::Amd)));
+        assert!(!worker_wanted(Some(Vendor::Intel)));
+        assert!(!worker_wanted(Some(Vendor::Other(0x1234))));
     }
 
     #[test]

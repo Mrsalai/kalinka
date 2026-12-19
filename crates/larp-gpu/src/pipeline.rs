@@ -1306,7 +1306,7 @@ pub(crate) mod samplers;
 mod make;
 mod manifest;
 
-pub use host::compiler_guard::with_offline_shader;
+pub use host::compiler_guard::{offline_jobs_asked, with_offline_shader};
 
 /// App-owned crash reporting. Only the request key identifies work at queue
 /// admission. Blob name, descriptor kind and load/make belong to one attempt.

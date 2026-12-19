@@ -214,7 +214,8 @@ enum Command {
         #[arg(long, value_enum)]
         prepare_mode: Option<translate::PrepareMode>,
         /// Worker threads. Pipeline checks default to 3/4 of logical CPUs,
-        /// capped at 24 (8 on AMD). Low memory can reduce concurrency.
+        /// capped at 24; on AMD 8 of them compile in the driver at once
+        /// unless this is set. Low memory can reduce concurrency.
         #[arg(long)]
         jobs: Option<usize>,
     },

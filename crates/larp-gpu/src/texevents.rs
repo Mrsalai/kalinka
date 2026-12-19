@@ -1370,6 +1370,7 @@ fn texture_shards() -> &'static [Arc<Shard>] {
     POOL.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
         let count = texture_threads(logical, std::env::var("LARP_TEXEVENT_THREADS").ok().as_deref());
+        tracing::info!(readers = count, logical, "texture events: starting readers");
         let mut shards = Vec::with_capacity(count);
         for i in 0..count {
             let shard = Arc::new(Shard::default());
