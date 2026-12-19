@@ -18056,6 +18056,9 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
+            if xefg {
+                crate::xefg::order_graphics_before(&self.queues[crate::queues::GRAPHICS]);
+            }
             let flown = match slot {
                 Some(i) => {
                     let flown = self.execute_own(copy);
@@ -18095,7 +18098,7 @@ impl Host {
                 presented(p.swap_chain.Present(sync_interval, flags));
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {
-                    crate::xefg::order_graphics_after(&self.queues[crate::queues::GRAPHICS]);
+                    crate::xefg::interpolation_done();
                     crate::xefg::after_present();
                 }
                 if flown != 0 {

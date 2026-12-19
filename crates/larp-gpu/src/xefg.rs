@@ -223,14 +223,23 @@ pub(crate) fn reserves_latency() -> bool {
 /// Interpolation queue + fence while XeFG runs on a compute queue: before
 /// each present that queue waits for everything sent to the graphics queue
 /// so far (the frame and the copies of its depth, motion vectors and picture
-/// it reads); right after Present the graphics queue waits for the
-/// interpolation to finish, so the title's next frame can reuse the frame's
-/// inputs and the layer's resource pool is not recycled while compute still
-/// reads it. No single queue gives that ordering implicitly any more.
+/// it reads). After Present that queue signals the fence behind the
+/// interpolation lists; the graphics queue waits for that signal only when
+/// the next frame's present copy is submitted ([`order_graphics_before`]),
+/// behind the next frame's own rendering work — never right after Present,
+/// which would serialize the graphics queue with the interpolation and
+/// defeat the own queue. At the copy/tag point the wait covers the present
+/// list, XeFG's internal frame buffers and the layer's resource pool, while
+/// the title's next frame still overlaps the interpolation. No single queue
+/// gives that ordering implicitly any more.
 struct ComputePath {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     value: AtomicU64,
+    /// Value signalled on `queue` behind the last present's interpolation
+    /// (0 before the first); the graphics queue waits for it before the next
+    /// present copy is submitted.
+    done: AtomicU64,
 }
 static COMPUTE_PATH: OnceLock<Option<ComputePath>> = OnceLock::new();
 
@@ -330,6 +339,7 @@ fn make_compute_path(
             queue: host_compute.clone(),
             fence,
             value: AtomicU64::new(0),
+            done: AtomicU64::new(0),
         });
     }
     // QueueMode::Own: a HIGH-priority compute queue of its own, like the title's async compute.
@@ -356,6 +366,7 @@ fn make_compute_path(
                 queue,
                 fence,
                 value: AtomicU64::new(0),
+                done: AtomicU64::new(0),
             })
         }
         _ => {
@@ -387,17 +398,36 @@ pub(crate) fn order_after(graphics: &ID3D12CommandQueue) {
 }
 
 /// Right after Present on a compute queue: that queue signals this fence
-/// behind the interpolation lists it ran, and `graphics` waits for them
-/// before anything sent to it later (the title's next frame, the layer's
-/// copies and pool reuse) can touch the inputs they read. No-op on the
-/// graphics queue path. Values alternate with [`order_after`] on one fence,
-/// so each direction's Signal is queued before the other's Wait.
-pub(crate) fn order_graphics_after(graphics: &ID3D12CommandQueue) {
+/// behind the interpolation lists it ran. The graphics queue does not wait
+/// here; [`order_graphics_before`] puts the wait at the next frame's present
+/// copy so the next frame's rendering overlaps the interpolation. No-op on
+/// the graphics queue path. Values alternate with [`order_after`] on one
+/// fence, so each direction's Signal is queued before the other's Wait.
+pub(crate) fn interpolation_done() {
     let Some(path) = compute_path() else { return };
     let value = path.value.fetch_add(1, Relaxed) + 1;
+    // SAFETY: live queue and fence of one device.
+    if let Err(error) = unsafe { path.queue.Signal(&path.fence, value) } {
+        tracing::warn!(%error, "XeFG: the compute queue could not signal interpolation done");
+        return;
+    }
+    path.done.store(value, Release);
+}
+
+/// Before the present copy is submitted on the graphics queue: wait for the
+/// previous frame's interpolation, behind this frame's already-submitted
+/// rendering work. Orders the present copy, XeFG's internal frame buffers
+/// and layer/pool reuse behind the compute queue without serializing the
+/// whole frame. No-op before the first interpolation and on the graphics
+/// queue path.
+pub(crate) fn order_graphics_before(graphics: &ID3D12CommandQueue) {
+    let Some(path) = compute_path() else { return };
+    let done = path.done.load(Acquire);
+    if done == 0 {
+        return;
+    }
     // SAFETY: live queues and fence of one device.
-    let ordered = unsafe { path.queue.Signal(&path.fence, value).and_then(|()| graphics.Wait(&path.fence, value)) };
-    if let Err(error) = ordered {
+    if let Err(error) = unsafe { graphics.Wait(&path.fence, done) } {
         tracing::warn!(%error, "XeFG: the graphics queue could not be put behind the interpolation");
     }
 }
