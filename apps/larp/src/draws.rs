@@ -8,22 +8,31 @@
 //! the draw state (`00032520`) or only the bindings (`00032130`), by what
 //! changed. Then it is one call of the list. Without a pipeline bound
 //! (+0x32148 of the context) nothing is drawn.
+//!
+//! `LARP_NATIVE_GRAPHICS=packet`: what changed and what is drawn go to the list
+//! as one thing ([`Packet`]).
 
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+use larp_hle::native::graphics::{Draw, Packet};
 
 use crate::compute::{SEND_BARRIERS, arguments_at, arguments_of, collect, engine, execute, get, list_of, method, put};
 
 const STATE: usize = 0x3_2520;
 const BINDINGS: usize = 0x3_2130;
+/// Whether each draw is given to the list whole.
+static PACKETS: AtomicBool = AtomicBool::new(false);
 /// Signatures of one indexed draw, one draw and one mesh dispatch.
 const DRAWS: [usize; 3] = [0x75E_75D8, 0x75E_75E0, 0x75E_75F8];
 
-/// Before a draw of `context`. Its open list; none without a pipeline.
-unsafe fn prepare(context: usize) -> Option<usize> {
+/// Before a draw of `context`. Its open list, with what is to be given to it
+/// with the draw if it takes packets; none without a pipeline.
+unsafe fn prepare(context: usize) -> Option<(usize, Option<Packet>)> {
     // SAFETY: the context of this thread; the engine's functions with their
     // arguments.
     unsafe {
         let list = list_of(context);
+        let mut packet = (PACKETS.load(Relaxed) && Packet::taken_by(list)).then(Packet::draw);
         let bits = collect(context, 0);
         let now = get::<u64>(context + 0x1_2520);
         const BOTH: u64 = 0x70_0000_F0FF;
@@ -32,9 +41,13 @@ unsafe fn prepare(context: usize) -> Option<usize> {
             put(context + 0x20, 0u64);
             put(context + 0x1_2528, get::<u64>(context + 0x1_2528) | more);
             put(context + 0x1_2520, 0u64);
-            let flush: extern "system" fn(usize, u64) =
-                std::mem::transmute(engine(if now & !BOTH != 0 { STATE } else { BINDINGS }));
-            flush(context, now | more);
+            let all = now & !BOTH != 0;
+            if let Some(packet) = &mut packet {
+                crate::drawstate::flush_packet(context, list, all, now | more, packet);
+            } else {
+                let flush: extern "system" fn(usize, u64) = std::mem::transmute(engine(if all { STATE } else { BINDINGS }));
+                flush(context, now | more);
+            }
         }
         if bits & BOTH != 0 {
             put(context + 0x1_2528, get::<u64>(context + 0x1_2528) | BOTH);
@@ -42,7 +55,22 @@ unsafe fn prepare(context: usize) -> Option<usize> {
         put(context + 0x1_21A4, 1u8);
         let barriers: extern "system" fn(usize) -> u64 = std::mem::transmute(engine(SEND_BARRIERS));
         barriers(context + 0x1_2780);
-        (get::<u64>(context + 0x3_2148) != 0).then_some(list)
+        if get::<u64>(context + 0x3_2148) != 0 {
+            return Some((list, packet));
+        }
+        // (The context counts it as stated.)
+        if let Some(packet) = packet {
+            packet.record_state(list);
+        }
+        None
+    }
+}
+
+/// Runs `draw` on `list`: with `packet` if there is one, else by `call`.
+fn run(list: usize, packet: Option<Packet>, draw: Draw, call: impl FnOnce()) {
+    match packet {
+        Some(packet) => packet.record_draw(list, draw),
+        None => call(),
     }
 }
 
@@ -53,8 +81,10 @@ extern "system" fn indexed(context: usize, indices: u32, first: u32, base: i32) 
 extern "system" fn instanced(context: usize, indices: u32, instances: u32, first: u32, base: i32) {
     // SAFETY: called as the engine calls its function.
     unsafe {
-        if let Some(list) = prepare(context) {
-            method!(list, 0x68, u32, u32, u32, i32, u32)(list, indices, instances, first, base, 0);
+        if let Some((list, packet)) = prepare(context) {
+            run(list, packet, Draw::Indexed { indices, instances, first, base }, || {
+                method!(list, 0x68, u32, u32, u32, i32, u32)(list, indices, instances, first, base, 0);
+            });
         }
     }
 }
@@ -71,8 +101,10 @@ extern "system" fn vertices(context: usize, count: u32, instances: u32, first: u
             6 => (FAN, count.wrapping_mul(3).wrapping_sub(6)),
             0x13 => (QUADS, count.wrapping_mul(6) / 4),
             _ => {
-                if let Some(list) = prepare(context) {
-                    method!(list, 0x60, u32, u32, u32, u32)(list, count, instances, first, 0);
+                if let Some((list, packet)) = prepare(context) {
+                    run(list, packet, Draw::Vertices { count, instances, first }, || {
+                        method!(list, 0x60, u32, u32, u32, u32)(list, count, instances, first, 0);
+                    });
                 }
                 return;
             }
@@ -87,8 +119,10 @@ extern "system" fn vertices(context: usize, count: u32, instances: u32, first: u
         if before != buffer {
             bind(buffer);
         }
-        if let Some(list) = prepare(context) {
-            method!(list, 0x68, u32, u32, u32, u32, u32)(list, indices, instances, 0, first, 0);
+        if let Some((list, packet)) = prepare(context) {
+            run(list, packet, Draw::Indexed { indices, instances, first: 0, base: first as i32 }, || {
+                method!(list, 0x68, u32, u32, u32, u32, u32)(list, indices, instances, 0, first, 0);
+            });
         }
         if get::<usize>(context + INDICES) != before {
             bind(before);
@@ -99,8 +133,10 @@ extern "system" fn vertices(context: usize, count: u32, instances: u32, first: u
 extern "system" fn mesh(context: usize, groups: u32) {
     // SAFETY: as above.
     unsafe {
-        if let Some(list) = prepare(context) {
-            method!(list, 0x408, u32, u32, u32)(list, groups, 1, 1);
+        if let Some((list, packet)) = prepare(context) {
+            run(list, packet, Draw::Mesh(groups), || {
+                method!(list, 0x408, u32, u32, u32)(list, groups, 1, 1);
+            });
         }
     }
 }
@@ -109,9 +145,12 @@ extern "system" fn mesh(context: usize, groups: u32) {
 extern "system" fn indirect<const KIND: usize>(context: usize, buffer: usize, offset: u32) {
     // SAFETY: as above, and the buffer object passed.
     unsafe {
-        if let Some(list) = prepare(context) {
-            let (resource, at) = arguments_of(buffer, offset);
-            execute(list, DRAWS[KIND], resource, at);
+        if let Some((list, packet)) = prepare(context) {
+            let (resource, offset) = arguments_of(buffer, offset);
+            let signature = get::<usize>(engine(DRAWS[KIND]));
+            run(list, packet, Draw::Record { signature, resource, offset }, || {
+                execute(list, DRAWS[KIND], resource, offset);
+            });
         }
     }
 }
@@ -120,9 +159,12 @@ extern "system" fn indirect<const KIND: usize>(context: usize, buffer: usize, of
 extern "system" fn indirect_at<const KIND: usize>(context: usize, address: u64) {
     // SAFETY: as above.
     unsafe {
-        if let Some(list) = prepare(context) {
-            let (resource, at) = arguments_at(address);
-            execute(list, DRAWS[KIND], resource, at);
+        if let Some((list, packet)) = prepare(context) {
+            let (resource, offset) = arguments_at(address);
+            let signature = get::<usize>(engine(DRAWS[KIND]));
+            run(list, packet, Draw::Record { signature, resource, offset }, || {
+                execute(list, DRAWS[KIND], resource, offset);
+            });
         }
     }
 }
@@ -135,7 +177,11 @@ const MESH: &[u8] = &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28];
 
 /// Replaces them in the image at `base`, the build `crate::graphics` knows.
 /// Call before the title runs.
-pub fn install(base: usize) {
+pub fn install(base: usize, packets: bool) {
+    PACKETS.store(packets, Relaxed);
+    if packets {
+        tracing::info!("native graphics: each draw is given to the list as one packet");
+    }
     static ORIGINAL: [AtomicUsize; 10] = [const { AtomicUsize::new(0) }; 10];
     let hooks: [(usize, &'static [u8], usize); 10] = [
         (0xB_FA70, FOUR, vertices as *const () as usize),
