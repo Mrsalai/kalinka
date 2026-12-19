@@ -238,8 +238,13 @@ impl HostPolicy {
                 && compiler_guard(amd, wine, setting("LARP_COMPILER_GUARD").as_deref()),
             pipeline_worker_cap: amd.then_some(8),
             probe_large_heap: probe_large_heap(wine, amd, setting("LARP_UNCAPPED_VIEWS").as_deref()),
-            radeon_descriptor_holds: amd
-                || setting("LARP_DESCRIPTOR_HOLDS").is_some_and(|v| v.trim() == "1"),
+            // (On NVIDIA too since a run of four scenes made 150,268 slots of
+            // buffers null while lists that may pick them were under way.)
+            radeon_descriptor_holds: match setting("LARP_DESCRIPTOR_HOLDS").as_deref().map(str::trim) {
+                Some("1") => true,
+                Some("0" | "count") => amd,
+                _ => amd || native_nvidia,
+            },
             no_background_work: swaps_bound_shaders(version),
             cbv_stride_word: amd,
             tiles_after_copies: new_tiles_after_copies(amd, setting("LARP_TILES_AFTER_COPIES").as_deref()),
@@ -600,6 +605,19 @@ mod tests {
     }
 
     #[test]
+    fn freed_slots_are_held_unless_only_counted() {
+        let holds = |pci, value: &str| {
+            HostPolicy::detect(Vendor::from(pci), 0x2684, "", false, || None, |key| {
+                (key == "LARP_DESCRIPTOR_HOLDS").then(|| value.to_owned()).ok_or(VarError::NotPresent)
+            })
+            .radeon_descriptor_holds
+        };
+        assert_eq!(["", "1", "0", "count"].map(|v| holds(NVIDIA, v)), [true, true, false, false]);
+        assert_eq!(["", "1", "0", "count"].map(|v| holds(AMD, v)), [true; 4]);
+        assert_eq!(["", "1"].map(|v| holds(0x8086, v)), [false, true]);
+    }
+
+    #[test]
     fn new_mappings_default_to_copy_ordering_only_on_amd() {
         for setting in [None, Some(""), Some("unknown")] {
             assert!(new_tiles_after_copies(true, setting));
@@ -848,11 +866,11 @@ mod tests {
                 assert_eq!(p.probe_large_heap, !wine && !amd);
                 assert_eq!(p.tiled_alias_allowed, !wine && !amd);
                 assert_eq!(p.static_sampler_order_nvidia, nv && !wine);
+                assert_eq!(p.radeon_descriptor_holds, amd || nv && !wine);
                 assert_eq!(p.adaptive_driver_cache, nv && !wine);
                 assert!(!p.shadow_od);
                 for flag in [
                     p.bvh_fences,
-                    p.radeon_descriptor_holds,
                     p.cbv_stride_word,
                     p.drop_unbuilt_rt,
                     p.keep_blas_compaction,
