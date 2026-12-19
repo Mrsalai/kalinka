@@ -89,8 +89,8 @@ pub enum Target {
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`larp_hle::population`).
     TrafficDensity,
-    /// Live reduction of the picture's yellow cast (`larp_gpu::color_filter`).
-    ColorFilter,
+    /// How much whiter the game's sunlight is made (`larp_hle::sunlight`).
+    WhiterSunlight,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
@@ -139,8 +139,8 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
+            Target::WhiterSunlight => Some("0%"),
             Target::PerfAlerts => Some("auto"),
-            Target::ColorFilter => Some("0%"),
             Target::StickCurve(_) => Some("linear"),
             Target::DrawScale
             | Target::CrowdDensity
@@ -176,7 +176,7 @@ impl Target {
             | Target::HdrPaperWhite
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::ColorFilter
+            | Target::WhiterSunlight
             | Target::PanelScale
             | Target::RainFix
             | Target::PerfAlerts
@@ -442,7 +442,7 @@ const HDR_LEVELS: &[Choice] = numbers![
 /// Nits for the interface's white on an HDR10 output (BT.2408 puts it at 203).
 const HDR_PAPER_WHITES: &[Choice] = numbers![80, 100, 120, 150, 180, 203, 250, 300, 400, 500];
 
-const COLOR_FILTER_REDUCTION: &[Choice] = &[
+const WHITER_SUNLIGHT: &[Choice] = &[
     c("0%", 0.0),
     c("25%", 25.0),
     c("50%", 50.0),
@@ -783,14 +783,14 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
-        key: "color_filter",
+        key: "whiter_sunlight",
         page: Page::Picture,
-        label: "Colour filter",
-        about: "Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% gives the strongest correction.",
-        target: Target::ColorFilter,
-        choices: COLOR_FILTER_REDUCTION,
+        label: "Whiter sunlight",
+        about: "Game build 1.0.2.1 only. Turns the game's yellow sun and warm picture towards white. 0% leaves them as they are.",
+        target: Target::WhiterSunlight,
+        choices: WHITER_SUNLIGHT,
         when: When::Now,
-        env: Some("LARP_COLOR_FILTER"),
+        env: Some("LARP_WHITER_SUNLIGHT"),
     },
     Setting {
         key: "vignette",
@@ -1230,19 +1230,6 @@ mod tests {
             assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only(), "{key}");
             assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{key}");
         }
-    }
-
-    #[test]
-    fn color_filter_is_a_live_opt_in_picture_setting() {
-        let def = SETTINGS.iter().find(|s| s.key == "color_filter").unwrap();
-        assert_eq!(def.page, Page::Picture);
-        assert_eq!(def.target, Target::ColorFilter);
-        assert_eq!(def.when, When::Now);
-        assert_eq!(def.target.layer_default(), Some("0%"));
-        assert_eq!(def.choices, COLOR_FILTER_REDUCTION);
-        assert_eq!(def.env, Some("LARP_COLOR_FILTER"));
-        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
-        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
     }
 
     #[test]

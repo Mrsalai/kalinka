@@ -1296,6 +1296,7 @@ pub struct Hooks {
     /// The aim and speed vignette's two blocks (`apps/larp` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     pub population: Option<Population>,
+    pub sunlight: Option<Sunlight>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2206,6 +2207,28 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    sunlight: Some(Sunlight {
+        // push rbp; push r15; push r14; push r13.
+        layers: Function {
+            rva: 0x52A_99C0,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            rip_relative: &[],
+        },
+        // sub rsp, 78h; vmovaps [rsp+60h], xmm9.
+        grade: Function {
+            rva: 0x49_6BF0,
+            entry: &[0x48, 0x83, 0xEC, 0x78, 0xC5, 0x78, 0x29, 0x4C, 0x24, 0x60],
+            rip_relative: &[],
+        },
+        frame: 0xAB4_8D40,
+        names: 0x764_B2C8,
+        name_count: 0x764_B2D0,
+        variables: [
+            0xEB32_E536, 0x53D5_B682, 0x0E17_2B06, // light_dir_col_r, _g, _b
+            0x77B1_B6BC, 0xD64A_73F0, 0x559A_F293,
+            0x9130_F059, 0x9C27_E2F7, // color_temperature_target, _tint
+        ],
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2330,6 +2353,26 @@ impl AimVignette {
         let [(aim, a), (fast, f)] = self.guards;
         [aim + a.len() - 2, fast + f.len() - 2]
     }
+}
+
+/// The sun's colour and the picture's colour temperature, timecycle variables of the game (`larp_hle::sunlight`).
+#[derive(Debug, Clone, Copy)]
+pub struct Sunlight {
+    /// What puts the modifiers on the variables, the last step of the frame's timecycle update: called with 0,
+    /// then with 1, nothing returned. VISE finds the update itself (title+0x52A9590) by its first bytes, which
+    /// a detour there would change.
+    pub layers: Function,
+    /// What copies the colour temperature for the picture, inside the second call of `layers`: no arguments, nothing returned.
+    pub grade: Function,
+    /// The frame's array of variables, a float each.
+    pub frame: usize,
+    /// A pointer to the table of variable names: pairs of a name's joaat hash and its place in `frame`.
+    pub names: usize,
+    /// The table's 16-bit count.
+    pub name_count: usize,
+    /// Name hashes: the sun's red, green and blue, those of the second directional light
+    /// (the game uses it in place of the first in some scenes), and the colour temperature and its tint.
+    pub variables: [u32; 8],
 }
 
 /// Population density getter functions in the title executable (`larp_hle::population`),
