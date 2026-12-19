@@ -97,6 +97,7 @@
 //! instance array).
 
 pub(crate) mod counted;
+pub(crate) mod pairs;
 mod prebuild;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -2598,8 +2599,6 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     if let (Some(t), Some(k)) = (title, u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program)) {
         with(&BOUND_TOPS, |m| m.insert((k, view), t));
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = view;
     let ready = made();
     let Some(ready) = ready else {
         count(hash, P_DROPPED);
@@ -2613,6 +2612,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         return None;
     };
     list.note_rt_read();
+    pairs::traced(title, hash, view);
     let pool = ready.copies.gpu;
     if let Some(title) = title {
         let held = readers(title, list.id());
@@ -3574,6 +3574,9 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     let retired = slot_owners(&mut slots, epoch, &mut held);
     drop(retired);
     let shown = slots.iter().filter(|slot| slot.now.is_some()).count();
+    for slot in slots.iter().filter(|slot| slot.now.is_some()) {
+        pairs::traced(Some(slot.title), hash, pairs::FROM_HEAP);
+    }
     for slot in slots {
         match slot.now {
             Some(SlotNow::Generation(g)) => keep_generation(list, g),
