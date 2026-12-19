@@ -135,6 +135,7 @@ unsafe fn layout(base: usize) -> Option<Layout> {
             }
             at += block;
         }
+        crate::rebuilt::as_original(base, &mut code, &mut functions);
         Some(Layout { code, functions, pointers })
     }
 }

@@ -898,7 +898,7 @@ unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -
                         return None;
                     }
                     let vtbl = (comp as *const u64).read_unaligned();
-                    if !ptr_ok(vtbl) || ((vtbl + 0x28) as *const u64).read_unaligned() != (base + HUD_STD_STATE_VFN) as u64 {
+                    if !ptr_ok(vtbl) || ((vtbl + 0x28) as *const u64).read_unaligned() != larp_loader::rebuilt::to_new(base + HUD_STD_STATE_VFN) as u64 {
                         return None;
                     }
                     if ((comp + 0x3a) as *const u8).read() != 2 || ((comp + 0x38) as *const u16).read_unaligned() != 0 {

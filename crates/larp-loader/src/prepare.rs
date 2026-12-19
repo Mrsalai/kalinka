@@ -22,12 +22,17 @@ pub struct PreparedImage {
     pub bytes: Vec<u8>,
     /// BLAKE3 of the original bytes: identifies the exact build.
     pub original_hash: blake3::Hash,
+    /// BLAKE3 of the file `bytes` was made of: the original, or a rebuilt
+    /// image of it.
+    pub file_hash: blake3::Hash,
+    /// Where the code of a rebuilt image went (`crate::rebuilt`).
+    pub rebuilt: Option<crate::rebuilt::Map>,
 }
 
 impl PreparedImage {
-    /// File name for the patched copy, unique per original build.
+    /// File name for the patched copy, unique per file it was made of.
     pub fn file_name(&self) -> String {
-        format!("larp-image-{}.dll", &self.original_hash.to_hex()[..16])
+        format!("larp-image-{}.dll", &self.file_hash.to_hex()[..16])
     }
 }
 
@@ -108,10 +113,13 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         }
     }
 
+    let hash = blake3::hash(original);
     Ok(PreparedImage {
         info,
         bytes,
-        original_hash: blake3::hash(original),
+        original_hash: hash,
+        file_hash: hash,
+        rebuilt: None,
     })
 }
 
