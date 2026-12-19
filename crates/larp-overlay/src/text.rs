@@ -3,10 +3,10 @@
 use crate::canvas::Canvas;
 use crate::geometry::Point;
 use crate::theme::Rgb;
-use ab_glyph::{Font, FontRef, FontVec, Glyph, GlyphId, OutlinedGlyph, point};
+use ab_glyph::{Font, FontRef, GlyphId, point};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::LazyLock;
 
 /// The instances of Archivo the overlays use (weight, width).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -60,60 +60,41 @@ impl Face {
 }
 
 
-/// A font the overlay can draw from: one of the embedded Archivo faces
-/// (slot 0) or a system fallback for characters Archivo's Latin subset lacks
-/// (Cyrillic, CJK). Fallbacks are loaded once from the OS fonts; when none is
-/// available the primary face's `?` box stands in.
-pub(crate) enum AnyFont {
-    Primary(&'static FontRef<'static>),
-    Fallback(&'static FontVec),
+// Keep one backing buffer per file. All faces in a TTC borrow the same bytes.
+struct FontFile {
+    data: Vec<u8>,
+    indices: &'static [u32],
 }
 
-impl AnyFont {
-    fn h_advance(&self, g: GlyphId) -> f32 {
-        match self { Self::Primary(f) => f.h_advance_unscaled(g), Self::Fallback(f) => f.h_advance_unscaled(g) }
-    }
-    fn kern(&self, a: GlyphId, b: GlyphId) -> f32 {
-        match self { Self::Primary(f) => f.kern_unscaled(a, b), Self::Fallback(f) => f.kern_unscaled(a, b) }
-    }
-    fn height(&self) -> f32 {
-        match self { Self::Primary(f) => f.height_unscaled(), Self::Fallback(f) => f.height_unscaled() }
-    }
-    fn units_per_em(&self) -> f32 {
-        match self { Self::Primary(f) => f.units_per_em().unwrap_or(EM), Self::Fallback(f) => f.units_per_em().unwrap_or(EM) }
-    }
-    fn outline(&self, g: Glyph) -> Option<OutlinedGlyph> {
-        match self { Self::Primary(f) => f.outline_glyph(g), Self::Fallback(f) => f.outline_glyph(g) }
+impl FontFile {
+    fn faces(&self) -> impl Iterator<Item = FontRef<'_>> {
+        self.indices.iter().filter_map(|&index| {
+            FontRef::try_from_slice_and_index(&self.data, index).ok()
+        })
     }
 }
 
-fn fallback_fonts() -> &'static [FontVec] {
-    static FONTS: OnceLock<Vec<FontVec>> = OnceLock::new();
-    FONTS.get_or_init(|| {
-        let mut fonts = Vec::new();
-        let mut try_file = |path: &str, indices: &[u32]| {
-            let Ok(data) = std::fs::read(path) else { return };
-            if indices.is_empty() {
-                if let Ok(f) = FontVec::try_from_vec(data) { fonts.push(f); }
-            } else {
-                for &i in indices {
-                    if let Ok(f) = FontVec::try_from_vec_and_index(data.clone(), i) { fonts.push(f); }
-                }
+fn fallback_fonts() -> &'static [FontRef<'static>] {
+    static FILES: LazyLock<Vec<FontFile>> = LazyLock::new(|| {
+        let mut files = Vec::new();
+        let mut try_file = |path: &str, indices: &'static [u32]| {
+            if let Ok(data) = std::fs::read(path) {
+                files.push(FontFile { data, indices });
             }
         };
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_owned());
         let fonts_dir = std::path::Path::new(&windir).join("Fonts");
         let p = |name: &str| fonts_dir.join(name).to_string_lossy().into_owned();
         // Latin extended / Cyrillic first; Chinese after.
-        try_file(&p("segoeui.ttf"), &[]);
+        try_file(&p("segoeui.ttf"), &[0]);
         try_file(&p("msyh.ttc"), &[0, 1]);
         try_file(&p("simsun.ttc"), &[0]);
-        try_file(&p("arial.ttf"), &[]);
+        try_file(&p("arial.ttf"), &[0]);
         for path in [
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         ] {
-            try_file(path, &[]);
+            try_file(path, &[0]);
         }
         for path in [
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -121,18 +102,31 @@ fn fallback_fonts() -> &'static [FontVec] {
         ] {
             try_file(path, &[0, 1]);
         }
-        fonts
-    })
+        files
+    });
+    static FONTS: LazyLock<Vec<FontRef<'static>>> =
+        LazyLock::new(|| FILES.iter().flat_map(FontFile::faces).collect());
+    &FONTS
 }
 
-fn font_for(face: Face, slot: u8) -> AnyFont {
+#[test]
+fn fallback_faces_share_bytes_and_skip_invalid_indices() {
+    let file = FontFile {
+        data: include_bytes!("../assets/Regular.ttf").to_vec(),
+        indices: &[0, 1, 0],
+    };
+    let faces: Vec<_> = file.faces().collect();
+    assert_eq!(faces.len(), 2);
+    for face in faces {
+        assert_eq!(face.font_data().as_ptr(), file.data.as_ptr());
+    }
+}
+
+fn font_for(face: Face, slot: u8) -> &'static FontRef<'static> {
     if slot == 0 {
-        return AnyFont::Primary(face.font());
+        return face.font();
     }
-    match fallback_fonts().get((slot - 1) as usize) {
-        Some(f) => AnyFont::Fallback(f),
-        None => AnyFont::Primary(face.font()),
-    }
+    fallback_fonts().get((slot - 1) as usize).unwrap_or_else(|| face.font())
 }
 
 /// Finds a font for `c`: the primary face, else the first fallback with the
@@ -193,14 +187,14 @@ impl Pen {
         let (slot, id) = find_glyph(self.face, c);
         if let Some((prev_slot, prev)) = self.previous.replace((slot, id)) {
             if prev_slot == slot {
-                self.advance += font_for(self.face, slot).kern(prev, id) + self.tracking;
+                self.advance += font_for(self.face, slot).kern_unscaled(prev, id) + self.tracking;
             }
         }
         let x = self.width();
         let f = font_for(self.face, slot);
         // Normalise fallback advances to the 1000-unit em the design uses.
-        let em_scale = if slot == 0 { 1.0 } else { EM / f.units_per_em() };
-        self.advance += f.h_advance(id) * em_scale;
+        let em_scale = if slot == 0 { 1.0 } else { EM / f.units_per_em().unwrap_or(EM) };
+        self.advance += f.h_advance_unscaled(id) * em_scale;
         (Mark::Glyph { font: slot, glyph: id }, x)
     }
 }
@@ -303,10 +297,10 @@ impl Mask {
     fn rasterize(key: Key) -> Self {
         let font = font_for(key.face, key.font);
         // ab_glyph's scale is the font's line height, not the em size.
-        let em = if key.font == 0 { EM } else { font.units_per_em() };
-        let scale = f32::from_bits(key.size_bits) * font.height() / em;
+        let em = if key.font == 0 { EM } else { font.units_per_em().unwrap_or(EM) };
+        let scale = f32::from_bits(key.size_bits) * font.height_unscaled() / em;
         let glyph = key.glyph.with_scale_and_position(scale, point(f32::from(key.quarter) * 0.25, 0.0));
-        let Some(outline) = font.outline(glyph) else {
+        let Some(outline) = font.outline_glyph(glyph) else {
             return Self::default(); // Spaces.
         };
         let bounds = outline.px_bounds();
