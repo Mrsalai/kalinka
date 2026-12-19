@@ -797,7 +797,11 @@ pub(crate) struct Exported {
 /// of that icon in each look (`classes`: the class of each look of
 /// [`LOOKS`]) and show the one whose marker the probe answers with, frame
 /// by frame.
-fn live_classes(abc: &mut Abc, numbers: &[(u32, Vec<Vec<u8>>)]) -> Option<()> {
+fn live_classes(
+    abc: &mut Abc,
+    numbers: &[(u32, Vec<Vec<u8>>)],
+    aliases: &[(u32, Vec<u8>)],
+) -> Option<()> {
     let object = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..1]);
     let sprite = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..6]);
     let markers: Vec<u32> = LOOK_MARKERS
@@ -819,7 +823,7 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, Vec<Vec<u8>>)]) -> Option<()> {
         if !numbers.iter().any(|(_, classes)| classes.len() == count) {
             continue;
         }
-        live_base(abc, numbers, &sprite, &markers[..count], base_name)?;
+        live_base(abc, numbers, aliases, &sprite, &markers[..count], base_name)?;
     }
     Some(())
 }
@@ -827,6 +831,7 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, Vec<Vec<u8>>)]) -> Option<()> {
 fn live_base(
     abc: &mut Abc,
     numbers: &[(u32, Vec<Vec<u8>>)],
+    aliases: &[(u32, Vec<u8>)],
     sprite: &[u32],
     markers: &[u32],
     base_name: &[u8],
@@ -840,6 +845,7 @@ fn live_base(
     let current_slot = abc.qname(b"", b"larpCurrent");
     let frame = abc.qname(b"", b"larpFrame");
     let add_child = abc.qname(b"", b"addChild");
+    let remove_children = abc.qname(b"", b"removeChildren");
     let add_listener = abc.qname(b"", b"addEventListener");
     let enter_frame = abc.string(b"enterFrame");
     let domain = abc.qname(b"flash.system", b"ApplicationDomain");
@@ -850,7 +856,16 @@ fn live_base(
     // constructor(looks..., probe): an instance of each, added as
     // children; the frame handler run now and on every frame (a weak
     // listener, so the icon is not kept alive by it).
-    let mut code = Code::new().getlocal(0).pushscope().getlocal(0).constructsuper(0);
+    let mut code = Code::new()
+        .getlocal(0)
+        .pushscope()
+        .getlocal(0)
+        .constructsuper(0)
+        // Asset-linkage instances start with the original timeline's
+        // pictures. Keep those pictures as a fallback for consumers that
+        // do not execute AS3, but replace them before adding live children.
+        .getlocal(0)
+        .callpropvoid(remove_children, 0);
     for (index, &slot) in slots.iter().enumerate() {
         code = code.getlocal(0).getlocal(index as u8 + 1).construct(0).setproperty(slot);
     }
@@ -928,21 +943,31 @@ fn live_base(
         if classes.len() != count {
             continue;
         }
-        let name = abc.class_name(&icon_class(LIVE_PLATFORM, *number))?;
-        let mut code = Code::new().getlocal(0).pushscope().getlocal(0);
-        for class in classes {
-            let class = abc.class_name(class)?;
-            code = code.getlex(class);
+        // The live class, and (once the lookup hook is placed) the title's
+        // original exported names too, so cached tooltips follow the device.
+        let live_name = icon_class(LIVE_PLATFORM, *number);
+        for full in std::iter::once(live_name.as_slice()).chain(
+            aliases
+                .iter()
+                .filter(|(n, _)| n == number)
+                .map(|(_, name)| name.as_slice()),
+        ) {
+            let name = abc.class_name(full)?;
+            let mut code = Code::new().getlocal(0).pushscope().getlocal(0);
+            for class in classes {
+                let class = abc.class_name(class)?;
+                code = code.getlex(class);
+            }
+            let probe = if count == 3 { abc.string(LOOK_PROBE) } else { abc.string(&cap_probe(*number)?) };
+            code = code.pushstring(probe).constructsuper(count as u32 + 1).returnvoid();
+            let constructor = Body {
+                parameters: 0,
+                max_stack: count as u32 + 2,
+                locals: 1,
+                code,
+            };
+            abc.class(name, &live_ancestry, constructor, &[], Vec::new())?;
         }
-        let probe = if count == 3 { abc.string(LOOK_PROBE) } else { abc.string(&cap_probe(*number)?) };
-        code = code.pushstring(probe).constructsuper(count as u32 + 1).returnvoid();
-        let constructor = Body {
-            parameters: 0,
-            max_stack: count as u32 + 2,
-            locals: 1,
-            code,
-        };
-        abc.class(name, &live_ancestry, constructor, &[], Vec::new())?;
     }
     Some(())
 }
@@ -986,6 +1011,7 @@ pub(crate) fn with_alternates(
     base: &[u8],
     looks: &[(Option<Style>, &[u8])],
     driving: Option<&[u8]>,
+    link_originals: bool,
 ) -> Result<(Vec<u8>, Vec<Exported>), Refusal> {
     let movie = Movie::parse(base).ok_or(Refusal::NotIconMovie)?;
     let read: Vec<(Option<Style>, Icons)> = looks
@@ -1077,9 +1103,28 @@ pub(crate) fn with_alternates(
             (number, classes)
         })
         .collect();
-    live_classes(&mut abc, &live).ok_or(Refusal::Unreadable)?;
+    let aliases: Vec<(u32, Vec<u8>)> = if link_originals {
+        movie
+            .classes()
+            .ok_or(Refusal::Unreadable)?
+            .into_iter()
+            .filter_map(|(_, name)| {
+                name.strip_prefix(ICON_CLASS)?;
+                let number = icon_number(name).filter(|&n| n < u64::BITS && any & (1 << n) != 0)?;
+                Some((number, name.to_vec()))
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    live_classes(&mut abc, &live, &aliases).ok_or(Refusal::Unreadable)?;
     let abc = abc.do_abc().ok_or(Refusal::Unreadable)?;
-    let combined = movie.with_sprite_copies(&copies, &abc).ok_or(Refusal::Unreadable)?;
+    let names: Vec<&[u8]> = aliases.iter().map(|(_, name)| name.as_slice()).collect();
+    let combined = movie
+        .with_sprite_copies(&copies, &abc, &names)
+        .ok_or(Refusal::Unreadable)?;
     Ok((combined, exported))
 }
 
@@ -1803,7 +1848,7 @@ mod tests {
         ];
         let draw = |glyph: &dyn Fn(char) -> Option<Glyph>| {
             let driving = draw_key_caps(&own, glyph, &|c| labels_for(Some(&bindings), c)).unwrap();
-            super::with_alternates(&keys, &looks, Some(&driving)).unwrap().0
+            super::with_alternates(&keys, &looks, Some(&driving), false).unwrap().0
         };
         let combined = draw(&square);
         let movie = Movie::parse(&combined).unwrap();
@@ -1857,6 +1902,84 @@ mod tests {
     }
 
     #[test]
+    fn original_asset_linkage_gets_live_classes_and_stock_fallback_geometry() {
+        use super::fixtures::tag;
+        use super::{Abc, ICON_CLASS, Style, icon_class, live_classes, with_alternates};
+        use larp_formats::gfx::Movie;
+        let mut own = super::playstation::tests::title_like();
+        let mut original_abc = Abc::new();
+        original_abc
+            .sprite_asset(&icon_class(b"platform_xbsx", 30))
+            .unwrap();
+        // Put a real original class definition into the fixture.
+        own.truncate(own.len() - tag(0, &[]).len());
+        own.extend(tag(82, &original_abc.do_abc().unwrap()));
+        own.extend(tag(0, &[]));
+        let len = own.len() as u32;
+        own[4..8].copy_from_slice(&len.to_le_bytes());
+        let keys = Style::KeyCaps.redraw(&own, &square).unwrap();
+        let ps = Style::PlayStation.redraw(&own, &square).unwrap();
+        let looks = [
+            (None, own.as_slice()),
+            (Some(Style::KeyCaps), &keys),
+            (Some(Style::PlayStation), &ps),
+        ];
+        let (combined, exported) = with_alternates(&own, &looks, None, true).unwrap();
+        let movie = Movie::parse(&combined).unwrap();
+        let original = Movie::parse(&own).unwrap();
+        assert!(exported.iter().all(|look| look.numbers & (1 << 30) != 0));
+        assert!(
+            combined
+                .windows(b"LarpStored_Main_Button_30".len())
+                .any(|s| s == b"LarpStored_Main_Button_30"),
+            "old AS3 definition moved aside"
+        );
+        for (id, class) in original.classes().unwrap() {
+            assert!(
+                movie.classes().unwrap().contains(&(id, class)),
+                "existing linkage and character ids retained"
+            );
+        }
+        for id in [3000, 3001, 3002] {
+            assert_eq!(
+                movie.shape_look(id),
+                original.shape_look(id),
+                "non-AS3 consumers retain Xbox, not keyboard shapes"
+            );
+        }
+        assert_ne!(
+            movie.shape_look(3000),
+            Movie::parse(&keys).unwrap().shape_look(3000)
+        );
+
+        // The replacement definitions include both dynamic-lookup and
+        // original-linkage classes, sharing the same three-style base.
+        let classes = super::LOOKS.map(|style| icon_class(super::alternate_platform(style), 30));
+        let mut abc = Abc::new();
+        live_classes(
+            &mut abc,
+            &[(30, classes.to_vec())],
+            &[(30, [ICON_CLASS, b"30"].concat())],
+        )
+        .unwrap();
+        let body = abc.do_abc().unwrap();
+        for word in [
+            b"platform_xbsx.input_icons".as_slice(),
+            b"platform_live.input_icons",
+            b"removeChildren",
+            b"enterFrame",
+            b"larp_look.Current",
+            b"larpLook2",
+        ] {
+            assert!(
+                body.windows(word.len()).any(|s| s == word),
+                "missing {}",
+                String::from_utf8_lossy(word)
+            );
+        }
+    }
+
+    #[test]
     fn the_served_icon_movie_exports_every_look_under_its_own_classes() {
         use larp_formats::gfx::{Change, Movie};
 
@@ -1867,7 +1990,7 @@ mod tests {
         let keys = Style::KeyCaps.redraw(&own, &square).unwrap();
         let looks: [(Option<Style>, &[u8]); 2] = [(None, &own), (Some(Style::KeyCaps), &keys)];
 
-        let (combined, exported) = with_alternates(&keys, &looks, Some(&keys)).unwrap();
+        let (combined, exported) = with_alternates(&keys, &looks, Some(&keys), false).unwrap();
 
         let movie = Movie::parse(&combined).expect("a whole movie, its length in its header");
         let classes = movie.classes().unwrap();

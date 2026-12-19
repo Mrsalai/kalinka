@@ -458,12 +458,20 @@ impl<'a> Movie<'a> {
     /// exported under its class name, with `abc` (a `DoABC` body, as
     /// [`crate::abc::Abc`] makes) defining those classes. The new tags
     /// go before the first `ShowFrame` (or the end, in a movie without
-    /// one); every other tag is as it was. `None`
+    /// one). `live_classes` names existing asset classes replaced by `abc`:
+    /// their old ABC QNames are moved aside, and their original asset
+    /// bindings are emitted after the replacement classes are defined.
+    /// Every other tag is as it was. `None`
     /// when a sprite is not one `DefineSprite` of its movie, places anything
     /// but shapes each defined once there, uses `PlaceObject3`, or the ids
     /// run out.
     #[must_use]
-    pub fn with_sprite_copies(&self, copies: &[SpriteCopy], abc: &[u8]) -> Option<Vec<u8>> {
+    pub fn with_sprite_copies(
+        &self,
+        copies: &[SpriteCopy],
+        abc: &[u8],
+        live_classes: &[&[u8]],
+    ) -> Option<Vec<u8>> {
         let mut next = self.highest_character()?.checked_add(1)?;
         let mut take = || {
             let id = next;
@@ -531,9 +539,29 @@ impl<'a> Movie<'a> {
             .or_else(|| self.tags.iter().find(|tag| tag.code == END))?
             .start;
         let mut out = Vec::with_capacity(self.bytes.len() + added.len());
-        out.extend(self.bytes.get(..show_frame)?);
-        out.extend(added);
-        out.extend(self.bytes.get(show_frame..)?);
+        let mut bindings = Vec::new();
+        out.extend(self.bytes.get(..self.first)?);
+        for tag in &self.tags {
+            if tag.start == show_frame {
+                out.extend(&added);
+                out.append(&mut bindings);
+            }
+            let raw = self.bytes.get(tag.start..tag.body.end)?;
+            if !live_classes.is_empty()
+                && tag.start < show_frame
+                && matches!(tag.code, EXPORT_ASSETS | SYMBOL_CLASS)
+            {
+                bindings.extend(raw);
+            } else if !live_classes.is_empty() && tag.code == DO_ABC {
+                let renamed = crate::abc::rename_asset_classes(
+                    self.bytes.get(tag.body.clone())?,
+                    live_classes,
+                )?;
+                out.extend(tag_bytes(DO_ABC, &renamed)?);
+            } else {
+                out.extend(raw);
+            }
+        }
         let len = u32::try_from(out.len()).ok()?.to_le_bytes();
         out.get_mut(4..8)?.copy_from_slice(&len);
         Some(out)
@@ -1078,7 +1106,7 @@ mod tests {
             };
 
             assert_eq!(parsed.sprites(), None);
-            assert_eq!(dest.with_sprite_copies(&[copy], &[]), None);
+            assert_eq!(dest.with_sprite_copies(&[copy], &[], &[]), None);
         }
     }
 
@@ -1107,7 +1135,7 @@ mod tests {
             };
 
             assert_eq!(parsed.sprites(), None);
-            assert_eq!(parsed.with_sprite_copies(&[copy], &[]), None);
+            assert_eq!(parsed.with_sprite_copies(&[copy], &[], &[]), None);
         }
     }
 
@@ -1139,7 +1167,7 @@ mod tests {
         };
         let abc = [0xAB; 70];
 
-        let copied = parsed.with_sprite_copies(&[copy], &abc).unwrap();
+        let copied = parsed.with_sprite_copies(&[copy], &abc, &[]).unwrap();
 
         // The shape is copied once as 4 and the sprite as 5, which the
         // tables name; a body of 63 bytes or more has a long header.
@@ -1182,7 +1210,7 @@ mod tests {
                 sprite,
                 class: class.to_vec(),
             };
-            parsed.with_sprite_copies(&[copy], &[])
+            parsed.with_sprite_copies(&[copy], &[], &[])
         };
 
         assert!(copied(6, b"icons.Copy").is_some());
@@ -1211,7 +1239,7 @@ mod tests {
             class: b"icons.Copy".to_vec(),
         };
 
-        let copied = parsed.with_sprite_copies(&[copy], &[]).unwrap();
+        let copied = parsed.with_sprite_copies(&[copy], &[], &[]).unwrap();
 
         let copied = Movie::parse(&copied).unwrap();
         let sprites = copied.sprites().unwrap();
@@ -1239,7 +1267,7 @@ mod tests {
                 sprite: 3,
                 class: b"icons.Copy".to_vec(),
             };
-            let out = parsed.with_sprite_copies(&[copy], &[]).unwrap();
+            let out = parsed.with_sprite_copies(&[copy], &[], &[]).unwrap();
             let copied = Movie::parse(&out).unwrap();
             assert_eq!(copied.classes(), Some(vec![(8, &b"icons.Copy"[..])]));
             assert_eq!(copied.sprites().unwrap()[1].id, 8);
@@ -1257,7 +1285,7 @@ mod tests {
         ] {
             let bytes = movie(&[broken, tag(END, &[])]);
             let parsed = Movie::parse(&bytes).unwrap();
-            assert_eq!(parsed.with_sprite_copies(&[], &[]), None);
+            assert_eq!(parsed.with_sprite_copies(&[], &[], &[]), None);
         }
     }
 
