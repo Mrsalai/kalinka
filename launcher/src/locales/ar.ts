@@ -779,6 +779,7 @@ export default {
   "Console: Series S": "جهاز الألعاب: Series S",
   "Context interact, partner menu, and headlights fallback (E or Right).": "التفاعل حسب السياق وقائمة الشريك وتشغيل المصابيح الأمامية بمفتاح بديل (E أو السهم الأيمن).",
   "Controller remappers": "برامج إعادة تعيين أزرار وحدة التحكم",
+  "DSX is running, but no second controller is visible, so VODKA does not read each press twice. Keep it open if you want its remapping.": "يعمل DSX حاليًا، ولكن لا تظهر وحدة تحكم ثانية، لذا لا يقرأ VODKA كل ضغطة مرتين. أبقِه مفتوحًا إذا أردت الاستفادة من إعادة تعيين أزراره.",
   "Controls": "عناصر التحكم",
   "Cool neutral dark": "داكن محايد بلمسة باردة",
   "Copied": "تم النسخ",

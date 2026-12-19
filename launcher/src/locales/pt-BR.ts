@@ -779,6 +779,7 @@ export default {
   "Console: Series S": "Console: Series S",
   "Context interact, partner menu, and headlights fallback (E or Right).": "Ação contextual, menu do parceiro e comando alternativo dos faróis (E ou seta para a direita).",
   "Controller remappers": "Remapeadores de controle",
+  "DSX is running, but no second controller is visible, so VODKA does not read each press twice. Keep it open if you want its remapping.": "O DSX está em execução, mas nenhum segundo controle está visível, então o VODKA não lê cada comando duas vezes. Deixe-o aberto se quiser o remapeamento dele.",
   "Controls": "Controles",
   "Cool neutral dark": "Tom escuro neutro e frio",
   "Copied": "Copiado",

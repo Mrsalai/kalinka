@@ -33,7 +33,7 @@ fn windows_check_ids_and_fix_metadata() {
         hags_check(Some(1)),
         check_game_files(root),
         check_shader_replace(&Config::default(), root),
-        check_controllers(&["ds4windows.exe".into()]),
+        check_controllers(&["ds4windows.exe".into()], Some(1)),
         check_overlays(&["rtss.exe".into()]).unwrap(),
         check_memory(&facts, Path::new("")),
     ];

@@ -646,6 +646,7 @@ function requiredMessages() {
     "Backup already exists. Please retry the import.",
     "AMD shader compiler crashed (0xC0000005). Update your Radeon driver. If it happens again, share launcher.log.",
     "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.",
+    "DSX is running, but no second controller is visible, so VODKA does not read each press twice. Keep it open if you want its remapping.",
   ]) {
     assert.ok(nativeSources.includes(JSON.stringify(message)), 'Native message changed: ' + message)
     required.add(message)
@@ -1079,6 +1080,8 @@ test('catalogs cover launcher controls, messages and runtime descriptions', asyn
     assert.notEqual(backendText('Custom, up to 42 GB.'), 'Custom, up to 42 GB.')
     assert.notEqual(backendText('The cache folder does not exist yet. Prepare shaders first.'), 'The cache folder does not exist yet. Prepare shaders first.')
     assert.notEqual(backendText('The game could not read packs.rpf. Verify your game files and try again.'), 'The game could not read packs.rpf. Verify your game files and try again.')
+    assert.equal(backendText('DSX is running, but no second controller is visible, so VODKA does not read each press twice. Keep it open if you want its remapping.'),
+      t('DSX is running, but no second controller is visible, so VODKA does not read each press twice. Keep it open if you want its remapping.'), code)
     assert.equal(backendText('untouched diagnostic 0x1234'), 'untouched diagnostic 0x1234')
     const trap = 'VODKA could not resolve the import libHttpClient.GDK.dll!HCInitialize (0xC0000409). See launcher.log for details.'
     const translated = backendText(trap)

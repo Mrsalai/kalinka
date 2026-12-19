@@ -795,6 +795,7 @@ export default {
   "Console: Series S": "콘솔: Series S",
   "Context interact, partner menu, and headlights fallback (E or Right).": "상호작용, 파트너 메뉴 및 예비 전조등 (E 또는 오른쪽 방향키).",
   "Controller remappers": "컨트롤러 리매핑 프로그램",
+  "DSX is running, but no second controller is visible, so VODKA does not read each press twice. Keep it open if you want its remapping.": "DSX가 실행 중이지만 두 번째 컨트롤러가 표시되지 않으므로 VODKA는 버튼 입력을 두 번 읽지 않습니다. DSX의 리매핑 기능을 원하면 열어 두세요.",
   "Controls": "조작",
   "Cool neutral dark": "차분한 뉴트럴 다크",
   "Copied": "복사됨",

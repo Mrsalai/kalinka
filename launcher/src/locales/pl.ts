@@ -779,6 +779,7 @@ export default {
   "Console: Series S": "Konsola: Series S",
   "Context interact, partner menu, and headlights fallback (E or Right).": "Interakcja zależna od sytuacji, menu partnera i dodatkowy skrót do świateł (E lub Right).",
   "Controller remappers": "Programy do zmiany przypisań kontrolera",
+  "DSX is running, but no second controller is visible, so VODKA does not read each press twice. Keep it open if you want its remapping.": "DSX działa, ale nie widać drugiego kontrolera, więc VODKA nie odczytuje każdego naciśnięcia dwa razy. Zostaw DSX otwarty, jeśli chcesz korzystać z jego zmiany przypisań.",
   "Controls": "Sterowanie",
   "Cool neutral dark": "Chłodny, neutralny ciemny motyw",
   "Copied": "Skopiowano",

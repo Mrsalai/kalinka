@@ -800,6 +800,7 @@ export default {
   "Console: Series S": "Консоль: Series S",
   "Context interact, partner menu, and headlights fallback (E or Right).": "Контекстное действие, меню напарника и запасное управление фарами (E или стрелка вправо).",
   "Controller remappers": "Программы переназначения кнопок геймпада",
+  "DSX is running, but no second controller is visible, so VODKA does not read each press twice. Keep it open if you want its remapping.": "DSX запущен, но второй геймпад не виден, поэтому VODKA не считывает каждое нажатие дважды. Оставьте его открытым, если хотите использовать переназначение кнопок.",
   "Controls": "Управление",
   "Cool neutral dark": "Холодный тёмный нейтральный тон",
   "Copied": "Скопировано",
