@@ -177,6 +177,25 @@ fn through(address: usize, way: fn(&Map, u32) -> u32) -> usize {
     LIVE.get().and_then(|live| live.rva(address).map(|rva| live.base + way(&live.map, rva) as usize)).unwrap_or(address)
 }
 
+/// For reports: where an address of a rebuilt image lies, and the address as
+/// it is. Nothing for other addresses.
+pub(crate) fn place(address: usize) -> Option<(&'static str, usize)> {
+    let live = LIVE.get()?;
+    let rva = live.rva(address)?;
+    let map = &live.map;
+    let end = map.back.last().map_or(map.text.end, |m| m.new + m.len);
+    let what = if map.text.contains(&rva) {
+        if map.unit(rva).is_some() { "old code" } else { "code that stayed" }
+    } else if map.back.first().is_some_and(|m| (m.new..end).contains(&rva)) {
+        "moved code"
+    } else if rva < end {
+        "data"
+    } else {
+        return None;
+    };
+    Some((what, rva as usize))
+}
+
 /// What a search through the image's code has to look at: the old code alone,
 /// with the function table by its addresses.
 pub(crate) fn as_original(base: usize, code: &mut Vec<Range<u32>>, functions: &mut [(u32, u32)]) {
@@ -188,10 +207,13 @@ pub(crate) fn as_original(base: usize, code: &mut Vec<Range<u32>>, functions: &m
     functions.sort_unstable();
 }
 
-/// Writes a unit of the old code, as it is now, for its place in the copy.
-/// `bytes` is the unit, `base` the image's address.
-fn carried(map: &Map, base: usize, unit: Moved, bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut out = bytes.to_vec();
+/// Writes what hooks changed in a unit of the old code into its copy.
+/// `before` and `bytes` are the unit as it was and is, `copy` the copy,
+/// `base` the image's address. Instructions no hook touched stay as the
+/// rebuild wrote them: it may have left one naming the original's address
+/// on purpose.
+fn carried(map: &Map, base: usize, unit: Moved, before: &[u8], bytes: &[u8], copy: &[u8]) -> Result<Vec<u8>> {
+    let mut out = copy.to_vec();
     let (old, new) = (base as u64 + u64::from(unit.old), base as u64 + u64::from(unit.new));
     let inside = old..old + u64::from(unit.len);
     let mut decoder = Decoder::with_ip(64, bytes, old, DecoderOptions::NONE);
@@ -200,12 +222,18 @@ fn carried(map: &Map, base: usize, unit: Moved, bytes: &[u8]) -> Result<Vec<u8>>
         // A jump of ours with its address behind it: eight bytes, no code.
         if bytes[at..].starts_with(&JUMP) && at + JUMP.len() + 8 <= bytes.len() {
             let behind = at + JUMP.len() + 8;
+            out[at..behind].copy_from_slice(&bytes[at..behind]);
             decoder.set_position(behind)?;
             decoder.set_ip(old + behind as u64);
             continue;
         }
         let i = decoder.decode();
         ensure!(!i.is_invalid(), "no instruction at title+{:#x}", unit.old as usize + at);
+        let whole = at..at + i.len();
+        if before[whole.clone()] == bytes[whole.clone()] {
+            continue;
+        }
+        out[whole.clone()].copy_from_slice(&bytes[whole]);
         let offsets = decoder.get_constant_offsets(&i);
         let (target, field, size) = if i.is_ip_rel_memory_operand() {
             (i.ip_rel_memory_address(), offsets.displacement_offset(), offsets.displacement_size())
@@ -256,14 +284,18 @@ pub(crate) unsafe fn carry_over() -> Result<()> {
             }
         }
     }
-    drop(before);
     for unit in &changed {
         let at = (unit.old - map.text.start) as usize;
-        let bytes = carried(map, live.base, *unit, &now[at..at + unit.len as usize])?;
+        let here = at..at + unit.len as usize;
         let to = live.base + unit.new as usize;
         // SAFETY: the unit's copy in the mapped image; no title code runs.
-        unsafe { write(to, &bytes) }?;
+        unsafe {
+            let copy = std::slice::from_raw_parts(to as *const u8, unit.len as usize);
+            let bytes = carried(map, live.base, *unit, &before[here.clone()], &now[here], copy)?;
+            write(to, &bytes)?;
+        }
     }
+    drop(before);
     let aimed = crate::tls::pages_of_ours(|page| aim(map, live.base, page))?;
     crate::after::aim(to_new);
 
@@ -479,12 +511,29 @@ mod tests {
         code.extend([0xFF, 0x25, 0, 0, 0, 0, 0xE8, 1, 2, 3, 4, 5, 6, 7]);
         code.push(0xCC);
         let map = map();
-        let out = carried(&map, BASE, map.moved[0], &code).unwrap();
+        // Nothing of it was there before; the copy's last byte was.
+        let out = carried(&map, BASE, map.moved[0], &[0; 32], &code, &[0xCC; 32]).unwrap();
         let field = |at: usize| i32::from_le_bytes(out[at..at + 4].try_into().unwrap());
         assert_eq!(0x9105 + field(1), 0x9000);
         assert_eq!(0x910A + field(6), 0x5000_0000);
         assert_eq!(0x9111 + field(13), 0x3000);
         assert_eq!(out[17..], code[17..]);
+    }
+
+    #[test]
+    fn what_no_hook_touched_stays_as_the_rebuild_wrote_it() {
+        // lea rax, [0x1030]; nop; the copy names the original's address.
+        let mut before = vec![0x90u8; 32];
+        before[..3].copy_from_slice(&[0x48, 0x8D, 0x05]);
+        before[3..7].copy_from_slice(&(0x1030i32 - 0x1007).to_le_bytes());
+        let mut copy = before.clone();
+        copy[3..7].copy_from_slice(&(0x1030i32 - 0x9107).to_le_bytes());
+        let mut now = before.clone();
+        now[10] = 0xF4;
+        let map = map();
+        let out = carried(&map, BASE, map.moved[0], &before, &now, &copy).unwrap();
+        copy[10] = 0xF4;
+        assert_eq!(out, copy);
     }
 
     #[test]
@@ -717,6 +766,9 @@ mod tests {
             assert!(if round == 0 { faults > 0 } else { faults == 0 });
         }
         println!("{calls} calls gave the same from both places");
-        assert!(crate::locate(second.base() + hooked.new as usize).ends_with(&format!("+{:#x}", hooked.old)));
+        let name = crate::locate(second.base() + hooked.new as usize);
+        assert!(name.ends_with(&format!("+{:#x} [moved code, now +{:#x}]", hooked.old, hooked.new)), "{name}");
+        let name = crate::locate(second.base() + data.rva as usize);
+        assert!(name.ends_with(&format!("+{:#x} [data]", data.rva)), "{name}");
     }
 }

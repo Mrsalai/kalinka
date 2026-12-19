@@ -1076,6 +1076,7 @@ fn location(address: usize) -> Text<820> {
 }
 
 fn module_of(address: usize) -> Option<Text<820>> {
+    let place = crate::rebuilt::place(address);
     let address = crate::rebuilt::to_old(address);
     let mut module: HMODULE = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
@@ -1098,7 +1099,22 @@ fn module_of(address: usize) -> Option<Text<820>> {
         let _ = text.write_char(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
     }
     let _ = write!(text, "+{:#x}", address.wrapping_sub(module as usize));
+    let _ = write!(text, "{}", Place(place, address.wrapping_sub(module as usize)));
     Some(text)
+}
+
+/// Behind an address of a rebuilt image: what lies there, and the address as
+/// it is where the one named is the original's.
+struct Place(Option<(&'static str, usize)>, usize);
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            None => Ok(()),
+            Some((what, now)) if now != self.1 => write!(f, " [{what}, now +{now:#x}]"),
+            Some((what, _)) => write!(f, " [{what}]"),
+        }
+    }
 }
 
 /// What is at `address`, for an access violation there: nothing, memory
@@ -1297,6 +1313,7 @@ mod heap_report {
 
     /// `module+rva` as [`super::locate`] writes it, or the bare address.
     pub(super) fn locate(out: &mut Line, address: usize) {
+        let place = crate::rebuilt::place(address);
         let address = crate::rebuilt::to_old(address);
         let mut name = [0u16; 128];
         if let Some(base) = image_base(address)
@@ -1307,6 +1324,7 @@ mod heap_report {
                 let _ = out.write_char(c.unwrap_or(char::REPLACEMENT_CHARACTER));
             }
             let _ = write!(out, "+{:#x}", address.wrapping_sub(base));
+            let _ = write!(out, "{}", super::Place(place, address.wrapping_sub(base)));
         } else {
             let _ = write!(out, "{address:#x}");
         }
