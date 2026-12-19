@@ -195,6 +195,19 @@ fn pipeline_keys() {
     );
 }
 
+// These two passes share the packed R32_UINT tile words with the
+// cascade shader. A new digest alone would not catch a typed-view mismatch.
+#[test]
+fn shadow_tile_words_use_an_unsigned_view() {
+    let count = include_str!("../../../shaders/replace/eae3498e6553afa8.compute.hlsl");
+    let write = include_str!("../../../shaders/replace/b8f3f7979d6bbc50.compute.hlsl");
+    assert!(count.contains("RWBuffer<uint> classBuf ="));
+    assert!(count.contains("uint val = classBuf[bufIdx];"));
+    assert!(write.contains("RWBuffer<uint> words ="));
+    assert!(write.contains("word = words[min((count << 1u) + gid, MAX_ELEMENT)];"));
+    assert!(write.contains("words[min(at, MAX_ELEMENT)] = value;"));
+}
+
 #[test]
 fn replacement_inputs() {
     // A stale build tree must not hide a source edit, addition or removal.
@@ -220,7 +233,7 @@ fn replacement_inputs() {
             section(build, "fn compile(", "fn stage_replacements(").to_owned(),
             section(build, "fn replacements()", "compile_pending(jobs,").to_owned(),
         ]),
-        "258a724a4be19cc64745aa1a3f097b0ef5c82178fec659d3033d5fdf047c71f8",
+        "cce5ffea244184ba9d035a5b41922c964e3547cd0faf899d78c4b1ccf8ac7e30",
     );
 }
 
@@ -326,6 +339,8 @@ fn shipped_replacements() {
     }
 }
 
+// Rebuilt the b8f3 and eae3 tile passes with Windows SDK 10.0.26100.0 DXC 1.9.2602.17.
+// Rebuilt the b8f3 and eae3 tile passes with Windows SDK 10.0.26100.0 DXC 1.9.2602.17.
 // Updated 926c46bab3b86bd6.compute.dxil and the 13 guarded ray-query
 // replacement shaders with Windows SDK 10.0.26100.0 DXC. Other files come from
 // the published vodka-win64.zip (SHA-256
@@ -462,7 +477,7 @@ c037f432833e5b56213caa3a5fa0e89e3aeee68d1915068bac708c524b473137  b1e1f8b58b12a8
 6ef6a2abfaaa9de4b3ab5044cc8d1fdc6829ebaee6ecfd4d8349aedd02a19bce  b1eb5db361c10621.compute.dxil
 7563c4f2a19f11f2a7cd3ff70619a2a865a43bc274cedb70fcf4378982d7f535  b58eb3ca6ee46427.compute.dxil
 a68d650b56dc0c9e07602d5956bf2a01d938e40254231dc3771727634b3d08e0  b58eb3ca6ee46427.compute.views
-bb6a0c16ec509927230f369ec1357d452dab06bb41c6f2221254439ea72e460e  b8f3f7979d6bbc50.compute.dxil
+26275448be267baf59111a1d1de1ae88f71498be3a6410dafb0ba81f47c763b9  b8f3f7979d6bbc50.compute.dxil
 58850d35d2d38b9f68b32cb3b11980fe99ef53e8dc4c7febd587661ae5c2232d  b96880482a17f632.compute.dxil
 cb9696c6a4683016dda166f310db8d77f9bd485ee01c882a39ebc3e8cd67eadd  be1e7049f0bd75d0.compute.dxil
 220e6d1292fb91d352972a030aaab3fe1aa947aecf88a556de88013bb402695d  be1e7049f0bd75d0.compute.views
@@ -494,7 +509,7 @@ f5f1da0eba05718141facfaf45ea900fcc1a233f7d27169cb8c7ed8250454bc0  e4a9f58e3acfcf
 f0813cdae4d06a4f837e9302ca1738f4205843138f75688ca9f74b510d03ffe2  e8c962358d862e3f.compute.views
 5a201898bf3d7eb68e2be76c56797e6fab17ed4376b09de23faef0e2085fee8e  e9c39e7efe3c508d.compute.dxil
 0dc50cd9ebd53cbf1627df3f7c4b3ae62f90e3dda065b1fcf6a8b41129787bd3  e9c39e7efe3c508d.compute.views
-28e2d8de7f754012c678d2fb01d4f98197f3b2a2f2e17742bb7fdf10d6e709ca  eae3498e6553afa8.compute.dxil
+8d457da061efdb026f21a17050ebff77bf47a579350680fa57d8694b93fc3992  eae3498e6553afa8.compute.dxil
 9a06085f1f4e6d55e6c842eb594b0e81b4fed132f7b750e991399568f7235f94  ecbdc68c0c21db6f.compute.dxil
 ea97f235f62c45c0e6a9ff8f7d77b4ecafce891c9738b44e35cc0bd3ae95a008  f0c91b4d2578f5bf.compute.cbvs
 ac3b69f98fd61cd8a626a9383f3727a16c81df44411bde22bb6ead2b270026a6  f0c91b4d2578f5bf.compute.dxil
