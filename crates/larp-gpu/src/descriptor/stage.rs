@@ -260,7 +260,21 @@ pub(crate) fn same_framed(a: u32, b: u32) -> bool {
         let framed = heap.framed.get(n)?.load(Acquire).cast_const();
         (!framed.is_null()).then(|| live_ref(framed)).filter(|f| f.index == index)
     };
-    of(a).zip(of(b)).is_some_and(|(a, b)| a.view == b.view)
+    of(a).zip(of(b)).is_some_and(|(a, b)| shows_the_same(&a.view, &b.view))
+}
+
+/// Whether two views of placed memory are one to the record that names them:
+/// the one made where the title made the view has the title's description of
+/// the resource, padding and all; one made again from the record has not
+/// (`crate::resource::placed_desc_key`).
+fn shows_the_same(a: &View, b: &View) -> bool {
+    match (a, b) {
+        (View::Placed(ua, ra, da), View::Placed(ub, rb, db)) => {
+            let key = crate::resource::placed_desc_key;
+            ua == ub && da == db && key(ra) == key(rb)
+        }
+        (a, b) => a == b,
+    }
 }
 
 #[inline]
@@ -3774,6 +3788,26 @@ pub(super) mod tests {
         });
         publish(42);
         assert_eq!(e.snapshot(9, None).unwrap().0 as u32, 42);
+    }
+
+    /// A typed view of per-frame memory, as the title makes it with what its
+    /// stack held in the padding, and as its record gives it back.
+    #[test]
+    fn a_view_made_again_from_its_record_shows_the_same() {
+        let resource = [1, 0xDEAD, 0, 0, 0x104, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0xBEEF];
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[2], desc[6], desc[10]) = (0x2A, 1, 0x1688, 0x41, 0x5AAF_0000);
+        let made = View::Placed(false, resource, desc);
+        let again = View::Placed(false, crate::resource::placed_desc_key(&resource), desc);
+        assert_ne!(made, again);
+        assert!(shows_the_same(&made, &again));
+        let mut other = desc;
+        other[10] += 0x100;
+        assert!(!shows_the_same(&made, &View::Placed(false, resource, other)), "other memory");
+        assert!(!shows_the_same(&made, &View::Placed(true, resource, desc)), "to write");
+        let mut wider = resource;
+        wider[4] += 4;
+        assert!(!shows_the_same(&made, &View::Placed(false, wider, desc)), "another buffer");
     }
 
     #[test]
