@@ -782,6 +782,10 @@ mod tests {
         queue_zero(&pending, &waiting, reused.needs_zero, &reused.offset, 0, reused.bytes);
         assert!(waiting.load(Acquire));
         assert_eq!(*pending.lock().unwrap(), [(0, 0, ALIGN)]);
+        // Verify non-zero sub-range offset is preserved verbatim for `subbuf` zero-fills.
+        let sub_offset = 1_536u64;
+        queue_zero(&pending, &waiting, true, &reused.offset, sub_offset, 1_536);
+        assert_eq!(*pending.lock().unwrap(), [(0, 0, ALIGN), (0, sub_offset, 1_536)]);
         let split = slot(slabs, PoolKind::Owned, ALIGN);
         assert_eq!((split.heap_id, split.offset, split.needs_zero), (id, ALIGN, true));
     }

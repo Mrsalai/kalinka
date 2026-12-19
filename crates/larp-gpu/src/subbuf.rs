@@ -276,6 +276,43 @@ static TAKEN_POOL: Mutex<PoolCore<ID3D12Resource>> = Mutex::new(PoolCore::new(&S
 static UPLOADED_DIRECT_POOL: Mutex<PoolCore<ID3D12Resource>> = Mutex::new(PoolCore::new(&STATS));
 static UPLOADED_DEFAULT_POOL: Mutex<PoolCore<ID3D12Resource>> = Mutex::new(PoolCore::new(&STATS));
 
+fn zero_and_finish_slot<T: Clone>(
+    raw: RawAlloc<T>,
+    default_heap: bool,
+    ready_fn: fn() -> u64,
+    queue_zero: impl FnOnce(&T, u64, u64) -> bool,
+) -> Option<(RawAlloc<T>, SubSlotCore<T>)> {
+    let slot = SubSlotCore {
+        arena: raw.arena.clone(),
+        slot: raw.slot,
+        ready_fn,
+    };
+    // Perform zeroing strictly AFTER dropping `pool`'s mutex so we never invert
+    // locks against `ownedslab::PENDING_ZEROS`.
+    if raw.needs_zero {
+        if default_heap {
+            if !queue_zero(&raw.arena.buffer, raw.offset, raw.slot_bytes) {
+                drop(slot);
+                return None;
+            }
+        } else if raw.arena.map != 0 {
+            let dst = (raw.arena.map + raw.offset as usize) as *mut u8;
+            // SAFETY: `finished() >= ready_after` guarantees no GPU submission reads this slot.
+            unsafe {
+                std::ptr::write_bytes(dst, 0, raw.slot_bytes as usize);
+            }
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: drains write-combining stores before publication.
+            unsafe {
+                std::arch::x86_64::_mm_sfence();
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    Some((raw, slot))
+}
+
 fn alloc_from(
     pool: &Mutex<PoolCore<ID3D12Resource>>,
     len: u64,
@@ -301,34 +338,13 @@ fn alloc_from(
         }
     };
     drop(loser);
-    let slot = SubSlot(SubSlotCore {
-        arena: raw.arena.clone(),
-        slot: raw.slot,
-        ready_fn: crate::host::started,
-    });
-    // Perform zeroing strictly AFTER dropping `pool`'s mutex so we never invert
-    // locks against `ownedslab::PENDING_ZEROS`.
-    if raw.needs_zero {
-        if default_heap {
-            if !crate::ownedslab::queue_sub_zero(&raw.arena.buffer, raw.offset, raw.slot_bytes) {
-                drop(slot);
-                return None;
-            }
-        } else if raw.arena.map != 0 {
-            let dst = (raw.arena.map + raw.offset as usize) as *mut u8;
-            // SAFETY: `finished() >= ready_after` guarantees no GPU submission reads this slot.
-            unsafe {
-                std::ptr::write_bytes(dst, 0, raw.slot_bytes as usize);
-            }
-            #[cfg(target_arch = "x86_64")]
-            // SAFETY: drains write-combining stores before publication.
-            unsafe {
-                std::arch::x86_64::_mm_sfence();
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        }
-    }
+    let (raw, slot) = zero_and_finish_slot(
+        raw,
+        default_heap,
+        crate::host::started,
+        crate::ownedslab::queue_sub_zero,
+    )?;
+    let slot = SubSlot(slot);
     let buffer = raw.arena.buffer.clone();
     let map = if raw.arena.map != 0 {
         (raw.arena.map + raw.offset as usize) as *mut u8
@@ -509,6 +525,63 @@ mod tests {
         assert_eq!(pool.bins[bin].len(), 2);
 
         drop(held);
+        pool.bins[bin].clear();
+        assert_eq!(TEST_STATS.live.load(Relaxed), 0);
+        assert_eq!(TEST_STATS.kept.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn reused_default_slot_queues_nonzero_offset_and_rolls_back_on_failure() {
+        static TEST_STATS: ArenaStats = ArenaStats {
+            live: AtomicU64::new(0),
+            kept: AtomicU64::new(0),
+        };
+        let mut pool = PoolCore::<u32>::new(&TEST_STATS);
+        let (bin, slot_bytes) = class_for(200).unwrap();
+
+        TEST_STARTED.store(5, Relaxed);
+        let a0 = pool.push_arena_and_alloc(bin, slot_bytes, 7, 0);
+        let (a0, s0) = zero_and_finish_slot(a0, true, test_started, |_, _, _| {
+            panic!("fresh slot must not queue zero fill");
+        })
+        .expect("fresh slot succeeds");
+        assert_eq!((a0.slot, a0.offset), (0, 0));
+
+        let a1 = pool.try_alloc(bin, slot_bytes, 4, true).expect("bumps slot 1");
+        let (a1, s1) = zero_and_finish_slot(a1, true, test_started, |_, _, _| {
+            panic!("fresh slot 1 must not queue zero fill");
+        })
+        .expect("fresh slot 1 succeeds");
+        assert_eq!((a1.slot, a1.offset), (1, slot_bytes));
+
+        // Return slot 1 and verify reuse queues its exact non-zero byte offset.
+        drop(s1);
+        let reused_ok = pool.try_alloc(bin, slot_bytes, 5, true).expect("reuses slot 1");
+        let mut seen = Vec::new();
+        let (reused_ok, s1_again) = zero_and_finish_slot(reused_ok, true, test_started, |buf, off, sz| {
+            seen.push((*buf, off, sz));
+            true
+        })
+        .expect("reused slot succeeds when zeroing queues");
+        assert_eq!(seen, vec![(7, slot_bytes, slot_bytes)]);
+        assert_eq!(reused_ok.offset, slot_bytes);
+
+        // If zero queuing fails, allocation returns None and the slot returns safely to the pool.
+        drop(s1_again);
+        let reused_fail = pool.try_alloc(bin, slot_bytes, 5, true).expect("reuses slot 1 again");
+        let mut failed_seen = Vec::new();
+        assert!(
+            zero_and_finish_slot(reused_fail, true, test_started, |buf, off, sz| {
+                failed_seen.push((*buf, off, sz));
+                false
+            })
+            .is_none()
+        );
+        assert_eq!(failed_seen, vec![(7, slot_bytes, slot_bytes)]);
+
+        drop((a0, a1, reused_ok, s0));
+        let retired = pool.sweep(5);
+        drop(retired);
         pool.bins[bin].clear();
         assert_eq!(TEST_STATS.live.load(Relaxed), 0);
         assert_eq!(TEST_STATS.kept.load(Relaxed), 0);

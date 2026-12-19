@@ -82,6 +82,45 @@ pub(crate) fn fed_heap_has_element_aliases() -> bool {
     FED_ELEMENT_ALIASES.load(Ordering::Acquire)
 }
 
+/// Pure span arithmetic shared by `Shadow`'s offset, bounds, and VRAM-accounting helpers.
+#[derive(Clone, Copy)]
+struct SubSpan {
+    start: u64,
+    len: u64,
+    base_offset: u64,
+    slot_bytes: u64,
+    owned: bool,
+}
+
+impl SubSpan {
+    fn vram_bytes(self) -> u64 {
+        if self.slot_bytes != 0 { self.slot_bytes } else { self.len.next_multiple_of(1 << 16) }
+    }
+
+    fn offset(self, address: u64) -> u64 {
+        self.base_offset + (address - self.start)
+    }
+
+    fn offset_in(self, address: u64) -> Option<u64> {
+        address.checked_sub(self.start).filter(|&at| at < self.len).map(|at| self.base_offset + at)
+    }
+
+    fn room(self, address: u64) -> u64 {
+        let width = if self.slot_bytes != 0 {
+            self.slot_bytes
+        } else if self.owned {
+            self.len.next_multiple_of(1 << 16)
+        } else {
+            self.len
+        };
+        (self.start + width).saturating_sub(address)
+    }
+
+    fn host_width(self, raw_width: u64) -> u64 {
+        if self.slot_bytes != 0 { self.base_offset + self.slot_bytes } else { raw_width }
+    }
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -2258,14 +2297,24 @@ impl Shadow {
         self.base_offset
     }
 
+    fn sub_span(&self) -> SubSpan {
+        SubSpan {
+            start: self.start,
+            len: self.len,
+            base_offset: self.base_offset,
+            slot_bytes: self.slot_bytes,
+            owned: self.owned,
+        }
+    }
+
     /// VRAM bytes accounted to this shadow (its `subbuf` slot size, or 64 KiB aligned length).
     fn vram_bytes(&self) -> u64 {
-        if self.slot_bytes != 0 { self.slot_bytes } else { self.len.next_multiple_of(1 << 16) }
+        self.sub_span().vram_bytes()
     }
 
     /// The offset of a title address in the copy, if it lies in it.
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
-        address.checked_sub(self.start).filter(|&at| at < self.len).map(|at| self.base_offset + at)
+        self.sub_span().offset_in(address)
     }
 
     /// Bytes from a title address to the buffer's end.
@@ -2278,14 +2327,7 @@ impl Shadow {
     /// [`Shadow::uploaded_copy`]) or inside a `subbuf` slot, so a view the
     /// host wants on 256 bytes has room past the title's last byte.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.slot_bytes != 0 {
-            self.slot_bytes
-        } else if self.owned {
-            self.len.next_multiple_of(1 << 16)
-        } else {
-            self.len
-        };
-        (self.start + width).saturating_sub(address)
+        self.sub_span().room(address)
     }
 
     /// Whether the memory behind the copy turned out not to be write-watched:
@@ -2338,7 +2380,7 @@ impl Shadow {
 
     /// Offset of a title address from the host buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        self.base_offset + (address - self.start)
+        self.sub_span().offset(address)
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
@@ -2452,7 +2494,7 @@ impl Shadow {
             let d = unsafe { self.buffer.GetDesc() };
             (d.Width, d.Flags)
         });
-        let bounded = if self.slot_bytes != 0 { self.base_offset + self.slot_bytes } else { width };
+        let bounded = self.sub_span().host_width(width);
         (bounded, flags)
     }
 
@@ -7665,5 +7707,45 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+}
+
+#[cfg(test)]
+mod subbuf_span_tests {
+    use super::SubSpan;
+
+    #[test]
+    fn subbuf_span_applies_base_offset_and_slot_bounds() {
+        let arena_bytes = 2 << 20;
+        let packed = SubSpan {
+            start: 0x10_000,
+            len: 1_024,
+            base_offset: 1_536,
+            slot_bytes: 1_536,
+            owned: true,
+        };
+        assert_eq!(packed.offset(0x10_000), 1_536);
+        assert_eq!(packed.offset(0x10_100), 1_536 + 0x100);
+        assert_eq!(packed.offset_in(0x10_000), Some(1_536));
+        assert_eq!(packed.offset_in(0x10_3ff), Some(1_536 + 0x3ff));
+        assert_eq!(packed.offset_in(0x10_400), None);
+        assert_eq!(packed.offset_in(0x0fffc), None);
+        assert_eq!(packed.room(0x10_000), 1_536);
+        assert_eq!(packed.room(0x10_400), 512);
+        assert_eq!(packed.vram_bytes(), 1_536);
+        assert_eq!(packed.host_width(arena_bytes), 3_072);
+
+        let unbacked = SubSpan {
+            start: 0x20_000,
+            len: 1_024,
+            base_offset: 0,
+            slot_bytes: 0,
+            owned: true,
+        };
+        assert_eq!(unbacked.offset(0x20_100), 0x100);
+        assert_eq!(unbacked.offset_in(0x20_100), Some(0x100));
+        assert_eq!(unbacked.room(0x20_000), 1 << 16);
+        assert_eq!(unbacked.vram_bytes(), 1 << 16);
+        assert_eq!(unbacked.host_width(arena_bytes), arena_bytes);
     }
 }
