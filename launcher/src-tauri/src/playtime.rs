@@ -127,10 +127,10 @@ impl Session {
         let Some(sample) = line.strip_prefix("VODKA_PLAYTIME_MS ") else {
             return false;
         };
-        if let Ok(value) = sample.parse::<u64>() {
-            self.active_ms = self
-                .active_ms
-                .max(value.min(self.start.elapsed().as_millis() as u64));
+        if let Ok(value) = sample.parse::<u64>()
+            && (self.active_ms..=self.start.elapsed().as_millis() as u64).contains(&value)
+        {
+            self.active_ms = value;
         }
         true
     }
@@ -258,6 +258,10 @@ mod tests {
         assert!(session.observe("VODKA_PLAYTIME_MS malformed"));
         assert_eq!(session.active_ms, 0);
         assert!(session.observe("VODKA_PLAYTIME_MS 99999999"));
-        assert!(session.active_ms <= session.start.elapsed().as_millis() as u64);
+        assert_eq!(session.active_ms, 0);
+        session.start -= Duration::from_secs(2);
+        assert!(session.observe("VODKA_PLAYTIME_MS 1000"));
+        assert!(session.observe("VODKA_PLAYTIME_MS 500"));
+        assert_eq!(session.active_ms, 1000);
     }
 }

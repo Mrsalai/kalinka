@@ -363,7 +363,7 @@ impl Runner {
 
     fn execute(
         &self,
-        mut command: Command,
+        command: Command,
         output: &mut Output,
         minimize_window: bool,
     ) -> Result<RunReport> {
@@ -373,9 +373,6 @@ impl Runner {
             .unwrap_or_default()
             .as_secs();
         let track = output.status.kind == Kind::Play && !crate::platform::WRAPPED;
-        if track {
-            command.env("LARP_PLAYTIME_TELEMETRY", "1");
-        }
         let mut running = crate::platform::RunningChild::spawn(command, &mut output.installation)?;
         let mut playtime = if track {
             match crate::playtime::Session::start(&output.app.state::<crate::Launcher>().base) {
