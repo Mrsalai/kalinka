@@ -235,6 +235,23 @@ impl State {
         kind: ResourceType,
         steady: &mut bool,
     ) -> Option<(u32, u32)> {
+        self.native_slot(list, host, staged_here, compute, (slot, entry, encoded_shape), kind, false, steady)
+    }
+
+    /// [`State::native_view`], for a bundle (`in_bundle`) too: a slot that is
+    /// copied from has its view in the PC's memory as well.
+    #[allow(clippy::too_many_arguments)]
+    fn native_slot(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        staged_here: Option<(u32, u32)>,
+        compute: bool,
+        (slot, entry, encoded_shape): (u8, u32, u8),
+        kind: ResourceType,
+        in_bundle: bool,
+        steady: &mut bool,
+    ) -> Option<(u32, u32)> {
         use crate::{descriptor::stage, slotwords};
         if mode() == Mode::Off {
             return None;
@@ -244,13 +261,19 @@ impl State {
         let (index, handle) = self.native_index(compute, slot, entry)?;
         let e = slotwords::entry(host, index, handle, stage::moved(), &self.live)?;
         let group = if kind == ResourceType::Uav { 1 } else { 0 };
-        if e.kind != slotwords::VIEW || e.group != group {
-            return None;
+        let raw = encoded_shape & 0x3F == 11;
+        match e.kind {
+            slotwords::VIEW if e.group == group => {}
+            // The engine filled it with no view: one of nothing, of the shape declared.
+            slotwords::NULL => {
+                return self.null_view_of_shape(self.view_heap_key(), host, encoded_shape, kind).map(|slot| (slot, 0));
+            }
+            slotwords::BYTES if raw && group == 0 => return self.native_raw(list, host, index, in_bundle),
+            _ => return None,
         }
         let shape = if group == 1 { (encoded_shape & 0x3F) | crate::descriptor::host::UAV_SHAPE } else { encoded_shape & 0x7F };
         let (shown, shift) = host.slot_meta(e.word);
         // (Raw bytes of per-frame memory the old way shows through a view of its own.)
-        let raw = encoded_shape & 0x3F == 11;
         if shown != shape || raw && e.framed {
             return None;
         }
@@ -273,6 +296,109 @@ impl State {
         Some((e.word, bias))
     }
 
+    /// The bound view heap, as the caches of slots name it.
+    fn view_heap_key(&self) -> usize {
+        std::ptr::from_ref(crate::descriptor::heap(self.heaps[0] as This)) as usize
+    }
+
+    /// The raw view of the graphics heap's bytes entry `index` is of, found or
+    /// made as [`State::promoted_table_view_slot`] does, from the address its
+    /// fill kept.
+    fn native_raw(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        index: u32,
+        in_bundle: bool,
+    ) -> Option<(u32, u32)> {
+        let Place::At(at) = crate::slotwords::place(index)? else { return None };
+        if !at.buffer || at.piece.is_some() {
+            return None;
+        }
+        let address = at.address()?;
+        let heap_key = self.view_heap_key();
+        let key = (heap_key, address, at.len);
+        if let Some(found) = self.fed_table_srv_cache.get(key, in_bundle) {
+            return Some(found);
+        }
+        let copy = crate::heapfeed::copy_holding(address, u64::from(at.len))?;
+        let (from, len, bias) = raw_range(copy.offset(address), copy.left(address), at.len)?;
+        hold_fed_once(&mut self.fed_held, list, copy, address, len, Who::TableSrv);
+        let slot = self.single(heap_key, host)?;
+        self.write_raw_srv(host, slot, &copy.buffer, copy.direct_lease(), from, len, in_bundle);
+        self.fed_table_srv_cache.insert(key, slot, bias, in_bundle);
+        Some((slot, bias))
+    }
+
+    /// Consecutive slots for a bundle, each entry's view by the number its
+    /// fill knew; a set met before is found again by those numbers. All of
+    /// the bundle or nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn native_bundle(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        staged_here: Option<(u32, u32)>,
+        compute: bool,
+        bundle: &crate::pipeline::host::BundlePlan,
+        kind: ResourceType,
+        shifts_out: &mut u32,
+        steady_out: &mut bool,
+    ) -> Option<u32> {
+        let mut inline: BundleSlots = [0; BUNDLE_INLINE];
+        let mut wide = Vec::new();
+        let slots = bundle_slots(bundle.count, &mut inline, &mut wide);
+        let (mut shifts, mut steady) = (0, true);
+        let all = resolve_bundle_entries(bundle, slots, &mut shifts, &mut steady, |slot, entry, shape, steady| {
+            self.native_slot(list, host, staged_here, compute, (slot, entry, shape), kind, true, steady)
+        });
+        let first = if all { self.bundle_of(host, self.view_heap_key(), kind, slots) } else { None };
+        took(Kind::Bundles, first.is_some());
+        if first.is_some() {
+            *shifts_out |= shifts;
+            *steady_out &= steady;
+        }
+        first
+    }
+
+    /// With the check, before a bundle is bound as before: each entry's slot
+    /// beside the one the old way finds for it. (Not the bundle's first slot:
+    /// the same views may have been copied elsewhere too.)
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_bundle(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap: &crate::descriptor::Heap,
+        heap_key: usize,
+        staged_here: Option<(u32, u32)>,
+        compute: bool,
+        bundle: &crate::pipeline::host::BundlePlan,
+        kind: ResourceType,
+    ) {
+        let pack = |(slot, bias): (u32, u32)| u64::from(bias) << 32 | u64::from(slot);
+        let mut missing = false;
+        for &(at, _, slot, entry, shape) in &bundle.entries {
+            let native = self.native_slot(list, host, staged_here, compute, (slot, entry, shape), kind, true, &mut true);
+            let Some(native) = native else {
+                missing = true;
+                continue;
+            };
+            let Some(old) = self.promoted_table_view_slot(
+                list, host, heap, heap_key, staged_here, compute, slot, entry, shape, kind, true, None, &mut false, &mut true,
+            ) else {
+                return;
+            };
+            if !same_view(native, old, crate::descriptor::stage::same_framed) {
+                crate::native::args::compared(Kind::Bundles, Some(pack(native)), pack(old), || {
+                    format!("register {at} of {}, table {slot} entry {entry} shape {shape:#x}", bundle.count)
+                });
+                return;
+            }
+        }
+        took(Kind::Bundles, !missing);
+    }
+
     /// Counts a view bound natively, or compares it with the old way's.
     pub(super) fn native_view_was(kind: Kind, native: Option<(u32, u32)>, used: (u32, u32), (slot, entry, shape): (u8, u32, u8)) {
         match mode() {
@@ -291,9 +417,61 @@ impl State {
     }
 }
 
+/// A raw view of `len` bytes at `offset` of a buffer that has `left` from
+/// there on: from the 16 bytes below; its offset, its bytes and how many the
+/// shader adds.
+fn raw_range(offset: u64, left: u64, len: u32) -> Option<(u64, u64, u32)> {
+    let bias = offset & 15;
+    let len = left.min(u64::from(len));
+    (len > 0).then_some((offset - bias, len + bias, bias as u32))
+}
+
+/// Whether two slots, each with the bytes its view begins early, show the
+/// same: the same slot, or a thread's own one of the same per-frame view.
+fn same_view(a: (u32, u32), b: (u32, u32), same_framed: impl Fn(u32, u32) -> bool) -> bool {
+    a.1 == b.1 && (a.0 == b.0 || same_framed(a.0, b.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_raw_view_begins_on_16_bytes_and_ends_with_its_buffer() {
+        assert_eq!(raw_range(0x120, 0x1000, 64), Some((0x120, 64, 0)));
+        assert_eq!(raw_range(0x12C, 0x1000, 64), Some((0x120, 76, 12)));
+        assert_eq!(raw_range(0x12C, 20, 64), Some((0x120, 32, 12)), "no further than the buffer");
+        assert_eq!(raw_range(0x120, 0, 64), None);
+    }
+
+    #[test]
+    fn slots_are_the_same_by_what_they_show() {
+        let framed = |a: u32, b: u32| (a, b) == (7, 9);
+        assert!(same_view((5, 4), (5, 4), framed));
+        assert!(same_view((7, 4), (9, 4), framed), "another thread's slot of the same view");
+        assert!(!same_view((7, 4), (9, 0), framed), "it begins elsewhere");
+        assert!(!same_view((7, 4), (8, 4), framed));
+    }
+
+    /// A set of slots bound before is the same run of copies, whichever way
+    /// its slots were found.
+    #[test]
+    fn a_bundle_is_found_again_by_its_slots() {
+        let mut state = State::default();
+        let slots = [3, 9, 12];
+        let mut copies = 0;
+        for _ in 0..3 {
+            let first = state.finish_bundle(&slots, 7, ResourceType::Srv, |_, s| {
+                assert_eq!(s, slots);
+                copies += 1;
+                Some(40)
+            });
+            assert_eq!(first, Some(40));
+        }
+        assert_eq!(copies, 1);
+        let other = state.finish_bundle(&slots, 7, ResourceType::Uav, |_, _| Some(50));
+        assert_eq!(other, Some(50), "views to write are no views to read");
+    }
 
     /// Some arguments are bound natively, the rest after them the old way:
     /// views still come before constants, and one unsteady spoils the stage.

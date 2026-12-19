@@ -10693,6 +10693,15 @@ impl State {
         seen_synced: &mut bool,
         steady_out: &mut bool,
     ) -> Option<u32> {
+        match args::mode() {
+            args::Mode::Off => {}
+            args::Mode::On => {
+                if let Some(first) = self.native_bundle(list, host, staged_here, compute, bundle, kind, shifts_out, steady_out) {
+                    return Some(first);
+                }
+            }
+            args::Mode::Check => self.check_bundle(list, host, heap, heap_key, staged_here, compute, bundle, kind),
+        }
         let mut records_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; BUNDLE_RECORDS];
         let can_cache_records = kind == ResourceType::Srv && staged_here.is_some() && self.flags.bundle_record_cache;
         let records: &[[u64; 4]] = if (can_cache_records || bundle.entries.len() >= 2)
@@ -10736,6 +10745,21 @@ impl State {
             return None;
         }
         *shifts_out |= shifts;
+        let first = self.bundle_of(host, heap_key, kind, slots)?;
+        if *steady_out && let Some((scope, idx)) = pending && self.bundle_scope(list, heap_key) == Some(scope) {
+            self.bundle_records.insert(idx, bundle, records, first, shifts);
+        }
+        Some(first)
+    }
+
+    /// The first of consecutive slots that show what `slots` do.
+    fn bundle_of(
+        &mut self,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        kind: ResourceType,
+        slots: &mut [u32],
+    ) -> Option<u32> {
         // A register of the range the shader does not declare: a null view.
         if slots.contains(&u32::MAX) {
             let null = if kind == ResourceType::Uav {
@@ -10756,22 +10780,17 @@ impl State {
         }
         // Each slot already has the same list lifetime as an individual
         // promoted table. All readability/ownership work above still runs.
-        let first = if self.flags.bundle_runs
+        if self.flags.bundle_runs
             && let Some(first) = contiguous_bundle(slots)
         {
             inc_promoted_more(BUNDLE_HIT, 1);
-            first
-        } else {
-            self.finish_bundle(slots, heap_key, kind, |state, sources| {
-                let first = state.bundle_run(heap_key, host, sources.len() as u32)?;
-                host.copy_bundle(first, sources);
-                Some(first)
-            })?
-        };
-        if *steady_out && let Some((scope, idx)) = pending && self.bundle_scope(list, heap_key) == Some(scope) {
-            self.bundle_records.insert(idx, bundle, records, first, shifts);
+            return Some(first);
         }
-        Some(first)
+        self.finish_bundle(slots, heap_key, kind, |state, sources| {
+            let first = state.bundle_run(heap_key, host, sources.len() as u32)?;
+            host.copy_bundle(first, sources);
+            Some(first)
+        })
     }
 
     fn finish_bundle(

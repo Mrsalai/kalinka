@@ -213,10 +213,12 @@ pub(crate) enum Kind {
     Bytes,
     View,
     Unordered,
+    Bundles,
 }
-const NAMES: [&str; 4] = ["constants", "buffers by address", "views", "unordered views"];
+const KINDS: usize = 5;
+const NAMES: [&str; KINDS] = ["constants", "buffers by address", "views", "unordered views", "bundles"];
 /// By kind: the same, others, without a native source.
-static COUNTS: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+static COUNTS: [[AtomicU64; 3]; KINDS] = [const { [const { AtomicU64::new(0) }; 3] }; KINDS];
 static SAID: AtomicU64 = AtomicU64::new(0);
 
 /// An argument bound natively, or not for want of a source.
