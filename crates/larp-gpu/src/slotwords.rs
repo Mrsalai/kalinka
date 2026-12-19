@@ -335,13 +335,16 @@ pub(crate) struct Entry {
     pub(crate) texture: bool,
     /// Of per-frame memory, which the card's buffer alone holds.
     pub(crate) framed: bool,
+    /// A bind that reads it has nothing to do for it (`stage::Quick::settled`).
+    pub(crate) settled: bool,
     /// 0: shader resource, 1: unordered access, 2: constants.
     pub(crate) group: u32,
 }
 
-const STAMP: u32 = 40;
+const STAMP: u32 = 41;
+const MOVED: u64 = u64::MAX >> STAMP;
 fn pack(kind: usize, word: u32, flags: u64, group: usize, moved: u64) -> u64 {
-    moved << STAMP | (group as u64) << 37 | flags & !SETTLED | (kind as u64 + 1) << 32 | u64::from(word)
+    moved << STAMP | (group as u64) << 37 | flags | (kind as u64 + 1) << 32 | u64::from(word)
 }
 fn kind_of(slot: u64) -> usize {
     ((slot >> 32 & 15) as usize).checked_sub(1).unwrap_or(NOT_FILLED)
@@ -356,7 +359,7 @@ fn kind_of(slot: u64) -> usize {
 fn asks_again(slot: u64, moved: u64, stands: impl FnOnce(u32) -> bool) -> bool {
     match kind_of(slot) {
         NOT_MADE => true,
-        VIEW => slot >> STAMP != moved & 0xFF_FFFF || slot & FRAMED != 0 && !stands(slot as u32),
+        VIEW => slot >> STAMP != moved & MOVED || slot & FRAMED != 0 && !stands(slot as u32),
         _ => false,
     }
 }
@@ -387,7 +390,8 @@ pub(crate) fn entry(host: &HostHeap, index: u32, handle: u64, moved: u64, live: 
             let framed = !taken.is_texture()
                 && crate::descriptor::host::buffer_range(taken.view()).is_some_and(|(at, len)| crate::heapfeed::holds(at, len));
             (kind, word) = (VIEW, taken.index());
-            flags = if taken.is_texture() { TEXTURE } else { 0 } | if framed { FRAMED } else { 0 };
+            let settled = crate::descriptor::stage::quick(&r).is_some_and(|q| q.settled && q.index == word);
+            flags = flags_of(taken.is_texture(), framed, settled);
         }
         let now = pack(kind, word, flags, (slot >> 37 & 3) as usize, moved);
         // (A fill, or another bind, that stored a number meanwhile knew a record as new or newer.)
@@ -413,7 +417,7 @@ pub(crate) fn entry(host: &HostHeap, index: u32, handle: u64, moved: u64, live: 
         }
     }
     let (kind, word) = (kind_of(slot), slot as u32);
-    Some(Entry { kind, word, texture: slot & TEXTURE != 0, framed: slot & FRAMED != 0, group: (slot >> 37 & 3) as u32 })
+    Some(Entry { kind, word, texture: slot & TEXTURE != 0, framed: slot & FRAMED != 0, settled: slot & SETTLED != 0, group: (slot >> 37 & 3) as u32 })
 }
 
 /// Writes `number` for the card by `write`, which says what is kept there
@@ -516,7 +520,7 @@ pub(crate) fn check(host: &HostHeap, shifts: bool, first: Option<u32>, words: &[
             let quick = staged.as_ref().and_then(crate::descriptor::stage::quick).map(|q| (q.index, q.carried));
             tracing::warn!(
                 "native bind: entry {at} of slot {first:?}: native {} {:#x}, list {word:#x}; framed {} stamp {:#x} of {:#x}, quick {quick:x?}, shapes {} {}, record {record:x?}, view {view:x?}",
-                KINDS[kind_of(slot)], slot as u32, slot & FRAMED != 0, slot >> STAMP, crate::descriptor::stage::moved() & 0xFF_FFFF,
+                KINDS[kind_of(slot)], slot as u32, slot & FRAMED != 0, slot >> STAMP, crate::descriptor::stage::moved() & MOVED,
                 host.slot_shape(slot as u32), host.slot_shape(word & 0x0FFF_FFFF)
             );
         }
@@ -530,9 +534,14 @@ pub(crate) fn check(host: &HostHeap, shifts: bool, first: Option<u32>, words: &[
 /// per-frame memory in the fed heap.
 const TEXTURE: u64 = 1 << 36;
 const FRAMED: u64 = 1 << 39;
-/// A bind has nothing to do for the view (`stage::Quick::settled`): not kept with
-/// the number, as it is the whole table's word that says it.
-const SETTLED: u64 = 1 << 63;
+/// A bind has nothing to do for the view (`stage::Quick::settled`): for a whole
+/// table its word says it, for a view or a bundle's entry bound alone its number.
+const SETTLED: u64 = 1 << 40;
+
+fn flags_of(texture: bool, framed: bool, settled: bool) -> u64 {
+    let flag = |is: bool, flag: u64| if is { flag } else { 0 };
+    flag(texture, TEXTURE) | flag(framed, FRAMED) | flag(settled, SETTLED)
+}
 
 /// A number as a shader reads it that takes a view's shift in its upper bits
 /// (`HostShader::packed_shifts`).
@@ -557,8 +566,7 @@ fn number(host: &HostHeap, record: [u64; 4]) -> (usize, u32, u64) {
                 // (A slot carried in the record is of a view of per-frame memory, which lies
                 // in the fed heap: the card's buffer is the only copy of it.)
                 Some(q) => {
-                    let flag = |is: bool, flag: u64| if is { flag } else { 0 };
-                    return (VIEW, q.index, flag(q.texture, TEXTURE) | flag(q.carried, FRAMED) | flag(q.settled, SETTLED));
+                    return (VIEW, q.index, flags_of(q.texture, q.carried, q.settled));
                 }
                 None => match nothing(host, &r) {
                     Some(slot) => (NULL_CONSTANTS, slot),
@@ -776,7 +784,7 @@ pub(crate) fn judge_again(host: &HostHeap, index: u32, handle: u64, moved: u64, 
     let Some([word, sets]) = f.wholes.get(index as usize) else { return };
     let was = word.load(Acquire);
     let entries = (was >> 16) as u16;
-    if was == 0 || was >> STAMP == moved & 0xFF_FFFF {
+    if was == 0 || Whole::under(was, moved) {
         return;
     }
     let ended = crate::descriptor::stage::sets_ended();
@@ -787,10 +795,7 @@ pub(crate) fn judge_again(host: &HostHeap, index: u32, handle: u64, moved: u64, 
         }
         let at = handle + u64::from(k) * 32;
         let Some(e) = entry(host, index + k, at, moved, live) else { return };
-        // (What the number does not keep is asked of the record.)
-        let (kind, _, flags) = number(host, crate::descriptor::record_words(at));
-        let flags = if kind == VIEW { flags } else { if e.framed { FRAMED } else { 0 } };
-        table.take(entry_of(e.kind, flags, e.group as usize));
+        table.take(entry_of(e.kind, flags_of(e.texture, e.framed, e.settled), e.group as usize));
     }
     sets.store(ended, Relaxed);
     // (A fill since: its word stands.)
@@ -1073,6 +1078,19 @@ mod tests {
             assert_eq!(switched(Some("compute"), with), [true, false]);
             assert_eq!(switched(Some(" all "), with), [true, true]);
             assert_eq!(switched(Some("0"), with), [false, false], "off for itself, to tell the two apart");
+        }
+    }
+
+    #[test]
+    fn what_a_number_says_stands_beside_its_stamp() {
+        for moved in [0, 1, MOVED, MOVED + 5] {
+            for flags in [0, TEXTURE, SETTLED, TEXTURE | SETTLED] {
+                let slot = pack(VIEW, u32::MAX, flags, 1, moved);
+                assert_eq!((slot as u32, kind_of(slot), slot >> 37 & 3), (u32::MAX, VIEW, 1));
+                assert_eq!(slot & (TEXTURE | FRAMED | SETTLED), flags);
+                assert!(!asks_again(slot, moved, |_| false));
+                assert!(asks_again(slot, moved + 1, |_| true), "settled or not, it stands until a view moves");
+            }
         }
     }
 

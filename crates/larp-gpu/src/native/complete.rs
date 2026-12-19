@@ -24,6 +24,10 @@
 //! at an unlock, textures another one is written in, constants in memory of the
 //! title's, and views nobody has made yet.
 //!
+//! A view or a bundle's entry bound alone, and an entry of a table that is not
+//! complete, go by the same: its number says whether it is settled, and then the
+//! list is told nothing of it.
+//!
 //! `LARP_NATIVE_COMPLETE=check` looks at the entries all the same and compares.
 
 use std::sync::OnceLock;
@@ -157,13 +161,18 @@ impl Whole {
             | Self::KNOWN
     }
 
+    /// Whether `word` was left under the count `moved`.
+    pub(crate) fn under(word: u64, moved: u64) -> bool {
+        word >> Self::STAMP == moved & 0xFF_FFFF
+    }
+
     /// The table of `word`, if it is complete now.
     pub(crate) fn of(word: u64, moved: u64) -> Result<Self, Not> {
         const ALL: [Not; 5] = [Not::Unknown, Not::NotMade, Not::Elsewhere, Not::Written, Not::Unsettled];
         if word & Self::KNOWN == 0 {
             return Err(Not::Unknown);
         }
-        if word >> Self::STAMP != moved & 0xFF_FFFF {
+        if !Self::under(word, moved) {
             return Err(Not::Moved);
         }
         match word >> 8 & 0xFF {
@@ -192,7 +201,9 @@ impl Whole {
 /// every table was; then tables judged again after a view moved.
 const DONE: usize = NOTS.len();
 const STAGES: usize = DONE + 1;
-super::tally::tally!(COUNTS, add, STAGES + 3);
+/// Then entries bound by their own number, with nothing told to the list.
+const ALONE: usize = STAGES + 3;
+super::tally::tally!(COUNTS, add, ALONE + 1);
 static CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 #[inline]
@@ -206,6 +217,11 @@ pub(crate) fn stage(whole: bool) {
     if whole {
         add(STAGES + 1, 1);
     }
+}
+
+#[inline]
+pub(crate) fn alone() {
+    add(ALONE, 1);
 }
 
 pub(crate) fn judged_again() {
@@ -239,13 +255,14 @@ pub(crate) fn report() {
     let [checked, other] = CHECKED.each_ref().map(|n| n.swap(0, Relaxed));
     let compared = if mode() == Mode::Check { format!("; entries compared {checked}, differ {other}") } else { String::new() };
     tracing::info!(
-        "native tables ({:?}): {} of {all} bound by their word alone ({:.1}%), {} of {} stages whole; looked at:{why}; judged again {}{compared}",
+        "native tables ({:?}): {} of {all} bound by their word alone ({:.1}%), {} of {} stages whole; looked at:{why}; judged again {}; entries settled by their own number {}{compared}",
         mode(),
         n[DONE],
         n[DONE] as f64 * 100.0 / all.max(1) as f64,
         n[STAGES + 1],
         n[STAGES],
-        n[STAGES + 2]
+        n[STAGES + 2],
+        n[ALONE]
     );
 }
 

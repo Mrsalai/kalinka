@@ -11486,6 +11486,18 @@ impl State {
         Some(slot)
     }
 
+    /// Whether the list need not be told of a use of entry `e`: one to read that is
+    /// settled (`crate::native::complete`).
+    #[inline]
+    fn nothing_to_tell(kind: ResourceType, e: &crate::slotwords::Entry) -> bool {
+        use crate::native::complete;
+        let settled = kind == ResourceType::Srv && e.settled && e.group == 0 && complete::mode() == complete::Mode::On;
+        if settled {
+            complete::alone();
+        }
+        settled
+    }
+
     /// The view of staged slot `n` (`word` in a list), whose record is at
     /// `handle`, made readable for this draw: the one step a first use in a
     /// list owes, as the old lists do it an entry ([`State::list_entry`]).
@@ -11640,9 +11652,10 @@ impl State {
                             return Ok(());
                         }
                         let named = state.seen.named.test(n);
-                        let ready = named
-                            && (state.seen.ready(list, n, kind, e.texture).is_some()
-                                || e.group == 0 && !e.texture && state.seen.object_closed(n, handle));
+                        let ready = Self::nothing_to_tell(kind, &e)
+                            || named
+                                && (state.seen.ready(list, n, kind, e.texture).is_some()
+                                    || e.group == 0 && !e.texture && state.seen.object_closed(n, handle));
                         if !ready
                             && !state.make_ready(list, kind, e.word, n, handle)
                             && !state.moved_and_ready(list, host, (base, slots), first + k, handle, moved, &e, kind)

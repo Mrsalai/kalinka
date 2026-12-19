@@ -424,7 +424,7 @@ impl State {
         in_bundle: bool,
         steady: &mut bool,
     ) -> Result<(u32, u32), Lack> {
-        use crate::{descriptor::stage, slotwords};
+        use crate::{descriptor::stage, native::complete, slotwords};
         slotwords::view(host, false).ok_or(Lack::Number)?;
         let (base, slots) = staged_here.ok_or(Lack::Number)?;
         let (index, handle) = self.native_index(compute, slot, entry).ok_or(Lack::Number)?;
@@ -470,6 +470,12 @@ impl State {
             return self.native_hold(list, Who::TableSrv).then_some((e.word, bias)).ok_or(Lack::Ready);
         }
         let n = stage::numbered_in(base, slots, e.word).ok_or(Lack::Number)?;
+        if e.settled && group == 0 && complete::mode() == complete::Mode::Check {
+            complete::checked(slotwords::entry_checked(host, index, handle, &e));
+        }
+        if Self::nothing_to_tell(kind, &e) {
+            return Ok((e.word, bias));
+        }
         let ready = |s: &mut Self| s.seen.named.test(n) && s.seen.ready(list, n, kind, e.texture).is_some();
         if !ready(self) {
             if !self.make_ready(list, kind, e.word, n, handle) {
