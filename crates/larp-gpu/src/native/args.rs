@@ -62,6 +62,31 @@ pub(crate) enum Place {
     At(At),
 }
 
+/// A record of a table, taken apart once for all who ask of it at a fill.
+#[derive(Clone, Copy)]
+pub(crate) enum Known {
+    /// No view of ours.
+    Nothing,
+    Constants(u64, u32),
+    /// A view of these bytes of the graphics heap, which its record carries.
+    Bytes(u64, u32, crate::descriptor::Record),
+    View(crate::descriptor::Record),
+}
+
+impl Known {
+    #[inline]
+    pub(crate) fn of(record: [u64; 4]) -> Self {
+        match crate::descriptor::record_from_words(record) {
+            None => Known::Nothing,
+            Some(DecodedRecord::Constant(address, size)) => Known::Constants(address, size),
+            Some(DecodedRecord::Staged(r)) => match crate::descriptor::stage::carried_bytes(&r) {
+                Some((at, len)) => Known::Bytes(at, len, r),
+                None => Known::View(r),
+            },
+        }
+    }
+}
+
 impl At {
     const VALID: u64 = 1 << 63;
     const CONSTANTS: u64 = 1 << 62;
@@ -73,11 +98,16 @@ impl At {
     /// graphics heap or in memory with an address of ours (`crate::pieces`:
     /// streamed buffers, and with `LARP_NATIVE` the engine's own).
     pub(crate) fn of(record: [u64; 4]) -> Option<Place> {
-        let Some(record) = crate::descriptor::record_from_words(record) else { return Some(Place::Nothing) };
-        let (address, len, buffer) = match record {
-            DecodedRecord::Constant(address, size) => (address, size, false),
-            DecodedRecord::Staged(r) => {
-                let (address, len) = crate::descriptor::stage::carried_bytes(&r).or_else(|| Self::placed(&r))?;
+        Self::of_known(&Known::of(record))
+    }
+
+    pub(crate) fn of_known(known: &Known) -> Option<Place> {
+        let (address, len, buffer) = match *known {
+            Known::Nothing => return Some(Place::Nothing),
+            Known::Constants(address, size) => (address, size, false),
+            Known::Bytes(address, len, _) => (address, len, true),
+            Known::View(ref r) => {
+                let (address, len) = Self::placed(r)?;
                 (address, len, true)
             }
         };
