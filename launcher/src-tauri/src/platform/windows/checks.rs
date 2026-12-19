@@ -509,12 +509,30 @@ const OVERLAYS: &[(&str, &str)] = &[
     ("msiafterburner.exe", "MSI Afterburner"),
 ];
 
-/// Game pads Windows lists to this process through Raw Input, or `None` if
-/// the list cannot be read. Only Generic Desktop Game Pad collections count,
-/// so keyboards, mice and vendor collections do not; XInput-capable pads are
-/// listed here too. Pads hidden from this process (HidHide) are not listed,
-/// while virtual pads such as DSX's are.
+/// Game pads this process can see, or `None` if they cannot all be counted.
+/// Raw Input lists HID game pads: DSX's virtual DualSense, DualShock,
+/// Switch and generic pads, and Xbox One/Series `IG_` pads. XInput-only pads
+/// such as Xbox 360 controllers are added from connected XInput slots. `IG_`
+/// pads are in both lists, so they are counted once. Pads hidden from this
+/// process (HidHide) are not listed.
 fn visible_game_pads() -> Option<usize> {
+    let (hid_pads, xinput_hid_pads) = raw_input_game_pads()?;
+    let xinput_pads = xinput_game_pads()?;
+    Some(distinct_game_pads(hid_pads, xinput_hid_pads, xinput_pads))
+}
+
+/// Game pads from the Raw Input HID count, its XInput `IG_` subset and the
+/// connected XInput slots. XInput-only pads are missing from the HID count;
+/// `IG_` pads are in both and must not be counted twice.
+fn distinct_game_pads(hid_pads: usize, xinput_hid_pads: usize, xinput_pads: usize) -> usize {
+    hid_pads.saturating_sub(xinput_hid_pads) + xinput_pads.max(xinput_hid_pads)
+}
+
+/// HID Game Pad collections Windows lists to this process, and how many of
+/// them are XInput `IG_` pads, or `None` if the list cannot be read. Only
+/// Generic Desktop Game Pad collections count, so keyboards, mice and vendor
+/// collections do not.
+fn raw_input_game_pads() -> Option<(usize, usize)> {
     use windows::Win32::UI::Input::{
         GetRawInputDeviceInfoW, GetRawInputDeviceList, RAWINPUTDEVICELIST, RID_DEVICE_INFO,
         RIDI_DEVICEINFO, RIM_TYPEHID,
@@ -541,6 +559,7 @@ fn visible_game_pads() -> Option<usize> {
     devices.truncate(listed as usize);
 
     let mut pads = 0;
+    let mut xinput_hid_pads = 0;
     for device in &devices {
         if device.dwType != RIM_TYPEHID {
             continue;
@@ -564,14 +583,73 @@ fn visible_game_pads() -> Option<usize> {
         if read == 0 || read == FAILED {
             return None;
         }
-        if info.dwType == RIM_TYPEHID {
-            // SAFETY: A successful RIDI_DEVICEINFO read for a HID device fills `hid`.
-            let hid = unsafe { info.Anonymous.hid };
-            if hid.usUsagePage == HID_USAGE_PAGE_GENERIC_DESKTOP
-                && hid.usUsage == HID_USAGE_GAME_PAD
-            {
-                pads += 1;
-            }
+        if info.dwType != RIM_TYPEHID {
+            continue;
+        }
+        // SAFETY: A successful RIDI_DEVICEINFO read for a HID device fills `hid`.
+        let hid = unsafe { info.Anonymous.hid };
+        if hid.usUsagePage != HID_USAGE_PAGE_GENERIC_DESKTOP || hid.usUsage != HID_USAGE_GAME_PAD {
+            continue;
+        }
+        pads += 1;
+        if raw_input_is_xinput_hid(device.hDevice)? {
+            xinput_hid_pads += 1;
+        }
+    }
+    Some((pads, xinput_hid_pads))
+}
+
+/// Whether a Raw Input HID game pad carries the `IG_` XInput GIP collection
+/// (Xbox One/Series pads), which XInput lists as a connected slot too.
+fn raw_input_is_xinput_hid(device: windows::Win32::Foundation::HANDLE) -> Option<bool> {
+    use windows::Win32::UI::Input::{GetRawInputDeviceInfoW, RIDI_DEVICENAME};
+
+    const FAILED: u32 = u32::MAX;
+    let mut chars = 0u32;
+    // SAFETY: A null buffer asks for the device path's character count, which
+    // the API writes to `chars`.
+    let queried =
+        unsafe { GetRawInputDeviceInfoW(Some(device), RIDI_DEVICENAME, None, &mut chars) };
+    if queried == FAILED || chars == 0 {
+        return None;
+    }
+    let mut name = vec![0u16; chars as usize];
+    let mut size = chars;
+    // SAFETY: `name` has `chars` UTF-16 units; the API writes at most `size`
+    // characters including the terminating null.
+    let read = unsafe {
+        GetRawInputDeviceInfoW(
+            Some(device),
+            RIDI_DEVICENAME,
+            Some(name.as_mut_ptr().cast()),
+            &mut size,
+        )
+    };
+    if read == 0 || read == FAILED {
+        return None;
+    }
+    name.truncate((size as usize).min(name.len()));
+    Some(
+        name.windows(3)
+            .any(|w| w == [u16::from(b'I'), u16::from(b'G'), u16::from(b'_')]),
+    )
+}
+
+/// Connected XInput slots (Xbox 360 and other XUSB pads, plus XInput-capable
+/// HID pads), or `None` if a slot reports an unexpected error.
+fn xinput_game_pads() -> Option<usize> {
+    use windows::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+
+    // ERROR_DEVICE_NOT_CONNECTED: the normal result for an empty slot.
+    const NOT_CONNECTED: u32 = 1167;
+    let mut pads = 0;
+    for slot in 0..4 {
+        let mut state = XINPUT_STATE::default();
+        // SAFETY: `state` is a live XINPUT_STATE that the API fills.
+        match unsafe { XInputGetState(slot, &mut state) } {
+            0 => pads += 1,
+            NOT_CONNECTED => {}
+            _ => return None,
         }
     }
     Some(pads)
@@ -1005,6 +1083,31 @@ mod tests {
             let check = check_controllers(&dsx, pads);
             assert_eq!((check.id, check.status), ("remappers", Status::Warn));
             assert!(check.detail.starts_with("DSX running: "), "{pads:?}");
+        }
+    }
+
+    #[test]
+    fn xinput_only_pads_are_counted_without_double_counting_ig_pads() {
+        // (HID Game Pads, IG_ HID pads, XInput slots) -> distinct game pads.
+        for (input, expected) in [
+            // No pad, DSX's virtual DualSense alone, a virtual XInput pad alone.
+            ((0, 0, 0), 0),
+            ((1, 0, 0), 1),
+            ((0, 0, 1), 1),
+            // DSX's virtual DualSense beside a physical controller.
+            ((1, 0, 1), 2), // Xbox 360 or another XInput-only pad.
+            ((2, 1, 1), 2), // Xbox One/Series: an IG_ HID pad and an XInput slot.
+            ((2, 1, 2), 3), // An IG_ pad and an XInput-only pad.
+            // XInput-capable pads on their own are counted once.
+            ((1, 1, 1), 1),
+            ((2, 2, 2), 2),
+            ((1, 1, 2), 2),
+        ] {
+            assert_eq!(
+                distinct_game_pads(input.0, input.1, input.2),
+                expected,
+                "{input:?}"
+            );
         }
     }
 
