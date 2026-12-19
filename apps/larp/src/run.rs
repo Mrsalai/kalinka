@@ -363,7 +363,10 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // SAFETY: the verified image is mapped and no title thread has started.
-    unsafe { crate::rsg_account::install(&hash, image.base(), rsg_account)? };
+    // An unavailable reward never stops the title.
+    if let Err(error) = unsafe { crate::rsg_account::install(&hash, image.base(), rsg_account) } {
+        tracing::warn!("RSG Account: {error:#}");
+    }
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
