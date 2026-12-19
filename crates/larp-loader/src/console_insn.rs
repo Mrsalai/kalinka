@@ -1171,6 +1171,10 @@ pub(crate) unsafe fn patch_clzero_loops(
     }
     let mut patched = 0;
     for (start, len, sites) in section_sites {
+        if let Some(code) = crate::largepages::view(start) {
+            patched += patch_zero_loop_sites(code, start, thunks, &sites)?;
+            continue;
+        }
         let mut old = 0;
         if unsafe { VirtualProtect(start as _, len, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
             anyhow::bail!(

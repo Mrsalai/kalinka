@@ -130,11 +130,12 @@ pub fn prepare_rebuilt(bytes: &[u8], original: blake3::Hash) -> Result<PreparedI
         .find(|s| s.name.trim_end_matches('\0') == SECTION)
         .context("the image holds no address map")?;
     let at = section.file_offset as usize;
-    let map = Map::parse(bytes.get(at..at + section.virtual_size as usize).context("the address map is cut off")?)?;
+    let map = Map::parse(bytes.get(at..at + section.virtual_size.min(section.file_size) as usize).context("the address map is cut off")?)?;
     ensure!(map.original == original, "it was made from another executable ({})", map.original.to_hex());
     prepared.file_hash = prepared.original_hash;
     prepared.original_hash = original;
     prepared.rebuilt = Some(map);
+    prepared.apart = crate::largepages::Apart::of(bytes, &prepared.info);
     Ok(prepared)
 }
 
@@ -422,6 +423,7 @@ pub(crate) unsafe fn carry_over() -> Result<()> {
     ensure!(ranges + stayed == all.len(), "{} changed places of the old code, {ranges} in the new and {stayed} in what stays", all.len());
     drop(before);
     let checked = ranges;
+    crate::largepages::written();
     let aimed = crate::tls::pages_of_ours(|page| aim(map, live.base, page))?;
     crate::after::aim(to_new);
 
@@ -569,6 +571,10 @@ fn aim(map: &Map, base: usize, page: &mut [u8]) -> usize {
 /// # Safety
 /// `to` is mapped code of the title's that no thread runs.
 unsafe fn write(to: usize, bytes: &[u8]) -> Result<()> {
+    // SAFETY: by contract.
+    if unsafe { crate::largepages::write(to, bytes) } {
+        return Ok(());
+    }
     let mut was = 0;
     // SAFETY: by contract; the protection is given back.
     unsafe {
@@ -722,6 +728,12 @@ unsafe extern "system" fn stray(info: *mut EXCEPTION_POINTERS) -> i32 {
 /// Whether the title's image is a rebuilt one.
 pub fn runs() -> bool {
     LIVE.get().is_some()
+}
+
+/// The entries of a function table (begin, end, record) that begin at `from`
+/// or behind it.
+pub(crate) fn entries_from(table: &[[u32; 3]], from: u32) -> &[[u32; 3]] {
+    &table[table.partition_point(|f| f[0] < from)..]
 }
 
 /// Whether the title runs a rebuilt image already: a hook placed now would
@@ -1052,9 +1064,53 @@ mod tests {
         }
         assert!(SEEN.load(Ordering::Relaxed) >= 64);
 
+        // What a call costs over code as spread out as this, in random order:
+        // the best of many rounds, for comparing one run with another.
+        let mut all: Vec<usize> = found.iter().map(|f| second.base() + live.map.to_new(f.0.old) as usize).collect();
+        for i in (1..all.len()).rev() {
+            all.swap(i, dice.roll() as usize % (i + 1));
+        }
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..200 {
+            let start = std::time::Instant::now();
+            for &at in &all {
+                std::hint::black_box(call(at, [1, 2, 3, 4]));
+            }
+            best = best.min(start.elapsed());
+        }
+        println!("{:.1} ns a call at best", best.as_nanos() as f64 / all.len() as f64);
+
         // What our code patched can be read in the old code, whatever runs.
         // SAFETY: the old code stays readable.
         assert_eq!(unsafe { ((second.base() + patched.old as usize + 1) as *const u32).read_unaligned() }, 0x539);
+
+        // On large pages, if asked for: the code where the image would have
+        // it, not to be written, and known to Windows for unwinding.
+        if crate::largepages::wanted() {
+            use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
+            use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
+            let code = crate::largepages::placed().expect("the code is on large pages");
+            assert_eq!(code.start, (second.base() + live.map.back[0].new as usize) & !0x1F_FFFF);
+            let mut known = 0;
+            for m in live.map.moved.iter().step_by(1009) {
+                let (mut base, at) = (0, second.base() + m.new as usize);
+                assert!(code.contains(&at));
+                let mut about = MEMORY_BASIC_INFORMATION::default();
+                // SAFETY: plain questions about mapped code.
+                let entry = unsafe {
+                    VirtualQuery(at as *const _, &mut about, size_of_val(&about));
+                    RtlLookupFunctionEntry(at as u64, &mut base, std::ptr::null_mut())
+                };
+                assert_eq!((about.Type, about.Protect), (MEM_MAPPED, PAGE_EXECUTE_READ));
+                if !entry.is_null() {
+                    // SAFETY: the entry found.
+                    assert_eq!((base as usize, unsafe { (*entry).BeginAddress }), (second.base(), m.new));
+                    known += 1;
+                }
+            }
+            assert!(known > 200, "{known}");
+            println!("on {} large pages, {known} functions known to Windows", code.len() >> 21);
+        }
 
         // By the old address: one fault a place, then jumps.
         let sample: Vec<_> = found.iter().step_by(found.len() / 50).filter(|f| f.0 != hooked && f.0 != patched).collect();
