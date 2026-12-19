@@ -107,6 +107,59 @@
 //! - An update keeps the count, the formats, the flags (but for
 //!   `PERFORM_UPDATE`) and which transforms are null; its result takes the
 //!   source's bytes. `crate::rt` builds anew where that does not hold.
+//!
+//! # Opacity micromaps: where the texture and its coordinates are
+//!
+//! The geometry's row has neither. Both are there one level above, at every
+//! function that writes rows: next to its call of `04EE_0430` each also calls
+//! `04EE_0570(geometry and material, material row, ..)`, with the same geometry
+//! (`006A_8870`, `0326_6D10`, `0326_8D30`, `0326_9CD0`, `04ED_F6C0`, `0515_F6E0`,
+//! `0536_D5F0`, `0557_58B0`; `0029_1A00` for prebuilt structures). In
+//! `04ED_F6C0` the geometry is `[[drawable + 8] + 8 i]` (`04ED_FB93`) and the
+//! material `[[..+0x10] + 8 x]` with x from the drawable's list at +0x20
+//! (`04ED_FAFE`, `04ED_FB1C`).
+//!
+//! **Which are cut out.** A geometry whose row lacks the opaque bit: `04ED_FD2E`
+//! passes what `04EE_01D0` found in the material's word at +0x3C.
+//!
+//! **Triangles, coordinates and texture**, in the 116-byte material row, as
+//! `04EE_0570` writes it and the traced alpha test of program
+//! `0fa0a1fcb90a8d21` reads it:
+//!
+//! | At | What | Written | CPU side |
+//! |---|---|---|---|
+//! | +4, bit 6 | corners 0 and 2 change places | `04EE_0615` | bit 2 of the geometry's row; `0029_2816` sets it |
+//! | +0xC | slot of the index buffer's view | `04EE_06B4` | geometry +0x40 |
+//! | +0x10 | slot of the vertex buffer's view | `04EE_06C7` | geometry +8, its view at +0x28 |
+//! | +0x34 | slot of the texture | `04EE_07D6` | `04EE_12A0([material + 0x10], n)`, n from the program's parameter that the table at `0842_0A48` names (48 bytes a program, +8) |
+//! | +0x44 | scale and offset of the coordinates, four floats | `04EE_082C`, `04EE_0E4A` | 1, 1, 0, 0 or the material's parameter |
+//!
+//! The coordinates are in the vertex buffer itself, whose word at +12 says how:
+//! bits 0-3 the form (2: two floats, else two signed 16-bit fractions times
+//! the float at +124), `word >> 3 & 60` the stride, `word >> 7 & 0x1FF_FFFC`
+//! where they begin. The program lets a candidate count where the texture's
+//! alpha is 0.1 or more.
+//!
+//! **What joins them.** The owner's word at +2 is its first material row
+//! (`04ED_FF6B`), which the instance's row carries (+0x48); geometry `i` of the
+//! structure has the row `i` behind it. So at a build the rows of a record and
+//! the material rows have the same order, and the CPU has both.
+//!
+//! **Open.** The alpha is read with the query's own level of detail and 0.1; a
+//! second group of programs (`17829ac71aab4e8d`) tests another texture by
+//! position, with a threshold at +0x54, and wants its own look. A material may
+//! change its texture or the scale without a new structure, which would need
+//! `ALLOW_OMM_LINKAGE_UPDATE` or a rebuild; who does so was not looked for. How
+//! many geometries are cut out was not counted.
+//!
+//! **The programs.** A ray query has to say that it takes micromaps; one that
+//! does not and meets one is undefined. That is a flag of the query from
+//! Shader Model 6.9 on, or, since v1.47 of the specification (2026-08-26), a
+//! flag of the pipeline for programs of 6.5 to 6.8
+//! (`RAYQUERY_ALLOW_OPACITY_MICROMAPS_ON_PRE_SM69_SHADERS`). So every program
+//! that traces has to opt in with the first micromap, but none has to be
+//! compiled for 6.9. Whether the Agility SDK in use has that flag was not
+//! looked up.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
