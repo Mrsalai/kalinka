@@ -1724,10 +1724,13 @@ pub(crate) struct Quick {
 /// layouts are the title's barriers'; and what the layer copies into a texture
 /// on one queue waits for all that is in the air on the other.
 ///
+/// A view the engine placed over a texture in another format is one of these too:
+/// where its command writes that texture as well, the read is not told to the list,
+/// as the write says it, and here no read is.
+///
 /// Not: a view to write; one of memory mirrored from the title's, or of a buffer
 /// object sent at its unlock (a use under an open lock is noted); a texture whose
-/// memory another is written in, or that is read in another format by a command
-/// that may write it; a texture of the layer's own, with legacy states.
+/// memory another is written in, whose texels are copied for it; a texture of the layer's own, with legacy states.
 fn settles(view: &View, resolved: Option<&Resolved>, texture: Option<&super::host::TextureUse>) -> bool {
     let written = |v: &View| matches!(v, View::Unordered(..) | View::Placed(true, ..));
     if written(view) {
@@ -1740,7 +1743,6 @@ fn settles(view: &View, resolved: Option<&Resolved>, texture: Option<&super::hos
         (Some(t), _) => {
             let side = &t.side;
             !t.placed.as_ref().is_some_and(written)
-                && !side.cast
                 && side.alias.is_none()
                 && side.twin.is_none()
                 && side.copy.as_ref().is_some_and(|c| c.rest().is_none())
