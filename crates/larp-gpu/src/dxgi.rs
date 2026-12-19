@@ -175,6 +175,16 @@ extern "system" fn output_parent(_: This, iid: *const Iid, out: *mut This) -> HR
     query(OUTPUT, iid, &ADAPTER_IIDS, &ADAPTER_OBJECT, out)
 }
 
+/// The tables the call map notes the calls of.
+pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
+    vec![
+        ("dxgi device", DEVICE_FUNCTIONS.0.as_ptr(), 32),
+        ("adapter", ADAPTER_FUNCTIONS.0.as_ptr(), 24),
+        ("factory", FACTORY_FUNCTIONS.0.as_ptr(), 32),
+        ("output", OUTPUT_FUNCTIONS.0.as_ptr(), 32),
+    ]
+}
+
 /// IUnknown 3, object 4, device 5 + 2 + 3.
 static DEVICE_FUNCTIONS: Table<32> = {
     let mut f = object::missing_table::<DXGI_DEVICE, 32>();

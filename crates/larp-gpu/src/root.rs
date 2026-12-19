@@ -198,6 +198,11 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<RootSignature>(this)
 }
 
+/// The tables the call map notes the calls of.
+pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
+    vec![("root signature", FUNCTIONS.0.as_ptr(), 24)]
+}
+
 /// IUnknown 3, object 4, device child 1.
 static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<ROOT_SIGNATURE, 24>());

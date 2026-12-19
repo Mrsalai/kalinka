@@ -4033,6 +4033,11 @@ extern "system" fn heap_properties(
     S_OK
 }
 
+/// The tables the call map notes the calls of.
+pub(crate) fn map_tables() -> Vec<crate::callmap::TableAt> {
+    vec![("heap", HEAP_FUNCTIONS.0.as_ptr(), 24), ("resource", RESOURCE_FUNCTIONS.0.as_ptr(), 32)]
+}
+
 /// IUnknown 3, object 4, device child 1, heap 1.
 static HEAP_FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<HEAP, 24>());

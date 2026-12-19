@@ -597,6 +597,11 @@ static VTABLE: Vtable = Vtable([
     unused as *const (),    // 0x60 tiled resource?
 ]);
 
+/// The tables the call map notes the calls of.
+pub fn map_tables() -> Vec<larp_gpu::callmap::TableAt> {
+    vec![("texture computer", VTABLE.0.as_ptr(), 13)]
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "xg",

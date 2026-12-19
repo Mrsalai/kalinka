@@ -386,7 +386,6 @@ fn report(frames: u64, seconds: f64) {
     crate::nativebuf::report(frames);
     crate::texload::report(frames);
     crate::ledger::report(frames);
-    crate::callmap::report(frames);
     tracing::info!("flush log, per frame over {frames} frames ({:.1} fps), times summed over threads:{line}", f / seconds);
     let Some(folder) = FOLDER.get() else { return };
     let mut rows: Vec<_> = rows.into_iter().collect();
