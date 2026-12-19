@@ -18,6 +18,15 @@
 //! order of lists"): the engine's release ends a view at once for new binds and
 //! for the card only behind those lists. So no bind holds anything.
 //!
+//! What a program does not read does not count: the fill leaves beside the word
+//! which entries are not final, and a bind holds them against those its stage
+//! reads. One of them may have been found since (a view made by another bind).
+//!
+//! Views of per-frame memory have no slot at their making where a list could name
+//! their bytes by place, and a bytes' place off 16 has no such name; one carried
+//! in a record ends with its thread's frame. A bind that meets one says so for the
+//! layout (`super::wanted` `late`), and later fills find or make it.
+//!
 //! Everything else goes the way of before, and is counted by what stands in the
 //! way: views to write (each use is told to the list, for the order between
 //! queues and the copies back), views of memory mirrored from the title's or sent
@@ -121,8 +130,8 @@ pub(crate) struct Whole {
 }
 
 impl Whole {
-    /// Another of its entries.
-    pub(crate) fn take(&mut self, e: Entry) {
+    /// Another of its entries. Whether it is final.
+    pub(crate) fn take(&mut self, e: Entry) -> bool {
         let not = match e {
             Entry::Nothing => None,
             Entry::Constants => {
@@ -144,6 +153,7 @@ impl Whole {
             Entry::NotMade => Some(Not::NotMade),
         };
         self.not = self.not.or(not);
+        not.is_none()
     }
 
     const STAMP: u32 = 40;
@@ -166,7 +176,9 @@ impl Whole {
         word >> Self::STAMP == moved & 0xFF_FFFF
     }
 
-    /// The table of `word`, if it is complete now.
+    /// The table of `word`, if no view has moved since: complete, or why some entry
+    /// was not final at the fill (`slotwords::open_now` says whether one a stage
+    /// reads is among those, and still is not).
     pub(crate) fn of(word: u64, moved: u64) -> Result<Self, Not> {
         const ALL: [Not; 5] = [Not::Unknown, Not::NotMade, Not::Elsewhere, Not::Written, Not::Unsettled];
         if word & Self::KNOWN == 0 {
@@ -175,12 +187,12 @@ impl Whole {
         if !Self::under(word, moved) {
             return Err(Not::Moved);
         }
-        match word >> 8 & 0xFF {
-            0 => {}
-            n => return Err(ALL.get(n as usize - 1).copied().unwrap_or(Not::Unknown)),
-        }
+        let not = match word >> 8 & 0xFF {
+            0 => None,
+            n => Some(ALL.get(n as usize - 1).copied().unwrap_or(Not::Unknown)),
+        };
         let bit = |at: u32| word >> at & 1 != 0;
-        Ok(Self { entries: (word >> 16) as u16, fed: bit(1), bytes: bit(2), framed: bit(3), not: None })
+        Ok(Self { entries: (word >> 16) as u16, fed: bit(1), bytes: bit(2), framed: bit(3), not })
     }
 
     /// Whether a stage may read it so: `most` entries from its first on.
@@ -272,7 +284,7 @@ mod tests {
 
     fn of(entries: &[Entry]) -> Whole {
         let mut w = Whole { entries: entries.len() as u16, ..Whole::default() };
-        entries.iter().for_each(|&e| w.take(e));
+        entries.iter().for_each(|&e| _ = w.take(e));
         w
     }
     const SETTLED: Entry = Entry::View { framed: false, settled: true, written: false };
@@ -296,7 +308,7 @@ mod tests {
                 all.insert(at, entry);
                 let w = of(&all);
                 assert_eq!(w.not, Some(why), "{entry:?} at {at}");
-                assert_eq!(Whole::of(w.pack(7), 7), Err(why), "{entry:?} at {at}");
+                assert_eq!(Whole::of(w.pack(7), 7), Ok(w), "{entry:?} at {at}");
             }
         }
     }

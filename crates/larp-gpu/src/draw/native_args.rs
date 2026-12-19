@@ -217,6 +217,20 @@ impl State {
         let most = picked.fold(plan.named.len() as u32, u32::max);
         let as_slots = whole.bytes && crate::slotwords::bytes_among(first, &plan.slot_bits, plan.every_slot, most);
         whole.serves(most, !plan.halves.is_empty(), as_slots)?;
+        if whole.not.is_none() {
+            return Ok((whole, most));
+        }
+        // Some entry was not final at the fill: one this stage reads?
+        let picked = plan.indexed.iter().map(|i| {
+            let constant = self.user_value(compute, i.constant_slot, RootType::Constants, i.constant_dword);
+            i.byte_offset.wrapping_add(constant << i.shift) / 32
+        });
+        let framed = crate::slotwords::open_now(first, moved, &plan.named_bits, picked)?;
+        // (No fill meanwhile.)
+        if crate::slotwords::whole(first, moved) != Ok(whole) {
+            return Err(Not::Unknown);
+        }
+        let whole = crate::native::complete::Whole { fed: whole.fed || framed, framed: whole.framed || framed, not: None, ..whole };
         Ok((whole, most))
     }
 

@@ -11691,6 +11691,9 @@ impl State {
                 let takes_slot =
                     || table_plan.every_slot || table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                 own.reads(k);
+                if e.late && e.framed && complete::on() {
+                    crate::native::wanted::late().add(layout, k);
+                }
                 if whole.is_ok() {
                     complete::checked(slotwords::entry_checked(host, first + k, handle, &e));
                 }

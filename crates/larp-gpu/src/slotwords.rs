@@ -311,7 +311,7 @@ pub(crate) fn make(host: &HostHeap, table: u64, first: u32, slots: u32) {
                 Box::leak((0..slots).map(|_| [const { AtomicU64::new(0) }; 2]).collect())
             },
             wholes: if crate::native::complete::on() {
-                Box::leak((0..slots).map(|_| [const { AtomicU64::new(0) }; 2]).collect())
+                Box::leak((0..slots).map(|_| [const { AtomicU64::new(0) }; 3]).collect())
             } else {
                 &[]
             },
@@ -338,6 +338,8 @@ pub(crate) struct Entry {
     pub(crate) framed: bool,
     /// A bind that reads it has nothing to do for it (`stage::Quick::settled`).
     pub(crate) settled: bool,
+    /// Its fill had no number for it: found at a bind.
+    pub(crate) late: bool,
     /// 0: shader resource, 1: unordered access, 2: constants.
     pub(crate) group: u32,
 }
@@ -373,6 +375,7 @@ fn asks_again(slot: u64, moved: u64, stands: impl FnOnce(u32) -> bool) -> bool {
 pub(crate) fn entry(host: &HostHeap, index: u32, handle: u64, moved: u64, live: &crate::descriptor::stage::Live) -> Option<Entry> {
     let at = TWIN.get()?.get(index as usize)?;
     let mut slot = at.load(Acquire);
+    let late = kind_of(slot) == NOT_MADE;
     if asks_again(slot, moved, |word| {
         // The slot of any thread's set that shows it and has not ended. (Asked only of its own
         // set, eight threads wrote the number over one another's at each bind.)
@@ -418,7 +421,7 @@ pub(crate) fn entry(host: &HostHeap, index: u32, handle: u64, moved: u64, live: 
         }
     }
     let (kind, word) = (kind_of(slot), slot as u32);
-    Some(Entry { kind, word, texture: slot & TEXTURE != 0, framed: slot & FRAMED != 0, settled: slot & SETTLED != 0, group: (slot >> 37 & 3) as u32 })
+    Some(Entry { kind, word, texture: slot & TEXTURE != 0, framed: slot & FRAMED != 0, settled: slot & SETTLED != 0, late, group: (slot >> 37 & 3) as u32 })
 }
 
 /// Writes `number` for the card by `write`, which says what is kept there
@@ -679,7 +682,8 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
         fence(SeqCst);
     }
     let mut all_of_it = Whole { entries: all as u16, ..Whole::default() };
-    let mut named = [0u64; 16];
+    let (mut named, mut open) = ([0u64; 16], [0u64; 16]);
+    let late = if whole.is_some() { crate::native::wanted::late().of(layout) } else { None };
     let slots = if whole.is_some() { crate::native::wanted::wants().of(layout) } else { None };
     let places = f.places.get(first..first + all).unwrap_or(&[]);
     let keep = |k: usize, at: Option<crate::native::args::Place>| {
@@ -720,8 +724,9 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
             let known = Known::of(record);
             let (mut kind, mut word, mut flags) = number_of(host, &known);
             // Read through a slot by a program of this layout: the view a list would need.
-            if kind == BYTES
-                && slots.is_some_and(|s| s.get(k / 64).is_some_and(|w| w >> (k % 64) & 1 != 0))
+            // Or one a bind has had to find a view of per-frame memory for.
+            let among = |s: Option<[u64; 4]>| s.is_some_and(|s| s.get(k / 64).is_some_and(|w| w >> (k % 64) & 1 != 0));
+            if (kind == BYTES && among(slots) || kind == NOT_MADE && among(late))
                 && let Known::Bytes(.., ref r) | Known::View(ref r) = known
                 && let Some(slot) = crate::descriptor::stage::frame_slot(r)
             {
@@ -732,7 +737,15 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
                 keep(k, crate::native::frameviews::at_fill(slot, record, &known));
             }
             twin[k].store(pack(kind, word, flags, group, moved), Release);
-            all_of_it.take(entry_of(kind, flags, group));
+            if kind == NOT_MADE
+                && crate::native::ready::on()
+                && let Known::Bytes(.., ref r) | Known::View(ref r) = known
+            {
+                crate::native::ready::unnumbered(r, group, among(late));
+            }
+            if !all_of_it.take(entry_of(kind, flags, group)) {
+                open[k / 64] |= 1 << (k % 64);
+            }
             named[k / 64] |= 1 << (k % 64);
         }
     }
@@ -749,6 +762,8 @@ unsafe fn store(context: Option<u64>, layout: u64, table: u64, runs: [&[u64]; 3]
         }
     }
     if let Some(w) = whole {
+        // (A table has a slot for each word of these at least.)
+        (0..all.div_ceil(64)).for_each(|at| f.wholes[first + at][2].store(open[at], Relaxed));
         w[1].store(sets, Relaxed);
         w[0].store(all_of_it.pack(moved), Release);
     }
@@ -768,11 +783,12 @@ fn entry_of(kind: usize, flags: u64, group: usize) -> crate::native::complete::E
     }
 }
 
-/// The table whose first slot is `index`, if it is complete now, `moved` read by
-/// a state that is live: what its slots show stands for that state's list.
+/// The table whose first slot is `index`, if no view has moved since its fill,
+/// `moved` read by a state that is live: what its slots show stands for that
+/// state's list. Where it has entries that are not final, [`open_now`] is asked.
 #[inline]
 pub(crate) fn whole(index: u32, moved: u64) -> Result<Whole, Not> {
-    let [word, sets] = FIXED.get().and_then(|f| f.wholes.get(index as usize)).ok_or(Not::Unknown)?;
+    let [word, sets, _] = FIXED.get().and_then(|f| f.wholes.get(index as usize)).ok_or(Not::Unknown)?;
     let now = word.load(Acquire);
     let table = Whole::of(now, moved)?;
     let then = sets.load(Acquire);
@@ -783,11 +799,55 @@ pub(crate) fn whole(index: u32, moved: u64) -> Result<Whole, Not> {
     if word.load(Relaxed) == now { Ok(table) } else { Err(Not::Unknown) }
 }
 
+/// Of the entries `bits` names and `picks`, in the table whose first slot is
+/// `index`: none is one its fill left open, or each such has been found since and
+/// is final now. Whether one of those is a view of per-frame memory.
+pub(crate) fn open_now(index: u32, moved: u64, bits: &[u64], picks: impl Iterator<Item = u32>) -> Result<bool, Not> {
+    let f = FIXED.get().ok_or(Not::Unknown)?;
+    let open = |at: usize| f.wholes.get(index as usize + at).map_or(u64::MAX, |w| w[2].load(Acquire));
+    let mut framed = false;
+    let mut one = |k: u32| {
+        framed |= final_now(f.twin.get((index + k) as usize).map_or(0, |t| t.load(Acquire)), moved)?;
+        Ok(())
+    };
+    for (at, &word) in bits.iter().enumerate().filter(|(_, w)| **w != 0) {
+        let mut left = word & open(at);
+        while left != 0 {
+            one(at as u32 * 64 + left.trailing_zeros())?;
+            left &= left - 1;
+        }
+    }
+    for k in picks {
+        if open(k as usize / 64) >> (k % 64) & 1 != 0 {
+            one(k)?;
+        }
+    }
+    // (The slot found is of a set that had not ended: it stands while none has since the fill.)
+    if framed && f.wholes[index as usize][1].load(Acquire) != crate::descriptor::stage::sets_ended() {
+        return Err(Not::SetEnded);
+    }
+    Ok(framed)
+}
+
+/// Whether the number kept in `slot`, open at its fill, is final under the count
+/// `moved`; whether it is a view of per-frame memory.
+fn final_now(slot: u64, moved: u64) -> Result<bool, Not> {
+    match kind_of(slot) {
+        _ if slot >> 37 & 3 == 1 => Err(Not::Written),
+        VIEW if slot >> STAMP != moved & MOVED => Err(Not::Moved),
+        VIEW if slot & FRAMED != 0 => Ok(true),
+        VIEW if slot & SETTLED != 0 => Ok(false),
+        VIEW => Err(Not::Unsettled),
+        ELSEWHERE => Err(Not::Elsewhere),
+        _ => Err(Not::NotMade),
+    }
+}
+
 /// A table that stays, after a view moved: each of its entries is asked for again
 /// under the count of now, once, and its word left as a fill does.
 pub(crate) fn judge_again(host: &HostHeap, index: u32, handle: u64, moved: u64, live: &crate::descriptor::stage::Live) {
     let Some(f) = FIXED.get() else { return };
-    let Some([word, sets]) = f.wholes.get(index as usize) else { return };
+    let Some([word, sets, _]) = f.wholes.get(index as usize) else { return };
     let was = word.load(Acquire);
     let entries = (was >> 16) as u16;
     if was == 0 || Whole::under(was, moved) {
@@ -801,7 +861,11 @@ pub(crate) fn judge_again(host: &HostHeap, index: u32, handle: u64, moved: u64, 
         }
         let at = handle + u64::from(k) * 32;
         let Some(e) = entry(host, index + k, at, moved, live) else { return };
-        table.take(entry_of(e.kind, flags_of(e.texture, e.framed, e.settled), e.group as usize));
+        if !table.take(entry_of(e.kind, flags_of(e.texture, e.framed, e.settled), e.group as usize)) {
+            // (Never cleared here: a fill meanwhile knows better, and one left open too
+            // many is looked at.)
+            f.wholes[(index + k / 64) as usize][2].fetch_or(1 << (k % 64), Release);
+        }
     }
     sets.store(ended, Relaxed);
     // (A fill since: its word stands.)
@@ -878,8 +942,9 @@ struct Fixed {
     /// (`crate::native::args::At`).
     places: &'static [[AtomicU64; 2]],
     /// With `LARP_NATIVE_COMPLETE`, at a table's first slot: its word
-    /// (`crate::native::complete`), and the sets that had ended at its fill.
-    wholes: &'static [[AtomicU64; 2]],
+    /// (`crate::native::complete`), and the sets that had ended at its fill; and
+    /// at its first slots, a word for 64 entries: which were not final then.
+    wholes: &'static [[AtomicU64; 3]],
 }
 static FIXED: OnceLock<Fixed> = OnceLock::new();
 
@@ -1098,6 +1163,18 @@ mod tests {
                 assert!(asks_again(slot, moved + 1, |_| true), "settled or not, it stands until a view moves");
             }
         }
+    }
+
+    #[test]
+    fn an_open_entry_is_final_once_its_view_is_found() {
+        assert_eq!(final_now(pack(NOT_MADE, 0, 0, 0, 5), 5), Err(Not::NotMade));
+        assert_eq!(final_now(pack(VIEW, 7, SETTLED, 0, 5), 5), Ok(false));
+        assert_eq!(final_now(pack(VIEW, 7, FRAMED, 0, 5), 5), Ok(true));
+        assert_eq!(final_now(pack(VIEW, 7, 0, 0, 5), 5), Err(Not::Unsettled));
+        assert_eq!(final_now(pack(VIEW, 7, SETTLED, 0, 5), 6), Err(Not::Moved), "its number may be another's");
+        assert_eq!(final_now(pack(VIEW, 7, FRAMED | SETTLED, 1, 5), 5), Err(Not::Written));
+        assert_eq!(final_now(pack(ELSEWHERE, 7, 0, 2, 5), 5), Err(Not::Elsewhere));
+        assert_eq!(final_now(0, 0), Err(Not::NotMade), "nothing filled there");
     }
 
     #[test]
