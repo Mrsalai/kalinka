@@ -49,9 +49,11 @@ const WITH_OTHERS: &[u8; 8] = b"LARPMAP2";
 /// reach the range by the original's address.
 const WITH_MARKS: &[u8; 8] = b"LARPMAP3";
 /// The same with functions to link behind the ranges: how many, for each its
-/// old offset, its entry, its slot and its name's length, then the names.
+/// old offset, its entry, its slot and its name's length, with the highest
+/// bit set for one call and not a function, then the names.
 const WITH_LINKS: &[u8; 8] = b"LARPMAP4";
 const REACHED: u32 = 1 << 31;
+const CALL: u32 = 1 << 31;
 const PAGE: u32 = 0x1000;
 /// `jmp [rip+0]`, followed by the address.
 const JUMP: [u8; 6] = [0xFF, 0x25, 0, 0, 0, 0];
@@ -79,10 +81,11 @@ impl Moved {
     }
 }
 
-/// A function to link: `entry` is a jump through `slot`.
+/// A function to link, or one call: `entry` is a jump through `slot`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Link {
     old: u32,
+    call: bool,
     entry: u32,
     slot: u32,
     name: String,
@@ -97,7 +100,7 @@ pub struct Map {
     moved: Vec<Moved>,
     /// The same by new offset.
     back: Vec<Moved>,
-    /// By old offset.
+    /// The functions by old offset, then the calls.
     links: Vec<Link>,
 }
 
@@ -128,13 +131,17 @@ impl Map {
             let heads = 12 + 16 * count + 4;
             let mut names = many.checked_mul(16).and_then(|len| body.get(heads + len..)).context("a short address map")?;
             for _ in 0..many {
-                let (old, entry, slot, len) = (next()?, next()?, next()?, next()? as usize);
-                let (name, rest) = names.split_at_checked(len).context("a short address map")?;
+                let (old, entry, slot, len) = (next()?, next()?, next()?, next()?);
+                let (name, rest) = names.split_at_checked((len & !CALL) as usize).context("a short address map")?;
                 names = rest;
-                links.push(Link { old, entry, slot, name: String::from_utf8_lossy(name).into_owned() });
+                links.push(Link { old, call: len & CALL != 0, entry, slot, name: String::from_utf8_lossy(name).into_owned() });
             }
-            let known = |l: &Link| moved.binary_search_by_key(&l.old, |m: &Moved| m.old).is_ok();
-            ensure!(links.iter().all(known) && links.windows(2).all(|w| w[0].old < w[1].old), "a link to no function");
+            let known = |l: &Link| {
+                let i = moved.partition_point(|m: &Moved| m.old <= l.old).checked_sub(1);
+                i.map(|i| moved[i]).is_some_and(|m| if l.call { m.other.is_none() && l.old - m.old + 5 <= m.len } else { l.old == m.old })
+            };
+            let sorted = links.windows(2).all(|w| (w[0].call, w[0].old) < (w[1].call, w[1].old));
+            ensure!(links.iter().all(known) && sorted, "a link to no function");
         }
         let mut back = moved.clone();
         back.sort_unstable_by_key(|m| m.new);
@@ -151,15 +158,15 @@ impl Map {
         Some(self.moved[i]).filter(|m| rva - m.old < m.len)
     }
 
-    fn link(&self, rva: u32) -> Option<&Link> {
-        self.links.binary_search_by_key(&rva, |l| l.old).ok().map(|i| &self.links[i])
+    fn link(&self, rva: u32, call: bool) -> Option<usize> {
+        self.links.binary_search_by_key(&(call, rva), |l| (l.call, l.old)).ok()
     }
 
     /// Where what names or calls `rva` has to go: a function to link is
     /// entered by its slot.
     fn to_new(&self, rva: u32) -> u32 {
-        if let Some(link) = self.link(rva) {
-            return link.entry;
+        if let Some(i) = self.link(rva, false) {
+            return self.links[i].entry;
         }
         // The inside of a unit with other code is nowhere else.
         let there = self.unit(rva).filter(|m| m.other.is_none() || rva == m.old);
@@ -167,7 +174,7 @@ impl Map {
     }
 
     fn to_old(&self, rva: u32) -> u32 {
-        if let Some(link) = self.links.iter().find(|l| l.entry == rva) {
+        if let Some(link) = self.links.iter().find(|l| l.entry == rva && !l.call) {
             return link.old;
         }
         let i = self.back.partition_point(|m| m.new <= rva);
@@ -284,18 +291,68 @@ pub fn to_old(address: usize) -> usize {
 pub(crate) fn link(target: usize, hook: usize) -> Option<Result<usize>> {
     let live = LIVE.get()?;
     let rva = live.rva(target)?;
-    let i = live.map.links.binary_search_by_key(&rva, |l| l.old).ok()?;
+    let own = live.base + live.map.unit(rva)?.new as usize;
+    put_in_slot(live, live.map.link(rva, false)?, hook).map(|done| done.map(|()| own))
+}
+
+/// The same for the one call at `target`, whose callee is none of its
+/// business. `false`: it has no slot, and the call has to be written.
+pub(crate) fn link_call(target: usize, hook: usize) -> Result<bool> {
+    let slot = LIVE.get().and_then(|live| Some((live, live.map.link(live.rva(target)?, true)?)));
+    let done = slot.and_then(|(live, i)| put_in_slot(live, i, hook));
+    done.map_or(Ok(false), |done| done.map(|()| true))
+}
+
+/// Places of the title's code that were written over, each with the source
+/// file that asked for it.
+static HOOKED: Mutex<Vec<(&'static str, usize)>> = Mutex::new(Vec::new());
+
+/// Notes a place of the title's code that was written over, for the log.
+#[track_caller]
+pub(crate) fn hooked(target: usize) {
+    if LIVE.get().is_some_and(|live| live.rva(target).is_some_and(|rva| live.map.text.contains(&rva))) {
+        let by = std::panic::Location::caller().file();
+        HOOKED.lock().unwrap_or_else(|e| e.into_inner()).push((by.rsplit(['/', '\\']).next().unwrap_or(by), target));
+    }
+}
+
+/// Says what was written over all the same, by the file that did it.
+fn say_hooked(live: &Live) {
+    let hooked = HOOKED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut by: std::collections::BTreeMap<&str, (Vec<String>, Vec<String>)> = std::collections::BTreeMap::new();
+    for &(file, target) in hooked.iter() {
+        let Some(rva) = live.rva(target) else { continue };
+        let (whole, inside) = by.entry(file).or_default();
+        let begin = live.map.unit(rva).is_some_and(|m| m.old == rva);
+        let list = if begin { whole } else { inside };
+        list.push(format!("{rva:x}"));
+    }
+    let whole: usize = by.values().map(|b| b.0.len()).sum();
+    tracing::info!(functions = whole, places = hooked.len() - whole, "rebuilt image: what is still hooked");
+    for (file, (whole, inside)) in by {
+        tracing::info!(
+            by = file,
+            functions = whole.len(),
+            places = inside.len(),
+            at_functions = whole.join(" "),
+            at_places = inside.join(" "),
+            "rebuilt image: still hooked"
+        );
+    }
+}
+
+fn put_in_slot(live: &Live, i: usize, hook: usize) -> Option<Result<()>> {
     if live.linked[i].swap(true, Ordering::AcqRel) {
         return Some(Err(anyhow::anyhow!("it is linked already")));
     }
-    let own = live.base + live.map.unit(rva)?.new as usize;
     // SAFETY: a slot in the mapped image's data; no title code runs yet.
-    Some(unsafe { write(live.base + live.map.links[i].slot as usize, &hook.to_le_bytes()) }.map(|()| own))
+    Some(unsafe { write(live.base + live.map.links[i].slot as usize, &hook.to_le_bytes()) })
 }
 
 /// Gives the slots nobody filled the engine's functions, and says which have
-/// ours. `LARP_REBUILT_LINKS=all` stops the start if one was left.
-fn settle_links(live: &Live) -> Result<()> {
+/// ours. `LARP_REBUILT_LINKS=all` stops the start if one was left. `code` is
+/// the old code before any hook.
+fn settle_links(live: &Live, code: &[u8]) -> Result<()> {
     let (mut ours, mut engine) = (Vec::new(), Vec::new());
     for (link, linked) in live.map.links.iter().zip(&live.linked) {
         if linked.load(Ordering::Acquire) {
@@ -303,8 +360,15 @@ fn settle_links(live: &Live) -> Result<()> {
             continue;
         }
         engine.push(link.name.as_str());
-        let unit = live.map.unit(link.old).context("a link to no function")?;
-        let own = live.base + unit.new as usize;
+        let own = if link.call {
+            let at = (link.old - live.map.text.start) as usize;
+            let distance = code.get(at + 1..at + 5).context("a link to no call")?;
+            let distance = u32::from_le_bytes(distance.try_into()?);
+            live.map.to_new((link.old + 5).wrapping_add(distance))
+        } else {
+            live.map.unit(link.old).context("a link to no function")?.new
+        };
+        let own = live.base + own as usize;
         // SAFETY: as in `link`.
         unsafe { write(live.base + link.slot as usize, &own.to_le_bytes())? };
     }
@@ -529,22 +593,8 @@ pub(crate) unsafe fn carry_over() -> Result<()> {
     ensure!(ranges + stayed == all.len(), "{} changed places of the old code, {ranges} in the new and {stayed} in what stays", all.len());
     let was_code = before;
     let checked = ranges;
-    // What is still hooked in the rebuilt image, by kind.
-    let (mut whole, mut inside) = (Vec::new(), Vec::new());
-    for unit in &changed {
-        let at = (unit.old - map.text.start) as usize;
-        let (a, b) = (&was_code[at..at + unit.len as usize], &now[at..at + unit.len as usize]);
-        let list = if a[0] != b[0] && b[0] == 0xE9 { &mut whole } else { &mut inside };
-        list.push(format!("title+{:#x}", unit.old));
-    }
-    tracing::info!(
-        detours = whole.len(),
-        functions = whole.join(", "),
-        patched = inside.len(),
-        patched_functions = inside.join(", "),
-        "rebuilt image: what is still hooked"
-    );
-    settle_links(live)?;
+    say_hooked(live);
+    settle_links(live, &was_code)?;
     crate::largepages::written();
     let aimed = crate::tls::pages_of_ours(|page| aim(map, live.base, page))?;
     crate::after::aim(to_new);
@@ -577,8 +627,8 @@ pub(crate) unsafe fn carry_over() -> Result<()> {
     for m in map.moved.iter().filter(|m| m.reached) {
         let page = (m.old - map.text.start) / PAGE;
         fill(live, page);
-        let end = map.text.start + (page + 1) * PAGE;
-        ready += usize::from(jump_fits(m, end.min(map.text.end)));
+        // SAFETY: the old code, always readable.
+        ready += usize::from(unsafe { ((live.base + m.old as usize) as *const u8).read() } == 0xE9);
     }
     tracing::info!(
         ready_for_calls_from_outside = ready,
@@ -747,14 +797,19 @@ fn page_of_traps<'a>(map: &Map, start: u32, bytes: &mut [u8], copy: impl Fn(&Mov
     let first = map.moved.partition_point(|m| m.old < start);
     for m in map.moved[first..].iter().take_while(|m| m.old < end).filter(|m| jump_fits(m, end)) {
         let at = (m.old - start) as usize;
+        // A short one needs the padding behind it.
+        if bytes[at..at + 5].iter().skip(m.len as usize).any(|&b| b != 0xCC) {
+            continue;
+        }
         bytes[at] = 0xE9;
         bytes[at + 1..at + 5].copy_from_slice(&map.to_new(m.old).wrapping_sub(m.old + 5).to_le_bytes());
     }
 }
 
-/// Whether a unit gets its jump with its page, which ends at `end`.
+/// Whether a unit gets its jump with its page, which ends at `end`, if what
+/// is behind a short one is padding.
 fn jump_fits(m: &Moved, end: u32) -> bool {
-    m.reached && m.len >= 5 && m.old + 5 <= end
+    m.reached && m.old + 5 <= end
 }
 
 fn page_of_only_traps<'a>(map: &Map, start: u32, bytes: &mut [u8], copy: impl Fn(&Moved) -> &'a [u8]) {
@@ -968,8 +1023,15 @@ mod tests {
         }
         bytes.extend(b"one");
         let map = Map::parse(&bytes).unwrap();
-        assert_eq!(map.links, [Link { old: 0x1030, entry: 0x8FF0, slot: 0x8000, name: "one".into() }]);
+        assert_eq!(map.links, [Link { old: 0x1030, call: false, entry: 0x8FF0, slot: 0x8000, name: "one".into() }]);
         assert_eq!((map.to_new(0x1030), map.to_new(0x1031), map.to_old(0x8FF0)), (0x8FF0, 0x9001, 0x1030));
+        // One shorter than a jump gets it over the padding, if it is that.
+        let short = Map { moved: vec![Moved { old: 0x1030, len: 1, new: 0x9000, other: None, reached: true }], links: Vec::new(), ..map.clone() };
+        for (behind, first) in [(0xCC, 0xE9), (0x90, 0xCC)] {
+            let mut page = vec![behind; 0x1000];
+            page_of_traps(&short, 0x1000, &mut page, |_| &[0xC3]);
+            assert_eq!(page[0x30], first);
+        }
         // Who comes by the old address finds ours too.
         let mut page = vec![0x11u8; 0x1000];
         page_of_traps(&map, 0x1000, &mut page, |m| &[0x90; 32][..m.len as usize]);
@@ -1268,7 +1330,7 @@ mod tests {
             }
             (len >= 5 && m.len as usize > len + 8).then(|| bytes[..len].to_vec())
         };
-        let linkable = |m: &Moved| live.map.link(m.old).is_some();
+        let linkable = |m: &Moved| live.map.link(m.old, false).is_some();
         let candidates = found.iter().filter(|f| f.0.other.is_none() && long(&f.0).is_some());
         println!("to link for this test: {}", candidates.take(12).map(|f| format!("{:x}", f.0.old)).collect::<Vec<_>>().join(" "));
         // Linked, where the image has a slot for one of them.
@@ -1286,6 +1348,14 @@ mod tests {
                 let code = |base: usize, rva: u32| std::slice::from_raw_parts((base + rva as usize) as *const u8, hooked.len as usize);
                 assert_eq!(code(first.base(), hooked.old), code(second.base(), hooked.old));
             }
+            // One call sent to ours, by the slot it has for itself.
+            if let Some(l) = live.map.links.iter().find(|l| l.call) {
+                let at = second.base() + l.old as usize;
+                let old = (at as *const [u8; 5]).read_unaligned();
+                crate::call_site(at, &old, around as *const () as usize).unwrap();
+                assert_eq!((at as *const [u8; 5]).read_unaligned(), old);
+                assert!(matches!(crate::call_site(at, &old, 1), Err(crate::DetourError::Linked(_))));
+            }
             let at = second.base() + patched.old as usize;
             let old = std::slice::from_raw_parts(at as *const u8, patched.len as usize).to_vec();
             let mut new = vec![0xB8, 0x39, 0x05, 0, 0, 0xC3];
@@ -1293,6 +1363,24 @@ mod tests {
             crate::patch(at, &old, &new).unwrap();
             carry_over().unwrap();
         }
+        // Each linked call goes to its entry, and from there to ours or to what
+        // the original's calls: a function's entry if that is linked itself.
+        let distance = |at: usize| {
+            // SAFETY: a call or an entry in the mapped image.
+            let distance = unsafe { (at as *const i32).read_unaligned() };
+            (at + 4).wrapping_add_signed(distance as isize)
+        };
+        for (n, l) in live.map.links.iter().filter(|l| l.call).enumerate() {
+            let unit = live.map.unit(l.old).unwrap();
+            let entry = distance(second.base() + (unit.new + l.old - unit.old) as usize + 1);
+            assert_eq!(entry, second.base() + l.entry as usize, "{}", l.name);
+            // SAFETY: the slot the entry names.
+            let to = unsafe { (distance(entry + 2) as *const usize).read() };
+            let callee = distance(first.base() + l.old as usize + 1) - first.base();
+            let engine = second.base() + live.map.to_new(callee as u32) as usize;
+            assert_eq!(to, if n == 0 { around as *const () as usize } else { engine }, "{}", l.name);
+        }
+        println!("{} calls linked by themselves", live.map.links.iter().filter(|l| l.call).count());
         if linked {
             assert_eq!(DETOURED.load(Ordering::Relaxed), second.base() + hooked.new as usize);
             let own = call(second.base() + hooked.new as usize, [1, 2, 3, 4]);
