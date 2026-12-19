@@ -198,6 +198,104 @@ pub fn install(base: usize, packets: bool) {
     replace(base, hooks.into_iter().zip(&ORIGINAL));
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enginetest::{BASE, Dice, World, bindings, frame_memory, hook, image, same, some_bits, textures, view};
+
+    #[test]
+    #[ignore = "needs the title's program (LARP_TEST_IMAGE)"]
+    fn draws_are_the_engines() {
+        let Some(()) = image() else { return };
+        let (mut w, mut dice) = (World::new(), Dice(9));
+        let mut seen = [0usize; 6];
+        for case in 0..50_000 {
+            w.clear();
+            // SAFETY: the engine's functions and ours with objects made as they need them.
+            unsafe {
+                w.begin(&mut dice);
+                let all = textures(&mut w, &mut dice, 4);
+                frame_memory(&mut w);
+                let c = w.context();
+                let n = dice.roll(3);
+                put(c + crate::copies::COUNT, n);
+                for i in 0..n as usize {
+                    let v = view(&mut w, &mut dice, &all);
+                    put(c + crate::copies::COLOURS + 8 * i, v);
+                }
+                let (given, host, program) = (w.make(0x40), w.make(0x40), w.make(0x100));
+                put(given + 0x1D, 0x80u8);
+                put(given + 0x38, if dice.roll(8) == 0 { 0 } else { host });
+                put(c + 0x1_2330, given);
+                put(c + 0x1_23B0, if dice.roll(2) == 0 { given } else { 0x1000 });
+                put(c + 0x3_2148, if dice.roll(8) == 0 { 0 } else { host });
+                put(c + 0x1_2328, program);
+                bindings(&mut w, &mut dice, &crate::graphics::GRAPHICS, program);
+                let format = w.make(0x80);
+                put(engine(0x75A_58C0) + 0x10, format);
+                put(c + 0x1_2338, [0f32, 0., 640., 360., 0., 1.]);
+                put(c + 0x1_2350, [0u32, 0, 640, 360]);
+                put(c + 0x1_2360, u64::MAX);
+                // Index buffers: the title's, and those made for fans and quads.
+                let buffers: [usize; 3] = std::array::from_fn(|i| {
+                    let b = w.make(0x48);
+                    put(b + 8, 0x100u32 << i);
+                    put(b + 0xC, 2u16);
+                    put(b + 0x38, 0x1000_0000u64 * (i as u64 + 1));
+                    b
+                });
+                put(c + 0x1_2638, if dice.roll(4) == 0 { 0 } else { buffers[dice.roll(3) as usize] });
+                put(engine(0x75E_77D0), buffers[1]);
+                put(engine(0x75E_77C8), buffers[2]);
+                put(c + 0x1_237D, [4u8, 6, 0x13, 1][dice.roll(4) as usize]);
+                let bound = [0, 1, 4, 5, 12, 36, 37, 38];
+                let state = [16, 20, 22, 24, 25, 26, 27, 30, 40];
+                let mut bits = if dice.roll(4) == 0 { 0 } else { some_bits(&mut dice, &bound) };
+                if dice.roll(2) == 0 {
+                    bits |= some_bits(&mut dice, &state);
+                }
+                put(c + 0x1_2520, bits);
+                put(c + 0x1_2528, some_bits(&mut dice, &[0, 17, 36]));
+                put(c + 0x20, if dice.roll(2) == 0 { 0 } else { some_bits(&mut dice, &[0, 5, 25, 36, 38]) });
+                hook(&mut w, &mut dice);
+                let buffer = w.make(0x40);
+                put(buffer + 0x10, [0x40u16, 0x2000, 1][dice.roll(3) as usize]);
+                put(buffer + 0x14, 0x300u32);
+                put(buffer + 0x20, 0x9900_0000usize);
+                for (i, at) in DRAWS.into_iter().enumerate() {
+                    put(engine(at), 0x5151 + i);
+                }
+                put(engine(0x75D_F140), 0x70_0000_0000u64);
+                let (count, first) = (4 * (1 + dice.roll(100)), dice.roll(1000));
+                macro_rules! both {
+                    ($at:expr, $ours:path, $(($a:expr, $t:ty)),*) => {{
+                        let f: extern "system" fn(usize $(, $t)*) = std::mem::transmute(BASE + $at);
+                        same(&mut w, &(case, stringify!($at)), || f(c $(, $a)*), || $ours(c $(, $a)*))
+                    }};
+                }
+                let at = 0x70_0000_4000u64;
+                let calls = match case % 10 {
+                    0 => both!(0x27_4750, indexed, (count, u32), (first, u32), (-3, i32)),
+                    1 => both!(0x248_CE00, instanced, (count, u32), (5, u32), (first, u32), (-3, i32)),
+                    2 | 3 => both!(0xB_FA70, vertices, (count, u32), (2, u32), (first, u32)),
+                    4 => both!(0x555_E640, mesh, (count, u32)),
+                    5 => both!(0x248_D000, indirect::<0>, (buffer, usize), (first, u32)),
+                    6 => both!(0x248_D350, indirect::<1>, (buffer, usize), (first, u32)),
+                    7 => both!(0x4E3_3E10, indirect::<2>, (buffer, usize), (first, u32)),
+                    8 => both!(0x248_D1B0, indirect_at::<0>, (at, u64)),
+                    _ if case % 20 == 9 => both!(0x248_D500, indirect_at::<1>, (at, u64)),
+                    _ => both!(0x555_E800, indirect_at::<2>, (at, u64)),
+                };
+                for (i, at) in [0x60, 0x68, 0x408, 0x1E8, 0x190, 0x120].into_iter().enumerate() {
+                    seen[i] += calls.iter().filter(|c| c.0 == at).count();
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 1000), "{seen:?}");
+        println!("draws: of vertices, indexed, mesh, by a record, targets, tables {seen:?}, all the same");
+    }
+}
+
 /// Functions by offset and first bytes, with ours and where the old one's
 /// start goes.
 pub(crate) fn replace(

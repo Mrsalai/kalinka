@@ -1784,6 +1784,13 @@ fn bytes_words(r: &Record, at: u64, len: u32) -> [u32; 5] {
     [len, lo, hi, BYTES, carried_check(r, len, lo, hi, BYTES)]
 }
 
+/// What the record `i`, `generation` of a view of the `len` bytes at `at` of
+/// the fed heap carries, as [`carry`] finds it.
+pub(crate) fn bytes_carried(i: u32, generation: u32, at: u64, len: u32) -> [u32; 5] {
+    ways::add(Way::Bytes);
+    bytes_words(&Record { i, generation, carried: [0; 5] }, at, len)
+}
+
 /// The bytes of the fed heap record `r` carries, their address and length,
 /// if it carries any: a list names them by their place in the heap view
 /// (`crate::draw`, `larp_shader::emit::BYTES_IN_HEAP`).

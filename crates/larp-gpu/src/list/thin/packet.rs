@@ -143,6 +143,22 @@ impl Packet {
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.words.as_mut_ptr().add(from).cast(), bytes.len()) };
     }
 
+    /// What it sets, as the calls of the list that would: to compare with the
+    /// engine's.
+    pub fn calls(&self) -> Vec<crate::listcalls::Call> {
+        use crate::listcalls::Call;
+        commands(&self.words)
+            .map(|(op, w)| match op {
+                TABLE => Call::Table((w[0] >> 32) as u32, w[1]),
+                ROOT_VIEW => Call::View((w[0] >> 32) as u32, w[1]),
+                COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS => Call::Constants(w[0] as u32, at_slice::<u32>(w, 2, w[1] as usize).to_vec()),
+                VIEWPORTS | SCISSORS | BLEND_FACTOR | INDEX_BUFFER => Call::Other(name_of(op), w[1..].to_vec()),
+                VERTEX_BUFFERS => Call::Other(name_of(op), w[2..].to_vec()),
+                _ => Call::Other(name_of(op), w.to_vec()),
+            })
+            .collect()
+    }
+
     /// Puts a draw's on `list`, one that [`Packet::taken_by`] says yes to.
     pub fn record_draw(self, list: usize, run: Draw) {
         let f = front(list as This);
@@ -291,7 +307,9 @@ pub(super) fn play(back: &mut Recorded, w: &[u64], counts: &mut ChunkCounts) {
         for (op, args) in commands(calls) {
             set(state, op, args);
         }
-        state.compute_needs().into_iter().for_each(crate::native::needs::played);
+        if crate::native::needs::looks() {
+            state.compute_needs().into_iter().for_each(crate::native::needs::played);
+        }
     });
     if word(head, 0) == GROUPS {
         counts.dispatches += 1;

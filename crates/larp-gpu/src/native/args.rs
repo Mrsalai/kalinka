@@ -219,13 +219,17 @@ pub(crate) enum Kind {
 }
 pub(crate) const KINDS: usize = 6;
 const NAMES: [&str; KINDS] = ["constants", "buffers by address", "views", "unordered views", "bundles", "table lists"];
-/// By kind: the same, others, without a native source.
-static COUNTS: [[AtomicU64; 3]; KINDS] = [const { [const { AtomicU64::new(0) }; 3] }; KINDS];
+// By kind: the same, others, without a native source. Then the entries of
+// bundles and those found the old way, then [`LACKS`] of single views and of
+// entries of bundles.
+super::tally::tally!(COUNTS, count, 3 * KINDS + 2 + 2 * LACKS.len());
+const ENTRIES: usize = 3 * KINDS;
+const LACKING: usize = ENTRIES + 2;
 static SAID: AtomicU64 = AtomicU64::new(0);
 
 /// An argument bound natively, or not for want of a source.
 pub(crate) fn took(kind: Kind, native: bool) {
-    COUNTS[kind as usize][if native { 0 } else { 2 }].fetch_add(1, Relaxed);
+    count(3 * kind as usize + if native { 0 } else { 2 }, 1);
 }
 
 /// Why an entry's view has no native source.
@@ -253,32 +257,30 @@ const LACKS: [&str; 9] = [
     "a typed buffer read raw",
     "not made ready",
 ];
-/// By single views and entries of bundles.
-static LACKING: [[AtomicU64; 9]; 2] = [const { [const { AtomicU64::new(0) }; 9] }; 2];
-/// Entries of bundles, and those found the old way.
-static ENTRIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 pub(crate) fn lacks(in_bundle: bool, why: Lack) {
-    LACKING[usize::from(in_bundle)][why as usize].fetch_add(1, Relaxed);
+    count(LACKING + LACKS.len() * usize::from(in_bundle) + why as usize, 1);
 }
 
 /// A bundle of `all` entries was bound, `old` of them from their records.
 pub(crate) fn entries(all: u64, old: u64) {
-    ENTRIES[0].fetch_add(all, Relaxed);
-    ENTRIES[1].fetch_add(old, Relaxed);
+    count(ENTRIES, all);
+    if old != 0 {
+        count(ENTRIES + 1, old);
+    }
 }
 
 /// What the views without a source lack, as one line; none: nothing.
 fn lacking() -> Option<String> {
     let mut line = String::new();
-    for (all, of) in LACKING.iter().zip(["single views", "entries of bundles"]) {
-        let counts = all.each_ref().map(|n| n.swap(0, Relaxed));
+    for (all, of) in COUNTS[LACKING..].chunks(LACKS.len()).zip(["single views", "entries of bundles"]) {
+        let counts: Vec<u64> = all.iter().map(super::tally::take).collect();
         if counts.iter().any(|&n| n != 0) {
             let whys: String = counts.iter().zip(LACKS).filter(|(n, _)| **n != 0).map(|(n, why)| format!(" [{why}: {n}]")).collect();
             line += &format!(" {of}:{whys};");
         }
     }
-    let [all, old] = ENTRIES.each_ref().map(|n| n.swap(0, Relaxed));
+    let [all, old] = [0, 1].map(|i| super::tally::take(&COUNTS[ENTRIES + i]));
     if old != 0 {
         line += &format!(" of {all} entries bound in bundles {old} were read from their records");
     }
@@ -288,17 +290,17 @@ fn lacking() -> Option<String> {
 /// Arguments of the kind numbered `kind`: bound natively, and for want of a
 /// source not.
 pub(crate) fn took_many(kind: usize, [native, not]: [u64; 2]) {
-    for (count, n) in [(0, native), (2, not)] {
+    for (of, n) in [(0, native), (2, not)] {
         if n != 0 {
-            COUNTS[kind][count].fetch_add(n, Relaxed);
+            count(3 * kind + of, n);
         }
     }
 }
 
 /// One counted as the same is not.
 pub(crate) fn wrong(kind: Kind) {
-    _ = COUNTS[kind as usize][0].fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
-    COUNTS[kind as usize][1].fetch_add(1, Relaxed);
+    count(3 * kind as usize, u64::MAX);
+    count(3 * kind as usize + 1, 1);
 }
 
 /// Where entries without a native source lie, by kind and memory (with the
@@ -355,7 +357,7 @@ pub(crate) fn compared<T: PartialEq + std::fmt::LowerHex>(kind: Kind, native: Op
     if native == old {
         return took(kind, true);
     }
-    COUNTS[kind as usize][1].fetch_add(1, Relaxed);
+    count(3 * kind as usize + 1, 1);
     if SAID.fetch_add(1, Relaxed) < 40 {
         tracing::warn!("native arguments: {} differ: native {native:#x}, old {old:#x}; {}", NAMES[kind as usize], what());
     }
@@ -373,10 +375,10 @@ pub(crate) fn report() {
     }
     *last = Some(std::time::Instant::now());
     let line: String = COUNTS
-        .iter()
+        .chunks(3)
         .zip(NAMES)
         .map(|(c, name)| {
-            let [same, other, none] = c.each_ref().map(|n| n.swap(0, Relaxed));
+            let [same, other, none] = [0, 1, 2].map(|i| super::tally::take(&c[i]));
             let all = (same + other + none).max(1);
             format!(" [{name}: native {same} ({:.1}%), differ {other}, no source {none}]", same as f64 * 100.0 / all as f64)
         })
@@ -410,6 +412,7 @@ mod tests {
         lacks(true, Lack::Array);
         lacks(false, Lack::Made);
         entries(39, 2);
+        crate::native::tally::told(|| count(0, 0));
         let line = lacking().unwrap();
         assert!(line.contains("single views: [view not made: 1];"), "{line}");
         assert!(line.contains("entries of bundles: [a texture where an array is declared: 2];"), "{line}");

@@ -560,6 +560,99 @@ pub fn install(hash: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::enginetest::{BASE, Dice, World, bindings, both, frame_memory, hook, image, same, some_bits, textures};
+
+    /// A context with a program for compute, and something to state.
+    unsafe fn scene(w: &mut World, dice: &mut Dice) -> usize {
+        w.clear();
+        // SAFETY: memory made here.
+        unsafe {
+            w.begin(dice);
+            textures(w, dice, 2);
+            frame_memory(w);
+            let c = w.context();
+            let (program, pipeline) = (w.make(0x140), w.make(0x40));
+            put(c + 0x10, program);
+            put(program + 0x118, 0x8888_0000usize);
+            put(program + 0x120, pipeline);
+            put(program + 0x50, u64::from(dice.roll(4)) << 56);
+            put(c + 0x3_2148, if dice.roll(2) == 0 { pipeline } else { 0 });
+            put(c + 0x3_2150, if dice.roll(2) == 0 { 0x8888_0000usize } else { 0 });
+            bindings(w, dice, &COMPUTE, program);
+            put(c + 0x1_2520, some_bits(dice, &[1, 7, 25]));
+            let all = [0, 1, 2, 3, 4, 5, 12, 13, 17, 36, 37, 38, 40, 41];
+            put(c + 0x1_2528, if dice.roll(6) == 0 { 0 } else { some_bits(dice, &all) });
+            put(c + 0x20, if dice.roll(2) == 0 { 0 } else { some_bits(dice, &[0, 4, 25, 36, 38, 41]) });
+            c
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the title's program (LARP_TEST_IMAGE)"]
+    fn compute_is_the_engines() {
+        let Some(()) = image() else { return };
+        let (mut w, mut dice) = (World::new(), Dice(8));
+        let mut seen = [0usize; 5];
+        for case in 0..40_000 {
+            // SAFETY: the engine's functions and ours with objects made as they need them.
+            unsafe {
+                let c = scene(&mut w, &mut dice);
+                let calls = match case % 5 {
+                    0 => {
+                        let f: extern "system" fn(usize) = std::mem::transmute(BASE + FLUSH);
+                        same(&mut w, &case, || f(c), || flush_native(c))
+                    }
+                    1 => {
+                        let f: extern "system" fn(usize) = std::mem::transmute(BASE + FLUSH);
+                        let mut packet = Packet::default();
+                        let list = list_of(c);
+                        let (theirs, ours) = both(&mut w, &case, || f(c), || flush_packet(c, list, &mut packet));
+                        let (before, stated): (Vec<_>, Vec<_>) =
+                            theirs.iter().filter(|c| c.0 != 0x108).cloned().partition(|c| c.0 == 0x490);
+                        assert_eq!(ours, before, "{case}: the list, before the packet");
+                        let stated: Vec<_> = stated.into_iter().map(|(at, w)| match at {
+                            0xC8 => Call::Other("set_pipeline", w),
+                            0x118 => Call::Table(w[0] as u32, w[1]),
+                            0x158 | 0x168 => Call::View(w[0] as u32, w[1]),
+                            0x138 => Call::Constants(w[0] as u32, w[1..].iter().map(|&w| w as u32).collect()),
+                            _ => unreachable!("{at:#x}"),
+                        }).collect();
+                        assert_eq!(packet.calls(), stated, "{case}: the packet");
+                        theirs
+                    }
+                    which => {
+                        hook(&mut w, &mut dice);
+                        let buffer = w.make(0x40);
+                        put(buffer + 0x10, [0x40u16, 0x2000, 1][dice.roll(3) as usize]);
+                        put(buffer + 0x14, 0x300u32);
+                        put(buffer + 0x20, 0x9900_0000usize);
+                        put(engine(SIGNATURE), 0x5151usize);
+                        put(engine(FRAME_START), 0x70_0000_0000u64);
+                        let n = dice.roll(1000);
+                        match which {
+                            2 => {
+                                let f: extern "system" fn(usize, u32, u32, u32) = std::mem::transmute(BASE + DISPATCH);
+                                same(&mut w, &case, || f(c, n, 2, 3), || _ = dispatch(c, n, 2, 3))
+                            }
+                            3 => {
+                                let f: extern "system" fn(usize, usize, u32) = std::mem::transmute(BASE + INDIRECT);
+                                same(&mut w, &case, || f(c, buffer, n), || _ = indirect(c, buffer, n))
+                            }
+                            _ => {
+                                let f: extern "system" fn(usize, u64, u32) = std::mem::transmute(BASE + INDIRECT_AT);
+                                same(&mut w, &case, || f(c, 0x70_0000_4000, n), || _ = indirect_at(c, 0x70_0000_4000, n))
+                            }
+                        }
+                    }
+                };
+                for (i, at) in [0x118, 0x138, 0x70, 0x1E8, 2].into_iter().enumerate() {
+                    seen[i] += calls.iter().filter(|c| c.0 == at).count();
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 1000), "{seen:?}");
+        println!("compute: tables, constants, dispatches, by a record, hooks {seen:?}, all the same");
+    }
 
     #[test]
     fn a_table_is_given_filled_kept_or_left() {
